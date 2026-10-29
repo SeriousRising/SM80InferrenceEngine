@@ -1,0 +1,57 @@
+import copy
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from inspect_host import blockers
+from launch_baseline import PROFILE, command, validate
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = json.loads(PROFILE.read_text())
+        self.idle = copy.deepcopy(self.profile)
+        for gpu in self.idle['gpus']:
+            gpu['used_mib'] = '0'
+        self.idle['memory_available_kib'] = 70 * 1024 * 1024
+        self.idle['compute_pids'] = []
+
+    def test_live_snapshot_is_blocked(self):
+        self.assertTrue(any('occupied' in issue for issue in blockers(self.profile)))
+
+    def test_idle_matching_baseline_is_admitted(self):
+        self.assertEqual(validate(self.idle, self.profile), [])
+
+    def test_model_or_image_drift_blocks(self):
+        self.idle['model']['config_sha256'] = 'changed'
+        self.idle['baseline']['image_id'] = 'changed'
+        self.assertEqual(len(validate(self.idle, self.profile)), 2)
+
+    def test_active_small_process_and_wrong_host_block(self):
+        self.idle['compute_pids'] = [123]
+        self.idle['hostname'] = 'wrong-host'
+        self.assertEqual(len(validate(self.idle, self.profile)), 2)
+
+    def test_wrong_gpu_or_low_ram_blocks(self):
+        self.idle['gpus'][0]['compute_capability'] = '8.6'
+        self.idle['memory_available_kib'] = 1024
+        self.assertEqual(len(blockers(self.idle)), 2)
+
+    def test_launch_uses_pinned_image_isolated_cache_and_readonly_weights(self):
+        args = command(self.profile, Path('/owned/cache'))
+        self.assertIn(self.profile['baseline']['image_id'], args)
+        self.assertIn('127.0.0.1:18421:8000', args)
+        self.assertIn('type=bind,src=/owned/cache,dst=/root/.cache', args)
+        self.assertNotIn('/var/lib/cmp-pp2', ' '.join(args))
+        self.assertTrue(any('dst=/model,readonly' in a for a in args))
+
+    def test_unexpected_writable_mount_rejected(self):
+        self.profile['baseline']['mounts'].append({'source': '/srv', 'destination': '/unexpected', 'read_only': False})
+        with self.assertRaises(ValueError):
+            command(self.profile, Path('/owned/cache'))
+
+
+if __name__ == '__main__':
+    unittest.main()

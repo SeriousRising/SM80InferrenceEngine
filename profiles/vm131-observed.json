@@ -1,0 +1,111 @@
+{
+  "captured_at_utc": "2026-10-29T17:52:08.718420+00:00",
+  "hostname": "cmp-dual-qwen",
+  "gpus": [
+    {
+      "index": "0",
+      "name": "NVIDIA Graphics Device",
+      "total_mib": "65536",
+      "used_mib": "64526",
+      "compute_capability": "8.0",
+      "pcie_generation": "2",
+      "pcie_width": "16"
+    },
+    {
+      "index": "1",
+      "name": "NVIDIA Graphics Device",
+      "total_mib": "65536",
+      "used_mib": "64518",
+      "compute_capability": "8.0",
+      "pcie_generation": "2",
+      "pcie_width": "4"
+    }
+  ],
+  "compute_pids": [
+    1634875
+  ],
+  "memory_total_kib": 109127588,
+  "memory_available_kib": 76509828,
+  "model": {
+    "path": "/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4",
+    "config_sha256": "e765305daba0951974308f4d32c075b52a6a45974730d273f2216718a994d624",
+    "architectures": [
+      "Qwen4ExpForConditionalGeneration"
+    ],
+    "model_type": "qwen4_exp",
+    "quantization": "NVFP4",
+    "ple_dtype": "float8_e4m3fn"
+  },
+  "baseline": {
+    "container_state": "exited",
+    "image_id": "sha256:a0188619bd0365b3237a542fb9af7cdde97156d64e0f0d0abd0f1eae2292cd89",
+    "command": [
+      "vllm",
+      "serve",
+      "/model",
+      "--served-model-name",
+      "qwen3.8-flash-next",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "8000",
+      "--dtype",
+      "bfloat16",
+      "--pipeline-parallel-size",
+      "2",
+      "--max-model-len",
+      "262144",
+      "--max-num-seqs",
+      "16",
+      "--max-num-batched-tokens",
+      "2048",
+      "--gpu-memory-utilization",
+      "0.96",
+      "--safetensors-load-strategy",
+      "lazy",
+      "--mamba-cache-mode",
+      "align",
+      "--enable-prefix-caching",
+      "--enable-chunked-prefill",
+      "--reasoning-parser",
+      "qwen3",
+      "--enable-auto-tool-choice",
+      "--tool-call-parser",
+      "qwen3_coder",
+      "--default-chat-template-kwargs",
+      "{\"enable_thinking\": true, \"preserve_thinking\": true, \"reasoning_effort\": \"medium\"}",
+      "--compilation-config",
+      "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"cudagraph_capture_sizes\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18,20,22,24,25,26,28,30,32,35,40,45,50,55,60,64,65,70,75,80,128,256,512,1024,2048]}",
+      "--speculative-config",
+      "{\"method\":\"mtp\",\"num_speculative_tokens\":4}"
+    ],
+    "environment": [
+      "VLLM_USE_BREAKABLE_CUDAGRAPH=1",
+      "OMP_NUM_THREADS=1",
+      "VLLM_PLE_OFFLOAD_HUGEPAGES=0",
+      "VLLM_MTP_DRAFT_HEAD_PATH=/drafthead/head.safetensors",
+      "VLLM_ENABLE_CUDA_COMPATIBILITY=0",
+      "VLLM_REVISION=a5a30471ff2bb7f0824f2da10e358af98d304472"
+    ],
+    "mounts": [
+      {
+        "source": "/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4",
+        "destination": "/model",
+        "read_only": true
+      },
+      {
+        "source": "/var/lib/cmp-pp2",
+        "destination": "/root/.cache",
+        "read_only": false
+      },
+      {
+        "source": "/mnt/cmpmodel/qwen-flash-data/models/draft-heads/qwen38-flash-next-lmhead-w4a16.safetensors",
+        "destination": "/drafthead/head.safetensors",
+        "read_only": true
+      }
+    ]
+  },
+  "launch_blockers": [
+    "GPUs occupied: arrange an exclusive window; do not stop workloads automatically."
+  ]
+}

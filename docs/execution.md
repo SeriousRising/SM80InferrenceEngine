@@ -1,0 +1,21 @@
+# VM131 execution handoff
+
+No GPU execution window has been approved for this project. The user authorized project development and read-only access. Their homelab instructions require confirmation before restarting services. During inspection on 2026-10-29, Maya's PID/config changed without any action from this project; coordinate with the current operator before taking the GPUs.
+
+## Proposed first window
+
+Reserve up to 45 minutes for a Qwen smoke baseline, including restoration. Scope: the pinned retained image/checkpoint, port 18421, one warmup and three measured 256-token requests, plus health/model identity and a short-answer check. No kernel tuning, long-context stress test, model conversion, package upgrade or host configuration change is part of this window.
+
+Before requesting the actual pause, re-read the current Maya process and its supervisor/session owner. Record its exact command, working directory, configuration hash and credential references privately under `.local/`; do not dump environment values. Establish how that owner will stop and restore it and how to verify its endpoint. If the active job cannot be restored exactly, defer the window. The initially observed Maya command is already stale and must not be replayed.
+
+## After approval and operator handoff
+
+1. Synchronize this checkout to its own project directory on VM131. Do not copy `.local` toolchains or model weights. Ensure the pinned image, model and draft-head files still exist. Record the checkpoint manifest; the current profile hashes only `config.json`, not the large weight files.
+2. Have the current workload owner perform the agreed pause. Confirm no remaining CUDA processes and no other experiment owner. The scripts do not stop or kill anything.
+3. Run `python3 tools/inspect_host.py --output .local/preflight.json`. Require exit 0. The free-memory threshold is a conservative admission check, not proof that startup will fit. Compare the capture with `profiles/vm131-observed.json`; review every drift rather than blindly replacing the pinned profile.
+4. Run `python3 tools/launch_baseline.py` to inspect the final command; then `python3 tools/launch_baseline.py --execute` on VM131. It rechecks GPU processes, memory, hostname, retained image/config/command/env/mounts. It uses an immutable image ID, read-only weights, a dedicated writable cache, container `sm80-qwen-baseline`, no automatic restart and loopback port 18421. It does not start `cmp-pp2` or change the LAN proxy.
+5. Record the returned container ID. Verify its logs and `http://127.0.0.1:18421/health`, then `/v1/models` reports `qwen3.8-flash-next`. A returned container ID is not readiness. If startup fails, collect logs and restore the original workload; do not modify drivers or retry repeatedly.
+6. Run the README smoke benchmark, retain its JSON, and separately check a generated answer. The benchmark deliberately does not save response text and cannot establish answer quality.
+7. Stop only the recorded experiment container. Restore the original workload through its owner and verify its health, expected served model and one request. Record timestamps, container/image identities, checks and failures before ending the window. Retain logs and the experiment container for inspection.
+
+The launch guard is a snapshot, not a scheduler lock. An exclusive operator handoff is required to prevent a different job starting between inspection and launch. Do not increase VM RAM: the hypervisor `ai` has limited headroom and VFIO pins guest RAM.
