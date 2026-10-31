@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
@@ -23,8 +23,10 @@ pub fn spawn(
     upstream: Arc<Upstream>,
     client: HttpClient,
     runtime: Handle,
+    wake: std_mpsc::Sender<()>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        let _wake_on_exit = WakeOnExit(wake.clone());
         let active: ActiveTasks = Arc::new(Mutex::new(HashMap::new()));
         while let Ok(command) = io.commands.recv() {
             match command {
@@ -38,6 +40,7 @@ pub fn spawn(
                     else {
                         send(
                             &io.events,
+                            &wake,
                             WorkerEvent::Failed {
                                 header,
                                 error: "missing prepared upstream request".to_owned(),
@@ -49,10 +52,11 @@ pub fn spawn(
                     let client = client.clone();
                     let upstream = Arc::clone(&upstream);
                     let tasks = Arc::clone(&active);
+                    let wake = wake.clone();
                     let (start_tx, start_rx) = oneshot::channel();
                     let task = runtime.spawn(async move {
                         if start_rx.await.is_ok() {
-                            run_submission(header, prepared, upstream, client, events).await;
+                            run_submission(header, prepared, upstream, client, events, wake).await;
                         }
                         tasks
                             .lock()
@@ -72,10 +76,15 @@ pub fn spawn(
                         .remove(&submission_id);
                     if let Some((header, task)) = active {
                         let events = io.events.clone();
+                        let wake = wake.clone();
                         runtime.spawn(async move {
                             task.abort();
                             let _ = task.await;
-                            send(&events, WorkerEvent::CancellationAcknowledged(header));
+                            send(
+                                &events,
+                                &wake,
+                                WorkerEvent::CancellationAcknowledged(header),
+                            );
                         });
                     }
                 }
@@ -84,16 +93,26 @@ pub fn spawn(
     })
 }
 
+struct WakeOnExit(std_mpsc::Sender<()>);
+
+impl Drop for WakeOnExit {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
 async fn run_submission(
     header: EventHeader,
     prepared: PendingRequest,
     upstream: Arc<Upstream>,
     client: HttpClient,
-    events: std::sync::mpsc::Sender<WorkerEvent>,
+    events: std_mpsc::Sender<WorkerEvent>,
+    wake: std_mpsc::Sender<()>,
 ) {
-    if let Err(error) = forward(header, prepared, &upstream, &client, &events).await {
+    if let Err(error) = forward(header, prepared, &upstream, &client, &events, &wake).await {
         send(
             &events,
+            &wake,
             WorkerEvent::Failed {
                 header,
                 error: error.to_string(),
@@ -107,7 +126,8 @@ async fn forward(
     prepared: PendingRequest,
     upstream: &Upstream,
     client: &HttpClient,
-    events: &std::sync::mpsc::Sender<WorkerEvent>,
+    events: &std_mpsc::Sender<WorkerEvent>,
+    wake: &std_mpsc::Sender<()>,
 ) -> Result<(), BoxError> {
     let request = HttpRequest::post(upstream.chat_uri()?)
         .header(hyper::header::CONTENT_TYPE, "application/json")
@@ -116,7 +136,7 @@ async fn forward(
     if !response.status().is_success() {
         return Err(format!("upstream returned HTTP {}", response.status()).into());
     }
-    send(events, WorkerEvent::Started(header));
+    send(events, wake, WorkerEvent::Started(header));
 
     let mut body = response.into_body();
     while let Some(frame) = body.frame().await {
@@ -124,13 +144,15 @@ async fn forward(
         if let Ok(data) = frame.into_data() {
             let text =
                 String::from_utf8(data.to_vec()).map_err(|_| "upstream response was not UTF-8")?;
-            send(events, WorkerEvent::Token { header, text });
+            send(events, wake, WorkerEvent::Token { header, text });
         }
     }
-    send(events, WorkerEvent::Completed(header));
+    send(events, wake, WorkerEvent::Completed(header));
     Ok(())
 }
 
-fn send(events: &std::sync::mpsc::Sender<WorkerEvent>, event: WorkerEvent) {
-    let _ = events.send(event);
+fn send(events: &std_mpsc::Sender<WorkerEvent>, wake: &std_mpsc::Sender<()>, event: WorkerEvent) {
+    if events.send(event).is_ok() {
+        let _ = wake.send(());
+    }
 }

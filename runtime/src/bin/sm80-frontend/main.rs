@@ -6,10 +6,9 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::task::{Context, Poll};
 use std::thread;
-use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -93,11 +92,13 @@ impl Default for Config {
 
 struct DriverGuard {
     stopped: Arc<AtomicBool>,
+    wake: std_mpsc::Sender<()>,
 }
 
 impl Drop for DriverGuard {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
+        let _ = self.wake.send(());
     }
 }
 
@@ -105,6 +106,7 @@ impl Drop for DriverGuard {
 struct RuntimeHandle {
     runtime: Arc<Mutex<Runtime>>,
     subscribers: Arc<Mutex<HashMap<SubmissionId, mpsc::UnboundedSender<WorkerEvent>>>>,
+    wake: std_mpsc::Sender<()>,
 }
 
 impl RuntimeHandle {
@@ -113,16 +115,22 @@ impl RuntimeHandle {
         model: ModelFingerprint,
     ) -> (Self, sm80_runtime::WorkerIo, DriverGuard) {
         let (runtime, io) = Runtime::new(capacities, model);
+        // shortcut: worker and dispatcher channels are unbounded, so overload can grow memory.
+        let (wake_tx, wake_rx) = std_mpsc::channel();
         let handle = Self {
             runtime: Arc::new(Mutex::new(runtime)),
             subscribers: Arc::new(Mutex::new(HashMap::new())),
+            wake: wake_tx.clone(),
         };
         let stopped = Arc::new(AtomicBool::new(false));
-        let polling = handle.clone();
-        let poll_stop = Arc::clone(&stopped);
+        let dispatcher = handle.clone();
+        let dispatcher_stop = Arc::clone(&stopped);
         thread::spawn(move || {
-            while !poll_stop.load(Ordering::Relaxed) {
-                let events = polling
+            while !dispatcher_stop.load(Ordering::Relaxed) {
+                if wake_rx.recv().is_err() || dispatcher_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let events = dispatcher
                     .runtime
                     .lock()
                     .expect("runtime mutex poisoned")
@@ -133,7 +141,7 @@ impl RuntimeHandle {
                         event,
                         WorkerEvent::Completed(_) | WorkerEvent::Failed { .. }
                     );
-                    let mut subscribers = polling
+                    let mut subscribers = dispatcher
                         .subscribers
                         .lock()
                         .expect("subscriber mutex poisoned");
@@ -144,10 +152,24 @@ impl RuntimeHandle {
                         subscribers.remove(&id);
                     }
                 }
-                thread::sleep(Duration::from_micros(200));
             }
         });
-        (handle, io, DriverGuard { stopped })
+        (
+            handle,
+            io,
+            DriverGuard {
+                stopped,
+                wake: wake_tx,
+            },
+        )
+    }
+
+    fn notifier(&self) -> std_mpsc::Sender<()> {
+        self.wake.clone()
+    }
+
+    fn wake(&self) {
+        let _ = self.wake.send(());
     }
 
     fn submit(
@@ -162,6 +184,8 @@ impl RuntimeHandle {
             .lock()
             .expect("subscriber mutex poisoned")
             .insert(submission, tx);
+        drop(runtime);
+        self.wake();
         Ok((submission, rx))
     }
 
@@ -174,6 +198,7 @@ impl RuntimeHandle {
             .lock()
             .expect("runtime mutex poisoned")
             .cancel(submission);
+        self.wake();
     }
 
     #[cfg(test)]
@@ -299,6 +324,7 @@ impl Frontend {
             Arc::new(config.upstream.clone()),
             client.clone(),
             tokio::runtime::Handle::current(),
+            runtime.notifier(),
         );
         let state = AppState {
             runtime: runtime.clone(),
