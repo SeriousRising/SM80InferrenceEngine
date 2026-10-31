@@ -122,9 +122,9 @@ def normalize_base_url(value):
     return value.rstrip("/")
 
 
-def measure(base_url, model, prompt, max_tokens, timeout):
+def measure(base_url, model, prompt, max_tokens, timeout, generation=GENERATION):
     body = json.dumps({
-        **GENERATION,
+        **generation,
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,

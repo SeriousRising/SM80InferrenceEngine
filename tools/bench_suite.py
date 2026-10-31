@@ -17,7 +17,7 @@ import time
 from urllib import request
 import uuid
 
-from bench_chat import StreamError, git_state, measure, normalize_base_url
+from bench_chat import GENERATION, StreamError, git_state, measure, normalize_base_url
 
 SHORT_PROMPTS = (
     "Explain how a hash table handles collisions.",
@@ -83,13 +83,19 @@ def summarize(values):
     return {'median': statistics.median(values), 'min': min(values), 'max': max(values), 'n': len(values)}
 
 
-def run_cell(base_url, model, cell, timeout):
+SAMPLING = {
+    'card': GENERATION,  # Qwen's recommended sampling, as production clients send it
+    'greedy': {**GENERATION, 'temperature': 0, 'top_p': 1.0, 'top_k': -1},
+}
+
+
+def run_cell(base_url, model, cell, timeout, generation=GENERATION):
     prompts = prompts_for(cell)
     before = spec_counters(base_url)
     samples, errors = [], 0
     started = time.perf_counter()
     with ThreadPoolExecutor(cell.concurrency) as pool:
-        futures = [pool.submit(measure, base_url, model, p, cell.max_tokens, timeout) for p in prompts]
+        futures = [pool.submit(measure, base_url, model, p, cell.max_tokens, timeout, generation) for p in prompts]
         for future in futures:
             try:
                 samples.append(future.result())
@@ -126,6 +132,7 @@ def main(argv=None):
     parser.add_argument('--model', default='qwen3.8-flash-next')
     parser.add_argument('--label', required=True, help='configuration name recorded in the report')
     parser.add_argument('--cells', default=','.join(c.name for c in CELLS))
+    parser.add_argument('--sampling', choices=SAMPLING, default='card')
     parser.add_argument('--timeout', type=float, default=600)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(argv)
@@ -134,12 +141,16 @@ def main(argv=None):
     cells = [c for c in CELLS if c.name in wanted]
     if len(cells) != len(wanted):
         parser.error('unknown cell name')
-    # One unmeasured request so CUDA graph and allocator warmup stay out of the first cell.
-    measure(base_url, args.model, SHORT_PROMPTS[0], 64, args.timeout)
-    report = {'schema_version': 1, 'label': args.label, 'git': git_state(),
+    # Unmeasured single and 8-way requests with the measured sampling: Triton sampling kernels
+    # JIT-compile per batch shape on first use and cost seconds inside the first concurrent cell.
+    generation = SAMPLING[args.sampling]
+    measure(base_url, args.model, SHORT_PROMPTS[0], 64, args.timeout, generation)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: measure(base_url, args.model, SHORT_PROMPTS[i % 5], 128, args.timeout, generation), range(8)))
+    report = {'schema_version': 2, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
               'started_at_utc': datetime.now(timezone.utc).isoformat(), 'cells': []}
     for cell in cells:
-        result = run_cell(base_url, args.model, cell, args.timeout)
+        result = run_cell(base_url, args.model, cell, args.timeout, generation)
         report['cells'].append(result)
         d, p = result['decode_tokens_per_second'], result['prefill_tokens_per_second']
         print(f"{cell.name}: errors={result['errors']} short={result['short_outputs']} "
