@@ -144,7 +144,6 @@ fn cancellation_stops_delivery_and_holds_reservation_until_ack() {
             text: "hidden".to_owned(),
         })
         .unwrap();
-    io.events.send(WorkerEvent::Completed(header)).unwrap();
     assert!(runtime.poll().is_empty());
     assert_eq!(runtime.usage().admitted, 1);
     assert_eq!(runtime.usage().reserved, request.reservation);
@@ -152,6 +151,23 @@ fn cancellation_stops_delivery_and_holds_reservation_until_ack() {
     io.events
         .send(WorkerEvent::CancellationAcknowledged(header))
         .unwrap();
+    assert!(runtime.poll().is_empty());
+    assert_clean(&runtime);
+    io.events
+        .send(WorkerEvent::CancellationAcknowledged(header))
+        .unwrap();
+    assert!(runtime.poll().is_empty());
+    assert_clean(&runtime);
+}
+
+#[test]
+fn completion_racing_cancellation_releases_without_delivery() {
+    let (mut runtime, io) = Runtime::new(capacities(), ModelFingerprint::from("fake-model-v1"));
+    let request = request(1, 1);
+    let submission = runtime.submit(request.clone()).unwrap();
+    let header = header(submission, &request);
+    assert!(runtime.cancel(submission));
+    io.events.send(WorkerEvent::Completed(header)).unwrap();
     assert!(runtime.poll().is_empty());
     assert_clean(&runtime);
     io.events
@@ -351,10 +367,8 @@ fn randomized_interleavings_conserve_reservations_after_each_step() {
                             }
                         };
                         io.events.send(event).unwrap();
-                        if current.delivery == ExpectedDelivery::Running {
-                            let finished = expected.remove(&submission).unwrap();
-                            retired.push((submission, finished.request));
-                        }
+                        let finished = expected.remove(&submission).unwrap();
+                        retired.push((submission, finished.request));
                     }
                     5 => {
                         io.events

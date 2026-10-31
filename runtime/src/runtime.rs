@@ -171,8 +171,13 @@ impl Runtime {
                     self.release(header.submission_id);
                 }
             }
+            // A terminal event means the worker holds nothing for this submission, so it
+            // releases even while cancelling; a worker need not ack a cancel for finished work.
             WorkerEvent::Completed(_) | WorkerEvent::Failed { .. }
-                if active.delivery == Delivery::Cancelling => {}
+                if active.delivery == Delivery::Cancelling =>
+            {
+                self.release(header.submission_id);
+            }
             WorkerEvent::Started(_) if active.delivery == Delivery::Cancelling => {}
             WorkerEvent::Token { .. } if active.delivery == Delivery::Cancelling => {}
             WorkerEvent::Started(_) => {

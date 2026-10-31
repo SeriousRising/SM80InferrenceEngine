@@ -20,7 +20,7 @@ Worker events are `Started`, `Token`, `Completed`, `Failed`, and `CancellationAc
 
 Cancellation is a request from Rust to the worker, identified by submission ID. Rust marks the request cancelling before sending that command. From that point, no further `Started`, `Token`, `Completed`, or `Failed` event is delivered to the client, including events already queued in the transport.
 
-Cancellation stops delivery immediately but does **not** release the reservation. Only `CancellationAcknowledged` for the matching active submission releases it. A completion or failure received while cancelling neither releases nor reopens delivery. An acknowledgement for running work, unknown work, or stale identity is ignored. Worker death is the exception that releases all outstanding reservations because no acknowledgement can arrive.
+Cancellation stops delivery immediately but does **not** release the reservation. `CancellationAcknowledged` for the matching active submission releases it. A completion or failure received while cancelling also releases it, because the worker has finished with that submission, but it is not delivered; a worker need not acknowledge cancellation of work it already finished (vLLM aborts of finished requests emit nothing). An acknowledgement for running work, unknown work, or stale identity is ignored. Worker death is the exception that releases all outstanding reservations because no acknowledgement can arrive.
 
 ## Bend policy correspondence
 
