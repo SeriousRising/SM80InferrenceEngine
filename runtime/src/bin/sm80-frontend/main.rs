@@ -1,0 +1,601 @@
+mod http_worker;
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::error::Error;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::thread;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request as HttpRequest, Response, StatusCode, Uri};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+#[cfg(test)]
+use sm80_runtime::Usage;
+use sm80_runtime::{
+    Generation, ModelFingerprint, Request, RequestId, Reservation, Runtime, SubmissionId,
+    SubmitError, WorkerCapacities, WorkerEvent,
+};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use http_worker::HttpClient;
+
+type BoxError = Box<dyn Error + Send + Sync>;
+type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
+type PendingRequests = Arc<Mutex<HashMap<RequestId, PendingRequest>>>;
+
+#[derive(Clone)]
+struct PendingRequest {
+    body: Bytes,
+}
+
+#[derive(Clone)]
+struct Upstream {
+    base: Arc<str>,
+}
+
+impl Upstream {
+    fn new(base: &str) -> Result<Self, BoxError> {
+        let uri: Uri = base.parse()?;
+        if uri.scheme_str() != Some("http") || uri.authority().is_none() {
+            return Err("upstream must be an http URL with an authority".into());
+        }
+        Ok(Self {
+            base: Arc::from(base.trim_end_matches('/')),
+        })
+    }
+
+    fn chat_uri(&self) -> Result<Uri, BoxError> {
+        Ok(format!("{}/chat/completions", self.base).parse()?)
+    }
+
+    fn models_uri(&self) -> Result<Uri, BoxError> {
+        Ok(format!("{}/models", self.base).parse()?)
+    }
+}
+
+#[derive(Clone)]
+struct Config {
+    listen: SocketAddr,
+    upstream: Upstream,
+    model: ModelFingerprint,
+    capacities: WorkerCapacities,
+    default_max_tokens: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            upstream: Upstream::new("http://127.0.0.1:8000/v1").unwrap(),
+            model: ModelFingerprint::from("qwen3.8-flash-next"),
+            capacities: WorkerCapacities {
+                max_requests: 4,
+                tokens: 1_000_000,
+                cache: 0,
+            },
+            default_max_tokens: 128,
+        }
+    }
+}
+
+struct DriverGuard {
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct RuntimeHandle {
+    runtime: Arc<Mutex<Runtime>>,
+    subscribers: Arc<Mutex<HashMap<SubmissionId, mpsc::UnboundedSender<WorkerEvent>>>>,
+}
+
+impl RuntimeHandle {
+    fn spawn(
+        capacities: WorkerCapacities,
+        model: ModelFingerprint,
+    ) -> (Self, sm80_runtime::WorkerIo, DriverGuard) {
+        let (runtime, io) = Runtime::new(capacities, model);
+        let handle = Self {
+            runtime: Arc::new(Mutex::new(runtime)),
+            subscribers: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let polling = handle.clone();
+        let poll_stop = Arc::clone(&stopped);
+        thread::spawn(move || {
+            while !poll_stop.load(Ordering::Relaxed) {
+                let events = polling
+                    .runtime
+                    .lock()
+                    .expect("runtime mutex poisoned")
+                    .poll();
+                for event in events {
+                    let id = event.header().submission_id;
+                    let terminal = matches!(
+                        event,
+                        WorkerEvent::Completed(_) | WorkerEvent::Failed { .. }
+                    );
+                    let mut subscribers = polling
+                        .subscribers
+                        .lock()
+                        .expect("subscriber mutex poisoned");
+                    if let Some(subscriber) = subscribers.get(&id) {
+                        let _ = subscriber.send(event);
+                    }
+                    if terminal {
+                        subscribers.remove(&id);
+                    }
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+        });
+        (handle, io, DriverGuard { stopped })
+    }
+
+    fn submit(
+        &self,
+        request: Request,
+    ) -> Result<(SubmissionId, mpsc::UnboundedReceiver<WorkerEvent>), SubmitError> {
+        let runtime = self.runtime.lock().expect("runtime mutex poisoned");
+        let mut runtime = runtime;
+        let submission = runtime.submit(request)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.subscribers
+            .lock()
+            .expect("subscriber mutex poisoned")
+            .insert(submission, tx);
+        Ok((submission, rx))
+    }
+
+    fn cancel(&self, submission: SubmissionId) {
+        self.subscribers
+            .lock()
+            .expect("subscriber mutex poisoned")
+            .remove(&submission);
+        self.runtime
+            .lock()
+            .expect("runtime mutex poisoned")
+            .cancel(submission);
+    }
+
+    #[cfg(test)]
+    fn usage(&self) -> Usage {
+        self.runtime.lock().expect("runtime mutex poisoned").usage()
+    }
+
+    fn worker_alive(&self) -> bool {
+        self.runtime
+            .lock()
+            .expect("runtime mutex poisoned")
+            .worker_alive()
+    }
+}
+
+struct RequestLease {
+    runtime: RuntimeHandle,
+    submission: Option<SubmissionId>,
+}
+
+impl RequestLease {
+    fn new(runtime: RuntimeHandle, submission: SubmissionId) -> Self {
+        Self {
+            runtime,
+            submission: Some(submission),
+        }
+    }
+
+    fn finish(&mut self) {
+        self.submission = None;
+    }
+}
+
+impl Drop for RequestLease {
+    fn drop(&mut self) {
+        if let Some(submission) = self.submission.take() {
+            self.runtime.cancel(submission);
+        }
+    }
+}
+
+struct ChannelBody {
+    events: mpsc::UnboundedReceiver<WorkerEvent>,
+    lease: RequestLease,
+    done: bool,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match self.events.poll_recv(cx) {
+            Poll::Ready(Some(WorkerEvent::Token { text, .. })) => {
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(text)))))
+            }
+            Poll::Ready(Some(WorkerEvent::Completed(_))) => {
+                self.done = true;
+                self.lease.finish();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(WorkerEvent::Failed { error, .. })) => {
+                self.done = true;
+                self.lease.finish();
+                let event = serde_json::json!({
+                    "error": {"message": error, "type": "upstream_error"}
+                });
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(format!(
+                    "data: {event}\n\n"
+                ))))))
+            }
+            Poll::Ready(Some(WorkerEvent::Started(_)))
+            | Poll::Ready(Some(WorkerEvent::CancellationAcknowledged(_))) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    runtime: RuntimeHandle,
+    model: ModelFingerprint,
+    pending: PendingRequests,
+    upstream: Arc<Upstream>,
+    client: HttpClient,
+    default_max_tokens: u64,
+    next_request: Arc<AtomicU64>,
+}
+
+struct Frontend {
+    address: SocketAddr,
+    #[cfg(test)]
+    runtime: RuntimeHandle,
+    server: JoinHandle<()>,
+    _driver: DriverGuard,
+}
+
+impl Frontend {
+    fn start(config: Config) -> Result<Self, BoxError> {
+        let listener = std::net::TcpListener::bind(config.listen)?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let listener = TcpListener::from_std(listener)?;
+        let (runtime, io, driver) = RuntimeHandle::spawn(config.capacities, config.model.clone());
+        let pending = PendingRequests::default();
+        let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        http_worker::spawn(
+            io,
+            Arc::clone(&pending),
+            Arc::new(config.upstream.clone()),
+            client.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        let state = AppState {
+            runtime: runtime.clone(),
+            model: config.model,
+            pending,
+            upstream: Arc::new(config.upstream),
+            client,
+            default_max_tokens: config.default_max_tokens,
+            next_request: Arc::new(AtomicU64::new(1)),
+        };
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request| route(request, state.clone()));
+                    if let Err(error) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        && !error.is_incomplete_message()
+                    {
+                        eprintln!("frontend connection error: {error}");
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            address,
+            #[cfg(test)]
+            runtime,
+            server,
+            _driver: driver,
+        })
+    }
+}
+
+impl Drop for Frontend {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn route(
+    request: HttpRequest<hyper::body::Incoming>,
+    state: AppState,
+) -> Result<Response<ResponseBody>, Infallible> {
+    let response = match (request.method(), request.uri().path()) {
+        (&Method::POST, "/v1/chat/completions") => chat(request, state).await,
+        (&Method::GET, "/v1/models") => models(state).await,
+        (&Method::GET, "/health") => health(&state),
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            Bytes::from_static(br#"{"error":"not found"}"#),
+        ),
+    };
+    Ok(response)
+}
+
+fn health(state: &AppState) -> Response<ResponseBody> {
+    let status = if state.runtime.worker_alive() {
+        "ok"
+    } else {
+        "worker_unavailable"
+    };
+    json_response(
+        StatusCode::OK,
+        Bytes::from(format!(r#"{{"status":"{status}"}}"#)),
+    )
+}
+
+async fn models(state: AppState) -> Response<ResponseBody> {
+    let request = HttpRequest::get(match state.upstream.models_uri() {
+        Ok(uri) => uri,
+        Err(error) => return bad_gateway(error),
+    })
+    .body(Full::new(Bytes::new()))
+    .unwrap();
+    match state.client.request(request).await {
+        Ok(response) => {
+            response.map(|body| body.map_err(|error| Box::new(error) as BoxError).boxed())
+        }
+        Err(error) => bad_gateway(error),
+    }
+}
+
+async fn chat(
+    request: HttpRequest<hyper::body::Incoming>,
+    state: AppState,
+) -> Response<ResponseBody> {
+    let body = match request.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => return bad_request(format!("could not read request body: {error}")),
+    };
+    let prepared = match prepare_chat(body, state.default_max_tokens) {
+        Ok(prepared) => prepared,
+        Err(error) => return bad_request(error),
+    };
+    let request_id = RequestId(state.next_request.fetch_add(1, Ordering::Relaxed));
+    state
+        .pending
+        .lock()
+        .expect("pending request mutex poisoned")
+        .insert(
+            request_id,
+            PendingRequest {
+                body: prepared.body,
+            },
+        );
+    let request = Request {
+        id: request_id,
+        generation: Generation(1),
+        model: state.model.clone(),
+        reservation: Reservation {
+            tokens: prepared.reserved_tokens,
+            cache: 0,
+        },
+    };
+    let (submission, events) = match state.runtime.submit(request) {
+        Ok(submitted) => submitted,
+        Err(error) => {
+            state
+                .pending
+                .lock()
+                .expect("pending request mutex poisoned")
+                .remove(&request_id);
+            return submit_error(error);
+        }
+    };
+    deliver_chat(
+        submission,
+        events,
+        prepared.streaming,
+        state.runtime.clone(),
+    )
+    .await
+}
+
+struct PreparedChat {
+    body: Bytes,
+    streaming: bool,
+    reserved_tokens: u64,
+}
+
+fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, String> {
+    let json: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|error| format!("invalid JSON: {error}"))?;
+    let object = json
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+    let streaming = match object.get("stream") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "stream must be a boolean".to_owned())?,
+        None => false,
+    };
+    let max_tokens = match object.get("max_tokens") {
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "max_tokens must be a nonnegative integer".to_owned())?,
+        None => default_max_tokens,
+    };
+    // shortcut: reserve requested output tokens plus a three-bytes-per-token prompt estimate.
+    let reserved_tokens = max_tokens
+        .checked_add((body.len() / 3) as u64)
+        .ok_or_else(|| "token reservation overflow".to_owned())?;
+    Ok(PreparedChat {
+        body,
+        streaming,
+        reserved_tokens,
+    })
+}
+
+async fn deliver_chat(
+    submission: SubmissionId,
+    mut events: mpsc::UnboundedReceiver<WorkerEvent>,
+    streaming: bool,
+    runtime: RuntimeHandle,
+) -> Response<ResponseBody> {
+    let mut lease = RequestLease::new(runtime, submission);
+    match events.recv().await {
+        Some(WorkerEvent::Started(_)) => {}
+        Some(WorkerEvent::Failed { error, .. }) => {
+            lease.finish();
+            return bad_gateway(error);
+        }
+        _ => {
+            return bad_gateway("worker ended before starting the upstream request");
+        }
+    }
+
+    if streaming {
+        let body = ChannelBody {
+            events,
+            lease,
+            done: false,
+        };
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::CONTENT_TYPE, "text/event-stream")
+            .header(hyper::header::CACHE_CONTROL, "no-cache")
+            .body(body.boxed())
+            .unwrap();
+    }
+
+    let mut body = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            WorkerEvent::Token { text, .. } => body.extend_from_slice(text.as_bytes()),
+            WorkerEvent::Completed(_) => {
+                lease.finish();
+                return json_response(StatusCode::OK, Bytes::from(body));
+            }
+            WorkerEvent::Failed { error, .. } => {
+                lease.finish();
+                return bad_gateway(error);
+            }
+            _ => {}
+        }
+    }
+    bad_gateway("upstream response ended without a completion event")
+}
+
+fn submit_error(error: SubmitError) -> Response<ResponseBody> {
+    let status = match error {
+        SubmitError::AdmissionRejected => StatusCode::TOO_MANY_REQUESTS,
+        SubmitError::WorkerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        SubmitError::DuplicateRequest | SubmitError::ModelMismatch => StatusCode::BAD_REQUEST,
+    };
+    let mut response = json_response(status, Bytes::from(format!(r#"{{"error":"{error:?}"}}"#)));
+    if error == SubmitError::AdmissionRejected {
+        response
+            .headers_mut()
+            .insert(hyper::header::RETRY_AFTER, "1".parse().unwrap());
+    }
+    response
+}
+
+fn bad_request(error: impl std::fmt::Display) -> Response<ResponseBody> {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        Bytes::from(serde_json::json!({"error": error.to_string()}).to_string()),
+    )
+}
+
+fn bad_gateway(error: impl std::fmt::Display) -> Response<ResponseBody> {
+    json_response(
+        StatusCode::BAD_GATEWAY,
+        Bytes::from(serde_json::json!({"error": error.to_string()}).to_string()),
+    )
+}
+
+fn json_response(status: StatusCode, body: Bytes) -> Response<ResponseBody> {
+    Response::builder()
+        .status(status)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(full_body(body))
+        .unwrap()
+}
+
+fn full_body(body: Bytes) -> ResponseBody {
+    Full::new(body)
+        .map_err(|never: Infallible| match never {})
+        .boxed()
+}
+
+fn parse_args() -> Result<Config, BoxError> {
+    let mut config = Config::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {arg}"))?;
+        match arg.as_str() {
+            "--listen" => config.listen = value.parse()?,
+            "--upstream" => config.upstream = Upstream::new(&value)?,
+            "--model" => config.model = ModelFingerprint::from(value.as_str()),
+            "--max-requests" => config.capacities.max_requests = value.parse()?,
+            "--token-budget" => config.capacities.tokens = value.parse()?,
+            "--cache-budget" => config.capacities.cache = value.parse()?,
+            "--default-max-tokens" => config.default_max_tokens = value.parse()?,
+            _ => return Err(format!("unknown flag: {arg}").into()),
+        }
+    }
+    Ok(config)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BoxError> {
+    let config = parse_args()?;
+    let frontend = Frontend::start(config)?;
+    println!("sm80-frontend listening on http://{}", frontend.address);
+    let _frontend = frontend;
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

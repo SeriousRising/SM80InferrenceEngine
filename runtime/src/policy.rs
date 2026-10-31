@@ -6,7 +6,7 @@ pub struct AdmissionPlan {
     pub queued: usize,
 }
 
-pub trait Policy {
+pub trait Policy: Send {
     fn admit(&self, capacities: WorkerCapacities, usage: Usage, reservation: Reservation) -> bool;
 }
 

@@ -27,3 +27,13 @@ Cancellation stops delivery immediately but does **not** release the reservation
 `ReferencePolicy::plan(capacity, pending)` computes `min(capacity, pending)` admissions and the remainder queued, matching `experiments/bend/scheduler.bend`. Its per-request admission check applies the same count bound to live usage and adds token/cache budget checks. Runtime reservation/release accounting conserves both budgets.
 
 This corresponds to the current Bend laws `conserves_requests` (admitted + queued = pending), `respects_capacity` (admitted <= capacity), and the four `examples`. The existing Bend experiment does **not** prove request identity, cancellation, token/cache conservation, stale-event handling, worker-death handling, or the Rust implementation. Those are tested at the Rust boundary. The real Bend bridge remains milestone 4.
+
+## HTTP worker mapping
+
+The CPU-only `sm80-frontend` binary places this contract in front of an unchanged OpenAI-compatible vLLM HTTP server. It does not create a second admission path: `POST /v1/chat/completions` is admitted by `Runtime` and `Policy` before the HTTP worker receives `Submit`.
+
+For each submission, the HTTP worker sends the original request-body bytes to the configured upstream `/chat/completions` endpoint. A successful upstream response maps to `Started`; each opaque response data frame maps to `Token` without parsing or regenerating SSE; clean end of body maps to `Completed`. Connection, HTTP status, body transport, and UTF-8 failures map to `Failed`. Non-streaming responses use the same events and are buffered only until completion. A streaming `Failed` event becomes a terminal SSE error event for the client.
+
+Client disconnect drops the response body, which calls `Runtime::cancel`. The worker aborts the upstream task, awaits its termination so the upstream connection is dropped, and only then emits `CancellationAcknowledged`. The reservation remains held until that acknowledgement (or a racing terminal event) is processed. Admission rejection returns HTTP 429 with `Retry-After: 1`.
+
+The HTTP reservation uses `max_tokens`, or the frontend's `--default-max-tokens`, plus request-body bytes divided by three as a prompt-token estimate. This is an admission shortcut, not tokenizer-accurate usage; cache reservation is zero while vLLM owns execution and cache allocation. `GET /v1/models` is proxied without inference admission, and `GET /health` reports frontend/worker liveness.

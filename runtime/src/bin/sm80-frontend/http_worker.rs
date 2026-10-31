@@ -1,0 +1,136 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request as HttpRequest;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use sm80_runtime::{EventHeader, SubmissionId, WorkerCommand, WorkerEvent, WorkerIo};
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle as TaskHandle;
+
+use crate::{BoxError, PendingRequest, PendingRequests, Upstream};
+
+pub type HttpClient = Client<HttpConnector, Full<Bytes>>;
+type ActiveTasks = Arc<Mutex<HashMap<SubmissionId, (EventHeader, TaskHandle<()>)>>>;
+
+pub fn spawn(
+    io: WorkerIo,
+    pending: PendingRequests,
+    upstream: Arc<Upstream>,
+    client: HttpClient,
+    runtime: Handle,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let active: ActiveTasks = Arc::new(Mutex::new(HashMap::new()));
+        while let Ok(command) = io.commands.recv() {
+            match command {
+                WorkerCommand::Submit(submission) => {
+                    let id = submission.submission_id;
+                    let header = EventHeader::new(&submission);
+                    let Some(prepared) = pending
+                        .lock()
+                        .expect("pending request mutex poisoned")
+                        .remove(&submission.request.id)
+                    else {
+                        send(
+                            &io.events,
+                            WorkerEvent::Failed {
+                                header,
+                                error: "missing prepared upstream request".to_owned(),
+                            },
+                        );
+                        continue;
+                    };
+                    let events = io.events.clone();
+                    let client = client.clone();
+                    let upstream = Arc::clone(&upstream);
+                    let tasks = Arc::clone(&active);
+                    let (start_tx, start_rx) = oneshot::channel();
+                    let task = runtime.spawn(async move {
+                        if start_rx.await.is_ok() {
+                            run_submission(header, prepared, upstream, client, events).await;
+                        }
+                        tasks
+                            .lock()
+                            .expect("active upstream mutex poisoned")
+                            .remove(&id);
+                    });
+                    active
+                        .lock()
+                        .expect("active upstream mutex poisoned")
+                        .insert(id, (header, task));
+                    let _ = start_tx.send(());
+                }
+                WorkerCommand::Cancel { submission_id } => {
+                    let active = active
+                        .lock()
+                        .expect("active upstream mutex poisoned")
+                        .remove(&submission_id);
+                    if let Some((header, task)) = active {
+                        let events = io.events.clone();
+                        runtime.spawn(async move {
+                            task.abort();
+                            let _ = task.await;
+                            send(&events, WorkerEvent::CancellationAcknowledged(header));
+                        });
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn run_submission(
+    header: EventHeader,
+    prepared: PendingRequest,
+    upstream: Arc<Upstream>,
+    client: HttpClient,
+    events: std::sync::mpsc::Sender<WorkerEvent>,
+) {
+    if let Err(error) = forward(header, prepared, &upstream, &client, &events).await {
+        send(
+            &events,
+            WorkerEvent::Failed {
+                header,
+                error: error.to_string(),
+            },
+        );
+    }
+}
+
+async fn forward(
+    header: EventHeader,
+    prepared: PendingRequest,
+    upstream: &Upstream,
+    client: &HttpClient,
+    events: &std::sync::mpsc::Sender<WorkerEvent>,
+) -> Result<(), BoxError> {
+    let request = HttpRequest::post(upstream.chat_uri()?)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(prepared.body))?;
+    let response = client.request(request).await?;
+    if !response.status().is_success() {
+        return Err(format!("upstream returned HTTP {}", response.status()).into());
+    }
+    send(events, WorkerEvent::Started(header));
+
+    let mut body = response.into_body();
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        if let Ok(data) = frame.into_data() {
+            let text =
+                String::from_utf8(data.to_vec()).map_err(|_| "upstream response was not UTF-8")?;
+            send(events, WorkerEvent::Token { header, text });
+        }
+    }
+    send(events, WorkerEvent::Completed(header));
+    Ok(())
+}
+
+fn send(events: &std::sync::mpsc::Sender<WorkerEvent>, event: WorkerEvent) {
+    let _ = events.send(event);
+}
