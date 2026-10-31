@@ -6,7 +6,7 @@ A hobby inference-engine project for **Qwen3.8-Flash-Next on two CMP 170HX cards
 
 Start from the retained, patched vLLM engine already used on this rig. Borrow the separation of model preparation, execution and conversation state from [NVIDIA Flare](https://github.com/NVIDIA/spark-local-inference). Flare targets SM120/121; its kernels are not a drop-in SM80 backend.
 
-The agreed language split is **Bend for verified policies, Rust for the main serving runtime, and CUDA/C++ for GPU computation**. Retain Python for model preparation and reference checks, and initially retain vLLM as the execution worker. Current Bend lacks an exposed tensor-core/BF16/FP16 backend; writing the whole engine in Bend would also become a compiler/runtime project. See [Bend feasibility and verified experiment](docs/bend-feasibility.md) and the [phased integration plan](docs/architecture.md). Rust runtime integration is planned, not implemented yet.
+The agreed language split is **Bend for verified policies, Rust for the main serving runtime, and CUDA/C++ for GPU computation**. Retain Python for model preparation and reference checks, and initially retain vLLM as the execution worker. Current Bend lacks an exposed tensor-core/BF16/FP16 backend; writing the whole engine in Bend would also become a compiler/runtime project. See [Bend feasibility and verified experiment](docs/bend-feasibility.md) and the [phased integration plan](docs/architecture.md). The CPU-only Rust lifecycle prototype is implemented; real backend integration remains planned.
 
 ## What runs today
 
@@ -19,6 +19,15 @@ python3 tools/launch_baseline.py
 ```
 
 The inventory is read-only. Exit 2 means it collected evidence but found launch blockers; exit 1 means inspection failed. The launch command **prints a plan by default**. The checked-in [profile](profiles/vm131-observed.json) captures the retained image ID, launch arguments, selected environment variables, mounts and model-config hash. It is a dated observation, not live state.
+
+For the CPU-only Rust lifecycle prototype:
+
+```sh
+export RUSTUP_HOME="$PWD/.local/rustup"
+export CARGO_HOME="$PWD/.local/cargo"
+export PATH="$CARGO_HOME/bin:$PATH"
+cargo test --manifest-path runtime/Cargo.toml
+```
 
 For Bend (Linux x64, curl, tar, zstd, Node):
 
