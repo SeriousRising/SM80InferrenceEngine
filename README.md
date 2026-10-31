@@ -6,7 +6,7 @@ A hobby inference-engine project for **Qwen3.8-Flash-Next on two CMP 170HX cards
 
 Start from the retained, patched vLLM engine already used on this rig. Borrow the separation of model preparation, execution and conversation state from [NVIDIA Flare](https://github.com/NVIDIA/spark-local-inference). Flare targets SM120/121; its kernels are not a drop-in SM80 backend.
 
-Use [current Bend](https://bend-lang.com/) experimentally for admission and state-management logic. Keep tensor math in CUDA/PyTorch initially. Current Bend lacks an exposed tensor-core/BF16/FP16 backend; writing the whole engine in Bend would also become a compiler/runtime project. See [Bend feasibility and verified experiment](docs/bend-feasibility.md).
+The agreed language split is **Bend for verified policies, Rust for the main serving runtime, and CUDA/C++ for GPU computation**. Retain Python for model preparation and reference checks, and initially retain vLLM as the execution worker. Current Bend lacks an exposed tensor-core/BF16/FP16 backend; writing the whole engine in Bend would also become a compiler/runtime project. See [Bend feasibility and verified experiment](docs/bend-feasibility.md) and the [phased integration plan](docs/architecture.md). Rust runtime integration is planned, not implemented yet.
 
 ## What runs today
 
