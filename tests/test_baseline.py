@@ -47,6 +47,21 @@ class BaselineTests(unittest.TestCase):
         self.assertNotIn('/var/lib/cmp-pp2', ' '.join(args))
         self.assertTrue(any('dst=/model,readonly' in a for a in args))
 
+    def test_variant_sets_removes_and_adds_flags_and_env(self):
+        variant = {'name': 'v', 'args': {'--max-num-batched-tokens': '8192', '--enable-chunked-prefill': None,
+                                         '--async-scheduling': True},
+                   'env': {'OMP_NUM_THREADS': '4'}}
+        args = command(self.profile, Path('/owned/cache'), variant)
+        self.assertIn('sm80-qwen-v', args)
+        self.assertEqual(args[args.index('--max-num-batched-tokens') + 1], '8192')
+        self.assertNotIn('--enable-chunked-prefill', args)
+        self.assertIn('--async-scheduling', args)
+        self.assertIn('OMP_NUM_THREADS=4', args)
+        self.assertNotIn('OMP_NUM_THREADS=1', args)
+        self.assertEqual(args[args.index('--served-model-name') + 1], 'qwen3.8-flash-next')
+        self.assertEqual(command(self.profile, Path('/owned/cache'), {'name': 'same'})[-len(self.profile['baseline']['command']):],
+                         self.profile['baseline']['command'])
+
     def test_reordered_mounts_accepted(self):
         current = copy.deepcopy(self.profile)
         current['baseline']['mounts'].reverse()

@@ -13,13 +13,38 @@ ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / 'profiles/vm131-observed.json'
 
 
-def command(profile, cache):
+def apply_variant(cmd, env, variant):
+    """Variant args map flag -> value (str), True (bare flag) or None (remove); env maps KEY -> value."""
+    head, opts, i = cmd[:3], {}, 3
+    while i < len(cmd):
+        if i + 1 < len(cmd) and not cmd[i + 1].startswith('--'):
+            opts[cmd[i]], i = cmd[i + 1], i + 2
+        else:
+            opts[cmd[i]], i = True, i + 1
+    for flag, value in variant.get('args', {}).items():
+        if not flag.startswith('--'):
+            raise ValueError(f'Variant flag must start with --: {flag}')
+        if value is None:
+            opts.pop(flag, None)
+        else:
+            opts[flag] = value
+    merged = dict(e.split('=', 1) for e in env) | variant.get('env', {})
+    flat = [t for flag, value in opts.items() for t in ([flag] if value is True else [flag, value])]
+    return head + flat, [f'{k}={v}' for k, v in merged.items()]
+
+
+def command(profile, cache, variant=None):
     baseline = profile['baseline']
-    args = ['sudo', '-n', 'docker', 'run', '-d', '--name', 'sm80-qwen-baseline',
+    cmd, env = baseline['command'], baseline['environment']
+    name = 'sm80-qwen-baseline'
+    if variant:
+        cmd, env = apply_variant(cmd, env, variant)
+        name = 'sm80-qwen-' + variant['name']
+    args = ['sudo', '-n', 'docker', 'run', '-d', '--name', name,
             '--restart', 'no', '--gpus', 'all', '--ipc=host',
             '-p', '127.0.0.1:18421:8000']
-    for env in baseline['environment']:
-        args.extend(['-e', env])
+    for e in env:
+        args.extend(['-e', e])
     for mount in baseline['mounts']:
         if mount['destination'] == '/root/.cache':
             args.extend(['--mount', f'type=bind,src={cache},dst=/root/.cache'])
@@ -27,7 +52,7 @@ def command(profile, cache):
             args.extend(['--mount', f"type=bind,src={mount['source']},dst={mount['destination']},readonly"])
         else:
             raise ValueError('Refusing a shared writable mount')
-    return args + [baseline['image_id']] + baseline['command']
+    return args + [baseline['image_id']] + cmd
 
 
 def validate(current, expected):
@@ -48,11 +73,12 @@ def validate(current, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--execute', action='store_true', help='start only after live-service approval; must run on VM131')
+    parser.add_argument('--variant', type=Path, help='experiment JSON applied on top of the retained command')
     args = parser.parse_args()
     try:
         profile = json.loads(PROFILE.read_text())
         cache = ROOT / '.local/vllm-cache'
-        argv = command(profile, cache)
+        argv = command(profile, cache, args.variant and json.loads(args.variant.read_text()))
         if not args.execute:
             print('# Plan only. Target: VM131; dedicated port 18421 and cache. No services changed.')
             print(shlex.join(argv))
