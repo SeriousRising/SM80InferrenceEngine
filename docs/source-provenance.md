@@ -106,6 +106,8 @@ The inherited base also contains a locally built `deep_ep 2.0.0+local` wheel, `f
 
 All **18 vLLM shared objects** in the editable source layer are byte-identical to those in the pinned upstream wheel. The custom patches therefore change Python/C source and add the separately compiled PLE helper, but do not replace the upstream vLLM compiled kernels. Names and SHA-256 hashes are preserved in `.local/recovered/so-wheel-comparison.tsv` and `.local/recovered/custom-so-sha256.txt`.
 
+Independent check (2026-10-31): `diff -rq` of the recovered image tree against the reconstruction, excluding `.so`, `__pycache__`, `.orig` and `_version.py`, differs only by an empty `vllm/third_party/triton_kernels/` directory in the image. The upstream wheel ships 40 files there; this retained build lacks them, which matters only if a Triton-kernels MoE path is selected.
+
 ## Limits and license
 
 This is source/build provenance, not a reproduced image build or runtime validation. A rebuild still requires the retained base images, dependency pins, and local helpers; model correctness and performance were not tested. The recovered source and patch artifacts remain uncommitted under `.local/recovered/`, including `image-vs-upstream.diff`, `image-vs-upstream-numstat.tsv`, and `change-classification.tsv`.
