@@ -1,7 +1,7 @@
 # Next step
 
-Milestone 2 is complete pending review: source provenance is on main; the Rust lifecycle prototype is on `t3/rust-worker-contract-prototype` for Cody to merge.
+Milestones 2 and 3 (smoke) are done; the retained baseline is reproducible (`baselines/2026-10-31-retained-pp2-smoke.json`).
 
-1. **Baseline window (milestone 3)** — needs Cody's approval to pause Maya/DeepSeek (`maya-ds4` under `maya.py --port 8080`, launched by hand in an SSH session, so it will not self-restart). Before pausing, save its exact command line, cwd and config hash under `.local/` and confirm nothing else depends on port 8080. Then follow `docs/execution.md` (<=45 min, restore and verify Maya after).
-2. **Rebuild from recovered source** — rebuild the image from the documented stages and compare it with `qwen38-pp2:head` before using it as a replacement; this needs only Docker/CPU on VM131, not the GPUs.
-3. **Milestone 4 start (CPU)** — open questions from the Rust prototype: queueing vs rejection on overload, and synthetic `Failed` delivery on worker death once an HTTP layer exists.
+1. **Fuller baseline workload (next GPU window)** — before any optimization: fixed short and long prompts, cold vs warm prefix, concurrency 1/4/8, MTP on vs off, and per-phase split (prefill, decode). Extend `tools/bench_chat.py` for concurrency rather than adding a new harness. Follow `docs/execution.md` (lock + `rw-*` unit, Cody's approval per window).
+2. **Rebuild from recovered source** — rebuild the image from `docs/source-provenance.md` stages and diff against `qwen38-pp2:head`; Docker/CPU only on VM131 but needs Cody's OK because the rig is shared.
+3. **Milestone 4 (CPU)** — Rust frontend in front of the unchanged vLLM backend (streaming, cancellation, backpressure); decide queueing vs rejection on overload and synthetic `Failed` delivery on worker death.

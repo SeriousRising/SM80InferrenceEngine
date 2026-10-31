@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "started_at_utc": "2026-10-31T21:06:12.690354+00:00",
+  "git": {
+    "sha": null,
+    "dirty": null
+  },
+  "base_url": "http://127.0.0.1:18421/v1",
+  "model": "qwen3.8-flash-next",
+  "prompt_sha256": "3aca09b671ea64f6b35ddfdc6fadef2bf05ceafe7b217bce137b13a6379dcf11",
+  "max_tokens": 256,
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": 0,
+    "reasoning_effort": "medium",
+    "chat_template_kwargs": {
+      "enable_thinking": true,
+      "preserve_thinking": true
+    }
+  },
+  "requests_requested": 3,
+  "warmup_requested": true,
+  "warmup_status": "ok",
+  "metric_definitions": {
+    "first_generated_text_seconds": "Request start to first nonempty content, reasoning_content, or reasoning string; not token-level TTFT.",
+    "end_to_end_seconds": "Request start through receipt of [DONE], including HTTP and stream overhead.",
+    "output_tokens_per_second": "Server-reported completion_tokens / end_to_end_seconds; includes initial latency. Reasoning token accounting follows server usage. Null when usage is absent.",
+    "token_counts": "Only server-reported usage; no text-based token estimates."
+  },
+  "samples": [
+    {
+      "status": "ok",
+      "first_generated_text_seconds": 0.15722932800053968,
+      "end_to_end_seconds": 2.05761980600073,
+      "prompt_tokens": 19,
+      "completion_tokens": 256,
+      "total_tokens": 275,
+      "output_tokens_per_second": 124.41559867056857,
+      "finish_reason": "length",
+      "request_index": 1
+    },
+    {
+      "status": "ok",
+      "first_generated_text_seconds": 0.15525841299950116,
+      "end_to_end_seconds": 2.056201818999398,
+      "prompt_tokens": 19,
+      "completion_tokens": 256,
+      "total_tokens": 275,
+      "output_tokens_per_second": 124.50139749636851,
+      "finish_reason": "length",
+      "request_index": 2
+    },
+    {
+      "status": "ok",
+      "first_generated_text_seconds": 0.1559131570002137,
+      "end_to_end_seconds": 2.0595291200006614,
+      "prompt_tokens": 19,
+      "completion_tokens": 256,
+      "total_tokens": 275,
+      "output_tokens_per_second": 124.30025752678738,
+      "finish_reason": "length",
+      "request_index": 3
+    }
+  ],
+  "status": "ok",
+  "completed_at_utc": "2026-10-31T21:06:29.012080+00:00"
+}

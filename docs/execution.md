@@ -1,6 +1,6 @@
 # VM131 execution handoff
 
-No GPU execution window has been approved for this project. The user authorized project development and read-only access. Their homelab instructions require confirmation before restarting services. During inspection on 2026-10-29, Maya's PID/config changed without any action from this project; coordinate with the current operator before taking the GPUs.
+One window ran 2026-10-31 20:48–21:10 UTC with Cody's approval (see STATUS.md); each new window still needs explicit approval. The user authorized project development and read-only access. Their homelab instructions require confirmation before restarting services. During inspection on 2026-10-29, Maya's PID/config changed without any action from this project; coordinate with the current operator before taking the GPUs.
 
 ## Proposed first window
 
@@ -19,3 +19,14 @@ Before requesting the actual pause, re-read the current Maya process and its sup
 7. Stop only the recorded experiment container. Restore the original workload through its owner and verify its health, expected served model and one request. Record timestamps, container/image identities, checks and failures before ending the window. Retain logs and the experiment container for inspection.
 
 The launch guard is a snapshot, not a scheduler lock. An exclusive operator handoff is required to prevent a different job starting between inspection and launch. Do not increase VM RAM: the hypervisor `ai` has limited headroom and VFIO pins guest RAM.
+
+## Shared-rig lock (learned 2026-10-31)
+
+Maya on :8080 is supervised by the DeepSeek project's `keep-serving` user unit on the desktop (`bench/keep-serving2.sh` in `~/.t3/projects/deepseek-v4-1-flash-1017-cmp170hx`). Every 5 minutes it restarts Maya if :8080 is unhealthy and no `rw-*`/`rwc*` user unit is active, under `flock ~/.local/state/ds41-vm131.lock`. Stopping Maya alone loses the GPUs back to it within minutes. Hold the window with:
+
+```sh
+systemd-run --user --unit=rw-sm80-qwen-window flock ~/.local/state/ds41-vm131.lock sleep 3000
+ssh vm131 'bash /mnt/cmpmodel/ds41/serve.sh stop'
+```
+
+Restore by stopping that unit and running the watchdog's own restart command under the lock (or waiting for its next tick); verify health, `/v1/models` and one keyed request. The private restore record is `.local/window/maya-restore.md`.
