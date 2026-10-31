@@ -47,6 +47,12 @@ class BaselineTests(unittest.TestCase):
         self.assertNotIn('/var/lib/cmp-pp2', ' '.join(args))
         self.assertTrue(any('dst=/model,readonly' in a for a in args))
 
+    def test_reordered_mounts_accepted(self):
+        current = copy.deepcopy(self.profile)
+        current['baseline']['mounts'].reverse()
+        self.assertNotIn('Retained baseline mounts changed; review and refresh the profile.',
+                         validate(current, self.profile))
+
     def test_unexpected_writable_mount_rejected(self):
         self.profile['baseline']['mounts'].append({'source': '/srv', 'destination': '/unexpected', 'read_only': False})
         with self.assertRaises(ValueError):

@@ -35,7 +35,10 @@ def validate(current, expected):
     if current['hostname'] != expected['hostname']:
         issues.append('Wrong hostname; execute only on the captured VM131 host.')
     for field in ('image_id', 'command', 'environment', 'mounts'):
-        if current['baseline'][field] != expected['baseline'][field]:
+        got, want = current['baseline'][field], expected['baseline'][field]
+        if field == 'mounts':  # docker inspect does not keep mount order stable
+            got, want = (sorted(m, key=lambda x: x['destination']) for m in (got, want))
+        if got != want:
             issues.append(f'Retained baseline {field} changed; review and refresh the profile.')
     if current['model'] != expected['model']:
         issues.append('Model config or path changed; review the checkpoint.')
