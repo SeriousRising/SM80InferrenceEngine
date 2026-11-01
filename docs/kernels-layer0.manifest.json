@@ -48,7 +48,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "hc_combine.ptx",
-      "sha256": "aa3ff66d91aef82e93e21e9f34f162f086442c4c4dbf5d3b7f252dcc4180186a",
+      "sha256": "4f508b248e4bbd102da197109f41fbbe3632dc63de1f180d69cf140e36f4fe91",
       "shared_memory_bytes": 0
     },
     {
@@ -94,7 +94,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "hc_gemma_rms_norm.ptx",
-      "sha256": "966f2c0b686fad4f605ca91ca09f0c32ee59611c55b3a6bd215550371c3283d6",
+      "sha256": "b94d726e68e56299f2709ea48406e17baaecf79e9c2748b1536533a137c08a7a",
       "shared_memory_bytes": 16
     },
     {
@@ -148,7 +148,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "bf16_gemm.ptx",
-      "sha256": "07564d87f1dc8f37c9c9a67157fd59ece7c5a1223c23e1a6e40681f12cd0e7c1",
+      "sha256": "83bf73ea744bb8953d2e83c19580ee45a78404784c0df0090f773e88ca5fd330",
       "shared_memory_bytes": 6144
     },
     {
@@ -186,7 +186,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "hc_lowrank_silu.ptx",
-      "sha256": "d8ea8b2ed6ca63d6057e3f093fec2e054d22772d745b0a64489de003ab6c3096",
+      "sha256": "476605e269d60cdb28a3e59d053deef6db30310982138f028f42d8d0dc7f19d9",
       "shared_memory_bytes": 0
     },
     {
@@ -228,7 +228,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "hc_gated_mix.ptx",
-      "sha256": "8e81f78ee80a3aa87500342cfa85e0b95ce393e40093fcab78792a5f3baa91ac",
+      "sha256": "af17dc3f0c110338ea4aceae55b4ccfde7eec8b5b0b300127c32bc3d5376bb48",
       "shared_memory_bytes": 0
     },
     {
@@ -286,7 +286,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "w8a16_gemm.ptx",
-      "sha256": "688688dd22e94ff76b0ca0d41fc2245ab5f5cec741596b0880bd2ee52f72bba8",
+      "sha256": "28fefa167a641e2509921520507fc054d88abf462939254697609bbb11b298ca",
       "shared_memory_bytes": 12288,
       "variants": [
         {
@@ -314,7 +314,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n16_k128_w2.ptx",
-          "sha256": "e4d7b0981531e9e7e96a23958d1ba8a3dbea45a2b9bca94239f709e3b7322aac",
+          "sha256": "37a50d002fcf8cde61c4c68b97070b4b2efbf1c1af92d4d3c99eddcf81ddf0dd",
           "shared_memory_bytes": 6144
         },
         {
@@ -342,7 +342,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n16_k128_w4.ptx",
-          "sha256": "4f4033b87a403b45dd5ff62a2f93ee1fcea47447081fe7ebf32c5aba4ea1c768",
+          "sha256": "7d9ed75ef603f33b413508cdec10b2381675b88a0da9a3ebf41452356a450c0f",
           "shared_memory_bytes": 6144
         },
         {
@@ -370,7 +370,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n16_k256_w2.ptx",
-          "sha256": "0d20ff8184cc37adf6a97795c29116bb90e426610b43141569ca1617c6005e34",
+          "sha256": "49ec1e59f54c71e3bcd94e9c6293dcae775f6125e2884288051f20fd439e41e4",
           "shared_memory_bytes": 12288
         },
         {
@@ -398,7 +398,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n16_k256_w4.ptx",
-          "sha256": "e7ca5cc9195cee8e8e006f72c3d0e27ed3a437e73781d92828bcc8422f6c5858",
+          "sha256": "d7dd77c4988ad03f8b9aad59ae364a9786741785fa418364a1e049bd47c0e2b4",
           "shared_memory_bytes": 12288
         },
         {
@@ -426,7 +426,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n16_k512_w2.ptx",
-          "sha256": "34db2f86a234fa7065b10e6b0bf24c1f4fc3eaf2a7e8e3758f11174527c0318b",
+          "sha256": "a63abd6800b8e1d678a47fe25fdb80ac334315f4c07dbfa7a8272e0dc6dbb693",
           "shared_memory_bytes": 24576
         },
         {
@@ -454,7 +454,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n16_k512_w4.ptx",
-          "sha256": "522c8ef24cfb5e108eb6c0b41aad21ad9894b21691fe538599bdd474554fc6bd",
+          "sha256": "8a4e555487984d7021f489c82fd73bced316b2fc41b417c73172e1de9e9f11de",
           "shared_memory_bytes": 24576
         },
         {
@@ -482,7 +482,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n32_k128_w2.ptx",
-          "sha256": "3e4f5c1d3c9a9f52d622a9041d6431a7aaa687d390c562723563eae56976fb8b",
+          "sha256": "3446df72dc96de599312062e7398c31970c361c7a481b3ae3f20b84586ec018e",
           "shared_memory_bytes": 8192
         },
         {
@@ -510,7 +510,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n32_k128_w4.ptx",
-          "sha256": "7a1448069988c72d6269f9fb20dab33af4c7a2da95d9c71078dc3320ee5d4af6",
+          "sha256": "cab94529e0997dd02602c076cec56ea43d8fc9793d17be155cd210d3407fe3c7",
           "shared_memory_bytes": 8192
         },
         {
@@ -538,7 +538,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n32_k256_w2.ptx",
-          "sha256": "a88d444d1efe6f2977098dd643d213601f1d8ce85dac78067b61b89634870a10",
+          "sha256": "9f311504cef4ab1886dceccabb4cd53a0f52abd9302f0402e370ec485a6e31df",
           "shared_memory_bytes": 16384
         },
         {
@@ -566,7 +566,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n32_k256_w4.ptx",
-          "sha256": "ab46d6b105c2abcdd9813acc6f467bf4f3883276976a7351aafb0fec84f19a9f",
+          "sha256": "3b3e877b8bef331501a7e042c794ffb01c41550c311fa1033227afec5dbe3638",
           "shared_memory_bytes": 16384
         },
         {
@@ -594,7 +594,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n32_k512_w2.ptx",
-          "sha256": "a6987df5d07bf601ab19ec6b777ef32ab894bed24730399018b7ee75f34ba93f",
+          "sha256": "58838c54a445eff2e52e8923ec754735a6100db96c96efe5f95acfb4383bfa50",
           "shared_memory_bytes": 32768
         },
         {
@@ -622,7 +622,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n32_k512_w4.ptx",
-          "sha256": "06a507b71e017d96a5a514ff752b17e462d719040c6ba06b030bde8c66333f54",
+          "sha256": "c6448297cc38d8b128ad948e93e13b784906b3eca2b80c467404da5efc3ea28b",
           "shared_memory_bytes": 32768
         },
         {
@@ -650,7 +650,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n64_k128_w2.ptx",
-          "sha256": "c330a5a164c9b14969412fea5c07ffd2e769acaa0ca96c4c10c2758939579786",
+          "sha256": "1f03ffdfb529373d36b80af0a935c647df3b2e5d7ea8eb2340c6a30d1c31d429",
           "shared_memory_bytes": 12288
         },
         {
@@ -678,7 +678,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n64_k256_w2.ptx",
-          "sha256": "a38ae909567fa1b34c4fab1e1b5c6136d2445bc79d5de901dc24772a03806eb1",
+          "sha256": "4b0d25d24e89b9fcf446468ce9b0abb892b5cff3681c356bce28601e09ce6347",
           "shared_memory_bytes": 24576
         },
         {
@@ -706,7 +706,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n64_k256_w4.ptx",
-          "sha256": "8a06fd61cd042a0ce173bf9a48d6d7ec2fa7fc1bbae65bcff320fdde70946086",
+          "sha256": "bb53a938df96254db3abfeca5db3ee55921b70b411bc0f1402733288d003b5b6",
           "shared_memory_bytes": 24576
         },
         {
@@ -734,7 +734,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "w8a16_gemm.n64_k512_w2.ptx",
-          "sha256": "60d3eb89eb87aa28cbed21d9b3b42e3dd102f8c42a831c45132c68ade06cd82c",
+          "sha256": "e7ba834f5a7cb823623620678609a9605b6bb8f22afa8419cef5e23ef0ebe8a2",
           "shared_memory_bytes": 49152
         },
         {
@@ -762,7 +762,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.n64_k512_w4.ptx",
-          "sha256": "c8f4859a46c5c8377b29e1dd1a929e75aa0492b9211b57ff35e2b584ff1112c3",
+          "sha256": "26bbfeed4eeb6b78e46c036ff7db3a4e48f95275f613ebcf810e29acc76a2919",
           "shared_memory_bytes": 49152
         }
       ]
@@ -870,7 +870,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "causal_conv1d_update.ptx",
-      "sha256": "3c9fee03a94a4fdcdd46bcc34a17f4080904cc05d872d4cb0fe2d525ddb31e4f",
+      "sha256": "9fe7cbf488eb43ba2d9182b9b13055cf7726a5c2176b8f5f23066abf8be51079",
       "shared_memory_bytes": 2048
     },
     {
@@ -925,7 +925,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "gdn_conv_history.ptx",
-      "sha256": "c5d7939c0565f0a838f9a7131a290c4a7d484281206f65cac1b7489ae5fe8435",
+      "sha256": "c5c3e60bbcbec2bd3ae0becb7b487f7932784508138d270882a91eee9d6db374",
       "shared_memory_bytes": 0
     },
     {
@@ -972,7 +972,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "gdn_unpack_qkv.ptx",
-      "sha256": "b1825fa8dab88b5f4876db034f4fc198e3a3c7ebb23d3d4782cfbbc8f6f99535",
+      "sha256": "e7241f90a3596603d3750921b6ec66f53c4bb9affd36ae6a834f98bb67a04d71",
       "shared_memory_bytes": 0
     },
     {
@@ -1089,7 +1089,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "fused_sigmoid_gating_delta_rule_update.ptx",
-      "sha256": "d9389fef23463c0a0aa5281b12e7722726af349b2fec8e427ecb4d0842a4c531",
+      "sha256": "357e606be8d05a8e66253c905d8141e47469a067386be7951325c90f690fd3f6",
       "shared_memory_bytes": 512
     },
     {
@@ -1140,7 +1140,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "gdn_gated_rms_norm.ptx",
-      "sha256": "0a950910931ee6200b99632d4cf75317da0f91b461a87a45aeb6fd6aad5f2d5f",
+      "sha256": "0192b41074f0ae5ba59fdf1d1c510c9c16095484532465974d3fcd27b0b08767",
       "shared_memory_bytes": 16
     },
     {
@@ -1182,7 +1182,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "router_top10.ptx",
-      "sha256": "9439145e46b22755cde1c13c67a19591363d5481eed40dbe89c66a21932c3cb0",
+      "sha256": "5e023719f29be6cb2a27ff59c7bfade2316ce177c43ab48851890516ff90f09b",
       "shared_memory_bytes": 16
     },
     {
@@ -1219,7 +1219,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "silu_and_mul.ptx",
-      "sha256": "a2523acf232766437e6bf415518044c9be7ee86c5683c7b5c557529616a141ea",
+      "sha256": "6e3ddf2e10c5942428b926f9899383c562a7871ab707d787cf9c186af77f764c",
       "shared_memory_bytes": 0
     },
     {
@@ -1276,7 +1276,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "nvfp4_gate_up.ptx",
-      "sha256": "978652e3e21bfeb2990a0a45397cbd5de477d9a4cbf5b5e6ba410dd8b5574c31",
+      "sha256": "29f50ea29f4a9b172edb96322cb146cabff099edab3a1fb7f5426a53f9b49640",
       "shared_memory_bytes": 6144
     },
     {
@@ -1336,7 +1336,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "nvfp4_down.ptx",
-      "sha256": "f0fca471730eb45b61b4c46e415d7335f8cc5bc72b0df5fe2e1ac34b9b083cc8",
+      "sha256": "dad6c8898555db3202bc0ccade5777255a0623832a084479b506d59c83aa31b5",
       "shared_memory_bytes": 6144
     },
     {
@@ -1382,7 +1382,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "moe_reduce_shared_gate.ptx",
-      "sha256": "bd2d7ec3de22bb0eacc4bfc2ecaf3bb7b381065a8100ad88cfad12ac7a7a825b",
+      "sha256": "7bfa4b613874ce54ceeef41baab8021b05ad80d7eecedba9e31dc15929d66833",
       "shared_memory_bytes": 0
     }
   ],
