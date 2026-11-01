@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use crate::execution_package::{DType, ValidatedPackage};
+use crate::executor::e1::f32_to_bf16;
 use crate::host_tensors::HostTensors;
 use crate::reference::{decode_bf16, decode_fp8_e4m3};
 
@@ -102,6 +103,9 @@ impl NgramHash {
 pub struct PleHost {
     pub hash: NgramHash,
     pub scale: f32,
+    /// BF16 value of every FP8 byte times the scale; dequantization is per byte, so a lookup
+    /// gives the same bits as computing it per value.
+    bf16: [u16; 256],
     host: Arc<HostTensors>,
     shards: Vec<String>,
     shard_rows: usize,
@@ -175,9 +179,12 @@ impl PleHost {
                 "missing host table {prefix}ngram_embedding.shard_0.weight"
             ));
         }
+        // vLLM dequantizes as bf16(fp8) * bf16(scale), one BF16 rounding (ngram_embedding.py:417).
+        let bf16 = std::array::from_fn(|byte| f32_to_bf16(decode_fp8_e4m3(byte as u8) * scale));
         Ok(Some(Self {
             hash,
             scale,
+            bf16,
             host,
             shards,
             shard_rows,
@@ -201,6 +208,25 @@ impl PleHost {
             .filter(|bytes| (row + 1) * self.row_bytes <= bytes.len())
             .ok_or_else(|| format!("PLE row {id} is outside the table"))?;
         Ok(&bytes[row * self.row_bytes..(row + 1) * self.row_bytes])
+    }
+
+    /// Copies the FP8 table rows of `ids` into `out`, `row_bytes()` each.
+    pub fn gather(&self, ids: &[i64], out: &mut [u8]) -> Result<(), String> {
+        if out.len() != ids.len() * self.row_bytes {
+            return Err("PLE gather buffer has the wrong length".to_owned());
+        }
+        for (target, &id) in out.chunks_exact_mut(self.row_bytes).zip(ids) {
+            target.copy_from_slice(self.row(id)?);
+        }
+        Ok(())
+    }
+
+    /// BF16 embeddings of gathered FP8 rows, bit-identical to vLLM's lookup.
+    pub fn dequantize(&self, fp8: &[u8], out: &mut [u16]) {
+        assert_eq!(fp8.len(), out.len(), "PLE dequantize length");
+        for (target, &byte) in out.iter_mut().zip(fp8) {
+            *target = self.bf16[usize::from(byte)];
+        }
     }
 
     /// One request's embeddings `[tokens, heads * row_bytes]` as f32, i.e. FP8 value times scale.

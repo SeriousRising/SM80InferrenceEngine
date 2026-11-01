@@ -1340,6 +1340,15 @@ fn range_step_with_ple_matches_golden_launches_and_stages_embeddings() {
             assert_eq!(staged[token * PLE_EMBED + index], expected);
         }
     }
+    // The dequantization table holds the per-value rounding for every FP8 byte, NaNs included.
+    let (_, host) = executor.ple_host().unwrap();
+    let bytes: Vec<u8> = (0..=255).collect();
+    let mut bf16 = vec![0; 256];
+    host.dequantize(&bytes, &mut bf16);
+    for (&byte, &value) in bytes.iter().zip(&bf16) {
+        let expected = crate::reference::decode_fp8_e4m3(byte) * host.scale;
+        assert_eq!(value, e1::f32_to_bf16(expected), "byte {byte:#04x}");
+    }
 }
 
 #[test]
@@ -1634,9 +1643,10 @@ fn real_capture_reference_through_the_mock_driver() {
     let variable = |name| PathBuf::from(std::env::var_os(name).expect(name));
     let step = std::env::var("SM80_RANGE_STEP").unwrap_or_else(|_| "decode_000003".to_owned());
     let ctx = context();
-    let kernels = kernels();
+    let (kernels, qsa) = (kernels(), qsa_kernels());
     let options = ExecutorOptions {
         host_dir: Some(variable("SM80_PLE_DIR")),
+        qsa_kernels: Some(qsa.0.clone()),
         ..ExecutorOptions::default()
     };
     let report = super::capture::run_capture_comparison_with_bench(

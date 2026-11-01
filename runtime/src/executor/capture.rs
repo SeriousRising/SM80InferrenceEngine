@@ -557,15 +557,15 @@ impl CapturePle {
                 .filter(|(left, right)| left != right)
                 .count()
                 + native.len().abs_diff(self.ngram_ids[request].len());
-            let values = host
-                .embeddings(&self.token_ids[request], &self.contexts[request])
-                .map_err(ExecutorError::Ple)?;
+            // The executor's staging path: gather the FP8 rows, then the BF16 dequant table.
+            let mut fp8 = vec![0; native.len() * host.row_bytes()];
+            host.gather(&native, &mut fp8).map_err(ExecutorError::Ple)?;
+            let mut values = vec![0; fp8.len()];
+            host.dequantize(&fp8, &mut values);
             embeddings += values
                 .iter()
                 .zip(&self.embeddings[request])
-                .filter(|(native, captured)| {
-                    bf16_to_f32(f32_to_bf16(**native)).to_bits() != captured.to_bits()
-                })
+                .filter(|(native, captured)| bf16_to_f32(**native).to_bits() != captured.to_bits())
                 .count()
                 + values.len().abs_diff(self.embeddings[request].len());
         }

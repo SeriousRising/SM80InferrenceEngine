@@ -192,6 +192,22 @@ done
 
 `--layers 0..3` (also `0..=2`, `0-2`, `N`) runs a contiguous subset of the package's layers. The defaults run all of them; `--layers 0` with the old `e1-*` references reproduces the layer-0 gates. E1 prints one block per layer. Capture mode prints per-layer native-vs-vLLM and reference-vs-vLLM blocks, a `native ple_lookup` line (host n-gram ids and BF16 embeddings must match vLLM exactly), and `capture-range PASS/FAIL`. Layer 0 is gated by its own envelope and layers 1-2 by theirs (`docs/execution-package.md`, revision 2026-11-01-RANGE).
 
+## PLE host path: dequant table and enqueue split (prepared, not run)
+
+SM80 before (VM131, `--bench 50`, cuBLAS, layers 0-2): host enqueue median 2.06 / 7.37 / 25.7 ms at 1 / 20 / 48 tokens. Desktop CPU measurement of the PLE host path on the real table (`ple-host-bench`, warm page cache, median of 200):
+
+| tokens | ids | gather | dequant | PLE total |
+|---|---|---|---|---|
+| 1 | 0.0001 ms | 0.0004 ms | 0.0058 -> 0.0005 ms | 0.006 -> 0.001 ms |
+| 20 | 0.0015 ms | 0.008 ms | 0.59 -> 0.0085 ms | 0.56 -> 0.018 ms |
+| 48 | 0.004 ms | 0.020 ms | 1.42 -> 0.020 ms | 1.38 -> 0.045 ms |
+
+The per-value FP8 decode (`powi`) was the whole PLE cost. `PleHost` now keeps a 256-entry BF16 table of `bf16(fp8 * scale)`, which is the same per-byte function, so outputs are the same bits: the bench asserts equality with the old path on every iteration, and `real_capture_ple_lookup_matches_vllm` (now checking the executor's gather + table path) gives `ngram_id_mismatches=0 embedding_mismatches=0` on all 8 capture steps. A GPU dequant kernel would add a launch costing more than the 20 µs it saves, so there isn't one.
+
+PLE was at most ~1.4 ms (desktop) of the 25.7 ms. The rest is driver calls. The mock driver counts per b16/S2 step 1,728 device-to-device copies (`Scratch::save_snapshot`: 12 per token per layer), ~1,920 `cuEventCreate` + `cuEventRecord` (one event per copy and launch), and 90 launches with 90 `cuModuleGetFunction` lookups, about 5,800 calls compared with ~700 at b1. That fits ~4.6 µs per call for 2.06 -> 25.7 ms. Rust-side work under the mock is 0.66 ms. The next lever is the range step, not PLE: one gather kernel or a strided copy per snapshot array, plus no event per copy.
+
+`--bench` now prints `timing bench_host_{stage_inputs,ple_ids,ple_gather,ple_dequant,ple_upload,launch_and_copies}_median_ms`, and `--timing-json` carries them under `benchmark.host_split_ms`. To confirm on VM131 (in an approved window, after the Unit Q sync steps), run the Unit Q `for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2` loop with `--timing-json ../.local/timing/ple-lut-$shape.json`, then step `decode_000000` in capture mode and check that `native ple_lookup` reports `embedding_mismatches=0`.
+
 ## Unit T: native layers 0-3 (GDN 0-2 with PLE, QSA layer 3) in one step (prepared, not run)
 
 One `hybrid_decode 0-3` package holds all four layers (`docs/execution-package.md`, revision 2026-11-01-HYBRID). The executor loads the layer-0 kernel set from `--kernels` (18 cubins, unchanged) and the QSA set from `--qsa-kernels` (7 cubins, `tools/build_kernels.py --set qsa`); two directories keep each manifest's count and ABI checks as they are. Layer 3 reuses the HC/MoE launches of the GDN layers and runs `runtime/src/executor/qsa.rs` `attention_ops` in place of the GDN mixer, so its two GEMMs follow `--gemm` like every other BF16 projection. A 0-3 step is 3 x 29 + 3 (PLE) + 27 = 117 launches with split-free attention, 118 when `default_splits` splits it (split + merge, as on the 5-token capture steps), plus `qsa_index_scores` past 2,048 positions. Each request slot owns `--max-context` positions (default 4096) of K/V, compressed-key and ring cache; rows are addressed by position, so commit only advances the position (rejected rows are rewritten before anything reads them). Capture mode rebuilds layer 3's cache from the capture's prefill and earlier decode steps' written rows (complete for all 8 steps of `layers0-3-20261101`: 27 to 62 positions) and gates layer 3 on streams, pending block/injection, router weights, gated attention (`qsa_attention`), the K/V rows written (`kv_key`, `kv_value`) and exact selections; E1 additionally starts the 0-3 range at position -1 (a fresh request) and gates the gated attention and exact selections. The Rust CPU reference has no QSA layer, so capture mode prints `reference-vs-vllm` lines only for layers 0-2; layer 3's envelope comes from `tools/compare_layer0.py --layers 0-3`.

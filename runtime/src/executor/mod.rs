@@ -315,9 +315,23 @@ pub struct KernelTiming {
     pub gpu_seconds: f64,
 }
 
+/// Host time of the PLE lookup within one step's enqueue.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PleTiming {
+    pub ids_seconds: f64,
+    pub gather_seconds: f64,
+    pub dequant_seconds: f64,
+    /// Enqueue of the embedding H2D copy (the copy itself runs on the stream).
+    pub upload_seconds: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StepTiming {
     pub host_enqueue_seconds: f64,
+    /// Input staging and uploads including PLE, up to the metadata fence; the rest of
+    /// `host_enqueue_seconds` is launch and per-token snapshot-copy enqueue.
+    pub stage_inputs_seconds: f64,
+    pub ple: PleTiming,
     pub gpu_seconds: f64,
     pub output_download_seconds: f64,
     pub kernels: Vec<KernelTiming>,
@@ -360,8 +374,11 @@ struct PleState<'ctx> {
     /// Post-token history per (slot, token); commit copies the accepted one back.
     snapshots: DeviceBuffer<'ctx, u16>,
     zero: DeviceBuffer<'ctx, u16>,
+    /// Gathered FP8 rows of the step, dequantized into `staged`.
+    fp8: Vec<u8>,
     staged: PinnedBuffer<'ctx, u16>,
     embeddings: DeviceBuffer<'ctx, u16>,
+    timing: PleTiming,
     kv: DeviceBuffer<'ctx, u16>,
     gated: DeviceBuffer<'ctx, u16>,
     normed: DeviceBuffer<'ctx, u16>,
@@ -381,8 +398,10 @@ impl<'ctx> PleState<'ctx> {
             state: ctx.allocate((MAX_REQUESTS + 1) * PLE_STATE_ELEMENTS)?,
             snapshots: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * PLE_STATE_ELEMENTS)?,
             zero: ctx.allocate(PLE_STATE_ELEMENTS)?,
+            fp8: vec![0; flat * PLE_EMBED],
             staged: ctx.allocate_pinned(flat * PLE_EMBED)?,
             embeddings: ctx.allocate(flat * PLE_EMBED)?,
+            timing: PleTiming::default(),
             kv: ctx.allocate(flat * PLE_KV_WIDTH)?,
             gated: ctx.allocate(flat * HC_WIDTH)?,
             normed: ctx.allocate(flat * HC_WIDTH)?,
@@ -985,7 +1004,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         let result = (|| {
             let host_started = Instant::now();
             let start = self.stream.record_event()?;
-            self.step_inner(batch)?;
+            let tokens = self.stage_inputs(batch)?;
+            let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
+            self.launch_step(tokens, batch.len() as u32, batch)?;
             let end = self.stream.record_event()?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             end.synchronize()?;
@@ -1001,6 +1022,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .collect::<Result<Vec<_>, CudaError>>()?;
             Ok(StepTiming {
                 host_enqueue_seconds,
+                stage_inputs_seconds,
+                ple: self
+                    .ple
+                    .as_ref()
+                    .map_or_else(PleTiming::default, |ple| ple.timing),
                 gpu_seconds: f64::from(start.elapsed_time(&end)?) / 1000.0,
                 output_download_seconds: 0.0,
                 kernels,
@@ -1147,25 +1173,28 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .copy_from_host_async(&qsa.staged_page_table, &qsa.page_table)?;
         }
         if let Some(ple) = &mut self.ple {
-            let mut offset = 0;
+            let started = Instant::now();
+            let mut ids = Vec::with_capacity(compact * ple.host.hash.heads());
             for decode in batch {
                 let slot = &mut self.slots[decode.request.slot_index()];
                 slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
-                let values = ple
-                    .host
-                    .embeddings(&decode.token_ids, &slot.ngram_context)
-                    .map_err(ExecutorError::Ple)?;
-                // vLLM dequantizes as bf16(fp8) * bf16(scale), one BF16 rounding (ngram_embedding.py:417).
-                for (target, value) in ple.staged.as_mut_slice()?[offset..offset + values.len()]
-                    .iter_mut()
-                    .zip(values)
-                {
-                    *target = e1::f32_to_bf16(value);
-                }
-                offset += decode.token_ids.len() * PLE_EMBED;
+                ids.extend(ple.host.hash.ids(&decode.token_ids, &slot.ngram_context));
             }
+            let gather_started = Instant::now();
+            let fp8 = &mut ple.fp8[..compact * PLE_EMBED];
+            ple.host.gather(&ids, fp8).map_err(ExecutorError::Ple)?;
+            let dequant_started = Instant::now();
+            ple.host
+                .dequantize(fp8, &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED]);
+            let upload_started = Instant::now();
             self.stream
                 .copy_from_host_async(&ple.staged, &ple.embeddings)?;
+            ple.timing = PleTiming {
+                ids_seconds: (gather_started - started).as_secs_f64(),
+                gather_seconds: (dequant_started - gather_started).as_secs_f64(),
+                dequant_seconds: (upload_started - dequant_started).as_secs_f64(),
+                upload_seconds: upload_started.elapsed().as_secs_f64(),
+            };
         }
         let copies = vec![
             self.stream
