@@ -24,6 +24,7 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | P | 6 | Gates: exclude router tie/near-tie tokens from MoE-derived outputs; capture-wide envelope (tie tokens excluded) instead of noisy per-step limits | capture steps 0-7 pass in BF16-qkvz mode | merged 2026-11-01; capture 8/8 pass on Triton and cuBLAS |
 | Q | 6 | Native layers 0-2 (three GDN layers + PLE): package for a layer range, references, executor range step, `--layers` | E1 range passes; capture for layers 1-2 passes | started 2026-11-01 (Opus 5.5) |
 | R | 6 | vLLM capture overlay for layers 0-3 (GDN 1-2, PLE intermediates, QSA layer 3), old capture still readable | capture taken in the current window | merged 2026-11-01; capture `.local/captures/layers0-3-20261101` (prefill + 8 decode, 4 layers, 865 MB; answer "1 … 20"; layer-0 compare identical to the 2026-11-01 capture) |
+| S | 6 | QSA full-attention layer 3: numpy + Rust references checked against the layers 0-3 capture, AOT sm_80 decode kernels, mock-tested launch plan, layer-3 package export | reference tracks vLLM; kernels build; launch plan tested | started 2026-11-01 (Opus 5.5) |
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native layer 0 runs on SM80 and matches references on outputs (state gates pending K) |
 
 Rules: one change per unit, verify before the next; delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
