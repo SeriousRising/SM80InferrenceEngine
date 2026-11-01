@@ -4,13 +4,15 @@ mod grid;
 mod manifest;
 pub mod npz;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::cuda::{
-    Context, CudaError, DeviceBuffer, KernelArg, LaunchConfig, PinnedBuffer, Stream,
+    Context, CudaError, DeviceBuffer, Event, KernelArg, LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
     DType, ExecutionPackage, ExecutionShape, Layout, PackageError, StateBuffer, TensorDescriptor,
@@ -162,6 +164,34 @@ pub struct StepOutput {
     pub requests: Vec<RequestOutput>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LoadTiming {
+    pub package_validation_seconds: f64,
+    pub pinned_staging_seconds: f64,
+    pub h2d_upload_seconds: f64,
+    pub kernel_load_seconds: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct KernelTiming {
+    pub name: String,
+    pub gpu_seconds: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StepTiming {
+    pub host_enqueue_seconds: f64,
+    pub gpu_seconds: f64,
+    pub output_download_seconds: f64,
+    pub kernels: Vec<KernelTiming>,
+}
+
+struct TimedKernel<'ctx> {
+    name: String,
+    start: Event<'ctx>,
+    end: Event<'ctx>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     active: bool,
@@ -195,6 +225,8 @@ pub struct Layer0Executor<'ctx> {
     generations: [u64; MAX_REQUESTS],
     tolerances: HashMap<String, Tolerance>,
     initialize_states: bool,
+    record_kernel_timing: Cell<bool>,
+    timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
 }
 
 impl<'ctx> Layer0Executor<'ctx> {
@@ -203,16 +235,38 @@ impl<'ctx> Layer0Executor<'ctx> {
         package: ExecutionPackage<'_>,
         kernels_dir: impl AsRef<Path>,
     ) -> Result<Self, ExecutorError> {
-        Self::load_impl(ctx, package, kernels_dir.as_ref(), true)
+        Self::load_timed(ctx, package, kernels_dir).map(|(executor, _)| executor)
     }
 
+    pub fn load_timed(
+        ctx: &'ctx Context,
+        package: ExecutionPackage<'_>,
+        kernels_dir: impl AsRef<Path>,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        Self::load_timed_impl(ctx, package, kernels_dir.as_ref(), true)
+    }
+
+    #[cfg(test)]
     fn load_impl(
         ctx: &'ctx Context,
         package: ExecutionPackage<'_>,
         kernels_dir: &Path,
         strict_shapes: bool,
     ) -> Result<Self, ExecutorError> {
+        Self::load_timed_impl(ctx, package, kernels_dir, strict_shapes)
+            .map(|(executor, _)| executor)
+    }
+
+    fn load_timed_impl(
+        ctx: &'ctx Context,
+        package: ExecutionPackage<'_>,
+        kernels_dir: &Path,
+        strict_shapes: bool,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        let mut timing = LoadTiming::default();
+        let started = Instant::now();
         let package = package.validate()?;
+        timing.package_validation_seconds = started.elapsed().as_secs_f64();
         if strict_shapes {
             validate_layer0_package(&package)?;
         }
@@ -224,15 +278,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             let (_, bytes) = package
                 .tensor(&descriptor.name)
                 .expect("validated tensor remains present");
-            upload_tensor(ctx, &stream, descriptor, bytes, &mut tensors, &mut copies)?;
+            let (staged, uploaded) =
+                upload_tensor(ctx, &stream, descriptor, bytes, &mut tensors, &mut copies)?;
+            timing.pinned_staging_seconds += staged.as_secs_f64();
+            timing.h2d_upload_seconds += uploaded.as_secs_f64();
         }
         if strict_shapes {
-            states.queue_zero_initialization(ctx, &stream, &mut copies)?;
+            let (staged, uploaded) = states.queue_zero_initialization(ctx, &stream, &mut copies)?;
+            timing.pinned_staging_seconds += staged.as_secs_f64();
+            timing.h2d_upload_seconds += uploaded.as_secs_f64();
         }
         if let Some(last) = copies.last() {
+            let started = Instant::now();
             last.synchronize()?;
+            timing.h2d_upload_seconds += started.elapsed().as_secs_f64();
         }
 
+        let kernel_started = Instant::now();
         let manifest_path = kernels_dir.join("manifest.json");
         let manifest_text =
             std::fs::read_to_string(&manifest_path).map_err(|source| ExecutorError::Io {
@@ -273,20 +335,26 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "kernel set does not match the executor ABI".to_owned(),
             ));
         }
+        timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
-        Ok(Self {
-            stream,
-            tensors,
-            modules,
-            kernels,
-            states,
-            scratch: Scratch::new(ctx)?,
-            staging: Staging::new(ctx)?,
-            slots: [Slot::FREE; MAX_REQUESTS],
-            generations: [1; MAX_REQUESTS],
-            tolerances,
-            initialize_states: strict_shapes,
-        })
+        Ok((
+            Self {
+                stream,
+                tensors,
+                modules,
+                kernels,
+                states,
+                scratch: Scratch::new(ctx)?,
+                staging: Staging::new(ctx)?,
+                slots: [Slot::FREE; MAX_REQUESTS],
+                generations: [1; MAX_REQUESTS],
+                tolerances,
+                initialize_states: strict_shapes,
+                record_kernel_timing: Cell::new(false),
+                timed_kernels: RefCell::new(Vec::new()),
+            },
+            timing,
+        ))
     }
 
     pub fn tolerance(&self, name: &str) -> Option<Tolerance> {
@@ -349,13 +417,74 @@ impl<'ctx> Layer0Executor<'ctx> {
             let index = decode.request.slot_index();
             self.slots[index].pending_step = true;
         }
-        if let Err(error) = self.step_inner(batch) {
+        if let Err(error) = self.step_inner(batch).and_then(|()| {
+            self.stream.synchronize()?;
+            Ok(())
+        }) {
             for decode in batch {
                 self.slots[decode.request.slot_index()].pending_step = false;
             }
             return Err(error);
         }
         self.collect_outputs(batch)
+    }
+
+    pub fn step_timed(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<(StepOutput, StepTiming), ExecutorError> {
+        let mut timing = self.run_timed(batch)?;
+        let started = Instant::now();
+        let output = self.collect_outputs(batch)?;
+        timing.output_download_seconds = started.elapsed().as_secs_f64();
+        Ok((output, timing))
+    }
+
+    pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
+        self.run_timed(batch)
+    }
+
+    fn run_timed(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
+        self.validate_batch(batch)?;
+        for decode in batch {
+            let index = decode.request.slot_index();
+            self.slots[index].pending_step = true;
+        }
+        self.timed_kernels.borrow_mut().clear();
+        self.record_kernel_timing.set(true);
+        let result = (|| {
+            let host_started = Instant::now();
+            let start = self.stream.record_event()?;
+            self.step_inner(batch)?;
+            let end = self.stream.record_event()?;
+            let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
+            end.synchronize()?;
+            let timed_kernels = std::mem::take(&mut *self.timed_kernels.borrow_mut());
+            let kernels = timed_kernels
+                .iter()
+                .map(|kernel| {
+                    Ok(KernelTiming {
+                        name: kernel.name.clone(),
+                        gpu_seconds: f64::from(kernel.start.elapsed_time(&kernel.end)?) / 1000.0,
+                    })
+                })
+                .collect::<Result<Vec<_>, CudaError>>()?;
+            Ok(StepTiming {
+                host_enqueue_seconds,
+                gpu_seconds: f64::from(start.elapsed_time(&end)?) / 1000.0,
+                output_download_seconds: 0.0,
+                kernels,
+            })
+        })();
+        self.record_kernel_timing.set(false);
+        if let Err(error) = result {
+            self.timed_kernels.borrow_mut().clear();
+            for decode in batch {
+                self.slots[decode.request.slot_index()].pending_step = false;
+            }
+            return Err(error);
+        }
+        result
     }
 
     fn validate_batch(&self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
@@ -403,7 +532,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stage_position(position, &active)?;
             self.launch_position(position, &active)?;
         }
-        self.stream.synchronize()?;
         Ok(())
     }
 
@@ -933,11 +1061,23 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut with_hidden = Vec::with_capacity(arguments.len() + 2);
         with_hidden.extend(arguments.iter().cloned());
         with_hidden.extend([KernelArg::from(0u64), KernelArg::from(0u64)]);
-        self.stream.launch(
+        let start = if self.record_kernel_timing.get() {
+            Some(self.stream.record_event()?)
+        } else {
+            None
+        };
+        let end = self.stream.launch(
             &function,
             LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
             &with_hidden,
         )?;
+        if let Some(start) = start {
+            self.timed_kernels.borrow_mut().push(TimedKernel {
+                name: name.to_owned(),
+                start,
+                end,
+            });
+        }
         Ok(())
     }
 
@@ -1123,12 +1263,18 @@ impl<'ctx> StatePools<'ctx> {
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
         copies: &mut Vec<crate::cuda::Event<'ctx>>,
-    ) -> Result<(), ExecutorError> {
+    ) -> Result<(Duration, Duration), ExecutorError> {
+        let mut staged = Duration::ZERO;
+        let mut uploaded = Duration::ZERO;
         macro_rules! zero {
             ($type:ty, $target:ident, $len:expr) => {{
+                let started = Instant::now();
                 let mut host = ctx.allocate_pinned::<$type>($len)?;
                 host.as_mut_slice()?.fill(0 as $type);
+                staged += started.elapsed();
+                let started = Instant::now();
                 copies.push(stream.copy_from_host_async(&host, &self.$target)?);
+                uploaded += started.elapsed();
             }};
         }
         zero!(u16, zero_conv, CONV_DIM * 7);
@@ -1137,7 +1283,7 @@ impl<'ctx> StatePools<'ctx> {
         zero!(u16, zero_pending_block, MAX_TOKENS * HIDDEN_SIZE);
         zero!(u16, zero_pending_injection, MAX_TOKENS * HC_STREAMS);
         zero!(i64, zero_position, 1);
-        Ok(())
+        Ok((staged, uploaded))
     }
 
     fn zero_slot(&self, stream: &Stream<'ctx>, slot: usize) -> Result<(), ExecutorError> {
@@ -1419,10 +1565,13 @@ fn upload_tensor<'ctx>(
     bytes: &[u8],
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
     copies: &mut Vec<crate::cuda::Event<'ctx>>,
-) -> Result<(), ExecutorError> {
+) -> Result<(Duration, Duration), ExecutorError> {
     let elements = bytes.len() / descriptor.dtype.byte_width() as usize;
+    let mut staged = Duration::ZERO;
+    let mut uploaded = Duration::ZERO;
     macro_rules! upload {
         ($type:ty, $variant:ident, $convert:expr) => {{
+            let started = Instant::now();
             let mut host = ctx.allocate_pinned::<$type>(elements)?;
             for (target, source) in host
                 .as_mut_slice()?
@@ -1431,9 +1580,12 @@ fn upload_tensor<'ctx>(
             {
                 *target = $convert(source);
             }
+            staged += started.elapsed();
+            let started = Instant::now();
             let device = ctx.allocate::<$type>(elements)?;
             copies.push(stream.copy_from_host_async(&host, &device)?);
             tensors.insert(descriptor.name.clone(), TensorBuffer::$variant(device));
+            uploaded += started.elapsed();
         }};
     }
     match descriptor.dtype {
@@ -1452,7 +1604,7 @@ fn upload_tensor<'ctx>(
             u32::from_le_bytes(source.try_into().unwrap())
         )),
     }
-    Ok(())
+    Ok((staged, uploaded))
 }
 
 fn validate_layer0_package(package: &ValidatedPackage<'_>) -> Result<(), ExecutorError> {

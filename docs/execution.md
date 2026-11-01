@@ -80,11 +80,15 @@ cargo test --test layer0_gpu -- --ignored --nocapture
 or the equivalent CLI:
 
 ```sh
-cargo run --bin layer0-run -- \
+cargo run --release --bin layer0-run -- \
   --package /path/to/layer0.qep \
   --kernels /path/to/build/kernels/layer0 \
   --input ../.local/e1/layer0.inputs.npz \
-  --expected ../.local/e1/layer0.npz
+  --expected ../.local/e1/layer0.npz \
+  --bench 50 \
+  --timing-json ../.local/layer0-timing.json
 ```
 
 Both paths require compute capability 8.0 and compare every HC, pending, convolution, recurrent, position, and router result against E1 using the package tolerances. No numerical GPU result is claimed until this command passes in the approved window.
+
+The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step and each kernel. Host timing covers input staging and enqueue work, including the existing metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements. Package hash validation remains mandatory.

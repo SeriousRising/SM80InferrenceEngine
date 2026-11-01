@@ -470,3 +470,54 @@ fn variable_length_batches_keep_output_request_order() {
         .collect();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    let request = executor.acquire().unwrap();
+    let decode = decode(request, 1);
+    mock::clear_calls();
+
+    let (output, timing) = executor.step_timed(std::slice::from_ref(&decode)).unwrap();
+    assert_eq!(output.requests.len(), 1);
+    assert_eq!(timing.kernels.len(), 29);
+    assert!((timing.gpu_seconds - 0.00125).abs() < 1e-9);
+    assert!(
+        timing
+            .kernels
+            .iter()
+            .all(|kernel| (kernel.gpu_seconds - 0.00125).abs() < 1e-9)
+    );
+    let calls = mock::calls();
+    let launches: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, operation)| **operation == Operation::LaunchKernel)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(launches.len(), 29);
+    for launch in launches {
+        assert_eq!(calls[launch - 2], Operation::EventRecord);
+        assert_eq!(calls[launch - 1], Operation::EventCreate);
+        assert_eq!(calls[launch + 1], Operation::EventRecord);
+    }
+    let first_download = calls
+        .iter()
+        .position(|operation| *operation == Operation::CopyDeviceToHost)
+        .unwrap();
+    let whole_step_end = calls[..first_download]
+        .iter()
+        .rposition(|operation| *operation == Operation::EventRecord)
+        .unwrap();
+    assert_eq!(calls[whole_step_end + 1], Operation::EventSynchronize);
+
+    executor.commit(request, 0).unwrap();
+    mock::clear_calls();
+    let benchmark = executor.bench_step(&[decode]).unwrap();
+    assert_eq!(benchmark.kernels.len(), 29);
+    assert_eq!(benchmark.output_download_seconds, 0.0);
+    assert!(!mock::calls().contains(&Operation::CopyDeviceToHost));
+}
