@@ -1,4 +1,5 @@
 pub mod contract;
+pub mod execution_package;
 pub mod fake_worker;
 pub mod policy;
 pub mod runtime;
