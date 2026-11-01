@@ -63,6 +63,7 @@ class RequestOutput:
     positions: np.ndarray
     router_indices: np.ndarray
     router_weights: np.ndarray
+    router_logits: np.ndarray
 
     def final_state(self) -> RequestState:
         return RequestState(
@@ -339,7 +340,7 @@ class Layer0Reference:
         gate = _sigmoid(z) if c.output_gate_type == "sigmoid" else _silu(z)
         return _linear((core * gate).reshape(-1), self.tensors["out"]), next_history, state
 
-    def _moe(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _moe(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         c = self.config
         logits = _linear(x, self.tensors["router"])
         probabilities = np.exp(logits - np.max(logits))
@@ -358,11 +359,11 @@ class Layer0Reference:
         shared_hidden = _silu(_linear(x, self.tensors["shared_gate"])) * _linear(x, self.tensors["shared_up"])
         shared = _linear(shared_hidden, self.tensors["shared_down"])
         shared *= _sigmoid(_linear(x, self.tensors["shared_expert_gate"]))[0]
-        return routed + shared, indices, weights
+        return routed + shared, indices, weights, logits
 
     def token(
         self, streams: np.ndarray, state: RequestState
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         c = self.config
         streams = np.asarray(streams, dtype=np.float32).reshape(c.hc_count, c.hidden_size)
         combined = self._combine(streams, state.pending_block, state.pending_injection)
@@ -370,8 +371,8 @@ class Layer0Reference:
         attn_output, conv_history, recurrent = self._gdn(attn_input, state.conv_history, state.recurrent.copy())
         combined = self._combine(combined, attn_output, attn_injection)
         mlp_input, mlp_injection = self._mix("mlp", combined)
-        mlp_output, router_indices, router_weights = self._moe(mlp_input)
-        return combined, mlp_output, mlp_injection, conv_history, recurrent, router_indices, router_weights
+        mlp_output, router_indices, router_weights, router_logits = self._moe(mlp_input)
+        return combined, mlp_output, mlp_injection, conv_history, recurrent, router_indices, router_weights, router_logits
 
 
 def run_decode_step(
@@ -400,8 +401,8 @@ def run_decode_step(
         )
         for token in tokens:
             result = layer.token(token, current)
-            combined, block, injection, conv, recurrent, router_ids, router_weights = result
-            token_outputs.append((combined, block, injection, conv, recurrent, router_ids, router_weights))
+            combined, block, injection, conv, recurrent, router_ids, router_weights, router_logits = result
+            token_outputs.append((combined, block, injection, conv, recurrent, router_ids, router_weights, router_logits))
             current = RequestState(
                 conv,
                 recurrent,
@@ -419,6 +420,7 @@ def run_decode_step(
                 positions=np.arange(state.position + 1, state.position + tokens.shape[0] + 1, dtype=np.int64),
                 router_indices=np.stack([item[5] for item in token_outputs]),
                 router_weights=np.stack([item[6] for item in token_outputs]),
+                router_logits=np.stack([item[7] for item in token_outputs]),
             )
         )
     return outputs

@@ -2,6 +2,8 @@
 
 Status: deterministic Python exporter, Rust validator, and a std-only Rust/CUDA layer-0 executor verified against the mock driver; real-SM80 numerical execution remains unverified. The package boundary follows Flare's separation of Python preparation from Rust execution; it does not reuse Flare's SM120 kernels or package format. Version 2 replaces v1's Marlin-repacked expert tensors with the original ModelOpt NVFP4 layout and adds mandatory per-tensor provenance. This is a format revision rather than new v1 tags because the expert tensor shapes, dtypes, and scale semantics are incompatible with v1.
 
+Revision 2026-11-01-HC1: the executor is token-parallel within a step, HC pending block/injection are same-token cross-layer outputs rather than persistent request state, and native numerical acceptance uses the measured `vllm-envelope` below. The `sm80-exec/v2` manifest grammar and package version are unchanged. Existing `hc_pending_*` state records remain accepted for package compatibility but are not required or allocated as persistent executor state.
+
 ## Package design choice
 
 The choices below compare cold-weight loading from NVMe, not model execution. No load-time measurements have been taken on VM131.
@@ -112,9 +114,9 @@ The following `state` records are mandatory for `gdn_decode`. Shapes are per req
 | `gdn_conv` | BF16 `[10240,7]`, `dim-major` | Three committed convolution history columns plus four speculative columns. |
 | `gdn_recurrent` | f32 `[5,48,128,128]`, `head-value-key` | Initial state plus one recurrent state slot for each possible accepted-token count. |
 | `hc_streams` | BF16 `[5,4,2560]`, `row-major` | Token-major, four-stream HC input/output state. |
-| `hc_pending_block` | BF16 `[5,2560]`, `row-major` | Delayed MoE block output returned to the next layer. |
-| `hc_pending_injection` | BF16 `[5,4]`, `row-major` | Delayed injection logits paired with `hc_pending_block`. |
 | `position` | i64 `[1]`, `row-major` | Committed logical position used by request/state identity. |
+
+Layer-entry pending block/injection are absent for layer 0. Each token's pending MoE block and injection are step outputs consumed by layer 1 for that same token, not inputs to the next token or persistent request state. Recovered vLLM applies one pending tensor over the token dimension in `models/qwen4_exp/nvidia/model.py:308-331` and passes each layer's result to the next layer at `:535-543`; no token-serial HC carry exists. Pending output snapshots therefore live in bounded step-output scratch, alongside streams and router outputs.
 
 The executor also owns bounded metadata: request-to-state indices `[16] i32`, speculative state indices `[16,5] i32`, query starts `[17] i32`, accepted counts `[16] i32`, and token-to-request indices `[80] i32`. These are execution metadata rather than persistent model state, so they need no `state` record.
 
@@ -122,7 +124,9 @@ Later packages use the same state grammar. At maximum native context `L`, a QSA 
 
 ## Numerical and rollback gates
 
-Required tolerance records are `layer_output`, `gdn_recurrent`, `gdn_conv`, `hc_pending`, and `logits`. Values must be finite and nonnegative. For each element, with `r` the recovered-vLLM reference and `a` the native result, require `isfinite(a)` and `abs(a-r) <= atol + rtol*abs(r)`. NaN or infinity on either side fails.
+Required tolerance records are `layer_output`, `gdn_recurrent`, `gdn_conv`, `hc_pending`, and `logits`. Values must be finite and nonnegative. Two profiles are reported per output with absolute-error p50, p99, and max. NaN or infinity fails both profiles.
+
+The `fixed-tolerance` profile remains the elementwise gate for FP32-vs-FP32 reference comparisons, notably `layer0-compare` (Rust CPU reference vs NumPy). With `r` the reference and `a` the actual result, require `abs(a-r) <= atol + rtol*abs(r)` for every element.
 
 | Comparison | atol | rtol | Additional gate |
 | --- | ---: | ---: | --- |
@@ -132,7 +136,20 @@ Required tolerance records are `layer_output`, `gdn_recurrent`, `gdn_conv`, `hc_
 | `hc_pending` | 0.02 | 0.02 | Applies to pending block and injection. |
 | `logits` | 0.05 | 0.05 | Later reference-LM-head gate; top-1 must also match when the reference top-two gap exceeds 0.1. |
 
-Router selected expert sets must match exactly for each token; router weights use the BF16 `layer_output` tolerance. After a speculative rollback, restored committed conv/recurrent/HC state, position, and state-index metadata must be byte-identical to a run that never emitted rejected tokens. Numerical tolerance does not apply to rollback identity. These are initial acceptance thresholds, not measurements; loosening one requires captured failing evidence and a package-format revision note.
+The `vllm-envelope` profile is the native E1 acceptance gate. For each output, native-vs-reference p99 and max must each be at most 1.5 times the corresponding NumPy-reference-vs-vLLM statistic. Baselines below are the greatest per-output values across all requests and all nine steps in capture 2026-11-01, computed from `.local/captures/compare.json`; the capture table and failed-gate percentiles are in `docs/reference-layer0.md:106-153`. The runtime constants are `VLLM_ENVELOPE_2026_11_01` in `runtime/src/executor/compare.rs`.
+
+| Output | Capture p99 | Capture max | Native p99 limit | Native max limit |
+| --- | ---: | ---: | ---: | ---: |
+| streams | 0.00022489780560135955 | 0.00160256028175354 | 0.0003373467084020393 | 0.00240384042263031 |
+| pending block | 0.007121767690405254 | 0.04630017280578613 | 0.010682651535607881 | 0.0694502592086792 |
+| pending injection | 0.26145263671874985 | 0.27130889892578125 | 0.3921789550781248 | 0.4069633483886719 |
+| GDN convolution | 0.018169517517089846 | 0.0804290771484375 | 0.02725427627563477 | 0.12064361572265625 |
+| GDN recurrent | 0.00019275846891105139 | 0.028310775756835938 | 0.0002891377033665771 | 0.042466163635253906 |
+| router weights | 0.0026791304349899282 | 0.0031527280807495117 | 0.004018695652484893 | 0.004729092121124268 |
+
+For direct capture mode, native-vs-vLLM max error per output must be no greater than 1.5 times reference-vs-vLLM max error computed on the same captured inputs and initial states. If no reference is available, the capture-max column above supplies the denominator. Router selected expert sets must match exactly per token in both profiles, except when the reference logits have an exact tie between the tenth and eleventh values at the top-10 cutoff. Router weights are aligned by expert ID.
+
+After speculative rollback, restored committed convolution/recurrent state, position, and state-index metadata must be byte-identical to a run that never emitted rejected tokens. HC pending outputs are not rollback state. Numerical tolerance does not apply to rollback identity.
 
 ## Source pins
 

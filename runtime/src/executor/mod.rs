@@ -1,4 +1,6 @@
 mod abi;
+pub mod capture;
+pub mod compare;
 pub mod e1;
 mod grid;
 mod manifest;
@@ -134,9 +136,23 @@ impl Request {
 }
 
 #[derive(Clone, Debug)]
+pub struct PendingInput {
+    pub block_bf16: Vec<u16>,
+    pub injection_bf16: Vec<u16>,
+}
+
+#[derive(Clone, Debug)]
 pub struct DecodeRequest {
     pub request: Request,
     pub tokens_bf16: Vec<u16>,
+    pub entry_pending: Option<PendingInput>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InitialState {
+    pub conv_history_bf16: Vec<u16>,
+    pub recurrent_f32: Vec<f32>,
+    pub position: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,8 +183,6 @@ struct Slot {
     active: bool,
     pending_step: bool,
     recurrent_index: usize,
-    pending_index: usize,
-    has_pending: bool,
     position: i64,
 }
 
@@ -177,8 +191,6 @@ impl Slot {
         active: false,
         pending_step: false,
         recurrent_index: 0,
-        pending_index: 0,
-        has_pending: false,
         position: 0,
     };
 }
@@ -313,6 +325,50 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
+    pub fn initialize(
+        &mut self,
+        request: Request,
+        initial: &InitialState,
+    ) -> Result<(), ExecutorError> {
+        let index = self.validate_request(request)?;
+        if self.slots[index].pending_step {
+            return Err(ExecutorError::StepPending);
+        }
+        if initial.conv_history_bf16.len() != CONV_HISTORY_ELEMENTS
+            || initial.recurrent_f32.len() != RECURRENT_STATE_ELEMENTS
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "initial GDN state has the wrong shape".to_owned(),
+            ));
+        }
+        let mut conv = self.stream.allocate_pinned::<u16>(CONV_DIM * 7)?;
+        conv.as_mut_slice()?.fill(0);
+        for channel in 0..CONV_DIM {
+            conv.as_mut_slice()?[channel * 7..channel * 7 + 3]
+                .copy_from_slice(&initial.conv_history_bf16[channel * 3..(channel + 1) * 3]);
+        }
+        let mut recurrent = self
+            .stream
+            .allocate_pinned::<f32>(RECURRENT_STATE_ELEMENTS)?;
+        recurrent
+            .as_mut_slice()?
+            .copy_from_slice(&initial.recurrent_f32);
+        let mut position = self.stream.allocate_pinned::<i64>(1)?;
+        position.as_mut_slice()?[0] = initial.position;
+        self.stream
+            .copy_from_host_range(&conv, &self.states.conv, (index + 1) * CONV_DIM * 7)?;
+        self.stream.copy_from_host_range(
+            &recurrent,
+            &self.states.recurrent,
+            (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
+        )?;
+        self.stream
+            .copy_from_host_range(&position, &self.states.position, index)?;
+        self.slots[index].recurrent_index = 0;
+        self.slots[index].position = initial.position;
+        Ok(())
+    }
+
     pub fn release(&mut self, request: Request) -> Result<(), ExecutorError> {
         let index = request.slot_index();
         if !self.slots[index].active
@@ -383,92 +439,77 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "request {index} must contain 1..=5 complete HC tokens"
                 )));
             }
+            if decode.entry_pending.as_ref().is_some_and(|pending| {
+                pending.block_bf16.len() != HIDDEN_SIZE
+                    || pending.injection_bf16.len() != HC_STREAMS
+            }) {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "request {index} has an invalid entry pending block/injection"
+                )));
+            }
         }
         Ok(())
     }
 
     fn step_inner(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
-        self.stage_inputs(batch)?;
-        let positions = batch
-            .iter()
-            .map(|decode| decode.tokens_bf16.len() / HC_WIDTH)
-            .max()
-            .expect("nonempty batch");
-        for position in 0..positions {
-            let active: Vec<_> = batch
-                .iter()
-                .enumerate()
-                .filter(|(_, decode)| decode.tokens_bf16.len() / HC_WIDTH > position)
-                .collect();
-            self.stage_position(position, &active)?;
-            self.launch_position(position, &active)?;
-        }
+        let tokens = self.stage_inputs(batch)?;
+        self.launch_step(tokens, batch.len() as u32, batch)?;
         self.stream.synchronize()?;
         Ok(())
     }
 
-    fn stage_inputs(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
+    fn stage_inputs(&mut self, batch: &[DecodeRequest]) -> Result<u32, ExecutorError> {
         self.staging.inputs.as_mut_slice()?.fill(0);
-        for position in 0..MAX_TOKENS {
-            let mut compact = 0;
-            for decode in batch {
-                let token_count = decode.tokens_bf16.len() / HC_WIDTH;
-                if position < token_count {
-                    let source =
-                        &decode.tokens_bf16[position * HC_WIDTH..(position + 1) * HC_WIDTH];
-                    let destination = (position * MAX_REQUESTS + compact) * HC_WIDTH;
-                    self.staging.inputs.as_mut_slice()?[destination..destination + HC_WIDTH]
-                        .copy_from_slice(source);
-                    compact += 1;
-                }
-            }
-        }
-        self.stream
-            .copy_from_host(&self.staging.inputs, &self.scratch.inputs)?;
-        Ok(())
-    }
-
-    fn stage_position(
-        &mut self,
-        position: usize,
-        active: &[(usize, &DecodeRequest)],
-    ) -> Result<(), ExecutorError> {
-        let batch_size = active.len();
-        for (compact, (_, decode)) in active.iter().enumerate() {
+        self.staging.pending_block.as_mut_slice()?.fill(0);
+        self.staging.pending_injection.as_mut_slice()?.fill(0);
+        self.staging.has_pending.as_mut_slice()?.fill(0);
+        let mut compact = 0;
+        for (request_index, decode) in batch.iter().enumerate() {
             let slot_index = decode.request.slot_index();
             let slot = self.slots[slot_index];
-            self.scratch.output_compact[slot_index][position] = compact;
-            self.scratch.output_tokens[slot_index] = position + 1;
-            self.staging.conv_indices.as_mut_slice()?[compact] = slot_index as i32 + 1;
-            self.staging.causal_conv_indices.as_mut_slice()?[compact * MAX_TOKENS] =
+            let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+            self.staging.query_starts.as_mut_slice()?[request_index] = compact as i32;
+            self.scratch.output_tokens[slot_index] = token_count;
+            self.staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
+            self.staging.causal_conv_indices.as_mut_slice()?[request_index * MAX_TOKENS] =
                 slot_index as i32 + 1;
-            self.staging.token_request.as_mut_slice()?[compact] = compact as i32;
-            self.staging.query_starts.as_mut_slice()?[compact] = compact as i32;
+            self.staging.conv_accepted.as_mut_slice()?[request_index] = 1;
+            self.staging.recurrent_accepted.as_mut_slice()?[request_index] =
+                slot.recurrent_index as i32 + 1;
             for logical in 0..MAX_TOKENS {
-                self.staging.recurrent_indices.as_mut_slice()?[compact * MAX_TOKENS + logical] =
+                self.staging.recurrent_indices.as_mut_slice()?
+                    [request_index * MAX_TOKENS + logical] =
                     (1 + slot_index * MAX_TOKENS + logical) as i32;
             }
-            self.staging.conv_accepted.as_mut_slice()?[compact] = 1;
-            self.staging.recurrent_accepted.as_mut_slice()?[compact] = if position == 0 {
-                slot.recurrent_index as i32 + 1
-            } else {
-                0
-            };
-            self.staging.has_pending.as_mut_slice()?[compact] =
-                i32::from(position > 0 || slot.has_pending);
-            if position == 0 {
-                self.states.copy_pending_to_scratch(
-                    &self.stream,
-                    slot_index,
-                    slot.pending_index,
-                    compact,
-                    &self.scratch,
-                )?;
+            for token in 0..token_count {
+                let source = &decode.tokens_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH];
+                self.staging.inputs.as_mut_slice()?[compact * HC_WIDTH..(compact + 1) * HC_WIDTH]
+                    .copy_from_slice(source);
+                self.staging.token_request.as_mut_slice()?[compact] = request_index as i32;
+                self.scratch.output_compact[slot_index][token] = compact;
+                if let Some(pending) = &decode.entry_pending {
+                    self.staging.pending_block.as_mut_slice()?
+                        [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
+                        .copy_from_slice(&pending.block_bf16);
+                    self.staging.pending_injection.as_mut_slice()?
+                        [compact * HC_STREAMS..(compact + 1) * HC_STREAMS]
+                        .copy_from_slice(&pending.injection_bf16);
+                    self.staging.has_pending.as_mut_slice()?[compact] = 1;
+                }
+                compact += 1;
             }
         }
-        self.staging.query_starts.as_mut_slice()?[batch_size] = batch_size as i32;
+        self.staging.query_starts.as_mut_slice()?[batch.len()] = compact as i32;
         self.staging.ones.as_mut_slice()?.fill(1);
         let copies = vec![
+            self.stream
+                .copy_from_host_async(&self.staging.inputs, &self.scratch.inputs)?,
+            self.stream
+                .copy_from_host_async(&self.staging.pending_block, &self.scratch.pending_block)?,
+            self.stream.copy_from_host_async(
+                &self.staging.pending_injection,
+                &self.scratch.pending_injection,
+            )?,
             self.stream
                 .copy_from_host_async(&self.staging.conv_indices, &self.scratch.conv_indices)?,
             self.stream.copy_from_host_async(
@@ -495,42 +536,38 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .copy_from_host_async(&self.staging.ones, &self.scratch.ones)?,
         ];
         copies.last().expect("metadata copies").synchronize()?;
-        Ok(())
+        Ok(compact as u32)
     }
 
-    fn launch_position(
+    fn launch_step(
         &self,
-        position: usize,
-        active: &[(usize, &DecodeRequest)],
+        tokens: u32,
+        batch: u32,
+        requests: &[DecodeRequest],
     ) -> Result<(), ExecutorError> {
-        let batch = active.len() as u32;
-        let input_offset = position * MAX_REQUESTS * HC_WIDTH;
-        let input = self.scratch.inputs.as_arg_at(input_offset)?;
-        let pending_block = self.scratch.pending_block.as_arg();
-        let pending_injection = self.scratch.pending_injection.as_arg();
         self.launch(
             "hc_combine",
-            batch,
+            tokens,
             batch,
             1,
             &[
-                input,
-                pending_block,
-                pending_injection,
+                self.scratch.inputs.as_arg(),
+                self.scratch.pending_block.as_arg(),
+                self.scratch.pending_injection.as_arg(),
                 self.scratch.has_pending.as_arg(),
                 self.scratch.streams_a.as_arg(),
             ],
         )?;
         self.launch_mix(
             "attn",
-            batch,
+            tokens,
             &self.scratch.streams_a,
             &self.scratch.attn_input,
         )?;
-        self.launch_gdn(position, batch, &self.scratch.attn_input)?;
+        self.launch_gdn(tokens, batch, &self.scratch.attn_input)?;
         self.launch(
             "hc_combine",
-            batch,
+            tokens,
             batch,
             1,
             &[
@@ -543,15 +580,23 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?;
         self.launch_mix(
             "mlp",
-            batch,
+            tokens,
             &self.scratch.streams_b,
             &self.scratch.mlp_input,
         )?;
-        self.launch_moe(batch, &self.scratch.mlp_input)?;
-        for (compact, (_, decode)) in active.iter().enumerate() {
+        self.launch_moe(tokens, &self.scratch.mlp_input)?;
+        for decode in requests {
             let slot = decode.request.slot_index();
-            self.states
-                .save_snapshot(&self.stream, &self.scratch, slot, position, compact)?;
+            for token in 0..decode.tokens_bf16.len() / HC_WIDTH {
+                let compact = self.scratch.output_compact[slot][token];
+                self.scratch.save_snapshot(
+                    &self.stream,
+                    &self.states.conv_snapshots,
+                    slot,
+                    token,
+                    compact,
+                )?;
+            }
         }
         Ok(())
     }
@@ -631,7 +676,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn launch_gdn(
         &self,
-        position: usize,
+        tokens: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
@@ -641,14 +686,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 input,
                 "layers.0.linear_attn.in_proj_qkvz.weight",
                 &self.scratch.qkvz,
-                batch,
+                tokens,
                 QKVZ_WIDTH as u32,
                 2560,
             )?;
         } else {
             self.launch(
                 "w8a16_gemm",
-                batch,
+                tokens,
                 batch,
                 QKVZ_WIDTH as u32,
                 &[
@@ -658,7 +703,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale")?
                         .as_arg(),
                     self.scratch.qkvz.as_arg(),
-                    (batch as i32).into(),
+                    (tokens as i32).into(),
                     (QKVZ_WIDTH as i32).into(),
                     2560_i32.into(),
                 ],
@@ -668,11 +713,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             input,
             "layers.0.linear_attn.in_proj_ba.weight",
             &self.scratch.ba,
-            batch,
+            tokens,
             96,
             2560,
         )?;
-        for token in 0..batch as usize {
+        for token in 0..tokens as usize {
             self.stream.copy_device_range(
                 &self.scratch.ba,
                 token * 96 + 48,
@@ -690,7 +735,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.launch(
             "gdn_conv_history",
-            batch,
+            tokens,
             batch,
             1,
             &[
@@ -704,7 +749,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?;
         self.launch(
             "causal_conv1d_update",
-            batch,
+            tokens,
             batch,
             1,
             &[
@@ -726,7 +771,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?;
         self.launch(
             "gdn_unpack_qkv",
-            batch,
+            tokens,
             batch,
             1,
             &[
@@ -738,7 +783,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?;
         self.launch(
             "fused_sigmoid_gating_delta_rule_update",
-            batch,
+            tokens,
             batch,
             1,
             &[
@@ -755,16 +800,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.states.recurrent.as_arg(),
                 self.states.recurrent.as_arg(),
                 self.scratch.query_starts.as_arg(),
-                self.scratch.recurrent_indices.as_arg_at(position)?,
+                self.scratch.recurrent_indices.as_arg(),
                 self.scratch.recurrent_accepted.as_arg(),
                 Q_SCALE.into(),
                 (batch as i64).into(),
-                (batch as i64).into(),
+                (tokens as i64).into(),
             ],
         )?;
         self.launch(
             "gdn_gated_rms_norm",
-            batch,
+            tokens,
             batch,
             1,
             &[
@@ -779,7 +824,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             &self.scratch.gated,
             "layers.0.linear_attn.out_proj.weight",
             &self.scratch.gdn_output,
-            batch,
+            tokens,
             2560,
             6144,
         )?;
@@ -958,19 +1003,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 snapshots.push(StateSnapshot {
                     streams_bf16: read_range(
                         &self.stream,
-                        &self.states.hc_streams,
+                        &self.scratch.output_streams,
                         (slot_index * MAX_TOKENS + token) * HC_WIDTH,
                         HC_WIDTH,
                     )?,
                     pending_block_bf16: read_range(
                         &self.stream,
-                        &self.states.pending_block,
+                        &self.scratch.output_pending_block,
                         (slot_index * MAX_TOKENS + token) * HIDDEN_SIZE,
                         HIDDEN_SIZE,
                     )?,
                     pending_injection_bf16: read_range(
                         &self.stream,
-                        &self.states.pending_injection,
+                        &self.scratch.output_pending_injection,
                         (slot_index * MAX_TOKENS + token) * HC_STREAMS,
                         HC_STREAMS,
                     )?,
@@ -996,13 +1041,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 router_indices.extend(read_range(
                     &self.stream,
                     &self.scratch.router_ids_history,
-                    (token * MAX_REQUESTS + compact) * 10,
+                    compact * 10,
                     10,
                 )?);
                 router_weights.extend(read_range(
                     &self.stream,
                     &self.scratch.router_weights_history,
-                    (token * MAX_REQUESTS + compact) * 10,
+                    compact * 10,
                     10,
                 )?);
             }
@@ -1030,8 +1075,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.states.restore_conv(&self.stream, index, accepted)?;
         let slot = &mut self.slots[index];
         slot.recurrent_index = accepted;
-        slot.pending_index = accepted;
-        slot.has_pending = true;
         slot.position += accepted as i64 + 1;
         slot.pending_step = false;
         for (target, slot) in self
@@ -1086,16 +1129,10 @@ impl<'ctx> TensorBuffer<'ctx> {
 struct StatePools<'ctx> {
     conv: DeviceBuffer<'ctx, u16>,
     recurrent: DeviceBuffer<'ctx, f32>,
-    hc_streams: DeviceBuffer<'ctx, u16>,
-    pending_block: DeviceBuffer<'ctx, u16>,
-    pending_injection: DeviceBuffer<'ctx, u16>,
     position: DeviceBuffer<'ctx, i64>,
     conv_snapshots: DeviceBuffer<'ctx, u16>,
     zero_conv: DeviceBuffer<'ctx, u16>,
     zero_recurrent: DeviceBuffer<'ctx, f32>,
-    zero_hc_streams: DeviceBuffer<'ctx, u16>,
-    zero_pending_block: DeviceBuffer<'ctx, u16>,
-    zero_pending_injection: DeviceBuffer<'ctx, u16>,
     zero_position: DeviceBuffer<'ctx, i64>,
 }
 
@@ -1104,16 +1141,10 @@ impl<'ctx> StatePools<'ctx> {
         Ok(Self {
             conv: ctx.allocate((MAX_REQUESTS + 1) * CONV_DIM * 7)?,
             recurrent: ctx.allocate((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS)?,
-            hc_streams: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * HC_WIDTH)?,
-            pending_block: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * HIDDEN_SIZE)?,
-            pending_injection: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * HC_STREAMS)?,
             position: ctx.allocate(MAX_REQUESTS)?,
             conv_snapshots: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS)?,
             zero_conv: ctx.allocate(CONV_DIM * 7)?,
             zero_recurrent: ctx.allocate(MAX_TOKENS * RECURRENT_STATE_ELEMENTS)?,
-            zero_hc_streams: ctx.allocate(MAX_TOKENS * HC_WIDTH)?,
-            zero_pending_block: ctx.allocate(MAX_TOKENS * HIDDEN_SIZE)?,
-            zero_pending_injection: ctx.allocate(MAX_TOKENS * HC_STREAMS)?,
             zero_position: ctx.allocate(1)?,
         })
     }
@@ -1133,9 +1164,6 @@ impl<'ctx> StatePools<'ctx> {
         }
         zero!(u16, zero_conv, CONV_DIM * 7);
         zero!(f32, zero_recurrent, MAX_TOKENS * RECURRENT_STATE_ELEMENTS);
-        zero!(u16, zero_hc_streams, MAX_TOKENS * HC_WIDTH);
-        zero!(u16, zero_pending_block, MAX_TOKENS * HIDDEN_SIZE);
-        zero!(u16, zero_pending_injection, MAX_TOKENS * HC_STREAMS);
         zero!(i64, zero_position, 1);
         Ok(())
     }
@@ -1156,107 +1184,9 @@ impl<'ctx> StatePools<'ctx> {
                 (1 + slot * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
                 MAX_TOKENS * RECURRENT_STATE_ELEMENTS,
             )?,
-            stream.copy_device_range(
-                &self.zero_hc_streams,
-                0,
-                &self.hc_streams,
-                slot * MAX_TOKENS * HC_WIDTH,
-                MAX_TOKENS * HC_WIDTH,
-            )?,
-            stream.copy_device_range(
-                &self.zero_pending_block,
-                0,
-                &self.pending_block,
-                slot * MAX_TOKENS * HIDDEN_SIZE,
-                MAX_TOKENS * HIDDEN_SIZE,
-            )?,
-            stream.copy_device_range(
-                &self.zero_pending_injection,
-                0,
-                &self.pending_injection,
-                slot * MAX_TOKENS * HC_STREAMS,
-                MAX_TOKENS * HC_STREAMS,
-            )?,
             stream.copy_device_range(&self.zero_position, 0, &self.position, slot, 1)?,
         ];
         copies.last().expect("state copies").synchronize()?;
-        Ok(())
-    }
-
-    fn copy_pending_to_scratch(
-        &self,
-        stream: &Stream<'ctx>,
-        slot: usize,
-        pending: usize,
-        compact: usize,
-        scratch: &Scratch<'ctx>,
-    ) -> Result<(), ExecutorError> {
-        stream.copy_device_range(
-            &self.pending_block,
-            (slot * MAX_TOKENS + pending) * HIDDEN_SIZE,
-            &scratch.pending_block,
-            compact * HIDDEN_SIZE,
-            HIDDEN_SIZE,
-        )?;
-        stream.copy_device_range(
-            &self.pending_injection,
-            (slot * MAX_TOKENS + pending) * HC_STREAMS,
-            &scratch.pending_injection,
-            compact * HC_STREAMS,
-            HC_STREAMS,
-        )?;
-        Ok(())
-    }
-
-    fn save_snapshot(
-        &self,
-        stream: &Stream<'ctx>,
-        scratch: &Scratch<'ctx>,
-        slot: usize,
-        token: usize,
-        compact: usize,
-    ) -> Result<(), ExecutorError> {
-        for (source, target, width) in [
-            (&scratch.streams_b, &self.hc_streams, HC_WIDTH),
-            (&scratch.pending_block, &self.pending_block, HIDDEN_SIZE),
-            (
-                &scratch.pending_injection,
-                &self.pending_injection,
-                HC_STREAMS,
-            ),
-        ] {
-            stream.copy_device_range(
-                source,
-                compact * width,
-                target,
-                (slot * MAX_TOKENS + token) * width,
-                width,
-            )?;
-        }
-        stream.copy_device_strided(
-            &self.conv,
-            (slot + 1) * CONV_DIM * 7,
-            7,
-            &self.conv_snapshots,
-            (slot * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
-            3,
-            3,
-            CONV_DIM,
-        )?;
-        stream.copy_device_range(
-            &scratch.router_ids,
-            compact * 10,
-            &scratch.router_ids_history,
-            (token * MAX_REQUESTS + compact) * 10,
-            10,
-        )?;
-        stream.copy_device_range(
-            &scratch.router_weights,
-            compact * 10,
-            &scratch.router_weights_history,
-            (token * MAX_REQUESTS + compact) * 10,
-            10,
-        )?;
         Ok(())
     }
 
@@ -1324,64 +1254,122 @@ struct Scratch<'ctx> {
     ones: DeviceBuffer<'ctx, i32>,
     router_ids_history: DeviceBuffer<'ctx, i32>,
     router_weights_history: DeviceBuffer<'ctx, f32>,
+    output_streams: DeviceBuffer<'ctx, u16>,
+    output_pending_block: DeviceBuffer<'ctx, u16>,
+    output_pending_injection: DeviceBuffer<'ctx, u16>,
     output_compact: [[usize; MAX_TOKENS]; MAX_REQUESTS],
     output_tokens: [usize; MAX_REQUESTS],
 }
 
 impl<'ctx> Scratch<'ctx> {
     fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
         Ok(Self {
-            inputs: ctx.allocate(MAX_TOKENS * MAX_REQUESTS * HC_WIDTH)?,
-            streams_a: ctx.allocate(MAX_REQUESTS * HC_WIDTH)?,
-            streams_b: ctx.allocate(MAX_REQUESTS * HC_WIDTH)?,
-            normed: ctx.allocate(MAX_REQUESTS * HC_WIDTH)?,
-            down_projection: ctx.allocate(MAX_REQUESTS * 336)?,
-            lowrank: ctx.allocate(MAX_REQUESTS * 320)?,
-            gates: ctx.allocate(MAX_REQUESTS * HC_WIDTH)?,
-            pending_block: ctx.allocate(MAX_REQUESTS * HIDDEN_SIZE)?,
-            pending_injection: ctx.allocate(MAX_REQUESTS * HC_STREAMS)?,
-            attn_input: ctx.allocate(MAX_REQUESTS * HIDDEN_SIZE)?,
-            mlp_input: ctx.allocate(MAX_REQUESTS * HIDDEN_SIZE)?,
-            qkvz: ctx.allocate(MAX_REQUESTS * QKVZ_WIDTH)?,
-            ba: ctx.allocate(MAX_REQUESTS * 96)?,
-            a: ctx.allocate(MAX_REQUESTS * 48)?,
-            b: ctx.allocate(MAX_REQUESTS * 48)?,
-            conv_history: ctx.allocate(MAX_REQUESTS * CONV_HISTORY_ELEMENTS)?,
-            conv_output: ctx.allocate(MAX_REQUESTS * CONV_DIM)?,
-            q: ctx.allocate(MAX_REQUESTS * 2048)?,
-            k: ctx.allocate(MAX_REQUESTS * 2048)?,
-            v: ctx.allocate(MAX_REQUESTS * 6144)?,
-            core: ctx.allocate(MAX_REQUESTS * 6144)?,
-            gated: ctx.allocate(MAX_REQUESTS * 6144)?,
-            gdn_output: ctx.allocate(MAX_REQUESTS * HIDDEN_SIZE)?,
-            router_logits: ctx.allocate(MAX_REQUESTS * 512)?,
-            router_ids: ctx.allocate(MAX_REQUESTS * 10)?,
-            router_weights: ctx.allocate(MAX_REQUESTS * 10)?,
-            expert_act: ctx.allocate(MAX_REQUESTS * 10 * 640)?,
-            expert_partial: ctx.allocate(MAX_REQUESTS * 10 * HIDDEN_SIZE)?,
-            shared_gate_up: ctx.allocate(MAX_REQUESTS * 1280)?,
-            shared_hidden: ctx.allocate(MAX_REQUESTS * 640)?,
-            shared_output: ctx.allocate(MAX_REQUESTS * HIDDEN_SIZE)?,
-            shared_gate: ctx.allocate(MAX_REQUESTS)?,
+            inputs: ctx.allocate(flat * HC_WIDTH)?,
+            streams_a: ctx.allocate(flat * HC_WIDTH)?,
+            streams_b: ctx.allocate(flat * HC_WIDTH)?,
+            normed: ctx.allocate(flat * HC_WIDTH)?,
+            down_projection: ctx.allocate(flat * 336)?,
+            lowrank: ctx.allocate(flat * 320)?,
+            gates: ctx.allocate(flat * HC_WIDTH)?,
+            pending_block: ctx.allocate(flat * HIDDEN_SIZE)?,
+            pending_injection: ctx.allocate(flat * HC_STREAMS)?,
+            attn_input: ctx.allocate(flat * HIDDEN_SIZE)?,
+            mlp_input: ctx.allocate(flat * HIDDEN_SIZE)?,
+            qkvz: ctx.allocate(flat * QKVZ_WIDTH)?,
+            ba: ctx.allocate(flat * 96)?,
+            a: ctx.allocate(flat * 48)?,
+            b: ctx.allocate(flat * 48)?,
+            conv_history: ctx.allocate(flat * CONV_HISTORY_ELEMENTS)?,
+            conv_output: ctx.allocate(flat * CONV_DIM)?,
+            q: ctx.allocate(flat * 2048)?,
+            k: ctx.allocate(flat * 2048)?,
+            v: ctx.allocate(flat * 6144)?,
+            core: ctx.allocate(flat * 6144)?,
+            gated: ctx.allocate(flat * 6144)?,
+            gdn_output: ctx.allocate(flat * HIDDEN_SIZE)?,
+            router_logits: ctx.allocate(flat * 512)?,
+            router_ids: ctx.allocate(flat * 10)?,
+            router_weights: ctx.allocate(flat * 10)?,
+            expert_act: ctx.allocate(flat * 10 * 640)?,
+            expert_partial: ctx.allocate(flat * 10 * HIDDEN_SIZE)?,
+            shared_gate_up: ctx.allocate(flat * 1280)?,
+            shared_hidden: ctx.allocate(flat * 640)?,
+            shared_output: ctx.allocate(flat * HIDDEN_SIZE)?,
+            shared_gate: ctx.allocate(flat)?,
             conv_indices: ctx.allocate(MAX_REQUESTS)?,
             causal_conv_indices: ctx.allocate(MAX_REQUESTS * MAX_TOKENS)?,
             recurrent_indices: ctx.allocate(MAX_REQUESTS * MAX_TOKENS)?,
-            token_request: ctx.allocate(MAX_REQUESTS)?,
+            token_request: ctx.allocate(flat)?,
             query_starts: ctx.allocate(MAX_REQUESTS + 1)?,
             conv_accepted: ctx.allocate(MAX_REQUESTS)?,
             recurrent_accepted: ctx.allocate(MAX_REQUESTS)?,
-            has_pending: ctx.allocate(MAX_REQUESTS)?,
-            ones: ctx.allocate(MAX_REQUESTS)?,
-            router_ids_history: ctx.allocate(MAX_TOKENS * MAX_REQUESTS * 10)?,
-            router_weights_history: ctx.allocate(MAX_TOKENS * MAX_REQUESTS * 10)?,
+            has_pending: ctx.allocate(flat)?,
+            ones: ctx.allocate(flat)?,
+            router_ids_history: ctx.allocate(flat * 10)?,
+            router_weights_history: ctx.allocate(flat * 10)?,
+            output_streams: ctx.allocate(flat * HC_WIDTH)?,
+            output_pending_block: ctx.allocate(flat * HIDDEN_SIZE)?,
+            output_pending_injection: ctx.allocate(flat * HC_STREAMS)?,
             output_compact: [[0; MAX_TOKENS]; MAX_REQUESTS],
             output_tokens: [0; MAX_REQUESTS],
         })
+    }
+
+    fn save_snapshot(
+        &self,
+        stream: &Stream<'ctx>,
+        conv_snapshots: &DeviceBuffer<'ctx, u16>,
+        slot: usize,
+        token: usize,
+        compact: usize,
+    ) -> Result<(), ExecutorError> {
+        for (source, target, width) in [
+            (&self.streams_b, &self.output_streams, HC_WIDTH),
+            (&self.pending_block, &self.output_pending_block, HIDDEN_SIZE),
+            (
+                &self.pending_injection,
+                &self.output_pending_injection,
+                HC_STREAMS,
+            ),
+        ] {
+            stream.copy_device_range(
+                source,
+                compact * width,
+                target,
+                (slot * MAX_TOKENS + token) * width,
+                width,
+            )?;
+        }
+        stream.copy_device_range(
+            &self.conv_history,
+            compact * CONV_HISTORY_ELEMENTS,
+            conv_snapshots,
+            (slot * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
+            CONV_HISTORY_ELEMENTS,
+        )?;
+        stream.copy_device_range(
+            &self.router_ids,
+            compact * 10,
+            &self.router_ids_history,
+            compact * 10,
+            10,
+        )?;
+        stream.copy_device_range(
+            &self.router_weights,
+            compact * 10,
+            &self.router_weights_history,
+            compact * 10,
+            10,
+        )?;
+        Ok(())
     }
 }
 
 struct Staging<'ctx> {
     inputs: PinnedBuffer<'ctx, u16>,
+    pending_block: PinnedBuffer<'ctx, u16>,
+    pending_injection: PinnedBuffer<'ctx, u16>,
     conv_indices: PinnedBuffer<'ctx, i32>,
     causal_conv_indices: PinnedBuffer<'ctx, i32>,
     recurrent_indices: PinnedBuffer<'ctx, i32>,
@@ -1396,17 +1384,20 @@ struct Staging<'ctx> {
 
 impl<'ctx> Staging<'ctx> {
     fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
         Ok(Self {
-            inputs: ctx.allocate_pinned(MAX_TOKENS * MAX_REQUESTS * HC_WIDTH)?,
+            inputs: ctx.allocate_pinned(flat * HC_WIDTH)?,
+            pending_block: ctx.allocate_pinned(flat * HIDDEN_SIZE)?,
+            pending_injection: ctx.allocate_pinned(flat * HC_STREAMS)?,
             conv_indices: ctx.allocate_pinned(MAX_REQUESTS)?,
             causal_conv_indices: ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?,
             recurrent_indices: ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?,
-            token_request: ctx.allocate_pinned(MAX_REQUESTS)?,
+            token_request: ctx.allocate_pinned(flat)?,
             query_starts: ctx.allocate_pinned(MAX_REQUESTS + 1)?,
             conv_accepted: ctx.allocate_pinned(MAX_REQUESTS)?,
             recurrent_accepted: ctx.allocate_pinned(MAX_REQUESTS)?,
-            has_pending: ctx.allocate_pinned(MAX_REQUESTS)?,
-            ones: ctx.allocate_pinned(MAX_REQUESTS)?,
+            has_pending: ctx.allocate_pinned(flat)?,
+            ones: ctx.allocate_pinned(flat)?,
             position: ctx.allocate_pinned(MAX_REQUESTS)?,
         })
     }
@@ -1707,18 +1698,6 @@ const STATE_SPECS: &[StateSpec] = &[
         name: "hc_streams",
         dtype: DType::Bf16,
         shape: &[5, 4, 2560],
-        layout: Layout::RowMajor,
-    },
-    StateSpec {
-        name: "hc_pending_block",
-        dtype: DType::Bf16,
-        shape: &[5, 2560],
-        layout: Layout::RowMajor,
-    },
-    StateSpec {
-        name: "hc_pending_injection",
-        dtype: DType::Bf16,
-        shape: &[5, 4],
         layout: Layout::RowMajor,
     },
     StateSpec {

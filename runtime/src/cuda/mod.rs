@@ -783,6 +783,47 @@ impl<'ctx> Stream<'ctx> {
         self.copy(source, destination, true)
     }
 
+    pub fn copy_from_host_range<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, T>,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+    ) -> Result<()> {
+        let destination_end = destination_offset.checked_add(source.len);
+        if destination_end.is_none_or(|end| end > destination.len) {
+            return Err(CudaError::InvalidLength {
+                what: "device destination range",
+                expected: destination.len,
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
+        if source.allocation.in_flight.get() {
+            return Err(CudaError::HostInFlight);
+        }
+        let event = self.inner.event()?;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
+            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        self.inner.context.driver.copy_host_to_device(
+            destination_pointer,
+            source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+            source.byte_len(),
+            self.inner.handle.get(),
+        )?;
+        source.allocation.in_flight.set(true);
+        self.inner.finish_submission(
+            &event,
+            vec![
+                Resource::Device(Rc::clone(&destination.allocation)),
+                Resource::Host(Rc::clone(&source.allocation)),
+            ],
+        )?;
+        event.synchronize()
+    }
+
     pub fn copy_to_host<T: Element>(
         &self,
         source: &DeviceBuffer<'ctx, T>,
