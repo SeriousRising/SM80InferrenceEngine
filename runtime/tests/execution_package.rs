@@ -40,10 +40,10 @@ fn well_formed_fixture_exposes_checked_tensor_bytes() {
 
 #[test]
 fn rejects_unknown_version() {
-    let bytes = replace_once(FIXTURE.to_vec(), b"sm80-exec/v1", b"sm80-exec/v2");
+    let bytes = replace_once(FIXTURE.to_vec(), b"sm80-exec/v2", b"sm80-exec/v1");
     assert_eq!(
         ExecutionPackage::parse(&bytes).err().unwrap(),
-        PackageError::UnknownVersion("sm80-exec/v2".to_owned())
+        PackageError::UnknownVersion("sm80-exec/v1".to_owned())
     );
 }
 
@@ -115,7 +115,7 @@ fn rejects_dtype_derived_byte_length_mismatch() {
 
 #[test]
 fn rejects_declared_byte_length_mismatch() {
-    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 2048 8 ", b"row-major 2048 9 ");
+    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 1280 8 ", b"row-major 1280 9 ");
     assert_eq!(
         validate(&bytes).err().unwrap(),
         PackageError::ByteLengthMismatch {
@@ -128,19 +128,19 @@ fn rejects_declared_byte_length_mismatch() {
 
 #[test]
 fn rejects_misaligned_offsets() {
-    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 2304 8 ", b"row-major 2305 8 ");
+    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 1536 8 ", b"row-major 1537 8 ");
     assert_eq!(
         validate(&bytes).err().unwrap(),
         PackageError::MisalignedOffset {
             tensor: "tiny.scale".to_owned(),
-            offset: 2305,
+            offset: 1537,
         }
     );
 }
 
 #[test]
 fn rejects_overlapping_offsets() {
-    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 2304 8 ", b"row-major 2048 8 ");
+    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 1536 8 ", b"row-major 1280 8 ");
     assert_eq!(
         validate(&bytes).err().unwrap(),
         PackageError::OverlappingTensors {
@@ -153,7 +153,7 @@ fn rejects_overlapping_offsets() {
 #[test]
 fn rejects_hash_mismatch() {
     let mut bytes = FIXTURE.to_vec();
-    bytes[2048] ^= 1;
+    bytes[1280] ^= 1;
     assert_eq!(
         validate(&bytes).err().unwrap(),
         PackageError::HashMismatch("tiny.weight".to_owned())
@@ -162,12 +162,12 @@ fn rejects_hash_mismatch() {
 
 #[test]
 fn rejects_file_size_mismatch() {
-    let bytes = replace_once(FIXTURE.to_vec(), b"file_bytes 2312", b"file_bytes 2313");
+    let bytes = replace_once(FIXTURE.to_vec(), b"file_bytes 1544", b"file_bytes 1545");
     assert_eq!(
         validate(&bytes).err().unwrap(),
         PackageError::FileSizeMismatch {
-            declared: 2313,
-            actual: 2312,
+            declared: 1545,
+            actual: 1544,
         }
     );
 }
@@ -196,5 +196,49 @@ fn rejects_missing_required_tolerance() {
     assert_eq!(
         validate(&bytes).err().unwrap(),
         PackageError::MissingTolerance("logits".to_owned())
+    );
+}
+
+#[test]
+fn rejects_missing_provenance() {
+    let record = b"provenance tiny.weight copy synthetic.tiny.weight\n";
+    let mut bytes = FIXTURE.to_vec();
+    let position = bytes
+        .windows(record.len())
+        .position(|window| window == record)
+        .expect("provenance record");
+    bytes.drain(position..position + record.len());
+    bytes = replace_once(bytes, b"file_bytes 1544", b"file_bytes 1494");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingProvenance("tiny.weight".to_owned())
+    );
+}
+
+#[test]
+fn rejects_provenance_for_unknown_tensor() {
+    let bytes = replace_once(
+        FIXTURE.to_vec(),
+        b"provenance tiny.weight",
+        b"provenance tiny.otherx",
+    );
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::UnknownProvenanceTensor("tiny.otherx".to_owned())
+    );
+}
+
+#[test]
+#[ignore = "requires SM80_EXECUTION_PACKAGE to name a real exported package"]
+fn validates_real_package_from_env() {
+    let path = std::env::var_os("SM80_EXECUTION_PACKAGE").expect("SM80_EXECUTION_PACKAGE");
+    let path = std::path::PathBuf::from(path);
+    let bytes = std::fs::read(&path).unwrap();
+    let package = validate(&bytes).unwrap();
+    println!(
+        "validated {}: {} tensors, {} bytes",
+        path.display(),
+        package.manifest().tensors.len(),
+        package.manifest().file_bytes
     );
 }
