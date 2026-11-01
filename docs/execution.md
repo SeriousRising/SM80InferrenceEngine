@@ -40,6 +40,12 @@ systemd-run --user --unit=rw-sm80-qwen-window2 ... flock ~/.local/state/ds41-vm1
 systemctl --user stop rw-sm80-swap
 ```
 
+## Capture window
+
+Needs a window Cody approves. Run on the desktop, not on VM131: `bash tools/capture_window.sh [MINUTES]` (default 40). It holds `~/.local/state/ds41-vm131.lock` with the `rw-sm80-capture` user unit so keep-serving stands down, stops Maya, syncs the repo, launches `experiments/vllm/capture-layer0.json` (MTP4, eager, capture env set), runs `tools/capture_layer0.sh`, copies the captures to `.local/captures/layer0-<timestamp>/`, and on any exit stops the experiment container, releases the unit and restarts Maya with keep-serving's own command under the lock, then checks its GPUs and one keyed request. Expected duration about 25 minutes (about 10 of them vLLM startup). Compare afterwards with `python3 tools/compare_layer0.py <capture dir>`.
+
+The capture variant runs vLLM's BF16 path. The native executor uses the W8A16 copy for `in_proj_qkvz`, so native-vs-capture differences include that int8 rounding; it is expected to sit inside the 0.02 layer-output tolerance but has not been measured.
+
 ## Unit H CUDA driver smoke (prepared, not run)
 
 During a separate approved GPU window, after the operator confirms an idle SM80 device, run the ignored integration test from this checkout:
