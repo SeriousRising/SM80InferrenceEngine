@@ -40,6 +40,7 @@ class Cell:
 CELLS = (
     Cell('decode_c1', 'short', 512, 1, 20),
     Cell('decode_c8', 'short', 256, 8, 16),
+    Cell('decode_c16', 'short', 256, 16, 32),
     Cell('prefill_8k', 'long8000', 16, 1, 3),
     Cell('prefill_32k', 'long32000', 16, 1, 2),
     Cell('prefill_32k_c2', 'long32000', 16, 2, 4),
@@ -152,12 +153,12 @@ def main(argv=None):
     while len(warm) < 4 and (len(warm) < 2 or abs(warm[-1] / warm[-2] - 1) > 0.05):
         warm.append(run_cell(base_url, args.model, c8, args.timeout, generation)['aggregate_output_tokens_per_second'])
     print('warmup c8 agg:', [round(w) for w in warm], flush=True)
-    report = {'schema_version': 5, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
+    report = {'schema_version': 6, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
               'warmup_c8_aggregate': warm,
               'started_at_utc': datetime.now(timezone.utc).isoformat(), 'cells': []}
     for cell in cells:
         result = run_cell(base_url, args.model, cell, args.timeout, generation)
-        if cell.name == 'decode_c8':
+        if cell.name in ('decode_c8', 'decode_c16'):
             # Late JIT stalls still hit single passes (334-470 tok/s on one config); keep the median of three.
             passes = [result] + [run_cell(base_url, args.model, cell, args.timeout, generation) for _ in range(2)]
             passes.sort(key=lambda r: r['aggregate_output_tokens_per_second'])

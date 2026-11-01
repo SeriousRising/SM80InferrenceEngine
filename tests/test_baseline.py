@@ -70,6 +70,11 @@ class BaselineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 command(self.profile, Path('/owned/cache'), {'name': 'o', 'overlays': {'p.py': bad}})
 
+    def test_variant_can_select_rebuilt_image(self):
+        args = command(self.profile, Path('/owned/cache'), {'name': 'r', 'image': 'qwen38-pp2:rebuilt'})
+        self.assertIn('qwen38-pp2:rebuilt', args)
+        self.assertNotIn(self.profile['baseline']['image_id'], args)
+
     def test_reordered_mounts_accepted(self):
         current = copy.deepcopy(self.profile)
         current['baseline']['mounts'].reverse()

@@ -1,0 +1,1 @@
+{"name": "rec-nomtp", "description": "recommended config without speculative decoding (throughput ceiling at 8-16 users)", "args": {"--max-num-batched-tokens": "8192", "--speculative-config": null}, "overlays": {"patches/vllm/w8a16/low_latency_gemm.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"}, "env": {"SM80_W8A16": "1"}}

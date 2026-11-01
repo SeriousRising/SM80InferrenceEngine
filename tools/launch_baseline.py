@@ -57,7 +57,7 @@ def command(profile, cache, variant=None):
             args.extend(['--mount', f"type=bind,src={mount['source']},dst={mount['destination']},readonly"])
         else:
             raise ValueError('Refusing a shared writable mount')
-    return args + [baseline['image_id']] + cmd
+    return args + [(variant or {}).get('image', baseline['image_id'])] + cmd
 
 
 def validate(current, expected):
