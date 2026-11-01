@@ -40,6 +40,8 @@ pub struct KernelBenchmark {
 pub struct BenchmarkReport {
     pub steps: Vec<StepTiming>,
     pub host_enqueue: TimingSummary,
+    /// Named parts of the host enqueue (`StepTiming::stage_inputs_seconds`, `StepTiming::ple`).
+    pub host_split: Vec<(&'static str, TimingSummary)>,
     pub gpu: TimingSummary,
     pub kernels: Vec<KernelBenchmark>,
 }
@@ -267,6 +269,18 @@ fn run_e1_with_executor_and_bench(
 
 pub(super) fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
     let host_enqueue = summarize(steps.iter().map(|step| step.host_enqueue_seconds).collect());
+    let split = |part: fn(&StepTiming) -> f64| summarize(steps.iter().map(part).collect());
+    let host_split = vec![
+        ("stage_inputs", split(|step| step.stage_inputs_seconds)),
+        ("ple_ids", split(|step| step.ple.ids_seconds)),
+        ("ple_gather", split(|step| step.ple.gather_seconds)),
+        ("ple_dequant", split(|step| step.ple.dequant_seconds)),
+        ("ple_upload", split(|step| step.ple.upload_seconds)),
+        (
+            "launch_and_copies",
+            split(|step| step.host_enqueue_seconds - step.stage_inputs_seconds),
+        ),
+    ];
     let gpu = summarize(steps.iter().map(|step| step.gpu_seconds).collect());
     let mut samples = BTreeMap::<String, Vec<f64>>::new();
     for step in &steps {
@@ -288,6 +302,7 @@ pub(super) fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
     BenchmarkReport {
         steps,
         host_enqueue,
+        host_split,
         gpu,
         kernels,
     }

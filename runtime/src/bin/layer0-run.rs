@@ -171,6 +171,9 @@ fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Val
         "comparison_ms": milliseconds(timing.comparison_seconds),
         "benchmark": benchmark.map(|benchmark| json!({
             "host_enqueue_ms": summary_json(&benchmark.host_enqueue),
+            "host_split_ms": benchmark.host_split.iter().map(|(name, summary)| {
+                (name.to_string(), summary_json(summary))
+            }).collect::<serde_json::Map<_, _>>(),
             "gpu_ms": summary_json(&benchmark.gpu),
             "kernels": benchmark.kernels.iter().map(|kernel| json!({
                 "name": kernel.name,
@@ -221,6 +224,12 @@ fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
             milliseconds(benchmark.gpu.p10_seconds),
             milliseconds(benchmark.gpu.p90_seconds),
         );
+        for (name, summary) in &benchmark.host_split {
+            eprintln!(
+                "timing bench_host_{name}_median_ms={:.3}",
+                milliseconds(summary.median_seconds)
+            );
+        }
         for kernel in &benchmark.kernels {
             eprintln!(
                 "timing bench_kernel={} gpu_median_ms={:.3}",

@@ -1334,6 +1334,15 @@ fn range_step_with_ple_matches_golden_launches_and_stages_embeddings() {
             assert_eq!(staged[token * PLE_EMBED + index], expected);
         }
     }
+    // The dequantization table holds the per-value rounding for every FP8 byte, NaNs included.
+    let (_, host) = executor.ple_host().unwrap();
+    let bytes: Vec<u8> = (0..=255).collect();
+    let mut bf16 = vec![0; 256];
+    host.dequantize(&bytes, &mut bf16);
+    for (&byte, &value) in bytes.iter().zip(&bf16) {
+        let expected = crate::reference::decode_fp8_e4m3(byte) * host.scale;
+        assert_eq!(value, e1::f32_to_bf16(expected), "byte {byte:#04x}");
+    }
 }
 
 #[test]
