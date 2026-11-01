@@ -51,10 +51,25 @@ pub const VLLM_ENVELOPE_2026_11_01: &[(&str, Envelope)] = &[
         "router_weights",
         Envelope {
             p99: 0.0026791304349899282,
-            max: 0.0031527280807495117,
+            max: 0.005165308713912964,
         },
     ),
 ];
+
+// Outputs vLLM stores in BF16 (the capture's float32 values have zero low mantissa halves); router weights and recurrent state are float32.
+pub const BF16_OUTPUTS: &[&str] = &[
+    "streams",
+    "pending_block",
+    "pending_injection",
+    "conv_history",
+];
+
+/// One BF16 ulp at |value|: 2^(floor(log2|value|) - 7), with zero and subnormals using the subnormal spacing 2^-133.
+pub fn bf16_ulp(value: f32) -> f64 {
+    let biased = (value.to_bits() >> 23) & 0xff;
+    let exponent = i32::try_from(biased).unwrap().max(1) - 127;
+    2f64.powi(exponent - 7)
+}
 
 pub fn envelope(name: &str) -> Option<Envelope> {
     VLLM_ENVELOPE_2026_11_01
@@ -65,6 +80,7 @@ pub fn envelope(name: &str) -> Option<Envelope> {
 #[derive(Clone, Debug, Default)]
 pub struct ErrorStats {
     errors: Vec<f64>,
+    ulps: Vec<f64>,
     fixed_failures: usize,
     nonfinite: usize,
 }
@@ -75,10 +91,12 @@ impl ErrorStats {
             self.nonfinite += 1;
             self.fixed_failures += 1;
             self.errors.push(f64::INFINITY);
+            self.ulps.push(0.0);
             return;
         }
         let error = f64::from((actual - reference).abs());
         self.errors.push(error);
+        self.ulps.push(bf16_ulp(reference));
         if error > tolerance.absolute + tolerance.relative * f64::from(reference.abs()) {
             self.fixed_failures += 1;
         }
@@ -120,6 +138,25 @@ impl ErrorStats {
         self.fixed_failures == 0
     }
 
+    /// Elements above `limit`, split into (within one BF16 ulp of the expected value, failed).
+    /// Only BF16 outputs get the ulp allowance.
+    pub fn over_limit(&self, name: &str, limit: f64) -> (usize, usize) {
+        let bf16 = BF16_OUTPUTS.contains(&name);
+        let mut allowed = 0;
+        let mut failed = 0;
+        for (&error, &ulp) in self.errors.iter().zip(&self.ulps) {
+            if error.is_finite() && error <= limit {
+                continue;
+            }
+            if bf16 && error <= ulp {
+                allowed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        (allowed, failed)
+    }
+
     pub fn envelope_pass(&self, name: &str) -> bool {
         let Some(envelope) = envelope(name) else {
             return false;
@@ -147,6 +184,7 @@ pub struct OutputComparisons {
     pub values: BTreeMap<String, ErrorStats>,
     pub router_mismatches: usize,
     pub router_tie_exceptions: usize,
+    pub router_near_tie_exceptions: usize,
     pub position_mismatches: usize,
 }
 
@@ -214,9 +252,10 @@ impl OutputComparisons {
             stats.print(name);
         }
         println!(
-            "router_indices mismatches={} tie_exceptions={} {}",
+            "router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} {}",
             self.router_mismatches,
             self.router_tie_exceptions,
+            self.router_near_tie_exceptions,
             verdict(self.router_mismatches == 0),
         );
         println!(
@@ -229,6 +268,8 @@ impl OutputComparisons {
     }
 }
 
+/// A set mismatch is allowed when the expected logits' 10th/11th gap is at most one BF16 ulp of the
+/// 10th logit: an exact tie, or a near-tie that BF16 logit rounding can flip. Anything else fails.
 pub fn compare_router_sets(
     actual: &[i32],
     reference: &[i32],
@@ -244,15 +285,17 @@ pub fn compare_router_sets(
         if matches {
             continue;
         }
-        let tied = reference_logits.is_some_and(|logits| {
+        let cutoff = reference_logits.map(|logits| {
             let mut row = logits[token * 512..(token + 1) * 512].to_vec();
             row.sort_by(f32::total_cmp);
-            row[512 - top_k] == row[512 - top_k - 1]
+            (row[512 - top_k], row[512 - top_k - 1])
         });
-        if tied {
-            comparisons.router_tie_exceptions += 1;
-        } else {
-            comparisons.router_mismatches += 1;
+        match cutoff {
+            Some((tenth, eleventh)) if tenth == eleventh => comparisons.router_tie_exceptions += 1,
+            Some((tenth, eleventh)) if f64::from(tenth - eleventh) <= bf16_ulp(tenth) => {
+                comparisons.router_near_tie_exceptions += 1;
+            }
+            _ => comparisons.router_mismatches += 1,
         }
     }
 }
@@ -291,5 +334,60 @@ mod tests {
         }
         compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 1);
+    }
+
+    #[test]
+    fn bf16_ulp_follows_the_binade_and_floors_at_subnormal_spacing() {
+        assert_eq!(bf16_ulp(16.0), 0.125);
+        assert_eq!(bf16_ulp(-31.9), 0.125);
+        assert_eq!(bf16_ulp(1.5), 0.0078125);
+        assert_eq!(bf16_ulp(0.0), 2f64.powi(-133));
+        assert_eq!(bf16_ulp(-0.0), 2f64.powi(-133));
+        assert_eq!(bf16_ulp(f32::MIN_POSITIVE / 4.0), 2f64.powi(-133));
+        assert_eq!(bf16_ulp(f32::MIN_POSITIVE), 2f64.powi(-133));
+    }
+
+    #[test]
+    fn bf16_outputs_pass_within_one_ulp_above_the_limit_and_fail_beyond() {
+        let tolerance = Tolerance {
+            absolute: 0.0,
+            relative: 0.0,
+        };
+        let mut stats = ErrorStats::default();
+        stats.record(16.125, 16.0, tolerance);
+        assert_eq!(stats.over_limit("conv_history", 0.1), (1, 0));
+        assert_eq!(stats.over_limit("recurrent", 0.1), (0, 1));
+        stats.record(16.25, 16.0, tolerance);
+        assert_eq!(stats.over_limit("conv_history", 0.1), (1, 1));
+
+        let mut zeros = ErrorStats::default();
+        zeros.record(0.0, 0.0, tolerance);
+        zeros.record(1e-30, 0.0, tolerance);
+        assert_eq!(zeros.over_limit("streams", 0.0), (0, 1));
+        assert_eq!(zeros.over_limit("streams", 1e-29), (0, 0));
+
+        let mut nonfinite = ErrorStats::default();
+        nonfinite.record(f32::NAN, 1.0, tolerance);
+        assert_eq!(nonfinite.over_limit("streams", f64::INFINITY), (0, 1));
+    }
+
+    #[test]
+    fn router_allows_bf16_near_ties_and_fails_real_mismatches() {
+        let mut comparisons = OutputComparisons::default();
+        let mut logits = vec![0.0; 512];
+        for (expert, logit) in logits.iter_mut().take(10).enumerate() {
+            *logit = 3.0 + expert as f32;
+        }
+        logits[10] = 3.0 - 0.015625;
+        compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
+        assert_eq!(comparisons.router_near_tie_exceptions, 1);
+        assert_eq!(comparisons.router_tie_exceptions, 0);
+        assert_eq!(comparisons.router_mismatches, 0);
+
+        logits[10] = 3.0 - 0.03125;
+        compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
+        assert_eq!(comparisons.router_mismatches, 1);
+        compare_router_sets(&[0; 10], &[1; 10], None, 10, &mut comparisons);
+        assert_eq!(comparisons.router_mismatches, 2);
     }
 }

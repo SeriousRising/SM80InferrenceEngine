@@ -25,6 +25,8 @@ TOLERANCES = {
     "hc_pending": (0.02, 0.02),
     "router_weights": (0.02, 0.02),
 }
+# vLLM stores these outputs in BF16; recurrent state and router weights are float32.
+BF16_GATES = {"layer_output", "hc_pending", "gdn_conv"}
 DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0")
 
 
@@ -51,6 +53,27 @@ def _run_request(layer, tokens, state):
     )
 
 
+def bf16_ulp(values):
+    """One BF16 ulp at |value|: 2^(floor(log2|v|) - 7); zero and subnormals use 2^-133."""
+    magnitude = np.abs(np.asarray(values, dtype=np.float64))
+    _, exponent = np.frexp(magnitude)
+    exponent = np.where(magnitude >= 2.0**-126, exponent - 1, -126)
+    return np.ldexp(1.0, exponent - 7)
+
+
+def router_cutoff(logits, top_k):
+    """Classify the top-k cutoff as "tie", "near_tie" (gap <= 1 BF16 ulp of the k-th logit) or None."""
+    ordered = np.sort(np.asarray(logits, dtype=np.float32))
+    if top_k >= len(ordered):
+        return None
+    kth, next_ = ordered[-top_k], ordered[-top_k - 1]
+    if kth == next_:
+        return "tie"
+    if float(kth) - float(next_) <= bf16_ulp(kth):
+        return "near_tie"
+    return None
+
+
 def _numerical_check(name, gate, actual, expected):
     actual = np.asarray(actual)
     expected = np.asarray(expected)
@@ -70,7 +93,11 @@ def _numerical_check(name, gate, actual, expected):
     nonzero = expected64 != 0
     np.divide(difference, np.abs(expected64), out=relative, where=nonzero)
     relative[~nonzero & (difference > 0)] = np.inf
-    passed = bool(np.all(finite & (difference <= atol + rtol * np.abs(expected64))))
+    within = difference <= atol + rtol * np.abs(expected64)
+    ulp_allowed = np.zeros_like(within)
+    if gate in BF16_GATES:
+        ulp_allowed = ~within & (difference <= bf16_ulp(expected64))
+    passed = bool(np.all(finite & (within | ulp_allowed)))
     finite_difference = difference[finite]
     percentiles = [50, 90, 95, 99]
     return {
@@ -92,6 +119,7 @@ def _numerical_check(name, gate, actual, expected):
             )
         },
         "nonfinite": int(np.count_nonzero(~finite)),
+        "bf16_ulp_allowed": int(np.count_nonzero(finite & ulp_allowed)),
         "pass": passed,
     }
 
@@ -127,9 +155,8 @@ def _text_positions(arrays):
 def _router_ties(logits, top_k):
     ties = []
     for token, row in enumerate(logits):
-        ordered = np.sort(row)
-        if top_k < len(ordered) and ordered[-top_k] == ordered[-top_k - 1]:
-            ties.append({"token": token, "cutoff_logit": float(ordered[-top_k])})
+        if router_cutoff(row, top_k) == "tie":
+            ties.append({"token": token, "cutoff_logit": float(np.sort(row)[-top_k])})
     return ties
 
 
@@ -194,6 +221,11 @@ def _compare_request(layer, arrays, group, request, step_name):
     capture_weights = _align_router_weights(
         reference_ids, capture_ids, arrays["router_weights"][token_indices]
     )
+    # Weights are compared only for experts both sides selected; set mismatches belong to router_selection.
+    shared_experts = np.array(
+        [np.isin(reference, capture) for reference, capture in zip(reference_ids, capture_ids)]
+    )
+    capture_logits = arrays["router_logits"][token_indices]
     prefix = f"{step_name}.{group}.request_{request}"
     checks = [
         _numerical_check(
@@ -217,8 +249,8 @@ def _compare_request(layer, arrays, group, request, step_name):
         _numerical_check(
             f"{prefix}.router_weights",
             "router_weights",
-            actual.router_weights,
-            capture_weights,
+            actual.router_weights[shared_experts],
+            capture_weights[shared_experts],
         ),
     ]
     if group == "spec":
@@ -254,16 +286,24 @@ def _compare_request(layer, arrays, group, request, step_name):
         for reference, capture in zip(reference_ids, capture_ids, strict=True)
     ]
     matched_tokens = sum(set_matches)
+    cutoffs = {
+        index: router_cutoff(capture_logits[index], reference_ids.shape[1])
+        for index, matches in enumerate(set_matches)
+        if not matches
+    }
+    mismatched = [index for index, cutoff in cutoffs.items() if cutoff is None]
     checks.append(
         {
             "name": f"{prefix}.router_selection",
-            "pass": bool(all(set_matches)),
+            "pass": not mismatched,
             "tokens": len(set_matches),
             "matched_tokens": matched_tokens,
             "exact_match_rate": matched_tokens / len(set_matches),
-            "mismatched_tokens": [
-                index for index, matches in enumerate(set_matches) if not matches
+            "tie_tokens": [i for i, cutoff in cutoffs.items() if cutoff == "tie"],
+            "near_tie_tokens": [
+                i for i, cutoff in cutoffs.items() if cutoff == "near_tie"
             ],
+            "mismatched_tokens": mismatched,
             "ordered_ids_match": bool(np.array_equal(reference_ids, capture_ids)),
         }
     )
@@ -276,7 +316,7 @@ def _compare_request(layer, arrays, group, request, step_name):
             "capture": expected_positions.tolist(),
         }
     )
-    ties = _router_ties(arrays["router_logits"][token_indices], reference_ids.shape[1])
+    ties = _router_ties(capture_logits, reference_ids.shape[1])
     for tie in ties:
         tie.update({"group": group, "request": request})
     return checks, ties
@@ -292,6 +332,12 @@ def _router_summary(checks):
         "router_tokens": tokens,
         "router_matched_tokens": matched,
         "router_exact_match_rate": matched / tokens if tokens else None,
+        "router_tie_exceptions": sum(len(c["tie_tokens"]) for c in selections),
+        "router_near_tie_exceptions": sum(
+            len(c["near_tie_tokens"]) for c in selections
+        ),
+        "router_mismatches": sum(len(c["mismatched_tokens"]) for c in selections),
+        "bf16_ulp_allowed": sum(c.get("bf16_ulp_allowed", 0) for c in checks),
     }
 
 

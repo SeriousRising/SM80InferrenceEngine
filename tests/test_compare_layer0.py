@@ -211,6 +211,83 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("router_selection", output)
 
+    def _swap_first_router_expert(self, arrays, layer):
+        selected = set(arrays["router_indices"][0].tolist())
+        outsider = next(
+            expert for expert in range(layer.config.num_experts) if expert not in selected
+        )
+        arrays["router_indices"][0, 0] = outsider
+
+    def _cutoff_logits(self, layer, gap):
+        row = np.full(layer.config.num_experts, -10.0, dtype=np.float32)
+        top_k = layer.config.top_k
+        row[:top_k] = 3.0 + np.arange(top_k, dtype=np.float32)
+        row[top_k] = np.float32(3.0 - gap)
+        return row
+
+    def test_router_near_tie_mismatch_is_allowed_and_reported(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            arrays = write_fake_capture(root, layer)
+            self._swap_first_router_expert(arrays, layer)
+            arrays["router_logits"][0] = self._cutoff_logits(layer, 2.0**-6)
+            np.savez(root / "decode_000000.npz", **arrays)
+            status, output = self.run_cli(temporary, layer)
+        report = json.loads(output)
+        self.assertEqual(status, 0)
+        self.assertEqual(report["summary"]["router_near_tie_exceptions"], 1)
+        self.assertEqual(report["summary"]["router_tie_exceptions"], 0)
+        self.assertEqual(report["summary"]["router_mismatches"], 0)
+
+    def test_router_mismatch_beyond_one_ulp_fails(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            arrays = write_fake_capture(root, layer)
+            self._swap_first_router_expert(arrays, layer)
+            arrays["router_logits"][0] = self._cutoff_logits(layer, 2.0**-5)
+            np.savez(root / "decode_000000.npz", **arrays)
+            status, output = self.run_cli(temporary, layer)
+        report = json.loads(output)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["summary"]["router_mismatches"], 1)
+
+
+class Bf16UlpTests(unittest.TestCase):
+    def test_ulp_follows_binade_and_floors_at_subnormal_spacing(self):
+        values = np.array([16.0, -31.9, 1.5, 0.0, -0.0, 2.0**-128, 2.0**-126])
+        expected = [0.125, 0.125, 2.0**-7, 2.0**-133, 2.0**-133, 2.0**-133, 2.0**-133]
+        np.testing.assert_array_equal(compare_layer0.bf16_ulp(values), expected)
+
+    def check(self, gate, actual, expected):
+        with mock.patch.dict(compare_layer0.TOLERANCES, {gate: (0.0, 0.0)}):
+            return compare_layer0._numerical_check(
+                "x", gate, np.float32(actual), np.float32(expected)
+            )
+
+    def test_bf16_gate_passes_at_exactly_one_ulp_and_fails_above(self):
+        result = self.check("gdn_conv", 16.125, 16.0)
+        self.assertTrue(result["pass"])
+        self.assertEqual(result["bf16_ulp_allowed"], 1)
+        self.assertFalse(self.check("gdn_conv", 16.25, 16.0)["pass"])
+
+    def test_float32_gate_gets_no_ulp_allowance(self):
+        self.assertFalse(self.check("gdn_recurrent", 16.125, 16.0)["pass"])
+        self.assertFalse(self.check("router_weights", 0.5 + 2.0**-9, 0.5)["pass"])
+
+    def test_zero_expected_allows_only_subnormal_spacing(self):
+        self.assertTrue(self.check("layer_output", 0.0, 0.0)["pass"])
+        self.assertFalse(self.check("layer_output", 1e-30, 0.0)["pass"])
+
+    def test_router_cutoff_classifies_ties(self):
+        row = np.array([3.0, 4.0, 3.0, -1.0], dtype=np.float32)
+        self.assertEqual(compare_layer0.router_cutoff(row, 2), "tie")
+        row[2] = 3.0 - 2.0**-6
+        self.assertEqual(compare_layer0.router_cutoff(row, 2), "near_tie")
+        row[2] = 3.0 - 2.0**-5
+        self.assertIsNone(compare_layer0.router_cutoff(row, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
