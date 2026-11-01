@@ -1,0 +1,200 @@
+use sm80_runtime::execution_package::{ExecutionPackage, ExecutionShape, PackageError};
+
+const FIXTURE: &[u8] = include_bytes!("fixtures/tiny.qep");
+
+fn replace_once(mut bytes: Vec<u8>, old: &[u8], new: &[u8]) -> Vec<u8> {
+    assert_eq!(old.len(), new.len());
+    let position = bytes
+        .windows(old.len())
+        .position(|window| window == old)
+        .expect("replacement target");
+    bytes.splice(position..position + old.len(), new.iter().copied());
+    bytes
+}
+
+fn validate(
+    bytes: &[u8],
+) -> Result<sm80_runtime::execution_package::ValidatedPackage<'_>, PackageError> {
+    ExecutionPackage::parse(bytes)?.validate()
+}
+
+#[test]
+fn well_formed_fixture_exposes_checked_tensor_bytes() {
+    let package = validate(FIXTURE).unwrap();
+    let manifest = package.manifest();
+    assert_eq!(manifest.tensors.len(), 2);
+    assert!(matches!(
+        manifest.shape,
+        ExecutionShape::GdnDecode(shape)
+            if shape.layer_index == 0
+                && shape.batch.min() == 1
+                && shape.batch.max() == 16
+                && shape.max_speculative_tokens == 4
+    ));
+    let (_, weight) = package.tensor("tiny.weight").unwrap();
+    assert_eq!(weight, [0, 0, 128, 63, 0, 64, 64, 64]);
+    let (_, scale) = package.tensor("tiny.scale").unwrap();
+    assert_eq!(scale, [0, 0, 0, 63, 0, 0, 160, 191]);
+    assert!(package.tensor("missing").is_none());
+}
+
+#[test]
+fn rejects_unknown_version() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"sm80-exec/v1", b"sm80-exec/v2");
+    assert_eq!(
+        ExecutionPackage::parse(&bytes).err().unwrap(),
+        PackageError::UnknownVersion("sm80-exec/v2".to_owned())
+    );
+}
+
+#[test]
+fn rejects_duplicate_tensor_names() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"tiny.scale f32 2", b"tiny.weight u8 2");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::DuplicateName {
+            kind: "tensor",
+            name: "tiny.weight".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn rejects_missing_tensors() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"tensor_count 2", b"tensor_count 3");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingTensors {
+            declared: 3,
+            actual: 2,
+        }
+    );
+}
+
+#[test]
+fn rejects_zero_shape_dimensions() {
+    let bytes = replace_once(
+        FIXTURE.to_vec(),
+        b"tiny.weight bf16 2,2",
+        b"tiny.weight bf16 2,0",
+    );
+    assert!(matches!(
+        ExecutionPackage::parse(&bytes),
+        Err(PackageError::MalformedLine {
+            reason: "dimensions must be positive integers",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rejects_unknown_dtype() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"tiny.weight bf16", b"tiny.weight f64 ");
+    assert_eq!(
+        ExecutionPackage::parse(&bytes).err().unwrap(),
+        PackageError::UnknownDType("f64".to_owned())
+    );
+}
+
+#[test]
+fn rejects_dtype_derived_byte_length_mismatch() {
+    let bytes = replace_once(
+        FIXTURE.to_vec(),
+        b"tiny.weight bf16 2,2",
+        b"tiny.weight f32  2,2",
+    );
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::ByteLengthMismatch {
+            tensor: "tiny.weight".to_owned(),
+            expected: 16,
+            declared: 8,
+        }
+    );
+}
+
+#[test]
+fn rejects_declared_byte_length_mismatch() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 2048 8 ", b"row-major 2048 9 ");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::ByteLengthMismatch {
+            tensor: "tiny.weight".to_owned(),
+            expected: 8,
+            declared: 9,
+        }
+    );
+}
+
+#[test]
+fn rejects_misaligned_offsets() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 2304 8 ", b"row-major 2305 8 ");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MisalignedOffset {
+            tensor: "tiny.scale".to_owned(),
+            offset: 2305,
+        }
+    );
+}
+
+#[test]
+fn rejects_overlapping_offsets() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"row-major 2304 8 ", b"row-major 2048 8 ");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::OverlappingTensors {
+            first: "tiny.weight".to_owned(),
+            second: "tiny.scale".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn rejects_hash_mismatch() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes[2048] ^= 1;
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::HashMismatch("tiny.weight".to_owned())
+    );
+}
+
+#[test]
+fn rejects_file_size_mismatch() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"file_bytes 2312", b"file_bytes 2313");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::FileSizeMismatch {
+            declared: 2313,
+            actual: 2312,
+        }
+    );
+}
+
+#[test]
+fn rejects_unknown_layout() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"row-major", b"badlayout");
+    assert_eq!(
+        ExecutionPackage::parse(&bytes).err().unwrap(),
+        PackageError::UnknownLayout("badlayout".to_owned())
+    );
+}
+
+#[test]
+fn rejects_missing_required_state() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"state gdn_conv", b"state gdn_none");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingState("gdn_conv".to_owned())
+    );
+}
+
+#[test]
+fn rejects_missing_required_tolerance() {
+    let bytes = replace_once(FIXTURE.to_vec(), b"tolerance logits", b"tolerance logitx");
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingTolerance("logits".to_owned())
+    );
+}
