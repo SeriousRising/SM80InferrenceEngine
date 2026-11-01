@@ -15,7 +15,7 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | F | 6 | Ahead-of-time sm_80 cubins for the Triton kernels the native path needs (GDN decode, W8A16, NVFP4 MoE), compiled in the serving image without a GPU | cubins + launch metadata committed or reproducible; hashes recorded | merged 2026-11-01 (16 kernels, deterministic build) |
 | H | 6 | Rust CUDA driver-API layer (dlopen libcuda, context, buffers, module load, launch) with explicit ownership; compile-only tests and a mock | cargo tests; ready for the GPU step | merged 2026-11-01; SM80 smoke waits for a window |
 | I | 6 | Native layer-0 executor in Rust: load package + cubins (hash/symbol/argument checks), state slot pool, ordered launches, commit/rollback; mock-tested | cargo tests with golden launch lists; `layer0-run` ready for the window | started 2026-11-01 |
-| J | 6 | vLLM layer-0 capture overlay + comparison tool for the GPU window (records real inputs/state/outputs; compares E1/E2 against them) | unit tests on synthetic captures; window steps under 30 min | started 2026-11-01 |
+| J | 6 | vLLM layer-0 capture overlay + comparison tool for the GPU window (records real inputs/state/outputs; compares E1/E2 against them) | unit tests on synthetic captures; window steps under 30 min | merged 2026-11-01; `tools/capture_window.sh` ready |
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | needs a window Cody approves | prepared, not run |
 
 Rules: one change per unit, verify before the next; delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
