@@ -38,7 +38,7 @@ echo "== window held $(date -u +%T); stopping Maya"
 ssh vm131 "bash $D/serve.sh stop"
 tools/sync_vm131.sh
 ssh vm131 'cd ~/SM80InferrenceEngine && python3 tools/inspect_host.py --output .local/capture-preflight.json >/dev/null \
-  && sudo docker rm sm80-qwen-capture-layer0 >/dev/null 2>&1; python3 tools/launch_baseline.py --execute --variant experiments/vllm/capture-layer0.json \
+  && sudo rm -rf .local/vllm-cache/capture && sudo docker rm sm80-qwen-capture-layer0 >/dev/null 2>&1; python3 tools/launch_baseline.py --execute --variant experiments/vllm/capture-layer0.json \
   && s=$(date +%s) && until curl -sf -m 5 127.0.0.1:18421/health >/dev/null; do \
   [ "$(sudo docker inspect -f "{{.State.Status}}" sm80-qwen-capture-layer0)" = running ] || { sudo docker logs --tail 20 sm80-qwen-capture-layer0; exit 3; }; \
   [ $(( $(date +%s) - s )) -lt 1500 ] || exit 4; sleep 10; done && bash tools/capture_layer0.sh .local/captures/layer0 \
