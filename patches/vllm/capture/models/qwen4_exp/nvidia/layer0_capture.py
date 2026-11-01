@@ -12,6 +12,7 @@ import numpy as np
 
 _CAPTURE_DIR = os.environ.get("SM80_CAPTURE_DIR")
 _CAPTURE_STEPS = int(os.environ.get("SM80_CAPTURE_STEPS", "8"))
+_ARMED = False
 _CURRENT = None
 _DECODE_COUNT = 0
 _PREFILL_CAPTURED = False
@@ -87,9 +88,14 @@ def _save_state_group(record, module, group, indices, phase):
 def capture_layer_start(
     layer, hidden_states, prev_block_output, prev_injection, positions, query_start_loc
 ):
-    global _CURRENT
+    global _CURRENT, _ARMED, _PREFILL_CAPTURED, _DECODE_COUNT
     if _CAPTURE_DIR is None or layer.layer_idx != 0 or _CURRENT is not None:
         return
+    # Startup profiling and warmup also run layer 0; record only after the client creates ARM.
+    if not _ARMED:
+        if not (Path(_CAPTURE_DIR) / "ARM").exists():
+            return
+        _ARMED, _PREFILL_CAPTURED, _DECODE_COUNT = True, False, 0
     if _PREFILL_CAPTURED and _DECODE_COUNT >= _CAPTURE_STEPS:
         return
     if query_start_loc is None:

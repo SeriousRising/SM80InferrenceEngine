@@ -105,7 +105,17 @@ def _router_ties(logits, top_k):
     return ties
 
 
+def _text_positions(positions):
+    # Qwen4Exp uses M-RoPE: [3, tokens] rows that are identical for text-only input.
+    if positions.ndim == 2:
+        if not (positions == positions[0]).all():
+            raise ValueError("M-RoPE position rows differ; only text-only captures are supported")
+        return positions[0]
+    return positions
+
+
 def _compare_request(layer, arrays, group, request, step_name):
+    arrays = {**arrays, "input_positions": _text_positions(arrays["input_positions"])}
     token_indices = _token_indices(arrays, group, request)
     tokens = arrays["input_streams"][token_indices]
     before_conv = arrays[f"{group}_gdn_conv_before"][request, 0]
