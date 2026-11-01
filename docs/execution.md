@@ -110,3 +110,49 @@ done
 All paths require compute capability 8.0. E1 prints per-output p50/p99/max and verdicts for both `fixed-tolerance` and `vllm-envelope`; `OVERALL PASS/FAIL` uses the envelope and exact router/position gates. Capture mode compares against the same-step Rust-reference envelope. Benchmarks run before the numerical verdict is returned, including on failure. Package hash validation remains mandatory.
 
 The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step and each of the 29 kernels. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.
+
+## cuBLAS GEMMs and W8A16 tile tuning (prepared, not run)
+
+`layer0-run` and the executor take three GEMM options; defaults keep the measured path (Triton `bf16_gemm`, manifest-default `w8a16_gemm`):
+
+- `--gemm cublas` runs the ten BF16 projections through cuBLASLt (`cublasLtMatmul`, BF16 in/out, FP32 compute and scale) on the executor's stream with a 32 MiB workspace the executor owns. Row-major `Y[M,N] = X[M,K] W[N,K]^T` is issued as column-major `Y^T = op_T(W) X^T`: A = W with layout K x N, ld K and `TRANSA=T`; B = X with layout K x M, ld K, `TRANSB=N`; C = D = Y with layout N x M, ld N. Descriptors and the heuristic's top algorithm are cached per (M, N, K), so only the first step of a shape pays the heuristic. Timing lists these as `cublas_bf16_gemm`.
+- `--cublaslt PATH` loads that libcublasLt file; without it the loader tries `libcublasLt.so.13`, `.so.12`, `.so` through `LD_LIBRARY_PATH`. A missing library or symbol fails the load with a typed error. The library has no dependency besides libc (RUNPATH `$ORIGIN`), so copying the one file out of the serving image is enough.
+- `--w8a16-tuning TABLE.json` picks a W8A16 tile build per (N, K, M bucket): the entry with the smallest `m_max >= M` wins; M above every bucket, or no table, runs the manifest default. Unknown variant names fail the load. Timing lists a tuned launch as `w8a16_gemm/<variant>`.
+
+`--tune OUT.json` loads the package and all 18 W8A16 builds (default plus 17 variants, every one hash-checked), times each at M = 1, 2, 4, 8, 16, 32, 48, 64, 80 on the real `in_proj_qkvz` shape (N=16384, K=2560; 3 warmups, then `--bench` repetitions, default 50, median of per-launch CUDA events), prints every median to stderr and writes the table plus measurements. Only timing is measured; scratch inputs are not initialized, so the table must be followed by the E1 and capture gates below.
+
+Window steps, all from `runtime/` except the image commands; `IMAGE` is the serving image used for the kernel build:
+
+```sh
+# 1. Before the window (CPU only): rebuild the kernels so the manifest carries the 17 variants.
+docker run --rm --entrypoint /opt/v/bin/python -v "$REPO:/repo" -w /repo IMAGE \
+  tools/build_kernels.py --out build/kernels/layer0
+# 2. Copy libcublasLt out of the image (path varies by wheel: nvidia/cublas/lib or nvidia/cu13/lib).
+docker run --rm --entrypoint sh IMAGE -c 'ls /opt/v/lib/python3*/site-packages/nvidia/*/lib/libcublasLt.so*'
+mkdir -p ../.local/cublas && docker create --name sm80-cublas IMAGE \
+  && docker cp -L sm80-cublas:/opt/v/lib/python3.12/site-packages/nvidia/cu13/lib/libcublasLt.so.13 ../.local/cublas/ \
+  ; docker rm sm80-cublas
+# 3. In the window: tune W8A16 (seconds of GPU time).
+cargo run --release --bin layer0-run -- \
+  --package ../.local/packages/layer0.qep --kernels ../build/kernels/layer0 \
+  --tune ../.local/timing/w8a16-tuning.json
+# 4. Gate and time every combination on the three E1 shapes, then on the captures.
+for gemm in triton cublas; do for tuned in 0 1; do for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- \
+    --package ../.local/packages/layer0.qep --kernels ../build/kernels/layer0 \
+    --input ../.local/e1-$shape.inputs.npz --expected ../.local/e1-$shape.npz \
+    --gemm $gemm --cublaslt ../.local/cublas/libcublasLt.so.13 \
+    $([ $tuned = 1 ] && echo --w8a16-tuning ../.local/timing/w8a16-tuning.json) \
+    --bench 50 --timing-json ../.local/timing/layer0-$gemm-tuned$tuned-$shape.json || exit
+done; done; done
+for step in decode_00000{0..7}; do
+  cargo run --release --bin layer0-run -- \
+    --package ../.local/packages/layer0.qep --kernels ../build/kernels/layer0 \
+    --capture ../.local/captures/layer0-20261101 --step "$step" \
+    --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+    --w8a16-tuning ../.local/timing/w8a16-tuning.json \
+    --bench 50 --timing-json "../.local/timing/capture-cublas-tuned-$step.json" || exit
+done
+```
+
+Make cuBLAS the default only if every run in step 4 passes and the step GPU median drops against the matching `triton` run. A tuned table is kept only if its runs pass the same gates. The `cargo test` mock suite covers call order, argument mapping, error propagation and variant selection; it cannot show cuBLASLt numerics, heuristic choices, or whether a variant computes correctly.

@@ -477,12 +477,12 @@ impl Driver {
     }
 }
 
-struct DynamicLibrary {
+pub(super) struct DynamicLibrary {
     handle: *mut c_void,
 }
 
 impl DynamicLibrary {
-    fn open(library: &str) -> Result<Self> {
+    pub(super) fn open(library: &str) -> Result<Self> {
         let library_c = CString::new(library).map_err(|_| CudaError::LibraryLoad {
             library: library.to_owned(),
             message: "library name contains an interior NUL".to_owned(),
@@ -498,7 +498,7 @@ impl DynamicLibrary {
         Ok(Self { handle })
     }
 
-    fn symbol<F: Copy>(&self, versioned: &'static str, base: &'static str) -> Result<F> {
+    pub(super) fn symbol<F: Copy>(&self, versioned: &'static str, base: &'static str) -> Result<F> {
         for name in [versioned, base] {
             let name_c = CString::new(name).expect("static symbol names contain no NUL");
             // SAFETY: handle is live and name_c is NUL terminated.

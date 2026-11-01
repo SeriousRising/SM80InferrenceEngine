@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 16 fixed model-shape specializations without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 16 fixed model-shape specializations, plus 17 tile variants of `w8a16_gemm`, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -49,7 +49,13 @@ The recovered root is `/home/charrison/Projects/SM80InferrenceEngine/.local/reco
 
 Compilation and manifest checks do not establish numerical correctness. On an approved GPU window, compare every entry first, then the complete Rust launch sequence against `tools/reference_layer0.py` and a recovered-vLLM capture. Cover B=1/16, every token count 1..5, absent layer-entry HC pending and same-token pending outputs, zero and nonzero recurrent/convolution state, and rollback after every acceptance count. Check exact router expert sets and cutoff ties, router weights, FP8 subnormal scales, W8A16 saturation, and both profiles in `docs/execution-package.md`. Verify recurrent and convolution snapshots independently before accepting layer output.
 
-Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argument order and widths, grid bounds, shared-memory limits, and BF16 intermediate layouts. Benchmark later; the current tiles are correctness-oriented and are not claimed to match Marlin or cuBLAS performance.
+Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argument order and widths, grid bounds, shared-memory limits, and BF16 intermediate layouts. The default tiles are correctness-oriented; the executor can replace `bf16_gemm` with cuBLASLt and pick W8A16 tiles from a measured table (`docs/execution.md`).
+
+## W8A16 tile variants
+
+The `w8a16_gemm` entry keeps its default build (`BLOCK_N=64`, `BLOCK_K=128`, 4 warps) at top level and lists the other 17 points of `BLOCK_N` {16, 32, 64} x `BLOCK_K` {128, 256, 512} x `num_warps` {2, 4} under `variants`. That is the autotune space of `patches/vllm/w8a16/low_latency_gemm.py:239-248` without `num_stages`: Triton 3.7.1 does not pipeline this loop, and stages 2, 3 and 4 produce byte-identical cubins, so every variant uses 3. `BLOCK_M` stays 16 with grid `(cdiv(M,16), cdiv(N,BLOCK_N))`. Each variant is named `n<BLOCK_N>_k<BLOCK_K>_w<warps>`, has its own `w8a16_gemm.<name>.cubin`/`.ptx`, SHA-256, entry symbol, shared-memory size and the same `hidden_arguments`, and passes the same PTX parameter-count check at build time. Shared memory peaks at exactly 48 KiB (`n64_k512_*`); the executor rejects any build above 48 KiB because it does not set the opt-in launch attribute. At load the executor hash-checks and resolves every variant, not only the one a table selects.
+
+Cubin hashes depend on the build path (PTX line info embeds source and site-packages paths). The top-level entries in `docs/kernels-layer0.manifest.json` come from the serving-image build; the variant entries came from a local Triton 3.7.1 build and serve as metadata and a test fixture. Rebuild in the image before a window; the executor checks hashes against whatever manifest sits beside the cubins.
 
 ## Reproducible build
 

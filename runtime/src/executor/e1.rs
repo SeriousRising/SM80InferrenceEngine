@@ -8,8 +8,8 @@ use crate::execution_package::ExecutionPackage;
 use super::compare::{OutputComparisons, compare_router_sets};
 use super::npz::{NpyArray, NpzFile};
 use super::{
-    DecodeRequest, ExecutorError, HC_STREAMS, HIDDEN_SIZE, Layer0Executor, LoadTiming,
-    MAX_REQUESTS, StepOutput, StepTiming,
+    DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, Layer0Executor,
+    LoadTiming, MAX_REQUESTS, StepOutput, StepTiming,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -62,7 +62,15 @@ pub fn run_e1_comparison(
     input_path: impl AsRef<Path>,
     expected_path: impl AsRef<Path>,
 ) -> Result<E1Report, ExecutorError> {
-    run_e1_comparison_with_bench(ctx, package_path, kernels_dir, input_path, expected_path, 0)
+    run_e1_comparison_with_bench(
+        ctx,
+        package_path,
+        kernels_dir,
+        input_path,
+        expected_path,
+        0,
+        &ExecutorOptions::default(),
+    )
 }
 
 pub fn run_e1_comparison_with_bench(
@@ -72,6 +80,7 @@ pub fn run_e1_comparison_with_bench(
     input_path: impl AsRef<Path>,
     expected_path: impl AsRef<Path>,
     benchmark_steps: usize,
+    options: &ExecutorOptions,
 ) -> Result<E1Report, ExecutorError> {
     let mut timing = PhaseTiming::default();
     let package_path = package_path.as_ref();
@@ -82,7 +91,8 @@ pub fn run_e1_comparison_with_bench(
     })?;
     timing.package_read_seconds = started.elapsed().as_secs_f64();
     let package = ExecutionPackage::parse(&package_bytes)?;
-    let (executor, load_timing) = Layer0Executor::load_timed(ctx, package, kernels_dir)?;
+    let (executor, load_timing) =
+        Layer0Executor::load_with_options(ctx, package, kernels_dir, options)?;
     timing.load = load_timing;
     run_e1_with_executor_and_bench(executor, input_path, expected_path, benchmark_steps, timing)
 }

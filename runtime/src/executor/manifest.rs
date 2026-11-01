@@ -18,7 +18,12 @@ pub(crate) struct KernelSpec {
     pub sha256: [u8; 32],
     pub num_warps: u32,
     pub shared_memory_bytes: u32,
+    /// Alternative tile builds with the same arguments; `name` holds the variant label.
+    pub variants: Vec<KernelSpec>,
 }
+
+/// Tuning-table name for a kernel's top-level build.
+pub(crate) const DEFAULT_VARIANT: &str = "default";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct KernelArgument {
@@ -59,16 +64,6 @@ impl KernelManifest {
             if !names.insert(name.clone()) {
                 return Err(ExecutorError::Manifest(format!("duplicate kernel {name}")));
             }
-            let cubin = string(required(entry, "cubin")?, "kernel.cubin")?.to_owned();
-            if cubin.is_empty()
-                || cubin.contains(['/', '\\', '\0'])
-                || cubin == "."
-                || cubin == ".."
-            {
-                return Err(ExecutorError::Manifest(format!(
-                    "unsafe cubin path for {name}"
-                )));
-            }
             let arguments = array(required(entry, "arguments")?, "kernel.arguments")?
                 .iter()
                 .map(|argument| {
@@ -80,58 +75,99 @@ impl KernelManifest {
                     })
                 })
                 .collect::<Result<Vec<_>, ExecutorError>>()?;
-            let hidden = array(
-                required(entry, "hidden_arguments")?,
-                "kernel.hidden_arguments",
-            )?;
-            let hidden_names = hidden
-                .iter()
-                .map(|argument| {
-                    let argument = object(argument, "hidden argument")?;
-                    let hidden_name = string(required(argument, "name")?, "hidden.name")?;
-                    // Scratch-using kernels would need a per-launch buffer the executor does not allocate yet.
-                    if number(required(argument, "bytes")?, "hidden.bytes")? != 0 {
+            let mut spec = compiled_kernel(entry, name.clone(), arguments.clone())?;
+            if let Some(variants) = entry.get("variants") {
+                let mut labels = HashSet::new();
+                for variant in array(variants, "kernel.variants")? {
+                    let variant = object(variant, "kernel variant")?;
+                    let label = string(required(variant, "name")?, "variant.name")?.to_owned();
+                    if label.is_empty()
+                        || label == DEFAULT_VARIANT
+                        || label.contains(['/', '\0'])
+                        || !labels.insert(label.clone())
+                    {
                         return Err(ExecutorError::Manifest(format!(
-                            "{name} needs Triton {hidden_name} memory, which the executor does not provide"
+                            "invalid or duplicate variant {label:?} for {name}"
                         )));
                     }
-                    Ok(hidden_name)
-                })
-                .collect::<Result<Vec<_>, ExecutorError>>()?;
-            if hidden_names != ["global_scratch", "profile_scratch"] {
-                return Err(ExecutorError::Manifest(format!(
-                    "{name} must declare Triton's global_scratch and profile_scratch parameters"
-                )));
-            }
-            let num_warps = number(required(entry, "num_warps")?, "kernel.num_warps")?;
-            if num_warps == 0 || num_warps > 32 {
-                return Err(ExecutorError::Manifest(format!(
-                    "invalid num_warps for {name}"
-                )));
-            }
-            let spec = KernelSpec {
-                grid: Grid::parse(string(required(entry, "grid")?, "kernel.grid")?)?,
-                name,
-                entry_symbol: string(required(entry, "entry_symbol")?, "kernel.entry_symbol")?
-                    .to_owned(),
-                arguments,
-                cubin,
-                sha256: parse_sha256(string(required(entry, "sha256")?, "kernel.sha256")?)?,
-                num_warps,
-                shared_memory_bytes: number(
-                    required(entry, "shared_memory_bytes")?,
-                    "kernel.shared_memory_bytes",
-                )?,
-            };
-            if spec.entry_symbol.is_empty() || spec.entry_symbol.contains('\0') {
-                return Err(ExecutorError::Manifest(
-                    "entry symbol is empty or contains NUL".to_owned(),
-                ));
+                    spec.variants
+                        .push(compiled_kernel(variant, label, arguments.clone())?);
+                }
             }
             kernels.push(spec);
         }
         Ok(Self { kernels })
     }
+}
+
+/// Fields every compiled cubin carries, for a kernel's default build and each tile variant.
+fn compiled_kernel(
+    entry: &BTreeMap<String, Json>,
+    name: String,
+    arguments: Vec<KernelArgument>,
+) -> Result<KernelSpec, ExecutorError> {
+    let cubin = string(required(entry, "cubin")?, "kernel.cubin")?.to_owned();
+    if cubin.is_empty() || cubin.contains(['/', '\\', '\0']) || cubin == "." || cubin == ".." {
+        return Err(ExecutorError::Manifest(format!(
+            "unsafe cubin path for {name}"
+        )));
+    }
+    let hidden = array(
+        required(entry, "hidden_arguments")?,
+        "kernel.hidden_arguments",
+    )?;
+    let hidden_names = hidden
+        .iter()
+        .map(|argument| {
+            let argument = object(argument, "hidden argument")?;
+            let hidden_name = string(required(argument, "name")?, "hidden.name")?;
+            // Scratch-using kernels would need a per-launch buffer the executor does not allocate yet.
+            if number(required(argument, "bytes")?, "hidden.bytes")? != 0 {
+                return Err(ExecutorError::Manifest(format!(
+                    "{name} needs Triton {hidden_name} memory, which the executor does not provide"
+                )));
+            }
+            Ok(hidden_name)
+        })
+        .collect::<Result<Vec<_>, ExecutorError>>()?;
+    if hidden_names != ["global_scratch", "profile_scratch"] {
+        return Err(ExecutorError::Manifest(format!(
+            "{name} must declare Triton's global_scratch and profile_scratch parameters"
+        )));
+    }
+    let num_warps = number(required(entry, "num_warps")?, "kernel.num_warps")?;
+    if num_warps == 0 || num_warps > 32 {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid num_warps for {name}"
+        )));
+    }
+    let shared_memory_bytes = number(
+        required(entry, "shared_memory_bytes")?,
+        "kernel.shared_memory_bytes",
+    )?;
+    // Above 48 KiB a launch needs the opt-in function attribute, which the executor does not set.
+    if shared_memory_bytes > 48 * 1024 {
+        return Err(ExecutorError::Manifest(format!(
+            "{name} needs {shared_memory_bytes} bytes of shared memory, above 48 KiB"
+        )));
+    }
+    let spec = KernelSpec {
+        grid: Grid::parse(string(required(entry, "grid")?, "kernel.grid")?)?,
+        name,
+        entry_symbol: string(required(entry, "entry_symbol")?, "kernel.entry_symbol")?.to_owned(),
+        arguments,
+        cubin,
+        sha256: parse_sha256(string(required(entry, "sha256")?, "kernel.sha256")?)?,
+        num_warps,
+        shared_memory_bytes,
+        variants: Vec::new(),
+    };
+    if spec.entry_symbol.is_empty() || spec.entry_symbol.contains('\0') {
+        return Err(ExecutorError::Manifest(
+            "entry symbol is empty or contains NUL".to_owned(),
+        ));
+    }
+    Ok(spec)
 }
 
 fn parse_sha256(text: &str) -> Result<[u8; 32], ExecutorError> {

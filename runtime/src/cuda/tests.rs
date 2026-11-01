@@ -292,3 +292,311 @@ fn explicit_release_errors_propagate() {
         }
     }
 }
+
+mod blas {
+    use std::path::Path;
+
+    use super::super::cublaslt::mock::{self as blas_mock, ALGORITHM, Call, HEURISTIC_WORKSPACE};
+    use super::super::cublaslt::{self, CublasLt};
+    use super::super::{Blas, Context, CudaError, DeviceBuffer, Stream};
+    use super::{Operation, context, mock};
+
+    const WORKSPACE: usize = 1 << 20;
+
+    struct Buffers<'ctx> {
+        x: DeviceBuffer<'ctx, u16>,
+        w: DeviceBuffer<'ctx, u16>,
+        y: DeviceBuffer<'ctx, u16>,
+        workspace: DeviceBuffer<'ctx, u8>,
+    }
+
+    fn buffers(context: &Context, m: usize, n: usize, k: usize) -> Buffers<'_> {
+        Buffers {
+            x: context.allocate(m * k).unwrap(),
+            w: context.allocate(n * k).unwrap(),
+            y: context.allocate(m * n).unwrap(),
+            workspace: context.allocate(WORKSPACE).unwrap(),
+        }
+    }
+
+    fn blas(context: &Context) -> Blas<'_> {
+        blas_mock::reset();
+        Blas::with_library(context, blas_mock::library()).unwrap()
+    }
+
+    fn gemm<'ctx>(
+        blas: &Blas<'ctx>,
+        stream: &Stream<'ctx>,
+        buffers: &Buffers<'ctx>,
+        [m, n, k]: [u32; 3],
+    ) -> super::Result<()> {
+        blas.gemm_bf16(
+            stream,
+            &buffers.workspace,
+            &buffers.x,
+            &buffers.w,
+            &buffers.y,
+            m,
+            n,
+            k,
+        )
+        .map(drop)
+    }
+
+    fn expect_blas_error<T>(result: super::Result<T>, expected: &'static str, status: i32) {
+        match result {
+            Err(CudaError::Blas {
+                operation,
+                code,
+                name,
+                ..
+            }) => {
+                assert_eq!((operation, code), (expected, status));
+                assert_eq!(name, "CUBLAS_STATUS_MOCK");
+            }
+            _ => panic!("expected {expected} cuBLASLt error"),
+        }
+    }
+
+    fn plan_calls(m: u64, n: u64, k: u64) -> Vec<Call> {
+        let layout = |rows, cols, ld| Call::LayoutCreate {
+            data_type: cublaslt::R_16BF,
+            rows,
+            cols,
+            ld,
+        };
+        vec![
+            Call::DescCreate {
+                compute: cublaslt::COMPUTE_32F,
+                scale: cublaslt::R_32F,
+            },
+            Call::DescSetAttribute {
+                attribute: cublaslt::DESC_TRANSA,
+                value: cublaslt::OP_T,
+            },
+            Call::DescSetAttribute {
+                attribute: cublaslt::DESC_TRANSB,
+                value: cublaslt::OP_N,
+            },
+            layout(k, n, k as i64),
+            layout(k, m, k as i64),
+            layout(n, m, n as i64),
+            Call::PreferenceCreate,
+            Call::PreferenceSetAttribute {
+                attribute: cublaslt::PREF_MAX_WORKSPACE_BYTES,
+                value: WORKSPACE as u64,
+            },
+            Call::Heuristic { requested: 1 },
+            Call::PreferenceDestroy,
+        ]
+    }
+
+    #[test]
+    fn missing_library_is_a_typed_error() {
+        let context = context();
+        let result = Blas::new(
+            &context,
+            Some(Path::new("/definitely/missing/libcublasLt.so.13")),
+        );
+        assert!(matches!(
+            result,
+            Err(CudaError::LibraryLoad { library, .. })
+                if library == "/definitely/missing/libcublasLt.so.13"
+        ));
+    }
+
+    #[test]
+    fn row_major_gemm_maps_to_a_cached_transposed_column_major_plan() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let buffers = buffers(&context, 5, 336, 10240);
+        mock::clear_calls();
+        gemm(&blas, &stream, &buffers, [5, 336, 10240]).unwrap();
+
+        let layouts = blas_mock::layouts();
+        let mut expected = vec![Call::Create];
+        expected.extend(plan_calls(5, 336, 10240));
+        expected.push(Call::Matmul {
+            a: buffers.w.address(),
+            b: buffers.x.address(),
+            c: buffers.y.address(),
+            d: buffers.y.address(),
+            a_layout: layouts[0],
+            b_layout: layouts[1],
+            d_layout: layouts[2],
+            alpha: 1.0,
+            beta: 0.0,
+            algorithm: ALGORITHM,
+            workspace: buffers.workspace.address(),
+            workspace_bytes: WORKSPACE,
+            stream: stream.inner.handle.get() as usize,
+        });
+        assert_eq!(blas_mock::calls(), expected);
+        assert_eq!(
+            mock::calls(),
+            [Operation::EventCreate, Operation::EventRecord]
+        );
+
+        blas_mock::clear_calls();
+        gemm(&blas, &stream, &buffers, [5, 336, 10240]).unwrap();
+        let calls = blas_mock::calls();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(calls[0], Call::Matmul { .. }));
+
+        blas_mock::clear_calls();
+        gemm(&blas, &stream, &buffers, [1, 336, 10240]).unwrap();
+        assert_eq!(blas_mock::calls()[..10], plan_calls(1, 336, 10240));
+
+        blas_mock::clear_calls();
+        drop(blas);
+        let calls = blas_mock::calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| **call == Call::LayoutDestroy)
+                .count(),
+            6
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| **call == Call::DescDestroy)
+                .count(),
+            2
+        );
+        assert_eq!(calls.last(), Some(&Call::Destroy));
+    }
+
+    #[test]
+    fn gemm_buffers_stay_alive_until_the_stream_fence() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let Buffers { x, w, y, workspace } = buffers(&context, 2, 96, 2560);
+        blas.gemm_bf16(&stream, &workspace, &x, &w, &y, 2, 96, 2560)
+            .unwrap();
+        mock::clear_calls();
+        drop((x, w, y, workspace));
+        assert!(!mock::calls().contains(&Operation::MemoryFree));
+        stream.synchronize().unwrap();
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|operation| **operation == Operation::MemoryFree)
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn gemm_validates_shapes_and_workspace_before_calling_cublas() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let buffers = buffers(&context, 5, 512, 2560);
+        blas_mock::clear_calls();
+        for (shape, what) in [
+            ([6, 512, 2560], "GEMM input"),
+            ([5, 513, 2560], "GEMM weight"),
+            ([10, 512, 1280], "GEMM output"),
+        ] {
+            let result = gemm(&blas, &stream, &buffers, shape);
+            assert!(
+                matches!(result, Err(CudaError::InvalidLength { what: actual, .. }) if actual == what)
+            );
+        }
+        assert!(matches!(
+            gemm(&blas, &stream, &buffers, [0, 512, 2560]),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        assert!(blas_mock::calls().is_empty());
+
+        let small = context.allocate::<u8>(HEURISTIC_WORKSPACE - 1).unwrap();
+        let result = blas.gemm_bf16(
+            &stream, &small, &buffers.x, &buffers.w, &buffers.y, 5, 512, 2560,
+        );
+        assert!(matches!(
+            result,
+            Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected: HEURISTIC_WORKSPACE,
+                ..
+            })
+        ));
+        assert!(
+            !blas_mock::calls()
+                .iter()
+                .any(|call| matches!(call, Call::Matmul { .. }))
+        );
+    }
+
+    #[test]
+    fn cublas_errors_propagate_and_release_partial_plans() {
+        let context = context();
+        let stream = context.stream().unwrap();
+
+        blas_mock::reset();
+        blas_mock::fail_once(blas_mock::Operation::Create);
+        expect_blas_error(
+            Blas::with_library(&context, blas_mock::library()),
+            "cublasLtCreate",
+            7,
+        );
+
+        let blas = blas(&context);
+        let buffers = buffers(&context, 1, 2560, 6144);
+        let shape = [1, 2560, 6144];
+
+        blas_mock::fail_once(blas_mock::Operation::Heuristic);
+        blas_mock::clear_calls();
+        expect_blas_error(
+            gemm(&blas, &stream, &buffers, shape),
+            "cublasLtMatmulAlgoGetHeuristic",
+            7,
+        );
+        let calls = blas_mock::calls();
+        assert_eq!(
+            calls[calls.len() - 5..],
+            [
+                Call::PreferenceDestroy,
+                Call::LayoutDestroy,
+                Call::LayoutDestroy,
+                Call::LayoutDestroy,
+                Call::DescDestroy,
+            ]
+        );
+
+        blas_mock::fail_once(blas_mock::Operation::LayoutCreate);
+        blas_mock::clear_calls();
+        expect_blas_error(
+            gemm(&blas, &stream, &buffers, shape),
+            "cublasLtMatrixLayoutCreate",
+            7,
+        );
+        assert_eq!(blas_mock::calls().last(), Some(&Call::DescDestroy));
+        assert!(!blas_mock::calls().contains(&Call::LayoutDestroy));
+
+        blas_mock::return_no_algorithm();
+        expect_blas_error(
+            gemm(&blas, &stream, &buffers, shape),
+            "cublasLtMatmulAlgoGetHeuristic",
+            15,
+        );
+
+        let blas = self::blas(&context);
+        gemm(&blas, &stream, &buffers, shape).unwrap();
+        blas_mock::fail_once(blas_mock::Operation::Matmul);
+        mock::clear_calls();
+        expect_blas_error(gemm(&blas, &stream, &buffers, shape), "cublasLtMatmul", 7);
+        assert!(!mock::calls().contains(&Operation::EventRecord));
+    }
+
+    #[test]
+    #[ignore = "set SM80_CUBLASLT_LIBRARY to a real libcublasLt.so to check symbol names"]
+    fn real_library_exports_every_symbol() {
+        let path = std::env::var_os("SM80_CUBLASLT_LIBRARY").expect("SM80_CUBLASLT_LIBRARY");
+        CublasLt::load(Some(Path::new(&path))).unwrap();
+        CublasLt::load(None).unwrap();
+    }
+}

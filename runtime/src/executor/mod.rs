@@ -5,6 +5,7 @@ pub mod e1;
 mod grid;
 mod manifest;
 pub mod npz;
+mod tuning;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
-    Context, CudaError, DeviceBuffer, Event, KernelArg, LaunchConfig, PinnedBuffer, Stream,
+    Blas, Context, CudaError, DeviceBuffer, Event, KernelArg, LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
     DType, ExecutionPackage, ExecutionShape, Layout, PackageError, StateBuffer, TensorDescriptor,
@@ -23,7 +24,8 @@ use crate::execution_package::{
 
 use abi::{KERNEL_NAMES, expected_arguments};
 use grid::GridVariables;
-use manifest::{KernelManifest, KernelSpec};
+use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
+pub use tuning::{TUNING_FORMAT, TuningEntry, TuningMeasurement, W8a16Tuning};
 
 pub const MAX_REQUESTS: usize = 16;
 pub const MAX_TOKENS: usize = 5;
@@ -36,6 +38,26 @@ const CONV_HISTORY_ELEMENTS: usize = CONV_DIM * 3;
 const QKVZ_WIDTH: usize = 16384;
 const RMS_EPS: f32 = 1e-6;
 const Q_SCALE: f32 = 0.088_388_35;
+const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
+/// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
+pub const W8A16_TUNE_M: [u32; 9] = [1, 2, 4, 8, 16, 32, 48, 64, 80];
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum GemmBackend {
+    #[default]
+    Triton,
+    /// cuBLASLt from `library`, or found through LD_LIBRARY_PATH when None.
+    Cublas { library: Option<PathBuf> },
+    #[cfg(test)]
+    MockCublas,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExecutorOptions {
+    pub gemm: GemmBackend,
+    /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
+    pub w8a16_tuning: Option<PathBuf>,
+}
 
 #[derive(Debug)]
 pub enum ExecutorError {
@@ -62,6 +84,7 @@ pub enum ExecutorError {
         maximum: usize,
     },
     Npz(String),
+    Tuning(String),
 }
 
 impl fmt::Display for ExecutorError {
@@ -98,6 +121,7 @@ impl fmt::Display for ExecutorError {
                 write!(formatter, "accepted speculative count exceeds {maximum}")
             }
             Self::Npz(message) => write!(formatter, "invalid NPZ input: {message}"),
+            Self::Tuning(message) => write!(formatter, "invalid W8A16 tuning table: {message}"),
         }
     }
 }
@@ -227,6 +251,8 @@ impl Slot {
 
 pub struct Layer0Executor<'ctx> {
     stream: Stream<'ctx>,
+    blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
+    w8a16_tuning: Option<W8a16Tuning>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     modules: HashMap<String, crate::cuda::Module<'ctx>>,
     kernels: HashMap<String, KernelSpec>,
@@ -255,7 +281,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         package: ExecutionPackage<'_>,
         kernels_dir: impl AsRef<Path>,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
-        Self::load_timed_impl(ctx, package, kernels_dir.as_ref(), true)
+        Self::load_with_options(ctx, package, kernels_dir, &ExecutorOptions::default())
+    }
+
+    pub fn load_with_options(
+        ctx: &'ctx Context,
+        package: ExecutionPackage<'_>,
+        kernels_dir: impl AsRef<Path>,
+        options: &ExecutorOptions,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        Self::load_timed_impl(ctx, package, kernels_dir.as_ref(), true, options)
     }
 
     #[cfg(test)]
@@ -265,8 +300,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         kernels_dir: &Path,
         strict_shapes: bool,
     ) -> Result<Self, ExecutorError> {
-        Self::load_timed_impl(ctx, package, kernels_dir, strict_shapes)
-            .map(|(executor, _)| executor)
+        Self::load_timed_impl(
+            ctx,
+            package,
+            kernels_dir,
+            strict_shapes,
+            &ExecutorOptions::default(),
+        )
+        .map(|(executor, _)| executor)
     }
 
     fn load_timed_impl(
@@ -274,6 +315,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         package: ExecutionPackage<'_>,
         kernels_dir: &Path,
         strict_shapes: bool,
+        options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         let mut timing = LoadTiming::default();
         let started = Instant::now();
@@ -327,19 +369,25 @@ impl<'ctx> Layer0Executor<'ctx> {
             if actual != expected {
                 return Err(ExecutorError::KernelArgumentMismatch(spec.name));
             }
-            if !modules.contains_key(&spec.cubin) {
-                let path = kernels_dir.join(&spec.cubin);
+            let builds = std::iter::once((spec.name.clone(), &spec)).chain(
+                spec.variants
+                    .iter()
+                    .map(|variant| (format!("{}/{}", spec.name, variant.name), variant)),
+            );
+            for (label, build) in builds {
+                let path = kernels_dir.join(&build.cubin);
                 let image = std::fs::read(&path).map_err(|source| ExecutorError::Io {
                     path: path.clone(),
                     source,
                 })?;
-                if sha256(&image).as_bytes() != &spec.sha256 {
-                    return Err(ExecutorError::KernelHashMismatch(spec.name));
+                if sha256(&image).as_bytes() != &build.sha256 {
+                    return Err(ExecutorError::KernelHashMismatch(label));
                 }
-                modules.insert(spec.cubin.clone(), ctx.load_module(&image)?);
+                if !modules.contains_key(&build.cubin) {
+                    modules.insert(build.cubin.clone(), ctx.load_module(&image)?);
+                }
+                modules[&build.cubin].get_function(&build.entry_symbol)?;
             }
-            let module = &modules[&spec.cubin];
-            module.get_function(&spec.entry_symbol)?;
             kernels.insert(spec.name.clone(), spec);
         }
         if KERNEL_NAMES.iter().any(|name| !kernels.contains_key(*name)) {
@@ -347,11 +395,30 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "kernel set does not match the executor ABI".to_owned(),
             ));
         }
+        let w8a16_tuning = options
+            .w8a16_tuning
+            .as_deref()
+            .map(|path| load_tuning(path, &kernels["w8a16_gemm"]))
+            .transpose()?;
+        let blas = match &options.gemm {
+            GemmBackend::Triton => None,
+            GemmBackend::Cublas { library } => Some(Blas::new(ctx, library.as_deref())?),
+            #[cfg(test)]
+            GemmBackend::MockCublas => Some(Blas::with_library(
+                ctx,
+                crate::cuda::cublaslt::mock::library(),
+            )?),
+        };
+        let blas = blas
+            .map(|blas| Ok::<_, CudaError>((blas, ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)))
+            .transpose()?;
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
         Ok((
             Self {
                 stream,
+                blas,
+                w8a16_tuning,
                 tensors,
                 modules,
                 kernels,
@@ -819,8 +886,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 2560,
             )?;
         } else {
-            self.launch(
+            self.launch_spec(
                 "w8a16_gemm",
+                self.w8a16_build(tokens),
                 tokens,
                 batch,
                 QKVZ_WIDTH as u32,
@@ -1070,20 +1138,121 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        self.launch(
-            "bf16_gemm",
-            m,
-            m,
-            n,
-            &[
-                input.as_arg(),
-                self.tensor(weight)?.as_arg(),
-                output.as_arg(),
-                (m as i32).into(),
-                (n as i32).into(),
-                (k as i32).into(),
-            ],
-        )
+        let Some((blas, workspace)) = &self.blas else {
+            return self.launch(
+                "bf16_gemm",
+                m,
+                m,
+                n,
+                &[
+                    input.as_arg(),
+                    self.tensor(weight)?.as_arg(),
+                    output.as_arg(),
+                    (m as i32).into(),
+                    (n as i32).into(),
+                    (k as i32).into(),
+                ],
+            );
+        };
+        let TensorBuffer::Bf16(weight) = self.tensor(weight)? else {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "{weight} is not a BF16 tensor"
+            )));
+        };
+        self.timed("cublas_bf16_gemm".to_owned(), || {
+            Ok(blas.gemm_bf16(&self.stream, workspace, input, weight, output, m, n, k)?)
+        })
+    }
+
+    /// The W8A16 build the tuning table picks for this M, or the manifest default.
+    fn w8a16_build(&self, m: u32) -> &KernelSpec {
+        let spec = &self.kernels["w8a16_gemm"];
+        self.w8a16_tuning
+            .as_ref()
+            .and_then(|tuning| tuning.select(QKVZ_WIDTH as u32, HIDDEN_SIZE as u32, m))
+            .and_then(|name| spec.variants.iter().find(|variant| variant.name == name))
+            .unwrap_or(spec)
+    }
+
+    /// Times every W8A16 build at each M on the real in_proj_qkvz shape and picks the fastest
+    /// per M. Inputs are whatever the scratch buffers hold; only timing is measured.
+    pub fn tune_w8a16(
+        &self,
+        m_values: &[u32],
+        repetitions: usize,
+    ) -> Result<W8a16Tuning, ExecutorError> {
+        if repetitions == 0 || m_values.iter().any(|m| !(1..=80).contains(m)) {
+            return Err(ExecutorError::InvalidBatch(
+                "tuning needs repetitions and M values in 1..=80".to_owned(),
+            ));
+        }
+        let spec = &self.kernels["w8a16_gemm"];
+        let (n, k) = (QKVZ_WIDTH as u32, HIDDEN_SIZE as u32);
+        let mut tuning = W8a16Tuning::default();
+        for &m in m_values {
+            let mut best: Option<(f64, &str)> = None;
+            for build in std::iter::once(spec).chain(&spec.variants) {
+                let launch = || {
+                    self.launch_spec(
+                        "w8a16_gemm",
+                        build,
+                        m,
+                        1,
+                        n,
+                        &[
+                            self.scratch.attn_input.as_arg(),
+                            self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")?
+                                .as_arg(),
+                            self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale")?
+                                .as_arg(),
+                            self.scratch.qkvz.as_arg(),
+                            (m as i32).into(),
+                            (n as i32).into(),
+                            (k as i32).into(),
+                        ],
+                    )
+                };
+                for _ in 0..3 {
+                    launch()?;
+                }
+                self.timed_kernels.borrow_mut().clear();
+                self.record_kernel_timing.set(true);
+                let launched = (0..repetitions).try_for_each(|_| launch());
+                self.record_kernel_timing.set(false);
+                let timed = std::mem::take(&mut *self.timed_kernels.borrow_mut());
+                launched?;
+                self.stream.synchronize()?;
+                let mut samples = timed
+                    .iter()
+                    .map(|kernel| Ok(f64::from(kernel.start.elapsed_time(&kernel.end)?) / 1000.0))
+                    .collect::<Result<Vec<_>, CudaError>>()?;
+                samples.sort_by(f64::total_cmp);
+                let median = samples[samples.len() / 2];
+                let variant = if std::ptr::eq(build, spec) {
+                    DEFAULT_VARIANT
+                } else {
+                    build.name.as_str()
+                };
+                tuning.measurements.push(TuningMeasurement {
+                    n,
+                    k,
+                    m,
+                    variant: variant.to_owned(),
+                    median_seconds: median,
+                });
+                if best.is_none_or(|(fastest, _)| median < fastest) {
+                    best = Some((median, variant));
+                }
+            }
+            let (_, variant) = best.expect("the default build is always measured");
+            tuning.entries.push(TuningEntry {
+                n,
+                k,
+                m_max: m,
+                variant: variant.to_owned(),
+            });
+        }
+        Ok(tuning)
     }
 
     fn launch(
@@ -1094,7 +1263,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
-        let spec = &self.kernels[name];
+        self.launch_spec(name, &self.kernels[name], m, b, n, arguments)
+    }
+
+    fn launch_spec(
+        &self,
+        name: &str,
+        spec: &KernelSpec,
+        m: u32,
+        b: u32,
+        n: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
         let expected = expected_arguments(name).expect("validated kernel");
         if arguments.len() != expected.len() {
             return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
@@ -1106,22 +1286,35 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut with_hidden = Vec::with_capacity(arguments.len() + 2);
         with_hidden.extend(arguments.iter().cloned());
         with_hidden.extend([KernelArg::from(0u64), KernelArg::from(0u64)]);
+        let label = if spec.name == name {
+            name.to_owned()
+        } else {
+            format!("{name}/{}", spec.name)
+        };
+        self.timed(label, || {
+            Ok(self.stream.launch(
+                &function,
+                LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
+                &with_hidden,
+            )?)
+        })
+    }
+
+    fn timed(
+        &self,
+        name: String,
+        enqueue: impl FnOnce() -> Result<Event<'ctx>, ExecutorError>,
+    ) -> Result<(), ExecutorError> {
         let start = if self.record_kernel_timing.get() {
             Some(self.stream.record_event()?)
         } else {
             None
         };
-        let end = self.stream.launch(
-            &function,
-            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-            &with_hidden,
-        )?;
+        let end = enqueue()?;
         if let Some(start) = start {
-            self.timed_kernels.borrow_mut().push(TimedKernel {
-                name: name.to_owned(),
-                start,
-                end,
-            });
+            self.timed_kernels
+                .borrow_mut()
+                .push(TimedKernel { name, start, end });
         }
         Ok(())
     }
@@ -1231,6 +1424,28 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.stream.synchronize()?;
         Ok(())
     }
+}
+
+fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let tuning = W8a16Tuning::parse(&text)?;
+    for entry in &tuning.entries {
+        if entry.variant != DEFAULT_VARIANT
+            && !spec
+                .variants
+                .iter()
+                .any(|variant| variant.name == entry.variant)
+        {
+            return Err(ExecutorError::Tuning(format!(
+                "unknown w8a16_gemm variant {}",
+                entry.variant
+            )));
+        }
+    }
+    Ok(tuning)
 }
 
 fn read_range<'ctx, T: crate::cuda::Element>(

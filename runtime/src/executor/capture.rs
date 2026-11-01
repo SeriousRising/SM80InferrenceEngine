@@ -14,8 +14,8 @@ use super::e1::{
 };
 use super::npz::NpzFile;
 use super::{
-    CONV_DIM, DecodeRequest, ExecutorError, HC_STREAMS, HIDDEN_SIZE, InitialState, Layer0Executor,
-    PendingInput, RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput,
+    CONV_DIM, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, InitialState,
+    Layer0Executor, PendingInput, RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -45,7 +45,15 @@ pub fn run_capture_comparison(
     capture_dir: impl AsRef<Path>,
     step: &str,
 ) -> Result<CaptureReport, ExecutorError> {
-    run_capture_comparison_with_bench(ctx, package_path, kernels_dir, capture_dir, step, 0)
+    run_capture_comparison_with_bench(
+        ctx,
+        package_path,
+        kernels_dir,
+        capture_dir,
+        step,
+        0,
+        &ExecutorOptions::default(),
+    )
 }
 
 pub fn run_capture_comparison_with_bench(
@@ -55,6 +63,7 @@ pub fn run_capture_comparison_with_bench(
     capture_dir: impl AsRef<Path>,
     step: &str,
     benchmark_steps: usize,
+    options: &ExecutorOptions,
 ) -> Result<CaptureReport, ExecutorError> {
     let mut timing = PhaseTiming::default();
     let package_path = package_path.as_ref();
@@ -67,8 +76,12 @@ pub fn run_capture_comparison_with_bench(
     let reference =
         Layer0Reference::from_package(ExecutionPackage::parse(&package_bytes)?.validate()?)
             .map_err(|error| ExecutorError::Npz(error.to_string()))?;
-    let (executor, load_timing) =
-        Layer0Executor::load_timed(ctx, ExecutionPackage::parse(&package_bytes)?, kernels_dir)?;
+    let (executor, load_timing) = Layer0Executor::load_with_options(
+        ctx,
+        ExecutionPackage::parse(&package_bytes)?,
+        kernels_dir,
+        options,
+    )?;
     timing.load = load_timing;
     run_with_executor(
         executor,

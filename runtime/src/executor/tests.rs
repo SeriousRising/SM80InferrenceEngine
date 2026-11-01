@@ -62,11 +62,41 @@ fn layout(layout: Layout) -> &'static str {
 }
 
 fn tiny_package() -> Vec<u8> {
+    package_with(|_| false)
+}
+
+/// Real shapes for the BF16 weights cuBLAS reads (it checks buffer lengths); others stay [1].
+fn package_with_gemm_weights() -> Vec<u8> {
+    package_with(|spec| {
+        spec.dtype == DType::Bf16
+            && spec.shape.len() == 2
+            && spec.name != "layers.0.linear_attn.in_proj_qkvz.weight"
+    })
+}
+
+fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
+    let shapes: Vec<Vec<u64>> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            if real_shape(spec) {
+                spec.shape.to_vec()
+            } else {
+                vec![1]
+            }
+        })
+        .collect();
     let widths: Vec<_> = TENSOR_SPECS
         .iter()
-        .map(|spec| spec.dtype.byte_width() as usize)
+        .zip(&shapes)
+        .map(|(spec, shape)| {
+            spec.dtype.byte_width() as usize * shape.iter().product::<u64>() as usize
+        })
         .collect();
     let payloads: Vec<_> = widths.iter().map(|width| vec![0_u8; *width]).collect();
+    let digests: Vec<_> = payloads
+        .iter()
+        .map(|payload| digest_hex(sha256(payload).as_bytes()))
+        .collect();
     let mut offsets = vec![0_usize; TENSOR_SPECS.len()];
     let mut file_bytes = 0_usize;
     for _ in 0..8 {
@@ -100,14 +130,19 @@ fn tiny_package() -> Vec<u8> {
         }
         lines.push(format!("tensor_count {}", TENSOR_SPECS.len()));
         for (index, spec) in TENSOR_SPECS.iter().enumerate() {
+            let shape = shapes[index]
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             lines.push(format!(
-                "tensor {} {} 1 {} {} {} {}",
+                "tensor {} {} {shape} {} {} {} {}",
                 spec.name,
                 dtype(spec.dtype),
                 layout(spec.layout),
                 offsets[index],
                 widths[index],
-                digest_hex(sha256(&payloads[index]).as_bytes())
+                digests[index]
             ));
             lines.push(format!(
                 "provenance {} copy synthetic.source.{index}",
@@ -145,12 +180,14 @@ fn kernels() -> Directory {
     let parsed = KernelManifest::parse(REAL_MANIFEST).unwrap();
     let mut text = REAL_MANIFEST.to_owned();
     for spec in parsed.kernels {
-        let image = format!("mock cubin for {}", spec.cubin);
-        text = text.replace(
-            &digest_hex(&spec.sha256),
-            &digest_hex(sha256(image.as_bytes()).as_bytes()),
-        );
-        std::fs::write(directory.0.join(&spec.cubin), image).unwrap();
+        for build in std::iter::once(&spec).chain(&spec.variants) {
+            let image = format!("mock cubin for {}", build.cubin);
+            text = text.replace(
+                &digest_hex(&build.sha256),
+                &digest_hex(sha256(image.as_bytes()).as_bytes()),
+            );
+            std::fs::write(directory.0.join(&build.cubin), image).unwrap();
+        }
     }
     std::fs::write(directory.0.join("manifest.json"), text).unwrap();
     directory
@@ -765,4 +802,337 @@ fn e1_mock_path_reports_both_profiles() {
     assert!(report.vllm_envelope_passed);
     assert_eq!(mock::launches().len(), 29);
     assert!(report.failures.is_empty());
+}
+
+fn load_with<'ctx>(
+    ctx: &'ctx Context,
+    package: &[u8],
+    directory: &Directory,
+    options: &ExecutorOptions,
+) -> Result<Layer0Executor<'ctx>, ExecutorError> {
+    Layer0Executor::load_timed_impl(
+        ctx,
+        ExecutionPackage::parse(package).unwrap(),
+        &directory.0,
+        false,
+        options,
+    )
+    .map(|(executor, _)| executor)
+}
+
+fn write_tuning(directory: &Directory, entries: &[(u32, &str)]) -> ExecutorOptions {
+    let tuning = W8a16Tuning {
+        entries: entries
+            .iter()
+            .map(|(m_max, variant)| TuningEntry {
+                n: QKVZ_WIDTH as u32,
+                k: HIDDEN_SIZE as u32,
+                m_max: *m_max,
+                variant: (*variant).to_owned(),
+            })
+            .collect(),
+        measurements: Vec::new(),
+    };
+    let path = directory.0.join("tuning.json");
+    std::fs::write(&path, tuning.to_json()).unwrap();
+    ExecutorOptions {
+        w8a16_tuning: Some(path),
+        ..ExecutorOptions::default()
+    }
+}
+
+fn w8a16_launch(executor: &mut Layer0Executor<'_>, tokens: usize) -> mock::LaunchRecord {
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(request, tokens)]).unwrap();
+    executor.commit(request, 0).unwrap();
+    executor.release(request).unwrap();
+    mock::launches()
+        .into_iter()
+        .find(|launch| launch.name == "w8a16_gemm_kernel")
+        .unwrap()
+}
+
+#[test]
+fn cublas_backend_replaces_exactly_the_ten_triton_gemms_in_order() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 5)).collect();
+    mock::clear_launches();
+    crate::cuda::cublaslt::mock::clear_calls();
+    let (_, timing) = executor.step_timed(&decodes).unwrap();
+
+    let expected: Vec<_> = golden(20, 4)
+        .into_iter()
+        .filter(|(name, _)| name != "bf16_gemm_kernel")
+        .collect();
+    let actual: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    assert_eq!(actual, expected);
+    let shapes: Vec<_> = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            crate::cuda::cublaslt::mock::Call::LayoutCreate { rows, cols, .. } => {
+                Some((rows, cols))
+            }
+            _ => None,
+        })
+        .collect();
+    // Weight layouts (K x N) of the first plan per distinct shape, in step order.
+    let weights: Vec<_> = shapes.chunks(3).map(|plan| plan[0]).collect();
+    assert_eq!(
+        weights,
+        [
+            (10240, 336),
+            (320, 10240),
+            (2560, 96),
+            (6144, 2560),
+            (2560, 512),
+            (2560, 1280),
+            (640, 2560),
+            (2560, 1),
+        ]
+    );
+    assert!(shapes.chunks(3).all(|plan| plan[1].1 == 20));
+    let names: Vec<_> = timing
+        .kernels
+        .iter()
+        .map(|kernel| kernel.name.as_str())
+        .collect();
+    assert_eq!(names.len(), 29);
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| **name == "cublas_bf16_gemm")
+            .count(),
+        10
+    );
+    assert_eq!(names[2], "cublas_bf16_gemm");
+    assert_eq!(names[6], "w8a16_gemm");
+}
+
+#[test]
+fn cublas_backend_rejects_a_short_weight_buffer() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    assert!(matches!(
+        executor.step(&[decode(request, 1)]),
+        Err(ExecutorError::Cuda(CudaError::InvalidLength {
+            what: "GEMM weight",
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn missing_cublas_library_fails_the_load_with_a_typed_error() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::Cublas {
+            library: Some(directory.0.join("libcublasLt.so.13")),
+        },
+        ..ExecutorOptions::default()
+    };
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &options),
+        Err(ExecutorError::Cuda(CudaError::LibraryLoad { .. }))
+    ));
+}
+
+#[test]
+fn tuning_table_selects_the_w8a16_variant_per_m_bucket() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = write_tuning(
+        &directory,
+        &[(1, "n16_k512_w2"), (16, "default"), (48, "n32_k256_w4")],
+    );
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let launch = w8a16_launch(&mut executor, 1);
+    assert_eq!((launch.grid, launch.block), ([1, 1024, 1], [64, 1, 1]));
+    let launch = w8a16_launch(&mut executor, 2);
+    assert_eq!((launch.grid, launch.block), ([1, 256, 1], [128, 1, 1]));
+    let decodes: Vec<_> = (0..4)
+        .map(|_| decode(executor.acquire().unwrap(), 5))
+        .collect();
+    mock::clear_launches();
+    let (_, timing) = executor.step_timed(&decodes).unwrap();
+    let launch = mock::launches()
+        .into_iter()
+        .find(|launch| launch.name == "w8a16_gemm_kernel")
+        .unwrap();
+    assert_eq!((launch.grid, launch.block), ([2, 512, 1], [128, 1, 1]));
+    assert_eq!(timing.kernels[6].name, "w8a16_gemm/n32_k256_w4");
+
+    // Above every bucket, and without a table, the manifest default runs.
+    let mut untuned = load(&ctx, &package, &directory);
+    let launch = w8a16_launch(&mut untuned, 1);
+    assert_eq!((launch.grid, launch.block), ([1, 256, 1], [128, 1, 1]));
+}
+
+#[test]
+fn tuning_table_parsing_and_validation() {
+    let table = W8a16Tuning {
+        entries: vec![
+            TuningEntry {
+                n: 16384,
+                k: 2560,
+                m_max: 16,
+                variant: "n32_k256_w4".to_owned(),
+            },
+            TuningEntry {
+                n: 16384,
+                k: 2560,
+                m_max: 1,
+                variant: "default".to_owned(),
+            },
+        ],
+        measurements: vec![TuningMeasurement {
+            n: 16384,
+            k: 2560,
+            m: 1,
+            variant: "default".to_owned(),
+            median_seconds: 4e-5,
+        }],
+    };
+    let text = table.to_json();
+    let parsed = W8a16Tuning::parse(&text).unwrap();
+    assert_eq!(parsed.entries, table.entries);
+    assert_eq!(parsed.select(16384, 2560, 1), Some("default"));
+    assert_eq!(parsed.select(16384, 2560, 2), Some("n32_k256_w4"));
+    assert_eq!(parsed.select(16384, 2560, 16), Some("n32_k256_w4"));
+    assert_eq!(parsed.select(16384, 2560, 17), None);
+    assert_eq!(parsed.select(2560, 6144, 1), None);
+
+    for bad in [
+        text.replace(TUNING_FORMAT, "sm80-w8a16-tuning/v0"),
+        text.replace("\"m_max\": 1,", "\"m_max\": 0,"),
+        text.replace("\"m_max\": 1,", "\"m_max\": 16,"),
+        text.replace("\"variant\": \"default\"", "\"variant\": 3"),
+        "{".to_owned(),
+    ] {
+        assert!(
+            matches!(W8a16Tuning::parse(&bad), Err(ExecutorError::Tuning(_))),
+            "{bad}"
+        );
+    }
+
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = write_tuning(&directory, &[(1, "n128_k64_w4")]);
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &options),
+        Err(ExecutorError::Tuning(message)) if message.contains("n128_k64_w4")
+    ));
+}
+
+#[test]
+fn every_w8a16_variant_is_hash_checked_and_resolved_at_load() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    mock::clear_calls();
+    let _executor = load(&ctx, &package, &directory);
+    let resolved = mock::calls()
+        .iter()
+        .filter(|operation| **operation == Operation::ModuleGetFunction)
+        .count();
+    assert_eq!(resolved, 16 + 17);
+
+    std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
+    let result = Layer0Executor::load_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+    );
+    assert!(matches!(
+        result,
+        Err(ExecutorError::KernelHashMismatch(name)) if name == "w8a16_gemm/n32_k512_w2"
+    ));
+}
+
+#[test]
+fn manifest_variants_are_validated() {
+    let manifest: serde_json::Value = serde_json::from_str(REAL_MANIFEST).unwrap();
+    let edit = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut manifest = manifest.clone();
+        let kernel = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|kernel| kernel["name"] == "w8a16_gemm")
+            .unwrap();
+        change(&mut kernel["variants"]);
+        KernelManifest::parse(&manifest.to_string())
+    };
+    assert_eq!(edit(&|_| {}).unwrap().kernels[5].variants.len(), 17);
+    let changes: [&dyn Fn(&mut serde_json::Value); 5] = [
+        &|variants| variants[1]["name"] = variants[0]["name"].clone(),
+        &|variants| variants[0]["name"] = "default".into(),
+        &|variants| variants[0]["shared_memory_bytes"] = 49153.into(),
+        &|variants| variants[0]["hidden_arguments"] = serde_json::json!([]),
+        &|variants| variants[0]["cubin"] = "../x.cubin".into(),
+    ];
+    for change in changes {
+        assert!(matches!(edit(change), Err(ExecutorError::Manifest(_))));
+    }
+}
+
+#[test]
+fn tune_times_every_w8a16_build_at_each_m() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let executor = load(&ctx, &package, &directory);
+    mock::clear_launches();
+    let tuning = executor.tune_w8a16(&[1, 48], 2).unwrap();
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 2 * 18 * (3 + 2));
+    assert!(
+        launches
+            .iter()
+            .all(|launch| launch.name == "w8a16_gemm_kernel")
+    );
+    assert_eq!(launches[0].grid, [1, 256, 1]);
+    assert_eq!(launches[5].grid, [1, 1024, 1]);
+    assert_eq!(launches[90].grid, [3, 256, 1]);
+    assert_eq!(tuning.measurements.len(), 36);
+    assert!(
+        tuning
+            .measurements
+            .iter()
+            .all(|measurement| (measurement.median_seconds - 0.00125).abs() < 1e-9)
+    );
+    // Mock timings tie, so the first-measured default wins every bucket.
+    assert_eq!(
+        tuning
+            .entries
+            .iter()
+            .map(|entry| (entry.m_max, entry.variant.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "default"), (48, "default")]
+    );
+    assert!(executor.tune_w8a16(&[81], 1).is_err());
+    assert!(executor.tune_w8a16(&[1], 0).is_err());
 }

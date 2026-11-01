@@ -49,29 +49,54 @@ class KernelManifestTest(unittest.TestCase):
         )
         self.assertEqual(len(self.manifest["kernels"]), 16)
         names = set()
-        required = {
-            "name", "entry_symbol", "arguments", "constexprs", "num_warps",
+        build = {
+            "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
             "num_stages", "shared_memory_bytes", "grid", "cubin", "ptx", "sha256",
         }
         for kernel in self.manifest["kernels"]:
-            self.assertEqual(set(kernel), required)
-            self.assertIsInstance(kernel["entry_symbol"], str)
-            self.assertTrue(kernel["entry_symbol"])
-            self.assertIsInstance(kernel["arguments"], list)
+            extra = {"variants"} if kernel["name"] == "w8a16_gemm" else set()
+            self.assertEqual(set(kernel), build | {"arguments"} | extra)
             for argument in kernel["arguments"]:
                 self.assertEqual(set(argument), {"name", "type"})
                 self.assertIsInstance(argument["type"], str)
-            self.assertIsInstance(kernel["constexprs"], dict)
-            self.assertIsInstance(kernel["num_warps"], int)
-            self.assertIsInstance(kernel["num_stages"], int)
-            self.assertIsInstance(kernel["shared_memory_bytes"], int)
-            self.assertIsInstance(kernel["grid"], str)
-            cubin = (self.out / kernel["cubin"]).read_bytes()
-            self.assertTrue(cubin)
-            self.assertTrue((self.out / kernel["ptx"]).read_text().strip())
-            self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+            for compiled in [kernel, *kernel.get("variants", [])]:
+                self.assert_build(compiled)
             names.add(kernel["name"])
         self.assertEqual(len(names), len(self.manifest["kernels"]))
+
+    def assert_build(self, kernel):
+        self.assertIsInstance(kernel["entry_symbol"], str)
+        self.assertTrue(kernel["entry_symbol"])
+        self.assertEqual(
+            [hidden["name"] for hidden in kernel["hidden_arguments"]],
+            ["global_scratch", "profile_scratch"],
+        )
+        self.assertIsInstance(kernel["constexprs"], dict)
+        self.assertIsInstance(kernel["num_warps"], int)
+        self.assertIsInstance(kernel["num_stages"], int)
+        self.assertLessEqual(kernel["shared_memory_bytes"], 48 * 1024)
+        self.assertIsInstance(kernel["grid"], str)
+        cubin = (self.out / kernel["cubin"]).read_bytes()
+        self.assertTrue(cubin)
+        self.assertTrue((self.out / kernel["ptx"]).read_text().strip())
+        self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+
+    def test_w8a16_variants_cover_the_tile_space_once(self):
+        kernel = next(k for k in self.manifest["kernels"] if k["name"] == "w8a16_gemm")
+        tiles = {
+            (build["constexprs"]["BLOCK_N"], build["constexprs"]["BLOCK_K"], build["num_warps"])
+            for build in [kernel, *kernel["variants"]]
+        }
+        self.assertEqual(len(tiles), len(kernel["variants"]) + 1)
+        self.assertEqual(len(tiles), 18)
+        for variant in kernel["variants"]:
+            block_n = variant["constexprs"]["BLOCK_N"]
+            self.assertEqual(
+                variant["name"],
+                f"n{block_n}_k{variant['constexprs']['BLOCK_K']}_w{variant['num_warps']}",
+            )
+            self.assertEqual(variant["grid"], f"(cdiv(M, 16), cdiv(N, {block_n}), 1)")
+            self.assertEqual(variant["cubin"], f"w8a16_gemm.{variant['name']}.cubin")
 
     def test_reference_steps_have_kernels(self):
         names = {kernel["name"] for kernel in self.manifest["kernels"]}

@@ -3,15 +3,19 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
+use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::capture::run_capture_comparison_with_bench;
 use sm80_runtime::executor::e1::{
     BenchmarkReport, PhaseTiming, TimingSummary, run_e1_comparison_with_bench,
 };
-use sm80_runtime::executor::{StepTiming, compare::verdict};
+use sm80_runtime::executor::{
+    ExecutorOptions, GemmBackend, Layer0Executor, StepTiming, W8A16_TUNE_M, compare::verdict,
+};
 
 enum Mode {
     E1 { input: PathBuf, expected: PathBuf },
     Capture { directory: PathBuf, step: String },
+    Tune { output: PathBuf },
 }
 
 struct Arguments {
@@ -21,6 +25,7 @@ struct Arguments {
     device: i32,
     bench: usize,
     timing_json: Option<PathBuf>,
+    options: ExecutorOptions,
 }
 
 fn arguments() -> Result<Option<Arguments>, String> {
@@ -33,11 +38,15 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut device = 0;
     let mut bench = 0;
     let mut timing_json = None;
+    let mut gemm = "triton".to_owned();
+    let mut cublaslt = None;
+    let mut tune = None;
+    let mut options = ExecutorOptions::default();
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE]"
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS]\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -62,15 +71,26 @@ fn arguments() -> Result<Option<Arguments>, String> {
                     .map_err(|_| "--bench must be a nonnegative integer".to_owned())?
             }
             "--timing-json" => timing_json = Some(PathBuf::from(value)),
+            "--gemm" => gemm = value,
+            "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
+            "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
+            "--tune" => tune = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown argument {argument}")),
         }
     }
-    let mode = match (input, expected, capture, step) {
-        (Some(input), Some(expected), None, None) => Mode::E1 { input, expected },
-        (None, None, Some(directory), Some(step)) => Mode::Capture { directory, step },
+    options.gemm = match gemm.as_str() {
+        "triton" => GemmBackend::Triton,
+        "cublas" => GemmBackend::Cublas { library: cublaslt },
+        _ => return Err("--gemm must be triton or cublas".to_owned()),
+    };
+    let mode = match (input, expected, capture, step, tune) {
+        (Some(input), Some(expected), None, None, None) => Mode::E1 { input, expected },
+        (None, None, Some(directory), Some(step), None) => Mode::Capture { directory, step },
+        (None, None, None, None, Some(output)) => Mode::Tune { output },
         _ => {
             return Err(
-                "use --input with --expected, or --capture with --step, but not both".to_owned(),
+                "use exactly one of --input with --expected, --capture with --step, or --tune"
+                    .to_owned(),
             );
         }
     };
@@ -81,6 +101,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
         device,
         bench,
         timing_json,
+        options,
     }))
 }
 
@@ -210,6 +231,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 input,
                 expected,
                 arguments.bench,
+                &arguments.options,
             )?;
             print_timing(&report.timing, report.benchmark.as_ref());
             if let Some(path) = arguments.timing_json {
@@ -241,6 +263,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 directory,
                 &step,
                 arguments.bench,
+                &arguments.options,
             )?;
             print_timing(&report.timing, report.benchmark.as_ref());
             if let Some(path) = arguments.timing_json {
@@ -251,6 +274,35 @@ fn run() -> Result<(), Box<dyn Error>> {
                 std::fs::write(path, bytes)?;
             }
             finish(report.passed, &[]);
+        }
+        Mode::Tune { output } => {
+            let bytes = std::fs::read(&arguments.package)?;
+            let (executor, _) = Layer0Executor::load_with_options(
+                &context,
+                ExecutionPackage::parse(&bytes)?,
+                &arguments.kernels,
+                &arguments.options,
+            )?;
+            let repetitions = if arguments.bench == 0 {
+                50
+            } else {
+                arguments.bench
+            };
+            let tuning = executor.tune_w8a16(&W8A16_TUNE_M, repetitions)?;
+            for measurement in &tuning.measurements {
+                eprintln!(
+                    "tune n={} k={} m={} variant={} median_ms={:.4}",
+                    measurement.n,
+                    measurement.k,
+                    measurement.m,
+                    measurement.variant,
+                    measurement.median_seconds * 1000.0
+                );
+            }
+            for entry in &tuning.entries {
+                println!("m<={} {}", entry.m_max, entry.variant);
+            }
+            std::fs::write(output, tuning.to_json())?;
         }
     }
     Ok(())

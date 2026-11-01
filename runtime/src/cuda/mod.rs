@@ -6,10 +6,17 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 
+mod blas;
+#[cfg(not(test))]
+mod cublaslt;
+#[cfg(test)]
+pub(crate) mod cublaslt;
 #[cfg(not(test))]
 mod ffi;
 #[cfg(test)]
 pub(crate) mod ffi;
+
+pub use blas::Blas;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +33,12 @@ pub enum CudaError {
     },
     MissingSymbol(&'static str),
     Driver {
+        operation: &'static str,
+        code: i32,
+        name: String,
+        description: String,
+    },
+    Blas {
         operation: &'static str,
         code: i32,
         name: String,
@@ -55,6 +68,12 @@ impl fmt::Display for CudaError {
             }
             Self::MissingSymbol(symbol) => write!(formatter, "missing CUDA symbol {symbol}"),
             Self::Driver {
+                operation,
+                code,
+                name,
+                description,
+            }
+            | Self::Blas {
                 operation,
                 code,
                 name,

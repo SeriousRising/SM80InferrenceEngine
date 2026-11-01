@@ -7,7 +7,7 @@ import argparse
 import hashlib
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -157,7 +157,34 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
     )
 
 
-def compile_kernel(spec: KernelSpec, out: Path) -> dict[str, Any]:
+# BLOCK_N x BLOCK_K x num_warps from the vLLM overlay's autotune space
+# (patches/vllm/w8a16/low_latency_gemm.py). num_stages stays 3: Triton 3.7.1 does not pipeline this
+# loop, so stages 2/3/4 compile to identical cubins.
+W8A16_TILES = tuple(
+    (block_n, block_k, warps)
+    for block_n in (16, 32, 64)
+    for block_k in (128, 256, 512)
+    for warps in (2, 4)
+)
+
+
+def w8a16_variants(default: KernelSpec) -> list[tuple[str, KernelSpec]]:
+    """Every W8A16 tile build except the one the manifest entry itself uses."""
+    variants = []
+    for block_n, block_k, warps in W8A16_TILES:
+        constants = {**default.constants, "BLOCK_N": block_n, "BLOCK_K": block_k}
+        if constants == default.constants and warps == default.num_warps:
+            continue
+        variants.append((
+            f"n{block_n}_k{block_k}_w{warps}",
+            replace(default, constants=constants, num_warps=warps,
+                    grid=f"(cdiv(M, 16), cdiv(N, {block_n}), 1)"),
+        ))
+    return variants
+
+
+def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict[str, Any]:
+    stem = stem or spec.name
     params = {param.name: param for param in spec.function.params}
     if set(params) != set(spec.types) | set(spec.constants):
         raise ValueError(f"{spec.name}: incomplete signature/constexpr definition")
@@ -176,8 +203,8 @@ def compile_kernel(spec: KernelSpec, out: Path) -> dict[str, Any]:
     )
     cubin = compiled.asm["cubin"]
     ptx = compiled.asm["ptx"]
-    (out / f"{spec.name}.cubin").write_bytes(cubin)
-    (out / f"{spec.name}.ptx").write_text(ptx, encoding="utf-8", newline="\n")
+    (out / f"{stem}.cubin").write_bytes(cubin)
+    (out / f"{stem}.ptx").write_text(ptx, encoding="utf-8", newline="\n")
     # Triton appends global and profile scratch pointers after the declared arguments; a launch that
     # omits them makes cuLaunchKernel read past the parameter array.
     hidden = [
@@ -198,15 +225,25 @@ def compile_kernel(spec: KernelSpec, out: Path) -> dict[str, Any]:
         "num_stages": spec.num_stages,
         "shared_memory_bytes": compiled.metadata.shared,
         "grid": spec.grid,
-        "cubin": f"{spec.name}.cubin",
-        "ptx": f"{spec.name}.ptx",
+        "cubin": f"{stem}.cubin",
+        "ptx": f"{stem}.ptx",
         "sha256": hashlib.sha256(cubin).hexdigest(),
     }
 
 
 def build(out: Path) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
-    kernels = [compile_kernel(spec, out) for spec in kernel_specs()]
+    kernels = []
+    for spec in kernel_specs():
+        entry = compile_kernel(spec, out)
+        if spec.name == "w8a16_gemm":
+            entry["variants"] = []
+            for label, variant in w8a16_variants(spec):
+                compiled = compile_kernel(variant, out, f"{spec.name}.{label}")
+                del compiled["arguments"]
+                compiled["name"] = label
+                entry["variants"].append(compiled)
+        kernels.append(entry)
     manifest = {
         "format": "sm80-triton-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
