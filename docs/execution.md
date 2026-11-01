@@ -30,3 +30,12 @@ ssh vm131 'bash /mnt/cmpmodel/ds41/serve.sh stop'
 ```
 
 Restore by stopping that unit and running the watchdog's own restart command under the lock (or waiting for its next tick); verify health, `/v1/models` and one keyed request. The private restore record is `.local/window/maya-restore.md`.
+
+To extend or replace a held window, start a short marker unit first so keep-serving never sees a gap (the old unit's stop hook takes about a minute, and a unit that is deactivating does not count as active; on 2026-11-01 Maya restarted inside that gap):
+
+```sh
+systemd-run --user --unit=rw-sm80-swap sleep 600
+systemctl --user stop rw-sm80-qwen-window          # releases the lock, stops sm80-* containers
+systemd-run --user --unit=rw-sm80-qwen-window2 ... flock ~/.local/state/ds41-vm131.lock sleep <until end>
+systemctl --user stop rw-sm80-swap
+```

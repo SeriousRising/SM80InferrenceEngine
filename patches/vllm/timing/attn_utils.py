@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import collections
+import os
 import time
 import numpy as np
 import torch
@@ -431,6 +432,9 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
+    if _DELAY_S and not for_cudagraph_capture and _pp_rank() == _DELAY_RANK:
+        # Critical-path probe: if this rank's host work gates the step, decode slows by this much per call.
+        time.sleep(_DELAY_S)
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         if not attn_groups[i]:
@@ -512,6 +516,16 @@ def build_attn_metadata(
 
 
 logger = init_logger(__name__)
+
+
+_DELAY_S = float(os.environ.get("SM80_BUILD_DELAY_MS", "0")) / 1e3
+_DELAY_RANK = int(os.environ.get("SM80_BUILD_DELAY_RANK", "0"))
+
+
+def _pp_rank() -> int:
+    from vllm.distributed import get_pp_group
+
+    return get_pp_group().rank_in_group
 
 
 # SM80 timing probe (not upstream): CPU time of each metadata builder per kv-cache group.
