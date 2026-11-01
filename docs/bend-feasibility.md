@@ -77,9 +77,24 @@ For each proof module, the final `ALL PROOFS CHECK` is from **`--verdict` with t
 
 [`policy.bend`](../experiments/bend/policy.bend) mirrors `ReferencePolicy::admit` using Nat capacities, usage, and token/cache reservations. [`BUDGET_PROOF.bend`](../experiments/bend/BUDGET_PROOF.bend) proves 13 laws: accepted and rejected transitions preserve request/token/cache bounds from valid usage, admission is monotone under componentwise-smaller usage, rejection changes nothing, and acceptance adds exactly the reservation.
 
-The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) produces 6,561 exhaustive small-input cases and 2,048 seeded random cases. Compiled JavaScript and `ReferencePolicy` agree on all 8,609; the Rust test reads the committed case file and needs no Bend installation. Native C passes the policy's four boundary examples, not the full corpus.
+The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) produces 6,561 exhaustive small-input cases and 2,048 seeded random cases. Compiled JavaScript and `ReferencePolicy` agree on all 8,609; the Rust test reads the committed case file and needs no Bend installation. The standalone native C executable passes the policy's four boundary examples; the selected runtime bridge below passes the full corpus.
 
 These proofs cover the pure functions, not request-identity lifecycle rules, transport, generated-code behavior outside the tested cases, the Rust implementation generally, or CUDA execution.
+
+### Runtime bridge comparison
+
+Two CPU mechanisms were prototyped on 2026-11-01. Both validated all 8,609 cases before timing, then measured 20,000 decisions after 1,000 warmups using `cargo run --release --bin bend-policy-bench -- 20000` on an AMD Ryzen 7 9800X3D. The Node comparison used Node v24.19.0; the selected C artifact also compiles with GCC 13.3.
+
+| Mechanism | Median per decision | p99 per decision |
+|---|---:|---:|
+| In-process FFI to committed Bend-generated C | 0.020 µs | 0.030 µs |
+| Long-lived Node process, one request/response line per decision | 5.180 µs | 7.900 µs |
+
+For FFI, [`bridge.bend`](../experiments/bend/bridge.bend) returns the pure admission function through an IO wrapper so native compilation retains it. A small shim calls the generated decision directly, without allocating a Bend heap. The generated internal function is not a stable Bend ABI, so the exact C artifact and its shim are committed, regeneration is byte-checked by `check.sh`, and compiler upgrades require rerunning the differential tests. The process mechanism instead uses Bend's documented JavaScript exports and a strict eight-integer line protocol; it isolates crashes but adds transport, malformed-response, process-lifetime, and Node-deployment failure modes.
+
+**Choice: in-process FFI.** Its median and p99 were about 259× and 263× lower respectively, it needs no runtime process or Node installation, and failure reporting is simpler; its cost is a `cc` build dependency and deliberate coupling to the pinned generated C rather than a supported stable native ABI. The Bend proofs still cover only the pure policy laws: they do not prove the shim, generated machine code, transport, range checks, or Rust integration. Inputs or reservation sums above the runtime's `2^48-1` immediate Nat limit are reported and rejected closed before generated code can fail-stop. The frontend uses `ReferencePolicy` by default and selects this bridge with `--policy bend`; the full corpus, failure accounting, and flag selection are Rust tests.
+
+The build needs only the committed C artifact and a C compiler, not Bend. `check.sh` regenerates both the C and JavaScript artifacts into `.local/` and fails if either committed copy is stale. Node is needed only to reproduce the comparison benchmark, not for `BendPolicy`.
 
 ### Reproducing the independent kernel
 
@@ -102,4 +117,4 @@ Consequently, use the experiment as evidence that Bend can express and check a u
 
 ## Suggested next Bend slice
 
-Keep the existing inference backend as the baseline. Next extend this pure model to request identity, then pass a bounded batch plan to a long-lived worker through a small versioned protocol. Implement one boundary at a time and measure it. Only consider replacing numerical kernels after a standalone SM80 GEMM experiment matches reference values and demonstrates useful tensor-core throughput. No such kernel or worker integration was implemented or tested in this feasibility experiment.
+Keep the existing inference backend as the baseline. Next extend this pure model to request identity, then pass a bounded batch plan to a long-lived worker through a small versioned protocol. Implement one boundary at a time and measure it. Only consider replacing numerical kernels after a standalone SM80 GEMM experiment matches reference values and demonstrates useful tensor-core throughput. No numerical kernel or GPU integration was implemented or tested in this feasibility experiment.

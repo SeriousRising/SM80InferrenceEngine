@@ -22,8 +22,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 #[cfg(test)]
 use sm80_runtime::Usage;
 use sm80_runtime::{
-    Generation, ModelFingerprint, Request, RequestId, Reservation, Runtime, SubmissionId,
-    SubmitError, WorkerCapacities, WorkerEvent,
+    BendPolicy, Generation, ModelFingerprint, Request, RequestId, Reservation, Runtime,
+    SubmissionId, SubmitError, WorkerCapacities, WorkerEvent,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -65,6 +65,13 @@ impl Upstream {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PolicyKind {
+    #[default]
+    Reference,
+    Bend,
+}
+
 #[derive(Clone)]
 struct Config {
     listen: SocketAddr,
@@ -72,6 +79,7 @@ struct Config {
     model: ModelFingerprint,
     capacities: WorkerCapacities,
     default_max_tokens: u64,
+    policy: PolicyKind,
 }
 
 impl Default for Config {
@@ -86,6 +94,7 @@ impl Default for Config {
                 cache: 0,
             },
             default_max_tokens: 128,
+            policy: PolicyKind::Reference,
         }
     }
 }
@@ -107,20 +116,28 @@ struct RuntimeHandle {
     runtime: Arc<Mutex<Runtime>>,
     subscribers: Arc<Mutex<HashMap<SubmissionId, mpsc::UnboundedSender<WorkerEvent>>>>,
     wake: std_mpsc::Sender<()>,
+    #[cfg(test)]
+    policy: PolicyKind,
 }
 
 impl RuntimeHandle {
     fn spawn(
+        policy: PolicyKind,
         capacities: WorkerCapacities,
         model: ModelFingerprint,
     ) -> (Self, sm80_runtime::WorkerIo, DriverGuard) {
-        let (runtime, io) = Runtime::new(capacities, model);
+        let (runtime, io) = match policy {
+            PolicyKind::Reference => Runtime::new(capacities, model),
+            PolicyKind::Bend => Runtime::with_policy(capacities, model, BendPolicy::new()),
+        };
         // shortcut: worker and dispatcher channels are unbounded, so overload can grow memory.
         let (wake_tx, wake_rx) = std_mpsc::channel();
         let handle = Self {
             runtime: Arc::new(Mutex::new(runtime)),
             subscribers: Arc::new(Mutex::new(HashMap::new())),
             wake: wake_tx.clone(),
+            #[cfg(test)]
+            policy,
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let dispatcher = handle.clone();
@@ -315,7 +332,8 @@ impl Frontend {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let listener = TcpListener::from_std(listener)?;
-        let (runtime, io, driver) = RuntimeHandle::spawn(config.capacities, config.model.clone());
+        let (runtime, io, driver) =
+            RuntimeHandle::spawn(config.policy, config.capacities, config.model.clone());
         let pending = PendingRequests::default();
         let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
         http_worker::spawn(
@@ -593,8 +611,12 @@ fn full_body(body: Bytes) -> ResponseBody {
 }
 
 fn parse_args() -> Result<Config, BoxError> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config, BoxError> {
     let mut config = Config::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let value = args
             .next()
@@ -607,6 +629,13 @@ fn parse_args() -> Result<Config, BoxError> {
             "--token-budget" => config.capacities.tokens = value.parse()?,
             "--cache-budget" => config.capacities.cache = value.parse()?,
             "--default-max-tokens" => config.default_max_tokens = value.parse()?,
+            "--policy" => {
+                config.policy = match value.as_str() {
+                    "reference" => PolicyKind::Reference,
+                    "bend" => PolicyKind::Bend,
+                    _ => return Err(format!("unknown policy: {value}").into()),
+                };
+            }
             _ => return Err(format!("unknown flag: {arg}").into()),
         }
     }

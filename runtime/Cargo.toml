@@ -10,3 +10,6 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "service", "tokio"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+
+[build-dependencies]
+cc = "1"
