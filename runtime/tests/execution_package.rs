@@ -228,6 +228,95 @@ fn rejects_provenance_for_unknown_tensor() {
     );
 }
 
+/// The tiny fixture's tensors behind a QSA manifest; tensor offsets stay at 1280 and 1536.
+fn qsa_fixture(states: &str, tolerances: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(&FIXTURE[..1280]).unwrap();
+    let end = text.find("end\n").unwrap() + 4;
+    let mut lines: Vec<String> = text[..end]
+        .lines()
+        .filter(|line| !line.starts_with("state ") && !line.starts_with("tolerance "))
+        .map(|line| line.replace("shape gdn_decode 0", "shape qsa_decode 3"))
+        .collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("tensor_count"))
+        .unwrap();
+    lines.splice(
+        at..at,
+        states.lines().chain(tolerances.lines()).map(str::to_owned),
+    );
+    let mut bytes = (lines.join("\n") + "\n").into_bytes();
+    assert!(bytes.len() <= 1280);
+    bytes.resize(1280, 0);
+    bytes.extend_from_slice(&FIXTURE[1280..]);
+    bytes
+}
+
+const QSA_STATES: &str = "state qsa_key bf16 64,2,4 qsa-paged-v1
+state qsa_value bf16 64,2,4 qsa-paged-v1
+state qsa_index_ring bf16 8,4 row-major
+state qsa_index_compressed bf16 16,4 qsa-paged-v1
+state hc_streams bf16 2,4,3 row-major
+state position i64 1 row-major";
+const QSA_TOLERANCES: &str = "tolerance layer_output 0.02 0.02
+tolerance qsa_attention 0.02 0.02
+tolerance hc_pending 0.02 0.02
+tolerance logits 0.05 0.05";
+
+#[test]
+fn accepts_qsa_decode_packages_for_any_layer() {
+    let bytes = qsa_fixture(QSA_STATES, QSA_TOLERANCES);
+    let package = validate(&bytes).unwrap();
+    assert!(matches!(
+        package.manifest().shape,
+        ExecutionShape::QsaDecode(shape)
+            if shape.layer_index == 3 && shape.batch.max() == 16 && shape.max_speculative_tokens == 4
+    ));
+}
+
+#[test]
+fn qsa_packages_require_their_cache_states_and_attention_tolerance() {
+    let bytes = qsa_fixture(
+        &QSA_STATES.replace("qsa_index_ring", "qsa_index_rinx"),
+        QSA_TOLERANCES,
+    );
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingState("qsa_index_ring".to_owned())
+    );
+    let bytes = qsa_fixture(
+        QSA_STATES,
+        &QSA_TOLERANCES.replace("qsa_attention", "qsa_attentioX"),
+    );
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingTolerance("qsa_attention".to_owned())
+    );
+    // A GDN package's states do not satisfy a QSA shape.
+    let bytes = replace_once(
+        FIXTURE.to_vec(),
+        b"shape gdn_decode 0",
+        b"shape qsa_decode 3",
+    );
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingState("qsa_key".to_owned())
+    );
+}
+
+#[test]
+fn gdn_packages_stay_layer_zero_only() {
+    let bytes = replace_once(
+        FIXTURE.to_vec(),
+        b"shape gdn_decode 0",
+        b"shape gdn_decode 3",
+    );
+    assert!(matches!(
+        ExecutionPackage::parse(&bytes).err().unwrap(),
+        PackageError::InvalidExecutionShape(_)
+    ));
+}
+
 #[test]
 #[ignore = "requires SM80_EXECUTION_PACKAGE to name a real exported package"]
 fn validates_real_package_from_env() {

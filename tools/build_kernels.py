@@ -183,6 +183,77 @@ def w8a16_variants(default: KernelSpec) -> list[tuple[str, KernelSpec]]:
     return variants
 
 
+def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
+    """QSA decode kernels; HC, GEMM and MoE launches reuse the layer-0 set."""
+    from kernels.qsa import qsa
+
+    qkv = {"QKV_STRIDE": 13952}
+    attention_types = {
+        "q_ptr": "*bf16", "qkv_ptr": "*bf16", "k_cache_ptr": "*bf16", "v_cache_ptr": "*bf16",
+        "selection_ptr": "*i32", "page_table_ptr": "*i32", "page_table_stride": "i32",
+        "token_request_ptr": "*i32", "out_ptr": "*bf16", "partial_out_ptr": "*fp32",
+        "partial_lse_ptr": "*fp32", "num_splits": "i32", "scale": "fp32",
+    }
+    attention_constants = {
+        "HEADS": 24, "KV_HEADS": 2, "D": 256, "BLOCK_M": 16, "BLOCK_N": 32,
+        "SEL_STRIDE": 2052, "PAGE": 64, **qkv,
+    }
+    return (
+        KernelSpec(
+            "qsa_qk_norm_rope_cache", qsa.qsa_qk_norm_rope_cache_kernel,
+            {
+                "qkv_ptr": "*bf16", "q_norm_ptr": "*bf16", "k_norm_ptr": "*bf16", "cos_sin_ptr": "*bf16",
+                "positions_ptr": "*i32", "token_request_ptr": "*i32", "page_table_ptr": "*i32",
+                "page_table_stride": "i32", "q_out_ptr": "*bf16", "k_cache_ptr": "*bf16",
+                "v_cache_ptr": "*bf16", "eps": "fp32",
+            },
+            {"HEADS": 24, "KV_HEADS": 2, "D": 256, "ROT": 64, "PAGE": 64, **qkv}, 4, 2, "(M, 28, 1)",
+        ),
+        KernelSpec(
+            "qsa_index_prep", qsa.qsa_index_prep_kernel,
+            {
+                "qkv_ptr": "*bf16", "q_norm_ptr": "*bf16", "k_norm_ptr": "*bf16", "cos_sin_ptr": "*bf16",
+                "positions_ptr": "*i32", "token_request_ptr": "*i32", "query_start_ptr": "*i32",
+                "request_slot_ptr": "*i32", "page_table_ptr": "*i32", "page_table_stride": "i32",
+                "index_q_ptr": "*bf16", "ring_ptr": "*bf16", "compressed_ptr": "*bf16", "eps": "fp32",
+            },
+            {"INDEX_HEADS": 4, "D": 128, "ROT": 64, "Q_OFFSET": 13312, "RATIO": 4, "RING": 8, "PAGE": 64, **qkv},
+            2, 2, "(M, 5, 1)",
+        ),
+        KernelSpec(
+            "qsa_index_scores", qsa.qsa_index_scores_kernel,
+            {
+                "index_q_ptr": "*bf16", "compressed_ptr": "*bf16", "page_table_ptr": "*i32",
+                "page_table_stride": "i32", "positions_ptr": "*i32", "token_request_ptr": "*i32",
+                "scores_ptr": "*fp32", "scores_stride": "i32",
+            },
+            {"INDEX_HEADS": 4, "HEADS_PAD": 16, "D": 128, "RATIO": 4, "PAGE": 64, "BLOCK_N": 64},
+            4, 2, "(M, cdiv(N, 64), 1)",
+        ),
+        KernelSpec(
+            "qsa_select", qsa.qsa_select_kernel,
+            {"scores_ptr": "*fp32", "scores_stride": "i32", "positions_ptr": "*i32", "selection_ptr": "*i32"},
+            {"BLOCK_TOPK": 512, "RATIO": 4, "SEL_STRIDE": 2052, "BLOCK": 1024}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
+            "qsa_attention", qsa.qsa_attention_kernel, attention_types,
+            {**attention_constants, "DIRECT": True}, 4, 2, "(M, 2, 1)",
+        ),
+        KernelSpec(
+            "qsa_attention_split", qsa.qsa_attention_kernel, attention_types,
+            {**attention_constants, "DIRECT": False}, 4, 2, "(M, 2, N)",
+        ),
+        KernelSpec(
+            "qsa_attention_merge", qsa.qsa_attention_merge_kernel,
+            {"partial_out_ptr": "*fp32", "partial_lse_ptr": "*fp32", "qkv_ptr": "*bf16", "out_ptr": "*bf16", "num_splits": "i32"},
+            {"HEADS": 24, "D": 256, "BLOCK_SPLITS": 16, **qkv}, 4, 2, "(M, 24, 1)",
+        ),
+    )
+
+
+KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs}
+
+
 def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict[str, Any]:
     stem = stem or spec.name
     params = {param.name: param for param in spec.function.params}
@@ -231,10 +302,10 @@ def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict
     }
 
 
-def build(out: Path) -> dict[str, Any]:
+def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     kernels = []
-    for spec in kernel_specs():
+    for spec in KERNEL_SETS[kernel_set]():
         entry = compile_kernel(spec, out)
         if spec.name == "w8a16_gemm":
             entry["variants"] = []
@@ -260,9 +331,11 @@ def build(out: Path) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("build/kernels/layer0"))
+    parser.add_argument("--out", type=Path, help="default: build/kernels/SET")
+    parser.add_argument("--set", choices=sorted(KERNEL_SETS), default="layer0")
     args = parser.parse_args()
-    manifest = build(args.out)
+    args.out = args.out or Path("build/kernels") / args.set
+    manifest = build(args.out, args.set)
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out}")
 
 

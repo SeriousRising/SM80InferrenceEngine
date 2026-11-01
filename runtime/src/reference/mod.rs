@@ -1,5 +1,6 @@
 pub mod npz;
 mod numeric;
+pub mod qsa;
 #[cfg(test)]
 mod tests;
 

@@ -58,6 +58,7 @@ fn layout(layout: Layout) -> &'static str {
         Layout::ModeloptNvfp4GlobalScaleV1 => "modelopt-nvfp4-global-scale-v1",
         Layout::W8a16Sm80V1 => "w8a16-sm80-v1",
         Layout::W8a16Sm80ScaleV1 => "w8a16-sm80-scale-v1",
+        Layout::QsaPagedV1 => "qsa-paged-v1",
     }
 }
 

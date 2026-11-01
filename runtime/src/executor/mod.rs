@@ -5,6 +5,7 @@ pub mod e1;
 mod grid;
 mod manifest;
 pub mod npz;
+pub mod qsa;
 mod tuning;
 
 use std::cell::{Cell, RefCell};
