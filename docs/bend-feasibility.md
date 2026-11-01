@@ -81,6 +81,12 @@ The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) prod
 
 These proofs cover the pure functions, not request-identity lifecycle rules, transport, generated-code behavior outside the tested cases, the Rust implementation generally, or CUDA execution.
 
+### Request lifecycle policy
+
+[`lifecycle.bend`](../experiments/bend/lifecycle.bend) models one submission as `Idle`, `Running{started}`, `Cancelling`, or `Released`, with generation-tagged inputs and delivery/release outputs. [`LIFECYCLE_PROOF.bend`](../experiments/bend/LIFECYCLE_PROOF.bend) proves nine laws: stale inputs and early cancellation acknowledgements change nothing; cancellation holds the reservation and suppresses delivery; acknowledgement and worker death release active submissions; and every release enters `Released`. Since `Released` is absorbing and silent, the last two properties imply at-most-once release over arbitrary event sequences.
+
+The checked-in [`generate_lifecycle_cases.mjs`](../experiments/bend/generate_lifecycle_cases.mjs) uses compiled Bend JavaScript to generate all 69,905 sequences of lengths zero through four over eight inputs and matching/stale generations. The Rust differential checks the delivered event, release behavior, and reservation usage at every step; no observable divergence was found. Length four covers submit/cancel/acknowledge/duplicate and submit/worker-death/duplicate paths, but longer sequences are not exhaustively tested. The proofs do not certify generated code, transport, the Rust implementation generally, or multi-submission worker death. Rust cancellation and worker death have no generation parameter, so their stale-generation forms are model-side no-op filters rather than callable Rust API cases; submission/request-ID selection is also outside this per-submission model.
+
 ### Runtime bridge comparison
 
 Two CPU mechanisms were prototyped on 2026-11-01. Both validated all 8,609 cases before timing, then measured 20,000 decisions after 1,000 warmups using `cargo run --release --bin bend-policy-bench -- 20000` on an AMD Ryzen 7 9800X3D. The Node comparison used Node v24.19.0; the selected C artifact also compiles with GCC 13.3.

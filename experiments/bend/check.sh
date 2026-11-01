@@ -14,18 +14,26 @@ policy_expected='[True{}, False{}, False{}, False{}]'
 policy_actual=$("$bend" "$repo/experiments/bend/policy.bend")
 [[ "$policy_actual" == "$policy_expected" ]]
 printf '%s\n' "$policy_actual"
+lifecycle_expected='[False{}, False{}, True{}, False{}]'
+lifecycle_actual=$("$bend" "$repo/experiments/bend/lifecycle.bend")
+[[ "$lifecycle_actual" == "$lifecycle_expected" ]]
+printf '%s\n' "$lifecycle_actual"
 "$bend" "$repo/experiments/bend/PROOF.bend"
 "$bend" "$repo/experiments/bend/BUDGET_PROOF.bend"
+"$bend" "$repo/experiments/bend/LIFECYCLE_PROOF.bend"
 python3 "$repo/experiments/bend/generate_cases.py" --check
 "$bend" "$repo/experiments/bend/scheduler.bend" -o "$output/scheduler.mjs"
 "$bend" "$repo/experiments/bend/policy.bend" -o "$output/policy.mjs"
+"$bend" "$repo/experiments/bend/lifecycle.bend" -o "$output/lifecycle.mjs"
 cmp "$output/policy.mjs" "$repo/runtime/bend/policy.mjs"
 node "$repo/experiments/bend/check.mjs" "$output/scheduler.mjs"
 node "$repo/experiments/bend/check_policy.mjs" "$output/policy.mjs" \
   "$repo/experiments/bend/admission_cases.txt"
+node "$repo/experiments/bend/generate_lifecycle_cases.mjs" "$output/lifecycle.mjs" --check
 export BENDTT=${BENDTT:-"$repo/.local/bendtt"}
 "$bend" "$repo/experiments/bend/PROOF.bend" --verdict
 "$bend" "$repo/experiments/bend/BUDGET_PROOF.bend" --verdict
+"$bend" "$repo/experiments/bend/LIFECYCLE_PROOF.bend" --verdict
 "$bend" "$repo/experiments/bend/scheduler.bend" -o "$output/scheduler.c"
 "$bend" "$repo/experiments/bend/policy.bend" -o "$output/policy.c"
 "$bend" "$repo/experiments/bend/bridge.bend" -o "$output/policy_bridge.raw.c"
