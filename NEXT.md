@@ -7,7 +7,7 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | id | milestone | unit | evidence that proves done | state |
 |---|---|---|---|---|
 | A | 4 | Rust runtime calls the compiled Bend admission policy (prototype two mechanisms, measure decision latency, pick one, wire as a `Policy`) | cargo test incl. differential corpus through the bridge; latency numbers; check.sh | merged 2026-11-01 |
-| B | 4 | Bend laws for request identity: stale/duplicate events and cancel-then-ack release exactly once, as a pure transition function; Rust lifecycle differential test | check.sh --verdict; cargo test | started 2026-11-01 |
+| B | 4 | Bend laws for request identity: stale/duplicate events and cancel-then-ack release exactly once, as a pure transition function; Rust lifecycle differential test | check.sh --verdict; cargo test | merged 2026-11-01 (9 laws, 69,905 sequences) |
 | C | 6 | Execution-package spec for one prepared Qwen layer (manifest, tensors, layouts, state buffers) + Rust types and validation | doc + cargo tests on malformed manifests | started 2026-11-01 |
 | D | 6 | Python exporter: layer 0 of the real checkpoint into package v1, experts kept in the original modelopt NVFP4 layout (Marlin repack needs a GPU and Marlin is not callable from Rust), W8A16 copy computed on CPU | package validates in Rust; tensor hashes match the source shards | merged 2026-11-01 (v2, 1.61 GB, 25 tensors) |
 | E1 | 6 | numpy reference forward of layer 0 (decode, batch 1..16, spec 0..4, state + rollback) read straight from the checkpoint shards | self-consistency tests; later vs E2 and vs vLLM capture | merged 2026-11-01 |
