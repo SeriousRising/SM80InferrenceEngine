@@ -12,7 +12,7 @@
 | `_mix`: low-rank SiLU | `hc_lowrank_silu` | `(M,1)` |
 | `_mix`: up projection | `bf16_gemm` (`N=10240,K=320`) | `(cdiv(M,16),320)` |
 | `_mix`: sigmoid gates and stream mean | `hc_gated_mix` | `(M,1)` |
-| `_gdn`: fused QKVZ projection | `w8a16_gemm` (`N=14336,K=2560`) | `(cdiv(M,16),224)` |
+| `_gdn`: fused QKVZ projection | `w8a16_gemm` (`N=16384,K=2560`) | `(cdiv(M,16),256)` |
 | `_gdn`: B/A projection | `bf16_gemm` (`N=96,K=2560`) | `(cdiv(M,16),3)` |
 | `run_decode_step`: raw-QKV history snapshot before in-place state update | `gdn_conv_history` | `(M,80)` |
 | `_gdn`: four-tap convolution and committed rolling state | `causal_conv1d_update` | `(B,80)` |
@@ -29,7 +29,7 @@
 | Shared expert: down and scalar-gate projections | `bf16_gemm` (`N=2560,K=640`; `N=1,K=2560`) | `(cdiv(M,16),80)`; `(cdiv(M,16),1)` |
 | `_moe`: routed sum plus sigmoid-gated shared output | `moe_reduce_shared_gate` | `(M,1)` |
 
-The attention and MLP HC sections reuse the same five HC/GEMM entries. HC pending state makes the whole layer token-serial within each request: Rust must not batch all five draft positions through the complete table as though they were independent. It can batch requests at a token position; the GEMM/NVFP4 entries still support flattened buffers up to M=80. Rust advances positions and chooses accepted state slots; those control operations are deliberately not GPU kernels. The QKVZ base passed to convolution points at column 0 with token stride 14336. The Z pointer passed to gated norm points at column 10240 with the same stride. BA columns `0..47` are B and `48..95` are A.
+The attention and MLP HC sections reuse the same five HC/GEMM entries. HC pending state makes the whole layer token-serial within each request: Rust must not batch all five draft positions through the complete table as though they were independent. It can batch requests at a token position; the GEMM/NVFP4 entries still support flattened buffers up to M=80. Rust advances positions and chooses accepted state slots; those control operations are deliberately not GPU kernels. The QKVZ base passed to convolution points at column 0 with token stride 16384. The Z pointer passed to gated norm points at column 10240 with the same stride. BA columns `0..47` are B and `48..95` are A.
 
 Convolution uses seven columns per state slot (three committed plus four draft), while `gdn_conv_history` writes compact `[M,10240,3]` snapshots and must launch before `causal_conv1d_update` mutates the source slot. Recurrent state uses `[slot,48,128,128]` FP32. Both vendored state kernels retain vLLM's slot-0-null convention, so native state indices must reserve slot 0. `num_accepted_tokens` selects the incoming rollback point; `ssm_state_indices[:,t]` receives the state after token `t`.
 

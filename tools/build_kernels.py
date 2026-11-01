@@ -93,7 +93,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
         KernelSpec(
             "gdn_conv_history", gdn.gdn_conv_history_kernel,
             {"qkv_ptr": "*bf16", "conv_state_ptr": "*bf16", "state_indices_ptr": "*i32", "token_request_ptr": "*i32", "query_start_ptr": "*i32", "out_ptr": "*bf16"},
-            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "QKVZ_STRIDE": 14336, "BLOCK_C": 128},
+            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "QKVZ_STRIDE": 16384, "BLOCK_C": 128},
             4, 2, "(M, cdiv(10240, 128), 1)",
         ),
         KernelSpec(
@@ -124,7 +124,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
         KernelSpec(
             "gdn_gated_rms_norm", gdn.gdn_gated_rms_norm_kernel,
             {"core_ptr": "*bf16", "z_ptr": "*bf16", "weight_ptr": "*bf16", "out_ptr": "*bf16", "eps": "fp32"},
-            {"NUM_VALUE_HEADS": 48, "VALUE_DIM": 6144, "QKVZ_STRIDE": 14336, "HEAD_DIM": 128},
+            {"NUM_VALUE_HEADS": 48, "VALUE_DIM": 6144, "QKVZ_STRIDE": 16384, "HEAD_DIM": 128},
             4, 2, "(M, 48, 1)",
         ),
         KernelSpec(

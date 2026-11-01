@@ -98,3 +98,5 @@ python3 tools/reference_layer0.py \
 ```
 
 The NPZ contains the per-request seeded input streams, output streams, pending state, per-token conv/recurrent snapshots, positions, and router selections. The JSON report separates load, forward, and write time and gives SHA-256 over each output array's contiguous bytes. No weights are written.
+
+The output NPZ contains per-request streams, pending state, per-token conv/recurrent snapshots, positions, and router selections. The CLI also writes a compressed input companion, by default `.local/reference-layer0.inputs.npz`, containing the exact generated streams; `--input-output` overrides its path. These two files are the input/expected pair consumed by `layer0-run` and `layer0_gpu`. The JSON report separates load, forward, and write time, names both files, and gives SHA-256 over each output array's contiguous bytes. No weights are written.

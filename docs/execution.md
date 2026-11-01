@@ -56,3 +56,35 @@ cargo test --test cuda_smoke -- --ignored --nocapture
 ```
 
 The test uses device ordinal 0 (respecting `CUDA_VISIBLE_DEVICES`), requires compute capability 8.0, loads the embedded vector-add PTX through `libcuda.so.1`, checks all 256 output elements, and prints CUDA-event elapsed time. It needs the NVIDIA driver but no CUDA toolkit. A PTX JIT/module-load failure, wrong output, invalid timing, or non-SM80 device is a failed gate; do not change drivers or services to make it pass.
+
+## Unit G layer-0 native execution (prepared, not run)
+
+Use an approved idle-SM80 window and a real v2 package plus the 16 matching cubins. Generate the E1 output and its input companion before the window (the checkpoint path below is the existing local layer-0 subset):
+
+```sh
+python3 tools/reference_layer0.py \
+  --checkpoint /home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0 \
+  --output .local/e1/layer0.npz --seed 0 --batch 1 --speculative 0
+```
+
+This writes `.local/e1/layer0.npz` and `.local/e1/layer0.inputs.npz`. From `runtime/`, run either the ignored test:
+
+```sh
+SM80_EXECUTION_PACKAGE=/path/to/layer0.qep \
+SM80_KERNELS_DIR=/path/to/build/kernels/layer0 \
+SM80_LAYER0_INPUT_NPZ=../.local/e1/layer0.inputs.npz \
+SM80_LAYER0_EXPECTED_NPZ=../.local/e1/layer0.npz \
+cargo test --test layer0_gpu -- --ignored --nocapture
+```
+
+or the equivalent CLI:
+
+```sh
+cargo run --bin layer0-run -- \
+  --package /path/to/layer0.qep \
+  --kernels /path/to/build/kernels/layer0 \
+  --input ../.local/e1/layer0.inputs.npz \
+  --expected ../.local/e1/layer0.npz
+```
+
+Both paths require compute capability 8.0 and compare every HC, pending, convolution, recurrent, position, and router result against E1 using the package tolerances. No numerical GPU result is claimed until this command passes in the approved window.

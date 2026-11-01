@@ -2,6 +2,7 @@ pub mod bend_policy;
 pub mod contract;
 pub mod cuda;
 pub mod execution_package;
+pub mod executor;
 pub mod fake_worker;
 pub mod policy;
 pub mod reference;

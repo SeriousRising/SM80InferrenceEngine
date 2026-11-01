@@ -1,6 +1,6 @@
 # Prepared execution package v2
 
-Status: CPU-only contract, deterministic Python exporter, and Rust validator. No CUDA executor exists yet. The package boundary follows Flare's separation of Python preparation from Rust execution; it does not reuse Flare's SM120 kernels or package format. Version 2 replaces v1's Marlin-repacked expert tensors with the original ModelOpt NVFP4 layout and adds mandatory per-tensor provenance. This is a format revision rather than new v1 tags because the expert tensor shapes, dtypes, and scale semantics are incompatible with v1.
+Status: deterministic Python exporter, Rust validator, and a std-only Rust/CUDA layer-0 executor verified against the mock driver; real-SM80 numerical execution remains unverified. The package boundary follows Flare's separation of Python preparation from Rust execution; it does not reuse Flare's SM120 kernels or package format. Version 2 replaces v1's Marlin-repacked expert tensors with the original ModelOpt NVFP4 layout and adds mandatory per-tensor provenance. This is a format revision rather than new v1 tags because the expert tensor shapes, dtypes, and scale semantics are incompatible with v1.
 
 ## Package design choice
 

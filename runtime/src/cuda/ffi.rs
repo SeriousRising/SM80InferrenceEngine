@@ -38,6 +38,9 @@ type CopyHostToDevice =
     unsafe extern "C" fn(DevicePointer, *const c_void, usize, StreamHandle) -> DriverResult;
 type CopyDeviceToHost =
     unsafe extern "C" fn(*mut c_void, DevicePointer, usize, StreamHandle) -> DriverResult;
+type CopyDeviceToDevice =
+    unsafe extern "C" fn(DevicePointer, DevicePointer, usize, StreamHandle) -> DriverResult;
+type CopyDeviceToDevice2D = unsafe extern "C" fn(*const Memory2D, StreamHandle) -> DriverResult;
 type ModuleLoadData = unsafe extern "C" fn(*mut ModuleHandle, *const c_void) -> DriverResult;
 type ModuleGetFunction =
     unsafe extern "C" fn(*mut FunctionHandle, ModuleHandle, *const c_char) -> DriverResult;
@@ -56,6 +59,26 @@ type LaunchKernel = unsafe extern "C" fn(
 ) -> DriverResult;
 type GetErrorName = unsafe extern "C" fn(DriverResult, *mut *const c_char) -> DriverResult;
 type GetErrorString = unsafe extern "C" fn(DriverResult, *mut *const c_char) -> DriverResult;
+
+#[repr(C)]
+struct Memory2D {
+    source_x_bytes: usize,
+    source_y: usize,
+    source_memory_type: c_uint,
+    source_host: *const c_void,
+    source_device: DevicePointer,
+    source_array: *mut c_void,
+    source_pitch: usize,
+    destination_x_bytes: usize,
+    destination_y: usize,
+    destination_memory_type: c_uint,
+    destination_host: *mut c_void,
+    destination_device: DevicePointer,
+    destination_array: *mut c_void,
+    destination_pitch: usize,
+    width_bytes: usize,
+    height: usize,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct DriverApi {
@@ -79,6 +102,8 @@ pub(crate) struct DriverApi {
     memory_free_host: MemoryFreeHost,
     copy_host_to_device: CopyHostToDevice,
     copy_device_to_host: CopyDeviceToHost,
+    copy_device_to_device: CopyDeviceToDevice,
+    copy_device_to_device_2d: CopyDeviceToDevice2D,
     module_load_data: ModuleLoadData,
     module_get_function: ModuleGetFunction,
     launch_kernel: LaunchKernel,
@@ -125,6 +150,8 @@ impl Driver {
             memory_free_host: MemoryFreeHost = "cuMemFreeHost" / "cuMemFreeHost",
             copy_host_to_device: CopyHostToDevice = "cuMemcpyHtoDAsync" / "cuMemcpyHtoDAsync_v2",
             copy_device_to_host: CopyDeviceToHost = "cuMemcpyDtoHAsync" / "cuMemcpyDtoHAsync_v2",
+            copy_device_to_device: CopyDeviceToDevice = "cuMemcpyDtoDAsync" / "cuMemcpyDtoDAsync_v2",
+            copy_device_to_device_2d: CopyDeviceToDevice2D = "cuMemcpy2DAsync" / "cuMemcpy2DAsync_v2",
             module_load_data: ModuleLoadData = "cuModuleLoadData" / "cuModuleLoadData",
             module_get_function: ModuleGetFunction = "cuModuleGetFunction" / "cuModuleGetFunction",
             launch_kernel: LaunchKernel = "cuLaunchKernel" / "cuLaunchKernel",
@@ -340,6 +367,56 @@ impl Driver {
         )
     }
 
+    pub(crate) fn copy_device_to_device(
+        &self,
+        destination: DevicePointer,
+        source: DevicePointer,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: the ownership layer retains both allocations until the copy fence completes.
+        self.check(
+            unsafe { (self.api.copy_device_to_device)(destination, source, bytes, stream) },
+            "cuMemcpyDtoDAsync",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_device_to_device_2d(
+        &self,
+        destination: DevicePointer,
+        destination_pitch: usize,
+        source: DevicePointer,
+        source_pitch: usize,
+        width_bytes: usize,
+        height: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let copy = Memory2D {
+            source_x_bytes: 0,
+            source_y: 0,
+            source_memory_type: 2,
+            source_host: ptr::null(),
+            source_device: source,
+            source_array: ptr::null_mut(),
+            source_pitch,
+            destination_x_bytes: 0,
+            destination_y: 0,
+            destination_memory_type: 2,
+            destination_host: ptr::null_mut(),
+            destination_device: destination,
+            destination_array: ptr::null_mut(),
+            destination_pitch,
+            width_bytes,
+            height,
+        };
+        // SAFETY: copy follows CUDA_MEMCPY2D layout and remains alive for this synchronous call.
+        self.check(
+            unsafe { (self.api.copy_device_to_device_2d)(&copy, stream) },
+            "cuMemcpy2DAsync",
+        )
+    }
+
     pub(crate) fn module_load_data(&self, image: &[u8]) -> Result<ModuleHandle> {
         let mut module = ptr::null_mut();
         // SAFETY: image has a trailing NUL and remains alive for the entire load call.
@@ -502,9 +579,25 @@ pub(crate) mod mock {
         MemoryFreeHost,
         CopyHostToDevice,
         CopyDeviceToHost,
+        CopyDeviceToDevice,
         ModuleLoadData,
         ModuleGetFunction,
         LaunchKernel,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct LaunchRecord {
+        pub name: String,
+        pub grid: [u32; 3],
+        pub block: [u32; 3],
+        pub shared_memory_bytes: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct DeviceCopy {
+        pub source: DevicePointer,
+        pub destination: DevicePointer,
+        pub bytes: usize,
     }
 
     #[derive(Default)]
@@ -513,6 +606,9 @@ pub(crate) mod mock {
         failures: HashMap<Operation, DriverResult>,
         next_handle: usize,
         host_allocations: Vec<Box<[u8]>>,
+        functions: HashMap<usize, String>,
+        launches: Vec<LaunchRecord>,
+        device_copies: Vec<DeviceCopy>,
     }
 
     thread_local! {
@@ -529,6 +625,22 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_calls() {
         STATE.with(|state| state.borrow_mut().calls.clear());
+    }
+
+    pub(crate) fn launches() -> Vec<LaunchRecord> {
+        STATE.with(|state| state.borrow().launches.clone())
+    }
+
+    pub(crate) fn clear_launches() {
+        STATE.with(|state| state.borrow_mut().launches.clear());
+    }
+
+    pub(crate) fn device_copies() -> Vec<DeviceCopy> {
+        STATE.with(|state| state.borrow().device_copies.clone())
+    }
+
+    pub(crate) fn clear_device_copies() {
+        STATE.with(|state| state.borrow_mut().device_copies.clear());
     }
 
     pub(crate) fn fail_once(operation: Operation) {
@@ -714,6 +826,44 @@ pub(crate) mod mock {
         record(Operation::CopyDeviceToHost)
     }
 
+    unsafe extern "C" fn copy_device_to_device(
+        destination: DevicePointer,
+        source: DevicePointer,
+        bytes: usize,
+        _: StreamHandle,
+    ) -> DriverResult {
+        let result = record(Operation::CopyDeviceToDevice);
+        if result == 0 {
+            STATE.with(|state| {
+                state.borrow_mut().device_copies.push(DeviceCopy {
+                    source,
+                    destination,
+                    bytes,
+                });
+            });
+        }
+        result
+    }
+
+    unsafe extern "C" fn copy_device_to_device_2d(
+        copy: *const Memory2D,
+        _: StreamHandle,
+    ) -> DriverResult {
+        let result = record(Operation::CopyDeviceToDevice);
+        if result == 0 {
+            // SAFETY: the safe wrapper supplies a live descriptor for this call.
+            let copy = unsafe { &*copy };
+            STATE.with(|state| {
+                state.borrow_mut().device_copies.push(DeviceCopy {
+                    source: copy.source_device,
+                    destination: copy.destination_device,
+                    bytes: copy.width_bytes * copy.height,
+                });
+            });
+        }
+        result
+    }
+
     unsafe extern "C" fn module_load_data(
         module: *mut ModuleHandle,
         _: *const c_void,
@@ -729,31 +879,56 @@ pub(crate) mod mock {
     unsafe extern "C" fn module_get_function(
         function: *mut FunctionHandle,
         _: ModuleHandle,
-        _: *const c_char,
+        name: *const c_char,
     ) -> DriverResult {
         let result = record(Operation::ModuleGetFunction);
         if result == 0 {
-            // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *function = handle() as FunctionHandle };
+            let handle = handle();
+            // SAFETY: mock receives the same valid output pointer and NUL-terminated name as the real driver.
+            unsafe { *function = handle as FunctionHandle };
+            // SAFETY: CUDA function names are NUL terminated for the duration of this call.
+            let name = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
+            STATE.with(|state| {
+                state.borrow_mut().functions.insert(handle, name);
+            });
         }
         result
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe extern "C" fn launch_kernel(
-        _: FunctionHandle,
-        _: c_uint,
-        _: c_uint,
-        _: c_uint,
-        _: c_uint,
-        _: c_uint,
-        _: c_uint,
-        _: c_uint,
+        function: FunctionHandle,
+        grid_x: c_uint,
+        grid_y: c_uint,
+        grid_z: c_uint,
+        block_x: c_uint,
+        block_y: c_uint,
+        block_z: c_uint,
+        shared_memory_bytes: c_uint,
         _: StreamHandle,
         _: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> DriverResult {
-        record(Operation::LaunchKernel)
+        let result = record(Operation::LaunchKernel);
+        if result == 0 {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let name = state
+                    .functions
+                    .get(&(function as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                state.launches.push(LaunchRecord {
+                    name,
+                    grid: [grid_x, grid_y, grid_z],
+                    block: [block_x, block_y, block_z],
+                    shared_memory_bytes,
+                });
+            });
+        }
+        result
     }
 
     unsafe extern "C" fn get_error_name(_: DriverResult, text: *mut *const c_char) -> DriverResult {
@@ -793,6 +968,8 @@ pub(crate) mod mock {
             memory_free_host,
             copy_host_to_device,
             copy_device_to_host,
+            copy_device_to_device,
+            copy_device_to_device_2d,
             module_load_data,
             module_get_function,
             launch_kernel,

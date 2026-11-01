@@ -6,7 +6,10 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 
+#[cfg(not(test))]
 mod ffi;
+#[cfg(test)]
+pub(crate) mod ffi;
 
 #[cfg(test)]
 mod tests;
@@ -166,10 +169,15 @@ pub struct Context {
 
 impl Context {
     pub fn new(ordinal: i32) -> Result<Self> {
-        Self::with_driver(Driver::load()?, ordinal)
+        Self::with_any_driver(Driver::load()?, ordinal)
     }
 
-    fn with_driver(driver: Rc<Driver>, ordinal: i32) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn with_driver(driver: Rc<Driver>, ordinal: i32) -> Result<Self> {
+        Self::with_any_driver(driver, ordinal)
+    }
+
+    fn with_any_driver(driver: Rc<Driver>, ordinal: i32) -> Result<Self> {
         driver.init()?;
         let count = driver.device_count()?;
         if ordinal < 0 || ordinal >= count {
@@ -347,14 +355,40 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
     }
 
     pub fn as_arg<'buffer>(&'buffer self) -> KernelArg<'ctx, 'buffer> {
-        KernelArg {
+        self.as_arg_at(0)
+            .expect("a nonempty device buffer has element zero")
+    }
+
+    pub fn as_arg_at<'buffer>(&'buffer self, index: usize) -> Result<KernelArg<'ctx, 'buffer>> {
+        if index >= self.len {
+            return Err(CudaError::InvalidLength {
+                what: "device buffer offset",
+                expected: self.len,
+                actual: index,
+            });
+        }
+        let byte_offset = index
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(CudaError::SizeOverflow("device buffer offset"))?;
+        let pointer = self
+            .allocation
+            .pointer
+            .get()
+            .checked_add(byte_offset as u64)
+            .ok_or(CudaError::SizeOverflow("device pointer"))?;
+        Ok(KernelArg {
             value: KernelArgValue::Device {
-                pointer: self.allocation.pointer.get(),
+                pointer,
                 allocation: Rc::clone(&self.allocation),
             },
             brand: PhantomData,
             borrow: PhantomData,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address(&self) -> u64 {
+        self.allocation.pointer.get()
     }
 
     pub fn free(self) -> Result<()> {
@@ -379,6 +413,10 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
 
     pub fn is_empty(&self) -> bool {
         false
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.len * std::mem::size_of::<T>()
     }
 
     pub fn as_slice(&self) -> Result<&[T]> {
@@ -661,6 +699,24 @@ pub struct Stream<'ctx> {
 }
 
 impl<'ctx> Stream<'ctx> {
+    pub fn allocate_pinned<T: Element>(&self, len: usize) -> Result<PinnedBuffer<'ctx, T>> {
+        let bytes = byte_len::<T>(len)?;
+        let pointer = self.inner.context.driver.memory_allocate_host(bytes)?;
+        ffi::zero_host(pointer, bytes);
+        Ok(PinnedBuffer {
+            allocation: Rc::new(HostAllocation {
+                allocation: Allocation {
+                    driver: Rc::clone(&self.inner.context.driver),
+                    pointer: Cell::new(pointer as ffi::DevicePointer),
+                },
+                in_flight: Cell::new(false),
+            }),
+            len,
+            brand: PhantomData,
+            element: PhantomData,
+        })
+    }
+
     pub fn record_event(&self) -> Result<Event<'ctx>> {
         self.inner.record(Vec::new())
     }
@@ -713,6 +769,15 @@ impl<'ctx> Stream<'ctx> {
         source: &PinnedBuffer<'ctx, T>,
         destination: &DeviceBuffer<'ctx, T>,
     ) -> Result<()> {
+        self.copy_from_host_async(source, destination)?
+            .synchronize()
+    }
+
+    pub fn copy_from_host_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, T>,
+        destination: &DeviceBuffer<'ctx, T>,
+    ) -> Result<Event<'ctx>> {
         self.copy(source, destination, true)
     }
 
@@ -721,7 +786,56 @@ impl<'ctx> Stream<'ctx> {
         source: &DeviceBuffer<'ctx, T>,
         destination: &PinnedBuffer<'ctx, T>,
     ) -> Result<()> {
+        self.copy_to_host_async(source, destination)?.synchronize()
+    }
+
+    pub fn copy_to_host_async<T: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        destination: &PinnedBuffer<'ctx, T>,
+    ) -> Result<Event<'ctx>> {
         self.copy(destination, source, false)
+    }
+
+    pub fn copy_to_host_range<T: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        source_offset: usize,
+        destination: &PinnedBuffer<'ctx, T>,
+    ) -> Result<()> {
+        let source_end = source_offset.checked_add(destination.len);
+        if source_end.is_none_or(|end| end > source.len) {
+            return Err(CudaError::InvalidLength {
+                what: "device source range",
+                expected: source.len,
+                actual: source_end.unwrap_or(usize::MAX),
+            });
+        }
+        if destination.allocation.in_flight.get() {
+            return Err(CudaError::HostInFlight);
+        }
+        let event = self.inner.event()?;
+        let source_pointer = source
+            .allocation
+            .pointer
+            .get()
+            .checked_add((source_offset * std::mem::size_of::<T>()) as u64)
+            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
+        self.inner.context.driver.copy_device_to_host(
+            destination.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+            source_pointer,
+            destination.byte_len(),
+            self.inner.handle.get(),
+        )?;
+        destination.allocation.in_flight.set(true);
+        self.inner.finish_submission(
+            &event,
+            vec![
+                Resource::Device(Rc::clone(&source.allocation)),
+                Resource::Host(Rc::clone(&destination.allocation)),
+            ],
+        )?;
+        event.synchronize()
     }
 
     fn copy<T: Element>(
@@ -729,7 +843,7 @@ impl<'ctx> Stream<'ctx> {
         host: &PinnedBuffer<'ctx, T>,
         device: &DeviceBuffer<'ctx, T>,
         to_device: bool,
-    ) -> Result<()> {
+    ) -> Result<Event<'ctx>> {
         if host.len != device.len {
             return Err(CudaError::InvalidLength {
                 what: "copy",
@@ -764,7 +878,133 @@ impl<'ctx> Stream<'ctx> {
             Resource::Host(Rc::clone(&host.allocation)),
         ];
         self.inner.finish_submission(&event, resources)?;
-        event.synchronize()
+        Ok(event)
+    }
+
+    pub fn copy_device_range<T: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        source_offset: usize,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+        len: usize,
+    ) -> Result<Event<'ctx>> {
+        let source_end = source_offset.checked_add(len);
+        let destination_end = destination_offset.checked_add(len);
+        if len == 0 || source_end.is_none_or(|end| end > source.len) {
+            return Err(CudaError::InvalidLength {
+                what: "device source range",
+                expected: source.len,
+                actual: source_end.unwrap_or(usize::MAX),
+            });
+        }
+        if destination_end.is_none_or(|end| end > destination.len) {
+            return Err(CudaError::InvalidLength {
+                what: "device destination range",
+                expected: destination.len,
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(CudaError::SizeOverflow("device copy"))?;
+        let source_pointer = source
+            .allocation
+            .pointer
+            .get()
+            .checked_add((source_offset * std::mem::size_of::<T>()) as u64)
+            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
+            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        let event = self.inner.event()?;
+        self.inner.context.driver.copy_device_to_device(
+            destination_pointer,
+            source_pointer,
+            bytes,
+            self.inner.handle.get(),
+        )?;
+        self.inner.finish_submission(
+            &event,
+            vec![
+                Resource::Device(Rc::clone(&source.allocation)),
+                Resource::Device(Rc::clone(&destination.allocation)),
+            ],
+        )?;
+        Ok(event)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_device_strided<T: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        source_offset: usize,
+        source_pitch: usize,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+        destination_pitch: usize,
+        row_len: usize,
+        rows: usize,
+    ) -> Result<Event<'ctx>> {
+        let end = |offset: usize, pitch: usize| {
+            if rows == 0 || row_len == 0 || pitch < row_len {
+                return None;
+            }
+            (rows - 1)
+                .checked_mul(pitch)
+                .and_then(|span| offset.checked_add(span))
+                .and_then(|start| start.checked_add(row_len))
+        };
+        let source_end = end(source_offset, source_pitch);
+        let destination_end = end(destination_offset, destination_pitch);
+        if source_end.is_none_or(|end| end > source.len) {
+            return Err(CudaError::InvalidLength {
+                what: "strided device source range",
+                expected: source.len,
+                actual: source_end.unwrap_or(usize::MAX),
+            });
+        }
+        if destination_end.is_none_or(|end| end > destination.len) {
+            return Err(CudaError::InvalidLength {
+                what: "strided device destination range",
+                expected: destination.len,
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
+        let width = std::mem::size_of::<T>();
+        let source_pointer = source
+            .allocation
+            .pointer
+            .get()
+            .checked_add((source_offset * width) as u64)
+            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add((destination_offset * width) as u64)
+            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        let event = self.inner.event()?;
+        self.inner.context.driver.copy_device_to_device_2d(
+            destination_pointer,
+            destination_pitch * width,
+            source_pointer,
+            source_pitch * width,
+            row_len * width,
+            rows,
+            self.inner.handle.get(),
+        )?;
+        self.inner.finish_submission(
+            &event,
+            vec![
+                Resource::Device(Rc::clone(&source.allocation)),
+                Resource::Device(Rc::clone(&destination.allocation)),
+            ],
+        )?;
+        Ok(event)
     }
 
     pub fn synchronize(&self) -> Result<()> {

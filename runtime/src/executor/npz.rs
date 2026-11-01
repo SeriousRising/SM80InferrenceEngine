@@ -1,0 +1,566 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::ExecutorError;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NpyDType {
+    F32,
+    F64,
+    I32,
+    I64,
+    U16,
+}
+
+#[derive(Clone, Debug)]
+pub struct NpyArray {
+    pub dtype: NpyDType,
+    pub shape: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+impl NpyArray {
+    pub fn len(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn f32(&self) -> Result<Vec<f32>, ExecutorError> {
+        self.values(NpyDType::F32, 4, |bytes| {
+            f32::from_bits(u32::from_le_bytes(bytes))
+        })
+    }
+
+    pub fn f64(&self) -> Result<Vec<f64>, ExecutorError> {
+        self.values(NpyDType::F64, 8, |bytes| {
+            f64::from_bits(u64::from_le_bytes(bytes))
+        })
+    }
+
+    pub fn i32(&self) -> Result<Vec<i32>, ExecutorError> {
+        self.values(NpyDType::I32, 4, i32::from_le_bytes)
+    }
+
+    pub fn i64(&self) -> Result<Vec<i64>, ExecutorError> {
+        self.values(NpyDType::I64, 8, i64::from_le_bytes)
+    }
+
+    pub fn u16(&self) -> Result<Vec<u16>, ExecutorError> {
+        self.values(NpyDType::U16, 2, u16::from_le_bytes)
+    }
+
+    fn values<T, const N: usize>(
+        &self,
+        dtype: NpyDType,
+        width: usize,
+        convert: impl Fn([u8; N]) -> T,
+    ) -> Result<Vec<T>, ExecutorError> {
+        if self.dtype != dtype || self.bytes.len() != self.len() * width {
+            return Err(ExecutorError::Npz(format!(
+                "array dtype/shape does not match {dtype:?}"
+            )));
+        }
+        Ok(self
+            .bytes
+            .chunks_exact(width)
+            .map(|bytes| convert(bytes.try_into().expect("exact chunk")))
+            .collect())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NpzFile {
+    pub arrays: BTreeMap<String, NpyArray>,
+}
+
+impl NpzFile {
+    pub fn read(path: impl AsRef<Path>) -> Result<Self, ExecutorError> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).map_err(|source| ExecutorError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::parse(&bytes)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ExecutorError> {
+        let entries = zip_entries(bytes)?;
+        let mut arrays = BTreeMap::new();
+        for entry in entries {
+            if !entry.name.ends_with(".npy") {
+                continue;
+            }
+            let name = entry.name.trim_end_matches(".npy").to_owned();
+            let array = parse_npy(&entry.data)?;
+            if arrays.insert(name.clone(), array).is_some() {
+                return Err(ExecutorError::Npz(format!("duplicate array {name}")));
+            }
+        }
+        if arrays.is_empty() {
+            return Err(ExecutorError::Npz("archive has no NPY arrays".to_owned()));
+        }
+        Ok(Self { arrays })
+    }
+
+    pub fn get(&self, name: &str) -> Result<&NpyArray, ExecutorError> {
+        self.arrays
+            .get(name)
+            .ok_or_else(|| ExecutorError::Npz(format!("missing array {name}")))
+    }
+}
+
+struct ZipEntry {
+    name: String,
+    data: Vec<u8>,
+}
+
+fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, ExecutorError> {
+    let search_start = bytes.len().saturating_sub(65_557);
+    let eocd = (search_start..bytes.len().saturating_sub(21))
+        .rev()
+        .find(|offset| bytes.get(*offset..*offset + 4) == Some(b"PK\x05\x06"))
+        .ok_or_else(|| ExecutorError::Npz("ZIP end record not found".to_owned()))?;
+    let count = le_u16(bytes, eocd + 10)? as usize;
+    let mut central = le_u32(bytes, eocd + 16)? as usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        if bytes.get(central..central + 4) != Some(b"PK\x01\x02") {
+            return Err(ExecutorError::Npz("invalid ZIP central entry".to_owned()));
+        }
+        let flags = le_u16(bytes, central + 8)?;
+        let method = le_u16(bytes, central + 10)?;
+        let compressed_size = le_u32(bytes, central + 20)? as usize;
+        let uncompressed_size = le_u32(bytes, central + 24)? as usize;
+        let name_len = le_u16(bytes, central + 28)? as usize;
+        let extra_len = le_u16(bytes, central + 30)? as usize;
+        let comment_len = le_u16(bytes, central + 32)? as usize;
+        let local = le_u32(bytes, central + 42)? as usize;
+        let name = bytes
+            .get(central + 46..central + 46 + name_len)
+            .ok_or_else(|| ExecutorError::Npz("truncated ZIP name".to_owned()))?;
+        let name = std::str::from_utf8(name)
+            .map_err(|_| ExecutorError::Npz("ZIP name is not UTF-8".to_owned()))?
+            .to_owned();
+        if flags & 1 != 0 || name.contains(['/', '\\', '\0']) {
+            return Err(ExecutorError::Npz("unsupported ZIP entry".to_owned()));
+        }
+        if bytes.get(local..local + 4) != Some(b"PK\x03\x04") {
+            return Err(ExecutorError::Npz("invalid ZIP local entry".to_owned()));
+        }
+        let local_name = le_u16(bytes, local + 26)? as usize;
+        let local_extra = le_u16(bytes, local + 28)? as usize;
+        let start = local
+            .checked_add(30 + local_name + local_extra)
+            .ok_or_else(|| ExecutorError::Npz("ZIP offset overflow".to_owned()))?;
+        let compressed = bytes
+            .get(start..start + compressed_size)
+            .ok_or_else(|| ExecutorError::Npz("truncated ZIP payload".to_owned()))?;
+        let data = match method {
+            0 => compressed.to_vec(),
+            8 => inflate(compressed, uncompressed_size)?,
+            _ => return Err(ExecutorError::Npz("unsupported ZIP compression".to_owned())),
+        };
+        if data.len() != uncompressed_size {
+            return Err(ExecutorError::Npz("ZIP size mismatch".to_owned()));
+        }
+        entries.push(ZipEntry { name, data });
+        central = central
+            .checked_add(46 + name_len + extra_len + comment_len)
+            .ok_or_else(|| ExecutorError::Npz("ZIP central offset overflow".to_owned()))?;
+    }
+    Ok(entries)
+}
+
+fn parse_npy(bytes: &[u8]) -> Result<NpyArray, ExecutorError> {
+    if bytes.get(..6) != Some(b"\x93NUMPY") {
+        return Err(ExecutorError::Npz("invalid NPY magic".to_owned()));
+    }
+    let (header_len, header_start) = match bytes.get(6) {
+        Some(1) => (le_u16(bytes, 8)? as usize, 10),
+        Some(2 | 3) => (le_u32(bytes, 8)? as usize, 12),
+        _ => return Err(ExecutorError::Npz("unsupported NPY version".to_owned())),
+    };
+    let header = bytes
+        .get(header_start..header_start + header_len)
+        .ok_or_else(|| ExecutorError::Npz("truncated NPY header".to_owned()))?;
+    let header = std::str::from_utf8(header)
+        .map_err(|_| ExecutorError::Npz("NPY header is not UTF-8".to_owned()))?;
+    let descr = header_field(header, "descr")?;
+    let dtype = match descr.as_str() {
+        "<f4" | "=f4" => NpyDType::F32,
+        "<f8" | "=f8" => NpyDType::F64,
+        "<i4" | "=i4" => NpyDType::I32,
+        "<i8" | "=i8" => NpyDType::I64,
+        "<u2" | "=u2" => NpyDType::U16,
+        _ => return Err(ExecutorError::Npz(format!("unsupported NPY dtype {descr}"))),
+    };
+    if header_field(header, "fortran_order")? != "False" {
+        return Err(ExecutorError::Npz(
+            "Fortran-order NPY is unsupported".to_owned(),
+        ));
+    }
+    let shape_text = header_field(header, "shape")?;
+    let shape = shape_text
+        .split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            (!part.is_empty()).then_some(part)
+        })
+        .map(|part| {
+            part.parse::<usize>()
+                .map_err(|_| ExecutorError::Npz("invalid NPY shape".to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if shape.is_empty() || shape.contains(&0) {
+        return Err(ExecutorError::Npz(
+            "empty NPY shapes are unsupported".to_owned(),
+        ));
+    }
+    let width = match dtype {
+        NpyDType::F32 | NpyDType::I32 => 4,
+        NpyDType::F64 | NpyDType::I64 => 8,
+        NpyDType::U16 => 2,
+    };
+    let elements = shape.iter().try_fold(1_usize, |product, dimension| {
+        product.checked_mul(*dimension)
+    });
+    let byte_len = elements
+        .and_then(|elements| elements.checked_mul(width))
+        .ok_or_else(|| ExecutorError::Npz("NPY shape overflow".to_owned()))?;
+    let data = bytes
+        .get(header_start + header_len..header_start + header_len + byte_len)
+        .ok_or_else(|| ExecutorError::Npz("truncated NPY payload".to_owned()))?
+        .to_vec();
+    Ok(NpyArray {
+        dtype,
+        shape,
+        bytes: data,
+    })
+}
+
+fn header_field(header: &str, key: &str) -> Result<String, ExecutorError> {
+    let quoted = format!("'{key}'");
+    let start = header
+        .find(&quoted)
+        .or_else(|| header.find(&format!("\"{key}\"")))
+        .ok_or_else(|| ExecutorError::Npz(format!("missing NPY {key}")))?;
+    let tail = &header[start + quoted.len()..];
+    let colon = tail
+        .find(':')
+        .ok_or_else(|| ExecutorError::Npz("invalid NPY header".to_owned()))?;
+    let value = tail[colon + 1..].trim_start();
+    match key {
+        "descr" => {
+            let quote = value
+                .chars()
+                .next()
+                .filter(|character| *character == '\'' || *character == '"')
+                .ok_or_else(|| ExecutorError::Npz("invalid NPY descr".to_owned()))?;
+            let end = value[1..]
+                .find(quote)
+                .ok_or_else(|| ExecutorError::Npz("invalid NPY descr".to_owned()))?;
+            Ok(value[1..1 + end].to_owned())
+        }
+        "fortran_order" => Ok(value
+            .split([',', '}'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_owned()),
+        "shape" => {
+            let open = value
+                .find('(')
+                .ok_or_else(|| ExecutorError::Npz("invalid NPY shape".to_owned()))?;
+            let close = value[open + 1..]
+                .find(')')
+                .ok_or_else(|| ExecutorError::Npz("invalid NPY shape".to_owned()))?;
+            Ok(value[open + 1..open + 1 + close].to_owned())
+        }
+        _ => Err(ExecutorError::Npz("unknown NPY field".to_owned())),
+    }
+}
+
+fn le_u16(bytes: &[u8], offset: usize) -> Result<u16, ExecutorError> {
+    let bytes = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| ExecutorError::Npz("truncated integer".to_owned()))?;
+    Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> Result<u32, ExecutorError> {
+    let bytes = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| ExecutorError::Npz("truncated integer".to_owned()))?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn inflate(compressed: &[u8], expected: usize) -> Result<Vec<u8>, ExecutorError> {
+    let mut reader = BitReader {
+        bytes: compressed,
+        position: 0,
+    };
+    let mut output = Vec::with_capacity(expected);
+    loop {
+        let final_block = reader.bits(1)? != 0;
+        match reader.bits(2)? {
+            0 => {
+                reader.align();
+                let len = reader.bits(16)? as usize;
+                let complement = reader.bits(16)? as u16;
+                if (len as u16) != !complement {
+                    return Err(ExecutorError::Npz(
+                        "invalid stored deflate block".to_owned(),
+                    ));
+                }
+                for _ in 0..len {
+                    output.push(reader.bits(8)? as u8);
+                }
+            }
+            1 => {
+                let (literal, distance) = fixed_tables()?;
+                inflate_huffman(&mut reader, &literal, &distance, &mut output)?;
+            }
+            2 => {
+                let (literal, distance) = dynamic_tables(&mut reader)?;
+                inflate_huffman(&mut reader, &literal, &distance, &mut output)?;
+            }
+            _ => return Err(ExecutorError::Npz("reserved deflate block type".to_owned())),
+        }
+        if output.len() > expected {
+            return Err(ExecutorError::Npz(
+                "deflate output exceeds declared size".to_owned(),
+            ));
+        }
+        if final_block {
+            break;
+        }
+    }
+    if output.len() != expected {
+        return Err(ExecutorError::Npz("short deflate output".to_owned()));
+    }
+    Ok(output)
+}
+
+fn fixed_tables() -> Result<(Huffman, Huffman), ExecutorError> {
+    let mut lengths = vec![0; 288];
+    lengths[..144].fill(8);
+    lengths[144..256].fill(9);
+    lengths[256..280].fill(7);
+    lengths[280..].fill(8);
+    Ok((Huffman::new(&lengths)?, Huffman::new(&[5; 32])?))
+}
+
+fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(Huffman, Huffman), ExecutorError> {
+    let literal_count = reader.bits(5)? as usize + 257;
+    let distance_count = reader.bits(5)? as usize + 1;
+    let code_count = reader.bits(4)? as usize + 4;
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut code_lengths = [0; 19];
+    for index in 0..code_count {
+        code_lengths[ORDER[index]] = reader.bits(3)? as u8;
+    }
+    let code_table = Huffman::new(&code_lengths)?;
+    let total = literal_count + distance_count;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        match code_table.decode(reader)? {
+            value @ 0..=15 => lengths.push(value as u8),
+            16 => {
+                let previous = *lengths.last().ok_or_else(|| {
+                    ExecutorError::Npz("deflate repeat has no previous length".to_owned())
+                })?;
+                let repeat = reader.bits(2)? as usize + 3;
+                lengths.extend(std::iter::repeat_n(previous, repeat));
+            }
+            17 => {
+                let repeat = reader.bits(3)? as usize + 3;
+                lengths.extend(std::iter::repeat_n(0, repeat));
+            }
+            18 => {
+                let repeat = reader.bits(7)? as usize + 11;
+                lengths.extend(std::iter::repeat_n(0, repeat));
+            }
+            _ => return Err(ExecutorError::Npz("invalid deflate code length".to_owned())),
+        }
+        if lengths.len() > total {
+            return Err(ExecutorError::Npz(
+                "too many deflate code lengths".to_owned(),
+            ));
+        }
+    }
+    Ok((
+        Huffman::new(&lengths[..literal_count])?,
+        Huffman::new(&lengths[literal_count..])?,
+    ))
+}
+
+fn inflate_huffman(
+    reader: &mut BitReader<'_>,
+    literal: &Huffman,
+    distance: &Huffman,
+    output: &mut Vec<u8>,
+) -> Result<(), ExecutorError> {
+    const LENGTH_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DISTANCE_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DISTANCE_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    loop {
+        match literal.decode(reader)? {
+            value @ 0..=255 => output.push(value as u8),
+            256 => return Ok(()),
+            value @ 257..=285 => {
+                let index = value - 257;
+                let length = LENGTH_BASE[index] + reader.bits(LENGTH_EXTRA[index])? as usize;
+                let code = distance.decode(reader)?;
+                if code >= 30 {
+                    return Err(ExecutorError::Npz("invalid deflate distance".to_owned()));
+                }
+                let distance = DISTANCE_BASE[code] + reader.bits(DISTANCE_EXTRA[code])? as usize;
+                if distance == 0 || distance > output.len() {
+                    return Err(ExecutorError::Npz(
+                        "deflate distance exceeds output".to_owned(),
+                    ));
+                }
+                for _ in 0..length {
+                    let byte = output[output.len() - distance];
+                    output.push(byte);
+                }
+            }
+            _ => return Err(ExecutorError::Npz("invalid deflate literal".to_owned())),
+        }
+    }
+}
+
+struct Huffman {
+    entries: Vec<(u32, u8, usize)>,
+    maximum: u8,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Self, ExecutorError> {
+        let maximum = lengths.iter().copied().max().unwrap_or(0);
+        if maximum > 15 {
+            return Err(ExecutorError::Npz("deflate code is too long".to_owned()));
+        }
+        let mut counts = [0_u32; 16];
+        for length in lengths {
+            if *length > 0 {
+                counts[*length as usize] += 1;
+            }
+        }
+        let mut next = [0_u32; 16];
+        let mut code = 0;
+        for bits in 1..=15 {
+            code = (code + counts[bits - 1]) << 1;
+            next[bits] = code;
+        }
+        let mut entries = Vec::new();
+        for (symbol, length) in lengths.iter().copied().enumerate() {
+            if length == 0 {
+                continue;
+            }
+            let code = next[length as usize];
+            next[length as usize] += 1;
+            entries.push((reverse(code, length), length, symbol));
+        }
+        if entries.is_empty() {
+            return Err(ExecutorError::Npz("empty deflate Huffman table".to_owned()));
+        }
+        Ok(Self { entries, maximum })
+    }
+
+    fn decode(&self, reader: &mut BitReader<'_>) -> Result<usize, ExecutorError> {
+        let mut code = 0;
+        for length in 1..=self.maximum {
+            code |= reader.bits(1)? << (length - 1);
+            if let Some((_, _, symbol)) = self
+                .entries
+                .iter()
+                .find(|(candidate, bits, _)| *bits == length && *candidate == code)
+            {
+                return Ok(*symbol);
+            }
+        }
+        Err(ExecutorError::Npz(
+            "unknown deflate Huffman code".to_owned(),
+        ))
+    }
+}
+
+fn reverse(mut code: u32, length: u8) -> u32 {
+    let mut reversed = 0;
+    for _ in 0..length {
+        reversed = (reversed << 1) | (code & 1);
+        code >>= 1;
+    }
+    reversed
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl BitReader<'_> {
+    fn bits(&mut self, count: u32) -> Result<u32, ExecutorError> {
+        let mut value = 0;
+        for bit in 0..count {
+            let byte = self.position / 8;
+            let offset = self.position % 8;
+            let source = self
+                .bytes
+                .get(byte)
+                .ok_or_else(|| ExecutorError::Npz("truncated deflate stream".to_owned()))?;
+            value |= u32::from((source >> offset) & 1) << bit;
+            self.position += 1;
+        }
+        Ok(value)
+    }
+
+    fn align(&mut self) {
+        self.position = self.position.div_ceil(8) * 8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NpzFile;
+
+    #[test]
+    fn reads_python_compressed_npz() {
+        let bytes = include_bytes!("fixtures/reference-tiny.npz");
+        let npz = NpzFile::parse(bytes).unwrap();
+        let array = npz.get("values").unwrap();
+        assert_eq!(array.shape, [2, 3]);
+        assert_eq!(array.f32().unwrap(), [1.0, -2.5, 3.25, 4.0, 5.5, -6.0]);
+    }
+
+    #[test]
+    fn reads_dynamic_deflate_npz() {
+        let bytes = include_bytes!("fixtures/reference-dynamic.npz");
+        let npz = NpzFile::parse(bytes).unwrap();
+        let array = npz.get("values").unwrap();
+        assert_eq!(array.shape, [64, 64]);
+        let values = array.f32().unwrap();
+        assert_eq!(values.len(), 4096);
+        for (index, value) in values.into_iter().enumerate() {
+            assert_eq!(value, (index % 127) as f32 / 8.0);
+        }
+    }
+}
