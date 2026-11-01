@@ -31,6 +31,8 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | S | 6 | QSA full-attention layer 3: numpy + Rust references checked against the layers 0-3 capture, AOT sm_80 decode kernels, mock-tested launch plan, layer-3 package export | reference tracks vLLM; kernels build; launch plan tested | done on branch bc5897b; kernels verified on SM80 via JIT test (selections/caches exact); merges via T |
 | T | 6 | Merge S, wire QSA into the range step: layers 0-3 in one step, KV/indexer state with commit/rollback, layer-3 capture gates, layers0-3 package | capture 8/8 PASS for layers 0-3 | started 2026-11-01 (Opus 5.5) |
 | U | 6 | Host PLE lookup overhead (host enqueue 25.7 ms at b16 for 3 layers) | big host cut, PLE rows still bit-identical | merged 2026-11-01: FP8->BF16 lookup table, PLE host path 1.38 -> 0.045 ms at 48 tokens (bit-identical, capture PASS); remaining b16 host cost is ~5,800 driver calls/step from per-token snapshot copies + per-op events (next unit after T) |
+| V | 6 | Range-step host enqueue: batched snapshot gathers, event pool, opt-in per-kernel timing (b16 host 33.7 ms vs GPU 43.4 ms for layers 0-3) | host enqueue scales with layers, not tokens; capture still PASS | started 2026-11-01 (Opus 5.5) |
+| W | 6 | PP rank 0 natively: layers 0-23 (18 GDN + 6 QSA), embedding, memory budget, boundary-mode capture for 0-23, isolated + chained gates | 0-23 capture passes per layer | started 2026-11-01 (Opus 5.5) |
 >>>>>>> origin/main
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native layer 0 runs on SM80 and matches references on outputs (state gates pending K) |
 
