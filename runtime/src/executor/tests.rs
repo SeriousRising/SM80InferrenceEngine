@@ -608,11 +608,15 @@ fn variable_length_batches_keep_output_request_order() {
 }
 
 #[test]
-fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
+fn timed_step_records_events_around_each_kernel_only_when_asked() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
-    let mut executor = load(&ctx, &package, &directory);
+    let options = ExecutorOptions {
+        kernel_timing: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let request = executor.acquire().unwrap();
     let decode = decode(request, 1);
     mock::clear_calls();
@@ -627,7 +631,11 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
             .iter()
             .all(|kernel| (kernel.gpu_seconds - 0.00125).abs() < 1e-9)
     );
-    let calls = mock::calls();
+    // The first timed step fills the event pool; creation order is not the point here.
+    let calls: Vec<_> = mock::calls()
+        .into_iter()
+        .filter(|operation| *operation != Operation::EventCreate)
+        .collect();
     let launches: Vec<_> = calls
         .iter()
         .enumerate()
@@ -636,8 +644,7 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
         .collect();
     assert_eq!(launches.len(), 29);
     for launch in launches {
-        assert_eq!(calls[launch - 2], Operation::EventRecord);
-        assert_eq!(calls[launch - 1], Operation::EventCreate);
+        assert_eq!(calls[launch - 1], Operation::EventRecord);
         assert_eq!(calls[launch + 1], Operation::EventRecord);
     }
     let first_download = calls
@@ -652,10 +659,28 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
 
     executor.commit(request, 0).unwrap();
     mock::clear_calls();
-    let benchmark = executor.bench_step(&[decode]).unwrap();
+    let benchmark = executor.bench_step(std::slice::from_ref(&decode)).unwrap();
     assert_eq!(benchmark.kernels.len(), 29);
     assert_eq!(benchmark.output_download_seconds, 0.0);
     assert!(!mock::calls().contains(&Operation::CopyDeviceToHost));
+    // Events come from the stream's pool once the first steps have created them.
+    assert!(!mock::calls().contains(&Operation::EventCreate));
+
+    // Without kernel timing a step records only its start, the metadata fence and its end.
+    let mut untimed = load(&ctx, &package, &directory);
+    let request = untimed.acquire().unwrap();
+    let decode = super::tests::decode(request, 1);
+    untimed.bench_step(std::slice::from_ref(&decode)).unwrap();
+    untimed.commit(request, 0).unwrap();
+    mock::clear_calls();
+    let benchmark = untimed.bench_step(std::slice::from_ref(&decode)).unwrap();
+    assert!(benchmark.kernels.is_empty());
+    assert!(benchmark.gpu_seconds > 0.0);
+    let records = mock::calls()
+        .iter()
+        .filter(|operation| **operation == Operation::EventRecord)
+        .count();
+    assert_eq!(records, 3);
 }
 
 struct TestNpy {
@@ -869,7 +894,10 @@ fn capture_mode_uses_spec_layout_and_one_token_parallel_step() {
         &captures.0,
         "decode_000003",
         2,
-        &ExecutorOptions::default(),
+        &ExecutorOptions {
+            kernel_timing: true,
+            ..ExecutorOptions::default()
+        },
     )
     .unwrap();
     assert!(report.passed);
@@ -980,6 +1008,7 @@ fn cublas_backend_replaces_exactly_the_ten_triton_gemms_in_order() {
     let directory = kernels();
     let options = ExecutorOptions {
         gemm: GemmBackend::MockCublas,
+        kernel_timing: true,
         ..ExecutorOptions::default()
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
@@ -1082,10 +1111,13 @@ fn tuning_table_selects_the_w8a16_variant_per_m_bucket() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
-    let options = write_tuning(
-        &directory,
-        &[(1, "n16_k512_w2"), (16, "default"), (48, "n32_k256_w4")],
-    );
+    let options = ExecutorOptions {
+        kernel_timing: true,
+        ..write_tuning(
+            &directory,
+            &[(1, "n16_k512_w2"), (16, "default"), (48, "n32_k256_w4")],
+        )
+    };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let launch = w8a16_launch(&mut executor, 1);
     assert_eq!((launch.grid, launch.block), ([1, 1024, 1], [64, 1, 1]));
@@ -1579,7 +1611,10 @@ fn capture_range_reads_layer_prefixed_arrays_and_checks_the_ple_lookup() {
         &captures.0,
         "decode_000003",
         0,
-        &options,
+        &ExecutorOptions {
+            kernel_timing: true,
+            ..options
+        },
     )
     .unwrap();
     assert!(report.passed);
@@ -2148,4 +2183,58 @@ fn real_e1_range0_3_references_parse_through_the_mock_hybrid_executor() {
                 .any(|failure| failure.contains("missing"))
         );
     }
+}
+
+/// Driver calls of one steady-state benchmark step of the layers 0-3 range (Triton GEMMs; with
+/// cuBLAS each GEMM launch is one cublasLtMatmul instead) and its mock host enqueue time.
+fn range0_3_step_calls(batch: usize, tokens: usize) -> (Vec<Operation>, f64) {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor.initialize(request, &fresh_state()).unwrap();
+    }
+    let decodes: Vec<_> = requests
+        .iter()
+        .map(|request| decode(*request, tokens))
+        .collect();
+    let mut calls = Vec::new();
+    let mut host = f64::MAX;
+    // The first step fills the stream's event pool.
+    for _ in 0..4 {
+        mock::clear_calls();
+        let timing = executor.bench_step(&decodes).unwrap();
+        host = host.min(timing.host_enqueue_seconds);
+        calls = mock::calls();
+        for &request in &requests {
+            executor.commit(request, tokens - 1).unwrap();
+        }
+    }
+    (calls, host)
+}
+
+#[test]
+fn step_driver_calls_do_not_grow_with_batch_or_tokens() {
+    let mut counts = Vec::new();
+    for (batch, tokens) in [(1, 1), (4, 5), (16, 3)] {
+        let (calls, host) = range0_3_step_calls(batch, tokens);
+        println!(
+            "layers 0-3, b{batch} x {tokens} tokens: {} driver calls per step, mock host enqueue {:.3} ms",
+            calls.len(),
+            host * 1e3
+        );
+        assert!(!calls.contains(&Operation::EventCreate));
+        let launches = calls
+            .iter()
+            .filter(|operation| **operation == Operation::LaunchKernel)
+            .count();
+        assert_eq!(launches, 3 * 29 + 3 + 27);
+        counts.push(calls.len());
+    }
+    // 117 launches, 16 uploads, 42 device copies (2 strided splits per HC mix, 2 for GDN's BA,
+    // 5 snapshot arrays per layer), and 3 event records, 2 waits and 1 elapsed-time read.
+    assert_eq!(counts, [181, 181, 181]);
 }

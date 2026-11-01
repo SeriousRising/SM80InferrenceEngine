@@ -75,7 +75,7 @@ fn cuda_smoke_vector_add() -> Result<(), Box<dyn Error>> {
     stream.copy_from_host(&host_b, &device_b)?;
 
     let start = stream.record_event()?;
-    let completion = stream.launch(
+    stream.launch(
         &function,
         LaunchConfig::one_dimensional(4, 64),
         &[
@@ -85,6 +85,7 @@ fn cuda_smoke_vector_add() -> Result<(), Box<dyn Error>> {
             (LEN as u32).into(),
         ],
     )?;
+    let completion = stream.record_event()?;
     completion.synchronize()?;
     let milliseconds = start.elapsed_time(&completion)?;
     assert!(milliseconds.is_finite() && milliseconds >= 0.0);

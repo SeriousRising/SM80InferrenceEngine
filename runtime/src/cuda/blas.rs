@@ -5,7 +5,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::cublaslt::{CublasLt, Handle, Plan};
-use super::{Context, CudaError, DeviceBuffer, Event, Resource, Result, Stream};
+use super::{Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
 /// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
 pub struct Blas<'ctx> {
@@ -44,7 +44,7 @@ impl<'ctx> Blas<'ctx> {
         m: u32,
         n: u32,
         k: u32,
-    ) -> Result<Event<'ctx>> {
+    ) -> Result<()> {
         if m == 0 || n == 0 || k == 0 {
             return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero"));
         }
@@ -80,7 +80,6 @@ impl<'ctx> Blas<'ctx> {
                 actual: workspace.byte_len(),
             });
         }
-        let event = stream.inner.event()?;
         self.library.matmul(
             self.handle,
             plan,
@@ -91,14 +90,13 @@ impl<'ctx> Blas<'ctx> {
             workspace.byte_len(),
             stream.inner.handle.get(),
         )?;
-        let resources = vec![
+        stream.inner.submit([
             Resource::Device(Rc::clone(&x.allocation)),
             Resource::Device(Rc::clone(&w.allocation)),
             Resource::Device(Rc::clone(&y.allocation)),
             Resource::Device(Rc::clone(&workspace.allocation)),
-        ];
-        stream.inner.finish_submission(&event, resources)?;
-        Ok(event)
+        ]);
+        Ok(())
     }
 }
 

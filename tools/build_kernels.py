@@ -92,8 +92,8 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
         ),
         KernelSpec(
             "gdn_conv_history", gdn.gdn_conv_history_kernel,
-            {"qkv_ptr": "*bf16", "conv_state_ptr": "*bf16", "state_indices_ptr": "*i32", "token_request_ptr": "*i32", "query_start_ptr": "*i32", "out_ptr": "*bf16"},
-            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "QKVZ_STRIDE": 16384, "BLOCK_C": 128},
+            {"qkv_ptr": "*bf16", "conv_state_ptr": "*bf16", "state_indices_ptr": "*i32", "token_request_ptr": "*i32", "query_start_ptr": "*i32", "snapshot_ptr": "*bf16"},
+            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "QKVZ_STRIDE": 16384, "SNAPSHOT_TOKENS": 5, "BLOCK_C": 128},
             4, 2, "(M, cdiv(10240, 128), 1)",
         ),
         KernelSpec(

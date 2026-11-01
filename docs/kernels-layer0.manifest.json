@@ -896,7 +896,7 @@
           "type": "*i32"
         },
         {
-          "name": "out_ptr",
+          "name": "snapshot_ptr",
           "type": "*bf16"
         }
       ],
@@ -904,7 +904,8 @@
         "BLOCK_C": 128,
         "CONV_DIM": 10240,
         "CONV_STATE_STRIDE": 7,
-        "QKVZ_STRIDE": 16384
+        "QKVZ_STRIDE": 16384,
+        "SNAPSHOT_TOKENS": 5
       },
       "cubin": "gdn_conv_history.cubin",
       "entry_symbol": "gdn_conv_history_kernel",
@@ -925,7 +926,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "gdn_conv_history.ptx",
-      "sha256": "d1e43d5f77a6e5b60894628e3e87296b966a713fbdcd07a326747a581bc4abe7",
+      "sha256": "33240d5c92b66c43d0852a43684dfa5db3f7584ca7234aef9d37b3eac00a636c",
       "shared_memory_bytes": 0
     },
     {

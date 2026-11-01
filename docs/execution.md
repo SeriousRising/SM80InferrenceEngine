@@ -111,7 +111,7 @@ done
 
 All paths require compute capability 8.0. E1 prints per-output p50/p99/max and verdicts for both `fixed-tolerance` and `vllm-envelope`; `OVERALL PASS/FAIL` uses the envelope and exact router/position gates. Capture mode compares against the capture-wide vLLM envelope, excluding router tie/near-tie tokens from pending block and router weights (`docs/execution-package.md` revision 2026-11-01-ENV). Benchmarks run before the numerical verdict is returned, including on failure. Package hash validation remains mandatory.
 
-The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step and each of the 29 kernels. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.
+The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step; `--kernel-timing` adds an event pair around each kernel for the per-kernel breakdown, which inflates host enqueue, so leave it off when measuring host time. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.
 
 ## cuBLAS GEMMs and W8A16 tile tuning (prepared, not run)
 
@@ -246,3 +246,40 @@ done
 ```
 
 Each run prints one block per layer and `capture-range PASS/FAIL` (capture) or `layer N` blocks with `OVERALL PASS/FAIL` (E1); layer 3 adds `qsa_selection mismatches=`. `--bench` keeps committing the step's last token, so layer 3's context grows by the step's token count per benchmark step (5 x 50 = 250 positions on the capture), well inside 4096. Failure triage: a selection mismatch or `kv_key`/`kv_value` failure points at `qsa_qk_norm_rope_cache`/`qsa_index_prep` (compare against `tests/test_qsa_kernels.py --gpu`); streams failing with clean attention points at the HC/MoE half.
+
+## Unit V: step enqueue without per-token copies or per-op events (prepared, not run)
+
+Unit U's driver-call count, redone on the mock for one steady-state `--bench` step of layers 0-3 (Triton GEMMs; with `--gemm cublas` each GEMM launch is one `cublasLtMatmul` instead):
+
+| shape | before | after | after, by call |
+|---|---|---|---|
+| b1, 1 token | 1,306 | 181 | 117 launches, 16 H2D, 42 D2D, 3 event records, 2 waits, 1 elapsed |
+| b4 x 5 tokens | 4,726 | 181 | same |
+| b16 x 3 tokens | 9,766 | 181 | same |
+
+Before, each launch and copy created, recorded and later destroyed its own CUDA event (3 calls), each launch also re-resolved its function (`cuModuleGetFunction`), and 12 device copies ran per token per layer. Now:
+
+- `Stream` submissions record no event; their buffers stay alive until the next `record_event()` or stream sync, which covers them. Events come from a per-stream pool, so steady-state steps create none.
+- Per-kernel event pairs only with `--kernel-timing` (`ExecutorOptions::kernel_timing`); otherwise a step records start, the metadata fence and end.
+- Entry functions are resolved once at load.
+- Step outputs (streams, pending block/injection, router ids/weights) are stored in compact token order: one copy per array per layer. The HC mix split (336 -> 320 + 16) and GDN's B/A split are one `cuMemcpy2DAsync` each.
+- `gdn_conv_history` writes each post-token snapshot straight into its `(slot, token)` row of the conv snapshot pool, the layout `ple_short_conv` and the recurrent kernel already use, so the conv snapshot copy is gone. Its last argument is now `snapshot_ptr` with constexpr `SNAPSHOT_TOKENS=5`; an old build fails the load's ABI check rather than writing compact rows. The kernel must be rebuilt in the serving image.
+
+Mock host enqueue (Rust work only, desktop): 0.085 / 0.164 / 0.270 ms before, 0.050 / 0.074 / 0.107 ms after. Estimate for the real driver at Unit U's ~2-4.6 µs per call: about 0.5-1 ms per step at every shape on VM131 (was 2.37 / 11.0 / 33.7 ms), against 4.65 / 20.1 / 43.4 ms GPU. Unmeasured until a window. Snapshot contents are the same values as before, now in different rows; the E1 and capture gates (which read conv history, streams, pending and router outputs) check them.
+
+In an approved window, after the Unit T sync and kernel rebuild steps, from `runtime/` on VM131 with `$RANGE` as in Unit T:
+
+```sh
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/enqueue-range0-3-$shape.json || exit
+done
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 50 --timing-json "../.local/timing/enqueue-range0-3-capture-$step.json" || exit
+done
+```
+
+Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps; compare `host_enqueue_median_ms` and `gpu_median_ms` against the Unit T numbers. Add `--kernel-timing` to one run for the per-kernel breakdown.
