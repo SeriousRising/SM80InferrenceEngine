@@ -1,0 +1,1 @@
+{"name": "buildtiming", "description": "baseline plus a CPU timing probe around each attention metadata builder (diagnostic, never for throughput)", "overlays": {"patches/vllm/timing/attn_utils.py": "/build/vllm/vllm/v1/worker/gpu/attn_utils.py"}}

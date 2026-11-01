@@ -62,6 +62,14 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(command(self.profile, Path('/owned/cache'), {'name': 'same'})[-len(self.profile['baseline']['command']):],
                          self.profile['baseline']['command'])
 
+    def test_overlay_mounts_repo_file_readonly_and_rejects_other_targets(self):
+        variant = {'name': 'o', 'overlays': {'patches/vllm/x.py': '/build/vllm/vllm/x.py'}}
+        args = command(self.profile, Path('/owned/cache'), variant)
+        self.assertTrue(any(a.endswith('patches/vllm/x.py,dst=/build/vllm/vllm/x.py,readonly') for a in args))
+        for bad in ('/etc/passwd', '/build/vllm/vllm/../../etc/x'):
+            with self.assertRaises(ValueError):
+                command(self.profile, Path('/owned/cache'), {'name': 'o', 'overlays': {'p.py': bad}})
+
     def test_reordered_mounts_accepted(self):
         current = copy.deepcopy(self.profile)
         current['baseline']['mounts'].reverse()

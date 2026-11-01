@@ -141,12 +141,17 @@ def main(argv=None):
     cells = [c for c in CELLS if c.name in wanted]
     if len(cells) != len(wanted):
         parser.error('unknown cell name')
-    # Unmeasured pass of the concurrent cell: Triton sampling kernels JIT-compile per batch shape, and
-    # staggered completions produce shapes a uniform burst never reaches (fresh c8 read 294 vs 440 warm).
+    # Unmeasured passes of the concurrent cell until two agree within 5 %: Triton sampling kernels JIT-compile
+    # per batch shape, and staggered completions reach shapes in a run-dependent order (one pass was not enough).
     generation = SAMPLING[args.sampling]
     measure(base_url, args.model, SHORT_PROMPTS[0], 64, args.timeout, generation)
-    run_cell(base_url, args.model, next(c for c in CELLS if c.name == 'decode_c8'), args.timeout, generation)
-    report = {'schema_version': 3, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
+    c8 = next(c for c in CELLS if c.name == 'decode_c8')
+    warm = [run_cell(base_url, args.model, c8, args.timeout, generation)['aggregate_output_tokens_per_second']]
+    while len(warm) < 4 and (len(warm) < 2 or abs(warm[-1] / warm[-2] - 1) > 0.05):
+        warm.append(run_cell(base_url, args.model, c8, args.timeout, generation)['aggregate_output_tokens_per_second'])
+    print('warmup c8 agg:', [round(w) for w in warm], flush=True)
+    report = {'schema_version': 4, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
+              'warmup_c8_aggregate': warm,
               'started_at_utc': datetime.now(timezone.utc).isoformat(), 'cells': []}
     for cell in cells:
         result = run_cell(base_url, args.model, cell, args.timeout, generation)

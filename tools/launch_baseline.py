@@ -45,6 +45,11 @@ def command(profile, cache, variant=None):
             '-p', '127.0.0.1:18421:8000']
     for e in env:
         args.extend(['-e', e])
+    for src, dst in (variant or {}).get('overlays', {}).items():
+        # Read-only replacement files over the image's editable vLLM tree, sourced from this repository.
+        if not dst.startswith('/build/vllm/vllm/') or '..' in dst or '..' in src:
+            raise ValueError(f'Overlay must target a file under /build/vllm/vllm/: {dst}')
+        args.extend(['--mount', f'type=bind,src={ROOT / src},dst={dst},readonly'])
     for mount in baseline['mounts']:
         if mount['destination'] == '/root/.cache':
             args.extend(['--mount', f'type=bind,src={cache},dst=/root/.cache'])
