@@ -22,6 +22,8 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | N | 6 | cuBLAS FFI for BF16 GEMMs (`--gemm triton\|cublas`) and tuned W8A16 variants (`--tune`) | faster per-step GPU time on SM80, same envelope | merged 2026-11-01; capture 8/8 pass, GPU step 3.30 -> 2.75 ms with cuBLAS |
 | O | 6 | Dtype-aware gates: 1 BF16 ulp allowance for BF16-stored outputs, near-tie router rule, same rule in compare_layer0 | capture steps 0-7 pass in BF16-qkvz mode | merged 2026-11-01 (1fa08e3); GPU: conv passes all 8 steps, steps 2/4/5/6 pass |
 | P | 6 | Gates: exclude router tie/near-tie tokens from MoE-derived outputs; capture-wide envelope (tie tokens excluded) instead of noisy per-step limits | capture steps 0-7 pass in BF16-qkvz mode | merged 2026-11-01; capture 8/8 pass on Triton and cuBLAS |
+| Q | 6 | Native layers 0-2 (three GDN layers + PLE): package for a layer range, references, executor range step, `--layers` | E1 range passes; capture for layers 1-2 passes | started 2026-11-01 (Opus 5.5) |
+| R | 6 | vLLM capture overlay for layers 0-3 (GDN 1-2, PLE intermediates, QSA layer 3), old capture still readable | capture taken in the current window | started 2026-11-01 (Opus 5.5) |
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native layer 0 runs on SM80 and matches references on outputs (state gates pending K) |
 
 Rules: one change per unit, verify before the next; delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
