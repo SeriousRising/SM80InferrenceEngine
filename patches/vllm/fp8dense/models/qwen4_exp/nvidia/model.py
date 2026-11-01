@@ -686,7 +686,7 @@ class Qwen4ExpForCausalLM(
             config.vocab_size,
             config.hidden_size,
             quant_config=(
-                quant_config
+                self.quant_config
                 if sm80_fp8_dense_group(lm_head_prefix) is not None
                 else None
             ),
