@@ -26,7 +26,7 @@ Cancellation stops delivery immediately but does **not** release the reservation
 
 `ReferencePolicy::plan(capacity, pending)` computes `min(capacity, pending)` admissions and the remainder queued, matching `experiments/bend/scheduler.bend`. Its per-request admission check applies the same count bound to live usage and adds token/cache budget checks. Runtime reservation/release accounting conserves both budgets.
 
-This corresponds to the current Bend laws `conserves_requests` (admitted + queued = pending), `respects_capacity` (admitted <= capacity), and the four `examples`. The existing Bend experiment does **not** prove request identity, cancellation, token/cache conservation, stale-event handling, worker-death handling, or the Rust implementation. Those are tested at the Rust boundary. The real Bend bridge remains milestone 4.
+The original laws cover count conservation, capacity, and examples. `BUDGET_LAWS.bend` adds token/cache bounds, monotonicity, and reservation conservation; compiled decisions and `ReferencePolicy` agree on the committed differential corpus. The Bend experiment still does **not** prove request identity, cancellation, stale-event handling, worker-death handling, transport, or the Rust implementation generally. Rust tests cover the lifecycle boundary.
 
 ## HTTP worker mapping
 
