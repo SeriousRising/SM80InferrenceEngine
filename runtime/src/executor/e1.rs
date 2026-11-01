@@ -1,12 +1,44 @@
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 
 use crate::cuda::Context;
 use crate::execution_package::{ExecutionPackage, Tolerance};
 
 use super::npz::{NpyArray, NpzFile};
 use super::{
-    DecodeRequest, ExecutorError, HC_STREAMS, HIDDEN_SIZE, Layer0Executor, MAX_REQUESTS, StepOutput,
+    DecodeRequest, ExecutorError, HC_STREAMS, HIDDEN_SIZE, Layer0Executor, LoadTiming,
+    MAX_REQUESTS, StepOutput, StepTiming,
 };
+
+#[derive(Clone, Debug, Default)]
+pub struct PhaseTiming {
+    pub package_read_seconds: f64,
+    pub load: LoadTiming,
+    pub step: StepTiming,
+    pub comparison_seconds: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TimingSummary {
+    pub median_seconds: f64,
+    pub p10_seconds: f64,
+    pub p90_seconds: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct KernelBenchmark {
+    pub name: String,
+    pub gpu: TimingSummary,
+}
+
+#[derive(Clone, Debug)]
+pub struct BenchmarkReport {
+    pub steps: Vec<StepTiming>,
+    pub host_enqueue: TimingSummary,
+    pub gpu: TimingSummary,
+    pub kernels: Vec<KernelBenchmark>,
+}
 
 #[derive(Clone, Debug)]
 pub struct E1Report {
@@ -14,6 +46,8 @@ pub struct E1Report {
     pub tokens_per_request: usize,
     pub compared_values: usize,
     pub maximum_absolute_error: f64,
+    pub timing: PhaseTiming,
+    pub benchmark: Option<BenchmarkReport>,
 }
 
 pub fn run_e1_comparison(
@@ -23,13 +57,28 @@ pub fn run_e1_comparison(
     input_path: impl AsRef<Path>,
     expected_path: impl AsRef<Path>,
 ) -> Result<E1Report, ExecutorError> {
+    run_e1_comparison_with_bench(ctx, package_path, kernels_dir, input_path, expected_path, 0)
+}
+
+pub fn run_e1_comparison_with_bench(
+    ctx: &Context,
+    package_path: impl AsRef<Path>,
+    kernels_dir: impl AsRef<Path>,
+    input_path: impl AsRef<Path>,
+    expected_path: impl AsRef<Path>,
+    benchmark_steps: usize,
+) -> Result<E1Report, ExecutorError> {
+    let mut timing = PhaseTiming::default();
     let package_path = package_path.as_ref();
+    let started = Instant::now();
     let package_bytes = std::fs::read(package_path).map_err(|source| ExecutorError::Io {
         path: package_path.to_owned(),
         source,
     })?;
+    timing.package_read_seconds = started.elapsed().as_secs_f64();
     let package = ExecutionPackage::parse(&package_bytes)?;
-    let mut executor = Layer0Executor::load(ctx, package, kernels_dir)?;
+    let (mut executor, load_timing) = Layer0Executor::load_timed(ctx, package, kernels_dir)?;
+    timing.load = load_timing;
     let input = NpzFile::read(input_path)?;
     let expected = NpzFile::read(expected_path)?;
     let mut batch = 0;
@@ -62,7 +111,9 @@ pub fn run_e1_comparison(
             tokens_bf16,
         });
     }
-    let output = executor.step(&decodes)?;
+    let (output, step_timing) = executor.step_timed(&decodes)?;
+    timing.step = step_timing;
+    let started = Instant::now();
     let mut comparison = Comparison::default();
     for request in 0..batch {
         compare_request(
@@ -74,15 +125,70 @@ pub fn run_e1_comparison(
             &mut comparison,
         )?;
     }
-    for handle in requests {
+    timing.comparison_seconds = started.elapsed().as_secs_f64();
+    if !comparison.failures.is_empty() {
+        return Err(ExecutorError::Npz(comparison.failures.join("; ")));
+    }
+    for handle in requests.iter().copied() {
         executor.commit(handle, tokens - 1)?;
+    }
+    let mut benchmark = None;
+    if benchmark_steps > 0 {
+        let mut steps = Vec::with_capacity(benchmark_steps);
+        for _ in 0..benchmark_steps {
+            steps.push(executor.bench_step(&decodes)?);
+            for handle in requests.iter().copied() {
+                executor.commit(handle, tokens - 1)?;
+            }
+        }
+        benchmark = Some(benchmark_report(steps));
     }
     Ok(E1Report {
         batch,
         tokens_per_request: tokens,
         compared_values: comparison.count,
         maximum_absolute_error: comparison.maximum_error,
+        timing,
+        benchmark,
     })
+}
+
+fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
+    let host_enqueue = summarize(steps.iter().map(|step| step.host_enqueue_seconds).collect());
+    let gpu = summarize(steps.iter().map(|step| step.gpu_seconds).collect());
+    let mut samples = BTreeMap::<String, Vec<f64>>::new();
+    for step in &steps {
+        let mut totals = BTreeMap::<String, f64>::new();
+        for kernel in &step.kernels {
+            *totals.entry(kernel.name.clone()).or_default() += kernel.gpu_seconds;
+        }
+        for (name, total) in totals {
+            samples.entry(name).or_default().push(total);
+        }
+    }
+    let kernels = samples
+        .into_iter()
+        .map(|(name, values)| KernelBenchmark {
+            name,
+            gpu: summarize(values),
+        })
+        .collect();
+    BenchmarkReport {
+        steps,
+        host_enqueue,
+        gpu,
+        kernels,
+    }
+}
+
+fn summarize(mut values: Vec<f64>) -> TimingSummary {
+    values.sort_by(f64::total_cmp);
+    let percentile = |p: f64| values[((values.len() - 1) as f64 * p) as usize];
+    TimingSummary {
+        median_seconds: percentile(0.5),
+        p10_seconds: percentile(0.1),
+        p90_seconds: percentile(0.9),
+    }
 }
 
 fn compare_request(
@@ -191,19 +297,28 @@ fn compare_request(
         &actual.router_weights,
         comparison,
     );
-    if !comparison.failures.is_empty() {
-        return Err(ExecutorError::Npz(comparison.failures.join("; ")));
-    }
-    if actual.router_indices != router_ids {
-        return Err(ExecutorError::Npz(format!(
-            "router expert mismatch in request {request}"
-        )));
+    if actual.router_indices.len() != router_ids.len() {
+        comparison.failures.push(format!(
+            "router expert length mismatch in request {request}: expected {}, got {}",
+            router_ids.len(),
+            actual.router_indices.len()
+        ));
+    } else {
+        for token in 0..tokens {
+            let range = token * 10..(token + 1) * 10;
+            if actual.router_indices[range.clone()] != router_ids[range] {
+                comparison.failures.push(format!(
+                    "router expert mismatch in request {request}, token {token}"
+                ));
+            }
+        }
     }
     for (token, position) in positions.iter().enumerate().take(tokens) {
-        if actual.snapshots[token].position != *position {
-            return Err(ExecutorError::Npz(format!(
-                "position mismatch in request {request}, token {token}"
-            )));
+        let actual_position = actual.snapshots[token].position;
+        if actual_position != *position {
+            comparison.failures.push(format!(
+                "position mismatch in request {request}, token {token}: expected {position}, got {actual_position}"
+            ));
         }
     }
     Ok(())
