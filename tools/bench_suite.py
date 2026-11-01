@@ -42,6 +42,7 @@ CELLS = (
     Cell('decode_c8', 'short', 256, 8, 16),
     Cell('prefill_8k', 'long8000', 16, 1, 3),
     Cell('prefill_32k', 'long32000', 16, 1, 2),
+    Cell('prefill_32k_c2', 'long32000', 16, 2, 4),
 )
 
 
@@ -121,6 +122,7 @@ def run_cell(base_url, model, cell, timeout, generation=GENERATION):
         'first_text_seconds': summarize(s['first_generated_text_seconds'] for s in samples),
         'prefill_tokens_per_second': summarize(s['prefill_tokens_per_second'] for s in samples),
         'prompt_tokens': summarize(s['prompt_tokens'] for s in samples),
+        'aggregate_prompt_tokens_per_second': sum(s['prompt_tokens'] or 0 for s in samples) / wall if wall > 0 else None,
         'mean_acceptance_length': 1 + accepted / drafts if drafts > 0 else None,
         'samples': samples,
     }
