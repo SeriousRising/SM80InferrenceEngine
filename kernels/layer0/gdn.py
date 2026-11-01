@@ -52,12 +52,14 @@ def gdn_conv_history_kernel(
     bos = tl.load(query_start_ptr + request)
     state = tl.load(state_indices_ptr + request)
     for column in tl.static_range(3):
-        local = token - bos + column - 3
+        # Post-token window: the two inputs before this token plus the token itself.
+        local = token - bos + column - 2
         initial = tl.load(
             conv_state_ptr
             + state * CONV_DIM * CONV_STATE_STRIDE
             + channel * CONV_STATE_STRIDE
-            + column,
+            + local
+            + 3,
             mask=mask & (local < 0),
             other=0.0,
         )
