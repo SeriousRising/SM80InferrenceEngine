@@ -1,6 +1,6 @@
 {
   "name": "capture-layer0",
-  "description": "Retained model with MTP4 and eager execution; captures layer 0 on PP rank 0 only when SM80_CAPTURE_DIR is set.",
+  "description": "Retained model with MTP4 and eager execution; captures decoder layers 0..SM80_CAPTURE_LAYERS-1 (0-3: GDN, PLE at layer 1, QSA layer 3) on PP rank 0 only when SM80_CAPTURE_DIR is set.",
   "args": {
     "--enforce-eager": true,
     "--speculative-config": "{\"method\":\"mtp\",\"num_speculative_tokens\":4}"
@@ -12,6 +12,7 @@
   },
   "env": {
     "SM80_CAPTURE_DIR": "/root/.cache/capture",
-    "SM80_CAPTURE_STEPS": "8"
+    "SM80_CAPTURE_STEPS": "8",
+    "SM80_CAPTURE_LAYERS": "4"
   }
 }

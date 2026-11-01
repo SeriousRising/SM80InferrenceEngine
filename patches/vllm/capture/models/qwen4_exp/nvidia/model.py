@@ -3,6 +3,7 @@
 """Inference-only Qwen4Exp model."""
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from itertools import islice
 
 import torch
@@ -79,8 +80,11 @@ from ..config import ATTENTION_LAYER_TYPES, QSA_LAYER_TYPE, Qwen4ExpConfig
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .layer0_capture import (
     capture_active,
+    capture_attention_output,
     capture_layer_finish,
     capture_layer_start,
+    capture_ple,
+    capture_qsa,
     capture_router,
 )
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
@@ -322,12 +326,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
-            hidden_states = self.ple(
-                hidden_states,
-                input_ids,
-                query_start_loc,
-                ngram_context,
-            )
+            with capture_ple(
+                self, hidden_states, input_ids, query_start_loc, ngram_context
+            ) if capture_active() else nullcontext():
+                hidden_states = self.ple(
+                    hidden_states,
+                    input_ids,
+                    query_start_loc,
+                    ngram_context,
+                )
 
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None:
@@ -340,12 +347,14 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in ATTENTION_LAYER_TYPES:
-            attn_out = self.self_attn(
-                hidden_states=block_input,
-                positions=positions,
-            )
+            with capture_qsa(self.self_attn) if capture_active() else nullcontext():
+                attn_out = self.self_attn(
+                    hidden_states=block_input,
+                    positions=positions,
+                )
         else:
             raise ValueError("Invalid layer_type")
+        capture_attention_output(attn_out)
 
         mlp_hc = self.mlp_hyper_connection
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(

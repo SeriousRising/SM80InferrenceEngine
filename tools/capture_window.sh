@@ -1,14 +1,14 @@
 #!/bin/bash
 # capture_window.sh [MINUTES]: run on the DESKTOP during a GPU window Cody approved. Holds the shared ds41-vm131
 # lock with an rw-* unit (keep-serving skips while one is active), stops Maya, runs the layer-0 vLLM capture on
-# VM131, copies it back, and always restores and verifies Maya on exit, including after a failed step.
+# VM131 (layers 0-3, see experiments/vllm/capture-layer0.json), copies it back, lists it with inspect_capture.py, and always restores and verifies Maya on exit, including after a failed step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MINUTES=${1:-40}
 UNIT=rw-sm80-capture
 LOCK=$HOME/.local/state/ds41-vm131.lock
 D=/mnt/cmpmodel/ds41
-OUT=.local/captures/layer0-$(date -u +%Y%m%dT%H%M%SZ)
+OUT=.local/captures/layers0-3-$(date -u +%Y%m%dT%H%M%SZ)
 
 restore_maya() {
   set +e
@@ -45,3 +45,4 @@ ssh vm131 'cd ~/SM80InferrenceEngine && python3 tools/inspect_host.py --output .
   && sudo docker logs sm80-qwen-capture-layer0 > .local/captures/layer0/server.log 2>&1'
 mkdir -p "$OUT" && rsync -a vm131:SM80InferrenceEngine/.local/captures/layer0/ "$OUT/"
 echo "== captured into $OUT ($(ls "$OUT" | wc -l) files)"
+python3 tools/inspect_capture.py "$OUT" || echo "== inspect_capture.py flagged missing sidecars or layers"

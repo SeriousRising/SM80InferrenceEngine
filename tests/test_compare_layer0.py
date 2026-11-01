@@ -162,6 +162,26 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertIn('"failed_checks": 0', output)
         self.assertIn('"router_exact_match_rate": 1.0', output)
 
+    def test_multi_layer_capture_still_compares_layer0(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            arrays = write_fake_capture(directory, layer)
+            # Layers 1-3 add prefixed arrays and a "layers" sidecar entry; layer 0 must ignore them.
+            garbage = {
+                f"layer{index:02d}_{name}": np.full_like(value, np.nan, dtype=np.float32)
+                for index in (1, 2, 3)
+                for name, value in arrays.items()
+            }
+            np.savez(directory / "decode_000000.npz", **arrays, **garbage)
+            sidecar = directory / "decode_000000.json"
+            data = json.loads(sidecar.read_text())
+            data["layers"] = {"0": "linear_attention", "3": "full_attention"}
+            sidecar.write_text(json.dumps(data))
+            status, output = self.run_cli(temporary, layer)
+        self.assertEqual(status, 0)
+        self.assertIn('"failed_checks": 0', output)
+
     def test_non_spec_layout_passes(self):
         layer = make_tiny_layer()
         with tempfile.TemporaryDirectory() as temporary:

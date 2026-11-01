@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""List a vLLM layer capture's arrays and shapes per decoder layer.
+
+Usage: inspect_capture.py CAPTURE_DIR [--step STEM]
+Prints one summary line per step, then every array of one step (default: the
+first) grouped by layer. Exits 1 when a step lacks its sidecar or a layer.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+
+import numpy as np
+
+_LAYER_PREFIX = re.compile(r"^layer(\d\d)_")
+
+
+def layer_of(name):
+    match = _LAYER_PREFIX.match(name)
+    return (int(match[1]), name[match.end():]) if match else (0, name)
+
+
+def inspect_step(path):
+    with np.load(path, allow_pickle=False) as capture:
+        arrays = {name: (capture[name].shape, capture[name].dtype) for name in capture.files}
+    layers = {}
+    for name, info in arrays.items():
+        layer, base = layer_of(name)
+        layers.setdefault(layer, {})[base] = info
+    return layers
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("capture_dir", type=Path)
+    parser.add_argument("--step", help="step stem to list in full, e.g. decode_000003")
+    args = parser.parse_args(argv)
+    paths = sorted(args.capture_dir.glob("*.npz"))
+    if not paths:
+        print(f"no .npz captures in {args.capture_dir}", file=sys.stderr)
+        return 1
+    ok = True
+    detail = None
+    for path in paths:
+        sidecar_path = path.with_suffix(".json")
+        if not sidecar_path.is_file():
+            print(f"{path.stem}: MISSING sidecar")
+            ok = False
+            continue
+        sidecar = json.loads(sidecar_path.read_text())
+        # Captures from before multi-layer support have no "layers" entry.
+        expected = sorted(int(index) for index in sidecar.get("layers", {"0": None}))
+        layers = inspect_step(path)
+        missing = sorted(set(expected) - set(layers))
+        ok &= not missing
+        megabytes = path.stat().st_size / 1e6
+        counts = ", ".join(f"L{layer}:{len(names)}" for layer, names in sorted(layers.items()))
+        status = f" MISSING layers {missing}" if missing else ""
+        print(f"{path.stem}: {sidecar['step']['kind']} layers {expected} arrays [{counts}] {megabytes:.1f} MB{status}")
+        if path.stem == (args.step or paths[0].stem):
+            detail = (path.stem, sidecar.get("layers", {}), layers)
+    if detail is None:
+        print(f"step {args.step} not found", file=sys.stderr)
+        return 1
+    stem, layer_types, layers = detail
+    for layer, names in sorted(layers.items()):
+        print(f"\n== {stem} layer {layer} ({layer_types.get(str(layer), 'layer type not recorded')})")
+        for base, (shape, dtype) in names.items():
+            print(f"  {base:40s} {str(list(shape)):28s} {dtype}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
