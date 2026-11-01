@@ -4,6 +4,7 @@ pub mod cuda;
 pub mod execution_package;
 pub mod fake_worker;
 pub mod policy;
+pub mod reference;
 pub mod runtime;
 
 pub use bend_policy::{BendPolicy, BendPolicyError};
