@@ -1,0 +1,1 @@
+{"name": "w8a16-humming", "description": "W8A16 dense overlay plus Humming NVFP4 MoE backend", "args": {"--moe-backend": "humming"}, "overlays": {"patches/vllm/w8a16/low_latency_gemm.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"}, "env": {"SM80_W8A16": "1"}}

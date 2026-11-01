@@ -1,7 +1,7 @@
 # Next step
 
-Milestones 2 and 3 (smoke) are done; the retained baseline is reproducible (`baselines/2026-10-31-retained-pp2-smoke.json`).
+Recommended serving config: `experiments/vllm/w8a16-mnbt8k.json` (see STATUS.md). The hillclimb window runs until 2026-11-02 22:00Z, then `rw-sm80-qwen-window2` stops sm80-* containers and keep-serving restores Maya.
 
-1. **Fuller baseline workload (next GPU window)** — before any optimization: fixed short and long prompts, cold vs warm prefix, concurrency 1/4/8, MTP on vs off, and per-phase split (prefill, decode). Extend `tools/bench_chat.py` for concurrency rather than adding a new harness. Follow `docs/execution.md` (lock + `rw-*` unit, Cody's approval per window).
-2. **Rebuild from recovered source** — rebuild the image from `docs/source-provenance.md` stages and diff against `qwen38-pp2:head`; Docker/CPU only on VM131 but needs Cody's OK because the rig is shared.
-3. **Milestone 4 (CPU)** — Rust frontend in front of the unchanged vLLM backend (streaming, cancellation, backpressure); decide queueing vs rejection on overload and synthetic `Failed` delivery on worker death.
+1. **NVFP4 MoE decode kernel** — prototype `tools/nvfp4_moe_triton.py` (original modelopt layout, M <= 16). Integrate only if it beats `fused_marlin_moe` by >= 25 % per layer at M=5 including routing prep. Marlin stays for prefill; expert weights cannot be duplicated (~68 GB).
+2. **Production switch** — Cody's call: a cmp-mode style entry for the recommended config needs the overlay file mounted and `SM80_W8A16=1`.
+3. **Milestone 4/6** — the Rust frontend is merged; native execution remains research.

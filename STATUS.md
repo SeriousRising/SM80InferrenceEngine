@@ -1,4 +1,4 @@
-# Status — 2026-10-31
+# Status — 2026-11-01
 
 Retained Qwen baseline reproduced once (smoke only); no optimization measured yet.
 
@@ -18,3 +18,11 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
+
+## Hillclimb on VM131 (2026-10-31 21:45Z onward, Maya paused with Cody's approval until 2026-11-02 22:00Z)
+
+Recommended config: `experiments/vllm/w8a16-mnbt8k.json` (retained image plus the W8A16 overlay and `--max-num-batched-tokens 8192`). Against the retained baseline in alternating launches: single-stream decode median 147.1 / 143.7 vs 137.0 / 134.1 tok/s (+7 %, paired by prompt +9 %), one cold 32k prompt +13.5 %, two concurrent 32k prompts +23 % aggregate; 8-way decode within its per-launch spread; arithmetic 24/24 and reference-text drift unchanged. KV pool 870k -> 754k tokens.
+
+Measured and rejected (details in `.audit/hillclimb.tsv`, local): async scheduling (already on), MTP depth 3/5 (no robust gain), GDN metadata sharing (CPU saved, decode unchanged; host work is hidden under GPU work), vLLM online FP8 W8A16 for dense layers (Marlin FP8 slower than cuBLAS BF16 at M<=5), Humming MoE backend (-3.5 %). Findings: CUPTI kernel tracing is unavailable on the CMP 170HX; single-stream decode is GPU-bound; one long prompt keeps both GPUs at the 175 W power cap; Marlin NVFP4 MoE reaches 48.5 % of copy bandwidth at 5 tokens (~8.6 ms of a 20.8 ms step), the largest remaining lever.
+
+Harness: `tools/bench_suite.py` (warmup converges before measuring; 8-way numbers vary ~15 % between launches, so they need two launches per side), `tools/quality_gate.py` (arithmetic, memorized passage, reference-text drift), `tools/compare_runs.py`, `tools/run_queue.sh`.
