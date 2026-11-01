@@ -50,7 +50,7 @@ The completed [SM80 feasibility review](qwen-sm80-feasibility.md) adds implement
 3. State: KV cache, DeltaNet recurrent state, n-gram history, position, reasoning history and speculative rollback travel together.
 4. Control: Rust owns lifecycle and scheduling; Bend supplies bounded, independently checked policy decisions at this boundary.
 
-Current `experiments/bend` proves only count conservation and a capacity bound. It is not wired into vLLM, does not model full request state, and its proofs do not certify external CUDA or generated machine code.
+Current `experiments/bend` proves count and bounded token/cache admission laws, with compiled decisions differential-tested against Rust. It is not wired into vLLM, does not model full request state, and its proofs do not certify transport, external CUDA, or generated machine code.
 
 ## Ordered milestones and acceptance
 

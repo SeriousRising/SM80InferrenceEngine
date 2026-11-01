@@ -58,14 +58,28 @@ Observed results:
 
 ```text
 [(4n, 3n), (2n, 0n), (0n, 3n), (0n, 0n)]
+[True{}, False{}, False{}, False{}]
+ALL PROOFS CHECK
+Use --verdict for mathematical validity.
 ALL PROOFS CHECK
 Use --verdict for mathematical validity.
 Compiled Bend JS: 4225 admission cases and invalid Nat inputs passed.
+Compiled Bend JS: 8609 bounded-admission cases passed.
+ALL PROOFS CHECK
 ALL PROOFS CHECK
 Native Bend C: expected admission plans passed.
+Native Bend C: expected bounded-admission decisions passed.
 ```
 
-The second `ALL PROOFS CHECK` is from **`--verdict` with the independently built official BendTT kernel**, not just Bend's ordinary checker. The script verifies generated JavaScript against `min(capacity,pending)` for every pair from 0 through 64, rejects negative/fractional Nat inputs at the JS boundary, and checks the native executable's examples. Node was v24.19.0; bundled clang was 22.1.4. Its GCC include-directory warning was harmless. No throughput result is claimed.
+For each proof module, the final `ALL PROOFS CHECK` is from **`--verdict` with the independently built official BendTT kernel**, not just Bend's ordinary checker. The script verifies generated JavaScript against `min(capacity,pending)` for every pair from 0 through 64, rejects negative/fractional Nat inputs at the JS boundary, and checks both native executables' examples. Node was v24.19.0; bundled clang was 22.1.4. Its GCC include-directory warning was harmless. No throughput result is claimed.
+
+### Bounded admission policy
+
+[`policy.bend`](../experiments/bend/policy.bend) mirrors `ReferencePolicy::admit` using Nat capacities, usage, and token/cache reservations. [`BUDGET_PROOF.bend`](../experiments/bend/BUDGET_PROOF.bend) proves 13 laws: accepted and rejected transitions preserve request/token/cache bounds from valid usage, admission is monotone under componentwise-smaller usage, rejection changes nothing, and acceptance adds exactly the reservation.
+
+The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) produces 6,561 exhaustive small-input cases and 2,048 seeded random cases. Compiled JavaScript and `ReferencePolicy` agree on all 8,609; the Rust test reads the committed case file and needs no Bend installation. Native C passes the policy's four boundary examples, not the full corpus.
+
+These proofs cover the pure functions, not request-identity lifecycle rules, transport, generated-code behavior outside the tested cases, the Rust implementation generally, or CUDA execution.
 
 ### Reproducing the independent kernel
 
@@ -82,10 +96,10 @@ BEND_NO_TELEMETRY=1 BENDTT="$PWD/.local/bendtt" \
 
 ## What these proofs do and do not cover
 
-The [BendTT checker/translator](https://github.com/bendlang/bend/blob/a3efe8a3801f423827424227172eed9802c5e6cb/bend2/safe.ts) and Lean kernel checked this pure count model. They do not certify generated C/JS/CUDA, a tokenizer, model weights, numerical accuracy, a Python worker, foreign IO or hardware execution. The guide itself identifies the translation as unproved. Runtime Nat representation also has a finite limit even though the laws describe mathematical naturals.
+The [BendTT checker/translator](https://github.com/bendlang/bend/blob/a3efe8a3801f423827424227172eed9802c5e6cb/bend2/safe.ts) and Lean kernel checked the pure count and bounded-admission models. They do not certify generated C/JS/CUDA, a tokenizer, model weights, numerical accuracy, a Python worker, foreign IO or hardware execution. The guide itself identifies the translation as unproved. Runtime Nat representation also has a finite limit even though the laws describe mathematical naturals.
 
 Consequently, use the experiment as evidence that Bend can express and check a useful admission rule. If expanded later, independently test the implementation boundary and compare model outputs against the established backend. Do not interpret a passing law as a certificate for the whole inference service.
 
 ## Suggested next Bend slice
 
-Keep the existing inference backend as the baseline. First extend this pure model to request identity and token/KV budgets, then pass a bounded batch plan to a long-lived worker through a small versioned protocol. Implement one boundary at a time and measure it. Only consider replacing numerical kernels after a standalone SM80 GEMM experiment matches reference values and demonstrates useful tensor-core throughput. No such kernel or worker integration was implemented or tested in this feasibility experiment.
+Keep the existing inference backend as the baseline. Next extend this pure model to request identity, then pass a bounded batch plan to a long-lived worker through a small versioned protocol. Implement one boundary at a time and measure it. Only consider replacing numerical kernels after a standalone SM80 GEMM experiment matches reference values and demonstrates useful tensor-core throughput. No such kernel or worker integration was implemented or tested in this feasibility experiment.
