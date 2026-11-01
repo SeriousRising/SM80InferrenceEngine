@@ -1,0 +1,23 @@
+#!/bin/bash
+# capture_layer0.sh [output-dir]: query the running capture variant and copy its private captures locally.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+OUT=${1:-.local/captures/layer0-$(date -u +%Y%m%dT%H%M%SZ)}
+NAME=sm80-qwen-capture-layer0
+mkdir -p "$OUT"
+sudo docker exec "$NAME" rm -rf /root/.cache/capture
+sudo docker exec "$NAME" mkdir -p /root/.cache/capture
+curl -fsS --max-time 300 http://127.0.0.1:18421/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"List the integers from 1 through 20, separated by spaces."}],"temperature":0,"seed":0,"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}' \
+  > "$OUT/response.json"
+cp -R .local/vllm-cache/capture/. "$OUT"/
+python3 - "$OUT" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+steps = sorted(root.glob("*.npz"))
+assert len(steps) == 9, f"expected prefill plus 8 decode captures, found {len(steps)}"
+assert all(path.with_suffix(".json").is_file() for path in steps)
+print(f"Captured {len(steps)} steps under {root}")
+PY

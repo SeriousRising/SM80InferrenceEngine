@@ -40,6 +40,42 @@ systemd-run --user --unit=rw-sm80-qwen-window2 ... flock ~/.local/state/ds41-vm1
 systemctl --user stop rw-sm80-swap
 ```
 
+## Capture window
+
+Budget 25 minutes (hard limit 30) for the layer-0 capture, including Maya restoration: 2 minutes to synchronize and inspect, 7–12 minutes for startup, 2 minutes for the request and roughly 250 MiB of FP32 state captures, and 5–10 minutes to stop the experiment and restore/verify Maya. This requires a newly approved exclusive window and the current operator's restore record; do not run it while another workload owns the GPUs.
+
+The variant keeps production MTP4 and adds `--enforce-eager` because capture performs host synchronization and writes between layer operations. With `SM80_CAPTURE_DIR` unset, the overlay performs no tensor copies or writes and leaves CUDA-graph execution unchanged. The variant records the first prefill and first eight decode steps on PP rank 0. It includes HC inputs/outputs and pending values, positions, request/token and speculative metadata, accepted counts, actual router logits/IDs/weights, and every referenced GDN conv/recurrent state slot before and after the update.
+
+After the operator confirms the window, synchronize this checkout from the local repository, then run the following on VM131:
+
+```sh
+cd ~/SM80InferrenceEngine
+systemd-run --user --unit=rw-sm80-qwen-capture flock ~/.local/state/ds41-vm131.lock sleep 1800
+bash /mnt/cmpmodel/ds41/serve.sh stop
+python3 tools/inspect_host.py --output .local/capture-preflight.json
+python3 tools/launch_baseline.py --variant experiments/vllm/capture-layer0.json
+sudo docker rm sm80-qwen-capture-layer0 2>/dev/null || true
+python3 tools/launch_baseline.py --execute --variant experiments/vllm/capture-layer0.json
+until curl -sf -m 5 127.0.0.1:18421/health >/dev/null; do sleep 10; done
+bash tools/capture_layer0.sh .local/captures/layer0
+sudo docker logs sm80-qwen-capture-layer0 > .local/captures/layer0/server.log 2>&1
+sudo docker stop -t 60 sm80-qwen-capture-layer0
+systemctl --user stop rw-sm80-qwen-capture
+bash /mnt/cmpmodel/ds41/serve.sh start
+until curl -sf -m 5 127.0.0.1:8080/health >/dev/null; do sleep 5; done
+curl -sf 127.0.0.1:8080/v1/models
+```
+
+The operator must also complete the keyed request in `.local/window/maya-restore.md`; a health response alone does not prove restoration. If startup or capture fails, retain logs, stop only `sm80-qwen-capture-layer0`, and restore Maya immediately rather than changing drivers or retrying in a loop. On the local repository, copy the captures back and compare them with:
+
+```sh
+rsync -a vm131:SM80InferrenceEngine/.local/captures/layer0/ .local/captures/layer0/
+python3 tools/compare_layer0.py .local/captures/layer0 \
+  --output .local/captures/layer0/comparison.json
+```
+
+The comparison exits 0 only when all numerical and exact router/position gates pass. Its JSON reports per-output max absolute/relative errors and router cutoff ties. Rust comparison remains a TODO until the Rust CPU reference exposes a forward CLI.
+
 ## Unit H CUDA driver smoke (prepared, not run)
 
 During a separate approved GPU window, after the operator confirms an idle SM80 device, run the ignored integration test from this checkout:
