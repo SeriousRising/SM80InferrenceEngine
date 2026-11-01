@@ -38,7 +38,7 @@ class Cell:
 
 
 CELLS = (
-    Cell('decode_c1', 'short', 512, 1, 10),
+    Cell('decode_c1', 'short', 512, 1, 20),
     Cell('decode_c8', 'short', 256, 8, 16),
     Cell('prefill_8k', 'long8000', 16, 1, 3),
     Cell('prefill_32k', 'long32000', 16, 1, 2),
@@ -141,13 +141,12 @@ def main(argv=None):
     cells = [c for c in CELLS if c.name in wanted]
     if len(cells) != len(wanted):
         parser.error('unknown cell name')
-    # Unmeasured single and 8-way requests with the measured sampling: Triton sampling kernels
-    # JIT-compile per batch shape on first use and cost seconds inside the first concurrent cell.
+    # Unmeasured pass of the concurrent cell: Triton sampling kernels JIT-compile per batch shape, and
+    # staggered completions produce shapes a uniform burst never reaches (fresh c8 read 294 vs 440 warm).
     generation = SAMPLING[args.sampling]
     measure(base_url, args.model, SHORT_PROMPTS[0], 64, args.timeout, generation)
-    with ThreadPoolExecutor(8) as pool:
-        list(pool.map(lambda i: measure(base_url, args.model, SHORT_PROMPTS[i % 5], 128, args.timeout, generation), range(8)))
-    report = {'schema_version': 2, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
+    run_cell(base_url, args.model, next(c for c in CELLS if c.name == 'decode_c8'), args.timeout, generation)
+    report = {'schema_version': 3, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
               'started_at_utc': datetime.now(timezone.utc).isoformat(), 'cells': []}
     for cell in cells:
         result = run_cell(base_url, args.model, cell, args.timeout, generation)
