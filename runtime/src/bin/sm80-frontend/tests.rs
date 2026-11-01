@@ -397,6 +397,24 @@ async fn models_health_and_missing_routes_work() {
     assert_eq!(frontend.runtime.usage(), Usage::default());
 }
 
+#[tokio::test]
+async fn bend_policy_flag_selects_bend_runtime_policy() {
+    assert_eq!(
+        parse_args_from(std::iter::empty()).unwrap().policy,
+        PolicyKind::Reference
+    );
+    let config = parse_args_from(["--policy".to_owned(), "bend".to_owned()]).unwrap();
+    assert_eq!(config.policy, PolicyKind::Bend);
+    let fake = FakeUpstream::start(FakeBehavior::Json(Bytes::new()));
+    let frontend = Frontend::start(Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: Upstream::new(&format!("http://{}/v1", fake.address)).unwrap(),
+        ..config
+    })
+    .unwrap();
+    assert_eq!(frontend.runtime.policy, PolicyKind::Bend);
+}
+
 async fn measure(client: &HttpClient, address: SocketAddr, body: Bytes) -> (Duration, Duration) {
     let started = Instant::now();
     let response = client.request(chat_request(address, body)).await.unwrap();
