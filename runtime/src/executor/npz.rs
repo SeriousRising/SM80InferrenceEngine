@@ -10,6 +10,7 @@ pub enum NpyDType {
     I32,
     I64,
     U16,
+    Bool,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,10 @@ impl NpyArray {
 
     pub fn u16(&self) -> Result<Vec<u16>, ExecutorError> {
         self.values(NpyDType::U16, 2, u16::from_le_bytes)
+    }
+
+    pub fn bool(&self) -> Result<Vec<bool>, ExecutorError> {
+        self.values(NpyDType::Bool, 1, |bytes: [u8; 1]| bytes[0] != 0)
     }
 
     fn values<T, const N: usize>(
@@ -195,6 +200,7 @@ fn parse_npy(bytes: &[u8]) -> Result<NpyArray, ExecutorError> {
         "<i4" | "=i4" => NpyDType::I32,
         "<i8" | "=i8" => NpyDType::I64,
         "<u2" | "=u2" => NpyDType::U16,
+        "|b1" => NpyDType::Bool,
         _ => return Err(ExecutorError::Npz(format!("unsupported NPY dtype {descr}"))),
     };
     if header_field(header, "fortran_order")? != "False" {
@@ -214,15 +220,16 @@ fn parse_npy(bytes: &[u8]) -> Result<NpyArray, ExecutorError> {
                 .map_err(|_| ExecutorError::Npz("invalid NPY shape".to_owned()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if shape.is_empty() || shape.contains(&0) {
+    if shape.is_empty() {
         return Err(ExecutorError::Npz(
-            "empty NPY shapes are unsupported".to_owned(),
+            "scalar NPY shapes are unsupported".to_owned(),
         ));
     }
     let width = match dtype {
         NpyDType::F32 | NpyDType::I32 => 4,
         NpyDType::F64 | NpyDType::I64 => 8,
         NpyDType::U16 => 2,
+        NpyDType::Bool => 1,
     };
     let elements = shape.iter().try_fold(1_usize, |product, dimension| {
         product.checked_mul(*dimension)

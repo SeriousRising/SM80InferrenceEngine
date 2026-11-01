@@ -3,8 +3,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::cuda::Context;
-use crate::execution_package::{ExecutionPackage, Tolerance};
+use crate::execution_package::ExecutionPackage;
 
+use super::compare::{OutputComparisons, compare_router_sets};
 use super::npz::{NpyArray, NpzFile};
 use super::{
     DecodeRequest, ExecutorError, HC_STREAMS, HIDDEN_SIZE, Layer0Executor, LoadTiming,
@@ -46,6 +47,8 @@ pub struct E1Report {
     pub tokens_per_request: usize,
     pub compared_values: usize,
     pub maximum_absolute_error: f64,
+    pub fixed_tolerance_passed: bool,
+    pub vllm_envelope_passed: bool,
     pub timing: PhaseTiming,
     pub benchmark: Option<BenchmarkReport>,
     /// Gate failures; the benchmark still runs so timing is available for any numerical verdict.
@@ -79,8 +82,33 @@ pub fn run_e1_comparison_with_bench(
     })?;
     timing.package_read_seconds = started.elapsed().as_secs_f64();
     let package = ExecutionPackage::parse(&package_bytes)?;
-    let (mut executor, load_timing) = Layer0Executor::load_timed(ctx, package, kernels_dir)?;
+    let (executor, load_timing) = Layer0Executor::load_timed(ctx, package, kernels_dir)?;
     timing.load = load_timing;
+    run_e1_with_executor_and_bench(executor, input_path, expected_path, benchmark_steps, timing)
+}
+
+#[cfg(test)]
+pub(super) fn run_e1_with_executor(
+    executor: Layer0Executor<'_>,
+    input_path: impl AsRef<Path>,
+    expected_path: impl AsRef<Path>,
+) -> Result<E1Report, ExecutorError> {
+    run_e1_with_executor_and_bench(
+        executor,
+        input_path,
+        expected_path,
+        0,
+        PhaseTiming::default(),
+    )
+}
+
+fn run_e1_with_executor_and_bench(
+    mut executor: Layer0Executor<'_>,
+    input_path: impl AsRef<Path>,
+    expected_path: impl AsRef<Path>,
+    benchmark_steps: usize,
+    mut timing: PhaseTiming,
+) -> Result<E1Report, ExecutorError> {
     let input = NpzFile::read(input_path)?;
     let expected = NpzFile::read(expected_path)?;
     let mut batch = 0;
@@ -104,19 +132,19 @@ pub fn run_e1_comparison_with_bench(
     for request in 0..batch {
         let array = input.get(&format!("request_{request}_streams"))?;
         expect_shape(array, &[tokens, HC_STREAMS, HIDDEN_SIZE])?;
-        let values = array.f32()?;
-        let tokens_bf16 = values.into_iter().map(f32_to_bf16).collect();
+        let tokens_bf16 = array.f32()?.into_iter().map(f32_to_bf16).collect();
         let handle = executor.acquire()?;
         requests.push(handle);
         decodes.push(DecodeRequest {
             request: handle,
             tokens_bf16,
+            entry_pending: None,
         });
     }
     let (output, step_timing) = executor.step_timed(&decodes)?;
     timing.step = step_timing;
     let started = Instant::now();
-    let mut comparison = Comparison::default();
+    let mut comparison = OutputComparisons::default();
     for request in 0..batch {
         compare_request(
             &executor,
@@ -128,6 +156,7 @@ pub fn run_e1_comparison_with_bench(
         )?;
     }
     timing.comparison_seconds = started.elapsed().as_secs_f64();
+    comparison.print();
 
     for handle in requests.iter().copied() {
         executor.commit(handle, tokens - 1)?;
@@ -143,18 +172,23 @@ pub fn run_e1_comparison_with_bench(
         }
         benchmark = Some(benchmark_report(steps));
     }
+    let fixed_tolerance_passed = comparison.fixed_pass();
+    let vllm_envelope_passed = comparison.envelope_pass();
+    let failures = comparison.envelope_failures();
     Ok(E1Report {
         batch,
         tokens_per_request: tokens,
-        compared_values: comparison.count,
-        maximum_absolute_error: comparison.maximum_error,
+        compared_values: comparison.compared_values(),
+        maximum_absolute_error: comparison.maximum_absolute_error(),
+        fixed_tolerance_passed,
+        vllm_envelope_passed,
         timing,
         benchmark,
-        failures: comparison.failures,
+        failures,
     })
 }
 
-fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
+pub(super) fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
     let host_enqueue = summarize(steps.iter().map(|step| step.host_enqueue_seconds).collect());
     let gpu = summarize(steps.iter().map(|step| step.gpu_seconds).collect());
     let mut samples = BTreeMap::<String, Vec<f64>>::new();
@@ -198,7 +232,7 @@ fn compare_request(
     output: &StepOutput,
     request: usize,
     tokens: usize,
-    comparison: &mut Comparison,
+    comparison: &mut OutputComparisons,
 ) -> Result<(), ExecutorError> {
     let actual = &output.requests[request];
     if actual.snapshots.len() != tokens {
@@ -207,34 +241,35 @@ fn compare_request(
     let prefix = format!("request_{request}_");
     let streams = expected.get(&(prefix.clone() + "streams"))?;
     expect_shape(streams, &[tokens, HC_STREAMS, HIDDEN_SIZE])?;
-    let streams = streams.f32()?;
     let block = expected.get(&(prefix.clone() + "pending_block"))?;
     expect_shape(block, &[tokens, HIDDEN_SIZE])?;
-    let block = block.f32()?;
     let injection = expected.get(&(prefix.clone() + "pending_injection"))?;
     expect_shape(injection, &[tokens, HC_STREAMS])?;
-    let injection = injection.f32()?;
     let conv = expected.get(&(prefix.clone() + "conv_states"))?;
     expect_shape(conv, &[tokens, super::CONV_DIM, 3])?;
-    let conv = conv.f32()?;
     let recurrent = expected.get(&(prefix.clone() + "recurrent_states"))?;
     expect_shape(recurrent, &[tokens, 48, 128, 128])?;
-    let recurrent = recurrent.f32()?;
     let positions = expected.get(&(prefix.clone() + "positions"))?;
     expect_shape(positions, &[tokens])?;
     let positions = positions.i64()?;
     let router_ids = expected.get(&(prefix.clone() + "router_indices"))?;
     expect_shape(router_ids, &[tokens, 10])?;
-    let router_ids = router_ids.i32()?;
     let router_weights = expected.get(&(prefix.clone() + "router_weights"))?;
     expect_shape(router_weights, &[tokens, 10])?;
-    let router_weights = router_weights.f32()?;
+    let router_logits_name = prefix + "router_logits";
+    let router_logits = if expected.arrays.contains_key(&router_logits_name) {
+        let logits = expected.get(&router_logits_name)?;
+        expect_shape(logits, &[tokens, 512])?;
+        Some(logits.f32()?)
+    } else {
+        None
+    };
 
-    compare_values(
+    record_values(
         executor,
         "streams",
         "layer_output",
-        &streams,
+        &streams.f32()?,
         &actual
             .snapshots
             .iter()
@@ -242,11 +277,11 @@ fn compare_request(
             .collect::<Vec<_>>(),
         comparison,
     );
-    compare_values(
+    record_values(
         executor,
         "pending_block",
         "hc_pending",
-        &block,
+        &block.f32()?,
         &actual
             .snapshots
             .iter()
@@ -254,11 +289,11 @@ fn compare_request(
             .collect::<Vec<_>>(),
         comparison,
     );
-    compare_values(
+    record_values(
         executor,
         "pending_injection",
         "hc_pending",
-        &injection,
+        &injection.f32()?,
         &actual
             .snapshots
             .iter()
@@ -266,11 +301,11 @@ fn compare_request(
             .collect::<Vec<_>>(),
         comparison,
     );
-    compare_values(
+    record_values(
         executor,
         "conv_history",
         "gdn_conv",
-        &conv,
+        &conv.f32()?,
         &actual
             .snapshots
             .iter()
@@ -278,11 +313,11 @@ fn compare_request(
             .collect::<Vec<_>>(),
         comparison,
     );
-    compare_values(
+    record_values(
         executor,
         "recurrent",
         "gdn_recurrent",
-        &recurrent,
+        &recurrent.f32()?,
         &actual
             .snapshots
             .iter()
@@ -290,111 +325,42 @@ fn compare_request(
             .collect::<Vec<_>>(),
         comparison,
     );
-    compare_values(
+    record_values(
         executor,
         "router_weights",
         "layer_output",
-        &router_weights,
+        &router_weights.f32()?,
         &actual.router_weights,
         comparison,
     );
-    if actual.router_indices.len() != router_ids.len() {
-        comparison.failures.push(format!(
-            "router expert length mismatch in request {request}: expected {}, got {}",
-            router_ids.len(),
-            actual.router_indices.len()
-        ));
-    } else {
-        for token in 0..tokens {
-            let range = token * 10..(token + 1) * 10;
-            if actual.router_indices[range.clone()] != router_ids[range] {
-                comparison.failures.push(format!(
-                    "router expert mismatch in request {request}, token {token}"
-                ));
-            }
-        }
-    }
-    for (token, position) in positions.iter().enumerate().take(tokens) {
-        let actual_position = actual.snapshots[token].position;
-        if actual_position != *position {
-            comparison.failures.push(format!(
-                "position mismatch in request {request}, token {token}: expected {position}, got {actual_position}"
-            ));
-        }
+    compare_router_sets(
+        &actual.router_indices,
+        &router_ids.i32()?,
+        router_logits.as_deref(),
+        10,
+        comparison,
+    );
+    for (token, position) in positions.iter().enumerate() {
+        comparison.position_mismatches +=
+            usize::from(actual.snapshots[token].position != *position);
     }
     Ok(())
 }
 
-#[derive(Default)]
-struct Comparison {
-    count: usize,
-    maximum_error: f64,
-    failures: Vec<String>,
-}
-
-fn compare_values(
+fn record_values(
     executor: &Layer0Executor<'_>,
-    label: &str,
-    tolerance: &str,
+    name: &str,
+    tolerance_name: &str,
     expected: &[f32],
     actual: &[f32],
-    comparison: &mut Comparison,
+    comparison: &mut OutputComparisons,
 ) {
-    if expected.len() != actual.len() {
-        comparison.failures.push(format!(
-            "{label} length mismatch: expected {}, got {}",
-            expected.len(),
-            actual.len()
-        ));
-        return;
+    let tolerance = executor
+        .tolerance(tolerance_name)
+        .expect("validated tolerance record");
+    for (&expected, &actual) in expected.iter().zip(actual) {
+        comparison.record(name, actual, expected, tolerance);
     }
-    let Some(tolerance) = executor.tolerance(tolerance) else {
-        comparison
-            .failures
-            .push(format!("missing tolerance {tolerance}"));
-        return;
-    };
-    let mut errors = Vec::with_capacity(expected.len());
-    let mut over = 0usize;
-    let mut first = None;
-    for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
-        if let Err(message) = compare_value(*expected, *actual, tolerance) {
-            over += 1;
-            first.get_or_insert(format!("{message} at flat index {index}"));
-        }
-        let error = f64::from((*actual - *expected).abs());
-        errors.push(error);
-        comparison.maximum_error = comparison.maximum_error.max(error);
-        comparison.count += 1;
-    }
-    errors.sort_by(f64::total_cmp);
-    let percentile = |p: f64| errors[((errors.len() - 1) as f64 * p) as usize];
-    eprintln!(
-        "{label}: n={} max_abs={:.6} p99.9={:.6} p50={:.6} over_limit={over}",
-        errors.len(),
-        errors.last().copied().unwrap_or(0.0),
-        percentile(0.999),
-        percentile(0.5),
-    );
-    if let Some(message) = first {
-        comparison.failures.push(format!(
-            "{label}: {over} values over the limit; first: {message}"
-        ));
-    }
-}
-
-fn compare_value(expected: f32, actual: f32, tolerance: Tolerance) -> Result<(), String> {
-    if !expected.is_finite() || !actual.is_finite() {
-        return Err("non-finite comparison value".to_owned());
-    }
-    let error = f64::from((actual - expected).abs());
-    let limit = tolerance.absolute + tolerance.relative * f64::from(expected.abs());
-    if error > limit {
-        return Err(format!(
-            "value {actual} differs from reference {expected} by {error}, limit {limit}"
-        ));
-    }
-    Ok(())
 }
 
 fn bf16_values(values: &[u16]) -> Vec<f32> {
@@ -411,7 +377,7 @@ pub fn f32_to_bf16(value: f32) -> u16 {
     ((bits.wrapping_add(rounding)) >> 16) as u16
 }
 
-fn expect_shape(array: &NpyArray, shape: &[usize]) -> Result<(), ExecutorError> {
+pub fn expect_shape(array: &NpyArray, shape: &[usize]) -> Result<(), ExecutorError> {
     if array.shape != shape {
         return Err(ExecutorError::Npz(format!(
             "array shape mismatch: expected {shape:?}, got {:?}",

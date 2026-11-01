@@ -586,14 +586,7 @@ impl<'a> ExecutionPackage<'a> {
             }
         }
 
-        for state in [
-            "gdn_conv",
-            "gdn_recurrent",
-            "hc_streams",
-            "hc_pending_block",
-            "hc_pending_injection",
-            "position",
-        ] {
+        for state in ["gdn_conv", "gdn_recurrent", "hc_streams", "position"] {
             if !self.manifest.states.iter().any(|item| item.name == state) {
                 return Err(PackageError::MissingState(state.to_owned()));
             }

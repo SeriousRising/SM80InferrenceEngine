@@ -57,38 +57,56 @@ cargo test --test cuda_smoke -- --ignored --nocapture
 
 The test uses device ordinal 0 (respecting `CUDA_VISIBLE_DEVICES`), requires compute capability 8.0, loads the embedded vector-add PTX through `libcuda.so.1`, checks all 256 output elements, and prints CUDA-event elapsed time. It needs the NVIDIA driver but no CUDA toolkit. A PTX JIT/module-load failure, wrong output, invalid timing, or non-SM80 device is a failed gate; do not change drivers or services to make it pass.
 
-## Unit G layer-0 native execution (prepared, not run)
+## Unit G layer-0 native execution
 
-Use an approved idle-SM80 window and a real v2 package plus the 16 matching cubins. Generate the E1 output and its input companion before the window (the checkpoint path below is the existing local layer-0 subset):
+Use an approved idle-SM80 window and a real v2 package plus the 16 matching cubins. Generate each E1 output and its input companion before the window (the checkpoint path below is the existing local layer-0 subset). For example:
 
 ```sh
 python3 tools/reference_layer0.py \
-  --checkpoint /home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0 \
-  --output .local/e1/layer0.npz --seed 0 --batch 1 --speculative 0
+  --checkpoint .local/model-layer0 \
+  --output .local/e1-s0-b1-s0.npz --seed 0 --batch 1 --speculative 0
 ```
 
-This writes `.local/e1/layer0.npz` and `.local/e1/layer0.inputs.npz`. From `runtime/`, run either the ignored test:
+From `runtime/`, the ignored test accepts the same artifacts:
 
 ```sh
-SM80_EXECUTION_PACKAGE=/path/to/layer0.qep \
+SM80_EXECUTION_PACKAGE=../.local/packages/layer0.qep \
 SM80_KERNELS_DIR=/path/to/build/kernels/layer0 \
-SM80_LAYER0_INPUT_NPZ=../.local/e1/layer0.inputs.npz \
-SM80_LAYER0_EXPECTED_NPZ=../.local/e1/layer0.npz \
+SM80_LAYER0_INPUT_NPZ=../.local/e1-s0-b1-s0.inputs.npz \
+SM80_LAYER0_EXPECTED_NPZ=../.local/e1-s0-b1-s0.npz \
 cargo test --test layer0_gpu -- --ignored --nocapture
 ```
 
-or the equivalent CLI:
+Run the three E1 shapes with the token-parallel 29-launch step and 50 benchmark steps:
 
 ```sh
 cargo run --release --bin layer0-run -- \
-  --package /path/to/layer0.qep \
-  --kernels /path/to/build/kernels/layer0 \
-  --input ../.local/e1/layer0.inputs.npz \
-  --expected ../.local/e1/layer0.npz \
-  --bench 50 \
-  --timing-json ../.local/layer0-timing.json
+  --package ../.local/packages/layer0.qep --kernels /path/to/build/kernels/layer0 \
+  --input ../.local/e1-s0-b1-s0.inputs.npz --expected ../.local/e1-s0-b1-s0.npz \
+  --bench 50 --timing-json ../.local/timing/layer0-timing-s0-b1-s0.json
+
+cargo run --release --bin layer0-run -- \
+  --package ../.local/packages/layer0.qep --kernels /path/to/build/kernels/layer0 \
+  --input ../.local/e1-s1-b4-s4.inputs.npz --expected ../.local/e1-s1-b4-s4.npz \
+  --bench 50 --timing-json ../.local/timing/layer0-timing-s1-b4-s4.json
+
+cargo run --release --bin layer0-run -- \
+  --package ../.local/packages/layer0.qep --kernels /path/to/build/kernels/layer0 \
+  --input ../.local/e1-s2-b16-s2.inputs.npz --expected ../.local/e1-s2-b16-s2.npz \
+  --bench 50 --timing-json ../.local/timing/layer0-timing-s2-b16-s2.json
 ```
 
-Both paths require compute capability 8.0 and compare every HC, pending, convolution, recurrent, position, and router result against E1 using the package tolerances. No numerical GPU result is claimed until this command passes in the approved window.
+Run native-vs-vLLM comparison for every decode capture (benchmarking is also supported here):
 
-The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step and each kernel. Host timing covers input staging and enqueue work, including the existing metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements. Package hash validation remains mandatory.
+```sh
+for step in decode_00000{0..7}; do
+  cargo run --release --bin layer0-run -- \
+    --package ../.local/packages/layer0.qep --kernels /path/to/build/kernels/layer0 \
+    --capture ../.local/captures/layer0-20261101 --step "$step" \
+    --bench 50 --timing-json "../.local/timing/capture-$step.json" || exit
+done
+```
+
+All paths require compute capability 8.0. E1 prints per-output p50/p99/max and verdicts for both `fixed-tolerance` and `vllm-envelope`; `OVERALL PASS/FAIL` uses the envelope and exact router/position gates. Capture mode compares against the same-step Rust-reference envelope. Benchmarks run before the numerical verdict is returned, including on failure. Package hash validation remains mandatory.
+
+The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step and each of the 29 kernels. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.
