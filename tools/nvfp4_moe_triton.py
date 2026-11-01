@@ -34,6 +34,17 @@ def _e2m1(nibble):
 
 
 @triton.jit
+def _e4m3(bits):
+    # Triton cannot convert fp8e4nv on SM80, so decode E4M3 block scales from their bits.
+    b = bits.to(tl.int32)
+    exp = (b >> 3) & 15
+    man = b & 7
+    normal = (((exp + 120) << 23) | (man << 20)).to(tl.float32, bitcast=True)
+    value = tl.where(exp == 0, man.to(tl.float32) * 0.001953125, normal)
+    return tl.where((b >> 7) == 1, -value, value)
+
+
+@triton.jit
 def _dequant_tile(packed, scales):
     low = _e2m1(packed & 15) * scales
     high = _e2m1((packed >> 4) & 15) * scales
@@ -66,8 +77,8 @@ def _gate_up_kernel(x, w, scales, global_scales, topk_ids, act,
         qu = tl.load(qbase + (N + offs_n[:, None]) * (K // 2))
         sg = tl.load(sbase + offs_n[:, None] * (K // GROUP))
         su = tl.load(sbase + (N + offs_n[:, None]) * (K // GROUP))
-        sg = tl.cast(sg, tl.float8e4nv, bitcast=True).to(tl.float32)
-        su = tl.cast(su, tl.float8e4nv, bitcast=True).to(tl.float32)
+        sg = _e4m3(sg)
+        su = _e4m3(su)
         acc_gate = tl.dot(a, _dequant_tile(qg, sg), acc=acc_gate)
         acc_up = tl.dot(a, _dequant_tile(qu, su), acc=acc_up)
     global_scale = tl.load(global_scales + expert * GSTRIDE)
@@ -98,7 +109,7 @@ def _down_kernel(act, w, scales, global_scales, topk_weights, topk_ids, out,
                     + np[None, :])
         s = tl.load(scales + expert * (K * (N // GROUP))
                     + offs_k[:, None] * (N // GROUP) + np[None, :] // 8)
-        s = tl.cast(s, tl.float8e4nv, bitcast=True).to(tl.float32)
+        s = _e4m3(s)
         acc = tl.dot(a, _dequant_tile(q, s), acc=acc)
     weight = tl.load(topk_weights + pair)
     global_scale = tl.load(global_scales + expert)
