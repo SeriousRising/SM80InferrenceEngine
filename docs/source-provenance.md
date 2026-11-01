@@ -108,8 +108,23 @@ All **18 vLLM shared objects** in the editable source layer are byte-identical t
 
 Independent check (2026-10-31): `diff -rq` of the recovered image tree against the reconstruction, excluding `.so`, `__pycache__`, `.orig` and `_version.py`, differs only by an empty `vllm/third_party/triton_kernels/` directory in the image. The upstream wheel ships 40 files there; this retained build lacks them, which matters only if a Triton-kernels MoE path is selected.
 
+## Rebuild
+
+`build/Dockerfile` starts from `nvidia/cuda:13.0.1-runtime-ubuntu24.04@sha256:c3fde347d52d578c84fd644bc177bc7ec333feaf11550d990da4084d7612e4c7`, creates the same `/opt/v` Python 3.12 venv and `/build/vllm` editable layout, and sets the retained entrypoint, command, environment, labels, and `/opt/qwen-flash-sm80` working directory. `build/pylock.toml` pins all 203 non-vLLM distributions to hashed wheels. `build/build.sh` verifies the source archive, uv wheel, and upstream vLLM wheel SHA-256 values; the vLLM wheel is `ec0afb6db9f6035f9226fb7f497467db010ac3c59c3ec67250753575a0fe4855` and may be copied from `.local/recovered/upstream-vllm-wheel.whl` or fetched from the official vLLM wheel host.
+
+Run from the repository root:
+
+```bash
+bash build/build.sh
+bash build/verify.sh qwen38-pp2:rebuilt
+```
+
+Set `IMAGE_TAG` to change the output tag and `RECOVERED_WHEEL` to override the recovered-wheel path. Extra arguments to `build.sh` are passed to `docker build`. The Dockerfile applies `001-qwen38-ple-ssd.patch`, `002-pp2-overlay.patch`, and `003-w4a16-mtp-draft-head.patch` in that order, installs the pinned wheel, then performs the editable install and compiles `/opt/ple_ssd_io.so`. The expected download is approximately **6.0 GB**: 5.621 GB of pinned payloads (1.646 GB CUDA base, 3.600 GB Python wheels, 0.316 GB vLLM wheel, 0.043 GB source, and 0.017 GB uv), plus Ubuntu/CUDA apt packages and metadata.
+
+`verify.sh` compares 3,119 recovered non-shared vLLM files, all 18 upstream shared objects, `/opt/ple_ssd_io.so`, and the 204-distribution venv inventory against checked-in retained-image hashes. It also reports missing or unexpected vLLM files. It does not compare the whole filesystem, prove numerical or runtime equivalence, or exercise model execution. Those require the quality gate and paired benchmark A/B against the retained image.
+
 ## Limits and license
 
-This is source/build provenance, not a reproduced image build or runtime validation. A rebuild still requires the retained base images, dependency pins, and local helpers; model correctness and performance were not tested. The recovered source and patch artifacts remain uncommitted under `.local/recovered/`, including `image-vs-upstream.diff`, `image-vs-upstream-numstat.tsv`, and `change-classification.tsv`.
+This is source/build provenance and a statically validated rebuild recipe, not a completed image build or runtime validation. The patch composition was checked against the recovered tree, but Docker was not run; model correctness and performance were not tested. Raw recovery artifacts remain uncommitted under `.local/recovered/`, including `image-vs-upstream.diff`, `image-vs-upstream-numstat.tsv`, and `change-classification.tsv`.
 
-vLLM is Apache-2.0 licensed. Recovered or redistributed derivative patches must retain the applicable Apache license, copyright, and notice obligations, including the SPDX notices already present in upstream-derived files.
+vLLM is Apache-2.0 licensed. Recovered or redistributed derivative patches must retain the applicable Apache license, copyright, and notice obligations, including the SPDX notices already present in upstream-derived files. The redistributed patch stages include `build/patches/LICENSE` and `build/patches/NOTICE`.

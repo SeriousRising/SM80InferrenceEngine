@@ -1,0 +1,12 @@
+These patches modify vLLM, licensed under Apache License 2.0. See LICENSE in
+this directory and the SPDX notices in the patched source files.
+
+Applied order and recovered provenance:
+
+1. 001-qwen38-ple-ssd.patch: Track B qwen38-ple-ssd.patch from the September
+   2026 CMP 170HX work, applied to vLLM a5a30471ff2bb7f0824f2da10e358af98d304472.
+2. 002-pp2-overlay.patch: exact diff between that Track B tree and the 11-file
+   PP2 overlay in tuning-20260923/deploy/pp2-image/.
+3. 003-w4a16-mtp-draft-head.patch: Alex Brandes's recovered
+   14457f89e5f7b14f2991ad6283aa9371976bdd5a patch; original authorship and
+   attribution are retained in the patch header.
