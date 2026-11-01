@@ -32,6 +32,18 @@
       "cubin": "hc_combine.cubin",
       "entry_symbol": "hc_combine_kernel",
       "grid": "(M, 4, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "hc_combine",
       "num_stages": 2,
       "num_warps": 4,
@@ -66,6 +78,18 @@
       "cubin": "hc_gemma_rms_norm.cubin",
       "entry_symbol": "hc_gemma_rms_norm_kernel",
       "grid": "(M, 4, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "hc_gemma_rms_norm",
       "num_stages": 2,
       "num_warps": 4,
@@ -108,6 +132,18 @@
       "cubin": "bf16_gemm.cubin",
       "entry_symbol": "bf16_gemm_kernel",
       "grid": "(cdiv(M, 16), cdiv(N, 32), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "bf16_gemm",
       "num_stages": 3,
       "num_warps": 4,
@@ -134,6 +170,18 @@
       "cubin": "hc_lowrank_silu.cubin",
       "entry_symbol": "hc_lowrank_silu_kernel",
       "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "hc_lowrank_silu",
       "num_stages": 2,
       "num_warps": 4,
@@ -164,6 +212,18 @@
       "cubin": "hc_gated_mix.cubin",
       "entry_symbol": "hc_gated_mix_kernel",
       "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "hc_gated_mix",
       "num_stages": 2,
       "num_warps": 4,
@@ -210,6 +270,18 @@
       "cubin": "w8a16_gemm.cubin",
       "entry_symbol": "w8a16_gemm_kernel",
       "grid": "(cdiv(M, 16), cdiv(N, 64), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "w8a16_gemm",
       "num_stages": 3,
       "num_warps": 4,
@@ -304,6 +376,18 @@
       "cubin": "causal_conv1d_update.cubin",
       "entry_symbol": "causal_conv1d_update_kernel",
       "grid": "(B, cdiv(10240, 128), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "causal_conv1d_update",
       "num_stages": 2,
       "num_warps": 4,
@@ -347,6 +431,18 @@
       "cubin": "gdn_conv_history.cubin",
       "entry_symbol": "gdn_conv_history_kernel",
       "grid": "(M, cdiv(10240, 128), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "gdn_conv_history",
       "num_stages": 2,
       "num_warps": 4,
@@ -382,6 +478,18 @@
       "cubin": "gdn_unpack_qkv.cubin",
       "entry_symbol": "gdn_unpack_qkv_kernel",
       "grid": "(M, 80, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "gdn_unpack_qkv",
       "num_stages": 2,
       "num_warps": 4,
@@ -487,6 +595,18 @@
       "cubin": "fused_sigmoid_gating_delta_rule_update.cubin",
       "entry_symbol": "fused_sigmoid_gating_delta_rule_update_kernel",
       "grid": "(1, 4, B * 48)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "fused_sigmoid_gating_delta_rule_update",
       "num_stages": 3,
       "num_warps": 4,
@@ -526,6 +646,18 @@
       "cubin": "gdn_gated_rms_norm.cubin",
       "entry_symbol": "gdn_gated_rms_norm_kernel",
       "grid": "(M, 48, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "gdn_gated_rms_norm",
       "num_stages": 2,
       "num_warps": 4,
@@ -556,6 +688,18 @@
       "cubin": "router_top10.cubin",
       "entry_symbol": "router_top10_kernel",
       "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "router_top10",
       "num_stages": 2,
       "num_warps": 4,
@@ -581,6 +725,18 @@
       "cubin": "silu_and_mul.cubin",
       "entry_symbol": "silu_and_mul_kernel",
       "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "silu_and_mul",
       "num_stages": 2,
       "num_warps": 4,
@@ -626,6 +782,18 @@
       "cubin": "nvfp4_gate_up.cubin",
       "entry_symbol": "nvfp4_gate_up_kernel",
       "grid": "(M * 10 * 20, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "nvfp4_gate_up",
       "num_stages": 3,
       "num_warps": 4,
@@ -674,6 +842,18 @@
       "cubin": "nvfp4_down.cubin",
       "entry_symbol": "nvfp4_down_kernel",
       "grid": "(M * 10 * 80, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "nvfp4_down",
       "num_stages": 3,
       "num_warps": 4,
@@ -708,6 +888,18 @@
       "cubin": "moe_reduce_shared_gate.cubin",
       "entry_symbol": "moe_reduce_shared_gate_kernel",
       "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
       "name": "moe_reduce_shared_gate",
       "num_stages": 2,
       "num_warps": 4,

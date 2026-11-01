@@ -469,6 +469,7 @@ pub struct Function<'module, 'ctx> {
     brand: PhantomData<&'module Module<'ctx>>,
 }
 
+#[derive(Clone)]
 enum KernelArgValue {
     Device {
         pointer: ffi::DevicePointer,
@@ -482,6 +483,7 @@ enum KernelArgValue {
     F64(f64),
 }
 
+#[derive(Clone)]
 pub struct KernelArg<'ctx, 'buffer> {
     value: KernelArgValue,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,

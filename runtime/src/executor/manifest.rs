@@ -80,6 +80,29 @@ impl KernelManifest {
                     })
                 })
                 .collect::<Result<Vec<_>, ExecutorError>>()?;
+            let hidden = array(
+                required(entry, "hidden_arguments")?,
+                "kernel.hidden_arguments",
+            )?;
+            let hidden_names = hidden
+                .iter()
+                .map(|argument| {
+                    let argument = object(argument, "hidden argument")?;
+                    let hidden_name = string(required(argument, "name")?, "hidden.name")?;
+                    // Scratch-using kernels would need a per-launch buffer the executor does not allocate yet.
+                    if number(required(argument, "bytes")?, "hidden.bytes")? != 0 {
+                        return Err(ExecutorError::Manifest(format!(
+                            "{name} needs Triton {hidden_name} memory, which the executor does not provide"
+                        )));
+                    }
+                    Ok(hidden_name)
+                })
+                .collect::<Result<Vec<_>, ExecutorError>>()?;
+            if hidden_names != ["global_scratch", "profile_scratch"] {
+                return Err(ExecutorError::Manifest(format!(
+                    "{name} must declare Triton's global_scratch and profile_scratch parameters"
+                )));
+            }
             let num_warps = number(required(entry, "num_warps")?, "kernel.num_warps")?;
             if num_warps == 0 || num_warps > 32 {
                 return Err(ExecutorError::Manifest(format!(

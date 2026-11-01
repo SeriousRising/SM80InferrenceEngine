@@ -125,6 +125,7 @@ fn compare_request(
 
     compare_values(
         executor,
+        "streams",
         "layer_output",
         &streams,
         &actual
@@ -133,9 +134,10 @@ fn compare_request(
             .flat_map(|snapshot| bf16_values(&snapshot.streams_bf16))
             .collect::<Vec<_>>(),
         comparison,
-    )?;
+    );
     compare_values(
         executor,
+        "pending_block",
         "hc_pending",
         &block,
         &actual
@@ -144,9 +146,10 @@ fn compare_request(
             .flat_map(|snapshot| bf16_values(&snapshot.pending_block_bf16))
             .collect::<Vec<_>>(),
         comparison,
-    )?;
+    );
     compare_values(
         executor,
+        "pending_injection",
         "hc_pending",
         &injection,
         &actual
@@ -155,9 +158,10 @@ fn compare_request(
             .flat_map(|snapshot| bf16_values(&snapshot.pending_injection_bf16))
             .collect::<Vec<_>>(),
         comparison,
-    )?;
+    );
     compare_values(
         executor,
+        "conv_history",
         "gdn_conv",
         &conv,
         &actual
@@ -166,9 +170,10 @@ fn compare_request(
             .flat_map(|snapshot| bf16_values(&snapshot.conv_history_bf16))
             .collect::<Vec<_>>(),
         comparison,
-    )?;
+    );
     compare_values(
         executor,
+        "recurrent",
         "gdn_recurrent",
         &recurrent,
         &actual
@@ -177,14 +182,18 @@ fn compare_request(
             .flat_map(|snapshot| snapshot.recurrent_f32.iter().copied())
             .collect::<Vec<_>>(),
         comparison,
-    )?;
+    );
     compare_values(
         executor,
+        "router_weights",
         "layer_output",
         &router_weights,
         &actual.router_weights,
         comparison,
-    )?;
+    );
+    if !comparison.failures.is_empty() {
+        return Err(ExecutorError::Npz(comparison.failures.join("; ")));
+    }
     if actual.router_indices != router_ids {
         return Err(ExecutorError::Npz(format!(
             "router expert mismatch in request {request}"
@@ -204,33 +213,58 @@ fn compare_request(
 struct Comparison {
     count: usize,
     maximum_error: f64,
+    failures: Vec<String>,
 }
 
 fn compare_values(
     executor: &Layer0Executor<'_>,
+    label: &str,
     tolerance: &str,
     expected: &[f32],
     actual: &[f32],
     comparison: &mut Comparison,
-) -> Result<(), ExecutorError> {
+) {
     if expected.len() != actual.len() {
-        return Err(ExecutorError::Npz(format!(
-            "{tolerance} length mismatch: expected {}, got {}",
+        comparison.failures.push(format!(
+            "{label} length mismatch: expected {}, got {}",
             expected.len(),
             actual.len()
-        )));
+        ));
+        return;
     }
-    let tolerance = executor
-        .tolerance(tolerance)
-        .ok_or_else(|| ExecutorError::Npz(format!("missing tolerance {tolerance}")))?;
+    let Some(tolerance) = executor.tolerance(tolerance) else {
+        comparison
+            .failures
+            .push(format!("missing tolerance {tolerance}"));
+        return;
+    };
+    let mut errors = Vec::with_capacity(expected.len());
+    let mut over = 0usize;
+    let mut first = None;
     for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
-        compare_value(*expected, *actual, tolerance)
-            .map_err(|message| ExecutorError::Npz(format!("{message} at flat index {index}")))?;
+        if let Err(message) = compare_value(*expected, *actual, tolerance) {
+            over += 1;
+            first.get_or_insert(format!("{message} at flat index {index}"));
+        }
         let error = f64::from((*actual - *expected).abs());
+        errors.push(error);
         comparison.maximum_error = comparison.maximum_error.max(error);
         comparison.count += 1;
     }
-    Ok(())
+    errors.sort_by(f64::total_cmp);
+    let percentile = |p: f64| errors[((errors.len() - 1) as f64 * p) as usize];
+    eprintln!(
+        "{label}: n={} max_abs={:.6} p99.9={:.6} p50={:.6} over_limit={over}",
+        errors.len(),
+        errors.last().copied().unwrap_or(0.0),
+        percentile(0.999),
+        percentile(0.5),
+    );
+    if let Some(message) = first {
+        comparison.failures.push(format!(
+            "{label}: {over} values over the limit; first: {message}"
+        ));
+    }
 }
 
 fn compare_value(expected: f32, actual: f32, tolerance: Tolerance) -> Result<(), String> {

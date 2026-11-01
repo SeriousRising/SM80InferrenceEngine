@@ -178,10 +178,21 @@ def compile_kernel(spec: KernelSpec, out: Path) -> dict[str, Any]:
     ptx = compiled.asm["ptx"]
     (out / f"{spec.name}.cubin").write_bytes(cubin)
     (out / f"{spec.name}.ptx").write_text(ptx, encoding="utf-8", newline="\n")
+    # Triton appends global and profile scratch pointers after the declared arguments; a launch that
+    # omits them makes cuLaunchKernel read past the parameter array.
+    hidden = [
+        {"name": "global_scratch", "type": "*i8", "bytes": int(getattr(compiled.metadata, "global_scratch_size", 0) or 0)},
+        {"name": "profile_scratch", "type": "*i8", "bytes": int(getattr(compiled.metadata, "profile_scratch_size", 0) or 0)},
+    ]
+    entry = ptx[ptx.index(".entry"):]
+    params = entry[: entry.index(")")].count(".param")
+    if params != len(spec.types) + len(hidden):
+        raise SystemExit(f"{spec.name}: PTX has {params} parameters, manifest declares {len(spec.types)} + {len(hidden)} hidden")
     return {
         "name": spec.name,
         "entry_symbol": compiled.metadata.name,
         "arguments": [{"name": name, "type": spec.types[name]} for name in spec.types],
+        "hidden_arguments": hidden,
         "constexprs": spec.constants,
         "num_warps": spec.num_warps,
         "num_stages": spec.num_stages,

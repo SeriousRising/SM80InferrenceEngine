@@ -635,23 +635,35 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        self.launch(
-            "w8a16_gemm",
-            batch,
-            batch,
-            QKVZ_WIDTH as u32,
-            &[
-                input.as_arg(),
-                self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")?
-                    .as_arg(),
-                self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale")?
-                    .as_arg(),
-                self.scratch.qkvz.as_arg(),
-                (batch as i32).into(),
-                (QKVZ_WIDTH as i32).into(),
-                2560_i32.into(),
-            ],
-        )?;
+        // Diagnostic: SM80_QKVZ_BF16=1 uses the BF16 weight to separate kernel errors from int8 rounding.
+        if std::env::var_os("SM80_QKVZ_BF16").is_some() {
+            self.gemm(
+                input,
+                "layers.0.linear_attn.in_proj_qkvz.weight",
+                &self.scratch.qkvz,
+                batch,
+                QKVZ_WIDTH as u32,
+                2560,
+            )?;
+        } else {
+            self.launch(
+                "w8a16_gemm",
+                batch,
+                batch,
+                QKVZ_WIDTH as u32,
+                &[
+                    input.as_arg(),
+                    self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")?
+                        .as_arg(),
+                    self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale")?
+                        .as_arg(),
+                    self.scratch.qkvz.as_arg(),
+                    (batch as i32).into(),
+                    (QKVZ_WIDTH as i32).into(),
+                    2560_i32.into(),
+                ],
+            )?;
+        }
         self.gemm(
             input,
             "layers.0.linear_attn.in_proj_ba.weight",
@@ -917,10 +929,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         let grid = spec.grid.evaluate(GridVariables { m, b, n })?;
         let module = &self.modules[&spec.cubin];
         let function = module.get_function(&spec.entry_symbol)?;
+        // Triton's trailing global/profile scratch pointers; the manifest guarantees both are unused.
+        let mut with_hidden = Vec::with_capacity(arguments.len() + 2);
+        with_hidden.extend(arguments.iter().cloned());
+        with_hidden.extend([KernelArg::from(0u64), KernelArg::from(0u64)]);
         self.stream.launch(
             &function,
             LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-            arguments,
+            &with_hidden,
         )?;
         Ok(())
     }
