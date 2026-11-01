@@ -17,8 +17,11 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | I | 6 | Native layer-0 executor in Rust: load package + cubins (hash/symbol/argument checks), state slot pool, ordered launches, commit/rollback; mock-tested | cargo tests with golden launch lists; `layer0-run` ready for the window | started 2026-11-01 |
 | J | 6 | vLLM layer-0 capture overlay + comparison tool for the GPU window (records real inputs/state/outputs; compares E1/E2 against them) | unit tests on synthetic captures; window steps under 30 min | merged 2026-11-01; `tools/capture_window.sh` ready |
 | K | 6 | Reconcile compare_layer0 with the real capture (layout of spec-decode state etc.) and report numpy-vs-vLLM agreement; correct the references only with vLLM evidence | report in docs/reference-layer0.md | merged 2026-11-01: corrected HC pending flow; refs track vLLM (layer output max 0.0016) |
-| L | 6 | Executor timing: load phases, per-step GPU time and host enqueue overhead, per-kernel breakdown (`--bench N`) | numbers from an SM80 run | started 2026-11-01 |
-| M | 6 | Executor: corrected HC flow + token-parallel step (~29 launches), vLLM-envelope gates, native-vs-vLLM capture mode | GPU runs pass the envelope | started 2026-11-01 |
+| L | 6 | Executor timing: load phases, per-step GPU time and host enqueue overhead, per-kernel breakdown (`--bench N`) | numbers from an SM80 run | merged 2026-11-01 (314e717) |
+| M | 6 | Executor: corrected HC flow + token-parallel step (~29 launches), vLLM-envelope gates, native-vs-vLLM capture mode | GPU runs pass the envelope | merged 2026-11-01 (314e717); conv-history fix 386a25b |
+| N | 6 | cuBLAS FFI for BF16 GEMMs (`--gemm triton\|cublas`) and tuned W8A16 variants (`--tune`) | faster per-step GPU time on SM80, same envelope | started 2026-11-01 (Opus 5.5) |
+| O | 6 | Dtype-aware gates: 1 BF16 ulp allowance for BF16-stored outputs, near-tie router rule, same rule in compare_layer0 | capture steps 0-7 pass in BF16-qkvz mode | merged 2026-11-01 (1fa08e3); GPU: conv passes all 8 steps, steps 2/4/5/6 pass |
+| P | 6 | Gates: exclude router tie/near-tie tokens from MoE-derived outputs; capture-wide envelope (tie tokens excluded) instead of noisy per-step limits | capture steps 0-7 pass in BF16-qkvz mode | started 2026-11-01 (Opus 5.5) |
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native layer 0 runs on SM80 and matches references on outputs (state gates pending K) |
 
 Rules: one change per unit, verify before the next; delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.

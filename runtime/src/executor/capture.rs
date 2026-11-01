@@ -421,33 +421,36 @@ impl CaptureComparison {
         }
     }
 
+    fn limit(&self, name: &str) -> f64 {
+        ENVELOPE_SCALE
+            * self
+                .reference
+                .get(name)
+                .map_or_else(|| envelope(name).unwrap().max, ErrorStats::max)
+    }
+
     fn passed(&self) -> bool {
         self.native_gates.router_mismatches == 0
             && self.native_gates.position_mismatches == 0
-            && self.native.iter().all(|(name, stats)| {
-                let reference_max = self
-                    .reference
-                    .get(name)
-                    .map_or_else(|| envelope(name).unwrap().max, ErrorStats::max);
-                stats.max() <= ENVELOPE_SCALE * reference_max
-            })
+            && self
+                .native
+                .iter()
+                .all(|(name, stats)| stats.over_limit(name, self.limit(name)).1 == 0)
     }
 
     fn print(&self) {
         for (name, native) in &self.native {
-            let reference_max = self
-                .reference
-                .get(name)
-                .map_or_else(|| envelope(name).unwrap().max, ErrorStats::max);
+            let limit = self.limit(name);
+            let (ulp_allowed, failed) = native.over_limit(name, limit);
             println!(
-                "native-vs-vllm {name} n={} p50={:.9} p99={:.9} max={:.9} reference_max={:.9} limit={:.9} {}",
+                "native-vs-vllm {name} n={} p50={:.9} p99={:.9} max={:.9} reference_max={:.9} limit={:.9} bf16_ulp_allowed={ulp_allowed} failed={failed} {}",
                 native.len(),
                 native.p50(),
                 native.p99(),
                 native.max(),
-                reference_max,
-                ENVELOPE_SCALE * reference_max,
-                verdict(native.max() <= ENVELOPE_SCALE * reference_max),
+                limit / ENVELOPE_SCALE,
+                limit,
+                verdict(failed == 0),
             );
             if let Some(reference) = self.reference.get(name) {
                 println!(
@@ -460,14 +463,21 @@ impl CaptureComparison {
             }
         }
         println!(
-            "native router_indices mismatches={} tie_exceptions={} positions_mismatches={} {}",
+            "native router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} positions_mismatches={} {}",
             self.native_gates.router_mismatches,
             self.native_gates.router_tie_exceptions,
+            self.native_gates.router_near_tie_exceptions,
             self.native_gates.position_mismatches,
             verdict(
                 self.native_gates.router_mismatches == 0
                     && self.native_gates.position_mismatches == 0
             ),
+        );
+        println!(
+            "reference router_indices mismatches={} tie_exceptions={} near_tie_exceptions={}",
+            self.reference_gates.router_mismatches,
+            self.reference_gates.router_tie_exceptions,
+            self.reference_gates.router_near_tie_exceptions,
         );
         println!("capture {}", verdict(self.passed()));
     }
@@ -558,27 +568,44 @@ fn compare_request(
             comparison.reference_gates.position_mismatches +=
                 usize::from(reference.positions[token] != positions[flat]);
         }
+        let captured_ids = &captured_ids[flat * 10..(flat + 1) * 10];
+        let captured_weights = &captured_weights[flat * 10..(flat + 1) * 10];
         let ids = &native.router_indices[token * 10..(token + 1) * 10];
-        let aligned = align_router_weights(
-            ids,
-            &captured_ids[flat * 10..(flat + 1) * 10],
-            &captured_weights[flat * 10..(flat + 1) * 10],
-        );
-        for (column, &captured_weight) in aligned.iter().enumerate() {
-            let ref_weight = reference.map(|output| {
-                align_router_weights(
-                    &output.router_indices[token * 10..(token + 1) * 10],
-                    &captured_ids[flat * 10..(flat + 1) * 10],
-                    &captured_weights[flat * 10..(flat + 1) * 10],
-                )[column]
-            });
-            comparison.record(
-                "router_weights",
-                native.router_weights[token * 10 + column],
-                ref_weight,
-                captured_weight,
-                layer_output,
-            );
+        // Weights are compared only for experts both sides selected; set mismatches belong to the router gate.
+        for (column, captured) in align_router_weights(ids, captured_ids, captured_weights)
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(captured) = captured {
+                comparison
+                    .native
+                    .entry("router_weights".to_owned())
+                    .or_default()
+                    .record(
+                        native.router_weights[token * 10 + column],
+                        captured,
+                        layer_output,
+                    );
+            }
+        }
+        if let Some(reference) = reference {
+            let ids = &reference.router_indices[token * 10..(token + 1) * 10];
+            for (column, captured) in align_router_weights(ids, captured_ids, captured_weights)
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(captured) = captured {
+                    comparison
+                        .reference
+                        .entry("router_weights".to_owned())
+                        .or_default()
+                        .record(
+                            reference.router_weights[token * 10 + column],
+                            captured,
+                            layer_output,
+                        );
+                }
+            }
         }
         let include_state =
             request.group == Group::Spec || token + 1 == request.token_indices.len();
@@ -662,14 +689,13 @@ fn captured_ids_for_request(
     Ok(selected)
 }
 
-fn align_router_weights(reference: &[i32], captured: &[i32], weights: &[f32]) -> Vec<f32> {
-    reference
-        .iter()
+fn align_router_weights(ids: &[i32], captured: &[i32], weights: &[f32]) -> Vec<Option<f32>> {
+    ids.iter()
         .map(|expert| {
             captured
                 .iter()
                 .position(|candidate| candidate == expert)
-                .map_or(f32::NAN, |index| weights[index])
+                .map(|index| weights[index])
         })
         .collect()
 }
