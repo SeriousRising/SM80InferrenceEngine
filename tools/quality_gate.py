@@ -5,6 +5,8 @@
 2. Mean prompt log-probability of a fixed passage (prompt_logprobs), a numerical drift check.
 3. Drift against reference texts the baseline generated greedily (--make-reference once, then --reference):
    mean logprob and top-1 agreement; the baseline scores its own greedy text near 100 % top-1.
+4. Long-context recall: a fact hidden at 10/50/90 % depth of ~30k and ~100k token documents.
+5. Tool calling: a weather tool request must come back as a parsed tool call.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -93,6 +95,43 @@ def reference_drift(base_url, model, texts, timeout):
             'top1_agreement': sum(top1) / len(top1)}
 
 
+NEEDLE = "The secret code for the blue door is {code}."
+
+
+def long_context_recall(base_url, model, timeout):
+    body_text = PASSAGE_SOURCE.parent
+    corpus = ''.join(path.read_text(errors='replace') for path in sorted(body_text.glob('*.py')))
+    results = []
+    for tokens in (30000, 100000):
+        text = corpus[:int(tokens * 3.5)]
+        for depth in (0.1, 0.5, 0.9):
+            code = str(1000 + int(depth * 7000) + tokens // 1000)
+            at = int(len(text) * depth)
+            prompt = (text[:at] + "\n" + NEEDLE.format(code=code) + "\n" + text[at:] +
+                      "\n\nWhat is the secret code for the blue door? Answer with the number only.")
+            body = {'model': model, 'temperature': 0, 'max_tokens': 32,
+                    'chat_template_kwargs': {'enable_thinking': False},
+                    'messages': [{'role': 'user', 'content': prompt}]}
+            try:
+                reply = post(base_url, '/chat/completions', body, timeout)
+                found = code in (reply['choices'][0]['message'].get('content') or '')
+                results.append({'tokens': reply['usage']['prompt_tokens'], 'depth': depth, 'found': found})
+            except OSError as exc:
+                results.append({'tokens': tokens, 'depth': depth, 'found': False, 'error': type(exc).__name__})
+    return {'found': sum(r['found'] for r in results), 'total': len(results), 'cases': results}
+
+
+def tool_call(base_url, model, timeout):
+    tool = {'type': 'function', 'function': {
+        'name': 'get_weather', 'description': 'Current weather for a city',
+        'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}}}
+    body = {'model': model, 'temperature': 0, 'max_tokens': 1024, 'tools': [tool],
+            'messages': [{'role': 'user', 'content': 'What is the weather in Paris right now?'}]}
+    calls = post(base_url, '/chat/completions', body, timeout)['choices'][0]['message'].get('tool_calls') or []
+    ok = any(c['function']['name'] == 'get_weather' and 'paris' in c['function']['arguments'].lower() for c in calls)
+    return {'ok': ok, 'calls': len(calls)}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base-url', default='http://127.0.0.1:18421/v1')
@@ -113,6 +152,8 @@ def main(argv=None):
     correct = sum(1 for (_, want), got in zip(cases, answers) if got == want)
     report = {'arithmetic': {'correct': correct, 'total': len(cases), 'unparsed': answers.count(None)},
               'passage': passage_logprob(base_url, args.model, args.timeout)}
+    report['long_context'] = long_context_recall(base_url, args.model, args.timeout)
+    report['tool_call'] = tool_call(base_url, args.model, args.timeout)
     if args.reference.exists():
         report['reference'] = reference_drift(base_url, args.model, json.loads(args.reference.read_text()), args.timeout)
     args.output.parent.mkdir(parents=True, exist_ok=True)
