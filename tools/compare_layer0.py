@@ -27,6 +27,15 @@ TOLERANCES = {
 }
 # vLLM stores these outputs in BF16; recurrent state and router weights are float32.
 BF16_GATES = {"layer_output", "hc_pending", "gdn_conv"}
+# Check-name suffix -> runtime output name in VLLM_ENVELOPE_2026_11_01 (runtime/src/executor/compare.rs).
+ENVELOPE_OUTPUTS = {
+    "layer_output": "streams",
+    "hc_pending_block": "pending_block",
+    "hc_pending_injection": "pending_injection",
+    "gdn_conv": "conv_history",
+    "gdn_recurrent": "recurrent",
+    "router_weights": "router_weights",
+}
 DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0")
 
 
@@ -74,7 +83,9 @@ def router_cutoff(logits, top_k):
     return None
 
 
-def _numerical_check(name, gate, actual, expected):
+def _numerical_check(name, gate, actual, expected, select=None, excluded=None):
+    """`select` masks the compared elements; `excluded` marks router-exception tokens
+    (leading axis), whose selected elements only have to be finite."""
     actual = np.asarray(actual)
     expected = np.asarray(expected)
     if actual.shape != expected.shape:
@@ -84,6 +95,15 @@ def _numerical_check(name, gate, actual, expected):
             "pass": False,
             "error": f"shape mismatch: reference {actual.shape}, capture {expected.shape}",
         }
+    actual, expected = np.atleast_1d(actual, expected)
+    keep = np.ones(actual.shape, bool) if select is None else np.asarray(select, bool)
+    excluded = np.zeros(actual.shape[:1], bool) if excluded is None else np.asarray(excluded, bool)
+    dropped = keep & excluded.reshape((-1,) + (1,) * (actual.ndim - 1))
+    excluded_nonfinite = int(
+        np.count_nonzero(~(np.isfinite(actual[dropped]) & np.isfinite(expected[dropped])))
+    )
+    actual = actual[keep & ~dropped]
+    expected = expected[keep & ~dropped]
     atol, rtol = TOLERANCES[gate]
     actual64 = actual.astype(np.float64)
     expected64 = expected.astype(np.float64)
@@ -118,9 +138,10 @@ def _numerical_check(name, gate, actual, expected):
                 strict=True,
             )
         },
-        "nonfinite": int(np.count_nonzero(~finite)),
+        "nonfinite": int(np.count_nonzero(~finite)) + excluded_nonfinite,
+        "excluded_tokens": int(np.count_nonzero(excluded)),
         "bf16_ulp_allowed": int(np.count_nonzero(finite & ulp_allowed)),
-        "pass": passed,
+        "pass": passed and excluded_nonfinite == 0,
     }
 
 
@@ -226,6 +247,20 @@ def _compare_request(layer, arrays, group, request, step_name):
         [np.isin(reference, capture) for reference, capture in zip(reference_ids, capture_ids)]
     )
     capture_logits = arrays["router_logits"][token_indices]
+    set_matches = [
+        set(reference.tolist()) == set(capture.tolist())
+        for reference, capture in zip(reference_ids, capture_ids, strict=True)
+    ]
+    cutoffs = {
+        index: router_cutoff(capture_logits[index], reference_ids.shape[1])
+        for index, matches in enumerate(set_matches)
+        if not matches
+    }
+    mismatched = [index for index, cutoff in cutoffs.items() if cutoff is None]
+    # Allowed tie/near-tie tokens routed through other experts, so their MoE-derived outputs
+    # (pending block; shared weights renormalized over a different set) are excluded.
+    excluded = np.zeros(len(set_matches), bool)
+    excluded[[index for index, cutoff in cutoffs.items() if cutoff is not None]] = True
     prefix = f"{step_name}.{group}.request_{request}"
     checks = [
         _numerical_check(
@@ -239,6 +274,7 @@ def _compare_request(layer, arrays, group, request, step_name):
             "hc_pending",
             actual.pending_block,
             arrays["output_pending_block"][token_indices],
+            excluded=excluded,
         ),
         _numerical_check(
             f"{prefix}.hc_pending_injection",
@@ -249,8 +285,10 @@ def _compare_request(layer, arrays, group, request, step_name):
         _numerical_check(
             f"{prefix}.router_weights",
             "router_weights",
-            actual.router_weights[shared_experts],
-            capture_weights[shared_experts],
+            actual.router_weights,
+            capture_weights,
+            select=shared_experts,
+            excluded=excluded,
         ),
     ]
     if group == "spec":
@@ -281,17 +319,7 @@ def _compare_request(layer, arrays, group, request, step_name):
             ),
         ]
     )
-    set_matches = [
-        set(reference.tolist()) == set(capture.tolist())
-        for reference, capture in zip(reference_ids, capture_ids, strict=True)
-    ]
     matched_tokens = sum(set_matches)
-    cutoffs = {
-        index: router_cutoff(capture_logits[index], reference_ids.shape[1])
-        for index, matches in enumerate(set_matches)
-        if not matches
-    }
-    mismatched = [index for index, cutoff in cutoffs.items() if cutoff is None]
     checks.append(
         {
             "name": f"{prefix}.router_selection",
@@ -339,6 +367,19 @@ def _router_summary(checks):
         "router_mismatches": sum(len(c["mismatched_tokens"]) for c in selections),
         "bf16_ulp_allowed": sum(c.get("bf16_ulp_allowed", 0) for c in checks),
     }
+
+
+def capture_envelope(checks):
+    """Capture-wide vLLM envelope: greatest per-check p99 and max for each runtime output."""
+    envelope = {}
+    for check in checks:
+        output = ENVELOPE_OUTPUTS.get(check["name"].rsplit(".", 1)[-1])
+        if output is None or "max_abs" not in check:
+            continue
+        current = envelope.setdefault(output, {"p99": 0.0, "max": 0.0})
+        current["p99"] = max(current["p99"], check["abs_percentiles"]["p99"])
+        current["max"] = max(current["max"], check["max_abs"])
+    return envelope
 
 
 def compare_capture(directory, layer):
@@ -392,6 +433,7 @@ def compare_capture(directory, layer):
             "router_ties": len(ties),
             **_router_summary(checks),
         },
+        "vllm_envelope": capture_envelope(checks),
         "rust": {
             "status": "NOT_RUN",
             "reason": "Run the runtime binary layer0-compare separately for Rust/NumPy agreement.",

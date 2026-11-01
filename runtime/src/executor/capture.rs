@@ -408,41 +408,68 @@ impl CaptureComparison {
         }
     }
 
-    fn limit(&self, name: &str) -> f64 {
-        ENVELOPE_SCALE
-            * self
-                .reference
-                .get(name)
-                .map_or_else(|| envelope(name).unwrap().max, ErrorStats::max)
+    /// Per-token exclusion of router-exception tokens, `[native, reference]`.
+    fn record_token(
+        &mut self,
+        name: &str,
+        native: &[f32],
+        reference: Option<&[f32]>,
+        captured: &[f32],
+        tolerance: Tolerance,
+        excluded: [bool; 2],
+    ) {
+        self.native
+            .entry(name.to_owned())
+            .or_default()
+            .record_token(native, captured, tolerance, excluded[0]);
+        if let Some(reference) = reference {
+            self.reference
+                .entry(name.to_owned())
+                .or_default()
+                .record_token(reference, captured, tolerance, excluded[1]);
+        }
+    }
+
+    /// (ulp-allowed elements, failed elements, p99 within the envelope) against the capture-wide envelope.
+    fn gate(name: &str, stats: &ErrorStats) -> (usize, usize, bool) {
+        let envelope = envelope(name).unwrap();
+        let (allowed, failed) = stats.over_limit(name, ENVELOPE_SCALE * envelope.max);
+        (
+            allowed,
+            failed,
+            stats.p99() <= ENVELOPE_SCALE * envelope.p99,
+        )
     }
 
     fn passed(&self) -> bool {
         self.native_gates.router_mismatches == 0
             && self.native_gates.position_mismatches == 0
-            && self
-                .native
-                .iter()
-                .all(|(name, stats)| stats.over_limit(name, self.limit(name)).1 == 0)
+            && self.native.iter().all(|(name, stats)| {
+                let (_, failed, p99) = Self::gate(name, stats);
+                failed == 0 && p99
+            })
     }
 
     fn print(&self) {
         for (name, native) in &self.native {
-            let limit = self.limit(name);
-            let (ulp_allowed, failed) = native.over_limit(name, limit);
+            let envelope = envelope(name).unwrap();
+            let (ulp_allowed, failed, p99_pass) = Self::gate(name, native);
             println!(
-                "native-vs-vllm {name} n={} p50={:.9} p99={:.9} max={:.9} reference_max={:.9} limit={:.9} bf16_ulp_allowed={ulp_allowed} failed={failed} {}",
+                "native-vs-vllm {name} n={} excluded_tokens={} p50={:.9} p99={:.9} max={:.9} p99_limit={:.9} limit={:.9} bf16_ulp_allowed={ulp_allowed} failed={failed} {}",
                 native.len(),
+                native.excluded_tokens,
                 native.p50(),
                 native.p99(),
                 native.max(),
-                limit / ENVELOPE_SCALE,
-                limit,
-                verdict(failed == 0),
+                ENVELOPE_SCALE * envelope.p99,
+                ENVELOPE_SCALE * envelope.max,
+                verdict(failed == 0 && p99_pass),
             );
             if let Some(reference) = self.reference.get(name) {
                 println!(
-                    "reference-vs-vllm {name} n={} p50={:.9} p99={:.9} max={:.9}",
+                    "reference-vs-vllm {name} n={} excluded_tokens={} p50={:.9} p99={:.9} max={:.9}",
                     reference.len(),
+                    reference.excluded_tokens,
                     reference.p50(),
                     reference.p99(),
                     reference.max(),
@@ -504,10 +531,36 @@ fn compare_request(
     let hc_pending = executor.tolerance("hc_pending").unwrap();
     let gdn_conv = executor.tolerance("gdn_conv").unwrap();
     let gdn_recurrent = executor.tolerance("gdn_recurrent").unwrap();
-    let mut native_ids = Vec::new();
-    let mut reference_ids = Vec::new();
-    let mut selected_captured_logits = Vec::new();
+    let tokens = request.token_indices.len();
+    let request_ids = captured_ids_for_request(capture, request)?;
+    let request_logits: Vec<f32> = request
+        .token_indices
+        .iter()
+        .flat_map(|&flat| {
+            captured_logits[flat * 512..(flat + 1) * 512]
+                .iter()
+                .copied()
+        })
+        .collect();
+    let native_excluded = compare_router_sets(
+        &native.router_indices[..tokens * 10],
+        &request_ids,
+        Some(&request_logits),
+        10,
+        &mut comparison.native_gates,
+    );
+    let reference_excluded = match reference {
+        Some(reference) => compare_router_sets(
+            &reference.router_indices[..tokens * 10],
+            &request_ids,
+            Some(&request_logits),
+            10,
+            &mut comparison.reference_gates,
+        ),
+        None => vec![false; tokens],
+    };
     for (token, &flat) in request.token_indices.iter().enumerate() {
+        let excluded = [native_excluded[token], reference_excluded[token]];
         let snapshot = &native.snapshots[token];
         for stream in 0..HC_STREAMS {
             for hidden in 0..HIDDEN_SIZE {
@@ -523,16 +576,21 @@ fn compare_request(
                 );
             }
         }
-        for hidden in 0..HIDDEN_SIZE {
-            let captured = output_block[flat * HIDDEN_SIZE + hidden];
-            comparison.record(
-                "pending_block",
-                bf16_to_f32(snapshot.pending_block_bf16[hidden]),
-                reference.map(|output| output.pending_block[token * HIDDEN_SIZE + hidden]),
-                captured,
-                hc_pending,
-            );
-        }
+        let native_block: Vec<f32> = snapshot
+            .pending_block_bf16
+            .iter()
+            .map(|value| bf16_to_f32(*value))
+            .collect();
+        comparison.record_token(
+            "pending_block",
+            &native_block,
+            reference.map(|output| {
+                &output.pending_block[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE]
+            }),
+            &output_block[flat * HIDDEN_SIZE..(flat + 1) * HIDDEN_SIZE],
+            hc_pending,
+            excluded,
+        );
         for stream in 0..HC_STREAMS {
             let captured = output_injection[flat * HC_STREAMS + stream];
             comparison.record(
@@ -543,12 +601,6 @@ fn compare_request(
                 hc_pending,
             );
         }
-        native_ids.extend_from_slice(&native.router_indices[token * 10..(token + 1) * 10]);
-        if let Some(reference) = reference {
-            reference_ids
-                .extend_from_slice(&reference.router_indices[token * 10..(token + 1) * 10]);
-        }
-        selected_captured_logits.extend_from_slice(&captured_logits[flat * 512..(flat + 1) * 512]);
         comparison.native_gates.position_mismatches +=
             usize::from(snapshot.position != positions[flat]);
         if let Some(reference) = reference {
@@ -557,42 +609,31 @@ fn compare_request(
         }
         let captured_ids = &captured_ids[flat * 10..(flat + 1) * 10];
         let captured_weights = &captured_weights[flat * 10..(flat + 1) * 10];
-        let ids = &native.router_indices[token * 10..(token + 1) * 10];
+        let token_router = token * 10..(token + 1) * 10;
         // Weights are compared only for experts both sides selected; set mismatches belong to the router gate.
-        for (column, captured) in align_router_weights(ids, captured_ids, captured_weights)
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(captured) = captured {
-                comparison
-                    .native
-                    .entry("router_weights".to_owned())
-                    .or_default()
-                    .record(
-                        native.router_weights[token * 10 + column],
-                        captured,
-                        layer_output,
-                    );
-            }
-        }
+        let (native_weights, captured) = shared_router_weights(
+            &native.router_indices[token_router.clone()],
+            &native.router_weights[token_router.clone()],
+            captured_ids,
+            captured_weights,
+        );
+        comparison
+            .native
+            .entry("router_weights".to_owned())
+            .or_default()
+            .record_token(&native_weights, &captured, layer_output, excluded[0]);
         if let Some(reference) = reference {
-            let ids = &reference.router_indices[token * 10..(token + 1) * 10];
-            for (column, captured) in align_router_weights(ids, captured_ids, captured_weights)
-                .into_iter()
-                .enumerate()
-            {
-                if let Some(captured) = captured {
-                    comparison
-                        .reference
-                        .entry("router_weights".to_owned())
-                        .or_default()
-                        .record(
-                            reference.router_weights[token * 10 + column],
-                            captured,
-                            layer_output,
-                        );
-                }
-            }
+            let (reference_weights, captured) = shared_router_weights(
+                &reference.router_indices[token_router.clone()],
+                &reference.router_weights[token_router],
+                captured_ids,
+                captured_weights,
+            );
+            comparison
+                .reference
+                .entry("router_weights".to_owned())
+                .or_default()
+                .record_token(&reference_weights, &captured, layer_output, excluded[1]);
         }
         let include_state =
             request.group == Group::Spec || token + 1 == request.token_indices.len();
@@ -645,22 +686,6 @@ fn compare_request(
             }
         }
     }
-    compare_router_sets(
-        &native_ids,
-        &captured_ids_for_request(capture, request)?,
-        Some(&selected_captured_logits),
-        10,
-        &mut comparison.native_gates,
-    );
-    if let Some(_reference) = reference {
-        compare_router_sets(
-            &reference_ids,
-            &captured_ids_for_request(capture, request)?,
-            Some(&selected_captured_logits),
-            10,
-            &mut comparison.reference_gates,
-        );
-    }
     Ok(())
 }
 
@@ -676,13 +701,108 @@ fn captured_ids_for_request(
     Ok(selected)
 }
 
-fn align_router_weights(ids: &[i32], captured: &[i32], weights: &[f32]) -> Vec<Option<f32>> {
+/// (actual, captured) weights for the experts both sides selected, aligned by expert ID.
+fn shared_router_weights(
+    ids: &[i32],
+    weights: &[f32],
+    captured_ids: &[i32],
+    captured_weights: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
     ids.iter()
-        .map(|expert| {
-            captured
+        .zip(weights)
+        .filter_map(|(expert, &weight)| {
+            captured_ids
                 .iter()
                 .position(|candidate| candidate == expert)
-                .map(|index| weights[index])
+                .map(|index| (weight, captured_weights[index]))
         })
-        .collect()
+        .unzip()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_exception_tokens_skip_pending_block_and_real_mismatches_fail() {
+        let tolerance = Tolerance {
+            absolute: 0.0,
+            relative: 0.0,
+        };
+        let mut tie = vec![0.0; 512];
+        tie[0] = 2.0;
+        tie[1] = 2.0;
+        let mut gap = vec![0.0; 512];
+        for (expert, logit) in gap.iter_mut().take(11).enumerate() {
+            *logit = expert as f32;
+        }
+        for (logits, exception) in [(tie, true), (gap, false)] {
+            let mut comparison = CaptureComparison::default();
+            let excluded = compare_router_sets(
+                &[0; 10],
+                &[1; 10],
+                Some(&logits),
+                10,
+                &mut comparison.native_gates,
+            );
+            assert_eq!(excluded, [exception]);
+            comparison.record_token(
+                "pending_block",
+                &[1.5],
+                Some(&[1.0]),
+                &[1.0],
+                tolerance,
+                [excluded[0], false],
+            );
+            let native = &comparison.native["pending_block"];
+            assert_eq!(native.excluded_tokens, usize::from(exception));
+            assert_eq!(
+                CaptureComparison::gate("pending_block", native).1,
+                usize::from(!exception)
+            );
+            assert_eq!(comparison.reference["pending_block"].excluded_tokens, 0);
+            assert_eq!(comparison.passed(), exception);
+        }
+
+        let mut nonfinite = CaptureComparison::default();
+        nonfinite.record_token(
+            "pending_block",
+            &[f32::NAN],
+            None,
+            &[1.0],
+            tolerance,
+            [true, true],
+        );
+        assert!(!nonfinite.passed());
+    }
+
+    #[test]
+    fn capture_gate_uses_the_capture_wide_envelope() {
+        let tolerance = Tolerance {
+            absolute: 0.0,
+            relative: 0.0,
+        };
+        let limit = ENVELOPE_SCALE * envelope("router_weights").unwrap().max;
+        let mut comparison = CaptureComparison::default();
+        comparison.record("router_weights", 0.0, Some(0.0), 0.0, tolerance);
+        for _ in 0..200 {
+            comparison.record("router_weights", 0.0, None, 0.0, tolerance);
+        }
+        comparison.record(
+            "router_weights",
+            (limit * 0.99) as f32,
+            None,
+            0.0,
+            tolerance,
+        );
+        assert!(comparison.passed());
+        comparison.record(
+            "router_weights",
+            (limit * 1.01) as f32,
+            None,
+            0.0,
+            tolerance,
+        );
+        assert!(!comparison.passed());
+    }
 }

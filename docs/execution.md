@@ -107,6 +107,6 @@ for step in decode_00000{0..7}; do
 done
 ```
 
-All paths require compute capability 8.0. E1 prints per-output p50/p99/max and verdicts for both `fixed-tolerance` and `vllm-envelope`; `OVERALL PASS/FAIL` uses the envelope and exact router/position gates. Capture mode compares against the same-step Rust-reference envelope. Benchmarks run before the numerical verdict is returned, including on failure. Package hash validation remains mandatory.
+All paths require compute capability 8.0. E1 prints per-output p50/p99/max and verdicts for both `fixed-tolerance` and `vllm-envelope`; `OVERALL PASS/FAIL` uses the envelope and exact router/position gates. Capture mode compares against the capture-wide vLLM envelope, excluding router tie/near-tie tokens from pending block and router weights (`docs/execution-package.md` revision 2026-11-01-ENV). Benchmarks run before the numerical verdict is returned, including on failure. Package hash validation remains mandatory.
 
 The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step and each of the 29 kernels. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.

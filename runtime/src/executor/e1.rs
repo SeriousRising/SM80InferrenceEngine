@@ -264,6 +264,14 @@ fn compare_request(
     } else {
         None
     };
+    let excluded = compare_router_sets(
+        &actual.router_indices,
+        &router_ids.i32()?,
+        router_logits.as_deref(),
+        10,
+        comparison,
+    );
+    let no_exclusions = vec![false; tokens];
 
     record_values(
         executor,
@@ -275,6 +283,7 @@ fn compare_request(
             .iter()
             .flat_map(|snapshot| bf16_values(&snapshot.streams_bf16))
             .collect::<Vec<_>>(),
+        &no_exclusions,
         comparison,
     );
     record_values(
@@ -287,6 +296,7 @@ fn compare_request(
             .iter()
             .flat_map(|snapshot| bf16_values(&snapshot.pending_block_bf16))
             .collect::<Vec<_>>(),
+        &excluded,
         comparison,
     );
     record_values(
@@ -299,6 +309,7 @@ fn compare_request(
             .iter()
             .flat_map(|snapshot| bf16_values(&snapshot.pending_injection_bf16))
             .collect::<Vec<_>>(),
+        &no_exclusions,
         comparison,
     );
     record_values(
@@ -311,6 +322,7 @@ fn compare_request(
             .iter()
             .flat_map(|snapshot| bf16_values(&snapshot.conv_history_bf16))
             .collect::<Vec<_>>(),
+        &no_exclusions,
         comparison,
     );
     record_values(
@@ -323,6 +335,7 @@ fn compare_request(
             .iter()
             .flat_map(|snapshot| snapshot.recurrent_f32.iter().copied())
             .collect::<Vec<_>>(),
+        &no_exclusions,
         comparison,
     );
     record_values(
@@ -331,13 +344,7 @@ fn compare_request(
         "layer_output",
         &router_weights.f32()?,
         &actual.router_weights,
-        comparison,
-    );
-    compare_router_sets(
-        &actual.router_indices,
-        &router_ids.i32()?,
-        router_logits.as_deref(),
-        10,
+        &excluded,
         comparison,
     );
     for (token, position) in positions.iter().enumerate() {
@@ -353,13 +360,17 @@ fn record_values(
     tolerance_name: &str,
     expected: &[f32],
     actual: &[f32],
+    excluded: &[bool],
     comparison: &mut OutputComparisons,
 ) {
     let tolerance = executor
         .tolerance(tolerance_name)
         .expect("validated tolerance record");
-    for (&expected, &actual) in expected.iter().zip(actual) {
-        comparison.record(name, actual, expected, tolerance);
+    let row = expected.len() / excluded.len();
+    for ((expected, actual), &excluded) in
+        expected.chunks(row).zip(actual.chunks(row)).zip(excluded)
+    {
+        comparison.record_token(name, actual, expected, tolerance, excluded);
     }
 }
 
