@@ -1,0 +1,436 @@
+use std::collections::{BTreeMap, HashSet};
+
+use super::ExecutorError;
+use super::grid::Grid;
+
+#[derive(Clone, Debug)]
+pub(crate) struct KernelManifest {
+    pub kernels: Vec<KernelSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct KernelSpec {
+    pub name: String,
+    pub entry_symbol: String,
+    pub arguments: Vec<KernelArgument>,
+    pub grid: Grid,
+    pub cubin: String,
+    pub sha256: [u8; 32],
+    pub num_warps: u32,
+    pub shared_memory_bytes: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct KernelArgument {
+    pub name: String,
+    pub argument_type: String,
+}
+
+impl KernelManifest {
+    pub(crate) fn parse(text: &str) -> Result<Self, ExecutorError> {
+        let root = JsonParser::new(text).parse()?;
+        let root = object(&root, "root")?;
+        if string(required(root, "format")?, "format")? != "sm80-triton-kernels/v1" {
+            return Err(ExecutorError::Manifest(
+                "unsupported kernel manifest format".to_owned(),
+            ));
+        }
+        let target = object(required(root, "target")?, "target")?;
+        if string(required(target, "backend")?, "target.backend")? != "cuda"
+            || number(required(target, "architecture")?, "target.architecture")? != 80
+            || number(required(target, "warp_size")?, "target.warp_size")? != 32
+        {
+            return Err(ExecutorError::Manifest(
+                "kernel target must be CUDA sm_80 with 32-thread warps".to_owned(),
+            ));
+        }
+        let entries = array(required(root, "kernels")?, "kernels")?;
+        if entries.len() != 16 {
+            return Err(ExecutorError::Manifest(format!(
+                "expected 16 kernels, found {}",
+                entries.len()
+            )));
+        }
+        let mut names = HashSet::new();
+        let mut kernels = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let entry = object(entry, "kernel")?;
+            let name = string(required(entry, "name")?, "kernel.name")?.to_owned();
+            if !names.insert(name.clone()) {
+                return Err(ExecutorError::Manifest(format!("duplicate kernel {name}")));
+            }
+            let cubin = string(required(entry, "cubin")?, "kernel.cubin")?.to_owned();
+            if cubin.is_empty()
+                || cubin.contains(['/', '\\', '\0'])
+                || cubin == "."
+                || cubin == ".."
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "unsafe cubin path for {name}"
+                )));
+            }
+            let arguments = array(required(entry, "arguments")?, "kernel.arguments")?
+                .iter()
+                .map(|argument| {
+                    let argument = object(argument, "kernel argument")?;
+                    Ok(KernelArgument {
+                        name: string(required(argument, "name")?, "argument.name")?.to_owned(),
+                        argument_type: string(required(argument, "type")?, "argument.type")?
+                            .to_owned(),
+                    })
+                })
+                .collect::<Result<Vec<_>, ExecutorError>>()?;
+            let num_warps = number(required(entry, "num_warps")?, "kernel.num_warps")?;
+            if num_warps == 0 || num_warps > 32 {
+                return Err(ExecutorError::Manifest(format!(
+                    "invalid num_warps for {name}"
+                )));
+            }
+            let spec = KernelSpec {
+                grid: Grid::parse(string(required(entry, "grid")?, "kernel.grid")?)?,
+                name,
+                entry_symbol: string(required(entry, "entry_symbol")?, "kernel.entry_symbol")?
+                    .to_owned(),
+                arguments,
+                cubin,
+                sha256: parse_sha256(string(required(entry, "sha256")?, "kernel.sha256")?)?,
+                num_warps,
+                shared_memory_bytes: number(
+                    required(entry, "shared_memory_bytes")?,
+                    "kernel.shared_memory_bytes",
+                )?,
+            };
+            if spec.entry_symbol.is_empty() || spec.entry_symbol.contains('\0') {
+                return Err(ExecutorError::Manifest(
+                    "entry symbol is empty or contains NUL".to_owned(),
+                ));
+            }
+            kernels.push(spec);
+        }
+        Ok(Self { kernels })
+    }
+}
+
+fn parse_sha256(text: &str) -> Result<[u8; 32], ExecutorError> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ExecutorError::Manifest(
+            "kernel SHA-256 must be 64 lowercase hexadecimal digits".to_owned(),
+        ));
+    }
+    let mut digest = [0; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+            .map_err(|_| ExecutorError::Manifest("invalid kernel SHA-256".to_owned()))?;
+    }
+    Ok(digest)
+}
+
+fn required<'a>(object: &'a BTreeMap<String, Json>, key: &str) -> Result<&'a Json, ExecutorError> {
+    object
+        .get(key)
+        .ok_or_else(|| ExecutorError::Manifest(format!("missing {key}")))
+}
+
+fn object<'a>(value: &'a Json, what: &str) -> Result<&'a BTreeMap<String, Json>, ExecutorError> {
+    match value {
+        Json::Object(value) => Ok(value),
+        _ => Err(ExecutorError::Manifest(format!("{what} must be an object"))),
+    }
+}
+
+fn array<'a>(value: &'a Json, what: &str) -> Result<&'a [Json], ExecutorError> {
+    match value {
+        Json::Array(value) => Ok(value),
+        _ => Err(ExecutorError::Manifest(format!("{what} must be an array"))),
+    }
+}
+
+fn string<'a>(value: &'a Json, what: &str) -> Result<&'a str, ExecutorError> {
+    match value {
+        Json::String(value) => Ok(value),
+        _ => Err(ExecutorError::Manifest(format!("{what} must be a string"))),
+    }
+}
+
+fn number(value: &Json, what: &str) -> Result<u32, ExecutorError> {
+    match value {
+        Json::Number(value) => value
+            .parse()
+            .map_err(|_| ExecutorError::Manifest(format!("{what} must be a u32"))),
+        _ => Err(ExecutorError::Manifest(format!("{what} must be a number"))),
+    }
+}
+
+#[derive(Debug)]
+enum Json {
+    Null,
+    Bool,
+    Number(String),
+    String(String),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            position: 0,
+        }
+    }
+
+    fn parse(mut self) -> Result<Json, ExecutorError> {
+        let value = self.value(0)?;
+        self.whitespace();
+        if self.position != self.bytes.len() {
+            return self.error("trailing JSON input");
+        }
+        Ok(value)
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, ExecutorError> {
+        if depth > 32 {
+            return self.error("JSON nesting exceeds 32");
+        }
+        self.whitespace();
+        match self.bytes.get(self.position).copied() {
+            Some(b'{') => self.object(depth + 1),
+            Some(b'[') => self.array(depth + 1),
+            Some(b'"') => self.string().map(Json::String),
+            Some(b't') => {
+                self.literal(b"true")?;
+                Ok(Json::Bool)
+            }
+            Some(b'f') => {
+                self.literal(b"false")?;
+                Ok(Json::Bool)
+            }
+            Some(b'n') => {
+                self.literal(b"null")?;
+                Ok(Json::Null)
+            }
+            Some(b'-' | b'0'..=b'9') => self.number().map(Json::Number),
+            _ => self.error("expected a JSON value"),
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Json, ExecutorError> {
+        self.position += 1;
+        let mut values = BTreeMap::new();
+        self.whitespace();
+        if self.consume(b'}') {
+            return Ok(Json::Object(values));
+        }
+        loop {
+            self.whitespace();
+            if self.bytes.get(self.position) != Some(&b'"') {
+                return self.error("expected an object key");
+            }
+            let key = self.string()?;
+            self.whitespace();
+            self.expect(b':')?;
+            let value = self.value(depth)?;
+            if values.insert(key, value).is_some() {
+                return self.error("duplicate object key");
+            }
+            self.whitespace();
+            if self.consume(b'}') {
+                return Ok(Json::Object(values));
+            }
+            self.expect(b',')?;
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Json, ExecutorError> {
+        self.position += 1;
+        let mut values = Vec::new();
+        self.whitespace();
+        if self.consume(b']') {
+            return Ok(Json::Array(values));
+        }
+        loop {
+            values.push(self.value(depth)?);
+            self.whitespace();
+            if self.consume(b']') {
+                return Ok(Json::Array(values));
+            }
+            self.expect(b',')?;
+        }
+    }
+
+    fn string(&mut self) -> Result<String, ExecutorError> {
+        self.expect(b'"')?;
+        let mut output = String::new();
+        let mut start = self.position;
+        loop {
+            let byte = self
+                .bytes
+                .get(self.position)
+                .copied()
+                .ok_or_else(|| self.make_error("unterminated string"))?;
+            match byte {
+                b'"' => {
+                    let text = std::str::from_utf8(&self.bytes[start..self.position])
+                        .map_err(|_| self.make_error("string is not UTF-8"))?;
+                    output.push_str(text);
+                    self.position += 1;
+                    return Ok(output);
+                }
+                b'\\' => {
+                    let text = std::str::from_utf8(&self.bytes[start..self.position])
+                        .map_err(|_| self.make_error("string is not UTF-8"))?;
+                    output.push_str(text);
+                    self.position += 1;
+                    let escaped = self
+                        .bytes
+                        .get(self.position)
+                        .copied()
+                        .ok_or_else(|| self.make_error("unterminated escape"))?;
+                    self.position += 1;
+                    match escaped {
+                        b'"' => output.push('"'),
+                        b'\\' => output.push('\\'),
+                        b'/' => output.push('/'),
+                        b'b' => output.push('\u{8}'),
+                        b'f' => output.push('\u{c}'),
+                        b'n' => output.push('\n'),
+                        b'r' => output.push('\r'),
+                        b't' => output.push('\t'),
+                        b'u' => {
+                            let first = self.hex_quad()?;
+                            let scalar = if (0xd800..0xdc00).contains(&first) {
+                                if self.bytes.get(self.position..self.position + 2) != Some(b"\\u")
+                                {
+                                    return self.error("unpaired high surrogate");
+                                }
+                                self.position += 2;
+                                let second = self.hex_quad()?;
+                                if !(0xdc00..0xe000).contains(&second) {
+                                    return self.error("invalid low surrogate");
+                                }
+                                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                            } else if (0xdc00..0xe000).contains(&first) {
+                                return self.error("unpaired low surrogate");
+                            } else {
+                                first
+                            };
+                            output.push(
+                                char::from_u32(scalar)
+                                    .ok_or_else(|| self.make_error("invalid Unicode escape"))?,
+                            );
+                        }
+                        _ => return self.error("invalid string escape"),
+                    }
+                    start = self.position;
+                }
+                0..=31 => return self.error("control byte in string"),
+                _ => self.position += 1,
+            }
+        }
+    }
+
+    fn hex_quad(&mut self) -> Result<u32, ExecutorError> {
+        let end = self.position.checked_add(4);
+        let digits = end
+            .and_then(|end| self.bytes.get(self.position..end))
+            .ok_or_else(|| self.make_error("short Unicode escape"))?;
+        let text = std::str::from_utf8(digits).map_err(|_| self.make_error("invalid escape"))?;
+        let value =
+            u32::from_str_radix(text, 16).map_err(|_| self.make_error("invalid Unicode escape"))?;
+        self.position += 4;
+        Ok(value)
+    }
+
+    fn number(&mut self) -> Result<String, ExecutorError> {
+        let start = self.position;
+        self.consume(b'-');
+        if self.consume(b'0') {
+            if self
+                .bytes
+                .get(self.position)
+                .is_some_and(u8::is_ascii_digit)
+            {
+                return self.error("leading zero in number");
+            }
+        } else {
+            self.digits()?;
+        }
+        if self.consume(b'.') {
+            self.digits()?;
+        }
+        if self.consume(b'e') || self.consume(b'E') {
+            let _ = self.consume(b'+') || self.consume(b'-');
+            self.digits()?;
+        }
+        String::from_utf8(self.bytes[start..self.position].to_vec())
+            .map_err(|_| self.make_error("invalid number"))
+    }
+
+    fn digits(&mut self) -> Result<(), ExecutorError> {
+        let start = self.position;
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            self.position += 1;
+        }
+        if self.position == start {
+            return self.error("expected digits");
+        }
+        Ok(())
+    }
+
+    fn literal(&mut self, literal: &[u8]) -> Result<(), ExecutorError> {
+        if self.bytes.get(self.position..self.position + literal.len()) == Some(literal) {
+            self.position += literal.len();
+            Ok(())
+        } else {
+            self.error("invalid literal")
+        }
+    }
+
+    fn whitespace(&mut self) {
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.position += 1;
+        }
+    }
+
+    fn consume(&mut self, expected: u8) -> bool {
+        if self.bytes.get(self.position) == Some(&expected) {
+            self.position += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), ExecutorError> {
+        if self.consume(expected) {
+            Ok(())
+        } else {
+            self.error("unexpected JSON punctuation")
+        }
+    }
+
+    fn error<T>(&self, message: &str) -> Result<T, ExecutorError> {
+        Err(self.make_error(message))
+    }
+
+    fn make_error(&self, message: &str) -> ExecutorError {
+        ExecutorError::Manifest(format!("{message} at byte {}", self.position))
+    }
+}

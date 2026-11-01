@@ -426,6 +426,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=Path("/home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0"))
     parser.add_argument("--output", type=Path, default=Path(".local/reference-layer0.npz"))
+    parser.add_argument("--input-output", type=Path, help="companion input NPZ (default: OUTPUT with .inputs.npz suffix)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--speculative", type=int, default=0, choices=range(5))
@@ -455,10 +456,15 @@ def main() -> None:
     for request, output in enumerate(outputs):
         for name, value in vars(output).items():
             arrays[f"request_{request}_{name}"] = value
+    input_output = args.input_output or args.output.with_name(args.output.stem + ".inputs.npz")
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    input_output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.output, **arrays)
+    input_arrays = {f"request_{request}_streams": value for request, value in enumerate(inputs)}
+    np.savez_compressed(input_output, **input_arrays)
     report = {
         "output": str(args.output),
+        "input": str(input_output),
         "seed": args.seed,
         "batch": args.batch,
         "tokens_per_request": token_count,

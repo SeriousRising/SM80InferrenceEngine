@@ -1,0 +1,161 @@
+pub(crate) const KERNEL_NAMES: [&str; 16] = [
+    "hc_combine",
+    "hc_gemma_rms_norm",
+    "bf16_gemm",
+    "hc_lowrank_silu",
+    "hc_gated_mix",
+    "w8a16_gemm",
+    "causal_conv1d_update",
+    "gdn_conv_history",
+    "gdn_unpack_qkv",
+    "fused_sigmoid_gating_delta_rule_update",
+    "gdn_gated_rms_norm",
+    "router_top10",
+    "silu_and_mul",
+    "nvfp4_gate_up",
+    "nvfp4_down",
+    "moe_reduce_shared_gate",
+];
+
+pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    const HC_COMBINE: &[(&str, &str)] = &[
+        ("streams_ptr", "*bf16"),
+        ("block_ptr", "*bf16"),
+        ("injection_ptr", "*bf16"),
+        ("has_pending_ptr", "*i32"),
+        ("out_ptr", "*bf16"),
+    ];
+    const HC_NORM: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("weight_ptr", "*bf16"),
+        ("out_ptr", "*bf16"),
+        ("eps", "fp32"),
+    ];
+    const BF16_GEMM: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("w_ptr", "*bf16"),
+        ("out_ptr", "*bf16"),
+        ("M", "i32"),
+        ("N", "i32"),
+        ("K", "i32"),
+    ];
+    const LOWRANK: &[(&str, &str)] = &[("x_ptr", "*bf16"), ("out_ptr", "*bf16")];
+    const GATED_MIX: &[(&str, &str)] = &[
+        ("normed_ptr", "*bf16"),
+        ("gates_ptr", "*bf16"),
+        ("out_ptr", "*bf16"),
+    ];
+    const W8A16: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("w_ptr", "*i8"),
+        ("s_ptr", "*fp32"),
+        ("out_ptr", "*bf16"),
+        ("M", "i32"),
+        ("N", "i32"),
+        ("K", "i32"),
+    ];
+    const CONV: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("w_ptr", "*bf16"),
+        ("bias_ptr", "*bf16"),
+        ("conv_state_ptr", "*bf16"),
+        ("conv_state_indices_ptr", "*i32"),
+        ("num_accepted_tokens_ptr", "*i32"),
+        ("query_start_loc_ptr", "*i32"),
+        ("block_idx_last_scheduled_token", "*i32"),
+        ("initial_state_idx", "*i32"),
+        ("o_ptr", "*bf16"),
+        ("batch", "i32"),
+        ("num_cache_lines", "i32"),
+        ("stride_x_token", "i64"),
+        ("stride_o_token", "i64"),
+    ];
+    const HISTORY: &[(&str, &str)] = &[
+        ("qkv_ptr", "*bf16"),
+        ("conv_state_ptr", "*bf16"),
+        ("state_indices_ptr", "*i32"),
+        ("token_request_ptr", "*i32"),
+        ("query_start_ptr", "*i32"),
+        ("out_ptr", "*bf16"),
+    ];
+    const UNPACK: &[(&str, &str)] = &[
+        ("conv_ptr", "*bf16"),
+        ("q_ptr", "*bf16"),
+        ("k_ptr", "*bf16"),
+        ("v_ptr", "*bf16"),
+    ];
+    const RECURRENT: &[(&str, &str)] = &[
+        ("A_log", "*fp32"),
+        ("a", "*bf16"),
+        ("b", "*bf16"),
+        ("dt_bias", "*bf16"),
+        ("beta", "fp32"),
+        ("threshold", "fp32"),
+        ("q", "*bf16"),
+        ("k", "*bf16"),
+        ("v", "*bf16"),
+        ("o", "*bf16"),
+        ("h0", "*fp32"),
+        ("ht", "*fp32"),
+        ("cu_seqlens", "*i32"),
+        ("ssm_state_indices", "*i32"),
+        ("num_accepted_tokens", "*i32"),
+        ("scale", "fp32"),
+        ("N", "i64"),
+        ("T", "i64"),
+    ];
+    const GDN_NORM: &[(&str, &str)] = &[
+        ("core_ptr", "*bf16"),
+        ("z_ptr", "*bf16"),
+        ("weight_ptr", "*bf16"),
+        ("out_ptr", "*bf16"),
+        ("eps", "fp32"),
+    ];
+    const ROUTER: &[(&str, &str)] = &[
+        ("logits_ptr", "*bf16"),
+        ("ids_ptr", "*i32"),
+        ("weights_ptr", "*fp32"),
+    ];
+    const NVFP4_GATE_UP: &[(&str, &str)] = &[
+        ("x", "*bf16"),
+        ("w", "*u8"),
+        ("scales", "*u8"),
+        ("global_scales", "*fp32"),
+        ("topk_ids", "*i32"),
+        ("act", "*bf16"),
+    ];
+    const NVFP4_DOWN: &[(&str, &str)] = &[
+        ("act", "*bf16"),
+        ("w", "*u8"),
+        ("scales", "*u8"),
+        ("global_scales", "*fp32"),
+        ("topk_weights", "*fp32"),
+        ("topk_ids", "*i32"),
+        ("out", "*bf16"),
+    ];
+    const REDUCE: &[(&str, &str)] = &[
+        ("partial_ptr", "*bf16"),
+        ("shared_ptr", "*bf16"),
+        ("shared_gate_ptr", "*bf16"),
+        ("out_ptr", "*bf16"),
+    ];
+    match name {
+        "hc_combine" => Some(HC_COMBINE),
+        "hc_gemma_rms_norm" => Some(HC_NORM),
+        "bf16_gemm" => Some(BF16_GEMM),
+        "hc_lowrank_silu" => Some(LOWRANK),
+        "hc_gated_mix" => Some(GATED_MIX),
+        "w8a16_gemm" => Some(W8A16),
+        "causal_conv1d_update" => Some(CONV),
+        "gdn_conv_history" => Some(HISTORY),
+        "gdn_unpack_qkv" => Some(UNPACK),
+        "fused_sigmoid_gating_delta_rule_update" => Some(RECURRENT),
+        "gdn_gated_rms_norm" => Some(GDN_NORM),
+        "router_top10" => Some(ROUTER),
+        "silu_and_mul" => Some(LOWRANK),
+        "nvfp4_gate_up" => Some(NVFP4_GATE_UP),
+        "nvfp4_down" => Some(NVFP4_DOWN),
+        "moe_reduce_shared_gate" => Some(REDUCE),
+        _ => None,
+    }
+}
