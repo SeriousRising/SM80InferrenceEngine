@@ -1059,7 +1059,7 @@ impl CaptureComparison {
         (
             allowed,
             failed,
-            stats.p99() <= ENVELOPE_SCALE * envelope.p99,
+            stats.p99_within(ENVELOPE_SCALE * envelope.p99),
         )
     }
 

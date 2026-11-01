@@ -250,6 +250,8 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_01: &[(u32, &[(&str, Envelope)])] = &[
     ),
 ];
 
+pub const P99_MIN_SAMPLES: usize = 1000;
+
 pub fn envelope(name: &str) -> Option<Envelope> {
     envelope_for(0, name)
 }
@@ -373,12 +375,18 @@ impl ErrorStats {
         (allowed, failed)
     }
 
+    /// The p99 gate only applies with at least `P99_MIN_SAMPLES` values: below that, p99 is the max or
+    /// next to it, which turns the p99 limit into a tighter second max limit.
+    pub fn p99_within(&self, limit: f64) -> bool {
+        self.len() < P99_MIN_SAMPLES || self.p99() <= limit
+    }
+
     pub fn envelope_pass(&self, layer: u32, name: &str) -> bool {
         let Some(envelope) = envelope_for(layer, name) else {
             return false;
         };
         self.nonfinite == 0
-            && self.p99() <= ENVELOPE_SCALE * envelope.p99
+            && self.p99_within(ENVELOPE_SCALE * envelope.p99)
             && self.max() <= ENVELOPE_SCALE * envelope.max
     }
 
@@ -603,6 +611,25 @@ mod tests {
         }
         compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 1);
+    }
+
+    #[test]
+    fn p99_gate_skips_small_samples() {
+        let tolerance = Tolerance {
+            absolute: 1.0,
+            relative: 0.0,
+        };
+        let mut small = ErrorStats::default();
+        for _ in 0..40 {
+            small.record(0.5, 0.0, tolerance);
+        }
+        assert!(small.p99_within(0.1));
+        let mut large = ErrorStats::default();
+        for _ in 0..P99_MIN_SAMPLES {
+            large.record(0.5, 0.0, tolerance);
+        }
+        assert!(!large.p99_within(0.1));
+        assert!(large.p99_within(0.5));
     }
 
     #[test]

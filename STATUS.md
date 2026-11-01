@@ -34,6 +34,8 @@ The Rust executor runs decoder layer 0 natively (29 launches per step, package v
 
 - **Layers 0-3 (Unit T, CPU only, branch `unit-t-layers0-3`):** S merged; one `hybrid_decode 0-3` package (`.local/packages/layers0-3.qep`, 6,463,472,640 bytes, sha256 `a26f99ec077a9b7e077863ed45dc44af7e30115eee436f7b275e62006dfbf725`, 47 s export) and a range step of 117-118 launches with QSA layer 3 (mock-tested). Capture history rebuild complete on all 8 steps; NumPy chained layer-3 reference tracks vLLM (selections exact on 67/67 tokens, no real router mismatches). E1 0-3 references `.local/e1-range0-3-*`. Not run on SM80 yet; commands in docs/execution.md "Unit T".
 
+- **Layers 0-3 in one step (Unit T, 2026-11-01):** three GDN layers + PLE + the first QSA full-attention layer, 117-118 launches, `--gemm cublas`, AOT cubins for both kernel sets. Capture mode against `layers0-3-20261101`: **all 8 decode steps PASS** (after revision 2026-11-01-P99N: p99 limits apply from 1,000 values; step 0's layer-3 router weights had n=40); QSA selections exact on every step; layer 0 router weights 4.5e-8 from vLLM. GPU step 8.6 ms on the 5-token capture steps; E1 b1 4.65 ms (host 2.37), b4 20.1 ms (host 11.0), b16 43.4 ms (host 33.7). Host enqueue at b16 is ~5,800 driver calls per step (per-token snapshot copies + one event per op); that is the next host-overhead fix.
+
 ## Hillclimb on VM131 (2026-10-31 21:45Z to 2026-11-01 15:30Z, Maya paused with Cody's approval)
 
 **Recommended config: `experiments/vllm/rec-v2.json`** = retained command + W8A16 overlay (`patches/vllm/w8a16/`, `SM80_W8A16=1`) + `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `TRITON_CACHE_DIR=/root/.cache/triton`. It runs on either the retained image or `qwen38-pp2:rebuilt` (`build/`).
