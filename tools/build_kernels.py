@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the native layer-0 Triton kernels for SM80 without a GPU."""
+"""Compile the native decoder-layer Triton kernels for SM80 without a GPU."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class KernelSpec:
 
 
 def kernel_specs() -> tuple[KernelSpec, ...]:
-    from kernels.layer0 import dense, gdn, hc, moe
+    from kernels.layer0 import dense, gdn, hc, moe, ple
     from kernels.layer0 import vllm_causal_conv1d as conv
     from kernels.layer0 import vllm_fused_sigmoid_gating as recurrent
 
@@ -153,6 +153,27 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             "moe_reduce_shared_gate", moe.moe_reduce_shared_gate_kernel,
             {"partial_ptr": "*bf16", "shared_ptr": "*bf16", "shared_gate_ptr": "*bf16", "out_ptr": "*bf16"},
             {"H": 2560, "TOPK": 10, "BLOCK_H": 4096}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
+            "ple_gate", ple.ple_gate_kernel,
+            {
+                "key_ptr": "*bf16", "value_ptr": "*bf16", "hidden_ptr": "*bf16",
+                "nk_ptr": "*bf16", "nq_ptr": "*bf16", "ncw_ptr": "*bf16",
+                "gated_ptr": "*bf16", "normed_ptr": "*bf16",
+                "key_rs": "i32", "value_rs": "i32", "eps": "fp32",
+            },
+            {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",
+        ),
+        KernelSpec(
+            "ple_short_conv", ple.ple_short_conv_kernel,
+            {
+                "x_ptr": "*bf16", "state_ptr": "*bf16", "w_ptr": "*bf16",
+                "residual_ptr": "*bf16", "outer_residual_ptr": "*bf16", "out_ptr": "*bf16",
+                "history_ptr": "*bf16", "state_indices_ptr": "*i32",
+                "token_request_ptr": "*i32", "query_start_ptr": "*i32",
+            },
+            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "DILATION": 3, "KERNEL_SIZE": 4, "MAX_TOKENS": 5},
+            8, 2, "(M, cdiv(10240, 512), 1)",
         ),
     )
 

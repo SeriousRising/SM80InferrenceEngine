@@ -158,3 +158,36 @@ done
 ```
 
 Make cuBLAS the default only if every run in step 4 passes and the step GPU median drops against the matching `triton` run. A tuned table is kept only if its runs pass the same gates. The `cargo test` mock suite covers call order, argument mapping, error propagation and variant selection; it cannot show cuBLASLt numerics, heuristic choices, or whether a variant computes correctly.
+
+## Unit Q: native layers 0-2 with PLE (prepared, not run)
+
+CPU-side artifacts already exist on the desktop: `.local/packages/layers0-2.qep` (4.9 GB, sha256 `1f34ef42a6747dc246f3278465088915121722320441188b63987c8797bfd318`, exported by `python3 tools/export_package.py --layers 0-2 --checkpoint .local/model-layers0-3 --output .local/packages/layers0-2.qep` in 50 s), the E1 range references `.local/e1-range-s{0-b1-s0,1-b4-s4,2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-2`), and capture `.local/captures/layers0-3-20261101`. The package's 128 `host_tensor` records name `model-plefp8-0000N.safetensors` by offset and hash; on VM131 `--ple-dir` points at the checkpoint holding those same files. The executor hashes all 51 GB at load (17-30 s on the desktop, warm cache; VM131 speed unmeasured) and keeps the table mapped in host memory.
+
+```sh
+# Desktop, before the window: code, package, E1 references and the capture to VM131.
+bash tools/sync_vm131.sh
+ssh vm131 'mkdir -p SM80InferrenceEngine/.local/packages SM80InferrenceEngine/.local/captures'
+rsync -a .local/packages/layers0-2.qep vm131:SM80InferrenceEngine/.local/packages/
+rsync -a .local/e1-range-* vm131:SM80InferrenceEngine/.local/
+rsync -a .local/captures/layers0-3-20261101 vm131:SM80InferrenceEngine/.local/captures/
+# Kernel rebuild in the serving image (adds ple_gate and ple_short_conv; 18 kernels).
+docker run --rm --entrypoint /opt/v/bin/python -v "$REPO:/repo" -w /repo IMAGE \
+  tools/build_kernels.py --out build/kernels/layer0
+# In the window, from runtime/ on VM131 (PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4):
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- \
+    --package ../.local/packages/layers0-2.qep --kernels ../build/kernels/layer0 --ple-dir "$PLE" \
+    --input ../.local/e1-range-$shape.inputs.npz --expected ../.local/e1-range-$shape.npz \
+    --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+    --bench 50 --timing-json ../.local/timing/range-$shape.json || exit
+done
+for step in decode_00000{0..7}; do
+  cargo run --release --bin layer0-run -- \
+    --package ../.local/packages/layers0-2.qep --kernels ../build/kernels/layer0 --ple-dir "$PLE" \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+    --bench 50 --timing-json "../.local/timing/range-capture-$step.json" || exit
+done
+```
+
+`--layers 0..3` (also `0..=2`, `0-2`, `N`) runs a contiguous subset of the package's layers. The defaults run all of them; `--layers 0` with the old `e1-*` references reproduces the layer-0 gates. E1 prints one block per layer. Capture mode prints per-layer native-vs-vLLM and reference-vs-vLLM blocks, a `native ple_lookup` line (host n-gram ids and BF16 embeddings must match vLLM exactly), and `capture-range PASS/FAIL`. Layer 0 is gated by its own envelope and layers 1-2 by theirs (`docs/execution-package.md`, revision 2026-11-01-RANGE).

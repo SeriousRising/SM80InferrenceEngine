@@ -6,12 +6,18 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from reference_layer0 import (
+    DecoderLayer,
     Layer0Config,
     Layer0Reference,
     NVFP4Expert,
+    PLEConfig,
+    PLEReference,
+    RangeRequestState,
     RequestState,
+    commit_range_state,
     dequantize_nvfp4,
     run_decode_step,
+    run_decode_step_range,
 )
 
 
@@ -91,6 +97,171 @@ def make_state(layer, rng, position=7):
         pending_block=rng.standard_normal(config.hidden_size, dtype=np.float32) * 0.05,
         pending_injection=rng.standard_normal(config.hc_count, dtype=np.float32) * 0.1,
     )
+
+
+class ArrayTable:
+    def __init__(self, rows):
+        self.table = rows
+
+    def rows(self, ids):
+        return self.table[ids]
+
+
+# Odd 63-bit multipliers like the checkpoint's, so the int64 products wrap.
+TINY_MULTIPLIERS = np.array([0x5851F42D4C957F2D, 0x14057B7EF767814F, 0x2545F4914F6CDD1D], dtype=np.int64)
+TINY_SIZES = np.array([11, 13, 17, 19], dtype=np.int64)
+TINY_OFFSETS = np.array([0, 11, 24, 41], dtype=np.int64)
+TINY_EOS = 7
+GOLDEN_NGRAM_IDS = np.array([[1, 12, 36, 59], [6, 14, 33, 56], [0, 22, 35, 57], [5, 14, 26, 46]])
+
+
+def make_tiny_ple(seed=20261102):
+    rng = np.random.default_rng(seed)
+    config = PLEConfig(
+        hidden_size=16,
+        hc_count=4,
+        embed_dim=8,
+        ngram_size=3,
+        heads_per_ngram=2,
+        conv_kernel_size=4,
+        eos_token_id=TINY_EOS,
+        rms_norm_eps=1e-6,
+    )
+
+    def weight(shape, scale=0.08):
+        return rng.standard_normal(shape, dtype=np.float32) * scale
+
+    tensors = {
+        "key": weight((config.width, config.embed_dim), 0.3),
+        "value": weight((config.hidden_size, config.embed_dim), 0.3),
+        "norm_key": weight((config.width,), 0.1),
+        "norm_query": weight((config.width,), 0.1),
+        "norm_conv": weight((config.width,), 0.1),
+        "conv": weight((config.width, config.conv_kernel_size), 0.3),
+    }
+    # FP8 bytes avoiding NaN encodings (0x7F/0xFF).
+    table = rng.integers(0, 0x7E, (int(TINY_SIZES.sum()), config.head_dim), dtype=np.uint8)
+    return PLEReference(config, tensors, TINY_MULTIPLIERS, TINY_SIZES, TINY_OFFSETS, 0.5, ArrayTable(table))
+
+
+def walk_ngram_ids(ple, tokens, context):
+    """Independent port of the CUDA path, ops/ple.py:24-113, for one request."""
+    c = ple.config
+    ids = np.empty((len(tokens), c.heads), dtype=np.int64)
+    with np.errstate(over="ignore"):
+        for position, token in enumerate(tokens):
+            mixed = np.full(c.heads, np.int64(token) * ple.multipliers[0], dtype=np.int64)
+            order = np.arange(c.heads) // c.heads_per_ngram + 2
+            crossed = False
+            for shift in range(1, c.context_len + 1):
+                if position >= shift:
+                    candidate = np.int64(tokens[position - shift])
+                else:
+                    candidate = np.int64(context[c.context_len - shift + position])
+                if crossed:
+                    candidate = np.int64(c.eos_token_id)
+                crossed = crossed or candidate == c.eos_token_id
+                mixed = np.where(order > shift, mixed ^ (candidate * ple.multipliers[shift]), mixed)
+            ids[position] = np.remainder(mixed, ple.sizes) + ple.offsets
+    return ids
+
+
+def make_range_state(layers, rng, ple):
+    states = [make_state(decoder.layer, rng) for decoder in layers]
+    for state in states[1:]:
+        state.pending_block = state.pending_injection = None
+    return RangeRequestState(
+        layers=states,
+        ngram_context=rng.integers(0, 12, 2).astype(np.int64),
+        ple_history=rng.standard_normal((ple.config.width, ple.config.state_len), dtype=np.float32) * 0.1,
+    )
+
+
+class ReferenceRangeTests(unittest.TestCase):
+    def setUp(self):
+        self.ple = make_tiny_ple()
+        self.layers = [
+            DecoderLayer(0, make_tiny_layer(1)),
+            DecoderLayer(1, make_tiny_layer(2), self.ple),
+            DecoderLayer(2, make_tiny_layer(3)),
+        ]
+
+    def test_ngram_ids_match_the_cuda_walk_including_eos_boundaries(self):
+        rng = np.random.default_rng(5)
+        for _ in range(200):
+            tokens = rng.integers(0, 12, rng.integers(1, 6)).astype(np.int64)
+            context = rng.integers(0, 12, 2).astype(np.int64)
+            np.testing.assert_array_equal(
+                self.ple.ngram_ids(tokens, context), walk_ngram_ids(self.ple, tokens, context)
+            )
+
+    def test_ngram_ids_golden_case(self):
+        # Shared with runtime/src/executor/ple.rs; EOS (7) blocks older positions.
+        ids = self.ple.ngram_ids(np.array([3, 7, 5, 9]), np.array([1, 2]))
+        np.testing.assert_array_equal(ids, GOLDEN_NGRAM_IDS)
+
+    def test_single_layer_range_matches_layer0_step(self):
+        rng = np.random.default_rng(21)
+        state = make_state(self.layers[0].layer, rng)
+        tokens = rng.standard_normal((3, 4, 16), dtype=np.float32) * 0.3
+        expected = run_decode_step(self.layers[0].layer, [tokens], [state])[0]
+        actual = run_decode_step_range(
+            self.layers[:1], [tokens], [np.array([1, 2, 3])],
+            [RangeRequestState([state], np.array([0, 0]))],
+        )[0][0]
+        for name in vars(expected):
+            np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+
+    def test_speculative_tokens_match_sequential_decode_with_commit(self):
+        rng = np.random.default_rng(22)
+        initial = make_range_state(self.layers, rng, self.ple)
+        streams = rng.standard_normal((5, 4, 16), dtype=np.float32) * 0.3
+        tokens = np.array([3, 7, 5, 9, 4], dtype=np.int64)
+        together = run_decode_step_range(self.layers, [streams], [tokens], [initial])
+        state = initial
+        for position in range(5):
+            single = run_decode_step_range(
+                self.layers, [streams[position : position + 1]], [tokens[position : position + 1]], [state]
+            )
+            for layer in range(3):
+                for name, value in vars(single[layer][0]).items():
+                    if value is not None:
+                        np.testing.assert_array_equal(getattr(together[layer][0], name)[position], value[0], name)
+            state = commit_range_state(self.layers, [output[0] for output in single], tokens[position:], state, 0)
+            state.layers[0].pending_block = initial.layers[0].pending_block
+            state.layers[0].pending_injection = initial.layers[0].pending_injection
+
+    def test_rollback_matches_prefix_only_run(self):
+        rng = np.random.default_rng(23)
+        initial = make_range_state(self.layers, rng, self.ple)
+        streams = rng.standard_normal((5, 4, 16), dtype=np.float32) * 0.3
+        tokens = np.array([2, 4, 6, 8, 10], dtype=np.int64)
+        full = run_decode_step_range(self.layers, [streams], [tokens], [initial])
+        for accepted in range(5):
+            prefix = run_decode_step_range(
+                self.layers, [streams[: accepted + 1]], [tokens[: accepted + 1]], [initial]
+            )
+            committed = commit_range_state(self.layers, [layer[0] for layer in full], tokens, initial, accepted)
+            expected = commit_range_state(self.layers, [layer[0] for layer in prefix], tokens, initial, accepted)
+            np.testing.assert_array_equal(committed.ple_history, expected.ple_history)
+            np.testing.assert_array_equal(
+                committed.ngram_context, np.concatenate([initial.ngram_context, tokens[: accepted + 1]])[-2:]
+            )
+            for actual, wanted in zip(committed.layers, expected.layers):
+                np.testing.assert_array_equal(actual.conv_history, wanted.conv_history)
+                np.testing.assert_array_equal(actual.recurrent, wanted.recurrent)
+                self.assertEqual(actual.position, wanted.position)
+
+    def test_ple_changes_only_the_ple_layer_inputs(self):
+        rng = np.random.default_rng(24)
+        initial = make_range_state(self.layers, rng, self.ple)
+        streams = rng.standard_normal((2, 4, 16), dtype=np.float32) * 0.3
+        with_ple = run_decode_step_range(self.layers, [streams], [np.array([1, 2])], [initial])
+        plain = [DecoderLayer(decoder.index, decoder.layer) for decoder in self.layers]
+        without = run_decode_step_range(plain, [streams], [np.array([1, 2])], [initial])
+        np.testing.assert_array_equal(with_ple[0][0].streams, without[0][0].streams)
+        self.assertFalse(np.array_equal(with_ple[1][0].streams, without[1][0].streams))
+        self.assertEqual(with_ple[1][0].ple_conv_states.shape, (2, 64, 9))
 
 
 class ReferenceLayer0Tests(unittest.TestCase):

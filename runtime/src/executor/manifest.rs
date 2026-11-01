@@ -50,9 +50,10 @@ impl KernelManifest {
             ));
         }
         let entries = array(required(root, "kernels")?, "kernels")?;
-        if entries.len() != 16 {
+        // Layer-0 builds have 16 kernels, PLE builds 18; the executor checks the set it needs.
+        if !(16..=18).contains(&entries.len()) {
             return Err(ExecutorError::Manifest(format!(
-                "expected 16 kernels, found {}",
+                "expected 16..=18 kernels, found {}",
                 entries.len()
             )));
         }

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Compare vLLM layer-0 captures with the independent NumPy reference."""
+"""Compare vLLM layer captures with the independent NumPy reference.
+
+Layer 0 by default; `--layers 0-2` also compares GDN layers 1 and 2 (and the PLE at layer 1)
+from a Unit R capture, where layer N arrays are `layerNN_<layer-0 name>`. Layers N > 0 are
+checked twice: isolated (fed vLLM's own captured layer inputs) and chained (fed the
+reference's previous-layer output, as native capture mode runs).
+"""
 
 from __future__ import annotations
 
@@ -11,9 +17,11 @@ import sys
 import numpy as np
 
 from reference_layer0 import (
+    DecoderLayer,
     Layer0Reference,
     RequestOutput,
     RequestState,
+    _run_layer,
     run_decode_step,
 )
 
@@ -35,7 +43,10 @@ ENVELOPE_OUTPUTS = {
     "gdn_conv": "conv_history",
     "gdn_recurrent": "recurrent",
     "router_weights": "router_weights",
+    "ple_conv": "ple_conv",
 }
+# Step-wide arrays recorded once, without a layer prefix.
+STEP_ARRAYS = ("query_start_loc", "num_tokens_per_request")
 DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0")
 
 
@@ -198,11 +209,9 @@ def _align_router_weights(reference_ids, capture_ids, capture_weights):
     return aligned
 
 
-def _compare_request(layer, arrays, group, request, step_name):
+def _initial_state(arrays, group, request, history):
     token_indices = _token_indices(arrays, group, request)
-    tokens = arrays["input_streams"][token_indices]
     positions = _text_positions(arrays)
-    history = layer.config.conv_kernel_size - 1
     initial_slot = 0
     if group == "spec":
         initial_slot = int(arrays["accepted_counts"][request]) - 1
@@ -215,20 +224,15 @@ def _compare_request(layer, arrays, group, request, step_name):
     else:
         before_conv = arrays["non_spec_gdn_conv_before"][request, :, :history]
         before_recurrent = arrays["non_spec_gdn_recurrent_before"][request]
-    initial_state_mask = arrays.get(
-        "has_initial_state", arrays.get("prefill_has_initial_state")
-    )
-    if group == "non_spec" and initial_state_mask is not None:
-        if not bool(initial_state_mask[request]):
-            before_conv = np.zeros_like(before_conv)
-            before_recurrent = np.zeros_like(before_recurrent)
+    if group == "non_spec" and not _has_initial_state(arrays, request):
+        before_conv = np.zeros_like(before_conv)
+        before_recurrent = np.zeros_like(before_recurrent)
     pending_block = arrays["input_pending_block"]
     pending_injection = arrays["input_pending_injection"]
-    position = int(positions[token_indices[0]]) - 1
     state = RequestState(
         conv_history=before_conv,
         recurrent=before_recurrent,
-        position=position,
+        position=int(positions[token_indices[0]]) - 1,
         pending_block=(
             pending_block[token_indices[0]] if pending_block.size else None
         ),
@@ -236,7 +240,28 @@ def _compare_request(layer, arrays, group, request, step_name):
             pending_injection[token_indices[0]] if pending_injection.size else None
         ),
     )
-    actual = _run_request(layer, tokens, state)
+    return token_indices, positions, state, initial_slot
+
+
+def _has_initial_state(arrays, request):
+    mask = arrays.get("has_initial_state", arrays.get("prefill_has_initial_state"))
+    return mask is None or bool(mask[request])
+
+
+def _compare_request(layer, arrays, group, request, step_name):
+    token_indices, positions, state, _ = _initial_state(
+        arrays, group, request, layer.config.conv_kernel_size - 1
+    )
+    actual = _run_request(layer, arrays["input_streams"][token_indices], state)
+    return _output_checks(
+        actual, arrays, group, request, token_indices, positions,
+        f"{step_name}.{group}.request_{request}",
+    )
+
+
+def _output_checks(actual, arrays, group, request, token_indices, positions, prefix):
+    history = actual.conv_states.shape[-1]
+    tokens = arrays["input_streams"][token_indices]
     reference_ids = actual.router_indices
     capture_ids = arrays["router_indices"][token_indices]
     capture_weights = _align_router_weights(
@@ -261,7 +286,6 @@ def _compare_request(layer, arrays, group, request, step_name):
     # (pending block; shared weights renormalized over a different set) are excluded.
     excluded = np.zeros(len(set_matches), bool)
     excluded[[index for index, cutoff in cutoffs.items() if cutoff is not None]] = True
-    prefix = f"{step_name}.{group}.request_{request}"
     checks = [
         _numerical_check(
             f"{prefix}.layer_output",
@@ -382,7 +406,131 @@ def capture_envelope(checks):
     return envelope
 
 
-def compare_capture(directory, layer):
+def layer_view(arrays, layer):
+    """One layer's arrays under layer-0 names, plus the step-wide arrays."""
+    if layer == 0:
+        return arrays
+    prefix = f"layer{layer:02d}_"
+    view = {name[len(prefix):]: value for name, value in arrays.items() if name.startswith(prefix)}
+    view.update({name: arrays[name] for name in STEP_ARRAYS if name in arrays})
+    return view
+
+
+def _ple_inputs(view, group, request, token_indices, initial_slot, ple):
+    """Token ids, n-gram context and committed short-conv history of one request
+    (ple_layer.py:394-429; spec history starts at the accepted offset, ops/ple.py:382-386)."""
+    ids = view["ple_input_ids"][token_indices].astype(np.int64)
+    query_start = view["ple_query_start_loc"]
+    row = int(np.searchsorted(query_start, token_indices[0], side="right") - 1)
+    context = view["ple_ngram_context"][row].astype(np.int64)
+    state_len = ple.config.state_len
+    if group == "spec":
+        before = view["ple_spec_conv_before"][request]
+        after = view["ple_spec_conv_after"][request]
+        history = before[:, initial_slot : initial_slot + state_len]
+        expected_after = np.stack(
+            [after[:, token : token + state_len] for token in range(len(token_indices))]
+        )
+    else:
+        before = view["ple_conv_before"][request]
+        history = before[:, :state_len]
+        if not _has_initial_state(view, request):
+            history = np.zeros_like(history)
+        expected_after = view["ple_conv_after"][request][:, :state_len]
+    return ids, context, history.astype(np.float32), expected_after
+
+
+def _ple_checks(actual, trace, view, group, token_indices, expected_after, prefix):
+    checks = [
+        {
+            "name": f"{prefix}.ple_ngram_ids",
+            "pass": bool(np.array_equal(trace["ngram_ids"], view["ple_ngram_ids"][token_indices])),
+            "mismatches": int(np.count_nonzero(trace["ngram_ids"] != view["ple_ngram_ids"][token_indices])),
+        }
+    ]
+    for name, captured in (
+        ("embeddings", "ple_embeddings"),
+        ("key", "ple_key"),
+        ("value", "ple_value"),
+        ("conv_input", "ple_conv_input"),
+        ("gated_output", "ple_gated_output"),
+        ("output_streams", "ple_output_streams"),
+    ):
+        checks.append(
+            _numerical_check(
+                f"{prefix}.ple_{name}", "layer_output", trace[name], view[captured][token_indices]
+            )
+        )
+    produced = actual.ple_conv_states if group == "spec" else actual.ple_conv_states[-1]
+    checks.append(_numerical_check(f"{prefix}.ple_conv", "gdn_conv", produced, expected_after))
+    return checks
+
+
+def compare_layer_request(decoder, view, group, request, step_name, label, streams=None, pending=None):
+    """One request through one decoder layer. Isolated when `streams` is None (vLLM's captured
+    layer input and per-token pending); chained otherwise. Returns (checks, ties, output)."""
+    history = decoder.layer.config.conv_kernel_size - 1
+    token_indices, positions, state, initial_slot = _initial_state(view, group, request, history)
+    if streams is None:
+        streams = view["input_streams"][token_indices]
+        if view["input_pending_block"].size:
+            pending = (
+                view["input_pending_block"][token_indices],
+                view["input_pending_injection"][token_indices],
+            )
+    state = RequestState(state.conv_history, state.recurrent, state.position)
+    ids = context = ple_history = expected_after = None
+    trace = {} if decoder.ple is not None else None
+    if decoder.ple is not None:
+        ids, context, ple_history, expected_after = _ple_inputs(
+            view, group, request, token_indices, initial_slot, decoder.ple
+        )
+    actual = _run_layer(decoder, streams, pending, state, ids, context, ple_history, trace)
+    prefix = f"{step_name}.{label}.{group}.request_{request}"
+    checks, ties = _output_checks(actual, view, group, request, token_indices, positions, prefix)
+    if decoder.ple is not None:
+        checks.extend(_ple_checks(actual, trace, view, group, token_indices, expected_after, prefix))
+    return checks, ties, actual
+
+
+def compare_range_step(decoders, arrays, step_name):
+    """Isolated and chained checks of layers > 0 for every request of one step."""
+    checks = []
+    views = {decoder.index: layer_view(arrays, decoder.index) for decoder in decoders}
+    first = views[decoders[0].index]
+    for group in _groups(first):
+        for request in range(first[f"{group}_gdn_conv_before"].shape[0]):
+            streams = pending = None
+            for position, decoder in enumerate(decoders):
+                view = views[decoder.index]
+                label = f"layer{decoder.index:02d}"
+                if position > 0:
+                    isolated, _, _ = compare_layer_request(decoder, view, group, request, step_name, label)
+                    checks.extend(isolated)
+                    label = "chained." + label
+                chained, _, output = compare_layer_request(
+                    decoder, view, group, request, step_name, label, streams, pending
+                )
+                if position > 0:
+                    checks.extend(chained)
+                streams = output.streams
+                pending = (output.pending_block, output.pending_injection)
+    return checks
+
+
+def layer_envelopes(checks, decoders):
+    """Per-layer capture envelopes: `isolated` and `chained` for layers > 0."""
+    result = {}
+    for decoder in decoders[1:]:
+        label = f"layer{decoder.index:02d}"
+        result[label] = {
+            "isolated": capture_envelope([c for c in checks if f".{label}." in c["name"] and ".chained." not in c["name"]]),
+            "chained": capture_envelope([c for c in checks if f".chained.{label}." in c["name"]]),
+        }
+    return result
+
+
+def compare_capture(directory, layer, decoders=None):
     directory = Path(directory)
     step_paths = sorted(directory.glob("*.npz"))
     if not step_paths:
@@ -409,6 +557,8 @@ def compare_capture(directory, layer):
                 )
                 step_checks.extend(request_checks)
                 step_ties.extend(request_ties)
+        if decoders and len(decoders) > 1:
+            step_checks.extend(compare_range_step(decoders, arrays, path.stem))
         passed = all(check["pass"] for check in step_checks)
         steps.append(
             {
@@ -433,7 +583,10 @@ def compare_capture(directory, layer):
             "router_ties": len(ties),
             **_router_summary(checks),
         },
-        "vllm_envelope": capture_envelope(checks),
+        "vllm_envelope": capture_envelope(
+            [check for check in checks if ".layer0" not in check["name"] and ".chained." not in check["name"]]
+        ),
+        "vllm_envelope_layers": layer_envelopes(checks, decoders or []),
         "rust": {
             "status": "NOT_RUN",
             "reason": "Run the runtime binary layer0-compare separately for Rust/NumPy agreement.",
@@ -446,10 +599,18 @@ def main(argv=None):
     parser.add_argument("capture_dir", type=Path)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--output", type=Path, help="also write the JSON report here")
+    parser.add_argument("--layers", default="0", help="layer range such as 0-2 (must start at 0)")
     args = parser.parse_args(argv)
     try:
-        layer = Layer0Reference.from_checkpoint(args.checkpoint)
-        report = compare_capture(args.capture_dir, layer)
+        first, _, last = args.layers.partition("-")
+        indices = list(range(int(first), int(last or first) + 1))
+        if not indices or indices[0] != 0:
+            raise ValueError("--layers must be a range starting at layer 0")
+        if indices == [0]:
+            report = compare_capture(args.capture_dir, Layer0Reference.from_checkpoint(args.checkpoint))
+        else:
+            decoders = [DecoderLayer.from_checkpoint(args.checkpoint, index) for index in indices]
+            report = compare_capture(args.capture_dir, decoders[0].layer, decoders)
     except (OSError, ValueError, KeyError) as exc:
         print(f"Capture comparison failed: {exc}", file=sys.stderr)
         return 2

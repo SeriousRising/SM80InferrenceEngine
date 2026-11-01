@@ -5,12 +5,14 @@ mod tests;
 
 pub use numeric::{decode_bf16, decode_e2m1, decode_fp8_e4m3};
 
-use crate::execution_package::{DType, Layout, PackageError, ValidatedPackage};
+use crate::execution_package::{DType, ExecutionShape, Layout, PackageError, ValidatedPackage};
+use crate::host_tensors::HostTensors;
+use crate::ple::PleHost;
 use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
-const PREFIX: &str = "layers.0.";
 const GROUP_SIZE: usize = 16;
 const RMS_NORM_EPS: f32 = 1e-6;
 
@@ -43,7 +45,7 @@ impl Layer0Config {
         2 * self.key_dim() + self.value_dim()
     }
 
-    fn from_package(package: &ValidatedPackage<'_>) -> Result<Self, ReferenceError> {
+    fn from_package(package: &ValidatedPackage<'_>, prefix: &str) -> Result<Self, ReferenceError> {
         let recurrent = package
             .manifest()
             .states
@@ -73,11 +75,15 @@ impl Layer0Config {
         let num_value_heads = recurrent_shape[1];
         let value_head_dim = recurrent_shape[2];
         let key_head_dim = recurrent_shape[3];
-        let qkvz_shape = tensor_shape(package, "linear_attn.in_proj_qkvz.weight")?;
-        let router_shape = tensor_shape(package, "mlp.gate.weight")?;
-        let up_shape = tensor_shape(package, "attn_hyper_connection.input_mix_weight_up.weight")?;
-        let w13_shape = tensor_shape(package, "mlp.experts.w13_weight")?;
-        let conv_shape = tensor_shape(package, "linear_attn.conv1d.weight")?;
+        let qkvz_shape = tensor_shape(package, prefix, "linear_attn.in_proj_qkvz.weight")?;
+        let router_shape = tensor_shape(package, prefix, "mlp.gate.weight")?;
+        let up_shape = tensor_shape(
+            package,
+            prefix,
+            "attn_hyper_connection.input_mix_weight_up.weight",
+        )?;
+        let w13_shape = tensor_shape(package, prefix, "mlp.experts.w13_weight")?;
+        let conv_shape = tensor_shape(package, prefix, "linear_attn.conv1d.weight")?;
         if qkvz_shape.len() != 2
             || router_shape.len() != 2
             || up_shape.len() != 2
@@ -182,6 +188,8 @@ pub struct RequestOutput {
     pub router_indices: Vec<i32>,
     pub router_weights: Vec<f32>,
     pub router_probabilities: Vec<f32>,
+    /// PLE layers only: post-token short-convolution history `[tokens, channels, window]`.
+    pub ple_conv_states: Vec<f32>,
 }
 
 impl RequestOutput {
@@ -280,82 +288,101 @@ pub struct Layer0Reference<'a> {
 
 impl<'a> Layer0Reference<'a> {
     pub fn from_package(package: ValidatedPackage<'a>) -> Result<Self, ReferenceError> {
-        let config = Layer0Config::from_package(&package)?;
+        Self::from_package_layer(&package, 0)
+    }
+
+    pub fn from_package_layer(
+        package: &ValidatedPackage<'a>,
+        layer: u32,
+    ) -> Result<Self, ReferenceError> {
+        let prefix = &format!("layers.{layer}.");
+        let config = Layer0Config::from_package(package, prefix)?;
         let c = &config;
-        let attn = load_hyper_connection(&package, "attn_hyper_connection", c)?;
-        let mlp = load_hyper_connection(&package, "mlp_hyper_connection", c)?;
+        let attn = load_hyper_connection(package, prefix, "attn_hyper_connection", c)?;
+        let mlp = load_hyper_connection(package, prefix, "mlp_hyper_connection", c)?;
         let qkvz = dense(
-            &package,
+            package,
+            prefix,
             "linear_attn.in_proj_qkvz.weight",
             DType::Bf16,
             Layout::RowMajor,
             &[c.conv_dim() + c.value_dim(), c.hidden_size],
         )?;
         let ba = dense(
-            &package,
+            package,
+            prefix,
             "linear_attn.in_proj_ba.weight",
             DType::Bf16,
             Layout::RowMajor,
             &[2 * c.num_value_heads, c.hidden_size],
         )?;
         let conv = dense(
-            &package,
+            package,
+            prefix,
             "linear_attn.conv1d.weight",
             DType::Bf16,
             Layout::GdnConvV1,
             &[c.conv_dim(), c.conv_kernel_size],
         )?;
         let dt_bias = dense(
-            &package,
+            package,
+            prefix,
             "linear_attn.dt_bias",
             DType::Bf16,
             Layout::RowMajor,
             &[c.num_value_heads],
         )?;
         let a_log = dense(
-            &package,
+            package,
+            prefix,
             "linear_attn.A_log",
             DType::F32,
             Layout::RowMajor,
             &[c.num_value_heads],
         )?;
         let gdn_norm = dense(
-            &package,
+            package,
+            prefix,
             "linear_attn.norm.weight",
             DType::Bf16,
             Layout::RowMajor,
             &[c.value_head_dim],
         )?;
         let out = dense(
-            &package,
+            package,
+            prefix,
             "linear_attn.out_proj.weight",
             DType::Bf16,
             Layout::RowMajor,
             &[c.hidden_size, c.value_dim()],
         )?;
         let router = dense(
-            &package,
+            package,
+            prefix,
             "mlp.gate.weight",
             DType::Bf16,
             Layout::RowMajor,
             &[c.num_experts, c.hidden_size],
         )?;
         let shared_expert_gate = dense(
-            &package,
+            package,
+            prefix,
             "mlp.shared_expert_gate.weight",
             DType::Bf16,
             Layout::RowMajor,
             &[1, c.hidden_size],
         )?;
         let shared_gate_up = dense(
-            &package,
+            package,
+            prefix,
             "mlp.shared_expert.gate_up_proj.weight",
             DType::Bf16,
             Layout::RowMajor,
             &[2 * c.intermediate_size, c.hidden_size],
         )?;
         let shared_down = dense(
-            &package,
+            package,
+            prefix,
             "mlp.shared_expert.down_proj.weight",
             DType::Bf16,
             Layout::RowMajor,
@@ -363,14 +390,16 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let experts = ExpertWeights {
             w13: raw(
-                &package,
+                package,
+                prefix,
                 "mlp.experts.w13_weight",
                 DType::U8,
                 Layout::ModeloptNvfp4WeightV1,
                 &[c.num_experts, 2 * c.intermediate_size, c.hidden_size / 2],
             )?,
             w13_scales: raw(
-                &package,
+                package,
+                prefix,
                 "mlp.experts.w13_weight_scale",
                 DType::Fp8E4m3,
                 Layout::ModeloptNvfp4BlockScaleV1,
@@ -381,21 +410,24 @@ impl<'a> Layer0Reference<'a> {
                 ],
             )?,
             w13_globals: raw(
-                &package,
+                package,
+                prefix,
                 "mlp.experts.w13_weight_scale_2",
                 DType::F32,
                 Layout::ModeloptNvfp4GlobalScaleV1,
                 &[c.num_experts, 2],
             )?,
             w2: raw(
-                &package,
+                package,
+                prefix,
                 "mlp.experts.w2_weight",
                 DType::U8,
                 Layout::ModeloptNvfp4WeightV1,
                 &[c.num_experts, c.hidden_size, c.intermediate_size / 2],
             )?,
             w2_scales: raw(
-                &package,
+                package,
+                prefix,
                 "mlp.experts.w2_weight_scale",
                 DType::Fp8E4m3,
                 Layout::ModeloptNvfp4BlockScaleV1,
@@ -406,7 +438,8 @@ impl<'a> Layer0Reference<'a> {
                 ],
             )?,
             w2_globals: raw(
-                &package,
+                package,
+                prefix,
                 "mlp.experts.w2_weight_scale_2",
                 DType::F32,
                 Layout::ModeloptNvfp4GlobalScaleV1,
@@ -493,6 +526,32 @@ impl<'a> Layer0Reference<'a> {
     }
 
     fn run_request(&self, input: &RequestInput, initial: &RequestState) -> RequestOutput {
+        let pending = initial
+            .pending_block
+            .as_ref()
+            .zip(initial.pending_injection.as_ref())
+            .map(|(block, injection)| (block.repeat(input.tokens), injection.repeat(input.tokens)));
+        let mut output = self.run_layer(
+            input,
+            pending
+                .as_ref()
+                .map(|(block, injection)| (block.as_slice(), injection.as_slice())),
+            initial,
+            None,
+        );
+        output.ple_conv_states.clear();
+        output
+    }
+
+    /// One request through this layer. `pending` is per token (block `[T,H]`, injection
+    /// `[T,HC]`); PLE, when given, runs on the materialized streams before the attention mix.
+    fn run_layer(
+        &self,
+        input: &RequestInput,
+        pending: Option<(&[f32], &[f32])>,
+        initial: &RequestState,
+        ple: Option<PleStep<'_>>,
+    ) -> RequestOutput {
         let c = &self.config;
         let token_size = c.hc_count * c.hidden_size;
         let conv_size = c.conv_dim() * (c.conv_kernel_size - 1);
@@ -507,21 +566,35 @@ impl<'a> Layer0Reference<'a> {
             router_indices: Vec::with_capacity(input.tokens * c.top_k),
             router_weights: Vec::with_capacity(input.tokens * c.top_k),
             router_probabilities: Vec::with_capacity(input.tokens * c.num_experts),
+            ple_conv_states: Vec::new(),
         };
-        let mut state = initial.clone();
+        let mut entry = Vec::with_capacity(input.tokens * token_size);
         for token in 0..input.tokens {
             let streams = &input.streams[token * token_size..(token + 1) * token_size];
-            let combined = combine(
+            entry.extend(combine(
                 streams,
-                state.pending_block.as_deref(),
-                state.pending_injection.as_deref(),
+                pending
+                    .map(|(block, _)| &block[token * c.hidden_size..(token + 1) * c.hidden_size]),
+                pending
+                    .map(|(_, injection)| &injection[token * c.hc_count..(token + 1) * c.hc_count]),
                 c.hc_count,
-            );
-            let (attn_input, attn_injection) = self.mix(&self.attn, &combined);
+            ));
+        }
+        if let Some(step) = ple {
+            let (streams, histories) =
+                step.ple
+                    .forward(&entry, step.tokens, step.context, step.history);
+            entry = streams;
+            output.ple_conv_states = histories;
+        }
+        let mut state = initial.clone();
+        for token in 0..input.tokens {
+            let combined = &entry[token * token_size..(token + 1) * token_size];
+            let (attn_input, attn_injection) = self.mix(&self.attn, combined);
             let (attn_output, conv_history, recurrent) =
                 self.gdn(&attn_input, &state.conv_history, &state.recurrent);
             let combined = combine(
-                &combined,
+                combined,
                 Some(&attn_output),
                 Some(&attn_injection),
                 c.hc_count,
@@ -765,14 +838,348 @@ impl<'a> Layer0Reference<'a> {
     }
 }
 
+struct PleStep<'r> {
+    ple: &'r PleReference,
+    tokens: &'r [i64],
+    context: &'r [i64],
+    history: &'r [f32],
+}
+
+/// PLE for one layer, in f32 like the rest of the reference. Sources (recovered vLLM,
+/// `vllm/models/qwen4_exp/nvidia/`): `ple_layer.py:394-429` (forward), `ops/ple.py:185-240`
+/// (gate) and `:319-486` (dilated short convolution), `model.py:313-331` (placement).
+pub struct PleReference {
+    host: PleHost,
+    hidden_size: usize,
+    hc_count: usize,
+    kernel_size: usize,
+    epsilon: f32,
+    kv: Vec<f32>,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    conv: Vec<f32>,
+}
+
+impl PleReference {
+    fn from_package(
+        package: &ValidatedPackage<'_>,
+        host: Arc<HostTensors>,
+        layer: u32,
+        config: &Layer0Config,
+    ) -> Result<Option<Self>, ReferenceError> {
+        let Some(host) = PleHost::from_package(package, host, layer).map_err(ReferenceError)?
+        else {
+            return Ok(None);
+        };
+        let prefix = &format!("layers.{layer}.ple.");
+        let width = config.hc_count * config.hidden_size;
+        let embed = host.hash.heads() * host.row_bytes();
+        let conv_shape = tensor_shape(package, prefix, "conv1d.weight")?;
+        if conv_shape.len() != 2 || conv_shape[0] != width {
+            return Err(ReferenceError("invalid PLE convolution shape".to_owned()));
+        }
+        let norm = |name: &str| {
+            dense(
+                package,
+                prefix,
+                name,
+                DType::Bf16,
+                Layout::RowMajor,
+                &[width],
+            )
+        };
+        Ok(Some(Self {
+            hidden_size: config.hidden_size,
+            hc_count: config.hc_count,
+            kernel_size: conv_shape[1],
+            epsilon: config.rms_norm_eps,
+            kv: dense(
+                package,
+                prefix,
+                "kv_proj.weight",
+                DType::Bf16,
+                Layout::RowMajor,
+                &[width + config.hidden_size, embed],
+            )?,
+            norm_key: norm("norm_key.weight")?,
+            norm_query: norm("norm_query.weight")?,
+            norm_conv: norm("norm_conv.weight")?,
+            conv: dense(
+                package,
+                prefix,
+                "conv1d.weight",
+                DType::Bf16,
+                Layout::RowMajor,
+                &conv_shape,
+            )?,
+            host,
+        }))
+    }
+
+    /// History window length: `(kernel - 1) * dilation`, with dilation = n-gram size.
+    pub fn state_len(&self) -> usize {
+        (self.kernel_size - 1) * (self.host.hash.context_len() + 1)
+    }
+
+    /// One request's PLE output `[T, HC*H]` and post-token histories `[T, HC*H, state_len]`.
+    fn forward(
+        &self,
+        hidden: &[f32],
+        tokens: &[i64],
+        context: &[i64],
+        history: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (h, width) = (self.hidden_size, self.hc_count * self.hidden_size);
+        let dilation = self.host.hash.context_len() + 1;
+        let state_len = self.state_len();
+        let embeddings = self
+            .host
+            .embeddings(tokens, context)
+            .expect("validated PLE table covers every hashed row");
+        let embed = embeddings.len() / tokens.len();
+        let mut gated = vec![0.0; hidden.len()];
+        let mut conv_input = vec![0.0; hidden.len()];
+        for token in 0..tokens.len() {
+            let kv = linear(
+                &embeddings[token * embed..(token + 1) * embed],
+                &self.kv,
+                width + h,
+                embed,
+            );
+            let value = &kv[width..];
+            for stream in 0..self.hc_count {
+                let range = token * width + stream * h..token * width + (stream + 1) * h;
+                let group = stream * h..(stream + 1) * h;
+                let mut key = vec![0.0; h];
+                let mut query = vec![0.0; h];
+                rms_norm(
+                    &kv[group.clone()],
+                    &self.norm_key[group.clone()],
+                    self.epsilon,
+                    true,
+                    &mut key,
+                );
+                rms_norm(
+                    &hidden[range.clone()],
+                    &self.norm_query[group.clone()],
+                    self.epsilon,
+                    true,
+                    &mut query,
+                );
+                let d = dot(&key, &query) / (h as f32).sqrt();
+                let gate = sigmoid(d.signum() * (d.abs().max(1e-6)).sqrt() * f32::from(d != 0.0));
+                let scaled: Vec<f32> = value.iter().map(|value| gate * value).collect();
+                rms_norm(
+                    &scaled,
+                    &self.norm_conv[group],
+                    self.epsilon,
+                    true,
+                    &mut conv_input[range.clone()],
+                );
+                gated[range].copy_from_slice(&scaled);
+            }
+        }
+        let mut output = vec![0.0; hidden.len()];
+        let mut histories = vec![0.0; tokens.len() * width * state_len];
+        // The virtual sequence is [history ; this step's convolution inputs].
+        let tap = |channel: usize, index: usize| {
+            if index < state_len {
+                history[channel * state_len + index]
+            } else {
+                conv_input[(index - state_len) * width + channel]
+            }
+        };
+        for token in 0..tokens.len() {
+            for channel in 0..width {
+                let mut sum = 0.0;
+                for k in 0..self.kernel_size {
+                    sum += self.conv[channel * self.kernel_size + k]
+                        * tap(channel, token + dilation * k);
+                }
+                let index = token * width + channel;
+                output[index] = hidden[index] + gated[index] + silu(sum);
+                for window in 0..state_len {
+                    histories[(token * width + channel) * state_len + window] =
+                        tap(channel, token + 1 + window);
+                }
+            }
+        }
+        (output, histories)
+    }
+}
+
+/// One decoder layer of a range.
+pub struct RangeLayer<'a> {
+    pub index: u32,
+    pub model: Layer0Reference<'a>,
+    pub ple: Option<PleReference>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeInput {
+    pub input: RequestInput,
+    pub token_ids: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeState {
+    /// One state per layer; only the first layer's pending block/injection are used.
+    pub layers: Vec<RequestState>,
+    pub ngram_context: Vec<i64>,
+    /// `[HC*H, state_len]` dim-major; empty when the range has no PLE layer.
+    pub ple_history: Vec<f32>,
+}
+
+/// Contiguous GDN layers run token-parallel: each layer consumes the previous layer's per-token
+/// streams and pending block/injection (`model.py:535-543`).
+pub struct RangeReference<'a> {
+    pub layers: Vec<RangeLayer<'a>>,
+}
+
+impl<'a> RangeReference<'a> {
+    pub fn from_package(
+        package: &ValidatedPackage<'a>,
+        host: Option<Arc<HostTensors>>,
+    ) -> Result<Self, ReferenceError> {
+        let ExecutionShape::GdnDecode(shape) = package.manifest().shape;
+        Self::for_layers(package, host, &shape.layers().collect::<Vec<_>>())
+    }
+
+    /// A contiguous subset of the package's layers.
+    pub fn for_layers(
+        package: &ValidatedPackage<'a>,
+        host: Option<Arc<HostTensors>>,
+        indices: &[u32],
+    ) -> Result<Self, ReferenceError> {
+        let mut layers = Vec::new();
+        for &index in indices {
+            let model = Layer0Reference::from_package_layer(package, index)?;
+            let ple = match &host {
+                Some(host) => {
+                    PleReference::from_package(package, host.clone(), index, model.config())?
+                }
+                None if package
+                    .tensor(&format!("layers.{index}.ple.kv_proj.weight"))
+                    .is_some() =>
+                {
+                    return Err(ReferenceError(format!(
+                        "layer {index} has PLE but no host table was supplied"
+                    )));
+                }
+                None => None,
+            };
+            layers.push(RangeLayer { index, model, ple });
+        }
+        Ok(Self { layers })
+    }
+
+    pub fn ple(&self) -> Option<&PleReference> {
+        self.layers.iter().find_map(|layer| layer.ple.as_ref())
+    }
+
+    /// Outputs indexed `[layer][request]`.
+    pub fn run_decode_step(
+        &self,
+        inputs: &[RangeInput],
+        states: &[RangeState],
+    ) -> Result<Vec<Vec<RequestOutput>>, ReferenceError> {
+        if inputs.is_empty() || inputs.len() > 16 || inputs.len() != states.len() {
+            return Err(ReferenceError(
+                "decode batch must contain 1..=16 matching requests".to_owned(),
+            ));
+        }
+        for (input, state) in inputs.iter().zip(states) {
+            if state.layers.len() != self.layers.len()
+                || input.token_ids.len() != input.input.tokens
+            {
+                return Err(ReferenceError(
+                    "each request needs one state per layer and one token id per token".to_owned(),
+                ));
+            }
+            for (layer, layer_state) in self.layers.iter().zip(&state.layers) {
+                layer.model.validate_request(&input.input, layer_state)?;
+            }
+            if let Some(ple) = self.ple() {
+                let width = ple.hc_count * ple.hidden_size;
+                if state.ngram_context.len() != ple.host.hash.context_len()
+                    || state.ple_history.len() != width * ple.state_len()
+                {
+                    return Err(ReferenceError("invalid PLE request state".to_owned()));
+                }
+            }
+        }
+        let per_request: Vec<Vec<RequestOutput>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = inputs
+                .iter()
+                .zip(states)
+                .map(|(input, state)| scope.spawn(move || self.run_request(input, state)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("reference worker panicked"))
+                .collect()
+        });
+        Ok((0..self.layers.len())
+            .map(|layer| {
+                per_request
+                    .iter()
+                    .map(|outputs| outputs[layer].clone())
+                    .collect()
+            })
+            .collect())
+    }
+
+    fn run_request(&self, input: &RangeInput, state: &RangeState) -> Vec<RequestOutput> {
+        let first = &state.layers[0];
+        let mut pending = first
+            .pending_block
+            .as_ref()
+            .zip(first.pending_injection.as_ref())
+            .map(|(block, injection)| {
+                (
+                    block.repeat(input.input.tokens),
+                    injection.repeat(input.input.tokens),
+                )
+            });
+        let mut streams = input.input.clone();
+        let mut outputs = Vec::with_capacity(self.layers.len());
+        for (layer, layer_state) in self.layers.iter().zip(&state.layers) {
+            let step = layer.ple.as_ref().map(|ple| PleStep {
+                ple,
+                tokens: &input.token_ids,
+                context: &state.ngram_context,
+                history: &state.ple_history,
+            });
+            let output = layer.model.run_layer(
+                &streams,
+                pending
+                    .as_ref()
+                    .map(|(block, injection)| (block.as_slice(), injection.as_slice())),
+                layer_state,
+                step,
+            );
+            streams.streams.clone_from(&output.streams);
+            pending = Some((
+                output.pending_block.clone(),
+                output.pending_injection.clone(),
+            ));
+            outputs.push(output);
+        }
+        outputs
+    }
+}
+
 fn load_hyper_connection(
     package: &ValidatedPackage<'_>,
+    prefix: &str,
     role: &str,
     config: &Layer0Config,
 ) -> Result<HyperConnection, ReferenceError> {
     let flat = config.hc_count * config.hidden_size;
     let norm = dense(
         package,
+        prefix,
         &format!("{role}.hc_norm.weight"),
         DType::Bf16,
         Layout::RowMajor,
@@ -780,18 +1187,20 @@ fn load_hyper_connection(
     )?;
     let up = dense(
         package,
+        prefix,
         &format!("{role}.input_mix_weight_up.weight"),
         DType::Bf16,
         Layout::RowMajor,
         &[flat, config.hc_lowrank],
     )?;
     let fused_name = format!("{role}.input_mix_weight_down_block_inject.weight");
-    let shape = tensor_shape(package, &fused_name)?;
+    let shape = tensor_shape(package, prefix, &fused_name)?;
     if shape.len() != 2 || shape[1] != flat || shape[0] < config.hc_lowrank + config.hc_count {
         return Err(ReferenceError(format!("invalid fused HC shape for {role}")));
     }
     let fused = dense(
         package,
+        prefix,
         &fused_name,
         DType::Bf16,
         Layout::HcDownInjectV1,
@@ -809,13 +1218,10 @@ fn load_hyper_connection(
 
 fn tensor_shape(
     package: &ValidatedPackage<'_>,
+    prefix: &str,
     suffix: &str,
 ) -> Result<Vec<usize>, ReferenceError> {
-    let name = if suffix.starts_with(PREFIX) {
-        suffix.to_owned()
-    } else {
-        format!("{PREFIX}{suffix}")
-    };
+    let name = format!("{prefix}{suffix}");
     package
         .tensor(&name)
         .map(|(descriptor, _)| dimensions(&descriptor.shape))
@@ -824,12 +1230,13 @@ fn tensor_shape(
 
 fn raw<'a>(
     package: &ValidatedPackage<'a>,
+    prefix: &str,
     suffix: &str,
     dtype: DType,
     layout: Layout,
     shape: &[usize],
 ) -> Result<&'a [u8], ReferenceError> {
-    let name = format!("{PREFIX}{suffix}");
+    let name = format!("{prefix}{suffix}");
     let (descriptor, bytes) = package
         .tensor(&name)
         .ok_or_else(|| ReferenceError(format!("missing tensor {name}")))?;
@@ -846,12 +1253,13 @@ fn raw<'a>(
 
 fn dense(
     package: &ValidatedPackage<'_>,
+    prefix: &str,
     suffix: &str,
     dtype: DType,
     layout: Layout,
     shape: &[usize],
 ) -> Result<Vec<f32>, ReferenceError> {
-    let bytes = raw(package, suffix, dtype, layout, shape)?;
+    let bytes = raw(package, prefix, suffix, dtype, layout, shape)?;
     match dtype {
         DType::Bf16 => Ok(bytes
             .as_chunks::<2>()

@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Independent NumPy reference for Qwen4Exp decoder layer 0 decode."""
+"""Independent NumPy reference for Qwen4Exp GDN decoder-layer decode, layer 0 or a range with PLE.
+
+PLE follows the recovered vLLM sources (paths under vllm/models/qwen4_exp/nvidia/):
+model.py:313-331 (materialize pending HC, then add PLE before the attention mix),
+ple_layer.py:394-429 (lookup, dequantize, kv_proj, gate, short convolution),
+ngram_embedding.py:873-945 (n-gram ids, CPU path) and :406-417 (FP8 dequantization),
+ops/ple.py:185-240 (gate) and :319-486 (dilated short convolution and its state),
+model_state.py:95-121 (ngram_context: the two tokens before the step, EOS-filled).
+"""
 
 from __future__ import annotations
 
@@ -84,6 +92,13 @@ class RequestOutput:
         )
 
 
+@dataclass
+class LayerOutput(RequestOutput):
+    """One layer of a range step; PLE layers add the post-token short-convolution histories."""
+
+    ple_conv_states: np.ndarray | None = None
+
+
 @dataclass(frozen=True)
 class NVFP4Expert:
     w13_packed: np.ndarray
@@ -114,7 +129,7 @@ class SafeTensorFile:
         if len(data) != end - begin:
             raise ValueError(f"short read for {name} in {self.path}")
         dtype = meta["dtype"]
-        np_dtype = {"U8": np.uint8, "F32": "<f4", "BF16": "<u2", "F8_E4M3": np.uint8}[dtype]
+        np_dtype = {"U8": np.uint8, "F32": "<f4", "BF16": "<u2", "F8_E4M3": np.uint8, "I64": "<i8"}[dtype]
         array = np.frombuffer(data, dtype=np_dtype).reshape(meta["shape"])
         return array, dtype
 
@@ -127,13 +142,35 @@ class SafeTensorFile:
         raise ValueError(f"cannot read {name} with dtype {dtype} as float32")
 
 
+class CheckpointTensors:
+    """Checkpoint tensors located through model.safetensors.index.json."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        with (root / "model.safetensors.index.json").open() as f:
+            self.weight_map = json.load(f)["weight_map"]
+        self.files: dict[str, SafeTensorFile] = {}
+
+    def file(self, name: str) -> SafeTensorFile:
+        shard = self.weight_map[name]
+        if shard not in self.files:
+            self.files[shard] = SafeTensorFile(self.root / shard)
+        return self.files[shard]
+
+    def raw(self, name: str) -> tuple[np.ndarray, str]:
+        return self.file(name).raw(name)
+
+    def float32(self, name: str) -> np.ndarray:
+        return self.file(name).float32(name)
+
+
 class CheckpointExperts:
-    def __init__(self, root: Path, prefix: str, num_experts: int):
+    def __init__(self, root: Path, prefix: str, num_experts: int, layer: int = 0):
         self.root = root
         self.prefix = prefix
         self.num_experts = num_experts
         self.files = {
-            start: SafeTensorFile(root / f"layer-00000-experts-{start:04d}-{start + 127:04d}.safetensors")
+            start: SafeTensorFile(root / f"layer-{layer:05d}-experts-{start:04d}-{start + 127:04d}.safetensors")
             for start in range(0, num_experts, 128)
         }
 
@@ -226,6 +263,221 @@ def _rms_norm(x: np.ndarray, weight: np.ndarray, eps: float, gemma: bool) -> np.
     return np.asarray(normalized * weight, dtype=np.float32)
 
 
+@dataclass(frozen=True)
+class PLEConfig:
+    hidden_size: int
+    hc_count: int
+    embed_dim: int
+    ngram_size: int
+    heads_per_ngram: int
+    conv_kernel_size: int
+    eos_token_id: int
+    rms_norm_eps: float
+
+    @property
+    def width(self) -> int:
+        return self.hc_count * self.hidden_size
+
+    @property
+    def context_len(self) -> int:
+        return self.ngram_size - 1
+
+    @property
+    def heads(self) -> int:
+        return (self.ngram_size - 1) * self.heads_per_ngram
+
+    @property
+    def head_dim(self) -> int:
+        return self.embed_dim // self.heads
+
+    @property
+    def dilation(self) -> int:
+        # ple_layer.py:92 uses ngram_size as the short-convolution dilation.
+        return self.ngram_size
+
+    @property
+    def state_len(self) -> int:
+        return (self.conv_kernel_size - 1) * self.dilation
+
+
+class PLETable(Protocol):
+    def rows(self, ids: np.ndarray) -> np.ndarray: ...
+
+
+class CheckpointPLETable:
+    """Rows of the checkpoint-split FP8 table, read on demand (ngram_embedding.py:1003-1035)."""
+
+    def __init__(self, tensors: CheckpointTensors, prefix: str, parts: int, head_dim: int):
+        self.tensors = tensors
+        self.names = [f"{prefix}shard_{index}.weight" for index in range(parts)]
+        file = tensors.file(self.names[0])
+        self.shard_rows = file.header[self.names[0]]["shape"][0]
+        self.head_dim = head_dim
+
+    def rows(self, ids: np.ndarray) -> np.ndarray:
+        output = np.empty((*ids.shape, self.head_dim), dtype=np.uint8)
+        for index, row in np.ndenumerate(ids):
+            name = self.names[int(row) // self.shard_rows]
+            file = self.tensors.file(name)
+            begin = file.header[name]["data_offsets"][0] + (int(row) % self.shard_rows) * self.head_dim
+            file._file.seek(file.data_start + begin)
+            output[index] = np.frombuffer(file._file.read(self.head_dim), dtype=np.uint8)
+        return output
+
+
+class PLEReference:
+    def __init__(
+        self,
+        config: PLEConfig,
+        tensors: dict[str, np.ndarray],
+        multipliers: np.ndarray,
+        sizes: np.ndarray,
+        offsets: np.ndarray,
+        scale: float,
+        table: PLETable,
+    ):
+        self.config = config
+        self.tensors = tensors
+        self.multipliers = np.asarray(multipliers, dtype=np.int64)
+        self.sizes = np.asarray(sizes, dtype=np.int64)
+        self.offsets = np.asarray(offsets, dtype=np.int64)
+        self.scale = np.float32(scale)
+        self.table = table
+
+    @classmethod
+    def from_checkpoint(cls, root: str | Path, layer: int) -> "PLEReference":
+        root = Path(root)
+        with (root / "config.json").open() as f:
+            text = json.load(f)["text_config"]
+        config = PLEConfig(
+            hidden_size=text["hidden_size"],
+            hc_count=text["hc_count"],
+            embed_dim=text["ple_embed_dim"],
+            ngram_size=text["ngram_size"],
+            heads_per_ngram=text["heads_per_ngram"],
+            conv_kernel_size=text["ple_conv_kernel_size"],
+            eos_token_id=text["eos_token_id"],
+            rms_norm_eps=text["rms_norm_eps"],
+        )
+        source = CheckpointTensors(root)
+        prefix = f"model.language_model.layers.{layer}.ple."
+        tensors = {
+            "key": source.float32(prefix + "key_proj.weight"),
+            "value": source.float32(prefix + "value_proj.weight"),
+            "norm_key": source.float32(prefix + "norm_key.weight"),
+            "norm_query": source.float32(prefix + "norm_query.weight"),
+            "norm_conv": source.float32(prefix + "norm_conv.weight"),
+            "conv": source.float32(prefix + "conv1d.weight").reshape(config.width, config.conv_kernel_size),
+        }
+        embedding = prefix + "ple_embedding."
+        scale = source.float32(embedding + "ngram_embedding.weight_scale").reshape(-1)
+        table = CheckpointPLETable(
+            source, embedding + "ngram_embedding.", text["split_ngram_parts"], config.head_dim
+        )
+        return cls(
+            config,
+            tensors,
+            source.raw(embedding + "layer_multipliers")[0],
+            source.raw(embedding + "ngram_heads_vocab_sizes")[0],
+            source.raw(embedding + "ngram_heads_offsets")[0],
+            float(scale[0]),
+            table,
+        )
+
+    def ngram_ids(self, tokens: np.ndarray, context: np.ndarray) -> np.ndarray:
+        """One request's n-gram ids [T, heads]: ngram_embedding.py:897-945 with one request."""
+        c = self.config
+        row = np.concatenate([np.asarray(context, np.int64), np.asarray(tokens, np.int64)])
+        positions = np.arange(row.size, dtype=np.int64)
+        eos_positions = np.where(row == c.eos_token_id, positions, -1)
+        previous_eos = np.concatenate([[-1], np.maximum.accumulate(eos_positions)[:-1]])
+        in_segment = positions - previous_eos - 1
+        shifted = [row]
+        for shift in range(1, c.ngram_size):
+            source = positions - shift
+            valid = (source >= 0) & (in_segment >= shift)
+            shifted.append(np.where(valid, row[np.maximum(source, 0)], c.eos_token_id))
+        blocks = []
+        with np.errstate(over="ignore"):
+            for ngram in range(2, c.ngram_size + 1):
+                start = (ngram - 2) * c.heads_per_ngram
+                mixed = shifted[0] * self.multipliers[0]
+                for index in range(1, ngram):
+                    mixed = np.bitwise_xor(mixed, shifted[index] * self.multipliers[index])
+                end = start + c.heads_per_ngram
+                ids = np.remainder(mixed[:, None], self.sizes[start:end]) + self.offsets[start:end]
+                blocks.append(ids[c.context_len :])
+        return np.concatenate(blocks, axis=1)
+
+    def forward(
+        self,
+        hidden: np.ndarray,
+        tokens: np.ndarray,
+        context: np.ndarray,
+        history: np.ndarray,
+        trace: dict | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """One request's PLE output [T, HC*H] and post-token short-convolution histories.
+        `trace`, when given, receives the intermediates vLLM's capture records."""
+        c = self.config
+        hidden = np.asarray(hidden, dtype=np.float32).reshape(-1, c.width)
+        ids = self.ngram_ids(tokens, context)
+        embeddings = (_FP8_E4M3[self.table.rows(ids)] * self.scale).reshape(len(ids), c.embed_dim)
+        # Per-token products keep results independent of the step's token count.
+        key = np.stack([_linear(row, self.tensors["key"]) for row in embeddings]).reshape(-1, c.hc_count, c.hidden_size)
+        value = np.stack([_linear(row, self.tensors["value"]) for row in embeddings])
+        query = hidden.reshape(-1, c.hc_count, c.hidden_size)
+        group = (-1, c.hc_count, c.hidden_size)
+        key_n = _rms_norm(key, self.tensors["norm_key"].reshape(group[1:]), c.rms_norm_eps, True)
+        query_n = _rms_norm(query, self.tensors["norm_query"].reshape(group[1:]), c.rms_norm_eps, True)
+        d = np.sum(key_n * query_n, axis=-1, dtype=np.float32) / np.float32(np.sqrt(c.hidden_size))
+        gate = _sigmoid(np.sign(d) * np.sqrt(np.maximum(np.abs(d), np.float32(1e-6))))
+        gated = gate[:, :, None] * value[:, None, :]
+        conv_input = _rms_norm(gated, self.tensors["norm_conv"].reshape(group[1:]), c.rms_norm_eps, True)
+        gated = gated.reshape(-1, c.width)
+        if trace is not None:
+            trace.update(
+                ngram_ids=ids,
+                embeddings=embeddings,
+                key=key.reshape(-1, c.width),
+                value=value,
+                conv_input=conv_input.reshape(-1, c.width),
+                gated_output=gated,
+            )
+        sequence = np.concatenate([history, conv_input.reshape(-1, c.width).T], axis=1)
+        output = np.empty_like(hidden)
+        histories = np.empty((len(hidden), c.width, c.state_len), dtype=np.float32)
+        for token in range(len(hidden)):
+            taps = sequence[:, token : token + c.state_len + 1 : c.dilation]
+            conv = np.sum(taps * self.tensors["conv"], axis=1, dtype=np.float32)
+            output[token] = hidden[token] + gated[token] + _silu(conv)
+            histories[token] = sequence[:, token + 1 : token + 1 + c.state_len]
+        return output, histories
+
+
+@dataclass
+class RangeRequestState:
+    layers: list[RequestState]
+    ngram_context: np.ndarray
+    ple_history: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class DecoderLayer:
+    index: int
+    layer: "Layer0Reference"
+    ple: PLEReference | None = None
+
+    @classmethod
+    def from_checkpoint(cls, root: str | Path, index: int) -> "DecoderLayer":
+        with (Path(root) / "config.json").open() as f:
+            text = json.load(f)["text_config"]
+        if text["layer_types"][index] != "linear_attention":
+            raise ValueError(f"layer {index} is not a GDN layer")
+        ple = PLEReference.from_checkpoint(root, index) if index + 1 in text["ple_layer_ids"] else None
+        return cls(index, Layer0Reference.from_checkpoint(root, index), ple)
+
+
 class Layer0Reference:
     def __init__(self, config: Layer0Config, tensors: dict[str, np.ndarray], experts: ExpertProvider):
         self.config = config
@@ -233,7 +485,7 @@ class Layer0Reference:
         self.experts = experts
 
     @classmethod
-    def from_checkpoint(cls, root: str | Path) -> "Layer0Reference":
+    def from_checkpoint(cls, root: str | Path, layer: int = 0) -> "Layer0Reference":
         root = Path(root)
         with (root / "config.json").open() as f:
             model_config = json.load(f)["text_config"]
@@ -252,8 +504,8 @@ class Layer0Reference:
             rms_norm_eps=model_config["rms_norm_eps"],
             output_gate_type=model_config["output_gate_type"],
         )
-        source = SafeTensorFile(root / "model-bf16-00001.safetensors")
-        prefix = "model.language_model.layers.0."
+        source = CheckpointTensors(root)
+        prefix = f"model.language_model.layers.{layer}."
         tensors: dict[str, np.ndarray] = {}
         for role in ("attn", "mlp"):
             hc = f"{prefix}{role}_hyper_connection."
@@ -284,7 +536,7 @@ class Layer0Reference:
             "shared_expert_gate": "shared_expert_gate.weight",
         }.items():
             tensors[short] = source.float32(mlp + checkpoint_name)
-        return cls(config, tensors, CheckpointExperts(root, mlp + "experts.", config.num_experts))
+        return cls(config, tensors, CheckpointExperts(root, mlp + "experts.", config.num_experts, layer))
 
     def _combine(
         self, streams: np.ndarray, block: np.ndarray | None, injection: np.ndarray | None
@@ -366,7 +618,12 @@ class Layer0Reference:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         c = self.config
         streams = np.asarray(streams, dtype=np.float32).reshape(c.hc_count, c.hidden_size)
-        combined = self._combine(streams, state.pending_block, state.pending_injection)
+        return self.token_combined(self._combine(streams, state.pending_block, state.pending_injection), state)
+
+    def token_combined(
+        self, combined: np.ndarray, state: RequestState
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The layer after its entry combine (and PLE, when present) produced `combined`."""
         attn_input, attn_injection = self._mix("attn", combined)
         attn_output, conv_history, recurrent = self._gdn(attn_input, state.conv_history, state.recurrent.copy())
         combined = self._combine(combined, attn_output, attn_injection)
@@ -426,8 +683,117 @@ def run_decode_step(
     return outputs
 
 
+def _run_layer(
+    decoder: DecoderLayer,
+    streams: np.ndarray,
+    pending: tuple[np.ndarray, np.ndarray] | None,
+    state: RequestState,
+    tokens: np.ndarray,
+    context: np.ndarray,
+    ple_history: np.ndarray | None,
+    trace: dict | None = None,
+) -> LayerOutput:
+    """One request through one layer; `pending` holds per-token block [T,H] and injection [T,HC]."""
+    layer = decoder.layer
+    c = layer.config
+    streams = np.asarray(streams, dtype=np.float32).reshape(-1, c.hc_count, c.hidden_size)
+    combined = np.stack([
+        layer._combine(token, *((pending[0][index], pending[1][index]) if pending else (None, None)))
+        for index, token in enumerate(streams)
+    ])
+    ple_states = None
+    if decoder.ple is not None:
+        combined, ple_states = decoder.ple.forward(combined, tokens, context, ple_history, trace)
+        if trace is not None:
+            trace["output_streams"] = combined.reshape(-1, c.hc_count, c.hidden_size)
+        combined = combined.reshape(-1, c.hc_count, c.hidden_size)
+    results = []
+    current = state
+    for token in combined:
+        result = layer.token_combined(token, current)
+        results.append(result)
+        current = RequestState(result[3], result[4], current.position + 1)
+    return LayerOutput(
+        streams=np.stack([item[0] for item in results]),
+        pending_block=np.stack([item[1] for item in results]),
+        pending_injection=np.stack([item[2] for item in results]),
+        conv_states=np.stack([item[3] for item in results]),
+        recurrent_states=np.stack([item[4] for item in results]),
+        positions=np.arange(state.position + 1, state.position + len(results) + 1, dtype=np.int64),
+        router_indices=np.stack([item[5] for item in results]),
+        router_weights=np.stack([item[6] for item in results]),
+        router_logits=np.stack([item[7] for item in results]),
+        ple_conv_states=ple_states,
+    )
+
+
+def run_decode_step_range(
+    layers: Sequence[DecoderLayer],
+    input_streams: Sequence[np.ndarray],
+    token_ids: Sequence[np.ndarray],
+    states: Sequence[RangeRequestState],
+) -> list[list[LayerOutput]]:
+    """Outputs indexed [layer][request]. Each layer consumes the previous layer's per-token
+    streams and pending block/injection, token-parallel within the step (model.py:535-543)."""
+    if not 1 <= len(input_streams) <= 16 or not len(input_streams) == len(states) == len(token_ids):
+        raise ValueError("decode batch must contain 1..16 requests and matching states/tokens")
+    outputs: list[list[LayerOutput]] = []
+    for request, (streams, tokens, state) in enumerate(zip(input_streams, token_ids, states, strict=True)):
+        if len(state.layers) != len(layers) or len(tokens) != len(streams) or not 1 <= len(tokens) <= 5:
+            raise ValueError("each request needs one state per layer and one token id per token")
+        pending = None
+        first = state.layers[0]
+        if first.pending_block is not None:
+            pending = (np.repeat(first.pending_block[None], len(tokens), 0),
+                       np.repeat(first.pending_injection[None], len(tokens), 0))
+        for position, decoder in enumerate(layers):
+            output = _run_layer(
+                decoder, streams, pending, state.layers[position], tokens, state.ngram_context, state.ple_history
+            )
+            if request == 0:
+                outputs.append([])
+            outputs[position].append(output)
+            streams, pending = output.streams, (output.pending_block, output.pending_injection)
+    return outputs
+
+
+def commit_range_state(
+    layers: Sequence[DecoderLayer],
+    outputs: Sequence[LayerOutput],
+    tokens: np.ndarray,
+    state: RangeRequestState,
+    accepted_speculative: int,
+) -> RangeRequestState:
+    """The state after accepting tokens 0..=accepted_speculative of one request."""
+    ple_history = state.ple_history
+    for decoder, output in zip(layers, outputs, strict=True):
+        if decoder.ple is not None:
+            ple_history = output.ple_conv_states[accepted_speculative].copy()
+    context = np.concatenate([state.ngram_context, np.asarray(tokens[: accepted_speculative + 1], np.int64)])
+    return RangeRequestState(
+        layers=[
+            RequestState(
+                output.conv_states[accepted_speculative].copy(),
+                output.recurrent_states[accepted_speculative].copy(),
+                int(output.positions[accepted_speculative]),
+            )
+            for output in outputs
+        ],
+        ngram_context=context[-len(state.ngram_context) :],
+        ple_history=ple_history,
+    )
+
+
 def _checksum(array: np.ndarray) -> str:
     return hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
+
+
+def parse_layers(text: str) -> list[int]:
+    first, _, last = text.partition("-")
+    layers = list(range(int(first), int(last or first) + 1))
+    if not layers:
+        raise ValueError("layer range must ascend")
+    return layers
 
 
 def main() -> None:
@@ -438,45 +804,80 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--speculative", type=int, default=0, choices=range(5))
+    parser.add_argument(
+        "--layers",
+        default="0",
+        help="layer or inclusive range such as 0-2; ranges write request_R_layer_L_* arrays",
+    )
     args = parser.parse_args()
     if not 1 <= args.batch <= 16:
         parser.error("--batch must be in 1..16")
+    layer_indices = parse_layers(args.layers)
     started = time.perf_counter()
-    layer = Layer0Reference.from_checkpoint(args.checkpoint)
+    layers = [DecoderLayer.from_checkpoint(args.checkpoint, index) for index in layer_indices]
+    config = layers[0].layer.config
     loaded = time.perf_counter()
     rng = np.random.default_rng(args.seed)
     token_count = args.speculative + 1
     inputs = [
-        rng.standard_normal((token_count, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32)
+        rng.standard_normal((token_count, config.hc_count, config.hidden_size), dtype=np.float32)
         for _ in range(args.batch)
     ]
-    states = [
-        RequestState(
-            conv_history=np.zeros((layer.config.conv_dim, layer.config.conv_kernel_size - 1), dtype=np.float32),
-            recurrent=np.zeros((layer.config.num_value_heads, layer.config.value_head_dim, layer.config.key_head_dim), dtype=np.float32),
+    with (args.checkpoint / "config.json").open() as f:
+        text = json.load(f)["text_config"]
+    # Synthetic ids include EOS so the n-gram boundary rule is exercised.
+    def token_ids(count: int) -> np.ndarray:
+        ids = rng.integers(0, text["vocab_size"], count)
+        return np.where(rng.random(count) < 0.1, text["eos_token_id"], ids).astype(np.int64)
+
+    token_lists = [token_ids(token_count) for _ in range(args.batch)]
+    contexts = [token_ids(text["ngram_size"] - 1) for _ in range(args.batch)]
+
+    def zero_state() -> RequestState:
+        return RequestState(
+            conv_history=np.zeros((config.conv_dim, config.conv_kernel_size - 1), dtype=np.float32),
+            recurrent=np.zeros((config.num_value_heads, config.value_head_dim, config.key_head_dim), dtype=np.float32),
             position=0,
         )
-        for _ in range(args.batch)
+
+    ple = next((decoder.ple for decoder in layers if decoder.ple is not None), None)
+    states = [
+        RangeRequestState(
+            [zero_state() for _ in layers],
+            context,
+            None if ple is None else np.zeros((ple.config.width, ple.config.state_len), dtype=np.float32),
+        )
+        for context in contexts
     ]
-    outputs = run_decode_step(layer, inputs, states)
+    outputs = run_decode_step_range(layers, inputs, token_lists, states)
     forward_finished = time.perf_counter()
+    single = layer_indices == [0]
     arrays: dict[str, np.ndarray] = {}
+    input_arrays: dict[str, np.ndarray] = {}
     for request, input_streams in enumerate(inputs):
         arrays[f"request_{request}_input_streams"] = input_streams
-    for request, output in enumerate(outputs):
-        for name, value in vars(output).items():
-            arrays[f"request_{request}_{name}"] = value
+        input_arrays[f"request_{request}_streams"] = input_streams
+        if not single:
+            for target in (arrays, input_arrays):
+                target[f"request_{request}_token_ids"] = token_lists[request]
+                target[f"request_{request}_ngram_context"] = contexts[request]
+    for index, layer_outputs in zip(layer_indices, outputs, strict=True):
+        for request, output in enumerate(layer_outputs):
+            prefix = f"request_{request}_" if single else f"request_{request}_layer_{index}_"
+            for name, value in vars(output).items():
+                if value is not None:
+                    arrays[prefix + name] = value
     input_output = args.input_output or args.output.with_name(args.output.stem + ".inputs.npz")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     input_output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.output, **arrays)
-    input_arrays = {f"request_{request}_streams": value for request, value in enumerate(inputs)}
     np.savez_compressed(input_output, **input_arrays)
     report = {
         "output": str(args.output),
         "input": str(input_output),
         "seed": args.seed,
         "batch": args.batch,
+        "layers": layer_indices,
         "tokens_per_request": token_count,
         "load_seconds": loaded - started,
         "forward_seconds": forward_finished - loaded,

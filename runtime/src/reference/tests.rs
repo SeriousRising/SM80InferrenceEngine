@@ -1,5 +1,11 @@
-use super::{Layer0Config, Layer0Reference, RequestInput, RequestOutput, RequestState};
+use super::{
+    Layer0Config, Layer0Reference, RangeInput, RangeReference, RangeState, RequestInput,
+    RequestOutput, RequestState,
+};
 use crate::execution_package::{ExecutionPackage, sha256};
+use crate::host_tensors::HostTensors;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 struct Tensor {
     name: String,
@@ -30,6 +36,23 @@ impl Tensor {
 }
 
 fn tiny_package() -> Vec<u8> {
+    tiny_range_package(0, false)
+}
+
+const TABLE_ROWS: usize = 60;
+const TABLE_ROW_BYTES: usize = 2;
+const TABLE_FILE: &str = "table.bin";
+
+/// FP8 table bytes for the tiny PLE layer, avoiding the NaN encodings 0x7f/0xff.
+fn table_bytes() -> Vec<u8> {
+    (0..TABLE_ROWS * TABLE_ROW_BYTES)
+        .map(|index| (index * 29 % 0x7e) as u8)
+        .collect()
+}
+
+/// Layers 0..=last; layer L > 0 reuses layer 0's tensors with bytes rotated so layers differ.
+/// With `ple`, layer 1 gets PLE weights and a two-shard host table in TABLE_FILE.
+fn tiny_range_package(last: u32, ple: bool) -> Vec<u8> {
     const H: usize = 16;
     const HC: usize = 4;
     const LOWRANK: usize = 3;
@@ -177,6 +200,115 @@ fn tiny_package() -> Vec<u8> {
         "modelopt-nvfp4-global-scale-v1",
         encode_f32(&[0.25; EXPERTS]),
     ));
+    let layer0 = tensors.len();
+    for layer in 1..=last as usize {
+        for index in 0..layer0 {
+            let source = &tensors[index];
+            let width = match source.dtype {
+                "bf16" => 2,
+                "f32" => 4,
+                _ => 1,
+            };
+            let mut data = source.data.clone();
+            let rotation = (layer * width) % data.len().max(1);
+            data.rotate_left(rotation - rotation % width);
+            tensors.push(Tensor {
+                name: source
+                    .name
+                    .replacen("layers.0.", &format!("layers.{layer}."), 1),
+                dtype: source.dtype,
+                shape: source.shape.clone(),
+                layout: source.layout,
+                data,
+                offset: 0,
+            });
+        }
+    }
+    let mut host = Vec::new();
+    if ple {
+        const W: usize = HC * H;
+        const EMBED: usize = 4 * TABLE_ROW_BYTES;
+        let mut named = |name: &str, dtype: &'static str, shape: &[usize], data: Vec<u8>| {
+            tensors.push(Tensor {
+                name: format!("layers.1.ple.{name}"),
+                dtype,
+                shape: shape.to_vec(),
+                layout: "row-major",
+                data,
+                offset: 0,
+            });
+        };
+        named(
+            "kv_proj.weight",
+            "bf16",
+            &[W + H, EMBED],
+            encode_bf16(&generated((W + H) * EMBED, 0.3)),
+        );
+        for norm in ["norm_key", "norm_query", "norm_conv"] {
+            named(
+                &format!("{norm}.weight"),
+                "bf16",
+                &[W],
+                encode_bf16(&generated(W, 0.1)),
+            );
+        }
+        named(
+            "conv1d.weight",
+            "bf16",
+            &[W, 4],
+            encode_bf16(&generated(W * 4, 0.3)),
+        );
+        let i64s = |values: &[i64]| {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        named(
+            "ple_embedding.layer_multipliers",
+            "i64",
+            &[3],
+            i64s(&[0x5851F42D4C957F2D, 0x14057B7EF767814F, 0x2545F4914F6CDD1D]),
+        );
+        named(
+            "ple_embedding.ngram_heads_vocab_sizes",
+            "i64",
+            &[4],
+            i64s(&[11, 13, 17, 19]),
+        );
+        named(
+            "ple_embedding.ngram_heads_offsets",
+            "i64",
+            &[4],
+            i64s(&[0, 11, 24, 41]),
+        );
+        named("ple_embedding.eos_token_id", "i64", &[1], i64s(&[7]));
+        named(
+            "ple_embedding.ngram_embedding.weight_scale",
+            "bf16",
+            &[1],
+            encode_bf16(&[0.5]),
+        );
+        let table = table_bytes();
+        for shard in 0..2 {
+            let bytes = table[shard * table.len() / 2..(shard + 1) * table.len() / 2].to_vec();
+            host.push(format!(
+                "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight fp8e4m3 {},{TABLE_ROW_BYTES} row-major {TABLE_FILE} {} {} {}",
+                TABLE_ROWS / 2,
+                shard * bytes.len(),
+                bytes.len(),
+                sha256(&bytes).hex()
+            ));
+        }
+    }
+    let shape = if last == 0 {
+        "0".to_owned()
+    } else {
+        format!("0-{last}")
+    };
+    let manifest = |tensors: &[Tensor], states: &[(&str, &str, String, &str)], file_bytes| {
+        manifest(tensors, states, file_bytes, &shape, &host)
+    };
     let states = [
         ("gdn_conv", "bf16", format!("{CONV},7"), "dim-major"),
         (
@@ -223,6 +355,8 @@ fn manifest(
     tensors: &[Tensor],
     states: &[(&str, &str, String, &str)],
     file_bytes: usize,
+    layers: &str,
+    host: &[String],
 ) -> String {
     let mut lines = vec![
         "sm80-exec/v2".to_owned(),
@@ -231,7 +365,7 @@ fn manifest(
         format!("checkpoint synthetic {}", "00".repeat(32)),
         format!("kernel synthetic v1 {}", "00".repeat(32)),
         "exporter synthetic v2".to_owned(),
-        "shape gdn_decode 0 1 16 4".to_owned(),
+        format!("shape gdn_decode {layers} 1 16 4"),
         "alignment 256".to_owned(),
         format!("file_bytes {file_bytes}"),
     ];
@@ -266,8 +400,13 @@ fn manifest(
             sha256(&tensor.data).hex()
         ));
     }
+    lines.extend(host.iter().cloned());
     for tensor in tensors {
         lines.push(format!("provenance {} copy synthetic", tensor.name));
+    }
+    for record in host {
+        let name = record.split_whitespace().nth(1).unwrap();
+        lines.push(format!("provenance {name} host-copy synthetic"));
     }
     lines.push("end".to_owned());
     lines.join("\n") + "\n"
@@ -516,4 +655,236 @@ fn e4m3_decode_table_is_exact() {
             assert_eq!(actual.to_bits(), expected.to_bits(), "byte {byte:#04x}");
         }
     }
+}
+
+struct TableDirectory(PathBuf);
+
+impl TableDirectory {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("sm80-ple-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(TABLE_FILE), table_bytes()).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TableDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn range<'a>(bytes: &'a [u8], directory: Option<&TableDirectory>) -> RangeReference<'a> {
+    let package = ExecutionPackage::parse(bytes).unwrap().validate().unwrap();
+    let host = directory.map(|directory| {
+        Arc::new(HostTensors::open(&package.manifest().host_tensors, &directory.0).unwrap())
+    });
+    RangeReference::from_package(&package, host).unwrap()
+}
+
+fn range_state(model: &RangeReference<'_>) -> RangeState {
+    let config = model.layers[0].model.config();
+    let mut layers: Vec<_> = model.layers.iter().map(|_| state(config, 7)).collect();
+    for layer in &mut layers[1..] {
+        layer.pending_block = None;
+        layer.pending_injection = None;
+    }
+    let ple_len = model.ple().map_or(0, |ple| {
+        config.hc_count * config.hidden_size * ple.state_len()
+    });
+    RangeState {
+        layers,
+        ngram_context: vec![1, 2],
+        ple_history: generated(ple_len, 0.2),
+    }
+}
+
+/// The state after accepting tokens 0..=accepted of a range step.
+fn commit(
+    model: &RangeReference<'_>,
+    outputs: &[RequestOutput],
+    tokens: &[i64],
+    state: &RangeState,
+    accepted: usize,
+) -> RangeState {
+    let config = model.layers[0].model.config();
+    let mut next = RangeState {
+        layers: Vec::new(),
+        ngram_context: [&state.ngram_context[..], &tokens[..=accepted]].concat()[accepted + 1..]
+            .to_vec(),
+        ple_history: state.ple_history.clone(),
+    };
+    for (layer, output) in model.layers.iter().zip(outputs) {
+        let mut committed = output.rollback_state(accepted, config).unwrap();
+        committed.pending_block = None;
+        committed.pending_injection = None;
+        next.layers.push(committed);
+        if layer.ple.is_some() {
+            let size = output.ple_conv_states.len() / output.tokens();
+            next.ple_history =
+                output.ple_conv_states[accepted * size..(accepted + 1) * size].to_vec();
+        }
+    }
+    next.layers[0].pending_block = state.layers[0].pending_block.clone();
+    next.layers[0].pending_injection = state.layers[0].pending_injection.clone();
+    next
+}
+
+#[test]
+fn single_layer_range_matches_the_layer0_reference() {
+    let package = tiny_package();
+    let model = range(&package, None);
+    let layer0 = layer(&package);
+    let initial = state(layer0.config(), 3);
+    let streams = input(layer0.config(), 3);
+    let expected = layer0
+        .run_decode_step(
+            std::slice::from_ref(&streams),
+            std::slice::from_ref(&initial),
+        )
+        .unwrap();
+    let actual = model
+        .run_decode_step(
+            &[RangeInput {
+                input: streams,
+                token_ids: vec![4, 5, 6],
+            }],
+            &[RangeState {
+                layers: vec![initial],
+                ngram_context: Vec::new(),
+                ple_history: Vec::new(),
+            }],
+        )
+        .unwrap();
+    assert_output_equal(&actual[0][0], &expected[0]);
+}
+
+#[test]
+fn range_speculative_tokens_match_sequential_decode_with_commit() {
+    let package = tiny_range_package(2, true);
+    let directory = TableDirectory::new("sequential");
+    let model = range(&package, Some(&directory));
+    let config = model.layers[0].model.config().clone();
+    let initial = range_state(&model);
+    let streams = input(&config, 5);
+    let tokens = vec![3, 7, 5, 9, 4];
+    let together = model
+        .run_decode_step(
+            &[RangeInput {
+                input: streams.clone(),
+                token_ids: tokens.clone(),
+            }],
+            std::slice::from_ref(&initial),
+        )
+        .unwrap();
+    let token_size = config.hc_count * config.hidden_size;
+    let mut current = initial;
+    for position in 0..5 {
+        let single = model
+            .run_decode_step(
+                &[RangeInput {
+                    input: RequestInput {
+                        tokens: 1,
+                        streams: streams.streams
+                            [position * token_size..(position + 1) * token_size]
+                            .to_vec(),
+                    },
+                    token_ids: vec![tokens[position]],
+                }],
+                &[current.clone()],
+            )
+            .unwrap();
+        for (layer, outputs) in single.iter().enumerate() {
+            let full = &together[layer][0];
+            let one = &outputs[0];
+            let slice = |values: &[f32], tokens: usize| {
+                let width = values.len() / tokens;
+                values[position * width..(position + 1) * width].to_vec()
+            };
+            assert_f32_bits(&one.streams, &slice(&full.streams, 5));
+            assert_f32_bits(&one.pending_block, &slice(&full.pending_block, 5));
+            assert_f32_bits(&one.conv_states, &slice(&full.conv_states, 5));
+            assert_f32_bits(&one.recurrent_states, &slice(&full.recurrent_states, 5));
+            assert_f32_bits(&one.ple_conv_states, &slice(&full.ple_conv_states, 5));
+            let k = config.top_k;
+            assert_eq!(
+                one.router_indices,
+                full.router_indices[position * k..(position + 1) * k]
+            );
+        }
+        let outputs: Vec<_> = single.iter().map(|layer| layer[0].clone()).collect();
+        current = commit(&model, &outputs, &tokens[position..], &current, 0);
+    }
+    assert!(!together[1][0].ple_conv_states.is_empty());
+    assert!(together[0][0].ple_conv_states.is_empty());
+}
+
+#[test]
+fn range_rollback_matches_prefix_only_run() {
+    let package = tiny_range_package(2, true);
+    let directory = TableDirectory::new("rollback");
+    let model = range(&package, Some(&directory));
+    let config = model.layers[0].model.config().clone();
+    let initial = range_state(&model);
+    let streams = input(&config, 5);
+    let tokens = vec![2, 4, 6, 8, 10];
+    let run = |count: usize| {
+        let outputs = model
+            .run_decode_step(
+                &[RangeInput {
+                    input: RequestInput {
+                        tokens: count,
+                        streams: streams.streams[..count * config.hc_count * config.hidden_size]
+                            .to_vec(),
+                    },
+                    token_ids: tokens[..count].to_vec(),
+                }],
+                std::slice::from_ref(&initial),
+            )
+            .unwrap();
+        outputs
+            .into_iter()
+            .map(|layer| layer.into_iter().next().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let full = run(5);
+    for accepted in 0..5 {
+        let prefix = run(accepted + 1);
+        let from_full = commit(&model, &full, &tokens, &initial, accepted);
+        let from_prefix = commit(&model, &prefix, &tokens, &initial, accepted);
+        assert_eq!(from_full, from_prefix);
+        assert_eq!(
+            from_full.ngram_context,
+            [&[1, 2][..], &tokens[..=accepted]].concat()[accepted + 1..]
+        );
+    }
+}
+
+#[test]
+fn ple_changes_layer1_onward_and_needs_its_host_table() {
+    let with_ple = tiny_range_package(2, true);
+    let without_ple = tiny_range_package(2, false);
+    let directory = TableDirectory::new("effect");
+    let model = range(&with_ple, Some(&directory));
+    let plain = range(&without_ple, None);
+    let config = model.layers[0].model.config().clone();
+    let request = RangeInput {
+        input: input(&config, 2),
+        token_ids: vec![1, 2],
+    };
+    let mut plain_state = range_state(&model);
+    plain_state.ple_history.clear();
+    let a = model
+        .run_decode_step(std::slice::from_ref(&request), &[range_state(&model)])
+        .unwrap();
+    let b = plain.run_decode_step(&[request], &[plain_state]).unwrap();
+    assert_eq!(a[0][0], b[0][0]);
+    assert_ne!(a[1][0].streams, b[1][0].streams);
+    assert_eq!(a[1][0].ple_conv_states.len(), 2 * 64 * 9);
+
+    let package = ExecutionPackage::parse(&with_ple)
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert!(RangeReference::from_package(&package, None).is_err());
 }

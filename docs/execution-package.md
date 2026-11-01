@@ -8,6 +8,35 @@ Revision 2026-11-01-BF16: comparisons against vLLM now allow one BF16 rounding s
 
 Revision 2026-11-01-ENV: one gate definition for capture mode, E1 and `compare_layer0.py`. (1) **Router-exception tokens.** When a token's expert set differs from the expected one at an allowed tie or near-tie, that side's MoE-derived outputs for the token are excluded from the element gates and counted as `excluded_tokens`; they must still be finite. In layer 0 only the pending block (the MoE output) and router weights (shared-expert weights renormalize over a different set) depend on the expert set: streams and pending injection are computed before the MoE, and later tokens of the request carry only conv/recurrent state and the entry pending values (`tools/reference_layer0.py` `token`/`run_decode_step`, `runtime/src/reference/mod.rs:529-546`). A real router mismatch keeps the token in every gate and still fails the router gate. (2) **Capture-wide envelope.** Capture mode now gates each native output against 1.5 times the capture-wide envelope below (per-element max, plus p99), with the BF16-ulp allowance unchanged, instead of 1.5 times the same-step reference max. Evidence (main @ 1fa08e3, `SM80_QKVZ_BF16=1`, all eight decode steps, per-token dump): steps 2, 4, 5 and 6 passed. Every remaining failure was a tie artifact or limit noise. decode_000001's pending-block max 0.0234 (7 elements) was all on token 3, a near-tie where native picked a different expert set; its other tokens were at most 0.0078, and decode_000003 token 3 is also a near-tie. decode_000000 and decode_000007 failed pending block at 0.0078 on same-set tokens against a per-step limit of 0.00638 (1.5 × the same-step reference max 0.00425). Router weights at steps 1, 3 and 7 failed on same-set tokens at 0.0025–0.0031 against per-step limits of 0.0024–0.0028. With n=50 values per step, the reference maxes swing 0.0016–0.0031 between steps and the native maxes 0.0018–0.0035: the same distribution, judged by a noisy limit. Per-step limits are therefore dropped. The previous envelope constants also counted tie tokens, where the reference and vLLM used different experts (8 exact ties), which inflated pending block to 0.0463 and router weights to 0.00517. `compare_layer0.py` now reports the envelope (`vllm_envelope`) under rule (1), and the constants below come from that report (`.local/captures/compare-p.json`). Only the pending-block and router-weight rows changed.
 
+Revision 2026-11-01-RANGE: one package may hold a contiguous range of GDN layers, and the PLE n-gram table stays outside it. Both grammar additions are new record forms, so older readers reject such packages instead of misreading them; single-layer packages are unchanged.
+
+- `shape gdn_decode <first>-<last> <min-batch> <max-batch> <max-speculative-tokens>` (a single `<layer>` still means `<layer>-<layer>`). Every layer must be a `linear_attention` layer; tensors are named `layers.<L>.*` with the per-layer table below.
+- `host_tensor <name> <dtype> <shape> <layout> <file> <offset> <byte-length> <sha256>`: a tensor that lives in `<file>` (a plain file name, resolved in a directory the caller supplies) at an absolute byte offset. It needs a `provenance` record like any tensor, does not count toward `tensor_count`, and is never in the package bytes. The exporter writes one per checkpoint shard of the FP8 table (128 x `[2500012,160]`, 51.2 GB) pointing straight into `model-plefp8-0000N.safetensors`, with transform `host-copy`: zero copies, and the `checkpoint` records cover those files. The executor maps each file read-only (`mmap`, `runtime/src/host_tensors.rs`) and checks every host tensor's SHA-256 before use, in parallel across tensors (51 GB in 17-30 s on the desktop with warm page cache). Validation is not optional.
+- PLE layer tensors (`layers.1.ple.`, from `ple_layer.py:96-134`): `kv_proj.weight` BF16 `[12800,2560]` (key then value, `model.py:159-160`), `norm_key/norm_query/norm_conv.weight` BF16 `[10240]`, `conv1d.weight` BF16 `[10240,4]`, `ple_embedding.{layer_multipliers [3], ngram_heads_vocab_sizes [16], ngram_heads_offsets [16], eos_token_id [1]}` i64 (EOS has transform `config-value`, source `config.json:text_config.eos_token_id`), `ple_embedding.ngram_embedding.weight_scale` BF16 `[1]`.
+- PLE states: `ple_conv` BF16 `[10240,9]` `dim-major` and `ngram_context` i64 `[2]`. The executor commits eagerly from per-token snapshots, so it needs only the 9 committed columns, not vLLM's `9+S` window.
+
+PLE placement: vLLM applies PLE at zero-based layer 1 (`(layer_idx + 1) in ple_layer_ids`, `model.py:209-224`, `ple_layer_ids=[2]`), on the materialized streams after layer 1's entry combine and before its attention mix (`model.py:313-331`). The executor hashes and gathers on the host: token ids are known before the step, the gather is 16 rows x 160 B per token (at most 205 KB per step), and dequantization to BF16 (`bf16(fp8) * bf16(scale)`, `ngram_embedding.py:417`) is exact on the host. The result rides the step's existing metadata upload (one 1 MB pinned copy). The alternative, vLLM's UVA lookup, would need 51 GB of page-locked memory on a 104 GiB shared VM. On the real capture the host ids and BF16 embeddings match vLLM exactly on all 8 decode steps. Cost: cold rows page-fault from NVMe during staging; this is unmeasured.
+
+Gates for layers 1 and 2 use their own capture-wide envelopes, `VLLM_ENVELOPE_LAYERS_2026_11_01` in `runtime/src/executor/compare.rs`, measured chained (each layer fed the reference's own previous-layer output, as native runs are) by `tools/compare_layer0.py --layers 0-2` on capture `layers0-3-20261101`:
+
+| Layer | Output | Capture p99 | Capture max |
+| --- | --- | ---: | ---: |
+| 1 | streams | 0.000902 | 0.0136 |
+| 1 | pending block | 0.000795 | 0.00162 |
+| 1 | pending injection | 0.260 | 0.268 |
+| 1 | GDN convolution | 0.0459 | 0.145 |
+| 1 | GDN recurrent | 0.000112 | 0.00368 |
+| 1 | router weights | 0.00350 | 0.00438 |
+| 1 | PLE short-conv history | 0.00749 | 0.183 |
+| 2 | streams | 0.00113 | 0.0120 |
+| 2 | pending block | 0.00323 | 0.0205 |
+| 2 | pending injection | 0.222 | 0.333 |
+| 2 | GDN convolution | 0.0765 | 0.234 |
+| 2 | GDN recurrent | 0.000197 | 0.00655 |
+| 2 | router weights | 0.00931 | 0.0121 |
+
+Native limits are 1.5x these, as for layer 0. Layers without a measured envelope fail the gate.
+
 ## Package design choice
 
 The choices below compare cold-weight loading from NVMe, not model execution. No load-time measurements have been taken on VM131.

@@ -24,6 +24,8 @@ REFERENCE_STEPS = {
     "nvfp4_gate_up": "nvfp4_gate_up",
     "nvfp4_down": "nvfp4_down",
     "moe_reduce_shared_gate": "moe_reduce_shared_gate",
+    "ple_gate": "ple_gate",
+    "ple_short_conv": "ple_short_conv",
 }
 
 
@@ -47,7 +49,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 16)
+        self.assertEqual(len(self.manifest["kernels"]), 18)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",

@@ -1384,6 +1384,153 @@
       "ptx": "moe_reduce_shared_gate.ptx",
       "sha256": "7bfa4b613874ce54ceeef41baab8021b05ad80d7eecedba9e31dc15929d66833",
       "shared_memory_bytes": 0
+    },
+    {
+      "arguments": [
+        {
+          "name": "key_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "value_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "hidden_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "nk_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "nq_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "ncw_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "gated_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "normed_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "key_rs",
+          "type": "i32"
+        },
+        {
+          "name": "value_rs",
+          "type": "i32"
+        },
+        {
+          "name": "eps",
+          "type": "fp32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_H": 4096,
+        "H": 2560,
+        "HC": 4
+      },
+      "cubin": "ple_gate.cubin",
+      "entry_symbol": "ple_gate_kernel",
+      "grid": "(M, 4, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "ple_gate",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "ple_gate.ptx",
+      "sha256": "6e3ca0e029cb9fccaffa67eb78d6e22b9926dcfc305932ccb8855a9fbe58d571",
+      "shared_memory_bytes": 16
+    },
+    {
+      "arguments": [
+        {
+          "name": "x_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "state_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "w_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "residual_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "outer_residual_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "history_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "state_indices_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "token_request_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "query_start_ptr",
+          "type": "*i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_C": 512,
+        "C": 10240,
+        "DILATION": 3,
+        "KERNEL_SIZE": 4,
+        "MAX_TOKENS": 5,
+        "STATE_LEN": 9
+      },
+      "cubin": "ple_short_conv.cubin",
+      "entry_symbol": "ple_short_conv_kernel",
+      "grid": "(M, cdiv(10240, 512), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "ple_short_conv",
+      "num_stages": 2,
+      "num_warps": 8,
+      "ptx": "ple_short_conv.ptx",
+      "sha256": "c8a61b1d016d90eb261218732c90f5ffeca68d9df1b23f77d72e73ab27df76dc",
+      "shared_memory_bytes": 0
     }
   ],
   "target": {

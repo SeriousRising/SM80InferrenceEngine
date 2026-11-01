@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
@@ -21,8 +22,10 @@ use crate::execution_package::{
     DType, ExecutionPackage, ExecutionShape, Layout, PackageError, StateBuffer, TensorDescriptor,
     Tolerance, ValidatedPackage, sha256,
 };
+use crate::host_tensors::HostTensors;
+use crate::ple::PleHost;
 
-use abi::{KERNEL_NAMES, expected_arguments};
+use abi::{KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 pub use tuning::{TUNING_FORMAT, TuningEntry, TuningMeasurement, W8a16Tuning};
@@ -34,11 +37,16 @@ pub const HIDDEN_SIZE: usize = 2560;
 pub const CONV_DIM: usize = 10240;
 pub const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
 const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
-const CONV_HISTORY_ELEMENTS: usize = CONV_DIM * 3;
+pub const CONV_HISTORY_ELEMENTS: usize = CONV_DIM * 3;
 const QKVZ_WIDTH: usize = 16384;
 const RMS_EPS: f32 = 1e-6;
 const Q_SCALE: f32 = 0.088_388_35;
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
+/// PLE short-convolution window: (kernel 4 - 1) * dilation 3 (the n-gram size).
+pub const PLE_STATE_LEN: usize = 9;
+const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
+const PLE_EMBED: usize = 2560;
+const PLE_KV_WIDTH: usize = HC_WIDTH + HIDDEN_SIZE;
 /// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
 pub const W8A16_TUNE_M: [u32; 9] = [1, 2, 4, 8, 16, 32, 48, 64, 80];
 
@@ -57,6 +65,35 @@ pub struct ExecutorOptions {
     pub gemm: GemmBackend,
     /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
     pub w8a16_tuning: Option<PathBuf>,
+    /// Inclusive sub-range of the package's layers to execute; None runs all of them.
+    pub layers: Option<(u32, u32)>,
+    /// Directory holding the package's host-tensor files (the checkpoint's PLE table shards).
+    pub host_dir: Option<PathBuf>,
+    /// The package's validated host tensors; required when a layer has PLE. Runners fill this
+    /// from `host_dir` with [`open_host_tensors`].
+    pub host_tensors: Option<Arc<HostTensors>>,
+}
+
+/// Maps and hash-checks the package's host tensors from `options.host_dir` once, so the
+/// executor and the CPU reference can share them. Returns the options and seconds spent.
+pub fn open_host_tensors(
+    package_bytes: &[u8],
+    options: &ExecutorOptions,
+) -> Result<(ExecutorOptions, f64), ExecutorError> {
+    let mut options = options.clone();
+    let package = ExecutionPackage::parse(package_bytes)?;
+    let descriptors = &package.manifest().host_tensors;
+    if descriptors.is_empty() || options.host_tensors.is_some() {
+        return Ok((options, 0.0));
+    }
+    let directory = options.host_dir.clone().ok_or_else(|| {
+        ExecutorError::Ple("the package has host tensors; pass their directory".to_owned())
+    })?;
+    let started = Instant::now();
+    let host = HostTensors::open(descriptors, &directory)
+        .map_err(|error| ExecutorError::Ple(error.to_string()))?;
+    options.host_tensors = Some(Arc::new(host));
+    Ok((options, started.elapsed().as_secs_f64()))
 }
 
 #[derive(Debug)]
@@ -85,6 +122,7 @@ pub enum ExecutorError {
     },
     Npz(String),
     Tuning(String),
+    Ple(String),
 }
 
 impl fmt::Display for ExecutorError {
@@ -106,7 +144,7 @@ impl fmt::Display for ExecutorError {
             }
             Self::MissingTensor(tensor) => write!(formatter, "missing prepared tensor: {tensor}"),
             Self::InvalidPackage(message) => {
-                write!(formatter, "unsupported layer-0 package: {message}")
+                write!(formatter, "unsupported layer package: {message}")
             }
             Self::InvalidBatch(message) => write!(formatter, "invalid decode batch: {message}"),
             Self::SlotExhausted => write!(formatter, "all 16 request slots are in use"),
@@ -122,6 +160,7 @@ impl fmt::Display for ExecutorError {
             }
             Self::Npz(message) => write!(formatter, "invalid NPZ input: {message}"),
             Self::Tuning(message) => write!(formatter, "invalid W8A16 tuning table: {message}"),
+            Self::Ple(message) => write!(formatter, "PLE: {message}"),
         }
     }
 }
@@ -170,15 +209,28 @@ pub struct PendingInput {
 #[derive(Clone, Debug)]
 pub struct DecodeRequest {
     pub request: Request,
+    /// HC streams entering the first layer of the range, `[tokens, 4, 2560]`.
     pub tokens_bf16: Vec<u16>,
+    /// Token ids, one per token; required when a layer has PLE.
+    pub token_ids: Vec<i64>,
     pub entry_pending: Option<PendingInput>,
 }
 
 #[derive(Clone, Debug)]
-pub struct InitialState {
+pub struct LayerState {
     pub conv_history_bf16: Vec<u16>,
     pub recurrent_f32: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InitialState {
+    /// One entry per executed layer, in range order.
+    pub layers: Vec<LayerState>,
     pub position: i64,
+    /// PLE only: the two tokens before this step (EOS before the sequence start).
+    pub ngram_context: Vec<i64>,
+    /// PLE only: committed short-convolution history `[10240, 9]`; empty means zeros.
+    pub ple_conv_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -189,6 +241,8 @@ pub struct StateSnapshot {
     pub conv_history_bf16: Vec<u16>,
     pub recurrent_f32: Vec<f32>,
     pub position: i64,
+    /// PLE layer only: short-convolution history after this token, `[10240, 9]`.
+    pub ple_conv_history_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -200,8 +254,15 @@ pub struct RequestOutput {
 }
 
 #[derive(Clone, Debug)]
-pub struct StepOutput {
+pub struct LayerStepOutput {
+    pub layer: u32,
     pub requests: Vec<RequestOutput>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StepOutput {
+    /// One entry per executed layer, in range order.
+    pub layers: Vec<LayerStepOutput>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,6 +299,8 @@ struct Slot {
     pending_step: bool,
     recurrent_index: usize,
     position: i64,
+    ngram_context: [i64; 2],
+    step_tokens: [i64; MAX_TOKENS],
 }
 
 impl Slot {
@@ -246,9 +309,52 @@ impl Slot {
         pending_step: false,
         recurrent_index: 0,
         position: 0,
+        ngram_context: [0; 2],
+        step_tokens: [0; MAX_TOKENS],
     };
 }
 
+/// The PLE layer's host lookup and executor-owned device state.
+struct PleState<'ctx> {
+    /// Index of the PLE layer within the executed range.
+    position: usize,
+    host: PleHost,
+    /// Committed history per slot + 1 (slot 0 unused, matching the GDN pools).
+    state: DeviceBuffer<'ctx, u16>,
+    /// Post-token history per (slot, token); commit copies the accepted one back.
+    snapshots: DeviceBuffer<'ctx, u16>,
+    zero: DeviceBuffer<'ctx, u16>,
+    staged: PinnedBuffer<'ctx, u16>,
+    embeddings: DeviceBuffer<'ctx, u16>,
+    kv: DeviceBuffer<'ctx, u16>,
+    gated: DeviceBuffer<'ctx, u16>,
+    normed: DeviceBuffer<'ctx, u16>,
+}
+
+impl<'ctx> PleState<'ctx> {
+    fn new(ctx: &'ctx Context, position: usize, host: PleHost) -> Result<Self, ExecutorError> {
+        if host.hash.context_len() != 2 || host.hash.heads() * host.row_bytes() != PLE_EMBED {
+            return Err(ExecutorError::InvalidPackage(
+                "PLE must hash 2 context tokens into 2560 embedding values".to_owned(),
+            ));
+        }
+        let flat = MAX_TOKENS * MAX_REQUESTS;
+        Ok(Self {
+            position,
+            host,
+            state: ctx.allocate((MAX_REQUESTS + 1) * PLE_STATE_ELEMENTS)?,
+            snapshots: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * PLE_STATE_ELEMENTS)?,
+            zero: ctx.allocate(PLE_STATE_ELEMENTS)?,
+            staged: ctx.allocate_pinned(flat * PLE_EMBED)?,
+            embeddings: ctx.allocate(flat * PLE_EMBED)?,
+            kv: ctx.allocate(flat * PLE_KV_WIDTH)?,
+            gated: ctx.allocate(flat * HC_WIDTH)?,
+            normed: ctx.allocate(flat * HC_WIDTH)?,
+        })
+    }
+}
+
+/// Executes a contiguous range of GDN decoder layers (layer 0 alone, or e.g. 0..=2 with PLE).
 pub struct Layer0Executor<'ctx> {
     stream: Stream<'ctx>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
@@ -256,7 +362,10 @@ pub struct Layer0Executor<'ctx> {
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     modules: HashMap<String, crate::cuda::Module<'ctx>>,
     kernels: HashMap<String, KernelSpec>,
-    states: StatePools<'ctx>,
+    layers: Vec<u32>,
+    /// One pool per executed layer, in range order.
+    states: Vec<StatePools<'ctx>>,
+    ple: Option<PleState<'ctx>>,
     scratch: Scratch<'ctx>,
     staging: Staging<'ctx>,
     slots: [Slot; MAX_REQUESTS],
@@ -321,14 +430,73 @@ impl<'ctx> Layer0Executor<'ctx> {
         let started = Instant::now();
         let package = package.validate()?;
         timing.package_validation_seconds = started.elapsed().as_secs_f64();
+        let ExecutionShape::GdnDecode(shape) = package.manifest().shape;
+        let package_layers: Vec<u32> = shape.layers().collect();
+        let layers: Vec<u32> = match options.layers {
+            Some((first, last))
+                if shape.layers().contains(&first) && shape.layers().contains(&last) =>
+            {
+                (first..=last).collect()
+            }
+            Some((first, last)) => {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "layers {first}..={last} are outside the package's {}..={}",
+                    shape.first_layer, shape.last_layer
+                )));
+            }
+            None => package_layers.clone(),
+        };
+        let ple_layers: Vec<usize> = layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| {
+                package
+                    .tensor(&format!("layers.{layer}.ple.kv_proj.weight"))
+                    .is_some()
+            })
+            .map(|(position, _)| position)
+            .collect();
+        if ple_layers.len() > 1 {
+            return Err(ExecutorError::InvalidPackage(
+                "at most one PLE layer per range is supported".to_owned(),
+            ));
+        }
         if strict_shapes {
-            validate_layer0_package(&package)?;
+            let ple_layer = package_layers.iter().copied().find(|layer| {
+                package
+                    .tensor(&format!("layers.{layer}.ple.kv_proj.weight"))
+                    .is_some()
+            });
+            validate_package(&package, &package_layers, ple_layer)?;
         }
         let stream = ctx.stream()?;
-        let states = StatePools::new(ctx)?;
+        let states = layers
+            .iter()
+            .map(|_| StatePools::new(ctx))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ple = match ple_layers.first() {
+            Some(&position) => {
+                let host = options.host_tensors.clone().ok_or_else(|| {
+                    ExecutorError::Ple("the package has PLE but no host table was given".to_owned())
+                })?;
+                let host = PleHost::from_package(&package, host, layers[position])
+                    .map_err(ExecutorError::Ple)?
+                    .expect("the PLE layer has its embedding tensors");
+                Some(PleState::new(ctx, position, host)?)
+            }
+            None => None,
+        };
         let mut tensors = HashMap::new();
         let mut copies = Vec::new();
+        let selected = |name: &str| {
+            layers
+                .iter()
+                .any(|layer| name.starts_with(&format!("layers.{layer}.")))
+        };
         for descriptor in &package.manifest().tensors {
+            if !selected(&descriptor.name) {
+                continue;
+            }
             let (_, bytes) = package
                 .tensor(&descriptor.name)
                 .expect("validated tensor remains present");
@@ -338,9 +506,17 @@ impl<'ctx> Layer0Executor<'ctx> {
             timing.h2d_upload_seconds += uploaded.as_secs_f64();
         }
         if strict_shapes {
-            let (staged, uploaded) = states.queue_zero_initialization(ctx, &stream, &mut copies)?;
-            timing.pinned_staging_seconds += staged.as_secs_f64();
-            timing.h2d_upload_seconds += uploaded.as_secs_f64();
+            for pool in &states {
+                let (staged, uploaded) =
+                    pool.queue_zero_initialization(ctx, &stream, &mut copies)?;
+                timing.pinned_staging_seconds += staged.as_secs_f64();
+                timing.h2d_upload_seconds += uploaded.as_secs_f64();
+            }
+            if let Some(ple) = &ple {
+                let mut host = ctx.allocate_pinned::<u16>(PLE_STATE_ELEMENTS)?;
+                host.as_mut_slice()?.fill(0);
+                copies.push(stream.copy_from_host_async(&host, &ple.zero)?);
+            }
         }
         if let Some(last) = copies.last() {
             let started = Instant::now();
@@ -390,7 +566,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             kernels.insert(spec.name.clone(), spec);
         }
-        if KERNEL_NAMES.iter().any(|name| !kernels.contains_key(*name)) {
+        let ple_kernels: &[&str] = if ple.is_some() {
+            &PLE_KERNEL_NAMES
+        } else {
+            &[]
+        };
+        if KERNEL_NAMES
+            .iter()
+            .chain(ple_kernels)
+            .any(|name| !kernels.contains_key(*name))
+        {
             return Err(ExecutorError::Manifest(
                 "kernel set does not match the executor ABI".to_owned(),
             ));
@@ -422,8 +607,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 modules,
                 kernels,
+                scratch: Scratch::new(ctx, layers.len())?,
+                layers,
                 states,
-                scratch: Scratch::new(ctx)?,
+                ple,
                 staging: Staging::new(ctx)?,
                 slots: [Slot::FREE; MAX_REQUESTS],
                 generations: [1; MAX_REQUESTS],
@@ -434,6 +621,22 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             timing,
         ))
+    }
+
+    /// Executed layer indices, in order.
+    pub fn layers(&self) -> &[u32] {
+        &self.layers
+    }
+
+    pub fn has_ple(&self) -> bool {
+        self.ple.is_some()
+    }
+
+    /// The PLE layer's index and host lookup, when the range has one.
+    pub fn ple_host(&self) -> Option<(u32, &PleHost)> {
+        self.ple
+            .as_ref()
+            .map(|ple| (self.layers[ple.position], &ple.host))
     }
 
     pub fn tolerance(&self, name: &str) -> Option<Tolerance> {
@@ -447,10 +650,26 @@ impl<'ctx> Layer0Executor<'ctx> {
             .position(|slot| !slot.active)
             .ok_or(ExecutorError::SlotExhausted)?;
         if self.initialize_states {
-            self.states.zero_slot(&self.stream, index)?;
+            for pool in &self.states {
+                pool.zero_slot(&self.stream, index)?;
+            }
+            if let Some(ple) = &self.ple {
+                self.stream
+                    .copy_device_range(
+                        &ple.zero,
+                        0,
+                        &ple.state,
+                        (index + 1) * PLE_STATE_ELEMENTS,
+                        PLE_STATE_ELEMENTS,
+                    )?
+                    .synchronize()?;
+            }
         }
+        // A fresh request has no tokens before position 0 (model_state.py:95-121).
+        let eos = self.ple.as_ref().map_or(0, |ple| ple.host.hash.eos());
         self.slots[index] = Slot {
             active: true,
+            ngram_context: [eos; 2],
             ..Slot::FREE
         };
         let generation = self.generations[index];
@@ -469,38 +688,68 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.slots[index].pending_step {
             return Err(ExecutorError::StepPending);
         }
-        if initial.conv_history_bf16.len() != CONV_HISTORY_ELEMENTS
-            || initial.recurrent_f32.len() != RECURRENT_STATE_ELEMENTS
+        if initial.layers.len() != self.layers.len()
+            || initial.layers.iter().any(|layer| {
+                layer.conv_history_bf16.len() != CONV_HISTORY_ELEMENTS
+                    || layer.recurrent_f32.len() != RECURRENT_STATE_ELEMENTS
+            })
         {
             return Err(ExecutorError::InvalidBatch(
-                "initial GDN state has the wrong shape".to_owned(),
+                "initial state needs one GDN conv/recurrent state per layer".to_owned(),
             ));
         }
-        let mut conv = self.stream.allocate_pinned::<u16>(CONV_DIM * 7)?;
-        conv.as_mut_slice()?.fill(0);
-        for channel in 0..CONV_DIM {
-            conv.as_mut_slice()?[channel * 7..channel * 7 + 3]
-                .copy_from_slice(&initial.conv_history_bf16[channel * 3..(channel + 1) * 3]);
+        let mut ngram_context = self.slots[index].ngram_context;
+        if let Some(ple) = &self.ple {
+            if initial.ngram_context.len() != 2
+                || !(initial.ple_conv_bf16.is_empty()
+                    || initial.ple_conv_bf16.len() == PLE_STATE_ELEMENTS)
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "initial PLE state needs 2 context tokens and a [10240,9] history".to_owned(),
+                ));
+            }
+            ngram_context.copy_from_slice(&initial.ngram_context);
+            let mut history = self.stream.allocate_pinned::<u16>(PLE_STATE_ELEMENTS)?;
+            history.as_mut_slice()?.fill(0);
+            if !initial.ple_conv_bf16.is_empty() {
+                history
+                    .as_mut_slice()?
+                    .copy_from_slice(&initial.ple_conv_bf16);
+            }
+            self.stream.copy_from_host_range(
+                &history,
+                &ple.state,
+                (index + 1) * PLE_STATE_ELEMENTS,
+            )?;
         }
-        let mut recurrent = self
-            .stream
-            .allocate_pinned::<f32>(RECURRENT_STATE_ELEMENTS)?;
-        recurrent
-            .as_mut_slice()?
-            .copy_from_slice(&initial.recurrent_f32);
-        let mut position = self.stream.allocate_pinned::<i64>(1)?;
-        position.as_mut_slice()?[0] = initial.position;
-        self.stream
-            .copy_from_host_range(&conv, &self.states.conv, (index + 1) * CONV_DIM * 7)?;
-        self.stream.copy_from_host_range(
-            &recurrent,
-            &self.states.recurrent,
-            (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
-        )?;
-        self.stream
-            .copy_from_host_range(&position, &self.states.position, index)?;
+        for (pool, layer) in self.states.iter().zip(&initial.layers) {
+            let mut conv = self.stream.allocate_pinned::<u16>(CONV_DIM * 7)?;
+            conv.as_mut_slice()?.fill(0);
+            for channel in 0..CONV_DIM {
+                conv.as_mut_slice()?[channel * 7..channel * 7 + 3]
+                    .copy_from_slice(&layer.conv_history_bf16[channel * 3..(channel + 1) * 3]);
+            }
+            let mut recurrent = self
+                .stream
+                .allocate_pinned::<f32>(RECURRENT_STATE_ELEMENTS)?;
+            recurrent
+                .as_mut_slice()?
+                .copy_from_slice(&layer.recurrent_f32);
+            let mut position = self.stream.allocate_pinned::<i64>(1)?;
+            position.as_mut_slice()?[0] = initial.position;
+            self.stream
+                .copy_from_host_range(&conv, &pool.conv, (index + 1) * CONV_DIM * 7)?;
+            self.stream.copy_from_host_range(
+                &recurrent,
+                &pool.recurrent,
+                (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
+            )?;
+            self.stream
+                .copy_from_host_range(&position, &pool.position, index)?;
+        }
         self.slots[index].recurrent_index = 0;
         self.slots[index].position = initial.position;
+        self.slots[index].ngram_context = ngram_context;
         Ok(())
     }
 
@@ -635,6 +884,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "request {index} must contain 1..=5 complete HC tokens"
                 )));
             }
+            if self.ple.is_some() && decode.token_ids.len() != token_count {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "request {index} needs one token id per token for PLE"
+                )));
+            }
             if decode.entry_pending.as_ref().is_some_and(|pending| {
                 pending.block_bf16.len() != HIDDEN_SIZE
                     || pending.injection_bf16.len() != HC_STREAMS
@@ -696,6 +950,27 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.staging.query_starts.as_mut_slice()?[batch.len()] = compact as i32;
         self.staging.ones.as_mut_slice()?.fill(1);
+        if let Some(ple) = &mut self.ple {
+            let mut offset = 0;
+            for decode in batch {
+                let slot = &mut self.slots[decode.request.slot_index()];
+                slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
+                let values = ple
+                    .host
+                    .embeddings(&decode.token_ids, &slot.ngram_context)
+                    .map_err(ExecutorError::Ple)?;
+                // vLLM dequantizes as bf16(fp8) * bf16(scale), one BF16 rounding (ngram_embedding.py:417).
+                for (target, value) in ple.staged.as_mut_slice()?[offset..offset + values.len()]
+                    .iter_mut()
+                    .zip(values)
+                {
+                    *target = e1::f32_to_bf16(value);
+                }
+                offset += decode.token_ids.len() * PLE_EMBED;
+            }
+            self.stream
+                .copy_from_host_async(&ple.staged, &ple.embeddings)?;
+        }
         let copies = vec![
             self.stream
                 .copy_from_host_async(&self.staging.inputs, &self.scratch.inputs)?,
@@ -740,70 +1015,145 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         requests: &[DecodeRequest],
     ) -> Result<(), ExecutorError> {
-        self.launch(
-            "hc_combine",
-            tokens,
-            batch,
-            1,
-            &[
-                self.scratch.inputs.as_arg(),
-                self.scratch.pending_block.as_arg(),
-                self.scratch.pending_injection.as_arg(),
-                self.scratch.has_pending.as_arg(),
-                self.scratch.streams_a.as_arg(),
-            ],
-        )?;
-        self.launch_mix(
-            "attn",
-            tokens,
-            &self.scratch.streams_a,
-            &self.scratch.attn_input,
-        )?;
-        self.launch_gdn(tokens, batch, &self.scratch.attn_input)?;
-        self.launch(
-            "hc_combine",
-            tokens,
-            batch,
-            1,
-            &[
-                self.scratch.streams_a.as_arg(),
-                self.scratch.gdn_output.as_arg(),
-                self.scratch.pending_injection.as_arg(),
-                self.scratch.ones.as_arg(),
-                self.scratch.streams_b.as_arg(),
-            ],
-        )?;
-        self.launch_mix(
-            "mlp",
-            tokens,
-            &self.scratch.streams_b,
-            &self.scratch.mlp_input,
-        )?;
-        self.launch_moe(tokens, &self.scratch.mlp_input)?;
-        for decode in requests {
-            let slot = decode.request.slot_index();
-            for token in 0..decode.tokens_bf16.len() / HC_WIDTH {
-                let compact = self.scratch.output_compact[slot][token];
-                self.scratch.save_snapshot(
-                    &self.stream,
-                    &self.states.conv_snapshots,
-                    slot,
-                    token,
-                    compact,
-                )?;
+        for (position, &layer) in self.layers.iter().enumerate() {
+            // The first layer takes the staged inputs and entry pending; later layers take the
+            // previous layer's streams and same-token pending block/injection (model.py:535-543).
+            let (streams, has_pending) = if position == 0 {
+                (&self.scratch.inputs, &self.scratch.has_pending)
+            } else {
+                (&self.scratch.streams_b, &self.scratch.ones)
+            };
+            self.launch(
+                "hc_combine",
+                tokens,
+                batch,
+                1,
+                &[
+                    streams.as_arg(),
+                    self.scratch.pending_block.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    has_pending.as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                ],
+            )?;
+            if let Some(ple) = self.ple.as_ref().filter(|ple| ple.position == position) {
+                self.launch_ple(ple, layer, tokens, batch)?;
+            }
+            self.launch_mix(
+                layer,
+                "attn",
+                tokens,
+                &self.scratch.streams_a,
+                &self.scratch.attn_input,
+            )?;
+            self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
+            self.launch(
+                "hc_combine",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.streams_a.as_arg(),
+                    self.scratch.gdn_output.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.ones.as_arg(),
+                    self.scratch.streams_b.as_arg(),
+                ],
+            )?;
+            self.launch_mix(
+                layer,
+                "mlp",
+                tokens,
+                &self.scratch.streams_b,
+                &self.scratch.mlp_input,
+            )?;
+            self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
+            for decode in requests {
+                let slot = decode.request.slot_index();
+                for token in 0..decode.tokens_bf16.len() / HC_WIDTH {
+                    let compact = self.scratch.output_compact[slot][token];
+                    self.scratch.save_snapshot(
+                        &self.stream,
+                        &self.states[position].conv_snapshots,
+                        position,
+                        slot,
+                        token,
+                        compact,
+                    )?;
+                }
             }
         }
         Ok(())
     }
 
+    /// PLE on the materialized streams in `streams_a`, in place: kv_proj, gate, then the
+    /// dilated short convolution plus outer residual (ple_layer.py:408-429, model.py:313-331).
+    fn launch_ple(
+        &self,
+        ple: &PleState<'ctx>,
+        layer: u32,
+        tokens: u32,
+        batch: u32,
+    ) -> Result<(), ExecutorError> {
+        let prefix = format!("layers.{layer}.ple.");
+        self.gemm(
+            &ple.embeddings,
+            &(prefix.clone() + "kv_proj.weight"),
+            &ple.kv,
+            tokens,
+            PLE_KV_WIDTH as u32,
+            PLE_EMBED as u32,
+        )?;
+        self.launch(
+            "ple_gate",
+            tokens,
+            batch,
+            1,
+            &[
+                ple.kv.as_arg(),
+                ple.kv.as_arg_at(HC_WIDTH)?,
+                self.scratch.streams_a.as_arg(),
+                self.tensor(&(prefix.clone() + "norm_key.weight"))?.as_arg(),
+                self.tensor(&(prefix.clone() + "norm_query.weight"))?
+                    .as_arg(),
+                self.tensor(&(prefix.clone() + "norm_conv.weight"))?
+                    .as_arg(),
+                ple.gated.as_arg(),
+                ple.normed.as_arg(),
+                (PLE_KV_WIDTH as i32).into(),
+                (PLE_KV_WIDTH as i32).into(),
+                RMS_EPS.into(),
+            ],
+        )?;
+        self.launch(
+            "ple_short_conv",
+            tokens,
+            batch,
+            1,
+            &[
+                ple.normed.as_arg(),
+                ple.state.as_arg(),
+                self.tensor(&(prefix + "conv1d.weight"))?.as_arg(),
+                ple.gated.as_arg(),
+                self.scratch.streams_a.as_arg(),
+                self.scratch.streams_a.as_arg(),
+                ple.snapshots.as_arg(),
+                self.scratch.conv_indices.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.query_starts.as_arg(),
+            ],
+        )
+    }
+
     fn launch_mix(
         &self,
+        layer: u32,
         role: &str,
         batch: u32,
         streams: &DeviceBuffer<'ctx, u16>,
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        let prefix = format!("layers.0.{role}_hyper_connection.");
+        let prefix = format!("layers.{layer}.{role}_hyper_connection.");
         self.launch(
             "hc_gemma_rms_norm",
             batch,
@@ -871,15 +1221,19 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn launch_gdn(
         &self,
+        position: usize,
+        layer: u32,
         tokens: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        let name = |suffix: &str| format!("layers.{layer}.linear_attn.{suffix}");
+        let states = &self.states[position];
         // Diagnostic: SM80_QKVZ_BF16=1 uses the BF16 weight to separate kernel errors from int8 rounding.
         if std::env::var_os("SM80_QKVZ_BF16").is_some() {
             self.gemm(
                 input,
-                "layers.0.linear_attn.in_proj_qkvz.weight",
+                &name("in_proj_qkvz.weight"),
                 &self.scratch.qkvz,
                 tokens,
                 QKVZ_WIDTH as u32,
@@ -894,9 +1248,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 QKVZ_WIDTH as u32,
                 &[
                     input.as_arg(),
-                    self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")?
-                        .as_arg(),
-                    self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale")?
+                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_q"))?.as_arg(),
+                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale"))?
                         .as_arg(),
                     self.scratch.qkvz.as_arg(),
                     (tokens as i32).into(),
@@ -907,7 +1260,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.gemm(
             input,
-            "layers.0.linear_attn.in_proj_ba.weight",
+            &name("in_proj_ba.weight"),
             &self.scratch.ba,
             tokens,
             96,
@@ -936,7 +1289,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             1,
             &[
                 self.scratch.qkvz.as_arg(),
-                self.states.conv.as_arg(),
+                states.conv.as_arg(),
                 self.scratch.conv_indices.as_arg(),
                 self.scratch.token_request.as_arg(),
                 self.scratch.query_starts.as_arg(),
@@ -950,9 +1303,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             1,
             &[
                 self.scratch.qkvz.as_arg(),
-                self.tensor("layers.0.linear_attn.conv1d.weight")?.as_arg(),
-                self.tensor("layers.0.linear_attn.conv1d.weight")?.as_arg(),
-                self.states.conv.as_arg(),
+                self.tensor(&name("conv1d.weight"))?.as_arg(),
+                self.tensor(&name("conv1d.weight"))?.as_arg(),
+                states.conv.as_arg(),
                 self.scratch.causal_conv_indices.as_arg(),
                 self.scratch.conv_accepted.as_arg(),
                 self.scratch.query_starts.as_arg(),
@@ -983,18 +1336,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             batch,
             1,
             &[
-                self.tensor("layers.0.linear_attn.A_log")?.as_arg(),
+                self.tensor(&name("A_log"))?.as_arg(),
                 self.scratch.a.as_arg(),
                 self.scratch.b.as_arg(),
-                self.tensor("layers.0.linear_attn.dt_bias")?.as_arg(),
+                self.tensor(&name("dt_bias"))?.as_arg(),
                 1.0_f32.into(),
                 20.0_f32.into(),
                 self.scratch.q.as_arg(),
                 self.scratch.k.as_arg(),
                 self.scratch.v.as_arg(),
                 self.scratch.core.as_arg(),
-                self.states.recurrent.as_arg(),
-                self.states.recurrent.as_arg(),
+                states.recurrent.as_arg(),
+                states.recurrent.as_arg(),
                 self.scratch.query_starts.as_arg(),
                 self.scratch.recurrent_indices.as_arg(),
                 self.scratch.recurrent_accepted.as_arg(),
@@ -1011,14 +1364,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             &[
                 self.scratch.core.as_arg(),
                 self.scratch.qkvz.as_arg_at(CONV_DIM)?,
-                self.tensor("layers.0.linear_attn.norm.weight")?.as_arg(),
+                self.tensor(&name("norm.weight"))?.as_arg(),
                 self.scratch.gated.as_arg(),
                 RMS_EPS.into(),
             ],
         )?;
         self.gemm(
             &self.scratch.gated,
-            "layers.0.linear_attn.out_proj.weight",
+            &name("out_proj.weight"),
             &self.scratch.gdn_output,
             tokens,
             2560,
@@ -1027,10 +1380,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    fn launch_moe(&self, batch: u32, input: &DeviceBuffer<'ctx, u16>) -> Result<(), ExecutorError> {
+    fn launch_moe(
+        &self,
+        position: usize,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let _ = position;
+        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         self.gemm(
             input,
-            "layers.0.mlp.gate.weight",
+            &name("gate.weight"),
             &self.scratch.router_logits,
             batch,
             512,
@@ -1054,11 +1415,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             1,
             &[
                 input.as_arg(),
-                self.tensor("layers.0.mlp.experts.w13_weight")?.as_arg(),
-                self.tensor("layers.0.mlp.experts.w13_weight_scale")?
-                    .as_arg(),
-                self.tensor("layers.0.mlp.experts.w13_weight_scale_2")?
-                    .as_arg(),
+                self.tensor(&name("experts.w13_weight"))?.as_arg(),
+                self.tensor(&name("experts.w13_weight_scale"))?.as_arg(),
+                self.tensor(&name("experts.w13_weight_scale_2"))?.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_act.as_arg(),
             ],
@@ -1070,11 +1429,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             1,
             &[
                 self.scratch.expert_act.as_arg(),
-                self.tensor("layers.0.mlp.experts.w2_weight")?.as_arg(),
-                self.tensor("layers.0.mlp.experts.w2_weight_scale")?
-                    .as_arg(),
-                self.tensor("layers.0.mlp.experts.w2_weight_scale_2")?
-                    .as_arg(),
+                self.tensor(&name("experts.w2_weight"))?.as_arg(),
+                self.tensor(&name("experts.w2_weight_scale"))?.as_arg(),
+                self.tensor(&name("experts.w2_weight_scale_2"))?.as_arg(),
                 self.scratch.router_weights.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_partial.as_arg(),
@@ -1082,7 +1439,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?;
         self.gemm(
             input,
-            "layers.0.mlp.shared_expert.gate_up_proj.weight",
+            &name("shared_expert.gate_up_proj.weight"),
             &self.scratch.shared_gate_up,
             batch,
             1280,
@@ -1100,7 +1457,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?;
         self.gemm(
             &self.scratch.shared_hidden,
-            "layers.0.mlp.shared_expert.down_proj.weight",
+            &name("shared_expert.down_proj.weight"),
             &self.scratch.shared_output,
             batch,
             2560,
@@ -1108,7 +1465,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?;
         self.gemm(
             input,
-            "layers.0.mlp.shared_expert_gate.weight",
+            &name("shared_expert_gate.weight"),
             &self.scratch.shared_gate,
             batch,
             1,
@@ -1201,10 +1558,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                         n,
                         &[
                             self.scratch.attn_input.as_arg(),
-                            self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")?
-                                .as_arg(),
-                            self.tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale")?
-                                .as_arg(),
+                            self.tensor(&format!(
+                                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_q",
+                                self.layers[0]
+                            ))?
+                            .as_arg(),
+                            self.tensor(&format!(
+                                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_scale",
+                                self.layers[0]
+                            ))?
+                            .as_arg(),
                             self.scratch.qkvz.as_arg(),
                             (m as i32).into(),
                             (n as i32).into(),
@@ -1326,72 +1689,89 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn collect_outputs(&self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
-        let mut requests = Vec::with_capacity(batch.len());
-        for decode in batch {
-            let slot_index = decode.request.slot_index();
-            let slot = self.slots[slot_index];
-            let token_count = decode.tokens_bf16.len() / HC_WIDTH;
-            let mut snapshots = Vec::with_capacity(token_count);
-            for token in 0..token_count {
-                snapshots.push(StateSnapshot {
-                    streams_bf16: read_range(
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for (position, &layer) in self.layers.iter().enumerate() {
+            let pool = &self.states[position];
+            let ple = self.ple.as_ref().filter(|ple| ple.position == position);
+            let mut requests = Vec::with_capacity(batch.len());
+            for decode in batch {
+                let slot_index = decode.request.slot_index();
+                let slot = self.slots[slot_index];
+                let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+                let mut snapshots = Vec::with_capacity(token_count);
+                for token in 0..token_count {
+                    let output = (position * MAX_REQUESTS + slot_index) * MAX_TOKENS + token;
+                    snapshots.push(StateSnapshot {
+                        streams_bf16: read_range(
+                            &self.stream,
+                            &self.scratch.output_streams,
+                            output * HC_WIDTH,
+                            HC_WIDTH,
+                        )?,
+                        pending_block_bf16: read_range(
+                            &self.stream,
+                            &self.scratch.output_pending_block,
+                            output * HIDDEN_SIZE,
+                            HIDDEN_SIZE,
+                        )?,
+                        pending_injection_bf16: read_range(
+                            &self.stream,
+                            &self.scratch.output_pending_injection,
+                            output * HC_STREAMS,
+                            HC_STREAMS,
+                        )?,
+                        conv_history_bf16: read_range(
+                            &self.stream,
+                            &pool.conv_snapshots,
+                            (slot_index * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
+                            CONV_HISTORY_ELEMENTS,
+                        )?,
+                        recurrent_f32: read_range(
+                            &self.stream,
+                            &pool.recurrent,
+                            (1 + slot_index * MAX_TOKENS + token) * RECURRENT_STATE_ELEMENTS,
+                            RECURRENT_STATE_ELEMENTS,
+                        )?,
+                        position: slot.position + token as i64 + 1,
+                        ple_conv_history_bf16: match ple {
+                            Some(ple) => read_range(
+                                &self.stream,
+                                &ple.snapshots,
+                                (slot_index * MAX_TOKENS + token) * PLE_STATE_ELEMENTS,
+                                PLE_STATE_ELEMENTS,
+                            )?,
+                            None => Vec::new(),
+                        },
+                    });
+                }
+                let mut router_indices = Vec::with_capacity(token_count * 10);
+                let mut router_weights = Vec::with_capacity(token_count * 10);
+                for token in 0..token_count {
+                    let history = position * MAX_REQUESTS * MAX_TOKENS
+                        + self.scratch.output_compact[slot_index][token];
+                    router_indices.extend(read_range(
                         &self.stream,
-                        &self.scratch.output_streams,
-                        (slot_index * MAX_TOKENS + token) * HC_WIDTH,
-                        HC_WIDTH,
-                    )?,
-                    pending_block_bf16: read_range(
+                        &self.scratch.router_ids_history,
+                        history * 10,
+                        10,
+                    )?);
+                    router_weights.extend(read_range(
                         &self.stream,
-                        &self.scratch.output_pending_block,
-                        (slot_index * MAX_TOKENS + token) * HIDDEN_SIZE,
-                        HIDDEN_SIZE,
-                    )?,
-                    pending_injection_bf16: read_range(
-                        &self.stream,
-                        &self.scratch.output_pending_injection,
-                        (slot_index * MAX_TOKENS + token) * HC_STREAMS,
-                        HC_STREAMS,
-                    )?,
-                    conv_history_bf16: read_range(
-                        &self.stream,
-                        &self.states.conv_snapshots,
-                        (slot_index * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
-                        CONV_HISTORY_ELEMENTS,
-                    )?,
-                    recurrent_f32: read_range(
-                        &self.stream,
-                        &self.states.recurrent,
-                        (1 + slot_index * MAX_TOKENS + token) * RECURRENT_STATE_ELEMENTS,
-                        RECURRENT_STATE_ELEMENTS,
-                    )?,
-                    position: slot.position + token as i64 + 1,
+                        &self.scratch.router_weights_history,
+                        history * 10,
+                        10,
+                    )?);
+                }
+                requests.push(RequestOutput {
+                    request: decode.request,
+                    snapshots,
+                    router_indices,
+                    router_weights,
                 });
             }
-            let mut router_indices = Vec::with_capacity(token_count * 10);
-            let mut router_weights = Vec::with_capacity(token_count * 10);
-            for token in 0..token_count {
-                let compact = self.scratch.output_compact[slot_index][token];
-                router_indices.extend(read_range(
-                    &self.stream,
-                    &self.scratch.router_ids_history,
-                    compact * 10,
-                    10,
-                )?);
-                router_weights.extend(read_range(
-                    &self.stream,
-                    &self.scratch.router_weights_history,
-                    compact * 10,
-                    10,
-                )?);
-            }
-            requests.push(RequestOutput {
-                request: decode.request,
-                snapshots,
-                router_indices,
-                router_weights,
-            });
+            layers.push(LayerStepOutput { layer, requests });
         }
-        Ok(StepOutput { requests })
+        Ok(StepOutput { layers })
     }
 
     pub fn commit(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
@@ -1405,7 +1785,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                 maximum: token_count - 1,
             });
         }
-        self.states.restore_conv(&self.stream, index, accepted)?;
+        for pool in &self.states {
+            pool.restore_conv(&self.stream, index, accepted)?;
+        }
+        if let Some(ple) = &self.ple {
+            self.stream.copy_device_range(
+                &ple.snapshots,
+                (index * MAX_TOKENS + accepted) * PLE_STATE_ELEMENTS,
+                &ple.state,
+                (index + 1) * PLE_STATE_ELEMENTS,
+                PLE_STATE_ELEMENTS,
+            )?;
+            let slot = &mut self.slots[index];
+            let context = ple
+                .host
+                .hash
+                .advance(&slot.ngram_context, &slot.step_tokens[..=accepted]);
+            slot.ngram_context.copy_from_slice(&context);
+        }
         let slot = &mut self.slots[index];
         slot.recurrent_index = accepted;
         slot.position += accepted as i64 + 1;
@@ -1419,8 +1816,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             *target = slot.position;
         }
-        self.stream
-            .copy_from_host_async(&self.staging.position, &self.states.position)?;
+        // One pinned source cannot feed two copies in flight; positions are a few bytes.
+        for pool in &self.states {
+            self.stream
+                .copy_from_host_async(&self.staging.position, &pool.position)?
+                .synchronize()?;
+        }
         self.stream.synchronize()?;
         Ok(())
     }
@@ -1623,8 +2024,10 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
-    fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+    /// Step-output snapshots are kept for every executed layer.
+    fn new(ctx: &'ctx Context, layers: usize) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
+        let outputs = flat * layers;
         Ok(Self {
             inputs: ctx.allocate(flat * HC_WIDTH)?,
             streams_a: ctx.allocate(flat * HC_WIDTH)?,
@@ -1667,11 +2070,11 @@ impl<'ctx> Scratch<'ctx> {
             recurrent_accepted: ctx.allocate(MAX_REQUESTS)?,
             has_pending: ctx.allocate(flat)?,
             ones: ctx.allocate(flat)?,
-            router_ids_history: ctx.allocate(flat * 10)?,
-            router_weights_history: ctx.allocate(flat * 10)?,
-            output_streams: ctx.allocate(flat * HC_WIDTH)?,
-            output_pending_block: ctx.allocate(flat * HIDDEN_SIZE)?,
-            output_pending_injection: ctx.allocate(flat * HC_STREAMS)?,
+            router_ids_history: ctx.allocate(outputs * 10)?,
+            router_weights_history: ctx.allocate(outputs * 10)?,
+            output_streams: ctx.allocate(outputs * HC_WIDTH)?,
+            output_pending_block: ctx.allocate(outputs * HIDDEN_SIZE)?,
+            output_pending_injection: ctx.allocate(outputs * HC_STREAMS)?,
             output_compact: [[0; MAX_TOKENS]; MAX_REQUESTS],
             output_tokens: [0; MAX_REQUESTS],
         })
@@ -1681,10 +2084,13 @@ impl<'ctx> Scratch<'ctx> {
         &self,
         stream: &Stream<'ctx>,
         conv_snapshots: &DeviceBuffer<'ctx, u16>,
+        position: usize,
         slot: usize,
         token: usize,
         compact: usize,
     ) -> Result<(), ExecutorError> {
+        let output = (position * MAX_REQUESTS + slot) * MAX_TOKENS + token;
+        let history = position * MAX_REQUESTS * MAX_TOKENS + compact;
         for (source, target, width) in [
             (&self.streams_b, &self.output_streams, HC_WIDTH),
             (&self.pending_block, &self.output_pending_block, HIDDEN_SIZE),
@@ -1694,13 +2100,7 @@ impl<'ctx> Scratch<'ctx> {
                 HC_STREAMS,
             ),
         ] {
-            stream.copy_device_range(
-                source,
-                compact * width,
-                target,
-                (slot * MAX_TOKENS + token) * width,
-                width,
-            )?;
+            stream.copy_device_range(source, compact * width, target, output * width, width)?;
         }
         stream.copy_device_range(
             &self.conv_history,
@@ -1713,14 +2113,14 @@ impl<'ctx> Scratch<'ctx> {
             &self.router_ids,
             compact * 10,
             &self.router_ids_history,
-            compact * 10,
+            history * 10,
             10,
         )?;
         stream.copy_device_range(
             &self.router_weights,
             compact * 10,
             &self.router_weights_history,
-            compact * 10,
+            history * 10,
             10,
         )?;
         Ok(())
@@ -1813,31 +2213,50 @@ fn upload_tensor<'ctx>(
     Ok((staged, uploaded))
 }
 
-fn validate_layer0_package(package: &ValidatedPackage<'_>) -> Result<(), ExecutorError> {
+fn validate_package(
+    package: &ValidatedPackage<'_>,
+    layers: &[u32],
+    ple_layer: Option<u32>,
+) -> Result<(), ExecutorError> {
     match package.manifest().shape {
         ExecutionShape::GdnDecode(shape)
-            if shape.layer_index == 0
-                && shape.batch.min() == 1
+            if shape.batch.min() == 1
                 && shape.batch.max() == 16
                 && shape.max_speculative_tokens == 4 => {}
         _ => {
             return Err(ExecutorError::InvalidPackage(
-                "shape must be layer 0, batch 1..=16, S<=4".to_owned(),
+                "shape must be batch 1..=16, S<=4".to_owned(),
             ));
         }
     }
-    for spec in TENSOR_SPECS {
-        let (tensor, _) = package
-            .tensor(spec.name)
-            .ok_or_else(|| ExecutorError::MissingTensor(spec.name.to_owned()))?;
-        validate_descriptor(tensor, spec.dtype, spec.shape, spec.layout)?;
+    let mut expected = 0;
+    for &layer in layers {
+        let specs = TENSOR_SPECS.iter().map(|spec| ("", spec)).chain(
+            PLE_TENSOR_SPECS
+                .iter()
+                .filter(|_| ple_layer == Some(layer))
+                .map(|spec| ("ple.", spec)),
+        );
+        for (group, spec) in specs {
+            let name = format!("layers.{layer}.{group}{}", spec.name);
+            let (tensor, _) = package
+                .tensor(&name)
+                .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+            validate_descriptor(tensor, spec.dtype, spec.shape, spec.layout)?;
+            expected += 1;
+        }
     }
-    if package.manifest().tensors.len() != TENSOR_SPECS.len() {
+    if package.manifest().tensors.len() != expected {
         return Err(ExecutorError::InvalidPackage(
             "unexpected extra tensors".to_owned(),
         ));
     }
-    for spec in STATE_SPECS {
+    let ple_states: &[StateSpec] = if ple_layer.is_some() {
+        PLE_STATE_SPECS
+    } else {
+        &[]
+    };
+    for spec in STATE_SPECS.iter().chain(ple_states) {
         let state = package
             .manifest()
             .states
@@ -1882,6 +2301,7 @@ fn dimensions(shape: &[std::num::NonZeroU64]) -> Vec<u64> {
 }
 
 struct TensorSpec {
+    /// Name below `layers.<L>.`.
     name: &'static str,
     dtype: DType,
     shape: &'static [u64],
@@ -1897,154 +2317,233 @@ struct StateSpec {
 
 const TENSOR_SPECS: &[TensorSpec] = &[
     TensorSpec {
-        name: "layers.0.attn_hyper_connection.hc_norm.weight",
+        name: "attn_hyper_connection.hc_norm.weight",
         dtype: DType::Bf16,
         shape: &[10240],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.attn_hyper_connection.input_mix_weight_down_block_inject.weight",
+        name: "attn_hyper_connection.input_mix_weight_down_block_inject.weight",
         dtype: DType::Bf16,
         shape: &[336, 10240],
         layout: Layout::HcDownInjectV1,
     },
     TensorSpec {
-        name: "layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        name: "attn_hyper_connection.input_mix_weight_up.weight",
         dtype: DType::Bf16,
         shape: &[10240, 320],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.mlp_hyper_connection.hc_norm.weight",
+        name: "mlp_hyper_connection.hc_norm.weight",
         dtype: DType::Bf16,
         shape: &[10240],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
+        name: "mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
         dtype: DType::Bf16,
         shape: &[336, 10240],
         layout: Layout::HcDownInjectV1,
     },
     TensorSpec {
-        name: "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+        name: "mlp_hyper_connection.input_mix_weight_up.weight",
         dtype: DType::Bf16,
         shape: &[10240, 320],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.in_proj_qkvz.weight",
+        name: "linear_attn.in_proj_qkvz.weight",
         dtype: DType::Bf16,
         shape: &[16384, 2560],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q",
+        name: "linear_attn.in_proj_qkvz.sm80_w8a16_q",
         dtype: DType::I8,
         shape: &[16384, 2560],
         layout: Layout::W8a16Sm80V1,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale",
+        name: "linear_attn.in_proj_qkvz.sm80_w8a16_scale",
         dtype: DType::F32,
         shape: &[16384],
         layout: Layout::W8a16Sm80ScaleV1,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.in_proj_ba.weight",
+        name: "linear_attn.in_proj_ba.weight",
         dtype: DType::Bf16,
         shape: &[96, 2560],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.conv1d.weight",
+        name: "linear_attn.conv1d.weight",
         dtype: DType::Bf16,
         shape: &[10240, 4],
         layout: Layout::GdnConvV1,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.dt_bias",
+        name: "linear_attn.dt_bias",
         dtype: DType::Bf16,
         shape: &[48],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.A_log",
+        name: "linear_attn.A_log",
         dtype: DType::F32,
         shape: &[48],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.norm.weight",
+        name: "linear_attn.norm.weight",
         dtype: DType::Bf16,
         shape: &[128],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.linear_attn.out_proj.weight",
+        name: "linear_attn.out_proj.weight",
         dtype: DType::Bf16,
         shape: &[2560, 6144],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.mlp.gate.weight",
+        name: "mlp.gate.weight",
         dtype: DType::Bf16,
         shape: &[512, 2560],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.mlp.shared_expert_gate.weight",
+        name: "mlp.shared_expert_gate.weight",
         dtype: DType::Bf16,
         shape: &[1, 2560],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.mlp.shared_expert.gate_up_proj.weight",
+        name: "mlp.shared_expert.gate_up_proj.weight",
         dtype: DType::Bf16,
         shape: &[1280, 2560],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.mlp.shared_expert.down_proj.weight",
+        name: "mlp.shared_expert.down_proj.weight",
         dtype: DType::Bf16,
         shape: &[2560, 640],
         layout: Layout::RowMajor,
     },
     TensorSpec {
-        name: "layers.0.mlp.experts.w13_weight",
+        name: "mlp.experts.w13_weight",
         dtype: DType::U8,
         shape: &[512, 1280, 1280],
         layout: Layout::ModeloptNvfp4WeightV1,
     },
     TensorSpec {
-        name: "layers.0.mlp.experts.w13_weight_scale",
+        name: "mlp.experts.w13_weight_scale",
         dtype: DType::Fp8E4m3,
         shape: &[512, 1280, 160],
         layout: Layout::ModeloptNvfp4BlockScaleV1,
     },
     TensorSpec {
-        name: "layers.0.mlp.experts.w13_weight_scale_2",
+        name: "mlp.experts.w13_weight_scale_2",
         dtype: DType::F32,
         shape: &[512, 2],
         layout: Layout::ModeloptNvfp4GlobalScaleV1,
     },
     TensorSpec {
-        name: "layers.0.mlp.experts.w2_weight",
+        name: "mlp.experts.w2_weight",
         dtype: DType::U8,
         shape: &[512, 2560, 320],
         layout: Layout::ModeloptNvfp4WeightV1,
     },
     TensorSpec {
-        name: "layers.0.mlp.experts.w2_weight_scale",
+        name: "mlp.experts.w2_weight_scale",
         dtype: DType::Fp8E4m3,
         shape: &[512, 2560, 40],
         layout: Layout::ModeloptNvfp4BlockScaleV1,
     },
     TensorSpec {
-        name: "layers.0.mlp.experts.w2_weight_scale_2",
+        name: "mlp.experts.w2_weight_scale_2",
         dtype: DType::F32,
         shape: &[512],
         layout: Layout::ModeloptNvfp4GlobalScaleV1,
+    },
+];
+
+/// Names below `layers.<L>.ple.`; the FP8 table shards are host tensors, checked by PleHost.
+const PLE_TENSOR_SPECS: &[TensorSpec] = &[
+    TensorSpec {
+        name: "kv_proj.weight",
+        dtype: DType::Bf16,
+        shape: &[PLE_KV_WIDTH as u64, PLE_EMBED as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "norm_key.weight",
+        dtype: DType::Bf16,
+        shape: &[HC_WIDTH as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "norm_query.weight",
+        dtype: DType::Bf16,
+        shape: &[HC_WIDTH as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "norm_conv.weight",
+        dtype: DType::Bf16,
+        shape: &[HC_WIDTH as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "conv1d.weight",
+        dtype: DType::Bf16,
+        shape: &[HC_WIDTH as u64, 4],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "ple_embedding.layer_multipliers",
+        dtype: DType::I64,
+        shape: &[3],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "ple_embedding.ngram_heads_vocab_sizes",
+        dtype: DType::I64,
+        shape: &[16],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "ple_embedding.ngram_heads_offsets",
+        dtype: DType::I64,
+        shape: &[16],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "ple_embedding.eos_token_id",
+        dtype: DType::I64,
+        shape: &[1],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "ple_embedding.ngram_embedding.weight_scale",
+        dtype: DType::Bf16,
+        shape: &[1],
+        layout: Layout::RowMajor,
+    },
+];
+
+const PLE_STATE_SPECS: &[StateSpec] = &[
+    StateSpec {
+        name: "ple_conv",
+        dtype: DType::Bf16,
+        shape: &[HC_WIDTH as u64, PLE_STATE_LEN as u64],
+        layout: Layout::DimMajor,
+    },
+    StateSpec {
+        name: "ngram_context",
+        dtype: DType::I64,
+        shape: &[2],
+        layout: Layout::RowMajor,
     },
 ];
 

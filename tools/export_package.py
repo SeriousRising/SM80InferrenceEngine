@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Export one Qwen4Exp decoder layer into an sm80-exec/v2 package."""
+"""Export a contiguous range of Qwen4Exp GDN decoder layers into an sm80-exec/v2 package.
+
+The PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard tensor becomes a
+`host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
+maps those files read-only and checks every hash before use.
+"""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -32,6 +38,10 @@ SAFETENSORS_DTYPES = {
     "F32": "f32",
     "F8_E4M3": "fp8e4m3",
 }
+PLE_STATES = (
+    ("ple_conv", "bf16", "10240,9", "dim-major"),
+    ("ngram_context", "i64", "2", "row-major"),
+)
 STATES = (
     ("gdn_conv", "bf16", "10240,7", "dim-major"),
     ("gdn_recurrent", "f32", "5,48,128,128", "head-value-key"),
@@ -66,6 +76,24 @@ def sha256_file(path):
                 digest.update(chunk)
         _FILE_HASHES[key] = digest.hexdigest()
     return _FILE_HASHES[key]
+
+
+def hash_file_and_ranges(path, ranges):
+    """SHA-256 of the whole file and of each (start, end) byte range, in one sequential read."""
+    whole = hashlib.sha256()
+    digests = [hashlib.sha256() for _ in ranges]
+    position = 0
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(CHUNK_BYTES), b""):
+            whole.update(chunk)
+            end = position + len(chunk)
+            for (start, stop), digest in zip(ranges, digests):
+                if start < end and stop > position:
+                    digest.update(chunk[max(start, position) - position : min(stop, end) - position])
+            position = end
+    stat = os.stat(path)
+    _FILE_HASHES[(str(path), stat.st_size, stat.st_mtime_ns)] = whole.hexdigest()
+    return [digest.hexdigest() for digest in digests]
 
 
 def shape_bytes(shape, dtype):
@@ -518,11 +546,122 @@ def build_tensors(checkpoint, layer):
     return tensors
 
 
+class ConfigValue:
+    """A provenance source that is a config.json field rather than a checkpoint tensor."""
+
+    def __init__(self, path):
+        self.name = f"config.json:{path}"
+
+
+class HostTensor:
+    def __init__(self, name, source):
+        self.name = name
+        self.source = source
+        self.dtype = source.dtype
+        self.shape = source.shape
+        self.file = Path(source.shard.path).name
+        self.offset = source.shard.data_start + source.start
+        self.byte_length = source.byte_length
+        self.sha256 = None
+
+
+def build_ple(checkpoint, layer):
+    """PLE weights as package tensors and the n-gram table as host tensors.
+
+    Follows vllm/models/qwen4_exp/nvidia/ple_layer.py:96-134 (kv_proj merges key_proj and
+    value_proj, model.py:159-160) and ngram_embedding.py:795-825,1003-1035 (table shards)."""
+    config = checkpoint.config["text_config"]
+    hidden = config["hidden_size"]
+    width = config["hc_count"] * hidden
+    embed = config["ple_embed_dim"]
+    ngram = config["ngram_size"]
+    heads = (ngram - 1) * config["heads_per_ngram"]
+    kernel = config["ple_conv_kernel_size"]
+    parts = config["split_ngram_parts"]
+    if config.get("ple_embedding_dtype") != "float8_e4m3fn" or embed % heads:
+        raise ExportError("PLE export supports FP8 E4M3 tables with whole n-gram heads")
+    prefix = f"model.language_model.layers.{layer}.ple"
+    package_prefix = f"layers.{layer}.ple"
+
+    def source(suffix, dtype, shape):
+        return expect(checkpoint.tensor(f"{prefix}.{suffix}"), dtype, shape)
+
+    tensors = [
+        concat_tensor(
+            f"{package_prefix}.kv_proj.weight",
+            "bf16",
+            (width + hidden, embed),
+            "row-major",
+            [source("key_proj.weight", "bf16", (width, embed)), source("value_proj.weight", "bf16", (hidden, embed))],
+        )
+    ]
+    for norm in ("norm_key", "norm_query", "norm_conv"):
+        tensors.append(direct_tensor(f"{package_prefix}.{norm}.weight", source(f"{norm}.weight", "bf16", (width,))))
+    tensors.append(
+        direct_tensor(
+            f"{package_prefix}.conv1d.weight", source("conv1d.weight", "bf16", (width, 1, kernel)), (width, kernel)
+        )
+    )
+    sizes = source("ple_embedding.ngram_heads_vocab_sizes", "i64", (heads,))
+    for name, shape in (
+        ("layer_multipliers", (ngram,)),
+        ("ngram_heads_vocab_sizes", (heads,)),
+        ("ngram_heads_offsets", (heads,)),
+    ):
+        tensors.append(direct_tensor(f"{package_prefix}.ple_embedding.{name}", source(f"ple_embedding.{name}", "i64", shape)))
+    tensors.append(
+        direct_tensor(
+            f"{package_prefix}.ple_embedding.ngram_embedding.weight_scale",
+            source("ple_embedding.ngram_embedding.weight_scale", "bf16", (1,)),
+        )
+    )
+    # The hash's EOS boundary token (ngram_embedding.py:762); carried so the package stands alone.
+    eos = struct.pack("<q", config["eos_token_id"])
+    tensors.append(
+        PackageTensor(
+            f"{package_prefix}.ple_embedding.eos_token_id",
+            "i64",
+            (1,),
+            "row-major",
+            "config-value",
+            [ConfigValue("text_config.eos_token_id")],
+            lambda: iter((eos,)),
+        )
+    )
+
+    total = sum(struct.unpack(f"<{heads}q", sizes.read()))
+    divisor = config["make_ngram_vocab_size_divisible_by"]
+    padded = (total + divisor - 1) // divisor * divisor
+    shard_rows = (padded + parts - 1) // parts
+    head_dim = embed // heads
+    host = []
+    for index in range(parts):
+        rows = max(0, min(shard_rows, padded - index * shard_rows))
+        name = f"ple_embedding.ngram_embedding.shard_{index}.weight"
+        host.append(HostTensor(f"{package_prefix}.{name}", source(name, "fp8e4m3", (rows, head_dim))))
+    return tensors, host
+
+
+def hash_host_tensors(host):
+    by_file = {}
+    for tensor in host:
+        by_file.setdefault(tensor.source.shard.path, []).append(tensor)
+
+    def run(item):
+        path, tensors = item
+        ranges = [(tensor.offset, tensor.offset + tensor.byte_length) for tensor in tensors]
+        for tensor, digest in zip(tensors, hash_file_and_ranges(path, ranges)):
+            tensor.sha256 = digest
+
+    with ThreadPoolExecutor(max_workers=min(8, len(by_file) or 1)) as pool:
+        list(pool.map(run, by_file.items()))
+
+
 def align(value):
     return (value + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
 
 
-def manifest_lines(checkpoint, tensors, file_bytes, project_root):
+def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
     lines = [
         FORMAT_VERSION,
         f"model {checkpoint.config['model_type']}",
@@ -539,12 +678,12 @@ def manifest_lines(checkpoint, tensors, file_bytes, project_root):
     lines.extend(
         (
             "exporter export_package.py v2",
-            "shape gdn_decode 0 1 16 4",
+            f"shape gdn_decode {layers[0] if layers[0] == layers[-1] else f'{layers[0]}-{layers[-1]}'} 1 16 4",
             f"alignment {ALIGNMENT}",
             f"file_bytes {file_bytes}",
         )
     )
-    for name, dtype, shape, layout in STATES:
+    for name, dtype, shape, layout in STATES + (PLE_STATES if host else ()):
         lines.append(f"state {name} {dtype} {shape} {layout}")
     for name, absolute, relative in TOLERANCES:
         lines.append(f"tolerance {name} {absolute} {relative}")
@@ -554,17 +693,24 @@ def manifest_lines(checkpoint, tensors, file_bytes, project_root):
             f"tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} "
             f"{tensor.layout} {tensor.offset} {tensor.byte_length} {tensor.sha256}"
         )
+    for tensor in host:
+        lines.append(
+            f"host_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} row-major "
+            f"{tensor.file} {tensor.offset} {tensor.byte_length} {tensor.sha256}"
+        )
     for tensor in tensors:
         sources = ",".join(source.name for source in tensor.sources)
         lines.append(f"provenance {tensor.name} {tensor.transform} {sources}")
+    for tensor in host:
+        lines.append(f"provenance {tensor.name} host-copy {tensor.source.name}")
     lines.append("end")
     return lines
 
 
-def build_manifest(checkpoint, tensors, project_root):
+def build_manifest(checkpoint, tensors, host, layers, project_root):
     file_bytes = 0
     for _ in range(100):
-        lines = manifest_lines(checkpoint, tensors, file_bytes, project_root)
+        lines = manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root)
         offset = align(len("\n".join(lines).encode("ascii")) + 1)
         for tensor in tensors:
             tensor.offset = offset
@@ -576,19 +722,35 @@ def build_manifest(checkpoint, tensors, project_root):
     raise ExportError("manifest offsets did not converge")
 
 
-def export_package(layer, checkpoint_dir, output_file):
-    if layer != 0:
-        raise ExportError("package v2 currently supports only layer 0")
+def export_package(layers, checkpoint_dir, output_file):
+    """Export `layers`: one layer index or an inclusive (first, last) pair."""
+    first, last = (layers, layers) if isinstance(layers, int) else layers
+    layers = list(range(first, last + 1))
+    if not layers or first < 0:
+        raise ExportError("layer range must be nonempty and ascending")
     output = Path(output_file)
     checkpoint = Checkpoint(checkpoint_dir)
     try:
         if output.resolve().is_relative_to(checkpoint.root.resolve()):
             raise ExportError("output must be outside the read-only checkpoint directory")
+        text = checkpoint.config["text_config"]
+        layer_types = text.get("layer_types")
+        if layer_types and any(layer_types[layer] != "linear_attention" for layer in layers):
+            raise ExportError("every exported layer must be a GDN (linear_attention) layer")
         project_root = Path(__file__).resolve().parents[1]
-        tensors = build_tensors(checkpoint, layer)
+        tensors = []
+        host = []
+        for layer in layers:
+            tensors.extend(build_tensors(checkpoint, layer))
+            # vLLM attaches PLE to zero-based layer i when i + 1 is in ple_layer_ids (model.py:209-224).
+            if layer + 1 in text.get("ple_layer_ids", []):
+                ple_tensors, ple_host = build_ple(checkpoint, layer)
+                tensors.extend(ple_tensors)
+                host.extend(ple_host)
         for tensor in tensors:
             tensor.hash()
-        header = build_manifest(checkpoint, tensors, project_root)
+        hash_host_tensors(host)
+        header = build_manifest(checkpoint, tensors, host, layers, project_root)
         if tensors[0].offset != align(len(header)):
             raise ExportError("internal manifest alignment error")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -621,6 +783,7 @@ def export_package(layer, checkpoint_dir, output_file):
             "output": str(output),
             "sha256": sha256_file(output),
             "tensor_count": len(tensors),
+            "host_tensor_count": len(host),
         }
     finally:
         checkpoint.close()
@@ -628,12 +791,20 @@ def export_package(layer, checkpoint_dir, output_file):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layer", type=int, required=True)
+    parser.add_argument("--layer", type=int, help="one layer (same as --layers N)")
+    parser.add_argument("--layers", help="inclusive layer range such as 0-2")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
+    if (args.layer is None) == (args.layers is None):
+        parser.error("use exactly one of --layer or --layers")
+    if args.layers is not None:
+        first, _, last = args.layers.partition("-")
+        layers = (int(first), int(last or first))
+    else:
+        layers = args.layer
     try:
-        result = export_package(args.layer, args.checkpoint, args.output)
+        result = export_package(layers, args.checkpoint, args.output)
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")
     print(json.dumps(result, sort_keys=True))

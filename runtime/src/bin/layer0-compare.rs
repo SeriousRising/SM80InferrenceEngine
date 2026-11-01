@@ -1,12 +1,19 @@
 use sm80_runtime::execution_package::{ExecutionPackage, Tolerance};
+use sm80_runtime::host_tensors::HostTensors;
 use sm80_runtime::reference::npz::{NpyArray, Npz};
-use sm80_runtime::reference::{Layer0Reference, RequestInput, RequestOutput, RequestState};
-use std::collections::HashMap;
+use sm80_runtime::reference::{
+    RangeInput, RangeReference, RangeState, RequestInput, RequestOutput, RequestState,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
+
+const USAGE: &str =
+    "usage: layer0-compare --package PACKAGE.qep --npz REFERENCE.npz [--ple-dir CHECKPOINT_DIR]";
 
 fn main() -> ExitCode {
     match run() {
@@ -19,25 +26,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// Rust CPU reference vs the NumPy reference NPZ (tools/reference_layer0.py), for layer 0 or
+/// every layer of a range package (request_R_layer_L_* arrays).
 fn run() -> Result<bool, Box<dyn Error>> {
     let mut package = None;
     let mut npz = None;
+    let mut ple_dir = None;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
+        let mut value = || arguments.next().map(PathBuf::from).ok_or(USAGE);
         match argument.to_str() {
-            Some("--package") => {
-                package = Some(PathBuf::from(
-                    arguments.next().ok_or("--package needs a path")?,
-                ))
-            }
-            Some("--npz") => {
-                npz = Some(PathBuf::from(arguments.next().ok_or("--npz needs a path")?))
-            }
-            _ => {
-                return Err(
-                    "usage: layer0-compare --package PACKAGE.qep --npz REFERENCE.npz".into(),
-                );
-            }
+            Some("--package") => package = Some(value()?),
+            Some("--npz") => npz = Some(value()?),
+            Some("--ple-dir") => ple_dir = Some(value()?),
+            _ => return Err(USAGE.into()),
         }
     }
     let package = package.ok_or("missing --package")?;
@@ -47,9 +49,23 @@ fn run() -> Result<bool, Box<dyn Error>> {
     let package_bytes = fs::read(package)?;
     let package = ExecutionPackage::parse(&package_bytes)?.validate()?;
     let tolerances: HashMap<_, _> = package.manifest().tolerances.iter().cloned().collect();
-    let model = Layer0Reference::from_package(package)?;
-    let config = model.config();
+    let host = match (&ple_dir, package.manifest().host_tensors.is_empty()) {
+        (_, true) => None,
+        (Some(directory), false) => Some(Arc::new(HostTensors::open(
+            &package.manifest().host_tensors,
+            directory,
+        )?)),
+        (None, false) => return Err("the package has PLE; pass --ple-dir".into()),
+    };
+    let model = RangeReference::from_package(&package, host)?;
+    let config = model.layers[0].model.config().clone();
+    let indices: Vec<u32> = model.layers.iter().map(|layer| layer.index).collect();
+    let indexed = expected.contains(&format!("request_0_layer_{}_streams", indices[0]));
+    if !indexed && indices != [0] {
+        return Err("the NPZ has no request_R_layer_L_* arrays for this range".into());
+    }
     let mut inputs = Vec::new();
+    let mut states = Vec::new();
     for request in 0..16 {
         let name = format!("request_{request}_input_streams");
         if !expected.contains(&name) {
@@ -59,9 +75,32 @@ fn run() -> Result<bool, Box<dyn Error>> {
         if array.shape.len() != 3 || array.shape[1..] != [config.hc_count, config.hidden_size] {
             return Err(format!("invalid input shape for request {request}").into());
         }
-        inputs.push(RequestInput {
-            tokens: array.shape[0],
-            streams: array.f32()?.to_vec(),
+        let tokens = array.shape[0];
+        let (token_ids, ngram_context, ple_history) = match model.ple() {
+            Some(ple) => (
+                expected
+                    .get(&format!("request_{request}_token_ids"))?
+                    .i64()?
+                    .to_vec(),
+                expected
+                    .get(&format!("request_{request}_ngram_context"))?
+                    .i64()?
+                    .to_vec(),
+                vec![0.0; config.hc_count * config.hidden_size * ple.state_len()],
+            ),
+            None => (vec![0; tokens], Vec::new(), Vec::new()),
+        };
+        inputs.push(RangeInput {
+            input: RequestInput {
+                tokens,
+                streams: array.f32()?.to_vec(),
+            },
+            token_ids,
+        });
+        states.push(RangeState {
+            layers: vec![RequestState::zeros(&config); indices.len()],
+            ngram_context,
+            ple_history,
         });
     }
     if inputs.is_empty() {
@@ -72,108 +111,125 @@ fn run() -> Result<bool, Box<dyn Error>> {
     {
         return Err("NPZ request indices are not contiguous".into());
     }
-    let states = vec![RequestState::zeros(config); inputs.len()];
     let loaded = Instant::now();
     let actual = model.run_decode_step(&inputs, &states)?;
     let forwarded = Instant::now();
     let mut passed = true;
-    let mut stats = FloatStats::default();
-    let mut positions_mismatch = 0_usize;
-    let mut router_mismatch = 0_usize;
-    let mut router_ties = 0_usize;
-    let mut router_tie_exceptions = 0_usize;
-    for (request, output) in actual.iter().enumerate() {
-        let tokens = output.tokens();
-        compare_float(
-            "streams",
-            &output.streams,
-            expected.get(&format!("request_{request}_streams"))?,
-            &[tokens, config.hc_count, config.hidden_size],
-            tolerance(&tolerances, "layer_output")?,
-            &mut stats,
-        );
-        compare_float(
-            "pending_block",
-            &output.pending_block,
-            expected.get(&format!("request_{request}_pending_block"))?,
-            &[tokens, config.hidden_size],
-            tolerance(&tolerances, "hc_pending")?,
-            &mut stats,
-        );
-        compare_float(
-            "pending_injection",
-            &output.pending_injection,
-            expected.get(&format!("request_{request}_pending_injection"))?,
-            &[tokens, config.hc_count],
-            tolerance(&tolerances, "hc_pending")?,
-            &mut stats,
-        );
-        compare_float(
-            "conv_states",
-            &output.conv_states,
-            expected.get(&format!("request_{request}_conv_states"))?,
-            &[tokens, config.conv_dim(), config.conv_kernel_size - 1],
-            tolerance(&tolerances, "gdn_conv")?,
-            &mut stats,
-        );
-        compare_float(
-            "recurrent_states",
-            &output.recurrent_states,
-            expected.get(&format!("request_{request}_recurrent_states"))?,
-            &[
+    for (layer, outputs) in indices.iter().zip(&actual) {
+        let mut stats = BTreeMap::new();
+        let mut positions_mismatch = 0_usize;
+        let mut router_mismatch = 0_usize;
+        let mut router_ties = 0_usize;
+        let mut router_tie_exceptions = 0_usize;
+        for (request, output) in outputs.iter().enumerate() {
+            let prefix = if indexed {
+                format!("request_{request}_layer_{layer}_")
+            } else {
+                format!("request_{request}_")
+            };
+            let tokens = output.tokens();
+            let width = config.hc_count * config.hidden_size;
+            let recurrent = [
                 tokens,
                 config.num_value_heads,
                 config.value_head_dim,
                 config.key_head_dim,
-            ],
-            tolerance(&tolerances, "gdn_recurrent")?,
-            &mut stats,
-        );
-        compare_float(
-            "router_weights",
-            &output.router_weights,
-            expected.get(&format!("request_{request}_router_weights"))?,
-            &[tokens, config.top_k],
-            tolerance(&tolerances, "layer_output")?,
-            &mut stats,
-        );
-        let positions = expected.get(&format!("request_{request}_positions"))?;
-        expect_shape(positions, &[tokens])?;
-        for (&actual, &reference) in output.positions.iter().zip(positions.i64()?) {
-            positions_mismatch += usize::from(actual != reference);
+            ];
+            let mut checks: Vec<(&str, &[f32], Vec<usize>, &str)> = vec![
+                (
+                    "streams",
+                    &output.streams,
+                    vec![tokens, config.hc_count, config.hidden_size],
+                    "layer_output",
+                ),
+                (
+                    "pending_block",
+                    &output.pending_block,
+                    vec![tokens, config.hidden_size],
+                    "hc_pending",
+                ),
+                (
+                    "pending_injection",
+                    &output.pending_injection,
+                    vec![tokens, config.hc_count],
+                    "hc_pending",
+                ),
+                (
+                    "conv_states",
+                    &output.conv_states,
+                    vec![tokens, config.conv_dim(), config.conv_kernel_size - 1],
+                    "gdn_conv",
+                ),
+                (
+                    "recurrent_states",
+                    &output.recurrent_states,
+                    recurrent.to_vec(),
+                    "gdn_recurrent",
+                ),
+                (
+                    "router_weights",
+                    &output.router_weights,
+                    vec![tokens, config.top_k],
+                    "layer_output",
+                ),
+            ];
+            if !output.ple_conv_states.is_empty() {
+                let window = output.ple_conv_states.len() / (tokens * width);
+                checks.push((
+                    "ple_conv_states",
+                    &output.ple_conv_states,
+                    vec![tokens, width, window],
+                    "gdn_conv",
+                ));
+            }
+            for (name, values, shape, tolerance_name) in checks {
+                compare_float(
+                    name,
+                    values,
+                    expected.get(&format!("{prefix}{name}"))?,
+                    &shape,
+                    tolerance(&tolerances, tolerance_name)?,
+                    stats.entry(name).or_default(),
+                );
+            }
+            let positions = expected.get(&format!("{prefix}positions"))?;
+            expect_shape(positions, &[tokens])?;
+            for (&actual, &reference) in output.positions.iter().zip(positions.i64()?) {
+                positions_mismatch += usize::from(actual != reference);
+            }
+            let router = expected.get(&format!("{prefix}router_indices"))?;
+            expect_shape(router, &[tokens, config.top_k])?;
+            compare_router(
+                output,
+                router.i32()?,
+                config.num_experts,
+                config.top_k,
+                &mut router_mismatch,
+                &mut router_ties,
+                &mut router_tie_exceptions,
+            );
         }
-        let indices = expected.get(&format!("request_{request}_router_indices"))?;
-        expect_shape(indices, &[tokens, config.top_k])?;
-        compare_router(
-            output,
-            indices.i32()?,
-            config.num_experts,
-            config.top_k,
-            &mut router_mismatch,
-            &mut router_ties,
-            &mut router_tie_exceptions,
+        if indexed {
+            println!("layer {layer}");
+        }
+        for (name, stats) in &stats {
+            print_float_stats(name, stats);
+        }
+        println!(
+            "positions mismatches={positions_mismatch} {}",
+            if positions_mismatch == 0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
         );
+        println!(
+            "router_indices mismatches={router_mismatch} tie_tokens={router_ties} tie_exceptions={router_tie_exceptions} {}",
+            if router_mismatch == 0 { "PASS" } else { "FAIL" }
+        );
+        passed &= stats.values().all(|stats| stats.failures == 0);
+        passed &= positions_mismatch == 0 && router_mismatch == 0;
     }
-    print_float_stats("streams", &stats.streams);
-    print_float_stats("pending_block", &stats.pending_block);
-    print_float_stats("pending_injection", &stats.pending_injection);
-    print_float_stats("conv_states", &stats.conv_states);
-    print_float_stats("recurrent_states", &stats.recurrent_states);
-    print_float_stats("router_weights", &stats.router_weights);
-    println!(
-        "positions mismatches={positions_mismatch} {}",
-        if positions_mismatch == 0 {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
-    println!(
-        "router_indices mismatches={router_mismatch} tie_tokens={router_ties} tie_exceptions={router_tie_exceptions} {}",
-        if router_mismatch == 0 { "PASS" } else { "FAIL" }
-    );
-    passed &= stats.passed();
-    passed &= positions_mismatch == 0 && router_mismatch == 0;
     let finished = Instant::now();
     println!("load_seconds={:.6}", (loaded - started).as_secs_f64());
     println!("forward_seconds={:.6}", (forwarded - loaded).as_secs_f64());
@@ -203,31 +259,6 @@ fn expect_shape(array: &NpyArray, expected: &[usize]) -> Result<(), Box<dyn Erro
 }
 
 #[derive(Default)]
-struct FloatStats {
-    streams: ErrorStats,
-    pending_block: ErrorStats,
-    pending_injection: ErrorStats,
-    conv_states: ErrorStats,
-    recurrent_states: ErrorStats,
-    router_weights: ErrorStats,
-}
-
-impl FloatStats {
-    fn passed(&self) -> bool {
-        [
-            &self.streams,
-            &self.pending_block,
-            &self.pending_injection,
-            &self.conv_states,
-            &self.recurrent_states,
-            &self.router_weights,
-        ]
-        .iter()
-        .all(|stats| stats.failures == 0)
-    }
-}
-
-#[derive(Default)]
 struct ErrorStats {
     max_absolute: f64,
     max_relative: f64,
@@ -240,33 +271,16 @@ fn compare_float(
     expected: &NpyArray,
     shape: &[usize],
     tolerance: &Tolerance,
-    stats: &mut FloatStats,
+    target: &mut ErrorStats,
 ) {
     if let Err(error) =
         expect_shape(expected, shape).and_then(|_| expected.f32().map(|_| ()).map_err(Into::into))
     {
         println!("{name} max_abs=NA max_rel=NA failures=1 FAIL ({error})");
-        match name {
-            "streams" => stats.streams.failures += 1,
-            "pending_block" => stats.pending_block.failures += 1,
-            "pending_injection" => stats.pending_injection.failures += 1,
-            "conv_states" => stats.conv_states.failures += 1,
-            "recurrent_states" => stats.recurrent_states.failures += 1,
-            "router_weights" => stats.router_weights.failures += 1,
-            _ => unreachable!(),
-        }
+        target.failures += 1;
         return;
     }
     let reference = expected.f32().unwrap();
-    let target = match name {
-        "streams" => &mut stats.streams,
-        "pending_block" => &mut stats.pending_block,
-        "pending_injection" => &mut stats.pending_injection,
-        "conv_states" => &mut stats.conv_states,
-        "recurrent_states" => &mut stats.recurrent_states,
-        "router_weights" => &mut stats.router_weights,
-        _ => unreachable!(),
-    };
     if actual.len() != reference.len() {
         target.failures += 1;
         return;

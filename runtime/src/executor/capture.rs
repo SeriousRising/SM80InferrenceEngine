@@ -4,10 +4,12 @@ use std::time::Instant;
 
 use crate::cuda::Context;
 use crate::execution_package::{ExecutionPackage, Tolerance};
-use crate::reference::{Layer0Reference, RequestInput, RequestOutput, RequestState};
+use crate::reference::{
+    RangeInput, RangeReference, RangeState, RequestInput, RequestOutput, RequestState,
+};
 
 use super::compare::{
-    ENVELOPE_SCALE, ErrorStats, OutputComparisons, compare_router_sets, envelope, verdict,
+    ENVELOPE_SCALE, ErrorStats, OutputComparisons, compare_router_sets, envelope_for, verdict,
 };
 use super::e1::{
     BenchmarkReport, PhaseTiming, benchmark_report, bf16_to_f32, expect_shape, f32_to_bf16,
@@ -15,8 +17,31 @@ use super::e1::{
 use super::npz::NpzFile;
 use super::{
     CONV_DIM, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, InitialState,
-    Layer0Executor, PendingInput, RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput,
+    Layer0Executor, LayerState, PLE_STATE_LEN, PendingInput, RECURRENT_STATE_ELEMENTS,
+    RequestOutput as NativeRequestOutput,
 };
+
+/// Array-name prefix of one layer in a capture: layer 0 is unprefixed, layer L uses
+/// `layerLL_` (patches/vllm/capture/models/qwen4_exp/nvidia/layer0_capture.py, Unit R).
+fn layer_prefix(layer: u32) -> String {
+    if layer == 0 {
+        String::new()
+    } else {
+        format!("layer{layer:02}_")
+    }
+}
+
+/// `{prefix}{name}`, falling back to the unprefixed step-wide array.
+fn layer_array<'a>(
+    capture: &'a NpzFile,
+    prefix: &str,
+    name: &str,
+) -> Result<&'a super::npz::NpyArray, ExecutorError> {
+    match capture.arrays.get(&format!("{prefix}{name}")) {
+        Some(array) => Ok(array),
+        None => capture.get(name),
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Group {
@@ -27,6 +52,8 @@ enum Group {
 pub(super) struct CaptureRequest {
     group: Group,
     request: usize,
+    /// Speculative requests: vLLM's num_accepted_tokens for this step; 0 otherwise.
+    accepted: usize,
     token_indices: Vec<usize>,
     input: RequestInput,
     pub(super) state: RequestState,
@@ -73,15 +100,18 @@ pub fn run_capture_comparison_with_bench(
         source,
     })?;
     timing.package_read_seconds = started.elapsed().as_secs_f64();
-    let reference =
-        Layer0Reference::from_package(ExecutionPackage::parse(&package_bytes)?.validate()?)
-            .map_err(|error| ExecutorError::Npz(error.to_string()))?;
+    let (options, host_seconds) = super::open_host_tensors(&package_bytes, options)?;
+    timing.host_table_seconds = host_seconds;
     let (executor, load_timing) = Layer0Executor::load_with_options(
         ctx,
         ExecutionPackage::parse(&package_bytes)?,
         kernels_dir,
-        options,
+        &options,
     )?;
+    let validated = ExecutionPackage::parse(&package_bytes)?.validate()?;
+    let reference =
+        RangeReference::for_layers(&validated, options.host_tensors.clone(), executor.layers())
+            .map_err(|error| ExecutorError::Npz(error.to_string()))?;
     timing.load = load_timing;
     run_with_executor(
         executor,
@@ -101,8 +131,10 @@ pub(super) fn run_capture_without_reference(
     capture_dir: impl AsRef<Path>,
     step: &str,
     benchmark_steps: usize,
+    options: &ExecutorOptions,
 ) -> Result<CaptureReport, ExecutorError> {
-    let executor = Layer0Executor::load_impl(ctx, package, kernels_dir.as_ref(), false)?;
+    let (executor, _) =
+        Layer0Executor::load_timed_impl(ctx, package, kernels_dir.as_ref(), false, options)?;
     run_with_executor(
         executor,
         capture_dir.as_ref(),
@@ -117,7 +149,7 @@ fn run_with_executor(
     mut executor: Layer0Executor<'_>,
     capture_dir: &Path,
     step: &str,
-    reference: Option<&Layer0Reference<'_>>,
+    reference: Option<&RangeReference<'_>>,
     benchmark_steps: usize,
     mut timing: PhaseTiming,
 ) -> Result<CaptureReport, ExecutorError> {
@@ -125,22 +157,53 @@ fn run_with_executor(
         return Err(ExecutorError::Npz("invalid capture step name".to_owned()));
     }
     let capture = NpzFile::read(capture_dir.join(format!("{step}.npz")))?;
-    let requests = read_requests(&capture)?;
+    let layers = executor.layers().to_vec();
+    let prefixes: Vec<String> = layers.iter().map(|&layer| layer_prefix(layer)).collect();
+    // Requests of every layer, in the same group/request order (one metadata builder per step).
+    let per_layer = prefixes
+        .iter()
+        .map(|prefix| read_requests(&capture, prefix))
+        .collect::<Result<Vec<_>, _>>()?;
+    let requests = &per_layer[0];
+    if per_layer.iter().any(|layer| layer.len() != requests.len()) {
+        return Err(ExecutorError::Npz(
+            "capture layers disagree on the request count".to_owned(),
+        ));
+    }
+    let ple = match executor.ple_host() {
+        Some((layer, _)) => Some(read_ple(&capture, &layer_prefix(layer), requests)?),
+        None => None,
+    };
     let mut decodes = Vec::with_capacity(requests.len());
-    for request in &requests {
+    for (index, request) in requests.iter().enumerate() {
         let handle = executor.acquire()?;
         executor.initialize(
             handle,
             &InitialState {
-                conv_history_bf16: request
-                    .state
-                    .conv_history
+                layers: per_layer
                     .iter()
-                    .copied()
-                    .map(f32_to_bf16)
+                    .map(|layer| LayerState {
+                        conv_history_bf16: layer[index]
+                            .state
+                            .conv_history
+                            .iter()
+                            .copied()
+                            .map(f32_to_bf16)
+                            .collect(),
+                        recurrent_f32: layer[index].state.recurrent.clone(),
+                    })
                     .collect(),
-                recurrent_f32: request.state.recurrent.clone(),
                 position: request.state.position,
+                ngram_context: ple
+                    .as_ref()
+                    .map_or_else(Vec::new, |ple| ple.contexts[index].clone()),
+                ple_conv_bf16: ple.as_ref().map_or_else(Vec::new, |ple| {
+                    ple.histories[index]
+                        .iter()
+                        .copied()
+                        .map(f32_to_bf16)
+                        .collect()
+                }),
             },
         )?;
         decodes.push(DecodeRequest {
@@ -152,6 +215,9 @@ fn run_with_executor(
                 .copied()
                 .map(f32_to_bf16)
                 .collect(),
+            token_ids: ple
+                .as_ref()
+                .map_or_else(Vec::new, |ple| ple.token_ids[index].clone()),
             entry_pending: match (
                 &request.state.pending_block,
                 &request.state.pending_injection,
@@ -164,35 +230,113 @@ fn run_with_executor(
             },
         });
     }
-    let inputs: Vec<_> = requests
-        .iter()
-        .map(|request| request.input.clone())
-        .collect();
-    let states: Vec<_> = requests
-        .iter()
-        .map(|request| request.state.clone())
-        .collect();
-    let reference_outputs = reference
-        .map(|model| model.run_decode_step(&inputs, &states))
-        .transpose()
-        .map_err(|error| ExecutorError::Npz(error.to_string()))?;
+    let reference_outputs = match reference {
+        Some(model) => {
+            let inputs: Vec<_> = requests
+                .iter()
+                .enumerate()
+                .map(|(index, request)| RangeInput {
+                    input: request.input.clone(),
+                    token_ids: ple.as_ref().map_or_else(
+                        || vec![0; request.input.tokens],
+                        |ple| ple.token_ids[index].clone(),
+                    ),
+                })
+                .collect();
+            let states: Vec<_> = (0..requests.len())
+                .map(|index| RangeState {
+                    layers: per_layer
+                        .iter()
+                        .enumerate()
+                        .map(|(position, layer)| {
+                            let mut state = layer[index].state.clone();
+                            if position > 0 {
+                                state.pending_block = None;
+                                state.pending_injection = None;
+                            }
+                            state
+                        })
+                        .collect(),
+                    ngram_context: ple
+                        .as_ref()
+                        .map_or_else(Vec::new, |ple| ple.contexts[index].clone()),
+                    ple_history: ple
+                        .as_ref()
+                        .map_or_else(Vec::new, |ple| ple.histories[index].clone()),
+                })
+                .collect();
+            Some(
+                model
+                    .run_decode_step(&inputs, &states)
+                    .map_err(|error| ExecutorError::Npz(error.to_string()))?,
+            )
+        }
+        None => None,
+    };
     let (native, step_timing) = executor.step_timed(&decodes)?;
     timing.step = step_timing;
     let started = Instant::now();
-    let mut report = CaptureComparison::default();
-    for (index, request) in requests.iter().enumerate() {
-        compare_request(
-            &executor,
-            &capture,
-            request,
-            &native.requests[index],
-            reference_outputs.as_ref().map(|outputs| &outputs[index]),
-            &mut report,
-        )?;
+    let mut passed = true;
+    let single = layers == [0];
+    for (position, prefix) in prefixes.iter().enumerate() {
+        let mut report = CaptureComparison {
+            layer: layers[position],
+            ..CaptureComparison::default()
+        };
+        for (index, request) in per_layer[position].iter().enumerate() {
+            compare_request(
+                &executor,
+                &capture,
+                prefix,
+                request,
+                &native.layers[position].requests[index],
+                reference_outputs
+                    .as_ref()
+                    .map(|outputs| &outputs[position][index]),
+                &mut report,
+            )?;
+        }
+        if !single {
+            println!("layer {}", layers[position]);
+        }
+        if let (Some(ple), Some((layer, host))) = (&ple, executor.ple_host())
+            && layer == layers[position]
+        {
+            report.ple_lookup = Some(ple.lookup_mismatches(host)?);
+            let tolerance = executor.tolerance("gdn_conv").unwrap();
+            let size = PLE_WIDTH * PLE_STATE_LEN;
+            for (index, request) in per_layer[position].iter().enumerate() {
+                let output = &native.layers[position].requests[index];
+                let tokens = request.token_indices.len();
+                // Non-speculative captures keep only the final state, like the GDN state gates.
+                let compared = match request.group {
+                    Group::Spec => 0..tokens,
+                    Group::NonSpec => tokens - 1..tokens,
+                };
+                for token in compared {
+                    let captured = &ple.after[index][token * size..(token + 1) * size];
+                    let reference = reference_outputs.as_ref().map(|outputs| {
+                        &outputs[position][index].ple_conv_states[token * size..(token + 1) * size]
+                    });
+                    for (element, &value) in captured.iter().enumerate() {
+                        report.record(
+                            "ple_conv",
+                            bf16_to_f32(output.snapshots[token].ple_conv_history_bf16[element]),
+                            reference.map(|values| values[element]),
+                            value,
+                            tolerance,
+                        );
+                    }
+                }
+            }
+        }
+        passed &= report.passed();
+        report.print();
     }
     timing.comparison_seconds = started.elapsed().as_secs_f64();
-    let passed = report.passed();
-    report.print();
+    if !single {
+        println!("capture-range {}", verdict(passed));
+    }
 
     for decode in &decodes {
         let tokens = decode.tokens_bf16.len() / (HC_STREAMS * HIDDEN_SIZE);
@@ -217,15 +361,192 @@ fn run_with_executor(
     })
 }
 
-pub(super) fn read_requests(capture: &NpzFile) -> Result<Vec<CaptureRequest>, ExecutorError> {
-    let positions = text_positions(capture)?;
-    let input_streams = capture.get("input_streams")?;
+/// PLE inputs and state of the captured PLE layer, per request in `requests` order.
+pub(super) struct CapturePle {
+    token_ids: Vec<Vec<i64>>,
+    contexts: Vec<Vec<i64>>,
+    /// Committed short-convolution history before the step, `[10240, 9]` dim-major.
+    pub(super) histories: Vec<Vec<f32>>,
+    /// Captured n-gram ids `[tokens, heads]` and BF16 embeddings `[tokens, 2560]` per request.
+    ngram_ids: Vec<Vec<i64>>,
+    embeddings: Vec<Vec<f32>>,
+    /// Post-token histories for comparison: spec requests use window [token..token+9] of the
+    /// after-state, non-spec requests the final window (ops/ple.py:489-569).
+    after: Vec<Vec<f32>>,
+}
+
+const PLE_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
+
+pub(super) fn read_ple(
+    capture: &NpzFile,
+    prefix: &str,
+    requests: &[CaptureRequest],
+) -> Result<CapturePle, ExecutorError> {
+    let ids = capture.get(&format!("{prefix}ple_input_ids"))?.integers()?;
+    let contexts = capture.get(&format!("{prefix}ple_ngram_context"))?;
+    let context_len = *contexts.shape.get(1).unwrap_or(&0);
+    if context_len != 2 {
+        return Err(ExecutorError::Npz(
+            "PLE n-gram context must have 2 columns".to_owned(),
+        ));
+    }
+    let contexts = contexts.integers()?;
+    let query = capture.get("query_start_loc")?.i32()?;
+    let ngram_ids = capture.get(&format!("{prefix}ple_ngram_ids"))?;
+    let heads = *ngram_ids.shape.get(1).unwrap_or(&0);
+    let ngram_ids = ngram_ids.integers()?;
+    let embeddings = capture.get(&format!("{prefix}ple_embeddings"))?;
+    let embed = *embeddings.shape.get(1).unwrap_or(&0);
+    let embeddings = embeddings.f32()?;
+    let mut result = CapturePle {
+        token_ids: Vec::new(),
+        contexts: Vec::new(),
+        histories: Vec::new(),
+        ngram_ids: Vec::new(),
+        embeddings: Vec::new(),
+        after: Vec::new(),
+    };
+    for request in requests {
+        let first = request.token_indices[0];
+        let batch_row = query
+            .windows(2)
+            .position(|pair| (pair[0] as usize..pair[1] as usize).contains(&first))
+            .ok_or_else(|| ExecutorError::Npz("token outside query_start_loc".to_owned()))?;
+        result
+            .contexts
+            .push(contexts[batch_row * 2..batch_row * 2 + 2].to_vec());
+        result.token_ids.push(
+            request
+                .token_indices
+                .iter()
+                .map(|&token| ids[token])
+                .collect(),
+        );
+        result.ngram_ids.push(
+            request
+                .token_indices
+                .iter()
+                .flat_map(|&token| ngram_ids[token * heads..(token + 1) * heads].to_vec())
+                .collect(),
+        );
+        result.embeddings.push(
+            request
+                .token_indices
+                .iter()
+                .flat_map(|&token| embeddings[token * embed..(token + 1) * embed].to_vec())
+                .collect(),
+        );
+        let (before, after) = match request.group {
+            Group::Spec => (
+                capture.get(&format!("{prefix}ple_spec_conv_before"))?,
+                capture.get(&format!("{prefix}ple_spec_conv_after"))?,
+            ),
+            Group::NonSpec => (
+                capture.get(&format!("{prefix}ple_conv_before"))?,
+                capture.get(&format!("{prefix}ple_conv_after"))?,
+            ),
+        };
+        // Rows are [request, channel, window]; a [request, slot, channel, window] layout keeps
+        // the slot column the kernels use (0) first.
+        let rows = |array: &super::npz::NpyArray| {
+            if array.shape.len() == 4 {
+                array.shape[1]
+            } else {
+                1
+            }
+        };
+        let window = *before.shape.last().unwrap_or(&0);
+        if window < PLE_STATE_LEN || *after.shape.last().unwrap_or(&0) != window {
+            return Err(ExecutorError::Npz(
+                "PLE short-conv window is too small".to_owned(),
+            ));
+        }
+        let row = |array: &super::npz::NpyArray| -> Result<Vec<f32>, ExecutorError> {
+            let values = array.f32()?;
+            let start = request.request * rows(array) * PLE_WIDTH * window;
+            Ok(values[start..start + PLE_WIDTH * window].to_vec())
+        };
+        // The committed history starts at the accepted-count offset (ops/ple.py:382-386).
+        let offset = match request.group {
+            Group::Spec => request
+                .accepted
+                .saturating_sub(1)
+                .min(window - PLE_STATE_LEN),
+            Group::NonSpec => 0,
+        };
+        let before = row(before)?;
+        let after = row(after)?;
+        let tokens = request.token_indices.len();
+        let window_at = |values: &[f32], start: usize| -> Vec<f32> {
+            let mut history = vec![0.0; PLE_WIDTH * PLE_STATE_LEN];
+            for channel in 0..PLE_WIDTH {
+                for column in 0..PLE_STATE_LEN {
+                    history[channel * PLE_STATE_LEN + column] =
+                        values[channel * window + (start + column).min(window - 1)];
+                }
+            }
+            history
+        };
+        result.histories.push(window_at(&before, offset));
+        result.after.push(
+            (0..tokens)
+                .flat_map(|token| match request.group {
+                    Group::Spec => window_at(&after, token),
+                    Group::NonSpec => window_at(&after, 0),
+                })
+                .collect(),
+        );
+    }
+    Ok(result)
+}
+
+impl CapturePle {
+    /// (n-gram id mismatches, BF16 embedding mismatches) of the host lookup against vLLM.
+    pub(super) fn lookup_mismatches(
+        &self,
+        host: &crate::ple::PleHost,
+    ) -> Result<(usize, usize), ExecutorError> {
+        let mut ids = 0;
+        let mut embeddings = 0;
+        for request in 0..self.token_ids.len() {
+            let native = host
+                .hash
+                .ids(&self.token_ids[request], &self.contexts[request]);
+            ids += native
+                .iter()
+                .zip(&self.ngram_ids[request])
+                .filter(|(left, right)| left != right)
+                .count()
+                + native.len().abs_diff(self.ngram_ids[request].len());
+            let values = host
+                .embeddings(&self.token_ids[request], &self.contexts[request])
+                .map_err(ExecutorError::Ple)?;
+            embeddings += values
+                .iter()
+                .zip(&self.embeddings[request])
+                .filter(|(native, captured)| {
+                    bf16_to_f32(f32_to_bf16(**native)).to_bits() != captured.to_bits()
+                })
+                .count()
+                + values.len().abs_diff(self.embeddings[request].len());
+        }
+        Ok((ids, embeddings))
+    }
+}
+
+/// One layer's requests; `layer` is that layer's array prefix (see `layer_prefix`).
+pub(super) fn read_requests(
+    capture: &NpzFile,
+    layer: &str,
+) -> Result<Vec<CaptureRequest>, ExecutorError> {
+    let positions = text_positions(capture, layer)?;
+    let input_streams = layer_array(capture, layer, "input_streams")?;
     let token_count = input_streams.shape[0];
     expect_shape(input_streams, &[token_count, HC_STREAMS, HIDDEN_SIZE])?;
     let input_streams = input_streams.f32()?;
-    let pending_block = capture.get("input_pending_block")?.f32()?;
-    let pending_injection = capture.get("input_pending_injection")?.f32()?;
-    if pending_block.len() != pending_injection.len() / HC_STREAMS
+    let pending_block = layer_array(capture, layer, "input_pending_block")?.f32()?;
+    let pending_injection = layer_array(capture, layer, "input_pending_injection")?.f32()?;
+    if pending_block.len() / HIDDEN_SIZE != pending_injection.len() / HC_STREAMS
         || (!pending_block.is_empty() && pending_block.len() != token_count * HIDDEN_SIZE)
     {
         return Err(ExecutorError::Npz(
@@ -234,7 +555,7 @@ pub(super) fn read_requests(capture: &NpzFile) -> Result<Vec<CaptureRequest>, Ex
     }
     let mut requests = Vec::new();
     for group in [Group::Spec, Group::NonSpec] {
-        let prefix = group.prefix();
+        let prefix = format!("{layer}{}", group.prefix());
         let before_name = format!("{prefix}_gdn_conv_before");
         if !capture.arrays.contains_key(&before_name) {
             continue;
@@ -255,15 +576,15 @@ pub(super) fn read_requests(capture: &NpzFile) -> Result<Vec<CaptureRequest>, Ex
             None => (0..token_count as i32).collect(),
         };
         let accepted = if group == Group::Spec {
-            Some(capture.get("accepted_counts")?.i32()?)
+            Some(layer_array(capture, layer, "accepted_counts")?.i32()?)
         } else {
             None
         };
-        let initial_mask = match capture.arrays.get("has_initial_state") {
-            Some(mask) => Some(mask.bool()?),
-            None => match capture.arrays.get("prefill_has_initial_state") {
-                Some(mask) => Some(mask.bool()?),
-                None => None,
+        let initial_mask = match layer_array(capture, layer, "has_initial_state") {
+            Ok(mask) => Some(mask.bool()?),
+            Err(_) => match layer_array(capture, layer, "prefill_has_initial_state") {
+                Ok(mask) => Some(mask.bool()?),
+                Err(_) => None,
             },
         };
         for request in 0..request_count {
@@ -341,6 +662,9 @@ pub(super) fn read_requests(capture: &NpzFile) -> Result<Vec<CaptureRequest>, Ex
             requests.push(CaptureRequest {
                 group,
                 request,
+                accepted: accepted
+                    .as_ref()
+                    .map_or(0, |accepted| accepted[request].max(0) as usize),
                 token_indices,
                 input: RequestInput { tokens, streams },
                 state: RequestState {
@@ -361,8 +685,8 @@ pub(super) fn read_requests(capture: &NpzFile) -> Result<Vec<CaptureRequest>, Ex
     Ok(requests)
 }
 
-fn text_positions(capture: &NpzFile) -> Result<Vec<i64>, ExecutorError> {
-    let positions = capture.get("input_positions")?;
+fn text_positions(capture: &NpzFile, layer: &str) -> Result<Vec<i64>, ExecutorError> {
+    let positions = layer_array(capture, layer, "input_positions")?;
     let values = positions.i64()?;
     match positions.shape.as_slice() {
         [_] => Ok(values),
@@ -398,6 +722,10 @@ struct CaptureComparison {
     reference: BTreeMap<String, ErrorStats>,
     native_gates: OutputComparisons,
     reference_gates: OutputComparisons,
+    /// PLE layer: host n-gram id and embedding mismatches against vLLM (both must be exact).
+    ple_lookup: Option<(usize, usize)>,
+    /// Decoder layer whose envelope gates these outputs.
+    layer: u32,
 }
 
 impl CaptureComparison {
@@ -444,8 +772,11 @@ impl CaptureComparison {
     }
 
     /// (ulp-allowed elements, failed elements, p99 within the envelope) against the capture-wide envelope.
-    fn gate(name: &str, stats: &ErrorStats) -> (usize, usize, bool) {
-        let envelope = envelope(name).unwrap();
+    /// Unmeasured outputs (no envelope for this layer) fail the gate.
+    fn gate(&self, name: &str, stats: &ErrorStats) -> (usize, usize, bool) {
+        let Some(envelope) = envelope_for(self.layer, name) else {
+            return (0, stats.len().max(1), false);
+        };
         let (allowed, failed) = stats.over_limit(name, ENVELOPE_SCALE * envelope.max);
         (
             allowed,
@@ -457,16 +788,20 @@ impl CaptureComparison {
     fn passed(&self) -> bool {
         self.native_gates.router_mismatches == 0
             && self.native_gates.position_mismatches == 0
+            && self.ple_lookup.is_none_or(|lookup| lookup == (0, 0))
             && self.native.iter().all(|(name, stats)| {
-                let (_, failed, p99) = Self::gate(name, stats);
+                let (_, failed, p99) = self.gate(name, stats);
                 failed == 0 && p99
             })
     }
 
     fn print(&self) {
         for (name, native) in &self.native {
-            let envelope = envelope(name).unwrap();
-            let (ulp_allowed, failed, p99_pass) = Self::gate(name, native);
+            let envelope = envelope_for(self.layer, name).unwrap_or(super::compare::Envelope {
+                p99: f64::NAN,
+                max: f64::NAN,
+            });
+            let (ulp_allowed, failed, p99_pass) = self.gate(name, native);
             println!(
                 "native-vs-vllm {name} n={} excluded_tokens={} p50={:.9} p99={:.9} max={:.9} p99_limit={:.9} limit={:.9} bf16_ulp_allowed={ulp_allowed} failed={failed} {}",
                 native.len(),
@@ -506,28 +841,36 @@ impl CaptureComparison {
             self.reference_gates.router_tie_exceptions,
             self.reference_gates.router_near_tie_exceptions,
         );
+        if let Some((ids, embeddings)) = self.ple_lookup {
+            println!(
+                "native ple_lookup ngram_id_mismatches={ids} embedding_mismatches={embeddings} {}",
+                verdict(ids == 0 && embeddings == 0)
+            );
+        }
         println!("capture {}", verdict(self.passed()));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_request(
     executor: &Layer0Executor<'_>,
     capture: &NpzFile,
+    layer: &str,
     request: &CaptureRequest,
     native: &NativeRequestOutput,
     reference: Option<&RequestOutput>,
     comparison: &mut CaptureComparison,
 ) -> Result<(), ExecutorError> {
-    let output_streams = capture.get("output_streams")?.f32()?;
-    let output_block = capture.get("output_pending_block")?.f32()?;
-    let output_injection = capture.get("output_pending_injection")?.f32()?;
-    let captured_ids = capture.get("router_indices")?.i32()?;
-    let captured_weights = capture.get("router_weights")?.f32()?;
-    let captured_logits = capture.get("router_logits")?.f32()?;
-    let positions = text_positions(capture)?;
-    let after_conv_array = capture.get(&format!("{}_gdn_conv_after", request.group.prefix()))?;
-    let after_recurrent_array =
-        capture.get(&format!("{}_gdn_recurrent_after", request.group.prefix()))?;
+    let array = |name: &str| capture.get(&format!("{layer}{name}"));
+    let output_streams = array("output_streams")?.f32()?;
+    let output_block = array("output_pending_block")?.f32()?;
+    let output_injection = array("output_pending_injection")?.f32()?;
+    let captured_ids = array("router_indices")?.i32()?;
+    let captured_weights = array("router_weights")?.f32()?;
+    let captured_logits = array("router_logits")?.f32()?;
+    let positions = text_positions(capture, layer)?;
+    let after_conv_array = array(&format!("{}_gdn_conv_after", request.group.prefix()))?;
+    let after_recurrent_array = array(&format!("{}_gdn_recurrent_after", request.group.prefix()))?;
     let conv_slots = if request.group == Group::Spec {
         after_conv_array.shape[1]
     } else {
@@ -545,7 +888,11 @@ fn compare_request(
     let gdn_conv = executor.tolerance("gdn_conv").unwrap();
     let gdn_recurrent = executor.tolerance("gdn_recurrent").unwrap();
     let tokens = request.token_indices.len();
-    let request_ids = captured_ids_for_request(capture, request)?;
+    let request_ids: Vec<i32> = request
+        .token_indices
+        .iter()
+        .flat_map(|&flat| captured_ids[flat * 10..(flat + 1) * 10].to_vec())
+        .collect();
     let request_logits: Vec<f32> = request
         .token_indices
         .iter()
@@ -702,18 +1049,6 @@ fn compare_request(
     Ok(())
 }
 
-fn captured_ids_for_request(
-    capture: &NpzFile,
-    request: &CaptureRequest,
-) -> Result<Vec<i32>, ExecutorError> {
-    let ids = capture.get("router_indices")?.i32()?;
-    let mut selected = Vec::with_capacity(request.token_indices.len() * 10);
-    for &flat in &request.token_indices {
-        selected.extend_from_slice(&ids[flat * 10..(flat + 1) * 10]);
-    }
-    Ok(selected)
-}
-
 /// (actual, captured) weights for the experts both sides selected, aligned by expert ID.
 fn shared_router_weights(
     ids: &[i32],
@@ -770,7 +1105,7 @@ mod tests {
             let native = &comparison.native["pending_block"];
             assert_eq!(native.excluded_tokens, usize::from(exception));
             assert_eq!(
-                CaptureComparison::gate("pending_block", native).1,
+                comparison.gate("pending_block", native).1,
                 usize::from(!exception)
             );
             assert_eq!(comparison.reference["pending_block"].excluded_tokens, 0);
@@ -795,7 +1130,7 @@ mod tests {
             absolute: 0.0,
             relative: 0.0,
         };
-        let limit = ENVELOPE_SCALE * envelope("router_weights").unwrap().max;
+        let limit = ENVELOPE_SCALE * envelope_for(0, "router_weights").unwrap().max;
         let mut comparison = CaptureComparison::default();
         comparison.record("router_weights", 0.0, Some(0.0), 0.0, tolerance);
         for _ in 0..200 {

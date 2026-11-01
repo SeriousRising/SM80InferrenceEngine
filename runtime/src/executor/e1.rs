@@ -8,13 +8,16 @@ use crate::execution_package::ExecutionPackage;
 use super::compare::{OutputComparisons, compare_router_sets};
 use super::npz::{NpyArray, NpzFile};
 use super::{
-    DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, Layer0Executor,
-    LoadTiming, MAX_REQUESTS, StepOutput, StepTiming,
+    CONV_HISTORY_ELEMENTS, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE,
+    InitialState, Layer0Executor, LayerState, LoadTiming, MAX_REQUESTS, PLE_STATE_LEN,
+    RECURRENT_STATE_ELEMENTS, RequestOutput, StepTiming,
 };
 
 #[derive(Clone, Debug, Default)]
 pub struct PhaseTiming {
     pub package_read_seconds: f64,
+    /// Mapping and SHA-256 validation of host tensors (the PLE table); zero without PLE.
+    pub host_table_seconds: f64,
     pub load: LoadTiming,
     pub step: StepTiming,
     pub comparison_seconds: f64,
@@ -90,9 +93,11 @@ pub fn run_e1_comparison_with_bench(
         source,
     })?;
     timing.package_read_seconds = started.elapsed().as_secs_f64();
+    let (options, host_seconds) = super::open_host_tensors(&package_bytes, options)?;
+    timing.host_table_seconds = host_seconds;
     let package = ExecutionPackage::parse(&package_bytes)?;
     let (executor, load_timing) =
-        Layer0Executor::load_with_options(ctx, package, kernels_dir, options)?;
+        Layer0Executor::load_with_options(ctx, package, kernels_dir, &options)?;
     timing.load = load_timing;
     run_e1_with_executor_and_bench(executor, input_path, expected_path, benchmark_steps, timing)
 }
@@ -137,6 +142,7 @@ fn run_e1_with_executor_and_bench(
     if !(1..=5).contains(&tokens) {
         return Err(ExecutorError::Npz("token count must be 1..=5".to_owned()));
     }
+    let layers = executor.layers().to_vec();
     let mut requests = Vec::with_capacity(batch);
     let mut decodes = Vec::with_capacity(batch);
     for request in 0..batch {
@@ -144,29 +150,77 @@ fn run_e1_with_executor_and_bench(
         expect_shape(array, &[tokens, HC_STREAMS, HIDDEN_SIZE])?;
         let tokens_bf16 = array.f32()?.into_iter().map(f32_to_bf16).collect();
         let handle = executor.acquire()?;
+        let mut token_ids = Vec::new();
+        if executor.has_ple() {
+            let ids = input.get(&format!("request_{request}_token_ids"))?;
+            expect_shape(ids, &[tokens])?;
+            token_ids = ids.i64()?;
+            let context = input.get(&format!("request_{request}_ngram_context"))?;
+            expect_shape(context, &[2])?;
+            executor.initialize(
+                handle,
+                &InitialState {
+                    layers: vec![
+                        LayerState {
+                            conv_history_bf16: vec![0; CONV_HISTORY_ELEMENTS],
+                            recurrent_f32: vec![0.0; RECURRENT_STATE_ELEMENTS],
+                        };
+                        layers.len()
+                    ],
+                    position: 0,
+                    ngram_context: context.i64()?,
+                    ple_conv_bf16: Vec::new(),
+                },
+            )?;
+        }
         requests.push(handle);
         decodes.push(DecodeRequest {
             request: handle,
             tokens_bf16,
+            token_ids,
             entry_pending: None,
         });
     }
     let (output, step_timing) = executor.step_timed(&decodes)?;
     timing.step = step_timing;
     let started = Instant::now();
-    let mut comparison = OutputComparisons::default();
-    for request in 0..batch {
-        compare_request(
-            &executor,
-            &expected,
-            &output,
-            request,
-            tokens,
-            &mut comparison,
-        )?;
+    // References for one layer 0 use unindexed names; range references use request_R_layer_L_*.
+    let single = !expected
+        .arrays
+        .contains_key(&format!("request_0_layer_{}_streams", layers[0]));
+    if single && layers != [0] {
+        return Err(ExecutorError::Npz(
+            "the expected NPZ has no request_R_layer_L_* arrays for this range".to_owned(),
+        ));
+    }
+    let mut comparisons = Vec::with_capacity(layers.len());
+    for (layer, layer_output) in layers.iter().zip(&output.layers) {
+        let mut comparison = OutputComparisons {
+            layer: *layer,
+            ..OutputComparisons::default()
+        };
+        for request in 0..batch {
+            let prefix = if single {
+                format!("request_{request}_")
+            } else {
+                format!("request_{request}_layer_{layer}_")
+            };
+            compare_request(
+                &executor,
+                &expected,
+                &layer_output.requests[request],
+                &prefix,
+                tokens,
+                &mut comparison,
+            )?;
+        }
+        if !single {
+            println!("layer {layer}");
+        }
+        comparison.print();
+        comparisons.push(comparison);
     }
     timing.comparison_seconds = started.elapsed().as_secs_f64();
-    comparison.print();
 
     for handle in requests.iter().copied() {
         executor.commit(handle, tokens - 1)?;
@@ -182,16 +236,29 @@ fn run_e1_with_executor_and_bench(
         }
         benchmark = Some(benchmark_report(steps));
     }
-    let fixed_tolerance_passed = comparison.fixed_pass();
-    let vllm_envelope_passed = comparison.envelope_pass();
-    let failures = comparison.envelope_failures();
+    let mut failures = Vec::new();
+    for (layer, comparison) in layers.iter().zip(&comparisons) {
+        for failure in comparison.envelope_failures() {
+            failures.push(if single {
+                failure
+            } else {
+                format!("layer {layer}: {failure}")
+            });
+        }
+    }
     Ok(E1Report {
         batch,
         tokens_per_request: tokens,
-        compared_values: comparison.compared_values(),
-        maximum_absolute_error: comparison.maximum_absolute_error(),
-        fixed_tolerance_passed,
-        vllm_envelope_passed,
+        compared_values: comparisons
+            .iter()
+            .map(OutputComparisons::compared_values)
+            .sum(),
+        maximum_absolute_error: comparisons
+            .iter()
+            .map(OutputComparisons::maximum_absolute_error)
+            .fold(0.0, f64::max),
+        fixed_tolerance_passed: comparisons.iter().all(OutputComparisons::fixed_pass),
+        vllm_envelope_passed: comparisons.iter().all(OutputComparisons::envelope_pass),
         timing,
         benchmark,
         failures,
@@ -239,16 +306,15 @@ fn summarize(mut values: Vec<f64>) -> TimingSummary {
 fn compare_request(
     executor: &Layer0Executor<'_>,
     expected: &NpzFile,
-    output: &StepOutput,
-    request: usize,
+    actual: &RequestOutput,
+    prefix: &str,
     tokens: usize,
     comparison: &mut OutputComparisons,
 ) -> Result<(), ExecutorError> {
-    let actual = &output.requests[request];
     if actual.snapshots.len() != tokens {
         return Err(ExecutorError::Npz("output token count mismatch".to_owned()));
     }
-    let prefix = format!("request_{request}_");
+    let prefix = prefix.to_owned();
     let streams = expected.get(&(prefix.clone() + "streams"))?;
     expect_shape(streams, &[tokens, HC_STREAMS, HIDDEN_SIZE])?;
     let block = expected.get(&(prefix.clone() + "pending_block"))?;
@@ -266,7 +332,7 @@ fn compare_request(
     expect_shape(router_ids, &[tokens, 10])?;
     let router_weights = expected.get(&(prefix.clone() + "router_weights"))?;
     expect_shape(router_weights, &[tokens, 10])?;
-    let router_logits_name = prefix + "router_logits";
+    let router_logits_name = prefix.clone() + "router_logits";
     let router_logits = if expected.arrays.contains_key(&router_logits_name) {
         let logits = expected.get(&router_logits_name)?;
         expect_shape(logits, &[tokens, 512])?;
@@ -360,6 +426,23 @@ fn compare_request(
     for (token, position) in positions.iter().enumerate() {
         comparison.position_mismatches +=
             usize::from(actual.snapshots[token].position != *position);
+    }
+    if !actual.snapshots[0].ple_conv_history_bf16.is_empty() {
+        let ple = expected.get(&format!("{prefix}ple_conv_states"))?;
+        expect_shape(ple, &[tokens, HC_STREAMS * HIDDEN_SIZE, PLE_STATE_LEN])?;
+        record_values(
+            executor,
+            "ple_conv",
+            "gdn_conv",
+            &ple.f32()?,
+            &actual
+                .snapshots
+                .iter()
+                .flat_map(|snapshot| bf16_values(&snapshot.ple_conv_history_bf16))
+                .collect::<Vec<_>>(),
+            &no_exclusions,
+            comparison,
+        );
     }
     Ok(())
 }

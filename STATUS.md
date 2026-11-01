@@ -28,6 +28,8 @@ The Rust executor runs decoder layer 0 natively (29 launches per step, package v
 - GPU step median (`--bench`, CUDA events): capture steps 3.30 ms Triton -> 2.75 ms cuBLAS. E1 shapes Triton -> cuBLAS+tuned W8A16: b1 2.25 -> 1.74 ms, b4 6.16 -> 5.63-6.85 ms (noisy), b16 12.13 -> 11.64 ms. Host enqueue 1.1-3.6 ms per step.
 - W8A16 tuning (`--tune`, in_proj_qkvz N=16384 K=2560): `n32_k512_w4` wins every M bucket, 12-14 % faster than the default tile (0.118 -> 0.101 ms at M=1). W8 qkvz stays opt-in; BF16 qkvz is the correctness path.
 
+- Unit Q (layers 0-2 with PLE, CPU only, branch `t3/layer-range-ple`): range packages with a host-side PLE table (`host_tensor` records into the checkpoint's FP8 shards, hash-checked at load), NumPy and Rust range references, executor range step (90 launches for 0-2), `layer0-run --layers/--ple-dir`, and layer-indexed capture mode. On CPU: Rust vs NumPy pass on real weights (streams max 8.3e-7); NumPy vs the layers 0-3 vLLM capture tracks vLLM, with exact n-gram ids and no real router mismatches (layer 1 streams max 0.0117 isolated); host PLE lookup exact vs vLLM on all 8 decode steps. Not run on SM80 yet.
+
 ## Hillclimb on VM131 (2026-10-31 21:45Z to 2026-11-01 15:30Z, Maya paused with Cody's approval)
 
 **Recommended config: `experiments/vllm/rec-v2.json`** = retained command + W8A16 overlay (`patches/vllm/w8a16/`, `SM80_W8A16=1`) + `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `TRITON_CACHE_DIR=/root/.cache/triton`. It runs on either the retained image or `qwen38-pp2:rebuilt` (`build/`).

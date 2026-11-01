@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 16 fixed model-shape specializations, plus 17 tile variants of `w8a16_gemm`, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 18 fixed model-shape specializations (16 for every layer plus the two PLE kernels below), plus 17 tile variants of `w8a16_gemm`, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -29,7 +29,15 @@
 | Shared expert: down and scalar-gate projections | `bf16_gemm` (`N=2560,K=640`; `N=1,K=2560`) | `(cdiv(M,16),80)`; `(cdiv(M,16),1)` |
 | `_moe`: routed sum plus sigmoid-gated shared output | `moe_reduce_shared_gate` | `(M,1)` |
 
-The attention and MLP HC sections reuse the same five HC/GEMM entries, for 29 kernel launches per step. Rust runs the complete table once with `M = sum(T_request)` across all requests, up to 80; it does not repeat the layer per token position. Layer-entry pending HC is absent for layer 0, and each token's pending MoE output passes to layer 1 for that same token, so HC introduces no token-to-token dependency. Only GDN convolution/recurrent state and position advance within the request. Rust chooses accepted state slots on commit; those control operations are deliberately not GPU kernels. The QKVZ base passed to convolution points at column 0 with token stride 16384. The Z pointer passed to gated norm points at column 10240 with the same stride. BA columns `0..47` are B and `48..95` are A.
+PLE layer only (layer 1), between the entry `hc_combine` and the attention mix (`kernels/layer0/ple.py`):
+
+| Reference operation | Kernel | Grid |
+| --- | --- | --- |
+| `kv_proj` on host-gathered BF16 embeddings | `bf16_gemm` (`N=12800,K=2560`) | `(cdiv(M,16),400)` |
+| key/query grouped RMSNorm, gate, `normed` conv input (`ops/ple.py:185-240`) | `ple_gate` | `(M,4)` |
+| dilated short convolution (dilation 3, 9-wide history) + outer residual, post-token history snapshot (`ops/ple.py:319-462`, spec mode with one accepted token) | `ple_short_conv` (8 warps) | `(M,20)` |
+
+The attention and MLP HC sections reuse the same five HC/GEMM entries, for 29 kernel launches per layer and step; a layer range launches 29 per layer plus 3 for PLE (90 for layers 0-2). Rust runs the complete table once with `M = sum(T_request)` across all requests, up to 80; it does not repeat the layer per token position. Layer-entry pending HC is absent for layer 0, and each token's pending MoE output passes to layer 1 for that same token, so HC introduces no token-to-token dependency. Only GDN convolution/recurrent state and position advance within the request. Rust chooses accepted state slots on commit; those control operations are deliberately not GPU kernels. The QKVZ base passed to convolution points at column 0 with token stride 16384. The Z pointer passed to gated norm points at column 10240 with the same stride. BA columns `0..47` are B and `48..95` are A.
 
 Convolution uses seven columns per state slot (three committed plus four draft), while `gdn_conv_history` writes compact `[M,10240,3]` snapshots and must launch before `causal_conv1d_update` mutates the source slot. Recurrent state uses `[slot,48,128,128]` FP32. Both vendored state kernels retain vLLM's slot-0-null convention, so native state indices must reserve slot 0. `num_accepted_tokens` selects the incoming rollback point; `ssm_state_indices[:,t]` receives the state after token `t`.
 

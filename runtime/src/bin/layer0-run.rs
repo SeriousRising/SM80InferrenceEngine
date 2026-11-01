@@ -10,6 +10,7 @@ use sm80_runtime::executor::e1::{
 };
 use sm80_runtime::executor::{
     ExecutorOptions, GemmBackend, Layer0Executor, StepTiming, W8A16_TUNE_M, compare::verdict,
+    open_host_tensors,
 };
 
 enum Mode {
@@ -46,7 +47,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS]\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\nRANGE: [--layers 0..3|0..=2|0-2|N] [--ple-dir DIR]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer.\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -75,6 +76,8 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
             "--tune" => tune = Some(PathBuf::from(value)),
+            "--layers" => options.layers = Some(parse_layers(&value)?),
+            "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown argument {argument}")),
         }
     }
@@ -105,6 +108,33 @@ fn arguments() -> Result<Option<Arguments>, String> {
     }))
 }
 
+/// `A..B` (exclusive), `A..=B`, `A-B` (inclusive) or `N`, as an inclusive pair.
+fn parse_layers(text: &str) -> Result<(u32, u32), String> {
+    let number = |value: &str| {
+        value
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --layers value {text}"))
+    };
+    let (first, last) = if let Some((first, last)) = text.split_once("..=") {
+        (number(first)?, number(last)?)
+    } else if let Some((first, end)) = text.split_once("..") {
+        let end = number(end)?;
+        (
+            number(first)?,
+            end.checked_sub(1).ok_or("empty --layers range")?,
+        )
+    } else if let Some((first, last)) = text.split_once('-') {
+        (number(first)?, number(last)?)
+    } else {
+        let layer = number(text)?;
+        (layer, layer)
+    };
+    if first > last {
+        return Err(format!("empty --layers range {text}"));
+    }
+    Ok((first, last))
+}
+
 fn milliseconds(seconds: f64) -> f64 {
     seconds * 1000.0
 }
@@ -132,6 +162,7 @@ fn step_json(step: &StepTiming) -> Value {
 fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Value {
     json!({
         "package_read_ms": milliseconds(timing.package_read_seconds),
+        "host_table_ms": milliseconds(timing.host_table_seconds),
         "package_validation_ms": milliseconds(timing.load.package_validation_seconds),
         "pinned_staging_fill_ms": milliseconds(timing.load.pinned_staging_seconds),
         "h2d_upload_fence_ms": milliseconds(timing.load.h2d_upload_seconds),
@@ -153,6 +184,7 @@ fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Val
 fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
     for (phase, seconds) in [
         ("package_read", timing.package_read_seconds),
+        ("host_table", timing.host_table_seconds),
         ("package_validation", timing.load.package_validation_seconds),
         ("pinned_staging_fill", timing.load.pinned_staging_seconds),
         ("h2d_upload_fence", timing.load.h2d_upload_seconds),
@@ -277,11 +309,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Mode::Tune { output } => {
             let bytes = std::fs::read(&arguments.package)?;
+            let (options, _) = open_host_tensors(&bytes, &arguments.options)?;
             let (executor, _) = Layer0Executor::load_with_options(
                 &context,
                 ExecutionPackage::parse(&bytes)?,
                 &arguments.kernels,
-                &arguments.options,
+                &options,
             )?;
             let repetitions = if arguments.bench == 0 {
                 50
@@ -318,5 +351,21 @@ fn main() {
         }
         println!("OVERALL FAIL");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_layers;
+
+    #[test]
+    fn layer_ranges_accept_rust_and_dash_forms() {
+        assert_eq!(parse_layers("0..3"), Ok((0, 2)));
+        assert_eq!(parse_layers("0..=2"), Ok((0, 2)));
+        assert_eq!(parse_layers("1-2"), Ok((1, 2)));
+        assert_eq!(parse_layers("2"), Ok((2, 2)));
+        assert!(parse_layers("0..0").is_err());
+        assert!(parse_layers("2-1").is_err());
+        assert!(parse_layers("x").is_err());
     }
 }

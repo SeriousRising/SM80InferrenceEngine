@@ -49,6 +49,14 @@ impl NpyArray {
         self.values(NpyDType::I64, 8, i64::from_le_bytes)
     }
 
+    /// int32 or int64 values, widened (vLLM records token ids as int32, NumPy writes int64).
+    pub fn integers(&self) -> Result<Vec<i64>, ExecutorError> {
+        match self.i64() {
+            Ok(values) => Ok(values),
+            Err(_) => Ok(self.i32()?.into_iter().map(i64::from).collect()),
+        }
+    }
+
     pub fn u16(&self) -> Result<Vec<u16>, ExecutorError> {
         self.values(NpyDType::U16, 2, u16::from_le_bytes)
     }
@@ -220,11 +228,7 @@ fn parse_npy(bytes: &[u8]) -> Result<NpyArray, ExecutorError> {
                 .map_err(|_| ExecutorError::Npz("invalid NPY shape".to_owned()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if shape.is_empty() {
-        return Err(ExecutorError::Npz(
-            "scalar NPY shapes are unsupported".to_owned(),
-        ));
-    }
+    // Scalars (shape ()) hold one element; Unit R captures record metadata counts that way.
     let width = match dtype {
         NpyDType::F32 | NpyDType::I32 => 4,
         NpyDType::F64 | NpyDType::I64 => 8,

@@ -11,6 +11,11 @@ pub struct Sha256([u8; 32]);
 
 impl Sha256 {
     #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[cfg(test)]
     pub(crate) fn hex(self) -> String {
         self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }
@@ -187,9 +192,17 @@ impl BatchBounds {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GdnDecodeShape {
-    pub layer_index: u32,
+    /// Inclusive layer range; `shape gdn_decode 0 ...` is the range 0..=0.
+    pub first_layer: u32,
+    pub last_layer: u32,
     pub batch: BatchBounds,
     pub max_speculative_tokens: u8,
+}
+
+impl GdnDecodeShape {
+    pub fn layers(&self) -> std::ops::RangeInclusive<u32> {
+        self.first_layer..=self.last_layer
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,13 +237,37 @@ pub struct TensorDescriptor {
 
 impl TensorDescriptor {
     fn expected_byte_length(&self) -> Result<u64, PackageError> {
-        let elements = self.shape.iter().try_fold(1_u64, |product, dimension| {
-            product.checked_mul(dimension.get())
-        });
-        elements
-            .and_then(|elements| elements.checked_mul(self.dtype.byte_width()))
-            .ok_or_else(|| PackageError::InvalidShape(self.name.clone()))
+        expected_byte_length(&self.name, &self.shape, self.dtype)
     }
+}
+
+fn expected_byte_length(
+    name: &str,
+    shape: &[NonZeroU64],
+    dtype: DType,
+) -> Result<u64, PackageError> {
+    shape
+        .iter()
+        .try_fold(1_u64, |product, dimension| {
+            product.checked_mul(dimension.get())
+        })
+        .and_then(|elements| elements.checked_mul(dtype.byte_width()))
+        .ok_or_else(|| PackageError::InvalidShape(name.to_owned()))
+}
+
+/// A tensor kept outside the package in a host-resident file (the PLE n-gram table), mapped by
+/// the executor and hash-checked like package tensors. `file` is a logical name the caller
+/// resolves inside a directory it supplies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostTensorDescriptor {
+    pub name: String,
+    pub dtype: DType,
+    pub shape: Vec<NonZeroU64>,
+    pub layout: Layout,
+    pub file: String,
+    pub offset: u64,
+    pub byte_length: u64,
+    pub sha256: Sha256,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,6 +288,7 @@ pub struct Manifest {
     pub states: Vec<StateBuffer>,
     pub tolerances: Vec<(String, Tolerance)>,
     pub tensors: Vec<TensorDescriptor>,
+    pub host_tensors: Vec<HostTensorDescriptor>,
     pub provenance: Vec<TensorProvenance>,
     pub declared_tensor_count: u64,
 }
@@ -298,6 +336,7 @@ impl<'a> ExecutionPackage<'a> {
         let mut states = Vec::new();
         let mut tolerances = Vec::new();
         let mut tensors = Vec::new();
+        let mut host_tensors = Vec::new();
         let mut provenance = Vec::new();
         let mut declared_tensor_count = None;
         let mut alignment = None;
@@ -374,10 +413,19 @@ impl<'a> ExecutionPackage<'a> {
                     if fields[1] != "gdn_decode" {
                         return Err(PackageError::InvalidExecutionShape(fields[1].to_owned()));
                     }
-                    let layer_index = parse_number(fields[2], line_number)?;
-                    if layer_index != 0 {
+                    let (first_layer, last_layer) = match fields[2].split_once('-') {
+                        Some((first, last)) => (
+                            parse_number(first, line_number)?,
+                            parse_number(last, line_number)?,
+                        ),
+                        None => {
+                            let layer = parse_number(fields[2], line_number)?;
+                            (layer, layer)
+                        }
+                    };
+                    if first_layer > last_layer {
                         return Err(PackageError::InvalidExecutionShape(
-                            "v2 supports only layer 0".to_owned(),
+                            "layer range must be ascending".to_owned(),
                         ));
                     }
                     let batch = BatchBounds::new(
@@ -391,7 +439,8 @@ impl<'a> ExecutionPackage<'a> {
                         ));
                     }
                     shape = Some(ExecutionShape::GdnDecode(GdnDecodeShape {
-                        layer_index,
+                        first_layer,
+                        last_layer,
                         batch,
                         max_speculative_tokens,
                     }));
@@ -446,6 +495,26 @@ impl<'a> ExecutionPackage<'a> {
                         sha256: Sha256::parse(fields[7], line_number)?,
                     });
                 }
+                "host_tensor" => {
+                    expect_fields(&fields, 9, line_number)?;
+                    let file = fields[5];
+                    if file.contains(['/', '\\']) || file == "." || file == ".." {
+                        return Err(PackageError::MalformedLine {
+                            line: line_number,
+                            reason: "host tensor file must be a plain file name",
+                        });
+                    }
+                    host_tensors.push(HostTensorDescriptor {
+                        name: fields[1].to_owned(),
+                        dtype: DType::parse(fields[2], line_number)?,
+                        shape: parse_shape(fields[3], line_number)?,
+                        layout: parse_layout(fields[4])?,
+                        file: file.to_owned(),
+                        offset: parse_number(fields[6], line_number)?,
+                        byte_length: parse_number(fields[7], line_number)?,
+                        sha256: Sha256::parse(fields[8], line_number)?,
+                    });
+                }
                 "provenance" => {
                     expect_fields(&fields, 4, line_number)?;
                     let sources: Vec<String> = fields[3].split(',').map(str::to_owned).collect();
@@ -484,6 +553,7 @@ impl<'a> ExecutionPackage<'a> {
             states,
             tolerances,
             tensors,
+            host_tensors,
             provenance,
             declared_tensor_count: declared_tensor_count
                 .ok_or(PackageError::MissingRecord("tensor_count"))?,
@@ -553,7 +623,13 @@ impl<'a> ExecutionPackage<'a> {
             self.manifest
                 .tensors
                 .iter()
-                .map(|tensor| tensor.name.as_str()),
+                .map(|tensor| tensor.name.as_str())
+                .chain(
+                    self.manifest
+                        .host_tensors
+                        .iter()
+                        .map(|tensor| tensor.name.as_str()),
+                ),
             "tensor",
         )?;
         ensure_unique(
@@ -569,20 +645,47 @@ impl<'a> ExecutionPackage<'a> {
                 .tensors
                 .iter()
                 .any(|tensor| tensor.name == provenance.tensor)
+                && !self
+                    .manifest
+                    .host_tensors
+                    .iter()
+                    .any(|tensor| tensor.name == provenance.tensor)
             {
                 return Err(PackageError::UnknownProvenanceTensor(
                     provenance.tensor.clone(),
                 ));
             }
         }
-        for tensor in &self.manifest.tensors {
+        for name in self
+            .manifest
+            .tensors
+            .iter()
+            .map(|tensor| &tensor.name)
+            .chain(self.manifest.host_tensors.iter().map(|tensor| &tensor.name))
+        {
             if !self
                 .manifest
                 .provenance
                 .iter()
-                .any(|provenance| provenance.tensor == tensor.name)
+                .any(|provenance| &provenance.tensor == name)
             {
-                return Err(PackageError::MissingProvenance(tensor.name.clone()));
+                return Err(PackageError::MissingProvenance(name.clone()));
+            }
+        }
+        for tensor in &self.manifest.host_tensors {
+            if !tensor.layout.accepts(tensor.dtype) {
+                return Err(PackageError::LayoutDTypeMismatch(tensor.name.clone()));
+            }
+            let expected = expected_byte_length(&tensor.name, &tensor.shape, tensor.dtype)?;
+            if expected != tensor.byte_length {
+                return Err(PackageError::ByteLengthMismatch {
+                    tensor: tensor.name.clone(),
+                    expected,
+                    declared: tensor.byte_length,
+                });
+            }
+            if tensor.offset.checked_add(tensor.byte_length).is_none() {
+                return Err(PackageError::TensorOutOfBounds(tensor.name.clone()));
             }
         }
 

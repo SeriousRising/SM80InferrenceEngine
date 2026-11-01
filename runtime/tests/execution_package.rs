@@ -26,7 +26,7 @@ fn well_formed_fixture_exposes_checked_tensor_bytes() {
     assert!(matches!(
         manifest.shape,
         ExecutionShape::GdnDecode(shape)
-            if shape.layer_index == 0
+            if shape.layers() == (0..=0)
                 && shape.batch.min() == 1
                 && shape.batch.max() == 16
                 && shape.max_speculative_tokens == 4
@@ -241,4 +241,128 @@ fn validates_real_package_from_env() {
         package.manifest().tensors.len(),
         package.manifest().file_bytes
     );
+}
+
+/// The fixture with its manifest text edited in place; tensor offsets stay valid while the
+/// header fits before the first tensor at byte 1280.
+fn with_manifest(edit: impl Fn(String) -> String) -> Vec<u8> {
+    let end = FIXTURE
+        .windows(4)
+        .position(|window| window == b"end\n")
+        .unwrap()
+        + 4;
+    let header = edit(String::from_utf8(FIXTURE[..end].to_vec()).unwrap());
+    assert!(
+        header.len() <= 1280,
+        "edited manifest overlaps the first tensor"
+    );
+    let mut bytes = header.into_bytes();
+    bytes.resize(1280, 0);
+    bytes.extend_from_slice(&FIXTURE[1280..]);
+    bytes
+}
+
+const HOST_TENSOR: &str = "host_tensor tiny.table fp8e4m3 4,2 row-major table-00000.safetensors 96 8 \
+    8257b0f35a291561bd5a8aaaacb1209383014803c40a5cb57a06f86cc218bc57\n";
+
+fn with_host_tensor(record: &str, provenance: bool) -> Vec<u8> {
+    with_manifest(|header| {
+        let mut extra = record.to_owned();
+        if provenance {
+            extra.push_str("provenance tiny.table copy synthetic.table.shard_0\n");
+        }
+        // The optional HC pending state records make room for the extra lines.
+        header
+            .replace("state hc_pending_block bf16 2,3 row-major\n", "")
+            .replace("state hc_pending_injection bf16 2,4 row-major\n", "")
+            .replace("end\n", &(extra + "end\n"))
+    })
+}
+
+#[test]
+fn layer_ranges_parse_and_must_ascend() {
+    let bytes = with_manifest(|header| header.replace("gdn_decode 0 1", "gdn_decode 0-2 1"));
+    let package = validate(&bytes).unwrap();
+    let ExecutionShape::GdnDecode(shape) = package.manifest().shape;
+    assert_eq!(shape.layers(), 0..=2);
+    let bytes = with_manifest(|header| header.replace("gdn_decode 0 1", "gdn_decode 2-1 1"));
+    assert!(matches!(
+        ExecutionPackage::parse(&bytes).err().unwrap(),
+        PackageError::InvalidExecutionShape(_)
+    ));
+}
+
+#[test]
+fn host_tensors_are_described_but_not_stored_in_the_package() {
+    let bytes = with_host_tensor(HOST_TENSOR, true);
+    let package = validate(&bytes).unwrap();
+    let table = &package.manifest().host_tensors[0];
+    assert_eq!(
+        (table.file.as_str(), table.offset, table.byte_length),
+        ("table-00000.safetensors", 96, 8)
+    );
+    assert!(package.tensor("tiny.table").is_none());
+    assert_eq!(package.manifest().tensors.len(), 2);
+
+    assert_eq!(
+        validate(&with_host_tensor(HOST_TENSOR, false))
+            .err()
+            .unwrap(),
+        PackageError::MissingProvenance("tiny.table".to_owned())
+    );
+    assert!(matches!(
+        validate(&with_host_tensor(&HOST_TENSOR.replace("4,2", "4,3"), true))
+            .err()
+            .unwrap(),
+        PackageError::ByteLengthMismatch {
+            expected: 12,
+            declared: 8,
+            ..
+        }
+    ));
+    assert!(matches!(
+        ExecutionPackage::parse(&with_host_tensor(
+            &HOST_TENSOR.replace("table-00000", "../table-0"),
+            true
+        ))
+        .err()
+        .unwrap(),
+        PackageError::MalformedLine { .. }
+    ));
+    assert!(matches!(
+        validate(&with_host_tensor(
+            &HOST_TENSOR.replace("tiny.table", "tiny.scale"),
+            true
+        ))
+        .err()
+        .unwrap(),
+        PackageError::DuplicateName { kind: "tensor", .. }
+    ));
+}
+
+#[test]
+fn python_exported_layer_range_round_trips_with_its_host_table() {
+    use sm80_runtime::host_tensors::HostTensors;
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/range-ple");
+    let bytes = std::fs::read(directory.join("range.qep")).unwrap();
+    let package = validate(&bytes).unwrap();
+    let manifest = package.manifest();
+    let ExecutionShape::GdnDecode(shape) = manifest.shape;
+    assert_eq!(shape.layers(), 0..=2);
+    assert_eq!(
+        (manifest.tensors.len(), manifest.host_tensors.len()),
+        (85, 2)
+    );
+    assert!(package.tensor("layers.2.mlp.experts.w2_weight").is_some());
+    assert!(package.tensor("layers.1.ple.kv_proj.weight").is_some());
+    let table = HostTensors::open(&manifest.host_tensors, &directory).unwrap();
+    let (descriptor, rows) = table
+        .get("layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight")
+        .unwrap();
+    assert_eq!(descriptor.file, "table-1.safetensors");
+    assert_eq!(rows, (36..72).collect::<Vec<u8>>());
+    let mut tampered = manifest.host_tensors.clone();
+    tampered[0].offset += 1;
+    assert!(HostTensors::open(&tampered, &directory).is_err());
 }

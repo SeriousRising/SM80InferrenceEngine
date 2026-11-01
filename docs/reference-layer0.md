@@ -178,3 +178,21 @@ For the failed BF16 numerical gates, absolute-error percentiles are:
 The JSON report records the same percentiles for every numerical check. Revision 2026-11-01-HC1 in `docs/execution-package.md` derives the native `vllm-envelope` from these measurements and permits router-set differences only at an exact reference top-10 cutoff tie. The original elementwise profile remains available for FP32 reference-vs-reference comparisons.
 
 The corrected Rust CPU reference still agrees with NumPy on real checkpoint weights. `layer0-compare --package .local/packages/layer0.qep --npz .local/reference-layer0-unit-k.npz` passes for one five-token request, with maximum absolute errors of 7.15e-7 (streams), 4.77e-6 (convolution), 1.79e-7 (recurrent), 1.86e-7 (HC block), and 7.15e-6 (HC injection); router IDs and positions match exactly.
+
+## Layer range with PLE (2026-11-01)
+
+`tools/reference_layer0.py --layers 0-2` and the Rust `RangeReference` (`runtime/src/reference/mod.rs`) run contiguous GDN layers token-parallel: each layer takes the previous layer's per-token streams and pending block/injection (`model.py:535-543`). Layer 1 adds PLE, following the recovered sources under `vllm/models/qwen4_exp/nvidia/`:
+
+- placement: `model.py:313-331` (materialize pending HC with the plain combine, add PLE, then `mix`, not `combine_and_mix`);
+- n-gram ids: NumPy ports the CPU path `ngram_embedding.py:897-945`, Rust (`runtime/src/ple.rs`) the CUDA path `ops/ple.py:24-113`; 200 random EOS-boundary cases agree, plus a shared golden case;
+- context: the two tokens before the step, EOS before the sequence start (`model_state.py:95-121`);
+- lookup and dequantization: equal row shards (`ngram_embedding.py:1003-1035`), `fp8 * scale` (`:406-417`);
+- forward: `ple_layer.py:394-429`; gate `ops/ple.py:185-240` (grouped RMSNorm with `1 + weight`, `g = sigmoid(sign(d) sqrt(max(|d|,1e-6)))`, value broadcast over the four streams); dilated short convolution `:319-486` (taps `x[t-9], x[t-6], x[t-3], x[t]`, output `hidden + gated + silu(conv)`).
+
+The references stay float32, without vLLM's intermediate BF16 rounding. Self-consistency tests (NumPy and Rust) check a 5-token step against five 1-token steps with commit in between, and every accepted-count rollback against a prefix-only run, including PLE history and n-gram context.
+
+Agreement on real weights (`.local/packages/layers0-2.qep`):
+
+- Rust vs NumPy (`layer0-compare --ple-dir`, batch 2, 3 tokens): every output passes the fixed profile; max abs error 8.3e-7 on streams and 8.6e-6 on PLE history; router ids and positions are exact.
+- NumPy vs vLLM, capture `layers0-3-20261101` (all 9 steps, `.local/captures/compare-range.json`). N-gram ids are exact on every token. There are no real router mismatches (59 exact-tie and 4 near-tie exceptions across all layers). Isolated maxima (each layer fed vLLM's own inputs): layer 1 streams 0.0117 (p99 2.7e-4), PLE output streams 0.0104, PLE key 0.0050, value 0.0017, embeddings 9.2e-5 (BF16 rounding of the product), PLE history 0.149. Layer 2 streams 0.0030. The PLE convolution input reaches at most 1.4 BF16 ulp of vLLM (0.088 at magnitude 12), the expected result of vLLM's BF16 rounding along the gate chain. As for layer 0, the fixed-tolerance profile fails on GDN state (and here on PLE history); the envelope is the gate. Chained maxima are in the layer 1-2 envelope table in `docs/execution-package.md`.
+- Rust capture-mode parsing on the same capture (CPU): host n-gram ids and BF16 embeddings match vLLM exactly on all 8 decode steps (`real_capture_ple_lookup_matches_vllm`). The Rust reference driven through capture mode (`real_capture_reference_through_the_mock_driver`, decode_000003) stays inside the chained envelopes.

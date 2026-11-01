@@ -355,3 +355,40 @@ class Bf16UlpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LayerViewTests(unittest.TestCase):
+    def test_layer_view_uses_only_its_prefix_and_step_arrays(self):
+        from compare_layer0 import layer_view
+
+        arrays = {
+            "input_streams": np.zeros(1),
+            "query_start_loc": np.array([0, 2]),
+            "layer01_input_streams": np.ones(1),
+            "layer02_input_streams": np.full(1, 2.0),
+        }
+        view = layer_view(arrays, 1)
+        self.assertEqual(sorted(view), ["input_streams", "query_start_loc"])
+        self.assertEqual(view["input_streams"][0], 1.0)
+        self.assertIs(layer_view(arrays, 0), arrays)
+
+    def test_ple_history_starts_at_the_accepted_offset(self):
+        from compare_layer0 import _ple_inputs
+
+        class Ple:
+            class config:
+                state_len = 9
+
+        window = np.arange(13, dtype=np.float32)[None, None, :].repeat(2, axis=1)
+        view = {
+            "ple_input_ids": np.array([5, 6], np.int32),
+            "ple_query_start_loc": np.array([0, 2, 2]),
+            "ple_ngram_context": np.array([[1, 2], [7, 7]], np.int32),
+            "ple_spec_conv_before": window,
+            "ple_spec_conv_after": window + 100,
+        }
+        ids, context, history, after = _ple_inputs(view, "spec", 0, np.array([0, 1]), 3, Ple)
+        np.testing.assert_array_equal(ids, [5, 6])
+        np.testing.assert_array_equal(context, [1, 2])
+        np.testing.assert_array_equal(history[0], np.arange(3, 12))
+        np.testing.assert_array_equal(after[1, 0], np.arange(101, 110))

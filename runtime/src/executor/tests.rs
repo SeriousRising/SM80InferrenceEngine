@@ -65,39 +65,140 @@ fn tiny_package() -> Vec<u8> {
     package_with(|_| false)
 }
 
+const PLE_TABLE_FILE: &str = "ple-table.bin";
+
+/// 16 rows of 160 FP8 bytes: one row per n-gram head when every head size is 1.
+fn ple_table() -> Vec<u8> {
+    (0..16 * 160).map(|index| (index % 0x7e) as u8).collect()
+}
+
+/// PLE tensors for layer 1 with real hash metadata (every head maps to its own row).
+fn ple_tensors() -> Vec<(String, DType, Vec<u64>, Vec<u8>)> {
+    let i64s = |values: &[i64]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    let mut tensors: Vec<_> = PLE_TENSOR_SPECS
+        .iter()
+        .filter(|spec| spec.dtype != DType::I64)
+        .map(|spec| {
+            // The table scale is 1.0 so staged embeddings equal the FP8 table values.
+            let payload = if spec.name.ends_with("weight_scale") {
+                0x3f80_u16.to_le_bytes().to_vec()
+            } else {
+                vec![0; spec.dtype.byte_width() as usize]
+            };
+            (
+                format!("layers.1.ple.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                payload,
+            )
+        })
+        .collect();
+    for (name, values) in [
+        ("layer_multipliers", vec![3, 5, 7]),
+        ("ngram_heads_vocab_sizes", vec![1; 16]),
+        ("ngram_heads_offsets", (0..16).collect()),
+        ("eos_token_id", vec![248044]),
+    ] {
+        tensors.push((
+            format!("layers.1.ple.ple_embedding.{name}"),
+            DType::I64,
+            vec![values.len() as u64],
+            i64s(&values),
+        ));
+    }
+    tensors
+}
+
+/// Layers 0..=last with `[1]` shapes (plus PLE on layer 1 when asked); the table lives in
+/// PLE_TABLE_FILE, which `ple_directory` writes.
+fn range_package(last: u32, ple: bool) -> Vec<u8> {
+    let mut tensors: Vec<_> = (0..=last)
+        .flat_map(|layer| {
+            TENSOR_SPECS.iter().map(move |spec| {
+                (
+                    format!("layers.{layer}.{}", spec.name),
+                    spec.dtype,
+                    vec![1],
+                    vec![0; spec.dtype.byte_width() as usize],
+                )
+            })
+        })
+        .collect();
+    let mut extra = vec![format!("shape gdn_decode 0-{last} 1 16 4")];
+    if ple {
+        tensors.extend(ple_tensors());
+        extra.push(format!(
+            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
+            digest_hex(sha256(&ple_table()).as_bytes())
+        ));
+        extra.push(
+            "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
+                .to_owned(),
+        );
+    }
+    build_package(&tensors, &extra)
+}
+
+fn ple_directory() -> Directory {
+    let directory = Directory::new();
+    std::fs::write(directory.0.join(PLE_TABLE_FILE), ple_table()).unwrap();
+    directory
+}
+
+fn ple_options(package: &[u8], directory: &Directory) -> ExecutorOptions {
+    let options = ExecutorOptions {
+        host_dir: Some(directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    open_host_tensors(package, &options).unwrap().0
+}
+
 /// Real shapes for the BF16 weights cuBLAS reads (it checks buffer lengths); others stay [1].
 fn package_with_gemm_weights() -> Vec<u8> {
     package_with(|spec| {
         spec.dtype == DType::Bf16
             && spec.shape.len() == 2
-            && spec.name != "layers.0.linear_attn.in_proj_qkvz.weight"
+            && spec.name != "linear_attn.in_proj_qkvz.weight"
     })
 }
 
 fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
-    let shapes: Vec<Vec<u64>> = TENSOR_SPECS
+    let tensors: Vec<_> = TENSOR_SPECS
         .iter()
         .map(|spec| {
-            if real_shape(spec) {
+            let shape = if real_shape(spec) {
                 spec.shape.to_vec()
             } else {
                 vec![1]
-            }
+            };
+            let width = spec.dtype.byte_width() as usize * shape.iter().product::<u64>() as usize;
+            (
+                format!("layers.0.{}", spec.name),
+                spec.dtype,
+                shape,
+                vec![0; width],
+            )
         })
         .collect();
-    let widths: Vec<_> = TENSOR_SPECS
-        .iter()
-        .zip(&shapes)
-        .map(|(spec, shape)| {
-            spec.dtype.byte_width() as usize * shape.iter().product::<u64>() as usize
-        })
-        .collect();
-    let payloads: Vec<_> = widths.iter().map(|width| vec![0_u8; *width]).collect();
+    build_package(&tensors, &["shape gdn_decode 0 1 16 4".to_owned()])
+}
+
+/// A package of `(name, dtype, shape, payload)` tensors with every layer-0 state and tolerance;
+/// `extra` holds the shape record plus any host-tensor/provenance records.
+fn build_package(tensors: &[(String, DType, Vec<u64>, Vec<u8>)], extra: &[String]) -> Vec<u8> {
+    let shapes: Vec<_> = tensors.iter().map(|tensor| tensor.2.clone()).collect();
+    let widths: Vec<_> = tensors.iter().map(|tensor| tensor.3.len()).collect();
+    let payloads: Vec<_> = tensors.iter().map(|tensor| tensor.3.clone()).collect();
     let digests: Vec<_> = payloads
         .iter()
         .map(|payload| digest_hex(sha256(payload).as_bytes()))
         .collect();
-    let mut offsets = vec![0_usize; TENSOR_SPECS.len()];
+    let mut offsets = vec![0_usize; tensors.len()];
     let mut file_bytes = 0_usize;
     for _ in 0..8 {
         let mut lines = vec![
@@ -107,11 +208,11 @@ fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
             format!("checkpoint synthetic-shard {}", "00".repeat(32)),
             format!("kernel synthetic revision {}", "00".repeat(32)),
             "exporter synthetic revision".to_owned(),
-            "shape gdn_decode 0 1 16 4".to_owned(),
+            extra[0].clone(),
             "alignment 256".to_owned(),
             format!("file_bytes {file_bytes}"),
         ];
-        for spec in STATE_SPECS {
+        for spec in STATE_SPECS.iter().chain(PLE_STATE_SPECS) {
             lines.push(format!(
                 "state {} {} 1 {}",
                 spec.name,
@@ -128,8 +229,8 @@ fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
         ] {
             lines.push(format!("tolerance {name} 0.02 0.02"));
         }
-        lines.push(format!("tensor_count {}", TENSOR_SPECS.len()));
-        for (index, spec) in TENSOR_SPECS.iter().enumerate() {
+        lines.push(format!("tensor_count {}", tensors.len()));
+        for (index, (name, dtype_value, _, _)) in tensors.iter().enumerate() {
             let shape = shapes[index]
                 .iter()
                 .map(u64::to_string)
@@ -137,18 +238,16 @@ fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
                 .join(",");
             lines.push(format!(
                 "tensor {} {} {shape} {} {} {} {}",
-                spec.name,
-                dtype(spec.dtype),
-                layout(spec.layout),
+                name,
+                dtype(*dtype_value),
+                layout(Layout::RowMajor),
                 offsets[index],
                 widths[index],
                 digests[index]
             ));
-            lines.push(format!(
-                "provenance {} copy synthetic.source.{index}",
-                spec.name
-            ));
+            lines.push(format!("provenance {} copy synthetic.source.{index}", name));
         }
+        lines.extend(extra[1..].iter().cloned());
         lines.push("end".to_owned());
         let header = lines.join("\n") + "\n";
         let mut next = header.len().div_ceil(256) * 256;
@@ -207,6 +306,7 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
     DecodeRequest {
         request,
         tokens_bf16: vec![0; tokens * HC_WIDTH],
+        token_ids: (0..tokens as i64).map(|token| 100 + token).collect(),
         entry_pending: None,
     }
 }
@@ -264,7 +364,7 @@ fn assert_golden(batch: usize, tokens: usize) {
         .collect();
     mock::clear_launches();
     let output = executor.step(&decodes).unwrap();
-    assert_eq!(output.requests.len(), batch);
+    assert_eq!(output.layers[0].requests.len(), batch);
     let actual: Vec<_> = mock::launches()
         .into_iter()
         .map(|launch| (launch.name, launch.grid))
@@ -454,8 +554,9 @@ fn commit_selects_only_the_requested_snapshot() {
     assert!(!slot.pending_step);
     let copies = mock::device_copies();
     assert_eq!(copies.len(), 1);
-    let source = executor.states.conv_snapshots.address() + (2 * CONV_HISTORY_ELEMENTS * 2) as u64;
-    let destination = executor.states.conv.address() + (CONV_DIM * 7 * 2) as u64;
+    let source =
+        executor.states[0].conv_snapshots.address() + (2 * CONV_HISTORY_ELEMENTS * 2) as u64;
+    let destination = executor.states[0].conv.address() + (CONV_DIM * 7 * 2) as u64;
     assert_eq!(copies[0].source, source);
     assert_eq!(copies[0].destination, destination);
     assert_eq!(copies[0].bytes, CONV_HISTORY_ELEMENTS * 2);
@@ -484,10 +585,10 @@ fn variable_length_batches_keep_output_request_order() {
     let output = executor
         .step(&[decode(first, 1), decode(second, 3)])
         .unwrap();
-    assert_eq!(output.requests[0].request, first);
-    assert_eq!(output.requests[0].snapshots.len(), 1);
-    assert_eq!(output.requests[1].request, second);
-    assert_eq!(output.requests[1].snapshots.len(), 3);
+    assert_eq!(output.layers[0].requests[0].request, first);
+    assert_eq!(output.layers[0].requests[0].snapshots.len(), 1);
+    assert_eq!(output.layers[0].requests[1].request, second);
+    assert_eq!(output.layers[0].requests[1].snapshots.len(), 3);
     assert_eq!(
         executor.scratch.output_compact[second.slot_index()],
         [1, 2, 3, 0, 0]
@@ -511,7 +612,7 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
     mock::clear_calls();
 
     let (output, timing) = executor.step_timed(std::slice::from_ref(&decode)).unwrap();
-    assert_eq!(output.requests.len(), 1);
+    assert_eq!(output.layers[0].requests.len(), 1);
     assert_eq!(timing.kernels.len(), 29);
     assert!((timing.gpu_seconds - 0.00125).abs() < 1e-9);
     assert!(
@@ -630,12 +731,12 @@ fn push_u32(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
-fn write_npz(path: &Path, arrays: Vec<(&str, TestNpy)>) {
+fn write_npz(path: &Path, arrays: Vec<(impl AsRef<str>, TestNpy)>) {
     let mut bytes = Vec::new();
     let mut central = Vec::new();
     let mut count = 0_u16;
     for (name, array) in arrays {
-        let name = format!("{name}.npy").into_bytes();
+        let name = format!("{}.npy", name.as_ref()).into_bytes();
         let data = npy_bytes(&array);
         let offset = bytes.len() as u32;
         bytes.extend_from_slice(b"PK\x03\x04");
@@ -687,6 +788,14 @@ fn write_npz(path: &Path, arrays: Vec<(&str, TestNpy)>) {
 }
 
 fn write_spec_capture(directory: &Path) {
+    write_npz(
+        &directory.join("decode_000003.npz"),
+        spec_capture_arrays(""),
+    );
+}
+
+/// One speculative request with two tokens; `prefix` names the layer (`layer01_` etc.).
+fn spec_capture_arrays(prefix: &str) -> Vec<(String, TestNpy)> {
     let mut before_conv = zeros_f32(&[1, 2, CONV_DIM, 7]);
     for channel in 0..CONV_DIM {
         for column in 0..7 {
@@ -719,7 +828,11 @@ fn write_spec_capture(directory: &Path) {
         ("output_pending_block", zeros_f32(&[2, HIDDEN_SIZE])),
         ("output_pending_injection", zeros_f32(&[2, HC_STREAMS])),
     ];
-    write_npz(&directory.join("decode_000003.npz"), arrays);
+    arrays
+        .into_iter()
+        .filter(|(name, _)| prefix.is_empty() || *name != "query_start_loc")
+        .map(|(name, array)| (format!("{prefix}{name}"), array))
+        .collect()
 }
 
 #[test]
@@ -730,7 +843,7 @@ fn capture_mode_uses_spec_layout_and_one_token_parallel_step() {
     let captures = Directory::new();
     write_spec_capture(&captures.0);
     let parsed = NpzFile::read(captures.0.join("decode_000003.npz")).unwrap();
-    let requests = super::capture::read_requests(&parsed).unwrap();
+    let requests = super::capture::read_requests(&parsed, "").unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].state.position, 7);
     assert_eq!(requests[0].state.recurrent[0], 42.0);
@@ -750,6 +863,7 @@ fn capture_mode_uses_spec_layout_and_one_token_parallel_step() {
         &captures.0,
         "decode_000003",
         2,
+        &ExecutorOptions::default(),
     )
     .unwrap();
     assert!(report.passed);
@@ -1057,7 +1171,8 @@ fn every_w8a16_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    assert_eq!(resolved, 16 + 17);
+    // 18 kernels (16 + the two PLE kernels) plus 17 W8A16 variants.
+    assert_eq!(resolved, 18 + 17);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -1135,4 +1250,398 @@ fn tune_times_every_w8a16_build_at_each_m() {
     );
     assert!(executor.tune_w8a16(&[81], 1).is_err());
     assert!(executor.tune_w8a16(&[1], 0).is_err());
+}
+
+fn load_range<'ctx>(
+    ctx: &'ctx Context,
+    package: &[u8],
+    kernels: &Directory,
+    options: &ExecutorOptions,
+) -> Result<Layer0Executor<'ctx>, ExecutorError> {
+    Layer0Executor::load_timed_impl(
+        ctx,
+        ExecutionPackage::parse(package).unwrap(),
+        &kernels.0,
+        false,
+        options,
+    )
+    .map(|(executor, _)| executor)
+}
+
+/// Three layers' golden launches; PLE (kv_proj GEMM, gate, short convolution) follows layer 1's
+/// entry combine.
+fn range_golden(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
+    let mut launches = golden(m, batch);
+    let mut layer1 = golden(m, batch);
+    layer1.splice(
+        1..1,
+        [
+            ("bf16_gemm_kernel".to_owned(), [m.div_ceil(16), 400, 1]),
+            ("ple_gate_kernel".to_owned(), [m, 4, 1]),
+            ("ple_short_conv_kernel".to_owned(), [m, 20, 1]),
+        ],
+    );
+    launches.extend(layer1);
+    launches.extend(golden(m, batch));
+    launches
+}
+
+#[test]
+fn range_step_with_ple_matches_golden_launches_and_stages_embeddings() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let directory = kernels();
+    let table = ple_directory();
+    let options = ple_options(&package, &table);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert_eq!(executor.layers(), [0, 1, 2]);
+    let requests: Vec<_> = (0..2).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 3)).collect();
+    mock::clear_launches();
+    let output = executor.step(&decodes).unwrap();
+    let launches = mock::launches();
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual.len(), 3 * 29 + 3);
+    assert_eq!(actual, range_golden(6, 2));
+    let conv = launches
+        .iter()
+        .find(|launch| launch.name == "ple_short_conv_kernel")
+        .unwrap();
+    assert_eq!(conv.block, [256, 1, 1]);
+
+    assert_eq!(
+        output
+            .layers
+            .iter()
+            .map(|layer| layer.layer)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    for (position, layer) in output.layers.iter().enumerate() {
+        assert_eq!(layer.requests.len(), 2);
+        let ple_len = layer.requests[1].snapshots[2].ple_conv_history_bf16.len();
+        assert_eq!(ple_len, if position == 1 { PLE_STATE_ELEMENTS } else { 0 });
+    }
+    // Every head size is 1, so each token's 16 rows are table rows 0..15 in order.
+    let table = ple_table();
+    let staged = executor.ple.as_ref().unwrap().staged.as_slice().unwrap();
+    for token in 0..6 {
+        for (index, &byte) in table.iter().enumerate() {
+            let expected = e1::f32_to_bf16(crate::reference::decode_fp8_e4m3(byte));
+            assert_eq!(staged[token * PLE_EMBED + index], expected);
+        }
+    }
+}
+
+#[test]
+fn range_commit_restores_every_layer_and_the_ple_state() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let directory = kernels();
+    let table = ple_directory();
+    let options = ple_options(&package, &table);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    assert_eq!(executor.slots[0].ngram_context, [248044; 2]);
+    executor.step(&[decode(request, 3)]).unwrap();
+    mock::clear_device_copies();
+    executor.commit(request, 1).unwrap();
+    let copies = mock::device_copies();
+    // One conv restore per layer, then the accepted PLE snapshot into slot 0's state.
+    assert_eq!(copies.len(), 4);
+    let ple = executor.ple.as_ref().unwrap();
+    assert_eq!(
+        copies[3].source,
+        ple.snapshots.address() + (PLE_STATE_ELEMENTS * 2) as u64
+    );
+    assert_eq!(
+        copies[3].destination,
+        ple.state.address() + (PLE_STATE_ELEMENTS * 2) as u64
+    );
+    assert_eq!(copies[3].bytes, PLE_STATE_ELEMENTS * 2);
+    // Tokens 100 and 101 were accepted.
+    assert_eq!(executor.slots[0].ngram_context, [100, 101]);
+    assert_eq!(executor.slots[0].position, 2);
+}
+
+#[test]
+fn ple_packages_need_their_host_table_and_token_ids() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let directory = kernels();
+    assert!(matches!(
+        load_range(&ctx, &package, &directory, &ExecutorOptions::default()),
+        Err(ExecutorError::Ple(_))
+    ));
+    assert!(matches!(
+        open_host_tensors(&package, &ExecutorOptions::default()),
+        Err(ExecutorError::Ple(_))
+    ));
+    let table = ple_directory();
+    let options = ple_options(&package, &table);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    let mut missing = decode(request, 2);
+    missing.token_ids.clear();
+    assert!(matches!(
+        executor.step(&[missing]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+
+    std::fs::write(table.0.join(PLE_TABLE_FILE), b"tampered").unwrap();
+    let options = ExecutorOptions {
+        host_dir: Some(table.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    assert!(matches!(
+        open_host_tensors(&package, &options),
+        Err(ExecutorError::Ple(_))
+    ));
+}
+
+#[test]
+fn ranges_without_ple_run_each_layer_with_its_own_state() {
+    let ctx = context();
+    let package = range_package(1, false);
+    let directory = kernels();
+    let mut executor = load_range(&ctx, &package, &directory, &ExecutorOptions::default()).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    let output = executor.step(&[decode(request, 2)]).unwrap();
+    let mut expected = golden(2, 1);
+    expected.extend(golden(2, 1));
+    let actual: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(output.layers.len(), 2);
+    assert_ne!(
+        executor.states[0].recurrent.address(),
+        executor.states[1].recurrent.address()
+    );
+}
+
+fn f32_values(shape: &[usize], values: impl Iterator<Item = f32>) -> TestNpy {
+    test_npy("<f4", shape, values.flat_map(f32::to_le_bytes).collect())
+}
+
+#[test]
+fn e1_range_mock_compares_every_layer_and_the_ple_state() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let kernels = kernels();
+    let table = ple_directory();
+    let options = ple_options(&package, &table);
+    let files = Directory::new();
+    write_npz(
+        &files.0.join("input.npz"),
+        vec![
+            (
+                "request_0_streams",
+                zeros_f32(&[2, HC_STREAMS, HIDDEN_SIZE]),
+            ),
+            ("request_0_token_ids", values_i64(&[2], &[5, 6])),
+            ("request_0_ngram_context", values_i64(&[2], &[3, 4])),
+        ],
+    );
+    let mut expected = Vec::new();
+    for layer in 0..3 {
+        let prefix = format!("request_0_layer_{layer}_");
+        for (name, array) in [
+            ("streams", zeros_f32(&[2, HC_STREAMS, HIDDEN_SIZE])),
+            ("pending_block", zeros_f32(&[2, HIDDEN_SIZE])),
+            ("pending_injection", zeros_f32(&[2, HC_STREAMS])),
+            ("conv_states", zeros_f32(&[2, CONV_DIM, 3])),
+            ("recurrent_states", zeros_f32(&[2, 48, 128, 128])),
+            ("positions", values_i64(&[2], &[1, 2])),
+            ("router_indices", zeros_i32(&[2, 10])),
+            ("router_weights", zeros_f32(&[2, 10])),
+        ] {
+            expected.push((format!("{prefix}{name}"), array));
+        }
+    }
+    // A wrong PLE history must fail only through the layer-1 ple_conv gate.
+    expected.push((
+        "request_0_layer_1_ple_conv_states".to_owned(),
+        f32_values(
+            &[2, HC_WIDTH, PLE_STATE_LEN],
+            std::iter::repeat_n(1.0, 2 * PLE_STATE_ELEMENTS),
+        ),
+    ));
+    write_npz(&files.0.join("expected.npz"), expected);
+    let executor = load_range(&ctx, &package, &kernels, &options).unwrap();
+    mock::clear_launches();
+    let report = super::e1::run_e1_with_executor(
+        executor,
+        files.0.join("input.npz"),
+        files.0.join("expected.npz"),
+    )
+    .unwrap();
+    assert_eq!(mock::launches().len(), 3 * 29 + 3);
+    assert!(!report.vllm_envelope_passed);
+    assert_eq!(
+        report.failures,
+        ["layer 1: ple_conv failed the vLLM envelope"]
+    );
+}
+
+#[test]
+fn capture_range_reads_layer_prefixed_arrays_and_checks_the_ple_lookup() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let kernels = kernels();
+    let table = ple_directory();
+    let options = ple_options(&package, &table);
+    let captures = Directory::new();
+    let mut arrays = spec_capture_arrays("");
+    arrays.extend(spec_capture_arrays("layer01_"));
+    arrays.extend(spec_capture_arrays("layer02_"));
+    let window = PLE_STATE_LEN + 4;
+    let mut before = vec![0.0_f32; HC_WIDTH * window];
+    for channel in 0..HC_WIDTH {
+        for column in 0..window {
+            before[channel * window + column] = column as f32;
+        }
+    }
+    // Every head size is 1: each token hashes to rows 0..15, whose bytes ple_table() holds.
+    let ids: Vec<i64> = (0..2).flat_map(|_| 0..16).collect();
+    let embeddings = (0..2).flat_map(|_| {
+        ple_table()
+            .into_iter()
+            .map(|byte| e1::bf16_to_f32(e1::f32_to_bf16(crate::reference::decode_fp8_e4m3(byte))))
+    });
+    arrays.extend([
+        (
+            "layer01_ple_input_ids".to_owned(),
+            values_i64(&[2], &[11, 12]),
+        ),
+        (
+            "layer01_ple_ngram_context".to_owned(),
+            values_i64(&[1, 2], &[9, 10]),
+        ),
+        (
+            "layer01_ple_ngram_ids".to_owned(),
+            values_i64(&[2, 16], &ids),
+        ),
+        (
+            "layer01_ple_embeddings".to_owned(),
+            f32_values(&[2, PLE_EMBED], embeddings),
+        ),
+        (
+            // vLLM records the spec state row of the first slot only: [request, channel, window].
+            "layer01_ple_spec_conv_before".to_owned(),
+            f32_values(&[1, HC_WIDTH, window], before.into_iter()),
+        ),
+        (
+            "layer01_ple_spec_conv_after".to_owned(),
+            zeros_f32(&[1, HC_WIDTH, window]),
+        ),
+    ]);
+    write_npz(&captures.0.join("decode_000003.npz"), arrays);
+    let parsed = NpzFile::read(captures.0.join("decode_000003.npz")).unwrap();
+    let requests = super::capture::read_requests(&parsed, "layer02_").unwrap();
+    assert_eq!(requests[0].state.position, 7);
+    // accepted_counts = 2 makes window columns 1..=9 the committed PLE history.
+    let ple = super::capture::read_ple(&parsed, "layer01_", &requests).unwrap();
+    for channel in [0, HC_WIDTH - 1] {
+        let history = &ple.histories[0][channel * PLE_STATE_LEN..(channel + 1) * PLE_STATE_LEN];
+        assert!(
+            history
+                .iter()
+                .copied()
+                .eq((1..=9).map(|column| column as f32))
+        );
+    }
+
+    let report = super::capture::run_capture_without_reference(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &kernels.0,
+        &captures.0,
+        "decode_000003",
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(report.passed);
+    assert_eq!(report.timing.step.kernels.len(), 3 * 29 + 3);
+}
+
+/// CPU check of the host PLE lookup against a real Unit R capture:
+/// SM80_RANGE_PACKAGE=.local/packages/layers0-2.qep SM80_PLE_DIR=.local/model-layers0-3
+/// SM80_RANGE_CAPTURE=.local/captures/layers0-3-20261101 cargo test --release -- --ignored real_capture
+#[test]
+#[ignore = "needs a real range package, its PLE table and a layers 0-3 capture"]
+fn real_capture_ple_lookup_matches_vllm() {
+    let variable = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let bytes = std::fs::read(variable("SM80_RANGE_PACKAGE")).unwrap();
+    let options = ExecutorOptions {
+        host_dir: Some(variable("SM80_PLE_DIR")),
+        ..ExecutorOptions::default()
+    };
+    let (options, seconds) = open_host_tensors(&bytes, &options).unwrap();
+    let package = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let host = PleHost::from_package(&package, options.host_tensors.unwrap(), 1)
+        .unwrap()
+        .unwrap();
+    let mut steps = 0;
+    for entry in std::fs::read_dir(variable("SM80_RANGE_CAPTURE")).unwrap() {
+        let path = entry.unwrap().path();
+        // Native execution covers decode steps (1..=5 tokens per request), not prefill.
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !(name.starts_with("decode_") && name.ends_with(".npz")) {
+            continue;
+        }
+        let capture = NpzFile::read(&path).unwrap();
+        let counts: Vec<_> = ["", "layer01_", "layer02_"]
+            .iter()
+            .map(|layer| {
+                super::capture::read_requests(&capture, layer)
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        let requests = super::capture::read_requests(&capture, "layer01_").unwrap();
+        let ple = super::capture::read_ple(&capture, "layer01_", &requests).unwrap();
+        let (ids, embeddings) = ple.lookup_mismatches(&host).unwrap();
+        println!(
+            "{} requests_per_layer={counts:?} ngram_id_mismatches={ids} embedding_mismatches={embeddings}",
+            path.display()
+        );
+        assert_eq!((ids, embeddings), (0, 0));
+        steps += 1;
+    }
+    println!("host_table_validation_seconds={seconds:.3} steps={steps}");
+    assert!(steps > 0);
+}
+
+/// Capture mode end to end on real data through the mock driver: native values are zeros (no
+/// kernels run), so only the printed reference-vs-vllm lines are meaningful. Same variables as
+/// `real_capture_ple_lookup_matches_vllm`, plus SM80_RANGE_STEP (default decode_000003).
+#[test]
+#[ignore = "needs a real range package, its PLE table and a layers 0-3 capture"]
+fn real_capture_reference_through_the_mock_driver() {
+    let variable = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let step = std::env::var("SM80_RANGE_STEP").unwrap_or_else(|_| "decode_000003".to_owned());
+    let ctx = context();
+    let kernels = kernels();
+    let options = ExecutorOptions {
+        host_dir: Some(variable("SM80_PLE_DIR")),
+        ..ExecutorOptions::default()
+    };
+    let report = super::capture::run_capture_comparison_with_bench(
+        &ctx,
+        variable("SM80_RANGE_PACKAGE"),
+        &kernels.0,
+        variable("SM80_RANGE_CAPTURE"),
+        &step,
+        0,
+        &options,
+    )
+    .unwrap();
+    assert!(!report.passed, "mock native outputs are zeros");
 }

@@ -1,3 +1,4 @@
+/// Kernels every package needs; PLE_KERNEL_NAMES are required only when a layer has PLE.
 pub(crate) const KERNEL_NAMES: [&str; 16] = [
     "hc_combine",
     "hc_gemma_rms_norm",
@@ -16,6 +17,8 @@ pub(crate) const KERNEL_NAMES: [&str; 16] = [
     "nvfp4_down",
     "moe_reduce_shared_gate",
 ];
+
+pub(crate) const PLE_KERNEL_NAMES: [&str; 2] = ["ple_gate", "ple_short_conv"];
 
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
@@ -139,7 +142,34 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("shared_gate_ptr", "*bf16"),
         ("out_ptr", "*bf16"),
     ];
+    const PLE_GATE: &[(&str, &str)] = &[
+        ("key_ptr", "*bf16"),
+        ("value_ptr", "*bf16"),
+        ("hidden_ptr", "*bf16"),
+        ("nk_ptr", "*bf16"),
+        ("nq_ptr", "*bf16"),
+        ("ncw_ptr", "*bf16"),
+        ("gated_ptr", "*bf16"),
+        ("normed_ptr", "*bf16"),
+        ("key_rs", "i32"),
+        ("value_rs", "i32"),
+        ("eps", "fp32"),
+    ];
+    const PLE_SHORT_CONV: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("state_ptr", "*bf16"),
+        ("w_ptr", "*bf16"),
+        ("residual_ptr", "*bf16"),
+        ("outer_residual_ptr", "*bf16"),
+        ("out_ptr", "*bf16"),
+        ("history_ptr", "*bf16"),
+        ("state_indices_ptr", "*i32"),
+        ("token_request_ptr", "*i32"),
+        ("query_start_ptr", "*i32"),
+    ];
     match name {
+        "ple_gate" => Some(PLE_GATE),
+        "ple_short_conv" => Some(PLE_SHORT_CONV),
         "hc_combine" => Some(HC_COMBINE),
         "hc_gemma_rms_norm" => Some(HC_NORM),
         "bf16_gemm" => Some(BF16_GEMM),

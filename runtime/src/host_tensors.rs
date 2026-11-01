@@ -1,0 +1,269 @@
+//! Package tensors that stay in host memory: read-only mappings of caller-supplied files,
+//! hash-checked before use. The PLE n-gram table (~51 GB of FP8 rows) lives here instead of
+//! in the package file or on the GPU.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::ffi::c_void;
+use std::fmt;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::execution_package::{HostTensorDescriptor, PackageError, sha256};
+
+#[derive(Debug)]
+pub enum HostTensorError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Package(PackageError),
+}
+
+impl fmt::Display for HostTensorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
+            Self::Package(error) => write!(formatter, "invalid host tensor: {error}"),
+        }
+    }
+}
+
+impl Error for HostTensorError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Package(error) => Some(error),
+        }
+    }
+}
+
+/// A read-only private mapping of a whole file.
+struct Mapping {
+    address: *mut c_void,
+    length: usize,
+}
+
+// SAFETY: the mapping is read-only and owned; shared references only read it.
+unsafe impl Send for Mapping {}
+// SAFETY: as above, no interior mutation through the mapping.
+unsafe impl Sync for Mapping {}
+
+const PROT_READ: i32 = 1;
+const MAP_PRIVATE: i32 = 2;
+const MADV_RANDOM: i32 = 1;
+const MADV_SEQUENTIAL: i32 = 2;
+
+unsafe extern "C" {
+    fn mmap(
+        address: *mut c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(address: *mut c_void, length: usize) -> i32;
+    fn madvise(address: *mut c_void, length: usize, advice: i32) -> i32;
+}
+
+impl Mapping {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let length = usize::try_from(file.metadata()?.len())
+            .map_err(|_| std::io::Error::other("file does not fit the address space"))?;
+        if length == 0 {
+            return Err(std::io::Error::other("cannot map an empty file"));
+        }
+        // SAFETY: a fresh read-only private mapping of an open descriptor; the result is checked.
+        let address = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                length,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { address, length })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping is live for &self and covers `length` readable bytes. Writers to the
+        // underlying checkpoint file would break this; checkpoint files are treated as immutable.
+        unsafe { std::slice::from_raw_parts(self.address.cast::<u8>(), self.length) }
+    }
+
+    fn advise(&self, advice: i32) {
+        // SAFETY: advice on our own live mapping; failure only loses a paging hint.
+        unsafe { madvise(self.address, self.length, advice) };
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: unmapping the region this value mapped; no borrows outlive &self.
+        unsafe { munmap(self.address, self.length) };
+    }
+}
+
+pub struct HostTensors {
+    mappings: Vec<Mapping>,
+    tensors: HashMap<String, (HostTensorDescriptor, usize)>,
+}
+
+impl fmt::Debug for HostTensors {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HostTensors")
+            .field("files", &self.mappings.len())
+            .field("tensors", &self.tensors.len())
+            .finish()
+    }
+}
+
+impl HostTensors {
+    /// Maps each referenced file in `directory` once and checks every tensor's bounds and
+    /// SHA-256, hashing tensors in parallel. Validation is not optional.
+    pub fn open(
+        descriptors: &[HostTensorDescriptor],
+        directory: &Path,
+    ) -> Result<Self, HostTensorError> {
+        let mut files: Vec<&str> = Vec::new();
+        let mut tensors = HashMap::new();
+        for descriptor in descriptors {
+            let index = match files.iter().position(|file| *file == descriptor.file) {
+                Some(index) => index,
+                None => {
+                    files.push(&descriptor.file);
+                    files.len() - 1
+                }
+            };
+            tensors.insert(descriptor.name.clone(), (descriptor.clone(), index));
+        }
+        let mappings = files
+            .iter()
+            .map(|file| {
+                let path = directory.join(file);
+                Mapping::open(&path).map_err(|source| HostTensorError::Io { path, source })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (descriptor, index) in tensors.values() {
+            let end = descriptor.offset.checked_add(descriptor.byte_length);
+            if end.is_none_or(|end| end > mappings[*index].length as u64) {
+                return Err(HostTensorError::Package(PackageError::TensorOutOfBounds(
+                    descriptor.name.clone(),
+                )));
+            }
+        }
+        for mapping in &mappings {
+            mapping.advise(MADV_SEQUENTIAL);
+        }
+        let work: Vec<_> = tensors.values().collect();
+        let next = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(work.len().max(1));
+        let mismatch = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        loop {
+                            let item = next.fetch_add(1, Ordering::Relaxed);
+                            let (descriptor, index) = work.get(item)?;
+                            let start = descriptor.offset as usize;
+                            let end = start + descriptor.byte_length as usize;
+                            if sha256(&mappings[*index].bytes()[start..end]) != descriptor.sha256 {
+                                return Some(descriptor.name.clone());
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().expect("hash worker panicked"))
+                .min()
+        });
+        if let Some(name) = mismatch {
+            return Err(HostTensorError::Package(PackageError::HashMismatch(name)));
+        }
+        // Lookups touch scattered rows; readahead would only evict useful pages.
+        for mapping in &mappings {
+            mapping.advise(MADV_RANDOM);
+        }
+        Ok(Self { mappings, tensors })
+    }
+
+    pub fn get(&self, name: &str) -> Option<(&HostTensorDescriptor, &[u8])> {
+        self.tensors.get(name).map(|(descriptor, index)| {
+            let start = descriptor.offset as usize;
+            let end = start + descriptor.byte_length as usize;
+            (descriptor, &self.mappings[*index].bytes()[start..end])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution_package::{DType, Layout, Sha256};
+    use std::num::NonZeroU64;
+
+    fn descriptor(name: &str, file: &str, offset: u64, bytes: &[u8]) -> HostTensorDescriptor {
+        HostTensorDescriptor {
+            name: name.to_owned(),
+            dtype: DType::Fp8E4m3,
+            shape: vec![NonZeroU64::new(bytes.len() as u64).unwrap()],
+            layout: Layout::RowMajor,
+            file: file.to_owned(),
+            offset,
+            byte_length: bytes.len() as u64,
+            sha256: sha256(bytes),
+        }
+    }
+
+    #[test]
+    fn maps_hash_checks_and_rejects_changes() {
+        let directory = std::env::temp_dir().join(format!("sm80-host-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let data: Vec<u8> = (0..=255).cycle().take(5000).collect();
+        std::fs::write(directory.join("a.bin"), &data).unwrap();
+        std::fs::write(directory.join("b.bin"), &data[..100]).unwrap();
+        let descriptors = vec![
+            descriptor("first", "a.bin", 8, &data[8..1008]),
+            descriptor("second", "a.bin", 1008, &data[1008..5000]),
+            descriptor("third", "b.bin", 0, &data[..100]),
+        ];
+        let tensors = HostTensors::open(&descriptors, &directory).unwrap();
+        assert_eq!(tensors.get("second").unwrap().1, &data[1008..5000]);
+        assert_eq!(tensors.get("third").unwrap().1, &data[..100]);
+        assert!(tensors.get("missing").is_none());
+
+        let mut corrupt = descriptors.clone();
+        corrupt[1].sha256 = Sha256::from_bytes([0; 32]);
+        assert!(matches!(
+            HostTensors::open(&corrupt, &directory),
+            Err(HostTensorError::Package(PackageError::HashMismatch(name))) if name == "second"
+        ));
+        let mut long = descriptors.clone();
+        long[2].offset = 1;
+        assert!(matches!(
+            HostTensors::open(&long, &directory),
+            Err(HostTensorError::Package(PackageError::TensorOutOfBounds(_)))
+        ));
+        let mut missing = descriptors;
+        missing[0].file = "absent.bin".to_owned();
+        assert!(matches!(
+            HostTensors::open(&missing, &directory),
+            Err(HostTensorError::Io { .. })
+        ));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}

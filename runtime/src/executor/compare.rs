@@ -63,6 +63,7 @@ pub const BF16_OUTPUTS: &[&str] = &[
     "pending_block",
     "pending_injection",
     "conv_history",
+    "ple_conv",
 ];
 
 /// One BF16 ulp at |value|: 2^(floor(log2|value|) - 7), with zero and subnormals using the subnormal spacing 2^-133.
@@ -72,8 +73,128 @@ pub fn bf16_ulp(value: f32) -> f64 {
     2f64.powi(exponent - 7)
 }
 
+/// Chained reference-vs-vLLM envelopes for layers 1 and 2 (each layer fed the reference's own
+/// previous-layer output, as native capture and E1 runs are), from
+/// `tools/compare_layer0.py --layers 0-2` on capture layers0-3-20261101 (`vllm_envelope_layers`,
+/// `.local/captures/compare-range.json`). `ple_conv` is layer 1's PLE short-convolution history.
+pub const VLLM_ENVELOPE_LAYERS_2026_11_01: &[(u32, &[(&str, Envelope)])] = &[
+    (
+        1,
+        &[
+            (
+                "streams",
+                Envelope {
+                    p99: 0.0009015227574855184,
+                    max: 0.013627886772155762,
+                },
+            ),
+            (
+                "pending_block",
+                Envelope {
+                    p99: 0.0007950876676477492,
+                    max: 0.0016245096921920776,
+                },
+            ),
+            (
+                "pending_injection",
+                Envelope {
+                    p99: 0.2599143600463867,
+                    max: 0.26819801330566406,
+                },
+            ),
+            (
+                "conv_history",
+                Envelope {
+                    p99: 0.04588648408651374,
+                    max: 0.1448068618774414,
+                },
+            ),
+            (
+                "recurrent",
+                Envelope {
+                    p99: 0.0001121242181397966,
+                    max: 0.003684699535369873,
+                },
+            ),
+            (
+                "router_weights",
+                Envelope {
+                    p99: 0.003496655449271201,
+                    max: 0.004376262426376343,
+                },
+            ),
+            (
+                "ple_conv",
+                Envelope {
+                    p99: 0.007485288381576565,
+                    max: 0.18322086334228516,
+                },
+            ),
+        ],
+    ),
+    (
+        2,
+        &[
+            (
+                "streams",
+                Envelope {
+                    p99: 0.0011285993200726816,
+                    max: 0.012033343315124512,
+                },
+            ),
+            (
+                "pending_block",
+                Envelope {
+                    p99: 0.0032254119962453866,
+                    max: 0.020539283752441406,
+                },
+            ),
+            (
+                "pending_injection",
+                Envelope {
+                    p99: 0.2216567420959472,
+                    max: 0.33288097381591797,
+                },
+            ),
+            (
+                "conv_history",
+                Envelope {
+                    p99: 0.07652318477630615,
+                    max: 0.23394161462783813,
+                },
+            ),
+            (
+                "recurrent",
+                Envelope {
+                    p99: 0.0001974920005886827,
+                    max: 0.006547987461090088,
+                },
+            ),
+            (
+                "router_weights",
+                Envelope {
+                    p99: 0.009314121305942525,
+                    max: 0.012058854103088379,
+                },
+            ),
+        ],
+    ),
+];
+
 pub fn envelope(name: &str) -> Option<Envelope> {
-    VLLM_ENVELOPE_2026_11_01
+    envelope_for(0, name)
+}
+
+/// The envelope of one output of one layer; None for layers or outputs never measured.
+pub fn envelope_for(layer: u32, name: &str) -> Option<Envelope> {
+    let table = if layer == 0 {
+        VLLM_ENVELOPE_2026_11_01
+    } else {
+        VLLM_ENVELOPE_LAYERS_2026_11_01
+            .iter()
+            .find_map(|(candidate, table)| (*candidate == layer).then_some(*table))?
+    };
+    table
         .iter()
         .find_map(|(candidate, envelope)| (*candidate == name).then_some(*envelope))
 }
@@ -183,8 +304,8 @@ impl ErrorStats {
         (allowed, failed)
     }
 
-    pub fn envelope_pass(&self, name: &str) -> bool {
-        let Some(envelope) = envelope(name) else {
+    pub fn envelope_pass(&self, layer: u32, name: &str) -> bool {
+        let Some(envelope) = envelope_for(layer, name) else {
             return false;
         };
         self.nonfinite == 0
@@ -192,7 +313,7 @@ impl ErrorStats {
             && self.max() <= ENVELOPE_SCALE * envelope.max
     }
 
-    pub fn print(&self, name: &str) {
+    pub fn print(&self, layer: u32, name: &str) {
         println!(
             "{name} n={} excluded_tokens={} p50={:.9} p99={:.9} max={:.9} fixed={} vllm-envelope={}",
             self.len(),
@@ -201,13 +322,15 @@ impl ErrorStats {
             self.p99(),
             self.max(),
             verdict(self.fixed_pass()),
-            verdict(self.envelope_pass(name)),
+            verdict(self.envelope_pass(layer, name)),
         );
     }
 }
 
 #[derive(Default)]
 pub struct OutputComparisons {
+    /// Decoder layer whose envelope gates these outputs.
+    pub layer: u32,
     pub values: BTreeMap<String, ErrorStats>,
     pub router_mismatches: usize,
     pub router_tie_exceptions: usize,
@@ -244,11 +367,13 @@ impl OutputComparisons {
     }
 
     pub fn envelope_pass(&self) -> bool {
-        self.values.len() == VLLM_ENVELOPE_2026_11_01.len()
+        VLLM_ENVELOPE_2026_11_01
+            .iter()
+            .all(|(name, _)| self.values.contains_key(*name))
             && self
                 .values
                 .iter()
-                .all(|(name, stats)| stats.envelope_pass(name))
+                .all(|(name, stats)| stats.envelope_pass(self.layer, name))
             && self.router_mismatches == 0
             && self.position_mismatches == 0
     }
@@ -272,7 +397,7 @@ impl OutputComparisons {
             }
         }
         for (name, stats) in &self.values {
-            if !stats.envelope_pass(name) {
+            if !stats.envelope_pass(self.layer, name) {
                 failures.push(format!("{name} failed the vLLM envelope"));
             }
         }
@@ -290,7 +415,7 @@ impl OutputComparisons {
 
     pub fn print(&self) {
         for (name, stats) in &self.values {
-            stats.print(name);
+            stats.print(self.layer, name);
         }
         println!(
             "router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} {}",
@@ -370,7 +495,10 @@ mod tests {
         }
         stats.record(0.001, 0.0, tolerance);
         assert!(!stats.fixed_pass());
-        assert!(stats.envelope_pass("streams"));
+        assert!(stats.envelope_pass(0, "streams"));
+        assert!(!stats.envelope_pass(3, "streams"));
+        assert!(envelope_for(1, "ple_conv").is_some());
+        assert!(envelope_for(0, "ple_conv").is_none());
 
         let mut comparisons = OutputComparisons::default();
         let mut logits = vec![0.0; 512];
