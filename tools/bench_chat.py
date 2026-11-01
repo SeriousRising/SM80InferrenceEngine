@@ -159,7 +159,11 @@ def git_state():
         state["sha"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True,
                                      capture_output=True, text=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        pass
+        # VM131 copies have no .git; tools/sync_vm131.sh writes the source revision beside the code.
+        revision = root / "REVISION"
+        if revision.exists():
+            sha, _, dirty = revision.read_text().strip().partition(" ")
+            state = {"sha": sha, "dirty": dirty == "dirty"}
     return state
 
 

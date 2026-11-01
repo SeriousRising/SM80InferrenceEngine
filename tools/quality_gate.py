@@ -132,6 +132,22 @@ def tool_call(base_url, model, timeout):
     return {'ok': ok, 'calls': len(calls)}
 
 
+# Thresholds from the retained baseline across 16 launches: arithmetic 24/24, recall 6/6, tool call ok,
+# reference mean logprob -0.3621 to -0.3656, top-1 agreement 0.956-0.962.
+def gate_failures(report):
+    failures = []
+    if report['arithmetic']['correct'] < report['arithmetic']['total'] - 1:
+        failures.append('arithmetic')
+    if report['long_context']['found'] < report['long_context']['total']:
+        failures.append('long_context')
+    if not report['tool_call']['ok']:
+        failures.append('tool_call')
+    ref = report.get('reference')
+    if ref and (ref['mean_logprob'] < -0.370 or ref['top1_agreement'] < 0.950):
+        failures.append('reference_drift')
+    return failures
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base-url', default='http://127.0.0.1:18421/v1')
@@ -156,10 +172,12 @@ def main(argv=None):
     report['tool_call'] = tool_call(base_url, args.model, args.timeout)
     if args.reference.exists():
         report['reference'] = reference_drift(base_url, args.model, json.loads(args.reference.read_text()), args.timeout)
+    failures = gate_failures(report)
+    report['failures'] = failures
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report))
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == '__main__':

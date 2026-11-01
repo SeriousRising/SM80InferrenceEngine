@@ -22,7 +22,7 @@ until curl -sf -m 5 127.0.0.1:18421/health >/dev/null; do
 done
 echo "startup_seconds=$(( $(date +%s) - start ))" | tee "$OUT/startup.txt"
 nvidia-smi --query-gpu=index,memory.used --format=csv,noheader > "$OUT/gpu-memory.txt"
-python3 tools/quality_gate.py --output "$OUT/quality.json"
+python3 tools/quality_gate.py --output "$OUT/quality.json" || echo "QUALITY_FAIL $OUT (see failures in quality.json)"
 python3 tools/bench_suite.py --label "$LABEL" --output "$OUT/bench.json" ${CELLS:+--cells "$CELLS"}
 sudo docker logs "$NAME" > "$OUT/server.log" 2>&1
 echo "DONE $OUT"

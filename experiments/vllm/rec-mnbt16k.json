@@ -1,0 +1,1 @@
+{"name": "rec-mnbt16k", "description": "recommended config with max-num-batched-tokens 16384", "args": {"--max-num-batched-tokens": "16384"}, "overlays": {"patches/vllm/w8a16/low_latency_gemm.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"}, "env": {"SM80_W8A16": "1"}}
