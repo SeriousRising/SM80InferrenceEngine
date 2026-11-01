@@ -48,6 +48,8 @@ pub struct E1Report {
     pub maximum_absolute_error: f64,
     pub timing: PhaseTiming,
     pub benchmark: Option<BenchmarkReport>,
+    /// Gate failures; the benchmark still runs so timing is available for any numerical verdict.
+    pub failures: Vec<String>,
 }
 
 pub fn run_e1_comparison(
@@ -126,9 +128,7 @@ pub fn run_e1_comparison_with_bench(
         )?;
     }
     timing.comparison_seconds = started.elapsed().as_secs_f64();
-    if !comparison.failures.is_empty() {
-        return Err(ExecutorError::Npz(comparison.failures.join("; ")));
-    }
+
     for handle in requests.iter().copied() {
         executor.commit(handle, tokens - 1)?;
     }
@@ -150,6 +150,7 @@ pub fn run_e1_comparison_with_bench(
         maximum_absolute_error: comparison.maximum_error,
         timing,
         benchmark,
+        failures: comparison.failures,
     })
 }
 

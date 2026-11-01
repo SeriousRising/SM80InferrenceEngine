@@ -189,15 +189,25 @@ fn run() -> Result<(), Box<dyn Error>> {
         bytes.push(b'\n');
         std::fs::write(path, bytes)?;
     }
+    let status = if report.failures.is_empty() {
+        "passed"
+    } else {
+        "failed"
+    };
     println!(
-        "{{\"status\":\"passed\",\"batch\":{},\"tokens_per_request\":{},\"compared_values\":{},\"maximum_absolute_error\":{:.9}}}",
+        "{{\"status\":\"{status}\",\"batch\":{},\"tokens_per_request\":{},\"compared_values\":{},\"maximum_absolute_error\":{:.9}}}",
         report.batch,
         report.tokens_per_request,
         report.compared_values,
         report.maximum_absolute_error
     );
-    println!("OVERALL PASS");
-    Ok(())
+    if report.failures.is_empty() {
+        println!("OVERALL PASS");
+        return Ok(());
+    }
+    eprintln!("layer0-run: {}", report.failures.join("; "));
+    println!("OVERALL FAIL");
+    std::process::exit(1)
 }
 
 fn main() {
