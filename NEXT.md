@@ -13,7 +13,7 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | E1 | 6 | numpy reference forward of layer 0 (decode, batch 1..16, spec 0..4, state + rollback) read straight from the checkpoint shards | self-consistency tests; later vs E2 and vs vLLM capture | merged 2026-11-01 |
 | E2 | 6 | Rust CPU reference forward of layer 0 from the package | matches E1 on real layer-0 weights within spec tolerances | after D, E1 |
 | F | 6 | Ahead-of-time sm_80 cubins for the Triton kernels the native path needs (GDN decode, W8A16, NVFP4 MoE), compiled in the serving image without a GPU | cubins + launch metadata committed or reproducible; hashes recorded | queued |
-| H | 6 | Rust CUDA driver-API layer (dlopen libcuda, context, buffers, module load, launch) with explicit ownership; compile-only tests and a mock | cargo tests; ready for the GPU step | implemented 2026-11-01; awaiting review and SM80 smoke |
+| H | 6 | Rust CUDA driver-API layer (dlopen libcuda, context, buffers, module load, launch) with explicit ownership; compile-only tests and a mock | cargo tests; ready for the GPU step | merged 2026-11-01; SM80 smoke waits for a window |
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | needs a window Cody approves | prepared, not run |
 
 Rules: one change per unit, verify before the next; delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
