@@ -97,4 +97,4 @@ python3 tools/reference_layer0.py \
   --output .local/reference-layer0.npz --seed 0 --batch 1 --speculative 0
 ```
 
-The NPZ contains per-request streams, pending state, per-token conv/recurrent snapshots, positions, and router selections. The JSON report separates load, forward, and write time and gives SHA-256 over each output array's contiguous bytes. No weights are written.
+The NPZ contains the per-request seeded input streams, output streams, pending state, per-token conv/recurrent snapshots, positions, and router selections. The JSON report separates load, forward, and write time and gives SHA-256 over each output array's contiguous bytes. No weights are written.

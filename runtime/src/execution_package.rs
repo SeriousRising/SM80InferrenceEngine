@@ -10,6 +10,11 @@ pub const TENSOR_ALIGNMENT: u64 = 256;
 pub struct Sha256([u8; 32]);
 
 impl Sha256 {
+    #[cfg(test)]
+    pub(crate) fn hex(self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     fn parse(value: &str, line: usize) -> Result<Self, PackageError> {
         if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(PackageError::MalformedLine {
@@ -874,7 +879,7 @@ impl fmt::Display for PackageError {
 
 impl Error for PackageError {}
 
-fn sha256(bytes: &[u8]) -> Sha256 {
+pub(crate) fn sha256(bytes: &[u8]) -> Sha256 {
     const INITIAL: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,

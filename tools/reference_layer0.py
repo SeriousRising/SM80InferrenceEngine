@@ -452,6 +452,8 @@ def main() -> None:
     outputs = run_decode_step(layer, inputs, states)
     forward_finished = time.perf_counter()
     arrays: dict[str, np.ndarray] = {}
+    for request, input_streams in enumerate(inputs):
+        arrays[f"request_{request}_input_streams"] = input_streams
     for request, output in enumerate(outputs):
         for name, value in vars(output).items():
             arrays[f"request_{request}_{name}"] = value
