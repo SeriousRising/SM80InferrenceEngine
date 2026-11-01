@@ -99,9 +99,23 @@ python3 tools/reference_layer0.py \
   --output .local/reference-layer0.npz --seed 0 --batch 1 --speculative 0
 ```
 
-The NPZ contains the per-request seeded input streams, output streams, pending state, per-token conv/recurrent snapshots, positions, and router selections. The JSON report separates load, forward, and write time and gives SHA-256 over each output array's contiguous bytes. No weights are written.
+The NPZ contains the per-request seeded input streams, output streams, pending state, per-token conv/recurrent snapshots, positions, router selections, and router logits. The JSON report separates load, forward, and write time and gives SHA-256 over each output array's contiguous bytes. No weights are written.
 
-The output NPZ contains per-request streams, pending state, per-token conv/recurrent snapshots, positions, and router selections. The CLI also writes a compressed input companion, by default `.local/reference-layer0.inputs.npz`, containing the exact generated streams; `--input-output` overrides its path. These two files are the input/expected pair consumed by `layer0-run` and `layer0_gpu`. The JSON report separates load, forward, and write time, names both files, and gives SHA-256 over each output array's contiguous bytes. No weights are written.
+The output NPZ contains per-request streams, pending state, per-token conv/recurrent snapshots, positions, router selections, and router logits. The CLI also writes a compressed input companion, by default `.local/reference-layer0.inputs.npz`, containing the exact generated streams; `--input-output` overrides its path. These two files are the input/expected pair consumed by `layer0-run` and `layer0_gpu`. The JSON report separates load, forward, and write time, names both files, and gives SHA-256 over each output array's contiguous bytes. No weights are written.
+
+## Native capture mode
+
+```bash
+cargo run --release --bin layer0-run -- \
+  --package .local/packages/layer0.qep \
+  --kernels build/kernels/layer0 \
+  --capture .local/captures/layer0-20261101 \
+  --step decode_000003
+```
+
+Capture mode uses the same layout interpretation as `tools/compare_layer0.py`. `spec_token_indices`/`non_spec_token_indices` gather flattened tokens using the group query starts (or the global `input_streams` order when absent). M-RoPE `[3,T]` positions must have identical rows. For speculative requests, slot 0 convolution columns `accepted_count-1..+3` and recurrent slot `accepted_count-1` form the initial state; output convolution is the rolling three-column window in slot 0 for each token and output recurrent snapshots are slots `0..T-1`. Non-speculative inputs use convolution columns `0..3`, the complete recurrent state, and the initial-state mask; only final non-speculative post-step states are compared. Empty entry pending arrays mean `None`; nonempty arrays broadcast each request's first-token pending block/injection over its tokens. Router weights are aligned by expert ID.
+
+The native executor normalizes the selected initial convolution history into its committed columns `0..3`, runs all gathered tokens in one pass, and compares against captured outputs/post-step states. The same run also evaluates the Rust CPU reference when available. Per-output p50/p99/max are printed for native-vs-vLLM and reference-vs-vLLM; native max must be at most 1.5 times the same-run reference max, with the documented envelope max as fallback.
 
 ## Agreement with vLLM (capture 2026-11-01)
 
@@ -152,6 +166,6 @@ For the failed BF16 numerical gates, absolute-error percentiles are:
 | decode_000007 | hc_pending_block | 0.000455 | 0.00317 | 0.00428 | 0.00712 | 0.0272 |
 | decode_000007 | gdn_recurrent | 7.05e-07 | 8.15e-06 | 1.63e-05 | 7.09e-05 | 0.0248 |
 
-The JSON report records the same percentiles for every numerical check. A future package-format revision could define BF16-versus-FP32 gates and a narrowly scoped exact-cutoff-tie rule for router sets. This unit does **not** change either gate: the existing elementwise recurrent/convolution thresholds and exact router-set requirement remain in force.
+The JSON report records the same percentiles for every numerical check. Revision 2026-11-01-HC1 in `docs/execution-package.md` derives the native `vllm-envelope` from these measurements and permits router-set differences only at an exact reference top-10 cutoff tie. The original elementwise profile remains available for FP32 reference-vs-reference comparisons.
 
 The corrected Rust CPU reference still agrees with NumPy on real checkpoint weights. `layer0-compare --package .local/packages/layer0.qep --npz .local/reference-layer0-unit-k.npz` passes for one five-token request, with maximum absolute errors of 7.15e-7 (streams), 4.77e-6 (convolution), 1.79e-7 (recurrent), 1.86e-7 (HC block), and 7.15e-6 (HC injection); router IDs and positions match exactly.

@@ -3,14 +3,21 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
-use sm80_runtime::executor::StepTiming;
-use sm80_runtime::executor::e1::{E1Report, TimingSummary, run_e1_comparison_with_bench};
+use sm80_runtime::executor::capture::run_capture_comparison_with_bench;
+use sm80_runtime::executor::e1::{
+    BenchmarkReport, PhaseTiming, TimingSummary, run_e1_comparison_with_bench,
+};
+use sm80_runtime::executor::{StepTiming, compare::verdict};
+
+enum Mode {
+    E1 { input: PathBuf, expected: PathBuf },
+    Capture { directory: PathBuf, step: String },
+}
 
 struct Arguments {
     package: PathBuf,
     kernels: PathBuf,
-    input: PathBuf,
-    expected: PathBuf,
+    mode: Mode,
     device: i32,
     bench: usize,
     timing_json: Option<PathBuf>,
@@ -21,6 +28,8 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut kernels = None;
     let mut input = None;
     let mut expected = None;
+    let mut capture = None;
+    let mut step = None;
     let mut device = 0;
     let mut bench = 0;
     let mut timing_json = None;
@@ -28,7 +37,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage: layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE]"
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE]"
             );
             return Ok(None);
         }
@@ -40,6 +49,8 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--kernels" => kernels = Some(PathBuf::from(value)),
             "--input" => input = Some(PathBuf::from(value)),
             "--expected" => expected = Some(PathBuf::from(value)),
+            "--capture" => capture = Some(PathBuf::from(value)),
+            "--step" => step = Some(value),
             "--device" => {
                 device = value
                     .parse()
@@ -54,11 +65,19 @@ fn arguments() -> Result<Option<Arguments>, String> {
             _ => return Err(format!("unknown argument {argument}")),
         }
     }
+    let mode = match (input, expected, capture, step) {
+        (Some(input), Some(expected), None, None) => Mode::E1 { input, expected },
+        (None, None, Some(directory), Some(step)) => Mode::Capture { directory, step },
+        _ => {
+            return Err(
+                "use --input with --expected, or --capture with --step, but not both".to_owned(),
+            );
+        }
+    };
     Ok(Some(Arguments {
         package: package.ok_or_else(|| "--package is required".to_owned())?,
         kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,
-        input: input.ok_or_else(|| "--input is required".to_owned())?,
-        expected: expected.ok_or_else(|| "--expected is required".to_owned())?,
+        mode,
         device,
         bench,
         timing_json,
@@ -89,8 +108,7 @@ fn step_json(step: &StepTiming) -> Value {
     })
 }
 
-fn timing_json(report: &E1Report) -> Value {
-    let timing = &report.timing;
+fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Value {
     json!({
         "package_read_ms": milliseconds(timing.package_read_seconds),
         "package_validation_ms": milliseconds(timing.load.package_validation_seconds),
@@ -99,7 +117,7 @@ fn timing_json(report: &E1Report) -> Value {
         "kernel_load_ms": milliseconds(timing.load.kernel_load_seconds),
         "step": step_json(&timing.step),
         "comparison_ms": milliseconds(timing.comparison_seconds),
-        "benchmark": report.benchmark.as_ref().map(|benchmark| json!({
+        "benchmark": benchmark.map(|benchmark| json!({
             "host_enqueue_ms": summary_json(&benchmark.host_enqueue),
             "gpu_ms": summary_json(&benchmark.gpu),
             "kernels": benchmark.kernels.iter().map(|kernel| json!({
@@ -111,8 +129,7 @@ fn timing_json(report: &E1Report) -> Value {
     })
 }
 
-fn print_timing(report: &E1Report) {
-    let timing = &report.timing;
+fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
     for (phase, seconds) in [
         ("package_read", timing.package_read_seconds),
         ("package_validation", timing.load.package_validation_seconds),
@@ -140,7 +157,7 @@ fn print_timing(report: &E1Report) {
     ] {
         eprintln!("timing {phase}_ms={:.3}", milliseconds(seconds));
     }
-    if let Some(benchmark) = &report.benchmark {
+    if let Some(benchmark) = benchmark {
         eprintln!(
             "timing bench_steps={} host_enqueue_median_ms={:.3} host_enqueue_p10_ms={:.3} host_enqueue_p90_ms={:.3} gpu_median_ms={:.3} gpu_p10_ms={:.3} gpu_p90_ms={:.3}",
             benchmark.steps.len(),
@@ -161,6 +178,18 @@ fn print_timing(report: &E1Report) {
     }
 }
 
+fn finish(passed: bool, failures: &[String]) {
+    if passed {
+        println!("OVERALL PASS");
+        return;
+    }
+    if !failures.is_empty() {
+        eprintln!("layer0-run: {}", failures.join("; "));
+    }
+    println!("OVERALL FAIL");
+    std::process::exit(1);
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let Some(arguments) =
         arguments().map_err(|message| format!("{message}\nuse --help for usage"))?
@@ -172,42 +201,59 @@ fn run() -> Result<(), Box<dyn Error>> {
     if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
         return Err("layer0-run requires an SM80 device".into());
     }
-    let report = run_e1_comparison_with_bench(
-        &context,
-        arguments.package,
-        arguments.kernels,
-        arguments.input,
-        arguments.expected,
-        arguments.bench,
-    )?;
-    print_timing(&report);
-    if let Some(path) = arguments.timing_json {
-        let mut json = timing_json(&report);
-        json["batch"] = json!(report.batch);
-        json["tokens_per_request"] = json!(report.tokens_per_request);
-        let mut bytes = serde_json::to_vec_pretty(&json)?;
-        bytes.push(b'\n');
-        std::fs::write(path, bytes)?;
+    match arguments.mode {
+        Mode::E1 { input, expected } => {
+            let report = run_e1_comparison_with_bench(
+                &context,
+                arguments.package,
+                arguments.kernels,
+                input,
+                expected,
+                arguments.bench,
+            )?;
+            print_timing(&report.timing, report.benchmark.as_ref());
+            if let Some(path) = arguments.timing_json {
+                let mut value = timing_json(&report.timing, report.benchmark.as_ref());
+                value["batch"] = json!(report.batch);
+                value["tokens_per_request"] = json!(report.tokens_per_request);
+                let mut bytes = serde_json::to_vec_pretty(&value)?;
+                bytes.push(b'\n');
+                std::fs::write(path, bytes)?;
+            }
+            let passed = report.vllm_envelope_passed;
+            println!(
+                "{{\"status\":\"{}\",\"batch\":{},\"tokens_per_request\":{},\"compared_values\":{},\"maximum_absolute_error\":{:.9},\"fixed_tolerance\":\"{}\",\"vllm_envelope\":\"{}\"}}",
+                if passed { "passed" } else { "failed" },
+                report.batch,
+                report.tokens_per_request,
+                report.compared_values,
+                report.maximum_absolute_error,
+                verdict(report.fixed_tolerance_passed),
+                verdict(report.vllm_envelope_passed),
+            );
+            finish(passed, &report.failures);
+        }
+        Mode::Capture { directory, step } => {
+            let report = run_capture_comparison_with_bench(
+                &context,
+                arguments.package,
+                arguments.kernels,
+                directory,
+                &step,
+                arguments.bench,
+            )?;
+            print_timing(&report.timing, report.benchmark.as_ref());
+            if let Some(path) = arguments.timing_json {
+                let mut value = timing_json(&report.timing, report.benchmark.as_ref());
+                value["step"] = json!(step);
+                let mut bytes = serde_json::to_vec_pretty(&value)?;
+                bytes.push(b'\n');
+                std::fs::write(path, bytes)?;
+            }
+            finish(report.passed, &[]);
+        }
     }
-    let status = if report.failures.is_empty() {
-        "passed"
-    } else {
-        "failed"
-    };
-    println!(
-        "{{\"status\":\"{status}\",\"batch\":{},\"tokens_per_request\":{},\"compared_values\":{},\"maximum_absolute_error\":{:.9}}}",
-        report.batch,
-        report.tokens_per_request,
-        report.compared_values,
-        report.maximum_absolute_error
-    );
-    if report.failures.is_empty() {
-        println!("OVERALL PASS");
-        return Ok(());
-    }
-    eprintln!("layer0-run: {}", report.failures.join("; "));
-    println!("OVERALL FAIL");
-    std::process::exit(1)
+    Ok(())
 }
 
 fn main() {
@@ -218,7 +264,7 @@ fn main() {
             eprintln!("caused by: {error}");
             source = error.source();
         }
-        eprintln!("OVERALL FAIL");
+        println!("OVERALL FAIL");
         std::process::exit(1);
     }
 }

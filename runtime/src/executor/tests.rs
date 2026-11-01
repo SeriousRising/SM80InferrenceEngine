@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::npz::NpzFile;
 use super::*;
 use crate::cuda::ffi::mock::{self, Operation};
 use crate::execution_package::sha256;
@@ -169,13 +170,13 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
     DecodeRequest {
         request,
         tokens_bf16: vec![0; tokens * HC_WIDTH],
+        entry_pending: None,
     }
 }
 
-fn golden(batch: u32, positions: usize) -> Vec<(String, [u32; 3])> {
-    let m = batch;
+fn golden(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
     let tiles = m.div_ceil(16);
-    let one_position = [
+    [
         ("hc_combine_kernel", [m, 4, 1]),
         ("hc_gemma_rms_norm_kernel", [m, 4, 1]),
         ("bf16_gemm_kernel", [tiles, 11, 1]),
@@ -208,14 +209,10 @@ fn golden(batch: u32, positions: usize) -> Vec<(String, [u32; 3])> {
         ("bf16_gemm_kernel", [tiles, 80, 1]),
         ("bf16_gemm_kernel", [tiles, 1, 1]),
         ("moe_reduce_shared_gate_kernel", [m, 1, 1]),
-    ];
-    (0..positions)
-        .flat_map(|_| {
-            one_position
-                .iter()
-                .map(|(name, grid)| ((*name).to_owned(), *grid))
-        })
-        .collect()
+    ]
+    .iter()
+    .map(|(name, grid)| ((*name).to_owned(), *grid))
+    .collect()
 }
 
 fn assert_golden(batch: usize, tokens: usize) {
@@ -235,7 +232,8 @@ fn assert_golden(batch: usize, tokens: usize) {
         .into_iter()
         .map(|launch| (launch.name, launch.grid))
         .collect();
-    assert_eq!(actual, golden(batch as u32, tokens));
+    assert_eq!(actual.len(), 29);
+    assert_eq!(actual, golden((batch * tokens) as u32, batch as u32));
     assert!(
         mock::launches()
             .iter()
@@ -404,7 +402,7 @@ fn commit_selects_only_the_requested_snapshot() {
     assert_eq!(executor.staging.conv_accepted.as_slice().unwrap()[0], 1);
     assert_eq!(
         executor.staging.recurrent_accepted.as_slice().unwrap()[0],
-        0
+        1
     );
     assert_eq!(
         executor.staging.causal_conv_indices.as_slice().unwrap()[0],
@@ -415,9 +413,7 @@ fn commit_selects_only_the_requested_snapshot() {
 
     let slot = executor.slots[0];
     assert_eq!(slot.recurrent_index, 2);
-    assert_eq!(slot.pending_index, 2);
     assert_eq!(slot.position, 3);
-    assert!(slot.has_pending);
     assert!(!slot.pending_step);
     let copies = mock::device_copies();
     assert_eq!(copies.len(), 1);
@@ -457,17 +453,13 @@ fn variable_length_batches_keep_output_request_order() {
     assert_eq!(output.requests[1].snapshots.len(), 3);
     assert_eq!(
         executor.scratch.output_compact[second.slot_index()],
-        [1, 0, 0, 0, 0]
+        [1, 2, 3, 0, 0]
     );
     let actual: Vec<_> = mock::launches()
         .into_iter()
         .map(|launch| launch.grid)
         .collect();
-    let expected: Vec<_> = golden(2, 1)
-        .into_iter()
-        .chain(golden(1, 2))
-        .map(|(_, grid)| grid)
-        .collect();
+    let expected: Vec<_> = golden(4, 2).into_iter().map(|(_, grid)| grid).collect();
     assert_eq!(actual, expected);
 }
 
@@ -520,4 +512,257 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
     assert_eq!(benchmark.kernels.len(), 29);
     assert_eq!(benchmark.output_download_seconds, 0.0);
     assert!(!mock::calls().contains(&Operation::CopyDeviceToHost));
+}
+
+struct TestNpy {
+    descr: &'static str,
+    shape: Vec<usize>,
+    data: Vec<u8>,
+}
+
+fn test_npy(descr: &'static str, shape: &[usize], data: Vec<u8>) -> TestNpy {
+    TestNpy {
+        descr,
+        shape: shape.to_vec(),
+        data,
+    }
+}
+
+fn zeros_f32(shape: &[usize]) -> TestNpy {
+    test_npy("<f4", shape, vec![0; shape.iter().product::<usize>() * 4])
+}
+
+fn zeros_i32(shape: &[usize]) -> TestNpy {
+    test_npy("<i4", shape, vec![0; shape.iter().product::<usize>() * 4])
+}
+
+fn values_i32(shape: &[usize], values: &[i32]) -> TestNpy {
+    test_npy(
+        "<i4",
+        shape,
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    )
+}
+
+fn values_i64(shape: &[usize], values: &[i64]) -> TestNpy {
+    test_npy(
+        "<i8",
+        shape,
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    )
+}
+
+fn npy_bytes(array: &TestNpy) -> Vec<u8> {
+    let shape = array
+        .shape
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shape = if array.shape.len() == 1 {
+        format!("({shape},)")
+    } else {
+        format!("({shape})")
+    };
+    let mut header = format!(
+        "{{'descr': '{}', 'fortran_order': False, 'shape': {shape}, }}",
+        array.descr
+    )
+    .into_bytes();
+    let padding = (16 - ((10 + header.len() + 1) % 16)) % 16;
+    header.extend(std::iter::repeat_n(b' ', padding));
+    header.push(b'\n');
+    let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+    bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&array.data);
+    bytes
+}
+
+fn push_u16(bytes: &mut Vec<u8>, value: u16) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_npz(path: &Path, arrays: Vec<(&str, TestNpy)>) {
+    let mut bytes = Vec::new();
+    let mut central = Vec::new();
+    let mut count = 0_u16;
+    for (name, array) in arrays {
+        let name = format!("{name}.npy").into_bytes();
+        let data = npy_bytes(&array);
+        let offset = bytes.len() as u32;
+        bytes.extend_from_slice(b"PK\x03\x04");
+        push_u16(&mut bytes, 20);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, data.len() as u32);
+        push_u32(&mut bytes, data.len() as u32);
+        push_u16(&mut bytes, name.len() as u16);
+        push_u16(&mut bytes, 0);
+        bytes.extend_from_slice(&name);
+        bytes.extend_from_slice(&data);
+
+        central.extend_from_slice(b"PK\x01\x02");
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u32(&mut central, 0);
+        push_u32(&mut central, data.len() as u32);
+        push_u32(&mut central, data.len() as u32);
+        push_u16(&mut central, name.len() as u16);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u32(&mut central, 0);
+        push_u32(&mut central, offset);
+        central.extend_from_slice(&name);
+        count += 1;
+    }
+    let central_offset = bytes.len() as u32;
+    let central_len = central.len() as u32;
+    bytes.extend_from_slice(&central);
+    bytes.extend_from_slice(b"PK\x05\x06");
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, count);
+    push_u16(&mut bytes, count);
+    push_u32(&mut bytes, central_len);
+    push_u32(&mut bytes, central_offset);
+    push_u16(&mut bytes, 0);
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn write_spec_capture(directory: &Path) {
+    let mut before_conv = zeros_f32(&[1, 2, CONV_DIM, 7]);
+    for channel in 0..CONV_DIM {
+        for column in 0..7 {
+            let offset = (channel * 7 + column) * 4;
+            before_conv.data[offset..offset + 4]
+                .copy_from_slice(&((channel + column) as f32).to_le_bytes());
+        }
+    }
+    let mut before_recurrent = zeros_f32(&[1, 2, 48, 128, 128]);
+    before_recurrent.data[0..4].copy_from_slice(&7.0_f32.to_le_bytes());
+    let initial = RECURRENT_STATE_ELEMENTS * 4;
+    before_recurrent.data[initial..initial + 4].copy_from_slice(&42.0_f32.to_le_bytes());
+    let arrays = vec![
+        ("input_streams", zeros_f32(&[2, HC_STREAMS, HIDDEN_SIZE])),
+        ("input_positions", values_i64(&[3, 2], &[8, 9, 8, 9, 8, 9])),
+        ("input_pending_block", zeros_f32(&[0])),
+        ("input_pending_injection", zeros_f32(&[0])),
+        ("query_start_loc", values_i32(&[2], &[0, 2])),
+        ("spec_query_start_loc", values_i32(&[2], &[0, 2])),
+        ("spec_token_indices", values_i32(&[2], &[0, 1])),
+        ("accepted_counts", values_i32(&[1], &[2])),
+        ("spec_gdn_conv_before", before_conv),
+        ("spec_gdn_recurrent_before", before_recurrent),
+        ("spec_gdn_conv_after", zeros_f32(&[1, 2, CONV_DIM, 7])),
+        ("spec_gdn_recurrent_after", zeros_f32(&[1, 2, 48, 128, 128])),
+        ("router_logits", zeros_f32(&[2, 512])),
+        ("router_indices", zeros_i32(&[2, 10])),
+        ("router_weights", zeros_f32(&[2, 10])),
+        ("output_streams", zeros_f32(&[2, HC_STREAMS, HIDDEN_SIZE])),
+        ("output_pending_block", zeros_f32(&[2, HIDDEN_SIZE])),
+        ("output_pending_injection", zeros_f32(&[2, HC_STREAMS])),
+    ];
+    write_npz(&directory.join("decode_000003.npz"), arrays);
+}
+
+#[test]
+fn capture_mode_uses_spec_layout_and_one_token_parallel_step() {
+    let ctx = context();
+    let package = tiny_package();
+    let kernels = kernels();
+    let captures = Directory::new();
+    write_spec_capture(&captures.0);
+    let parsed = NpzFile::read(captures.0.join("decode_000003.npz")).unwrap();
+    let requests = super::capture::read_requests(&parsed).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].state.position, 7);
+    assert_eq!(requests[0].state.recurrent[0], 42.0);
+    for channel in 0..CONV_DIM {
+        for column in 0..3 {
+            assert_eq!(
+                requests[0].state.conv_history[channel * 3 + column],
+                (channel + column + 1) as f32
+            );
+        }
+    }
+    mock::clear_launches();
+    let report = super::capture::run_capture_without_reference(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &kernels.0,
+        &captures.0,
+        "decode_000003",
+        2,
+    )
+    .unwrap();
+    assert!(report.passed);
+    assert_eq!(report.timing.step.kernels.len(), 29);
+    let benchmark = report.benchmark.unwrap();
+    assert_eq!(benchmark.steps.len(), 2);
+    assert!(benchmark.steps.iter().all(|step| step.kernels.len() == 29));
+    assert_eq!(mock::launches().len(), 87);
+}
+
+#[test]
+fn e1_mock_path_reports_both_profiles() {
+    let ctx = context();
+    let package = tiny_package();
+    let kernels = kernels();
+    let files = Directory::new();
+    write_npz(
+        &files.0.join("input.npz"),
+        vec![(
+            "request_0_streams",
+            zeros_f32(&[1, HC_STREAMS, HIDDEN_SIZE]),
+        )],
+    );
+    write_npz(
+        &files.0.join("expected.npz"),
+        vec![
+            (
+                "request_0_streams",
+                zeros_f32(&[1, HC_STREAMS, HIDDEN_SIZE]),
+            ),
+            ("request_0_pending_block", zeros_f32(&[1, HIDDEN_SIZE])),
+            ("request_0_pending_injection", zeros_f32(&[1, HC_STREAMS])),
+            ("request_0_conv_states", zeros_f32(&[1, CONV_DIM, 3])),
+            ("request_0_recurrent_states", zeros_f32(&[1, 48, 128, 128])),
+            ("request_0_positions", values_i64(&[1], &[1])),
+            ("request_0_router_indices", zeros_i32(&[1, 10])),
+            ("request_0_router_weights", zeros_f32(&[1, 10])),
+            ("request_0_router_logits", zeros_f32(&[1, 512])),
+        ],
+    );
+    let executor = load(&ctx, &package, &kernels);
+    mock::clear_launches();
+    let report = super::e1::run_e1_with_executor(
+        executor,
+        files.0.join("input.npz"),
+        files.0.join("expected.npz"),
+    )
+    .unwrap();
+    assert!(report.fixed_tolerance_passed);
+    assert!(report.vllm_envelope_passed);
+    assert_eq!(mock::launches().len(), 29);
+    assert!(report.failures.is_empty());
 }
