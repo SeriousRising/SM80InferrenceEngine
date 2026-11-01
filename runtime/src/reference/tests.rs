@@ -365,6 +365,8 @@ fn speculative_tokens_match_sequential_decode() {
         )
         .unwrap()
         .remove(0);
+    let pending_block = initial.pending_block.clone();
+    let pending_injection = initial.pending_injection.clone();
     let mut current = initial;
     let token_size = config.hc_count * config.hidden_size;
     let mut separate = Vec::new();
@@ -377,7 +379,11 @@ fn speculative_tokens_match_sequential_decode() {
             .run_decode_step(&[input], &[current])
             .unwrap()
             .remove(0);
-        current = output.final_state(config).unwrap();
+        current = RequestState {
+            pending_block: pending_block.clone(),
+            pending_injection: pending_injection.clone(),
+            ..output.final_state(config).unwrap()
+        };
         separate.push(output);
     }
     for token in 0..5 {

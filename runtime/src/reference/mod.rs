@@ -542,8 +542,8 @@ impl<'a> Layer0Reference<'a> {
                 conv_history,
                 recurrent,
                 position: state.position + 1,
-                pending_block: Some(mlp_output),
-                pending_injection: Some(mlp_injection),
+                pending_block: initial.pending_block.clone(),
+                pending_injection: initial.pending_injection.clone(),
             };
             output.positions.push(state.position);
         }
