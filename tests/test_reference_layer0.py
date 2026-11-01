@@ -112,7 +112,14 @@ class ReferenceLayer0Tests(unittest.TestCase):
         for token in tokens:
             output = run_decode_step(layer, [token[None]], [state])[0]
             separate.append(output)
-            state = output.final_state()
+            final = output.final_state()
+            state = RequestState(
+                final.conv_history,
+                final.recurrent,
+                final.position,
+                initial.pending_block,
+                initial.pending_injection,
+            )
         for name in vars(together):
             self.assert_array_equal(getattr(together, name), np.concatenate([getattr(item, name) for item in separate]))
 

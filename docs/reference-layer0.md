@@ -6,7 +6,9 @@
 
 `run_decode_step(layer, input_streams, states)` accepts 1–16 requests. Each input is `[T,4,H]`, with `T=1+S` and `S=0..4`; each request has independent convolution history, recurrent state, position, and optional pending HC block/injection. Outputs retain token order. Recurrent/convolution snapshot index `k` is the state after `k+1` tokens, so selecting snapshot `k` rolls back to `k` accepted speculative tokens. The input state is copied before recurrence and is not mutated. `positions`, pending outputs, router IDs, and router weights are also retained per token.
 
-This mirrors the layer sequencing in `$VLLM/models/qwen4_exp/nvidia/model.py:276-331`: consume the previous pending combine, attention-HC mix, GDN, MLP-HC combine/mix, MoE, then return the materialized streams and new pending MoE block/injection.
+The layer-entry pending HC block/injection applies independently to every token in the input tensor. It does not advance from one token to the next: only convolution history, recurrent state, and position advance. Each token's new pending MoE output goes to the next decoder layer for that same token. This mirrors `$VLLM/models/qwen4_exp/nvidia/model.py:308-331`, which consumes one pending tensor across the whole token dimension, and `$VLLM/models/qwen4_exp/nvidia/model.py:537-543`, which passes the result to the next layer. NumPy and Rust were corrected on 2026-11-01 after the capture exposed their previous incorrect token-to-token pending carry.
+
+The remaining layer sequence is: consume the previous pending combine, attention-HC mix, GDN, MLP-HC combine/mix, MoE, then return the materialized streams and new pending MoE block/injection.
 
 ## Shared primitives
 
@@ -98,3 +100,56 @@ python3 tools/reference_layer0.py \
 ```
 
 The NPZ contains the per-request seeded input streams, output streams, pending state, per-token conv/recurrent snapshots, positions, and router selections. The JSON report separates load, forward, and write time and gives SHA-256 over each output array's contiguous bytes. No weights are written.
+
+## Agreement with vLLM (capture 2026-11-01)
+
+Command:
+
+```bash
+python3 tools/compare_layer0.py \
+  --checkpoint .local/model-layer0 \
+  --output .local/captures/compare.json \
+  .local/captures/layer0-20261101
+```
+
+The capture contains one 27-token prefill and eight five-token MTP decode steps. The comparison interprets M-RoPE `[3,T]` positions as identical text rows; uses the first three committed convolution columns and the complete per-request recurrent state for non-speculative/prefill paths; reads speculative convolution history from slot 0 at column `accepted_count-1` and its post-token histories from rolling three-column windows in slot 0; reads speculative initial recurrent state from slot `accepted_count-1` and post-token recurrent snapshots from slots `0..T-1`; and aligns router weights by expert ID before comparing them. Five-token prefill chunks preserve the layer-entry pending HC values. No additional capture arrays are required.
+
+The pending-HC sequencing correction described above was the only reference math correction. Its evidence is `$VLLM/models/qwen4_exp/nvidia/model.py:308-331` (one pending combine over the token tensor) and `$VLLM/models/qwen4_exp/nvidia/model.py:537-543` (pending output passed to the next layer). NumPy and Rust now implement the same rule.
+
+**Verdict: FAIL against the unchanged `docs/execution-package.md` gates.** Fifty-one of 72 checks pass. All layer-output checks pass, and the independent FP32 reference closely tracks vLLM after the correction, but all nine recurrent-state checks, three convolution checks, one HC-block check, four router-selection checks, and their four associated router-weight checks fail. Router exact-set match is **59/67 = 88.06%**. Every one of the eight mismatched tokens has an exact tie between the tenth and eleventh captured BF16 router logits; 16 tokens have such a cutoff tie in total. Thus the capture does not show a non-tie router-selection disagreement.
+
+Each numerical cell below is **max absolute error / max relative error**. Infinite relative errors come from a zero captured value with a nonzero reference difference; large finite relative errors usually come from near-zero values and do not by themselves determine gate failure. `NaN` router-weight maxima mean the selected sets differ, so weights for missing IDs are deliberately marked nonfinite and failed rather than compared by position.
+
+| Step | Layer output | GDN conv | GDN recurrent | HC block | HC injection | Router weights | Router exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| prefill_000000 | 0.0016 / 380 | 0.0774 / 15 | 0.0283 / 1.12e+03 | 0.0463 / inf | 0.271 / 0.0128 | NaN / NaN | 92.59% |
+| decode_000000 | 0.000766 / 50 | 0.0763 / 159 | 0.0233 / 4.91e+04 | 0.00425 / inf | 0.13 / 0.00409 | 0.00315 / 0.0283 | 100.00% |
+| decode_000001 | 0.00062 / 175 | 0.0804 / 31.1 | 0.0183 / 1.47e+03 | 0.00596 / inf | 0.126 / 0.0041 | NaN / NaN | 60.00% |
+| decode_000002 | 0.000853 / 375 | 0.0763 / 375 | 0.0187 / 2.79e+04 | 0.00648 / inf | 0.169 / 0.00516 | 0.00289 / 0.0233 | 100.00% |
+| decode_000003 | 0.000703 / 817 | 0.0763 / 87.8 | 0.0178 / 1.73e+20 | 0.0046 / inf | 0.144 / 0.00434 | 0.00173 / 0.0225 | 100.00% |
+| decode_000004 | 0.000583 / 123 | 0.0763 / 31.1 | 0.019 / 2.59e+03 | 0.00734 / inf | 0.239 / 0.00693 | 0.00223 / 0.0205 | 100.00% |
+| decode_000005 | 0.000725 / 598 | 0.0763 / 159 | 0.0237 / 9.65e+03 | 0.0118 / inf | 0.132 / 0.0045 | NaN / NaN | 80.00% |
+| decode_000006 | 0.000713 / 699 | 0.0804 / 31.1 | 0.0206 / 2.83e+03 | 0.00556 / inf | 0.224 / 0.00632 | 0.00233 / 0.0182 | 100.00% |
+| decode_000007 | 0.000595 / 234 | 0.0763 / 375 | 0.0248 / 5.28e+03 | 0.0272 / inf | 0.217 / 0.00625 | NaN / NaN | 40.00% |
+
+For the failed BF16 numerical gates, absolute-error percentiles are:
+
+| Step | Output | p50 | p90 | p95 | p99 | Max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| prefill_000000 | gdn_conv | 0.00179 | 0.00622 | 0.00914 | 0.0182 | 0.0774 |
+| prefill_000000 | gdn_recurrent | 1.94e-06 | 2.68e-05 | 5.22e-05 | 0.000193 | 0.0283 |
+| decode_000000 | gdn_recurrent | 8.14e-07 | 9.57e-06 | 1.9e-05 | 8.09e-05 | 0.0233 |
+| decode_000001 | gdn_conv | 0.000852 | 0.00411 | 0.00631 | 0.014 | 0.0804 |
+| decode_000001 | gdn_recurrent | 6.88e-07 | 7.84e-06 | 1.58e-05 | 7.02e-05 | 0.0183 |
+| decode_000002 | gdn_recurrent | 6.65e-07 | 7.65e-06 | 1.53e-05 | 6.78e-05 | 0.0187 |
+| decode_000003 | gdn_recurrent | 6.98e-07 | 7.97e-06 | 1.59e-05 | 6.92e-05 | 0.0178 |
+| decode_000004 | gdn_recurrent | 6.83e-07 | 8.12e-06 | 1.63e-05 | 7e-05 | 0.019 |
+| decode_000005 | gdn_recurrent | 6.71e-07 | 7.84e-06 | 1.57e-05 | 6.73e-05 | 0.0237 |
+| decode_000006 | gdn_conv | 0.000875 | 0.0041 | 0.00628 | 0.0139 | 0.0804 |
+| decode_000006 | gdn_recurrent | 6.7e-07 | 7.95e-06 | 1.6e-05 | 6.98e-05 | 0.0206 |
+| decode_000007 | hc_pending_block | 0.000455 | 0.00317 | 0.00428 | 0.00712 | 0.0272 |
+| decode_000007 | gdn_recurrent | 7.05e-07 | 8.15e-06 | 1.63e-05 | 7.09e-05 | 0.0248 |
+
+The JSON report records the same percentiles for every numerical check. A future package-format revision could define BF16-versus-FP32 gates and a narrowly scoped exact-cutoff-tie rule for router sets. This unit does **not** change either gate: the existing elementwise recurrent/convolution thresholds and exact router-set requirement remain in force.
+
+The corrected Rust CPU reference still agrees with NumPy on real checkpoint weights. `layer0-compare --package .local/packages/layer0.qep --npz .local/reference-layer0-unit-k.npz` passes for one five-token request, with maximum absolute errors of 7.15e-7 (streams), 4.77e-6 (convolution), 1.79e-7 (recurrent), 1.86e-7 (HC block), and 7.15e-6 (HC injection); router IDs and positions match exactly.

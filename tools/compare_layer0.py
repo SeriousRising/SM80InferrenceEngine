@@ -27,15 +27,20 @@ TOLERANCES = {
 }
 DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0")
 
-# TODO: Wire the Rust CPU reference here when main exposes a layer-0 forward CLI.
-
 
 def _run_request(layer, tokens, state):
     outputs = []
     for start in range(0, tokens.shape[0], 5):
         output = run_decode_step(layer, [tokens[start : start + 5]], [state])[0]
         outputs.append(output)
-        state = output.final_state()
+        final = output.final_state()
+        state = RequestState(
+            final.conv_history,
+            final.recurrent,
+            final.position,
+            state.pending_block,
+            state.pending_injection,
+        )
     if len(outputs) == 1:
         return outputs[0]
     return RequestOutput(
@@ -66,6 +71,8 @@ def _numerical_check(name, gate, actual, expected):
     np.divide(difference, np.abs(expected64), out=relative, where=nonzero)
     relative[~nonzero & (difference > 0)] = np.inf
     passed = bool(np.all(finite & (difference <= atol + rtol * np.abs(expected64))))
+    finite_difference = difference[finite]
+    percentiles = [50, 90, 95, 99]
     return {
         "name": name,
         "gate": gate,
@@ -74,6 +81,16 @@ def _numerical_check(name, gate, actual, expected):
         "elements": int(actual.size),
         "max_abs": float(np.max(difference, initial=0.0)),
         "max_rel": float(np.max(relative, initial=0.0)),
+        "abs_percentiles": {
+            f"p{percentile}": float(value)
+            for percentile, value in zip(
+                percentiles,
+                np.percentile(finite_difference, percentiles)
+                if finite_difference.size
+                else np.full(len(percentiles), np.nan),
+                strict=True,
+            )
+        },
         "nonfinite": int(np.count_nonzero(~finite)),
         "pass": passed,
     }
@@ -96,6 +113,17 @@ def _token_indices(arrays, group, request):
     return gathered[start:end].astype(np.int64)
 
 
+def _text_positions(arrays):
+    positions = arrays["input_positions"]
+    if positions.ndim == 2:
+        if positions.shape[0] == 0 or not np.all(positions == positions[0]):
+            raise ValueError("M-RoPE text position rows must be identical")
+        positions = positions[0]
+    if positions.ndim != 1:
+        raise ValueError(f"unsupported input_positions shape {positions.shape}")
+    return positions
+
+
 def _router_ties(logits, top_k):
     ties = []
     for token, row in enumerate(logits):
@@ -105,11 +133,40 @@ def _router_ties(logits, top_k):
     return ties
 
 
+def _align_router_weights(reference_ids, capture_ids, capture_weights):
+    aligned = np.full(reference_ids.shape, np.nan, dtype=np.float64)
+    for token, (reference, capture) in enumerate(
+        zip(reference_ids, capture_ids, strict=True)
+    ):
+        weights = {
+            int(expert): float(weight)
+            for expert, weight in zip(capture, capture_weights[token], strict=True)
+        }
+        if len(weights) != len(capture):
+            continue
+        for column, expert in enumerate(reference):
+            if int(expert) in weights:
+                aligned[token, column] = weights[int(expert)]
+    return aligned
+
+
 def _compare_request(layer, arrays, group, request, step_name):
     token_indices = _token_indices(arrays, group, request)
     tokens = arrays["input_streams"][token_indices]
-    before_conv = arrays[f"{group}_gdn_conv_before"][request, 0]
-    before_recurrent = arrays[f"{group}_gdn_recurrent_before"][request, 0]
+    positions = _text_positions(arrays)
+    history = layer.config.conv_kernel_size - 1
+    initial_slot = 0
+    if group == "spec":
+        initial_slot = int(arrays["accepted_counts"][request]) - 1
+        if initial_slot < 0:
+            raise ValueError("speculative accepted_counts must be positive")
+        before_conv = arrays["spec_gdn_conv_before"][
+            request, 0, :, initial_slot : initial_slot + history
+        ]
+        before_recurrent = arrays["spec_gdn_recurrent_before"][request, initial_slot]
+    else:
+        before_conv = arrays["non_spec_gdn_conv_before"][request, :, :history]
+        before_recurrent = arrays["non_spec_gdn_recurrent_before"][request]
     initial_state_mask = arrays.get(
         "has_initial_state", arrays.get("prefill_has_initial_state")
     )
@@ -119,7 +176,7 @@ def _compare_request(layer, arrays, group, request, step_name):
             before_recurrent = np.zeros_like(before_recurrent)
     pending_block = arrays["input_pending_block"]
     pending_injection = arrays["input_pending_injection"]
-    position = int(arrays["input_positions"][token_indices[0]]) - 1
+    position = int(positions[token_indices[0]]) - 1
     state = RequestState(
         conv_history=before_conv,
         recurrent=before_recurrent,
@@ -132,6 +189,11 @@ def _compare_request(layer, arrays, group, request, step_name):
         ),
     )
     actual = _run_request(layer, tokens, state)
+    reference_ids = actual.router_indices
+    capture_ids = arrays["router_indices"][token_indices]
+    capture_weights = _align_router_weights(
+        reference_ids, capture_ids, arrays["router_weights"][token_indices]
+    )
     prefix = f"{step_name}.{group}.request_{request}"
     checks = [
         _numerical_check(
@@ -156,19 +218,22 @@ def _compare_request(layer, arrays, group, request, step_name):
             f"{prefix}.router_weights",
             "router_weights",
             actual.router_weights,
-            arrays["router_weights"][token_indices],
+            capture_weights,
         ),
     ]
     if group == "spec":
-        expected_conv = arrays["spec_gdn_conv_after"][request, : tokens.shape[0]]
+        after_conv = arrays["spec_gdn_conv_after"][request, 0]
+        expected_conv = np.stack(
+            [after_conv[:, token : token + history] for token in range(tokens.shape[0])]
+        )
         expected_recurrent = arrays["spec_gdn_recurrent_after"][
             request, : tokens.shape[0]
         ]
         actual_conv = actual.conv_states
         actual_recurrent = actual.recurrent_states
     else:
-        expected_conv = arrays["non_spec_gdn_conv_after"][request, 0]
-        expected_recurrent = arrays["non_spec_gdn_recurrent_after"][request, 0]
+        expected_conv = arrays["non_spec_gdn_conv_after"][request, :, :history]
+        expected_recurrent = arrays["non_spec_gdn_recurrent_after"][request]
         actual_conv = actual.conv_states[-1]
         actual_recurrent = actual.recurrent_states[-1]
     checks.extend(
@@ -184,24 +249,25 @@ def _compare_request(layer, arrays, group, request, step_name):
             ),
         ]
     )
-    reference_ids = actual.router_indices
-    capture_ids = arrays["router_indices"][token_indices]
     set_matches = [
         set(reference.tolist()) == set(capture.tolist())
         for reference, capture in zip(reference_ids, capture_ids, strict=True)
     ]
+    matched_tokens = sum(set_matches)
     checks.append(
         {
             "name": f"{prefix}.router_selection",
             "pass": bool(all(set_matches)),
             "tokens": len(set_matches),
+            "matched_tokens": matched_tokens,
+            "exact_match_rate": matched_tokens / len(set_matches),
             "mismatched_tokens": [
                 index for index, matches in enumerate(set_matches) if not matches
             ],
             "ordered_ids_match": bool(np.array_equal(reference_ids, capture_ids)),
         }
     )
-    expected_positions = arrays["input_positions"][token_indices]
+    expected_positions = positions[token_indices]
     checks.append(
         {
             "name": f"{prefix}.positions",
@@ -214,6 +280,19 @@ def _compare_request(layer, arrays, group, request, step_name):
     for tie in ties:
         tie.update({"group": group, "request": request})
     return checks, ties
+
+
+def _router_summary(checks):
+    selections = [
+        check for check in checks if check["name"].endswith(".router_selection")
+    ]
+    tokens = sum(check["tokens"] for check in selections)
+    matched = sum(check["matched_tokens"] for check in selections)
+    return {
+        "router_tokens": tokens,
+        "router_matched_tokens": matched,
+        "router_exact_match_rate": matched / tokens if tokens else None,
+    }
 
 
 def compare_capture(directory, layer):
@@ -251,6 +330,7 @@ def compare_capture(directory, layer):
                 "pass": passed,
                 "checks": step_checks,
                 "router_ties": step_ties,
+                **_router_summary(step_checks),
             }
         )
         checks.extend(step_checks)
@@ -264,10 +344,11 @@ def compare_capture(directory, layer):
             "checks": len(checks),
             "failed_checks": sum(not check["pass"] for check in checks),
             "router_ties": len(ties),
+            **_router_summary(checks),
         },
         "rust": {
-            "status": "TODO",
-            "reason": "No Rust layer-0 reference forward CLI is available on main.",
+            "status": "NOT_RUN",
+            "reason": "Run the runtime binary layer0-compare separately for Rust/NumPy agreement.",
         },
     }
 

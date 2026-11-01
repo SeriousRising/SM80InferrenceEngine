@@ -402,7 +402,13 @@ def run_decode_step(
             result = layer.token(token, current)
             combined, block, injection, conv, recurrent, router_ids, router_weights = result
             token_outputs.append((combined, block, injection, conv, recurrent, router_ids, router_weights))
-            current = RequestState(conv, recurrent, current.position + 1, block, injection)
+            current = RequestState(
+                conv,
+                recurrent,
+                current.position + 1,
+                state.pending_block,
+                state.pending_injection,
+            )
         outputs.append(
             RequestOutput(
                 streams=np.stack([item[0] for item in token_outputs]),
