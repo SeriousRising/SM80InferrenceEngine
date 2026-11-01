@@ -16,6 +16,7 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | H | 6 | Rust CUDA driver-API layer (dlopen libcuda, context, buffers, module load, launch) with explicit ownership; compile-only tests and a mock | cargo tests; ready for the GPU step | merged 2026-11-01; SM80 smoke waits for a window |
 | I | 6 | Native layer-0 executor in Rust: load package + cubins (hash/symbol/argument checks), state slot pool, ordered launches, commit/rollback; mock-tested | cargo tests with golden launch lists; `layer0-run` ready for the window | started 2026-11-01 |
 | J | 6 | vLLM layer-0 capture overlay + comparison tool for the GPU window (records real inputs/state/outputs; compares E1/E2 against them) | unit tests on synthetic captures; window steps under 30 min | merged 2026-11-01; `tools/capture_window.sh` ready |
-| G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | needs a window Cody approves | prepared, not run |
+| K | 6 | Reconcile compare_layer0 with the real capture (layout of spec-decode state etc.) and report numpy-vs-vLLM agreement; correct the references only with vLLM evidence | report in docs/reference-layer0.md | started 2026-11-01 (capture taken 17:57Z) |
+| G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native run waits for I |
 
 Rules: one change per unit, verify before the next; delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
