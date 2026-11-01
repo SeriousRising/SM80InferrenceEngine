@@ -1,0 +1,126 @@
+use super::*;
+
+fn step(tokens: u32, requests: u32, max_position: u32, splits: u32) -> QsaStep {
+    QsaStep {
+        tokens,
+        requests,
+        max_position,
+        max_context: 4096,
+        splits,
+    }
+}
+
+fn launches(ops: &[Op]) -> Vec<(&'static str, u32)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Launch { kernel, n, .. } => Some((*kernel, *n)),
+            Op::Copy { .. } => None,
+        })
+        .collect()
+}
+
+const MIX: [(&str, u32); 5] = [
+    ("hc_gemma_rms_norm", 1),
+    ("bf16_gemm", 336),
+    ("hc_lowrank_silu", 1),
+    ("bf16_gemm", 10240),
+    ("hc_gated_mix", 1),
+];
+const MOE: [(&str, u32); 9] = [
+    ("bf16_gemm", 512),
+    ("router_top10", 1),
+    ("nvfp4_gate_up", 1),
+    ("nvfp4_down", 1),
+    ("bf16_gemm", 1280),
+    ("silu_and_mul", 1),
+    ("bf16_gemm", 2560),
+    ("bf16_gemm", 1),
+    ("moe_reduce_shared_gate", 1),
+];
+
+fn golden(attention: &[(&'static str, u32)]) -> Vec<(&'static str, u32)> {
+    let mut expected = vec![("hc_combine", 1)];
+    expected.extend(MIX);
+    expected.push(("bf16_gemm", QKV_INDEX_ROWS as u32));
+    expected.extend(attention);
+    expected.extend([("bf16_gemm", 2560), ("hc_combine", 1)]);
+    expected.extend(MIX);
+    expected.extend(MOE);
+    expected
+}
+
+#[test]
+fn short_context_skips_scoring_and_splits_attention() {
+    let ops = plan(&step(5, 1, 46, default_splits(5, 46))).unwrap();
+    assert_eq!(
+        launches(&ops),
+        golden(&[
+            ("qsa_qk_norm_rope_cache", 1),
+            ("qsa_index_prep", 1),
+            ("qsa_select", 1),
+            ("qsa_attention_split", 2),
+            ("qsa_attention_merge", 1),
+        ])
+    );
+    let copies = ops
+        .iter()
+        .filter(|op| matches!(op, Op::Copy { .. }))
+        .count();
+    assert_eq!(copies, 2 * 2 * 5);
+}
+
+#[test]
+fn over_budget_context_scores_every_visible_block() {
+    let ops = plan(&step(80, 16, 3000, 1)).unwrap();
+    assert_eq!(
+        launches(&ops),
+        golden(&[
+            ("qsa_qk_norm_rope_cache", 1),
+            ("qsa_index_prep", 1),
+            ("qsa_index_scores", 750),
+            ("qsa_select", 1),
+            ("qsa_attention", 1),
+        ])
+    );
+    assert_eq!(default_splits(80, 3000), 1);
+    assert_eq!(default_splits(1, 0), 1);
+    assert_eq!(default_splits(1, 4000), 16);
+}
+
+#[test]
+fn plan_rejects_shapes_outside_the_package_bounds() {
+    for bad in [
+        step(6, 1, 10, 1),
+        step(0, 1, 10, 1),
+        step(81, 17, 10, 1),
+        step(5, 1, 4096, 1),
+        step(5, 1, 10, 0),
+        step(5, 1, 10, 17),
+        QsaStep {
+            max_context: 100,
+            ..step(5, 1, 10, 1)
+        },
+    ] {
+        assert!(
+            matches!(plan(&bad), Err(ExecutorError::InvalidBatch(_))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn attention_ops_are_the_plan_between_the_attention_mix_and_o_proj() {
+    let case = step(5, 1, 46, 2);
+    let whole = plan(&case).unwrap();
+    let attention = attention_ops(&case).unwrap();
+    let start = whole.iter().position(|op| *op == attention[0]).unwrap();
+    assert_eq!(&whole[start..start + attention.len()], attention.as_slice());
+    assert!(matches!(
+        attention.last(),
+        Some(Op::Launch {
+            kernel: "bf16_gemm",
+            n: 2560,
+            ..
+        })
+    ));
+}

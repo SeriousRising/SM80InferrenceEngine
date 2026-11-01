@@ -37,6 +37,22 @@ Gates for layers 1 and 2 use their own capture-wide envelopes, `VLLM_ENVELOPE_LA
 
 Native limits are 1.5x these, as for layer 0. Layers without a measured envelope fail the gate.
 
+Revision 2026-11-01-HYBRID: one package may mix GDN and QSA layers. `shape hybrid_decode <first>-<last> ...` names such a range; each layer's kind follows from its tensors (`layers.<L>.self_attn.qkv_index_proj.weight` marks a QSA layer, whose attention tensors replace `linear_attn.*`, docs/kernels-qsa.md). A hybrid package needs the GDN states and tolerances plus `qsa_key`, `qsa_value`, `qsa_index_ring`, `qsa_index_compressed` and `qsa_attention`; records both kinds share (`hc_streams`, `position`, `layer_output`, ...) appear once. `shape qsa_decode <layer>` stays single-layer, and `gdn_decode` packages may not hold QSA layers. The exporter picks the kind from `layer_types` (`--layers 0-3` writes `hybrid_decode 0-3`, 107 tensors plus the 128 PLE host tensors). The executor allocates QSA caches for `--max-context` positions per slot rather than the package's 262,144-position maxima.
+
+Layer 3's envelope (`tools/compare_layer0.py --layers 0-3`, chained, capture `layers0-3-20261101`, 67 tokens; cache rebuilt teacher-forced from the capture's written rows):
+
+| Layer | Output | Capture p99 | Capture max |
+| --- | --- | ---: | ---: |
+| 3 | streams | 0.00193 | 0.0445 |
+| 3 | pending block | 0.00123 | 0.00435 |
+| 3 | pending injection | 0.248 | 0.276 |
+| 3 | router weights | 0.00451 | 0.00796 |
+| 3 | gated attention (`qsa_attention`) | 0.00411 | 0.0452 |
+| 3 | K rows written (`kv_key`) | 0.0937 | 0.1875 |
+| 3 | V rows written (`kv_value`) | 0.0352 | 0.100 |
+
+Selections must match exactly (they did on all 67 tokens, chained and isolated, but the capture never exceeds the 512-block budget). Chained K/V errors are about 6x the isolated ones (0.031 / 0.016 max): they are layer 3's projections of inputs that already carry layers 0-2's drift, so a native-only regression in the cache-write kernel smaller than that drift would pass this gate; `tests/test_qsa_kernels.py --gpu` is the tighter check of those kernels.
+
 ## Package design choice
 
 The choices below compare cold-weight loading from NVMe, not model execution. No load-time measurements have been taken on VM131.

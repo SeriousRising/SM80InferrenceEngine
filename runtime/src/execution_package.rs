@@ -106,6 +106,7 @@ pub enum Layout {
     ModeloptNvfp4GlobalScaleV1,
     W8a16Sm80V1,
     W8a16Sm80ScaleV1,
+    QsaPagedV1,
 }
 
 impl Layout {
@@ -121,6 +122,7 @@ impl Layout {
             "modelopt-nvfp4-global-scale-v1" => Ok(Self::ModeloptNvfp4GlobalScaleV1),
             "w8a16-sm80-v1" => Ok(Self::W8a16Sm80V1),
             "w8a16-sm80-scale-v1" => Ok(Self::W8a16Sm80ScaleV1),
+            "qsa-paged-v1" => Ok(Self::QsaPagedV1),
             _ => Err(PackageError::UnknownLayout(value.to_owned())),
         }
     }
@@ -205,9 +207,75 @@ impl GdnDecodeShape {
     }
 }
 
+/// One QSA (full-attention) decoder layer; same batch and speculative bounds as `gdn_decode`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QsaDecodeShape {
+    pub layer_index: u32,
+    pub batch: BatchBounds,
+    pub max_speculative_tokens: u8,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutionShape {
     GdnDecode(GdnDecodeShape),
+    QsaDecode(QsaDecodeShape),
+    /// A layer range mixing GDN and QSA layers; each layer's kind follows from its tensors.
+    HybridDecode(GdnDecodeShape),
+}
+
+impl ExecutionShape {
+    /// The layer range of a `gdn_decode` or `hybrid_decode` package.
+    pub fn layer_range(self) -> Option<GdnDecodeShape> {
+        match self {
+            Self::GdnDecode(shape) | Self::HybridDecode(shape) => Some(shape),
+            Self::QsaDecode(_) => None,
+        }
+    }
+
+    fn required_states(self) -> &'static [&'static str] {
+        match self {
+            Self::GdnDecode(_) => &["gdn_conv", "gdn_recurrent", "hc_streams", "position"],
+            Self::QsaDecode(_) => &[
+                "qsa_key",
+                "qsa_value",
+                "qsa_index_ring",
+                "qsa_index_compressed",
+                "hc_streams",
+                "position",
+            ],
+            Self::HybridDecode(_) => &[
+                "gdn_conv",
+                "gdn_recurrent",
+                "qsa_key",
+                "qsa_value",
+                "qsa_index_ring",
+                "qsa_index_compressed",
+                "hc_streams",
+                "position",
+            ],
+        }
+    }
+
+    fn required_tolerances(self) -> &'static [&'static str] {
+        match self {
+            Self::GdnDecode(_) => &[
+                "layer_output",
+                "gdn_recurrent",
+                "gdn_conv",
+                "hc_pending",
+                "logits",
+            ],
+            Self::QsaDecode(_) => &["layer_output", "qsa_attention", "hc_pending", "logits"],
+            Self::HybridDecode(_) => &[
+                "layer_output",
+                "gdn_recurrent",
+                "gdn_conv",
+                "qsa_attention",
+                "hc_pending",
+                "logits",
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -410,10 +478,16 @@ impl<'a> ExecutionPackage<'a> {
                 }
                 "shape" => {
                     expect_fields(&fields, 6, line_number)?;
-                    if fields[1] != "gdn_decode" {
-                        return Err(PackageError::InvalidExecutionShape(fields[1].to_owned()));
+                    let kind = fields[1];
+                    if !matches!(kind, "gdn_decode" | "qsa_decode" | "hybrid_decode") {
+                        return Err(PackageError::InvalidExecutionShape(kind.to_owned()));
                     }
                     let (first_layer, last_layer) = match fields[2].split_once('-') {
+                        Some(_) if kind == "qsa_decode" => {
+                            return Err(PackageError::InvalidExecutionShape(
+                                "qsa_decode is a single layer".to_owned(),
+                            ));
+                        }
                         Some((first, last)) => (
                             parse_number(first, line_number)?,
                             parse_number(last, line_number)?,
@@ -438,12 +512,21 @@ impl<'a> ExecutionPackage<'a> {
                             "speculative tokens must be within 0..=4".to_owned(),
                         ));
                     }
-                    shape = Some(ExecutionShape::GdnDecode(GdnDecodeShape {
+                    let range = GdnDecodeShape {
                         first_layer,
                         last_layer,
                         batch,
                         max_speculative_tokens,
-                    }));
+                    };
+                    shape = Some(match kind {
+                        "gdn_decode" => ExecutionShape::GdnDecode(range),
+                        "hybrid_decode" => ExecutionShape::HybridDecode(range),
+                        _ => ExecutionShape::QsaDecode(QsaDecodeShape {
+                            layer_index: first_layer,
+                            batch,
+                            max_speculative_tokens,
+                        }),
+                    });
                 }
                 "alignment" => {
                     expect_fields(&fields, 2, line_number)?;
@@ -689,18 +772,12 @@ impl<'a> ExecutionPackage<'a> {
             }
         }
 
-        for state in ["gdn_conv", "gdn_recurrent", "hc_streams", "position"] {
+        for &state in self.manifest.shape.required_states() {
             if !self.manifest.states.iter().any(|item| item.name == state) {
                 return Err(PackageError::MissingState(state.to_owned()));
             }
         }
-        for comparison in [
-            "layer_output",
-            "gdn_recurrent",
-            "gdn_conv",
-            "hc_pending",
-            "logits",
-        ] {
+        for &comparison in self.manifest.shape.required_tolerances() {
             if !self
                 .manifest
                 .tolerances

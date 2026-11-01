@@ -7,6 +7,7 @@ use crate::execution_package::ExecutionPackage;
 
 use super::compare::{OutputComparisons, compare_router_sets};
 use super::npz::{NpyArray, NpzFile};
+use super::qsa;
 use super::{
     CONV_HISTORY_ELEMENTS, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE,
     InitialState, Layer0Executor, LayerState, LoadTiming, MAX_REQUESTS, PLE_STATE_LEN,
@@ -151,24 +152,44 @@ fn run_e1_with_executor_and_bench(
         let tokens_bf16 = array.f32()?.into_iter().map(f32_to_bf16).collect();
         let handle = executor.acquire()?;
         let mut token_ids = Vec::new();
-        if executor.has_ple() {
-            let ids = input.get(&format!("request_{request}_token_ids"))?;
-            expect_shape(ids, &[tokens])?;
-            token_ids = ids.i64()?;
-            let context = input.get(&format!("request_{request}_ngram_context"))?;
-            expect_shape(context, &[2])?;
+        // Ranges with a QSA layer start fresh requests at position -1 (no token before the step).
+        let position_name = format!("request_{request}_position");
+        let position = match input.arrays.get(&position_name) {
+            Some(array) => {
+                expect_shape(array, &[1])?;
+                Some(array.i64()?[0])
+            }
+            None => None,
+        };
+        if executor.has_ple() || position.is_some() {
+            let mut context = vec![0; 2];
+            if executor.has_ple() {
+                let ids = input.get(&format!("request_{request}_token_ids"))?;
+                expect_shape(ids, &[tokens])?;
+                token_ids = ids.i64()?;
+                let array = input.get(&format!("request_{request}_ngram_context"))?;
+                expect_shape(array, &[2])?;
+                context = array.i64()?;
+            }
             executor.initialize(
                 handle,
                 &InitialState {
-                    layers: vec![
-                        LayerState {
-                            conv_history_bf16: vec![0; CONV_HISTORY_ELEMENTS],
-                            recurrent_f32: vec![0.0; RECURRENT_STATE_ELEMENTS],
-                        };
-                        layers.len()
-                    ],
-                    position: 0,
-                    ngram_context: context.i64()?,
+                    layers: executor
+                        .layer_kinds()
+                        .map(|qsa| {
+                            if qsa {
+                                LayerState::default()
+                            } else {
+                                LayerState {
+                                    conv_history_bf16: vec![0; CONV_HISTORY_ELEMENTS],
+                                    recurrent_f32: vec![0.0; RECURRENT_STATE_ELEMENTS],
+                                    qsa: None,
+                                }
+                            }
+                        })
+                        .collect(),
+                    position: position.unwrap_or(0),
+                    ngram_context: context,
                     ple_conv_bf16: Vec::new(),
                 },
             )?;
@@ -197,6 +218,9 @@ fn run_e1_with_executor_and_bench(
     for (layer, layer_output) in layers.iter().zip(&output.layers) {
         let mut comparison = OutputComparisons {
             layer: *layer,
+            qsa: layer_output.requests[0].snapshots[0]
+                .conv_history_bf16
+                .is_empty(),
             ..OutputComparisons::default()
         };
         for request in 0..batch {
@@ -321,10 +345,6 @@ fn compare_request(
     expect_shape(block, &[tokens, HIDDEN_SIZE])?;
     let injection = expected.get(&(prefix.clone() + "pending_injection"))?;
     expect_shape(injection, &[tokens, HC_STREAMS])?;
-    let conv = expected.get(&(prefix.clone() + "conv_states"))?;
-    expect_shape(conv, &[tokens, super::CONV_DIM, 3])?;
-    let recurrent = expected.get(&(prefix.clone() + "recurrent_states"))?;
-    expect_shape(recurrent, &[tokens, 48, 128, 128])?;
     let positions = expected.get(&(prefix.clone() + "positions"))?;
     expect_shape(positions, &[tokens])?;
     let positions = positions.i64()?;
@@ -388,32 +408,63 @@ fn compare_request(
         &no_exclusions,
         comparison,
     );
-    record_values(
-        executor,
-        "conv_history",
-        "gdn_conv",
-        &conv.f32()?,
-        &actual
-            .snapshots
-            .iter()
-            .flat_map(|snapshot| bf16_values(&snapshot.conv_history_bf16))
-            .collect::<Vec<_>>(),
-        &no_exclusions,
-        comparison,
-    );
-    record_values(
-        executor,
-        "recurrent",
-        "gdn_recurrent",
-        &recurrent.f32()?,
-        &actual
-            .snapshots
-            .iter()
-            .flat_map(|snapshot| snapshot.recurrent_f32.iter().copied())
-            .collect::<Vec<_>>(),
-        &no_exclusions,
-        comparison,
-    );
+    if comparison.qsa {
+        let gated = expected.get(&(prefix.clone() + "attn_gated"))?;
+        expect_shape(gated, &[tokens, qsa::ATTENTION_WIDTH])?;
+        record_values(
+            executor,
+            "qsa_attention",
+            "qsa_attention",
+            &gated.f32()?,
+            &actual
+                .snapshots
+                .iter()
+                .flat_map(|snapshot| bf16_values(&snapshot.qsa_gated_bf16))
+                .collect::<Vec<_>>(),
+            &no_exclusions,
+            comparison,
+        );
+        let selected = expected.get(&(prefix.clone() + "selected"))?;
+        expect_shape(selected, &[tokens, qsa::SELECTION_STRIDE])?;
+        for (expected, snapshot) in selected
+            .i32()?
+            .chunks(qsa::SELECTION_STRIDE)
+            .zip(&actual.snapshots)
+        {
+            comparison.selection_mismatches += usize::from(expected != snapshot.qsa_selection);
+        }
+    } else {
+        let conv = expected.get(&(prefix.clone() + "conv_states"))?;
+        expect_shape(conv, &[tokens, super::CONV_DIM, 3])?;
+        let recurrent = expected.get(&(prefix.clone() + "recurrent_states"))?;
+        expect_shape(recurrent, &[tokens, 48, 128, 128])?;
+        record_values(
+            executor,
+            "conv_history",
+            "gdn_conv",
+            &conv.f32()?,
+            &actual
+                .snapshots
+                .iter()
+                .flat_map(|snapshot| bf16_values(&snapshot.conv_history_bf16))
+                .collect::<Vec<_>>(),
+            &no_exclusions,
+            comparison,
+        );
+        record_values(
+            executor,
+            "recurrent",
+            "gdn_recurrent",
+            &recurrent.f32()?,
+            &actual
+                .snapshots
+                .iter()
+                .flat_map(|snapshot| snapshot.recurrent_f32.iter().copied())
+                .collect::<Vec<_>>(),
+            &no_exclusions,
+            comparison,
+        );
+    }
     record_values(
         executor,
         "router_weights",

@@ -1,0 +1,98 @@
+# QSA layer (layer 3, 7, ...): reference, package, kernels and launch plan
+
+Status 2026-11-01: NumPy and Rust references match the vLLM capture and each other. The sm_80 kernels compile AOT, match the reference under Triton's CPU interpreter, and passed the JIT `--gpu` check on SM80. Unit T wires the launch plan into the range executor (layers 0-3 in one step, mock-tested); the native step has not run on a GPU yet.
+
+## Algorithm (recovered vLLM `models/qwen4_exp/nvidia/`)
+
+Per token, after the usual HC combine and attention mix (`x` = block input, BF16):
+
+1. `qsa.py:516-534`, `fused_qk_norm_rope.py`: `qkv_proj(x)` gives, per head of 24, Q (256) then the output gate (256), then K and V (2 KV heads × 256). Q and K get a Gemma RMSNorm (rounded to BF16) and NeoX RoPE on lanes 0..63 (θ = 1e7, BF16 cos/sin table). K and V go to the paged main cache.
+2. `indexer_qsa.py:258-345`, `ops/qsa_pre_indexer.py`: `index_qk_proj(x)` gives 4 indexer Q heads and one raw key (128 each). Each Q head gets a Gemma RMSNorm and RoPE. The raw key goes to an 8-row ring at `position % 8`. When `position % 4 == 3`, the four raw keys of the group are averaged (float32, stored as BF16), RMSNormed, roped at the group's first position, and written as compressed block `position / 4`.
+3. `ops/qsa_indexer.py`: score each visible block (`(position+1)/4` of them) as `Σ_heads relu(q_h · k_block)`. Take the top 512 blocks (2048 tokens), expand each to its 4 tokens, and append the open group's causal tail. When at most 512 blocks are visible this selects every position `0..=position`.
+4. `ops/qsa.py:31-235`: online-softmax GQA (12 query heads per KV head, scale 1/16) over the selected positions. The result is rounded to BF16, multiplied by `sigmoid(gate)` in float32, then `o_proj`. HC combine and MoE follow as in layer 0.
+
+Rollback needs no QSA state: rows written for rejected tokens are rewritten when those positions recur, and nothing reads beyond a token's own position. The ring holds 8 = 4·ceil((4+S)/4) rows, which covers one speculative step.
+
+## References and vLLM agreement
+
+- `tools/reference_qsa.py`: float32 NumPy reference. It reuses the layer-0 HC/MoE code, stores caches BF16-rounded, and uses BF16 cos/sin like vLLM.
+- `tools/compare_qsa.py CAPTURE_DIR`: teacher-forced replay of `layers0-3-20261101`. Each step's caches are rebuilt from the rows earlier steps wrote; the capture records only each step's written rows. Before each step the tool checks that every needed position, open-group ring row and compressed block is present. All 9 steps are complete because every MTP draft was accepted: positions and slots are contiguous (27 prefill + 8×5). The report is in `.local/captures/compare-qsa.json`.
+
+Reference vs vLLM, capture-wide over prefill and the 8 decode steps:
+
+| Output | p99 | max | max \|vLLM\| |
+|---|---:|---:|---:|
+| indexer input `projected_qk` | 0.0087 | 0.024 | 5.2 |
+| query (normed, roped) | 0.012 | 0.066 | 11.8 |
+| key / value | 0.013 / 0.0038 | 0.025 / 0.011 | 5.6 / 4.0 |
+| output gate | 0.0079 | 0.019 | 4.6 |
+| KV cache rows written | 0.016 | 0.031 | 5.6 |
+| indexer ring rows / compressed rows | 0.016 / 0.016 | 0.031 / 0.016 | 4.8 / 3.4 |
+| gated attention (before o_proj) | 0.0012 | 0.0093 | 1.3 |
+| same, on vLLM's own Q/gate/KV | 0.0008 | 0.0053 | 1.3 |
+| attention output (o_proj) | 0.0016 | 0.0053 | 0.95 |
+| layer output streams | 0.00035 | 0.0084 | 5.1 |
+| pending block (MoE) | 0.00033 | 0.00076 | 0.11 |
+| pending injection | 0.090 | 0.097 | 27.5 |
+| router weights (shared experts) | 0.0022 | 0.0025 | 0.36 |
+
+Errors stay within one or two BF16 ulps of the stored values. Selected indices match vLLM exactly on all 67 tokens. The capture never exceeds 67 positions, so the over-budget top-k path (more than 2,048 positions) is untested against vLLM; only synthetic tests cover it. Router sets: 57 of 67 tokens match, and the other 10 are exact ties in vLLM's BF16 logits. There are no non-tie mismatches.
+
+- `runtime/src/reference/qsa.rs`: the Rust CPU reference from a `qsa_decode` package. `cargo run --release --bin qsa-compare -- --package layer3.qep --cases qsa-cases.npz` replays the same nine steps from `compare_qsa.py --export-cases`. Rust vs NumPy max abs error: gated attention 3.5e-4, o_proj 3.8e-5, pending injection 1.2e-4, streams 1.4e-6. Selection and router sets are identical on every step.
+
+## Package (`shape qsa_decode <layer> 1 16 4`)
+
+`tools/export_package.py --layer 3` writes 22 tensors (1.56 GB). The HC and MLP tensors are the same as layer 0's (no W8A16 copy). The attention tensors are:
+
+| Tensor | Shape | Notes |
+|---|---|---|
+| `self_attn.qkv_index_proj.weight` | BF16 `[13952,2560]` | `concat0` of `q_proj` (per head Q then gate), `k_proj`, `v_proj`, `indexer.index_qk_proj`: one GEMM |
+| `self_attn.q_norm.weight`, `k_norm.weight` | BF16 `[256]` | Gemma (1 + w) |
+| `self_attn.indexer.q_layernorm.weight`, `k_layernorm.weight` | BF16 `[128]` | Gemma |
+| `self_attn.o_proj.weight` | BF16 `[2560,6144]` | |
+
+Required states are `qsa_key`/`qsa_value` BF16 `[262144,2,256]`, `qsa_index_ring` BF16 `[8,128]`, `qsa_index_compressed` BF16 `[65536,128]`, `hc_streams` and `position`. The paged states use layout tag `qsa-paged-v1`: positions grouped into 64-position pages through the request's page table; compressed block `b` sits in page `b/16`, row `b%16`. Required tolerances are `layer_output`, `qsa_attention`, `hc_pending` and `logits`. RoPE θ, rotary width (64) and the 2,048-token budget are not stored in the package; `config_sha256` pins them (`ROPE_THETA`, `ROTARY_DIM`, `INDEX_TOPK` in `runtime/src/reference/qsa.rs`). The packed selection buffer is `[T, 2052] i32` scratch, not a state.
+
+## Kernels (`tools/build_kernels.py --set qsa`, `kernels/qsa/qsa.py`, manifest `docs/kernels-qsa.manifest.json`)
+
+| Kernel | Grid | What | Regs / smem |
+|---|---|---|---|
+| `qsa_qk_norm_rope_cache` | `(M, 28)` | Q norm+RoPE → `Query`; K norm+RoPE and V → paged KV cache | 25 / 16 B |
+| `qsa_index_prep` | `(M, 5)` | 4 indexer Q heads norm+RoPE; per token: ring write, and the compressed key when it closes a group | 32 / 8 B |
+| `qsa_index_scores` | `(M, cdiv(maxvisible, 64))` | block scores; launched only when some row sees more than 512 blocks | 80 / 20 KiB |
+| `qsa_select` | `(M)` | packed selection; dense fast path, else a 32-pass radix search for the 512th key, then compaction in block order (ties go to the lower block) | 72 / 128 B |
+| `qsa_attention` | `(M, 2)` | split-free GQA, writes the gated BF16 output | 255 / 40 KiB |
+| `qsa_attention_split` + `qsa_attention_merge` | `(M, 2, splits)`, `(M, 24)` | split-K partials (float32 + log2-sum-exp), then merge + gate | 255 / 40 KiB, 64 / 0 |
+
+Rounding follows vLLM: BF16 after RMSNorm, per-op BF16 rounding in the indexer RoPE, a BF16 pooled mean, BF16 P for the PV MMA, and BF16 attention output before the float32 gate. The index-prep program for a group-closing token reads group members inside the step from `qkv` and older members from the ring. With at most 5 tokens per request, a ring row written this step never aliases one being read. All builds have zero Triton scratch and ≤ 48 KiB shared memory, and pass the PTX parameter-count check. The attention kernels sit at 255 registers with no spills.
+
+`tests/test_qsa_kernels.py` runs these specializations under `TRITON_INTERPRET=1` with a numpy-backed tensor shim. It patches the 3.7.1 interpreter's BF16 `tl.dot`, which multiplies raw bits. The test uses two requests, shuffled physical pages and uneven steps (5/3, 5/5, 2/5, …). It checks K/V cache rows, the ring (exact), compressed rows, Q, the selection (exact) and the gated attention against the reference (max 0.03, about 2 BF16 ulps). It also checks split+merge against direct (identical) and the over-budget select with heavy ties against `select_blocks` (exact). It needs Triton; run it with `.local/triton-venv/bin/python -m unittest tests.test_qsa_kernels` (Triton 3.7.1, matching the image).
+
+## Launch plan (`runtime/src/executor/qsa.rs`)
+
+`plan(&QsaStep)` returns the ordered ops for one layer step. Short contexts get 28 launches; contexts over 2,048 positions add `qsa_index_scores`; a step without splits drops the merge.
+
+1. HC combine, then the attention mix (norm, down/inject GEMM, 2 copies per token, low-rank SiLU, up GEMM, gated mix).
+2. `qkv_index_proj` GEMM (N=13952), then `qsa_qk_norm_rope_cache`, `qsa_index_prep`, optionally `qsa_index_scores`, then `qsa_select`.
+3. `qsa_attention`, or `qsa_attention_split` + `qsa_attention_merge`, then the `o_proj` GEMM.
+4. HC combine, the MLP mix, and the layer-0 MoE sequence.
+
+The layer-0 kernels are reused unchanged. `default_splits` sizes split-K so a small batch still issues about 128 programs; this is an untuned heuristic. `plan` stays pure for tests; `attention_ops` is its attention section (qkv/indexer GEMM through o_proj). The range executor (`runtime/src/executor/mod.rs`, Unit T) runs its own HC/MoE launches for a QSA layer and interprets `attention_ops`, resolving each buffer to its scratch, step metadata and per-slot caches, and routing both GEMMs through `--gemm`. It hash- and ABI-checks the QSA kernels from their own directory (`--qsa-kernels`), uploads the BF16 cos/sin table from the Rust reference's `rope_cos_sin`, and stages positions, request slots and an identity page table per step (slot `s` owns pages `s*P..(s+1)*P`). Mock tests cover the plan's golden launch lists, the executor's 0-3 launch list (`hybrid_step_runs_layers_0_to_3_with_the_qsa_attention_section`), operand/ABI/dtype agreement for every launch, shape rejection, cubin tamper detection, and commit without cache copies. See docs/execution.md "Unit T" for the window commands.
+
+## GPU window steps (not run)
+
+```sh
+# CPU, before the window: build the QSA cubins in the serving image (hashes differ from the local build).
+docker run --rm --entrypoint /opt/v/bin/python -v "$REPO:/repo" -w /repo IMAGE \
+  tools/build_kernels.py --set qsa --out build/kernels/qsa
+# In the window (one GPU, seconds): the kernel checks on real sm_80 MMA numerics.
+docker run --rm --gpus '"device=0"' --entrypoint /opt/v/bin/python -v "$REPO:/repo" -w /repo IMAGE \
+  tests/test_qsa_kernels.py --gpu
+```
+
+## Unverified and known limits
+
+- The QSA kernels passed `tests/test_qsa_kernels.py --gpu` on SM80 (JIT builds; selections and cache writes exact, worst abs errors q 0.022, attention 0.014, k_cache 0.031). The AOT cubins and the native layer step have not been compared with the capture yet. The `--gpu` check uses JIT builds of the same source and constexprs, not the AOT cubins.
+- The over-budget path is unverified against vLLM: no capture reaches 2,049 positions. vLLM's `persistent_topk` order is not reproduced (it does not change the attention), and at fp32 near-ties native and vLLM can pick different blocks.
+- Performance is unmeasured. The select kernel's radix search reads the score row 33 times (fine to a few thousand blocks; up to 65,536 blocks it needs a histogram pass). Attention uses 255 registers per thread with 4 warps, and `default_splits` is untuned.
+- The cos/sin table is computed in f32 by Rust and NumPy (`powf`/`cos`). vLLM computes it in torch; BF16 rounding can differ in rare lanes.

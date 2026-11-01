@@ -5,6 +5,7 @@ pub mod e1;
 mod grid;
 mod manifest;
 pub mod npz;
+pub mod qsa;
 mod tuning;
 
 use std::cell::{Cell, RefCell};
@@ -28,6 +29,10 @@ use crate::ple::PleHost;
 use abi::{KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
+use qsa::{
+    COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QSA_KERNEL_NAMES, QsaStep, RING, SELECTION_STRIDE,
+    qsa_expected_arguments,
+};
 pub use tuning::{TUNING_FORMAT, TuningEntry, TuningMeasurement, W8a16Tuning};
 
 pub const MAX_REQUESTS: usize = 16;
@@ -47,6 +52,9 @@ pub const PLE_STATE_LEN: usize = 9;
 const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
 const PLE_EMBED: usize = 2560;
 const PLE_KV_WIDTH: usize = HC_WIDTH + HIDDEN_SIZE;
+/// Default per-request QSA context capacity in positions (`--max-context`).
+pub const DEFAULT_MAX_CONTEXT: usize = 4096;
+const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
 /// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
 pub const W8A16_TUNE_M: [u32; 9] = [1, 2, 4, 8, 16, 32, 48, 64, 80];
 
@@ -72,6 +80,11 @@ pub struct ExecutorOptions {
     /// The package's validated host tensors; required when a layer has PLE. Runners fill this
     /// from `host_dir` with [`open_host_tensors`].
     pub host_tensors: Option<Arc<HostTensors>>,
+    /// `tools/build_kernels.py --set qsa` output; required when the range has a QSA layer.
+    pub qsa_kernels: Option<PathBuf>,
+    /// Per-request QSA cache capacity in positions (a multiple of 64); None means
+    /// [`DEFAULT_MAX_CONTEXT`].
+    pub max_context: Option<usize>,
 }
 
 /// Maps and hash-checks the package's host tensors from `options.host_dir` once, so the
@@ -216,16 +229,33 @@ pub struct DecodeRequest {
     pub entry_pending: Option<PendingInput>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LayerState {
+    /// GDN layers only (empty for QSA layers).
     pub conv_history_bf16: Vec<u16>,
     pub recurrent_f32: Vec<f32>,
+    /// QSA layers only: cache contents before the step; None is an empty cache.
+    pub qsa: Option<QsaHistory>,
+}
+
+/// One request's QSA caches for positions `0..=position` (`InitialState::position`), BF16.
+#[derive(Clone, Debug, Default)]
+pub struct QsaHistory {
+    /// `[position + 1, 2, 256]` main-cache rows.
+    pub key_bf16: Vec<u16>,
+    pub value_bf16: Vec<u16>,
+    /// `[8, 128]` raw indexer keys at row `p % 8`; may be empty when no group is open.
+    pub ring_bf16: Vec<u16>,
+    /// `[(position + 1) / 4, 128]` compressed indexer keys.
+    pub compressed_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
 pub struct InitialState {
     /// One entry per executed layer, in range order.
     pub layers: Vec<LayerState>,
+    /// Position of the last committed token (-1 for a fresh request); the step's token `t`
+    /// sits at `position + 1 + t`.
     pub position: i64,
     /// PLE only: the two tokens before this step (EOS before the sequence start).
     pub ngram_context: Vec<i64>,
@@ -243,6 +273,12 @@ pub struct StateSnapshot {
     pub position: i64,
     /// PLE layer only: short-convolution history after this token, `[10240, 9]`.
     pub ple_conv_history_bf16: Vec<u16>,
+    /// QSA layer only: gated attention before o_proj `[24 * 256]`, packed selection `[2052]`
+    /// and the key/value cache rows this token wrote `[2 * 256]`.
+    pub qsa_gated_bf16: Vec<u16>,
+    pub qsa_selection: Vec<i32>,
+    pub qsa_key_bf16: Vec<u16>,
+    pub qsa_value_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -364,8 +400,10 @@ pub struct Layer0Executor<'ctx> {
     kernels: HashMap<String, KernelSpec>,
     layers: Vec<u32>,
     /// One pool per executed layer, in range order.
-    states: Vec<StatePools<'ctx>>,
+    states: Vec<LayerPools<'ctx>>,
     ple: Option<PleState<'ctx>>,
+    /// Present when the range has a QSA layer.
+    qsa: Option<QsaScratch<'ctx>>,
     scratch: Scratch<'ctx>,
     staging: Staging<'ctx>,
     slots: [Slot; MAX_REQUESTS],
@@ -430,7 +468,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         let started = Instant::now();
         let package = package.validate()?;
         timing.package_validation_seconds = started.elapsed().as_secs_f64();
-        let ExecutionShape::GdnDecode(shape) = package.manifest().shape;
+        let shape = package.manifest().shape.layer_range().ok_or_else(|| {
+            ExecutorError::InvalidPackage(
+                "the executor runs gdn_decode or hybrid_decode packages".to_owned(),
+            )
+        })?;
         let package_layers: Vec<u32> = shape.layers().collect();
         let layers: Vec<u32> = match options.layers {
             Some((first, last))
@@ -461,19 +503,60 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "at most one PLE layer per range is supported".to_owned(),
             ));
         }
+        let is_qsa = |layer: u32| {
+            package
+                .tensor(&format!("layers.{layer}.{QSA_MARKER}"))
+                .is_some()
+        };
+        // shortcut: one QSA layer per range shares the step scratch and diagnostics; give each
+        // QSA layer its own gated/selection buffers before running ranges such as 3..=7.
+        if layers.iter().filter(|&&layer| is_qsa(layer)).count() > 1 {
+            return Err(ExecutorError::InvalidPackage(
+                "at most one QSA layer per range is supported".to_owned(),
+            ));
+        }
+        if matches!(package.manifest().shape, ExecutionShape::GdnDecode(_))
+            && package_layers.iter().any(|&layer| is_qsa(layer))
+        {
+            return Err(ExecutorError::InvalidPackage(
+                "a gdn_decode package cannot hold QSA layers".to_owned(),
+            ));
+        }
         if strict_shapes {
             let ple_layer = package_layers.iter().copied().find(|layer| {
                 package
                     .tensor(&format!("layers.{layer}.ple.kv_proj.weight"))
                     .is_some()
             });
-            validate_package(&package, &package_layers, ple_layer)?;
+            let qsa_layers: Vec<u32> = package_layers
+                .iter()
+                .copied()
+                .filter(|&layer| is_qsa(layer))
+                .collect();
+            validate_package(&package, &package_layers, ple_layer, &qsa_layers)?;
+        }
+        let max_context = options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT);
+        if max_context == 0 || !max_context.is_multiple_of(PAGE) {
+            return Err(ExecutorError::InvalidPackage(
+                "max_context must be a positive multiple of 64".to_owned(),
+            ));
         }
         let stream = ctx.stream()?;
         let states = layers
             .iter()
-            .map(|_| StatePools::new(ctx))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|&layer| {
+                Ok(if is_qsa(layer) {
+                    LayerPools::Qsa(QsaCaches::new(ctx, max_context)?)
+                } else {
+                    LayerPools::Gdn(StatePools::new(ctx)?)
+                })
+            })
+            .collect::<Result<Vec<_>, ExecutorError>>()?;
+        let qsa = if states.iter().any(|pool| pool.qsa().is_some()) {
+            Some(QsaScratch::new(ctx, &stream, max_context)?)
+        } else {
+            None
+        };
         let ple = match ple_layers.first() {
             Some(&position) => {
                 let host = options.host_tensors.clone().ok_or_else(|| {
@@ -506,7 +589,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             timing.h2d_upload_seconds += uploaded.as_secs_f64();
         }
         if strict_shapes {
-            for pool in &states {
+            for pool in states.iter().filter_map(LayerPools::gdn) {
                 let (staged, uploaded) =
                     pool.queue_zero_initialization(ctx, &stream, &mut copies)?;
                 timing.pinned_staging_seconds += staged.as_secs_f64();
@@ -580,6 +663,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "kernel set does not match the executor ABI".to_owned(),
             ));
         }
+        if qsa.is_some() {
+            let directory = options.qsa_kernels.as_deref().ok_or_else(|| {
+                ExecutorError::Manifest(
+                    "the range has a QSA layer; pass the QSA kernel directory".to_owned(),
+                )
+            })?;
+            load_qsa_kernels(ctx, directory, &mut modules, &mut kernels)?;
+        }
         let w8a16_tuning = options
             .w8a16_tuning
             .as_deref()
@@ -611,6 +702,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 layers,
                 states,
                 ple,
+                qsa,
                 staging: Staging::new(ctx)?,
                 slots: [Slot::FREE; MAX_REQUESTS],
                 generations: [1; MAX_REQUESTS],
@@ -626,6 +718,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Executed layer indices, in order.
     pub fn layers(&self) -> &[u32] {
         &self.layers
+    }
+
+    /// Per executed layer, in range order: whether it is a QSA layer.
+    pub fn layer_kinds(&self) -> impl Iterator<Item = bool> + '_ {
+        self.states.iter().map(|pool| pool.qsa().is_some())
     }
 
     pub fn has_ple(&self) -> bool {
@@ -650,7 +747,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .position(|slot| !slot.active)
             .ok_or(ExecutorError::SlotExhausted)?;
         if self.initialize_states {
-            for pool in &self.states {
+            for pool in self.states.iter().filter_map(LayerPools::gdn) {
                 pool.zero_slot(&self.stream, index)?;
             }
             if let Some(ple) = &self.ple {
@@ -689,14 +786,72 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::StepPending);
         }
         if initial.layers.len() != self.layers.len()
-            || initial.layers.iter().any(|layer| {
-                layer.conv_history_bf16.len() != CONV_HISTORY_ELEMENTS
-                    || layer.recurrent_f32.len() != RECURRENT_STATE_ELEMENTS
-            })
+            || self
+                .states
+                .iter()
+                .zip(&initial.layers)
+                .any(|(pool, layer)| {
+                    pool.gdn().is_some()
+                        && (layer.conv_history_bf16.len() != CONV_HISTORY_ELEMENTS
+                            || layer.recurrent_f32.len() != RECURRENT_STATE_ELEMENTS)
+                })
         {
             return Err(ExecutorError::InvalidBatch(
                 "initial state needs one GDN conv/recurrent state per layer".to_owned(),
             ));
+        }
+        if let Some(qsa) = &self.qsa {
+            let before = initial.position + 1;
+            if before < 0 || before as usize >= qsa.max_context {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "position {} is outside the QSA context of {}",
+                    initial.position, qsa.max_context
+                )));
+            }
+            let before = before as usize;
+            for (pool, layer) in self.states.iter().zip(&initial.layers) {
+                let Some(caches) = pool.qsa() else {
+                    continue;
+                };
+                let empty = QsaHistory::default();
+                let history = layer.qsa.as_ref().unwrap_or(&empty);
+                if layer.qsa.is_none() && before > 0
+                    || history.key_bf16.len() != before * QSA_ROW
+                    || history.value_bf16.len() != before * QSA_ROW
+                    || !(history.ring_bf16.is_empty()
+                        || history.ring_bf16.len() == RING * INDEX_DIM)
+                    || history.compressed_bf16.len() != before / COMPRESS_RATIO * INDEX_DIM
+                {
+                    return Err(ExecutorError::InvalidBatch(
+                        "QSA history must cover positions 0..=position".to_owned(),
+                    ));
+                }
+                for (values, target, offset) in [
+                    (
+                        &history.key_bf16,
+                        &caches.key,
+                        index * qsa.max_context * QSA_ROW,
+                    ),
+                    (
+                        &history.value_bf16,
+                        &caches.value,
+                        index * qsa.max_context * QSA_ROW,
+                    ),
+                    (&history.ring_bf16, &caches.ring, index * RING * INDEX_DIM),
+                    (
+                        &history.compressed_bf16,
+                        &caches.compressed,
+                        index * qsa.max_context / COMPRESS_RATIO * INDEX_DIM,
+                    ),
+                ] {
+                    if values.is_empty() {
+                        continue;
+                    }
+                    let mut host = self.stream.allocate_pinned::<u16>(values.len())?;
+                    host.as_mut_slice()?.copy_from_slice(values);
+                    self.stream.copy_from_host_range(&host, target, offset)?;
+                }
+            }
         }
         let mut ngram_context = self.slots[index].ngram_context;
         if let Some(ple) = &self.ple {
@@ -723,6 +878,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         for (pool, layer) in self.states.iter().zip(&initial.layers) {
+            let Some(pool) = pool.gdn() else {
+                continue;
+            };
             let mut conv = self.stream.allocate_pinned::<u16>(CONV_DIM * 7)?;
             conv.as_mut_slice()?.fill(0);
             for channel in 0..CONV_DIM {
@@ -884,6 +1042,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "request {index} must contain 1..=5 complete HC tokens"
                 )));
             }
+            if let Some(qsa) = &self.qsa {
+                let last = self.slots[index].position + token_count as i64;
+                if last >= qsa.max_context as i64 {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "request {index} reaches position {last}, beyond the QSA context of {}",
+                        qsa.max_context
+                    )));
+                }
+            }
             if self.ple.is_some() && decode.token_ids.len() != token_count {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} needs one token id per token for PLE"
@@ -950,6 +1117,35 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.staging.query_starts.as_mut_slice()?[batch.len()] = compact as i32;
         self.staging.ones.as_mut_slice()?.fill(1);
+        if let Some(qsa) = &mut self.qsa {
+            let pages = qsa.max_context / PAGE;
+            let mut token = 0;
+            qsa.max_position = 0;
+            for (request_index, decode) in batch.iter().enumerate() {
+                let slot_index = decode.request.slot_index();
+                let first = self.slots[slot_index].position + 1;
+                for offset in 0..decode.tokens_bf16.len() / HC_WIDTH {
+                    let position = (first + offset as i64) as u32;
+                    qsa.staged_positions.as_mut_slice()?[token] = position as i32;
+                    qsa.max_position = qsa.max_position.max(position);
+                    token += 1;
+                }
+                qsa.staged_request_slot.as_mut_slice()?[request_index] = slot_index as i32;
+                for (page, target) in qsa.staged_page_table.as_mut_slice()?
+                    [request_index * pages..(request_index + 1) * pages]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *target = (slot_index * pages + page) as i32;
+                }
+            }
+            self.stream
+                .copy_from_host_async(&qsa.staged_positions, &qsa.positions)?;
+            self.stream
+                .copy_from_host_async(&qsa.staged_request_slot, &qsa.request_slot)?;
+            self.stream
+                .copy_from_host_async(&qsa.staged_page_table, &qsa.page_table)?;
+        }
         if let Some(ple) = &mut self.ple {
             let mut offset = 0;
             for decode in batch {
@@ -1046,7 +1242,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.scratch.streams_a,
                 &self.scratch.attn_input,
             )?;
-            self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
+            if self.states[position].qsa().is_some() {
+                self.launch_qsa(position, layer, tokens, batch)?;
+            } else {
+                self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
+            }
             self.launch(
                 "hc_combine",
                 tokens,
@@ -1074,7 +1274,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let compact = self.scratch.output_compact[slot][token];
                     self.scratch.save_snapshot(
                         &self.stream,
-                        &self.states[position].conv_snapshots,
+                        self.states[position].gdn().map(|pool| &pool.conv_snapshots),
                         position,
                         slot,
                         token,
@@ -1228,7 +1428,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
         let name = |suffix: &str| format!("layers.{layer}.linear_attn.{suffix}");
-        let states = &self.states[position];
+        let states = self.states[position].gdn().expect("a GDN layer");
         // Diagnostic: SM80_QKVZ_BF16=1 uses the BF16 weight to separate kernel errors from int8 rounding.
         if std::env::var_os("SM80_QKVZ_BF16").is_some() {
             self.gemm(
@@ -1378,6 +1578,116 @@ impl<'ctx> Layer0Executor<'ctx> {
             6144,
         )?;
         Ok(())
+    }
+
+    /// The QSA attention section (docs/kernels-qsa.md): `attn_input` in, o_proj output in
+    /// `gdn_output` (the token-mixer output buffer every layer kind shares).
+    fn launch_qsa(
+        &self,
+        position: usize,
+        layer: u32,
+        tokens: u32,
+        batch: u32,
+    ) -> Result<(), ExecutorError> {
+        let scratch = self.qsa.as_ref().expect("QSA scratch");
+        let step = QsaStep {
+            tokens,
+            requests: batch,
+            max_position: scratch.max_position,
+            max_context: scratch.max_context as u32,
+            splits: qsa::default_splits(tokens, scratch.max_position),
+        };
+        for op in qsa::attention_ops(&step)? {
+            let qsa::Op::Launch {
+                kernel,
+                m,
+                b,
+                n,
+                args,
+            } = op
+            else {
+                unreachable!("the attention section has no copies");
+            };
+            if kernel == "bf16_gemm" {
+                let [
+                    qsa::Operand::Buffer(input),
+                    qsa::Operand::Weight(weight),
+                    qsa::Operand::Buffer(output),
+                    qsa::Operand::I32(_),
+                    qsa::Operand::I32(n),
+                    qsa::Operand::I32(k),
+                ] = args.as_slice()
+                else {
+                    unreachable!("bf16_gemm operands");
+                };
+                let (QsaOperand::Bf16(input), QsaOperand::Bf16(output)) = (
+                    self.qsa_operand(position, *input)?,
+                    self.qsa_operand(position, *output)?,
+                ) else {
+                    unreachable!("BF16 GEMM buffers");
+                };
+                self.gemm(
+                    input,
+                    &format!("layers.{layer}.{weight}"),
+                    output,
+                    m,
+                    *n as u32,
+                    *k as u32,
+                )?;
+                continue;
+            }
+            let mut values = Vec::with_capacity(args.len());
+            for operand in &args {
+                values.push(match operand {
+                    qsa::Operand::Buffer(buffer) => self.qsa_operand(position, *buffer)?.arg(),
+                    qsa::Operand::Weight(suffix) => {
+                        self.tensor(&format!("layers.{layer}.{suffix}"))?.as_arg()
+                    }
+                    qsa::Operand::I32(value) => (*value).into(),
+                    qsa::Operand::F32(value) => (*value).into(),
+                });
+            }
+            self.launch(kernel, m, b, n, &values)?;
+        }
+        Ok(())
+    }
+
+    fn qsa_operand(
+        &self,
+        position: usize,
+        buffer: qsa::Buffer,
+    ) -> Result<QsaOperand<'_, 'ctx>, ExecutorError> {
+        use QsaOperand::{Bf16, F32, I32};
+        use qsa::Buffer as B;
+        let scratch = self.qsa.as_ref().expect("QSA scratch");
+        let caches = self.states[position].qsa().expect("a QSA layer");
+        Ok(match buffer {
+            B::AttnInput => Bf16(&self.scratch.attn_input),
+            B::AttnOutput => Bf16(&self.scratch.gdn_output),
+            B::Qkv => Bf16(&scratch.qkv),
+            B::Query => Bf16(&scratch.query),
+            B::IndexQuery => Bf16(&scratch.index_query),
+            B::Gated => Bf16(&scratch.gated),
+            B::CosSin => Bf16(&scratch.cos_sin),
+            B::KeyCache => Bf16(&caches.key),
+            B::ValueCache => Bf16(&caches.value),
+            B::Ring => Bf16(&caches.ring),
+            B::Compressed => Bf16(&caches.compressed),
+            B::Scores => F32(&scratch.scores),
+            B::PartialOut => F32(&scratch.partial_out),
+            B::PartialLse => F32(&scratch.partial_lse),
+            B::Selection => I32(&scratch.selection),
+            B::Positions => I32(&scratch.positions),
+            B::RequestSlot => I32(&scratch.request_slot),
+            B::PageTable => I32(&scratch.page_table),
+            B::TokenRequest => I32(&self.scratch.token_request),
+            B::QueryStart => I32(&self.scratch.query_starts),
+            other => {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "QSA attention does not use {other:?}"
+                )));
+            }
+        })
     }
 
     fn launch_moe(
@@ -1638,7 +1948,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
-        let expected = expected_arguments(name).expect("validated kernel");
+        let expected = expected_arguments(name)
+            .or_else(|| qsa_expected_arguments(name))
+            .expect("validated kernel");
         if arguments.len() != expected.len() {
             return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
         }
@@ -1701,7 +2013,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let mut snapshots = Vec::with_capacity(token_count);
                 for token in 0..token_count {
                     let output = (position * MAX_REQUESTS + slot_index) * MAX_TOKENS + token;
-                    snapshots.push(StateSnapshot {
+                    let compact = self.scratch.output_compact[slot_index][token];
+                    let mut snapshot = StateSnapshot {
                         streams_bf16: read_range(
                             &self.stream,
                             &self.scratch.output_streams,
@@ -1720,18 +2033,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             output * HC_STREAMS,
                             HC_STREAMS,
                         )?,
-                        conv_history_bf16: read_range(
-                            &self.stream,
-                            &pool.conv_snapshots,
-                            (slot_index * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
-                            CONV_HISTORY_ELEMENTS,
-                        )?,
-                        recurrent_f32: read_range(
-                            &self.stream,
-                            &pool.recurrent,
-                            (1 + slot_index * MAX_TOKENS + token) * RECURRENT_STATE_ELEMENTS,
-                            RECURRENT_STATE_ELEMENTS,
-                        )?,
+                        conv_history_bf16: Vec::new(),
+                        recurrent_f32: Vec::new(),
                         position: slot.position + token as i64 + 1,
                         ple_conv_history_bf16: match ple {
                             Some(ple) => read_range(
@@ -1742,7 +2045,48 @@ impl<'ctx> Layer0Executor<'ctx> {
                             )?,
                             None => Vec::new(),
                         },
-                    });
+                        ..StateSnapshot::default()
+                    };
+                    match pool {
+                        LayerPools::Gdn(pool) => {
+                            snapshot.conv_history_bf16 = read_range(
+                                &self.stream,
+                                &pool.conv_snapshots,
+                                (slot_index * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
+                                CONV_HISTORY_ELEMENTS,
+                            )?;
+                            snapshot.recurrent_f32 = read_range(
+                                &self.stream,
+                                &pool.recurrent,
+                                (1 + slot_index * MAX_TOKENS + token) * RECURRENT_STATE_ELEMENTS,
+                                RECURRENT_STATE_ELEMENTS,
+                            )?;
+                        }
+                        LayerPools::Qsa(caches) => {
+                            // Valid because the range has one QSA layer (checked at load).
+                            let scratch = self.qsa.as_ref().expect("QSA scratch");
+                            let row = slot_index * scratch.max_context
+                                + (slot.position + 1) as usize
+                                + token;
+                            snapshot.qsa_gated_bf16 = read_range(
+                                &self.stream,
+                                &scratch.gated,
+                                compact * qsa::ATTENTION_WIDTH,
+                                qsa::ATTENTION_WIDTH,
+                            )?;
+                            snapshot.qsa_selection = read_range(
+                                &self.stream,
+                                &scratch.selection,
+                                compact * SELECTION_STRIDE,
+                                SELECTION_STRIDE,
+                            )?;
+                            snapshot.qsa_key_bf16 =
+                                read_range(&self.stream, &caches.key, row * QSA_ROW, QSA_ROW)?;
+                            snapshot.qsa_value_bf16 =
+                                read_range(&self.stream, &caches.value, row * QSA_ROW, QSA_ROW)?;
+                        }
+                    }
+                    snapshots.push(snapshot);
                 }
                 let mut router_indices = Vec::with_capacity(token_count * 10);
                 let mut router_weights = Vec::with_capacity(token_count * 10);
@@ -1785,7 +2129,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 maximum: token_count - 1,
             });
         }
-        for pool in &self.states {
+        // QSA caches are position-indexed and need no restore (see QsaCaches).
+        for pool in self.states.iter().filter_map(LayerPools::gdn) {
             pool.restore_conv(&self.stream, index, accepted)?;
         }
         if let Some(ple) = &self.ple {
@@ -1817,7 +2162,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             *target = slot.position;
         }
         // One pinned source cannot feed two copies in flight; positions are a few bytes.
-        for pool in &self.states {
+        for pool in self.states.iter().filter_map(LayerPools::gdn) {
             self.stream
                 .copy_from_host_async(&self.staging.position, &pool.position)?
                 .synchronize()?;
@@ -1825,6 +2170,53 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.stream.synchronize()?;
         Ok(())
     }
+}
+
+/// Loads the QSA kernels into the executor's tables after the ABI and hash checks. Their cubins
+/// live in their own directory, so modules are keyed `qsa/<cubin>`.
+fn load_qsa_kernels<'ctx>(
+    ctx: &'ctx Context,
+    directory: &Path,
+    modules: &mut HashMap<String, crate::cuda::Module<'ctx>>,
+    kernels: &mut HashMap<String, KernelSpec>,
+) -> Result<(), ExecutorError> {
+    let path = directory.join("manifest.json");
+    let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let manifest = KernelManifest::parse_any(&text)?;
+    for name in QSA_KERNEL_NAMES {
+        let mut spec = manifest
+            .kernels
+            .iter()
+            .find(|spec| spec.name == name)
+            .cloned()
+            .ok_or_else(|| ExecutorError::Manifest(format!("missing kernel {name}")))?;
+        let actual: Vec<_> = spec
+            .arguments
+            .iter()
+            .map(|argument| (argument.name.as_str(), argument.argument_type.as_str()))
+            .collect();
+        if Some(actual.as_slice()) != qsa_expected_arguments(name) {
+            return Err(ExecutorError::KernelArgumentMismatch(spec.name));
+        }
+        let cubin = directory.join(&spec.cubin);
+        let image = std::fs::read(&cubin).map_err(|source| ExecutorError::Io {
+            path: cubin.clone(),
+            source,
+        })?;
+        if sha256(&image).as_bytes() != &spec.sha256 {
+            return Err(ExecutorError::KernelHashMismatch(spec.name));
+        }
+        spec.cubin = format!("qsa/{}", spec.cubin);
+        if !modules.contains_key(&spec.cubin) {
+            modules.insert(spec.cubin.clone(), ctx.load_module(&image)?);
+        }
+        modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+        kernels.insert(spec.name.clone(), spec);
+    }
+    Ok(())
 }
 
 fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorError> {
@@ -1878,6 +2270,145 @@ impl<'ctx> TensorBuffer<'ctx> {
             Self::I64(buffer) => buffer.as_arg(),
             Self::Bf16(buffer) => buffer.as_arg(),
             Self::F32(buffer) => buffer.as_arg(),
+        }
+    }
+}
+
+enum LayerPools<'ctx> {
+    Gdn(StatePools<'ctx>),
+    Qsa(QsaCaches<'ctx>),
+}
+
+impl<'ctx> LayerPools<'ctx> {
+    fn gdn(&self) -> Option<&StatePools<'ctx>> {
+        match self {
+            Self::Gdn(pools) => Some(pools),
+            Self::Qsa(_) => None,
+        }
+    }
+
+    fn qsa(&self) -> Option<&QsaCaches<'ctx>> {
+        match self {
+            Self::Gdn(_) => None,
+            Self::Qsa(caches) => Some(caches),
+        }
+    }
+}
+
+/// One QSA layer's caches. Slot `s` owns pages `s * P .. (s + 1) * P` (P = max_context / 64),
+/// so its rows are contiguous: position `p` is main-cache row `s * max_context + p`, compressed
+/// block `b` is row `s * max_context / 4 + b`, and ring row `r` is `s * 8 + r`. Rows are
+/// addressed by position, so rejected speculative rows need no rollback: the next step rewrites
+/// them before anything reads them, and a step of at most 5 tokens never aliases an open
+/// group's ring rows (docs/kernels-qsa.md).
+struct QsaCaches<'ctx> {
+    key: DeviceBuffer<'ctx, u16>,
+    value: DeviceBuffer<'ctx, u16>,
+    compressed: DeviceBuffer<'ctx, u16>,
+    ring: DeviceBuffer<'ctx, u16>,
+}
+
+impl<'ctx> QsaCaches<'ctx> {
+    fn new(ctx: &'ctx Context, max_context: usize) -> Result<Self, ExecutorError> {
+        Ok(Self {
+            key: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
+            value: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
+            compressed: ctx.allocate(MAX_REQUESTS * max_context / COMPRESS_RATIO * INDEX_DIM)?,
+            ring: ctx.allocate(MAX_REQUESTS * RING * INDEX_DIM)?,
+        })
+    }
+}
+
+/// Scratch and per-step metadata shared by the range's QSA layer.
+struct QsaScratch<'ctx> {
+    max_context: usize,
+    /// Largest position staged for the current step.
+    max_position: u32,
+    qkv: DeviceBuffer<'ctx, u16>,
+    query: DeviceBuffer<'ctx, u16>,
+    index_query: DeviceBuffer<'ctx, u16>,
+    gated: DeviceBuffer<'ctx, u16>,
+    cos_sin: DeviceBuffer<'ctx, u16>,
+    scores: DeviceBuffer<'ctx, f32>,
+    partial_out: DeviceBuffer<'ctx, f32>,
+    partial_lse: DeviceBuffer<'ctx, f32>,
+    selection: DeviceBuffer<'ctx, i32>,
+    positions: DeviceBuffer<'ctx, i32>,
+    request_slot: DeviceBuffer<'ctx, i32>,
+    page_table: DeviceBuffer<'ctx, i32>,
+    staged_positions: PinnedBuffer<'ctx, i32>,
+    staged_request_slot: PinnedBuffer<'ctx, i32>,
+    staged_page_table: PinnedBuffer<'ctx, i32>,
+}
+
+impl<'ctx> QsaScratch<'ctx> {
+    fn new(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        max_context: usize,
+    ) -> Result<Self, ExecutorError> {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let rotary = crate::reference::qsa::ROTARY_DIM;
+        let scratch = Self {
+            max_context,
+            max_position: 0,
+            qkv: ctx.allocate(flat * qsa::QKV_INDEX_ROWS)?,
+            query: ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
+            index_query: ctx.allocate(flat * qsa::INDEX_HEADS * INDEX_DIM)?,
+            gated: ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
+            cos_sin: ctx.allocate(max_context * rotary)?,
+            scores: ctx.allocate(flat * max_context / COMPRESS_RATIO)?,
+            partial_out: ctx.allocate(flat * qsa::MAX_SPLITS as usize * qsa::ATTENTION_WIDTH)?,
+            partial_lse: ctx.allocate(flat * qsa::MAX_SPLITS as usize * qsa::NUM_HEADS)?,
+            selection: ctx.allocate(flat * SELECTION_STRIDE)?,
+            positions: ctx.allocate(flat)?,
+            request_slot: ctx.allocate(MAX_REQUESTS)?,
+            page_table: ctx.allocate(MAX_REQUESTS * max_context / PAGE)?,
+            staged_positions: ctx.allocate_pinned(flat)?,
+            staged_request_slot: ctx.allocate_pinned(MAX_REQUESTS)?,
+            staged_page_table: ctx.allocate_pinned(MAX_REQUESTS * max_context / PAGE)?,
+        };
+        // The Rust reference's BF16 table, so native and reference RoPE use identical cos/sin.
+        let mut table = ctx.allocate_pinned::<u16>(max_context * rotary)?;
+        for (position, row) in table.as_mut_slice()?.chunks_exact_mut(rotary).enumerate() {
+            let (cos, sin) = crate::reference::qsa::rope_cos_sin(
+                position,
+                rotary,
+                crate::reference::qsa::ROPE_THETA,
+            );
+            for (target, value) in row.iter_mut().zip(cos.iter().chain(&sin)) {
+                *target = (value.to_bits() >> 16) as u16;
+            }
+        }
+        stream
+            .copy_from_host_async(&table, &scratch.cos_sin)?
+            .synchronize()?;
+        Ok(scratch)
+    }
+}
+
+/// A QSA plan operand resolved to an executor buffer, typed so tests can check kernel signatures.
+enum QsaOperand<'a, 'ctx> {
+    Bf16(&'a DeviceBuffer<'ctx, u16>),
+    I32(&'a DeviceBuffer<'ctx, i32>),
+    F32(&'a DeviceBuffer<'ctx, f32>),
+}
+
+impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
+    fn arg(&self) -> KernelArg<'ctx, 'a> {
+        match self {
+            Self::Bf16(buffer) => buffer.as_arg(),
+            Self::I32(buffer) => buffer.as_arg(),
+            Self::F32(buffer) => buffer.as_arg(),
+        }
+    }
+
+    #[cfg(test)]
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Bf16(_) => "*bf16",
+            Self::I32(_) => "*i32",
+            Self::F32(_) => "*fp32",
         }
     }
 }
@@ -2083,7 +2614,7 @@ impl<'ctx> Scratch<'ctx> {
     fn save_snapshot(
         &self,
         stream: &Stream<'ctx>,
-        conv_snapshots: &DeviceBuffer<'ctx, u16>,
+        conv_snapshots: Option<&DeviceBuffer<'ctx, u16>>,
         position: usize,
         slot: usize,
         token: usize,
@@ -2102,13 +2633,15 @@ impl<'ctx> Scratch<'ctx> {
         ] {
             stream.copy_device_range(source, compact * width, target, output * width, width)?;
         }
-        stream.copy_device_range(
-            &self.conv_history,
-            compact * CONV_HISTORY_ELEMENTS,
-            conv_snapshots,
-            (slot * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
-            CONV_HISTORY_ELEMENTS,
-        )?;
+        if let Some(conv_snapshots) = conv_snapshots {
+            stream.copy_device_range(
+                &self.conv_history,
+                compact * CONV_HISTORY_ELEMENTS,
+                conv_snapshots,
+                (slot * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
+                CONV_HISTORY_ELEMENTS,
+            )?;
+        }
         stream.copy_device_range(
             &self.router_ids,
             compact * 10,
@@ -2217,9 +2750,10 @@ fn validate_package(
     package: &ValidatedPackage<'_>,
     layers: &[u32],
     ple_layer: Option<u32>,
+    qsa_layers: &[u32],
 ) -> Result<(), ExecutorError> {
     match package.manifest().shape {
-        ExecutionShape::GdnDecode(shape)
+        ExecutionShape::GdnDecode(shape) | ExecutionShape::HybridDecode(shape)
             if shape.batch.min() == 1
                 && shape.batch.max() == 16
                 && shape.max_speculative_tokens == 4 => {}
@@ -2231,12 +2765,20 @@ fn validate_package(
     }
     let mut expected = 0;
     for &layer in layers {
-        let specs = TENSOR_SPECS.iter().map(|spec| ("", spec)).chain(
-            PLE_TENSOR_SPECS
-                .iter()
-                .filter(|_| ple_layer == Some(layer))
-                .map(|spec| ("ple.", spec)),
-        );
+        let qsa = qsa_layers.contains(&layer);
+        // QSA layers share the HC and MoE tensors and replace `linear_attn.*` with `self_attn.*`.
+        let mixer: &[TensorSpec] = if qsa { QSA_TENSOR_SPECS } else { &[] };
+        let specs = TENSOR_SPECS
+            .iter()
+            .filter(|spec| !(qsa && spec.name.starts_with("linear_attn.")))
+            .chain(mixer)
+            .map(|spec| ("", spec))
+            .chain(
+                PLE_TENSOR_SPECS
+                    .iter()
+                    .filter(|_| ple_layer == Some(layer))
+                    .map(|spec| ("ple.", spec)),
+            );
         for (group, spec) in specs {
             let name = format!("layers.{layer}.{group}{}", spec.name);
             let (tensor, _) = package
@@ -2256,7 +2798,12 @@ fn validate_package(
     } else {
         &[]
     };
-    for spec in STATE_SPECS.iter().chain(ple_states) {
+    let qsa_states: &[StateSpec] = if qsa_layers.is_empty() {
+        &[]
+    } else {
+        QSA_STATE_SPECS
+    };
+    for spec in STATE_SPECS.iter().chain(ple_states).chain(qsa_states) {
         let state = package
             .manifest()
             .states
@@ -2544,6 +3091,77 @@ const PLE_STATE_SPECS: &[StateSpec] = &[
         dtype: DType::I64,
         shape: &[2],
         layout: Layout::RowMajor,
+    },
+];
+
+/// A QSA layer's package carries this tensor below `layers.<L>.`.
+const QSA_MARKER: &str = "self_attn.qkv_index_proj.weight";
+
+/// Names below `layers.<L>.` of a QSA layer's attention (docs/kernels-qsa.md).
+const QSA_TENSOR_SPECS: &[TensorSpec] = &[
+    TensorSpec {
+        name: QSA_MARKER,
+        dtype: DType::Bf16,
+        shape: &[qsa::QKV_INDEX_ROWS as u64, HIDDEN_SIZE as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "self_attn.q_norm.weight",
+        dtype: DType::Bf16,
+        shape: &[qsa::HEAD_DIM as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "self_attn.k_norm.weight",
+        dtype: DType::Bf16,
+        shape: &[qsa::HEAD_DIM as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "self_attn.indexer.q_layernorm.weight",
+        dtype: DType::Bf16,
+        shape: &[INDEX_DIM as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "self_attn.indexer.k_layernorm.weight",
+        dtype: DType::Bf16,
+        shape: &[INDEX_DIM as u64],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "self_attn.o_proj.weight",
+        dtype: DType::Bf16,
+        shape: &[HIDDEN_SIZE as u64, qsa::ATTENTION_WIDTH as u64],
+        layout: Layout::RowMajor,
+    },
+];
+
+/// Package-wide maxima at the native context limit; the executor allocates `--max-context`.
+const QSA_STATE_SPECS: &[StateSpec] = &[
+    StateSpec {
+        name: "qsa_key",
+        dtype: DType::Bf16,
+        shape: &[262144, KV_HEADS as u64, qsa::HEAD_DIM as u64],
+        layout: Layout::QsaPagedV1,
+    },
+    StateSpec {
+        name: "qsa_value",
+        dtype: DType::Bf16,
+        shape: &[262144, KV_HEADS as u64, qsa::HEAD_DIM as u64],
+        layout: Layout::QsaPagedV1,
+    },
+    StateSpec {
+        name: "qsa_index_ring",
+        dtype: DType::Bf16,
+        shape: &[RING as u64, INDEX_DIM as u64],
+        layout: Layout::RowMajor,
+    },
+    StateSpec {
+        name: "qsa_index_compressed",
+        dtype: DType::Bf16,
+        shape: &[65536, INDEX_DIM as u64],
+        layout: Layout::QsaPagedV1,
     },
 ];
 

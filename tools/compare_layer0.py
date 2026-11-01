@@ -2,9 +2,11 @@
 """Compare vLLM layer captures with the independent NumPy reference.
 
 Layer 0 by default; `--layers 0-2` also compares GDN layers 1 and 2 (and the PLE at layer 1)
-from a Unit R capture, where layer N arrays are `layerNN_<layer-0 name>`. Layers N > 0 are
-checked twice: isolated (fed vLLM's own captured layer inputs) and chained (fed the
-reference's previous-layer output, as native capture mode runs).
+from a Unit R capture, where layer N arrays are `layerNN_<layer-0 name>`; `--layers 0-3` adds
+the QSA layer 3. Layers N > 0 are checked twice: isolated (fed vLLM's own captured layer inputs)
+and chained (fed the reference's previous-layer output, as native capture mode runs). A QSA
+layer's cache is rebuilt teacher-forced from the rows vLLM wrote in earlier steps
+(compare_qsa.CapturedHistory); the step's own rows are written by the reference.
 """
 
 from __future__ import annotations
@@ -44,6 +46,10 @@ ENVELOPE_OUTPUTS = {
     "gdn_recurrent": "recurrent",
     "router_weights": "router_weights",
     "ple_conv": "ple_conv",
+    "attn_output": "attn_output",
+    "qsa_attention": "qsa_attention",
+    "kv_key": "kv_key",
+    "kv_value": "kv_value",
 }
 # Step-wide arrays recorded once, without a layer prefix.
 STEP_ARRAYS = ("query_start_loc", "num_tokens_per_request")
@@ -260,7 +266,6 @@ def _compare_request(layer, arrays, group, request, step_name):
 
 
 def _output_checks(actual, arrays, group, request, token_indices, positions, prefix):
-    history = actual.conv_states.shape[-1]
     tokens = arrays["input_streams"][token_indices]
     reference_ids = actual.router_indices
     capture_ids = arrays["router_indices"][token_indices]
@@ -315,7 +320,10 @@ def _output_checks(actual, arrays, group, request, token_indices, positions, pre
             excluded=excluded,
         ),
     ]
-    if group == "spec":
+    if actual.conv_states is None:  # QSA layer: no GDN state
+        pass
+    elif group == "spec":
+        history = actual.conv_states.shape[-1]
         after_conv = arrays["spec_gdn_conv_after"][request, 0]
         expected_conv = np.stack(
             [after_conv[:, token : token + history] for token in range(tokens.shape[0])]
@@ -326,12 +334,13 @@ def _output_checks(actual, arrays, group, request, token_indices, positions, pre
         actual_conv = actual.conv_states
         actual_recurrent = actual.recurrent_states
     else:
+        history = actual.conv_states.shape[-1]
         expected_conv = arrays["non_spec_gdn_conv_after"][request, :, :history]
         expected_recurrent = arrays["non_spec_gdn_recurrent_after"][request]
         actual_conv = actual.conv_states[-1]
         actual_recurrent = actual.recurrent_states[-1]
     checks.extend(
-        [
+        [] if actual.conv_states is None else [
             _numerical_check(
                 f"{prefix}.gdn_conv", "gdn_conv", actual_conv, expected_conv
             ),
@@ -493,8 +502,59 @@ def compare_layer_request(decoder, view, group, request, step_name, label, strea
     return checks, ties, actual
 
 
-def compare_range_step(decoders, arrays, step_name):
-    """Isolated and chained checks of layers > 0 for every request of one step."""
+def qsa_histories(directory, decoder):
+    """Per step name: (vLLM's QSA cache as earlier steps left it, coverage report)."""
+    from compare_qsa import CapturedHistory, load_steps  # compare_qsa imports this module
+
+    history = CapturedHistory(decoder.layer)
+    result = {}
+    for name, arrays in load_steps(Path(directory), decoder.index):
+        result[name] = (history.cache.copy(), history.check(int(arrays["positions"][0][0])))
+        history.record(arrays)
+    return result
+
+
+def compare_qsa_request(decoder, view, group, token_indices, history, step_name, label, streams=None, pending=None):
+    """One request through a QSA layer; isolated when `streams` is None. Returns (checks, ties, output)."""
+    if len(view["qsa_main_query_start_loc"]) != 2:
+        raise ValueError("QSA comparison supports single-request captures")
+    cache, coverage = history
+    positions = _text_positions(view)
+    if streams is None:
+        streams = view["input_streams"][token_indices]
+        if view["input_pending_block"].size:
+            pending = (view["input_pending_block"][token_indices], view["input_pending_injection"][token_indices])
+    state = RequestState(None, None, int(positions[token_indices[0]]) - 1, qsa_cache=cache)
+    actual = _run_layer(decoder, streams, pending, state, None, None, None)
+    prefix = f"{step_name}.{label}.{group}.request_0"
+    checks, ties = _output_checks(actual, view, group, 0, token_indices, positions, prefix)
+    count = len(token_indices)
+    written = np.flatnonzero(view["qsa_main_slot_mapping"][token_indices] >= 0)
+    rows = actual.positions[written]
+    selected = view["qsa_selected"][token_indices]
+    matched = int(np.sum(np.all(actual.selected == selected, axis=1)))
+    checks += [
+        _numerical_check(f"{prefix}.attn_output", "layer_output", actual.attn_output, view["attn_output"][token_indices]),
+        _numerical_check(
+            f"{prefix}.qsa_attention", "layer_output", actual.attn_gated,
+            view["qsa_attn_output"][token_indices].reshape(count, -1),
+        ),
+        _numerical_check(f"{prefix}.kv_key", "layer_output", actual.qsa_cache.key[rows], view["qsa_kv_written_key"]),
+        _numerical_check(f"{prefix}.kv_value", "layer_output", actual.qsa_cache.value[rows], view["qsa_kv_written_value"]),
+        {
+            "name": f"{prefix}.qsa_selection",
+            "pass": matched == count and coverage["complete"],
+            "tokens": count,
+            "matched_tokens": matched,
+            "history": coverage,
+        },
+    ]
+    return checks, ties, actual
+
+
+def compare_range_step(decoders, arrays, step_name, histories=None):
+    """Isolated and chained checks of layers > 0 for every request of one step.
+    `histories` maps QSA layer index -> qsa_histories() of the capture."""
     checks = []
     views = {decoder.index: layer_view(arrays, decoder.index) for decoder in decoders}
     first = views[decoders[0].index]
@@ -504,13 +564,20 @@ def compare_range_step(decoders, arrays, step_name):
             for position, decoder in enumerate(decoders):
                 view = views[decoder.index]
                 label = f"layer{decoder.index:02d}"
+                if decoder.is_qsa:
+                    run = lambda label, *chain: compare_qsa_request(  # noqa: E731
+                        decoder, view, group, _token_indices(first, group, request),
+                        histories[decoder.index][step_name], step_name, label, *chain,
+                    )
+                else:
+                    run = lambda label, *chain: compare_layer_request(  # noqa: E731
+                        decoder, view, group, request, step_name, label, *chain
+                    )
                 if position > 0:
-                    isolated, _, _ = compare_layer_request(decoder, view, group, request, step_name, label)
+                    isolated, _, _ = run(label)
                     checks.extend(isolated)
                     label = "chained." + label
-                chained, _, output = compare_layer_request(
-                    decoder, view, group, request, step_name, label, streams, pending
-                )
+                chained, _, output = run(label, streams, pending)
                 if position > 0:
                     checks.extend(chained)
                 streams = output.streams
@@ -538,6 +605,7 @@ def compare_capture(directory, layer, decoders=None):
     steps = []
     checks = []
     ties = []
+    histories = {d.index: qsa_histories(directory, d) for d in decoders or [] if d.is_qsa}
     for path in step_paths:
         sidecar_path = path.with_suffix(".json")
         if not sidecar_path.is_file():
@@ -558,7 +626,7 @@ def compare_capture(directory, layer, decoders=None):
                 step_checks.extend(request_checks)
                 step_ties.extend(request_ties)
         if decoders and len(decoders) > 1:
-            step_checks.extend(compare_range_step(decoders, arrays, path.stem))
+            step_checks.extend(compare_range_step(decoders, arrays, path.stem, histories))
         passed = all(check["pass"] for check in step_checks)
         steps.append(
             {

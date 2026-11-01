@@ -264,6 +264,76 @@ class ReferenceRangeTests(unittest.TestCase):
         self.assertEqual(with_ple[1][0].ple_conv_states.shape, (2, 64, 9))
 
 
+class ReferenceRangeQSATests(unittest.TestCase):
+    """GDN layers 0-2 (PLE on 1) feeding a tiny QSA layer 3, as `--layers 0-3` runs them."""
+
+    def setUp(self):
+        from reference_qsa import QSACache, QSALayerReference
+        from test_reference_qsa import tiny_attention
+
+        self.ple = make_tiny_ple()
+        moe = make_tiny_layer(4)
+        qsa = QSALayerReference(moe.config, tiny_attention(), moe.tensors, moe.experts)
+        self.layers = [
+            DecoderLayer(0, make_tiny_layer(1)),
+            DecoderLayer(1, make_tiny_layer(2), self.ple),
+            DecoderLayer(2, make_tiny_layer(3)),
+            DecoderLayer(3, qsa),
+        ]
+        rng = np.random.default_rng(25)
+        self.initial = make_range_state(self.layers[:3], rng, self.ple)
+        # 12 committed positions (3 compressed blocks), so a 5-token step exceeds the 2-block budget.
+        cache = QSACache(qsa.qsa.config)
+        for position in range(12):
+            qsa.qsa.token(rng.standard_normal(16, dtype=np.float32), position, cache)
+        for state in self.initial.layers:
+            state.position = 11
+        self.initial.layers.append(RequestState(None, None, 11, qsa_cache=cache))
+        self.streams = rng.standard_normal((5, 4, 16), dtype=np.float32) * 0.3
+        self.tokens = np.array([3, 7, 5, 9, 4], dtype=np.int64)
+
+    def test_qsa_layer_outputs(self):
+        output = run_decode_step_range(self.layers, [self.streams], [self.tokens], [self.initial])[3][0]
+        np.testing.assert_array_equal(output.positions, np.arange(12, 17))
+        self.assertIsNone(output.conv_states)
+        self.assertEqual(output.attn_gated.shape, (5, 32))
+        self.assertEqual(output.attn_output.shape, (5, 16))
+        self.assertEqual(output.selected.shape, (5, 12))
+        # Position 16 sees 4 blocks but keeps the top 2 plus its own open group.
+        self.assertEqual(output.selected[-1, -1], 2 * 4 + 1)
+        self.assertEqual(len(self.initial.layers[3].qsa_cache.key), 12, "the input cache must not be written")
+
+    def test_speculative_tokens_match_sequential_decode_with_commit(self):
+        together = run_decode_step_range(self.layers, [self.streams], [self.tokens], [self.initial])
+        state = self.initial
+        for position in range(5):
+            single = run_decode_step_range(
+                self.layers, [self.streams[position : position + 1]], [self.tokens[position : position + 1]], [state]
+            )
+            for layer in range(4):
+                for name, value in vars(single[layer][0]).items():
+                    if isinstance(value, np.ndarray):
+                        np.testing.assert_array_equal(getattr(together[layer][0], name)[position], value[0], name)
+            state = commit_range_state(self.layers, [output[0] for output in single], self.tokens[position:], state, 0)
+            state.layers[0].pending_block = self.initial.layers[0].pending_block
+            state.layers[0].pending_injection = self.initial.layers[0].pending_injection
+
+    def test_rollback_then_next_token_matches_prefix_only_run(self):
+        full = run_decode_step_range(self.layers, [self.streams], [self.tokens], [self.initial])
+        following = self.streams[:1] * 0.5
+        for accepted in range(4):
+            prefix = run_decode_step_range(
+                self.layers, [self.streams[: accepted + 1]], [self.tokens[: accepted + 1]], [self.initial]
+            )
+            after = []
+            for outputs in (full, prefix):
+                state = commit_range_state(self.layers, [layer[0] for layer in outputs], self.tokens, self.initial, accepted)
+                next_step = run_decode_step_range(self.layers, [following], [self.tokens[:1]], [state])
+                after.append(next_step[3][0])
+            for name in ("streams", "attn_gated", "selected", "positions"):
+                np.testing.assert_array_equal(getattr(after[0], name), getattr(after[1], name), name)
+
+
 class ReferenceLayer0Tests(unittest.TestCase):
     def assert_array_equal(self, actual, expected):
         np.testing.assert_array_equal(actual, expected)

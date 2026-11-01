@@ -33,6 +33,19 @@ pub(crate) struct KernelArgument {
 
 impl KernelManifest {
     pub(crate) fn parse(text: &str) -> Result<Self, ExecutorError> {
+        let manifest = Self::parse_any(text)?;
+        // Layer-0 builds have 16 kernels, PLE builds 18; the executor checks the set it needs.
+        if !(16..=18).contains(&manifest.kernels.len()) {
+            return Err(ExecutorError::Manifest(format!(
+                "expected 16..=18 kernels, found {}",
+                manifest.kernels.len()
+            )));
+        }
+        Ok(manifest)
+    }
+
+    /// Any kernel set (the QSA build has its own); callers check the names they need.
+    pub(crate) fn parse_any(text: &str) -> Result<Self, ExecutorError> {
         let root = JsonParser::new(text).parse()?;
         let root = object(&root, "root")?;
         if string(required(root, "format")?, "format")? != "sm80-triton-kernels/v1" {
@@ -50,13 +63,6 @@ impl KernelManifest {
             ));
         }
         let entries = array(required(root, "kernels")?, "kernels")?;
-        // Layer-0 builds have 16 kernels, PLE builds 18; the executor checks the set it needs.
-        if !(16..=18).contains(&entries.len()) {
-            return Err(ExecutorError::Manifest(format!(
-                "expected 16..=18 kernels, found {}",
-                entries.len()
-            )));
-        }
         let mut names = HashSet::new();
         let mut kernels = Vec::with_capacity(entries.len());
         for entry in entries {

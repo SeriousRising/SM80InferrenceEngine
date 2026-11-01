@@ -64,7 +64,20 @@ pub const BF16_OUTPUTS: &[&str] = &[
     "pending_injection",
     "conv_history",
     "ple_conv",
+    "qsa_attention",
+    "kv_key",
+    "kv_value",
 ];
+
+/// Outputs every layer must compare; GDN layers add their state, QSA layers their attention.
+const COMMON_OUTPUTS: &[&str] = &[
+    "streams",
+    "pending_block",
+    "pending_injection",
+    "router_weights",
+];
+const GDN_OUTPUTS: &[&str] = &["conv_history", "recurrent"];
+const QSA_OUTPUTS: &[&str] = &["qsa_attention"];
 
 /// One BF16 ulp at |value|: 2^(floor(log2|value|) - 7), with zero and subnormals using the subnormal spacing 2^-133.
 pub fn bf16_ulp(value: f32) -> f64 {
@@ -77,6 +90,8 @@ pub fn bf16_ulp(value: f32) -> f64 {
 /// previous-layer output, as native capture and E1 runs are), from
 /// `tools/compare_layer0.py --layers 0-2` on capture layers0-3-20261101 (`vllm_envelope_layers`,
 /// `.local/captures/compare-range.json`). `ple_conv` is layer 1's PLE short-convolution history.
+/// Layer 3 (QSA) comes from `--layers 0-3` (`.local/captures/compare-range0-3.json`): its cache
+/// is rebuilt teacher-forced from the capture, so `kv_key`/`kv_value` carry layers 0-2's drift.
 pub const VLLM_ENVELOPE_LAYERS_2026_11_01: &[(u32, &[(&str, Envelope)])] = &[
     (
         1,
@@ -175,6 +190,60 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_01: &[(u32, &[(&str, Envelope)])] = &[
                 Envelope {
                     p99: 0.009314121305942525,
                     max: 0.012058854103088379,
+                },
+            ),
+        ],
+    ),
+    (
+        3,
+        &[
+            (
+                "streams",
+                Envelope {
+                    p99: 0.001934855,
+                    max: 0.04447865,
+                },
+            ),
+            (
+                "pending_block",
+                Envelope {
+                    p99: 0.001232446,
+                    max: 0.004352674,
+                },
+            ),
+            (
+                "pending_injection",
+                Envelope {
+                    p99: 0.2484645,
+                    max: 0.2755184,
+                },
+            ),
+            (
+                "router_weights",
+                Envelope {
+                    p99: 0.004511257,
+                    max: 0.007956862,
+                },
+            ),
+            (
+                "qsa_attention",
+                Envelope {
+                    p99: 0.004113573,
+                    max: 0.04521045,
+                },
+            ),
+            (
+                "kv_key",
+                Envelope {
+                    p99: 0.09367798,
+                    max: 0.1875,
+                },
+            ),
+            (
+                "kv_value",
+                Envelope {
+                    p99: 0.03515625,
+                    max: 0.1003418,
                 },
             ),
         ],
@@ -336,6 +405,9 @@ pub struct OutputComparisons {
     pub router_tie_exceptions: usize,
     pub router_near_tie_exceptions: usize,
     pub position_mismatches: usize,
+    /// QSA layers: tokens whose packed top-k selection differs (must be exact).
+    pub selection_mismatches: usize,
+    pub qsa: bool,
 }
 
 impl OutputComparisons {
@@ -360,22 +432,28 @@ impl OutputComparisons {
             .record_token(actual, reference, tolerance, excluded);
     }
 
-    pub fn fixed_pass(&self) -> bool {
-        self.values.values().all(ErrorStats::fixed_pass)
-            && self.router_mismatches == 0
+    fn required(&self) -> impl Iterator<Item = &&'static str> {
+        let kind = if self.qsa { QSA_OUTPUTS } else { GDN_OUTPUTS };
+        COMMON_OUTPUTS.iter().chain(kind)
+    }
+
+    fn gates_pass(&self) -> bool {
+        self.router_mismatches == 0
             && self.position_mismatches == 0
+            && self.selection_mismatches == 0
+    }
+
+    pub fn fixed_pass(&self) -> bool {
+        self.values.values().all(ErrorStats::fixed_pass) && self.gates_pass()
     }
 
     pub fn envelope_pass(&self) -> bool {
-        VLLM_ENVELOPE_2026_11_01
-            .iter()
-            .all(|(name, _)| self.values.contains_key(*name))
+        self.required().all(|name| self.values.contains_key(*name))
             && self
                 .values
                 .iter()
                 .all(|(name, stats)| stats.envelope_pass(self.layer, name))
-            && self.router_mismatches == 0
-            && self.position_mismatches == 0
+            && self.gates_pass()
     }
 
     pub fn compared_values(&self) -> usize {
@@ -391,7 +469,7 @@ impl OutputComparisons {
 
     pub fn envelope_failures(&self) -> Vec<String> {
         let mut failures = Vec::new();
-        for (name, _) in VLLM_ENVELOPE_2026_11_01 {
+        for name in self.required() {
             if !self.values.contains_key(*name) {
                 failures.push(format!("missing comparison output {name}"));
             }
@@ -409,6 +487,12 @@ impl OutputComparisons {
         }
         if self.position_mismatches != 0 {
             failures.push(format!("position mismatches: {}", self.position_mismatches));
+        }
+        if self.selection_mismatches != 0 {
+            failures.push(format!(
+                "QSA selection mismatches: {}",
+                self.selection_mismatches
+            ));
         }
         failures
     }
@@ -429,6 +513,13 @@ impl OutputComparisons {
             self.position_mismatches,
             verdict(self.position_mismatches == 0),
         );
+        if self.qsa {
+            println!(
+                "qsa_selection mismatches={} {}",
+                self.selection_mismatches,
+                verdict(self.selection_mismatches == 0),
+            );
+        }
         println!("fixed-tolerance {}", verdict(self.fixed_pass()));
         println!("vllm-envelope {}", verdict(self.envelope_pass()));
     }
@@ -496,7 +587,7 @@ mod tests {
         stats.record(0.001, 0.0, tolerance);
         assert!(!stats.fixed_pass());
         assert!(stats.envelope_pass(0, "streams"));
-        assert!(!stats.envelope_pass(3, "streams"));
+        assert!(!stats.envelope_pass(4, "streams"));
         assert!(envelope_for(1, "ple_conv").is_some());
         assert!(envelope_for(0, "ple_conv").is_none());
 

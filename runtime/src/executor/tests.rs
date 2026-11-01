@@ -58,6 +58,7 @@ fn layout(layout: Layout) -> &'static str {
         Layout::ModeloptNvfp4GlobalScaleV1 => "modelopt-nvfp4-global-scale-v1",
         Layout::W8a16Sm80V1 => "w8a16-sm80-v1",
         Layout::W8a16Sm80ScaleV1 => "w8a16-sm80-scale-v1",
+        Layout::QsaPagedV1 => "qsa-paged-v1",
     }
 }
 
@@ -212,7 +213,11 @@ fn build_package(tensors: &[(String, DType, Vec<u64>, Vec<u8>)], extra: &[String
             "alignment 256".to_owned(),
             format!("file_bytes {file_bytes}"),
         ];
-        for spec in STATE_SPECS.iter().chain(PLE_STATE_SPECS) {
+        for spec in STATE_SPECS
+            .iter()
+            .chain(PLE_STATE_SPECS)
+            .chain(QSA_STATE_SPECS)
+        {
             lines.push(format!(
                 "state {} {} 1 {}",
                 spec.name,
@@ -224,6 +229,7 @@ fn build_package(tensors: &[(String, DType, Vec<u64>, Vec<u8>)], extra: &[String
             "layer_output",
             "gdn_recurrent",
             "gdn_conv",
+            "qsa_attention",
             "hc_pending",
             "logits",
         ] {
@@ -554,9 +560,9 @@ fn commit_selects_only_the_requested_snapshot() {
     assert!(!slot.pending_step);
     let copies = mock::device_copies();
     assert_eq!(copies.len(), 1);
-    let source =
-        executor.states[0].conv_snapshots.address() + (2 * CONV_HISTORY_ELEMENTS * 2) as u64;
-    let destination = executor.states[0].conv.address() + (CONV_DIM * 7 * 2) as u64;
+    let source = executor.states[0].gdn().unwrap().conv_snapshots.address()
+        + (2 * CONV_HISTORY_ELEMENTS * 2) as u64;
+    let destination = executor.states[0].gdn().unwrap().conv.address() + (CONV_DIM * 7 * 2) as u64;
     assert_eq!(copies[0].source, source);
     assert_eq!(copies[0].destination, destination);
     assert_eq!(copies[0].bytes, CONV_HISTORY_ELEMENTS * 2);
@@ -1420,8 +1426,8 @@ fn ranges_without_ple_run_each_layer_with_its_own_state() {
     assert_eq!(actual, expected);
     assert_eq!(output.layers.len(), 2);
     assert_ne!(
-        executor.states[0].recurrent.address(),
-        executor.states[1].recurrent.address()
+        executor.states[0].gdn().unwrap().recurrent.address(),
+        executor.states[1].gdn().unwrap().recurrent.address()
     );
 }
 
@@ -1644,4 +1650,492 @@ fn real_capture_reference_through_the_mock_driver() {
     )
     .unwrap();
     assert!(!report.passed, "mock native outputs are zeros");
+}
+
+const QSA_MANIFEST: &str = include_str!("../../../docs/kernels-qsa.manifest.json");
+
+/// GDN layers 0..=2 (PLE on layer 1) and QSA layer 3 with `[1]` shapes, `hybrid_decode 0-3`.
+fn hybrid_package() -> Vec<u8> {
+    let mut tensors: Vec<_> = (0..=3_u32)
+        .flat_map(|layer| {
+            let mixer: &[TensorSpec] = if layer == 3 { QSA_TENSOR_SPECS } else { &[] };
+            TENSOR_SPECS
+                .iter()
+                .filter(move |spec| !(layer == 3 && spec.name.starts_with("linear_attn.")))
+                .chain(mixer)
+                .map(move |spec| {
+                    (
+                        format!("layers.{layer}.{}", spec.name),
+                        spec.dtype,
+                        vec![1],
+                        vec![0; spec.dtype.byte_width() as usize],
+                    )
+                })
+        })
+        .collect();
+    tensors.extend(ple_tensors());
+    build_package(
+        &tensors,
+        &[
+            "shape hybrid_decode 0-3 1 16 4".to_owned(),
+            format!(
+                "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
+                digest_hex(sha256(&ple_table()).as_bytes())
+            ),
+            "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
+                .to_owned(),
+        ],
+    )
+}
+
+/// The QSA manifest with mock cubins, in its own directory like a `--set qsa` build.
+fn qsa_kernels() -> Directory {
+    let directory = Directory::new();
+    let mut text = QSA_MANIFEST.to_owned();
+    for spec in KernelManifest::parse_any(QSA_MANIFEST).unwrap().kernels {
+        let image = format!("mock qsa cubin for {}", spec.cubin);
+        text = text.replace(
+            &digest_hex(&spec.sha256),
+            &digest_hex(sha256(image.as_bytes()).as_bytes()),
+        );
+        std::fs::write(directory.0.join(&spec.cubin), image).unwrap();
+    }
+    std::fs::write(directory.0.join("manifest.json"), text).unwrap();
+    directory
+}
+
+fn hybrid_options(package: &[u8], table: &Directory, qsa: &Directory) -> ExecutorOptions {
+    ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        ..ple_options(package, table)
+    }
+}
+
+/// Layer 3's launches: layer 0's list with the GDN mixer replaced by the QSA attention section.
+fn qsa_golden(m: u32, batch: u32, attention: &[(&str, [u32; 3])]) -> Vec<(String, [u32; 3])> {
+    let tiles = m.div_ceil(16);
+    let mut launches = golden(m, batch);
+    let mut section = vec![
+        ("bf16_gemm_kernel".to_owned(), [tiles, 436, 1]),
+        ("qsa_qk_norm_rope_cache_kernel".to_owned(), [m, 28, 1]),
+        ("qsa_index_prep_kernel".to_owned(), [m, 5, 1]),
+        ("qsa_select_kernel".to_owned(), [m, 1, 1]),
+    ];
+    section.extend(
+        attention
+            .iter()
+            .map(|(name, grid)| ((*name).to_owned(), *grid)),
+    );
+    section.push(("bf16_gemm_kernel".to_owned(), [tiles, 80, 1]));
+    launches.splice(6..14, section);
+    launches
+}
+
+#[test]
+fn hybrid_step_runs_layers_0_to_3_with_the_qsa_attention_section() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert_eq!(executor.layers(), [0, 1, 2, 3]);
+    assert_eq!(
+        executor.layer_kinds().collect::<Vec<_>>(),
+        [false, false, false, true]
+    );
+    let requests: Vec<_> = (0..2).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor.initialize(request, &fresh_state()).unwrap();
+    }
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 3)).collect();
+    mock::clear_launches();
+    let output = executor.step(&decodes).unwrap();
+    let actual: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    let mut expected = range_golden(6, 2);
+    // Positions 0..=2: one attention tile, so default_splits picks the split-free kernel.
+    expected.extend(qsa_golden(6, 2, &[("qsa_attention_kernel", [6, 2, 1])]));
+    assert_eq!(actual, expected);
+    let qsa = executor.qsa.as_ref().unwrap();
+    assert_eq!(
+        &qsa.staged_positions.as_slice().unwrap()[..6],
+        [0, 1, 2, 0, 1, 2]
+    );
+    assert_eq!(&qsa.staged_request_slot.as_slice().unwrap()[..2], [0, 1]);
+    let pages = DEFAULT_MAX_CONTEXT / qsa::PAGE;
+    let table = qsa.staged_page_table.as_slice().unwrap();
+    assert_eq!(table[pages - 1], pages as i32 - 1);
+    assert_eq!(table[pages], pages as i32);
+    let layer3 = &output.layers[3];
+    assert_eq!(layer3.layer, 3);
+    for snapshot in &layer3.requests[1].snapshots {
+        assert!(snapshot.conv_history_bf16.is_empty() && snapshot.recurrent_f32.is_empty());
+        assert_eq!(snapshot.qsa_gated_bf16.len(), qsa::ATTENTION_WIDTH);
+        assert_eq!(snapshot.qsa_selection.len(), SELECTION_STRIDE);
+        assert_eq!(snapshot.qsa_key_bf16.len(), QSA_ROW);
+    }
+    assert_eq!(layer3.requests[0].snapshots[2].position, 2);
+}
+
+fn fresh_state() -> InitialState {
+    InitialState {
+        layers: [false, false, false, true]
+            .into_iter()
+            .map(|qsa| {
+                if qsa {
+                    LayerState::default()
+                } else {
+                    LayerState {
+                        conv_history_bf16: vec![0; CONV_HISTORY_ELEMENTS],
+                        recurrent_f32: vec![0.0; RECURRENT_STATE_ELEMENTS],
+                        qsa: None,
+                    }
+                }
+            })
+            .collect(),
+        position: -1,
+        ngram_context: vec![1, 2],
+        ple_conv_bf16: Vec::new(),
+    }
+}
+
+#[test]
+fn every_qsa_operand_resolves_to_a_buffer_of_its_kernel_argument_type() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .unwrap();
+    let step = |tokens, requests, max_position, splits| QsaStep {
+        tokens,
+        requests,
+        max_position,
+        max_context: DEFAULT_MAX_CONTEXT as u32,
+        splits,
+    };
+    for case in [step(5, 1, 46, 2), step(80, 16, 3000, 1)] {
+        for op in qsa::attention_ops(&case).unwrap() {
+            let qsa::Op::Launch { kernel, args, .. } = op else {
+                panic!("the attention section has no copies");
+            };
+            let expected = expected_arguments(kernel)
+                .or_else(|| qsa_expected_arguments(kernel))
+                .unwrap();
+            assert_eq!(args.len(), expected.len(), "{kernel}");
+            for (operand, (name, kind)) in args.iter().zip(expected) {
+                let ok = match operand {
+                    qsa::Operand::Buffer(buffer) => {
+                        executor.qsa_operand(3, *buffer).unwrap().kind() == *kind
+                    }
+                    qsa::Operand::Weight(_) => kind.starts_with('*'),
+                    qsa::Operand::I32(_) => *kind == "i32",
+                    qsa::Operand::F32(_) => *kind == "fp32",
+                };
+                assert!(ok, "{kernel}.{name}: {operand:?} for {kind}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hybrid_load_requires_verified_qsa_kernels() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let error = load_range(&ctx, &package, &directory, &ple_options(&package, &table))
+        .err()
+        .unwrap();
+    assert!(matches!(error, ExecutorError::Manifest(_)), "{error}");
+    std::fs::write(qsa.0.join("qsa_select.cubin"), "tampered").unwrap();
+    let error = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, ExecutorError::KernelHashMismatch(name) if name == "qsa_select"));
+    // GDN-only ranges of the same package need no QSA kernels.
+    let options = ExecutorOptions {
+        layers: Some((0, 2)),
+        ..ple_options(&package, &table)
+    };
+    assert!(
+        load_range(&ctx, &package, &directory, &options)
+            .unwrap()
+            .qsa
+            .is_none()
+    );
+}
+
+#[test]
+fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let _first = executor.acquire().unwrap();
+    let request = executor.acquire().unwrap();
+    // History for positions 0..=5: six K/V rows, one compressed block, an open group 4..=5.
+    let mut state = fresh_state();
+    state.position = 5;
+    state.layers[3].qsa = Some(QsaHistory {
+        key_bf16: vec![1; 6 * QSA_ROW],
+        value_bf16: vec![2; 6 * QSA_ROW],
+        ring_bf16: vec![3; RING * INDEX_DIM],
+        compressed_bf16: vec![4; INDEX_DIM],
+    });
+    let mut short = state.clone();
+    short.layers[3]
+        .qsa
+        .as_mut()
+        .unwrap()
+        .compressed_bf16
+        .clear();
+    assert!(matches!(
+        executor.initialize(request, &short),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    executor.initialize(request, &state).unwrap();
+
+    executor.step(&[decode(request, 5)]).unwrap();
+    let staged = |executor: &Layer0Executor<'_>, len: usize| {
+        executor
+            .qsa
+            .as_ref()
+            .unwrap()
+            .staged_positions
+            .as_slice()
+            .unwrap()[..len]
+            .to_vec()
+    };
+    assert_eq!(staged(&executor, 5), [6, 7, 8, 9, 10]);
+    mock::clear_device_copies();
+    executor.commit(request, 1).unwrap();
+    // One conv restore per GDN layer plus the PLE history; nothing touches the QSA caches.
+    let conv: Vec<_> = (0..3)
+        .map(|layer| {
+            executor.states[layer].gdn().unwrap().conv.address() + (2 * CONV_DIM * 7 * 2) as u64
+        })
+        .collect();
+    let copies = mock::device_copies();
+    assert_eq!(copies.len(), 4);
+    assert_eq!(
+        copies[..3]
+            .iter()
+            .map(|copy| copy.destination)
+            .collect::<Vec<_>>(),
+        conv
+    );
+    // Tokens 0..=1 accepted: the next step rewrites rejected positions 8.. from position 8.
+    let output = executor.step(&[decode(request, 2)]).unwrap();
+    assert_eq!(staged(&executor, 2), [8, 9]);
+    assert_eq!(executor.qsa.as_ref().unwrap().max_position, 9);
+    assert_eq!(output.layers[3].requests[0].snapshots[1].position, 9);
+    executor.commit(request, 1).unwrap();
+    // A step past the allocated context is rejected before anything is staged.
+    let mut far = fresh_state();
+    far.position = DEFAULT_MAX_CONTEXT as i64 - 3;
+    far.layers[3].qsa = Some(QsaHistory {
+        key_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
+        value_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
+        ring_bf16: Vec::new(),
+        compressed_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) / 4 * INDEX_DIM],
+    });
+    executor.initialize(request, &far).unwrap();
+    assert!(matches!(
+        executor.step(&[decode(request, 3)]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+}
+
+/// One single-request capture step's layer-3 QSA arrays: tokens at `positions`, every slot
+/// written, row values encode the position so the rebuilt history can be checked.
+fn qsa_step_arrays(positions: &[i64]) -> Vec<(String, TestNpy)> {
+    let tokens = positions.len();
+    let rows = |width: usize, scale: f32| {
+        let values: Vec<u8> = positions
+            .iter()
+            .flat_map(|&position| vec![(position as f32 + scale).to_le_bytes(); width])
+            .flatten()
+            .collect();
+        values
+    };
+    let closing: Vec<i64> = positions
+        .iter()
+        .map(|&position| if position % 4 == 3 { position } else { -1 })
+        .collect();
+    let compressed: Vec<i64> = positions
+        .iter()
+        .filter(|&&position| position % 4 == 3)
+        .copied()
+        .collect();
+    let compressed_rows: Vec<u8> = compressed
+        .iter()
+        .flat_map(|&position| vec![(position as f32 + 0.5).to_le_bytes(); INDEX_DIM])
+        .flatten()
+        .collect();
+    let mut position_rows = positions.to_vec();
+    position_rows.extend(positions);
+    position_rows.extend(positions);
+    vec![
+        (
+            "layer03_input_positions".to_owned(),
+            values_i64(&[3, tokens], &position_rows),
+        ),
+        (
+            "layer03_qsa_main_query_start_loc".to_owned(),
+            values_i32(&[2], &[0, tokens as i32]),
+        ),
+        (
+            "layer03_qsa_main_slot_mapping".to_owned(),
+            values_i64(&[tokens], positions),
+        ),
+        (
+            "layer03_qsa_kv_written_key".to_owned(),
+            test_npy("<f4", &[tokens, 2, 256], rows(QSA_ROW, 0.0)),
+        ),
+        (
+            "layer03_qsa_kv_written_value".to_owned(),
+            test_npy("<f4", &[tokens, 2, 256], rows(QSA_ROW, 0.25)),
+        ),
+        (
+            "layer03_qsa_raw_slot_mapping".to_owned(),
+            values_i64(&[tokens], positions),
+        ),
+        (
+            "layer03_qsa_raw_key_written".to_owned(),
+            test_npy("<f4", &[tokens, 1, 128], rows(INDEX_DIM, 0.75)),
+        ),
+        (
+            "layer03_qsa_compressed_slot_mapping".to_owned(),
+            values_i64(&[tokens], &closing),
+        ),
+        (
+            "layer03_qsa_compressed_key_written".to_owned(),
+            test_npy("<f4", &[compressed.len(), 1, 128], compressed_rows),
+        ),
+    ]
+}
+
+#[test]
+fn qsa_capture_history_is_rebuilt_from_earlier_steps_written_rows() {
+    let directory = Directory::new();
+    write_npz(
+        &directory.0.join("prefill_000000.npz"),
+        qsa_step_arrays(&[0, 1, 2, 3, 4, 5]),
+    );
+    write_npz(
+        &directory.0.join("decode_000000.npz"),
+        qsa_step_arrays(&[6, 7, 8]),
+    );
+    // The current and later steps never feed the history.
+    write_npz(
+        &directory.0.join("decode_000001.npz"),
+        qsa_step_arrays(&[9, 10]),
+    );
+    let history = capture::read_qsa_history(&directory.0, "decode_000001", "layer03_", 8).unwrap();
+    let bf16 = |value: f32| e1::f32_to_bf16(value);
+    assert_eq!(history.key_bf16.len(), 9 * QSA_ROW);
+    for position in 0..9 {
+        assert_eq!(history.key_bf16[position * QSA_ROW], bf16(position as f32));
+        assert_eq!(
+            history.value_bf16[position * QSA_ROW + 7],
+            bf16(position as f32 + 0.25)
+        );
+    }
+    // Blocks 0 and 1 closed at positions 3 and 7; position 8 opens group 2 in ring row 0.
+    assert_eq!(history.compressed_bf16.len(), 2 * INDEX_DIM);
+    assert_eq!(history.compressed_bf16[INDEX_DIM], bf16(7.5));
+    assert_eq!(history.ring_bf16[0], bf16(8.75));
+    assert_eq!(history.ring_bf16[7 * INDEX_DIM], bf16(7.75));
+    // Without decode_000000 the history before position 9 is incomplete.
+    std::fs::remove_file(directory.0.join("decode_000000.npz")).unwrap();
+    assert!(matches!(
+        capture::read_qsa_history(&directory.0, "decode_000001", "layer03_", 8),
+        Err(ExecutorError::Npz(_))
+    ));
+}
+
+#[test]
+#[ignore = "set SM80_CAPTURE_DIR to a layers 0-3 capture"]
+fn real_capture_qsa_history_is_complete_for_every_decode_step() {
+    let directory = PathBuf::from(std::env::var_os("SM80_CAPTURE_DIR").unwrap());
+    for step in 0..8 {
+        let name = format!("decode_{step:06}");
+        let capture = NpzFile::read(directory.join(format!("{name}.npz"))).unwrap();
+        let first = capture
+            .get("layer03_input_positions")
+            .unwrap()
+            .i64()
+            .unwrap()[0];
+        let history = capture::read_qsa_history(&directory, &name, "layer03_", first - 1).unwrap();
+        assert_eq!(history.key_bf16.len(), first as usize * QSA_ROW, "{name}");
+        println!("{name}: {first} positions of history");
+    }
+}
+
+#[test]
+#[ignore = "set SM80_CAPTURE_DIR to a layers 0-3 capture"]
+fn real_capture_parses_through_the_mock_hybrid_executor() {
+    let directory = PathBuf::from(std::env::var_os("SM80_CAPTURE_DIR").unwrap());
+    let ctx = context();
+    let package = hybrid_package();
+    let (kernels, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    for step in ["decode_000000", "decode_000007"] {
+        // Mock device memory reads back zeros, so only parsing and plumbing are checked.
+        let report = capture::run_capture_without_reference(
+            &ctx,
+            ExecutionPackage::parse(&package).unwrap(),
+            &kernels.0,
+            &directory,
+            step,
+            0,
+            &options,
+        )
+        .unwrap();
+        assert!(!report.passed);
+    }
+}
+
+#[test]
+#[ignore = "set SM80_E1_DIR to the directory holding e1-range0-3-* references"]
+fn real_e1_range0_3_references_parse_through_the_mock_hybrid_executor() {
+    let directory = PathBuf::from(std::env::var_os("SM80_E1_DIR").unwrap());
+    let ctx = context();
+    let package = hybrid_package();
+    let (kernels, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    for shape in ["s0-b1-s0", "s1-b4-s4", "s2-b16-s2"] {
+        let executor = load_range(
+            &ctx,
+            &package,
+            &kernels,
+            &hybrid_options(&package, &table, &qsa),
+        )
+        .unwrap();
+        // Mock device memory reads back zeros: only names, shapes and plumbing are checked.
+        let report = e1::run_e1_with_executor(
+            executor,
+            directory.join(format!("e1-range0-3-{shape}.inputs.npz")),
+            directory.join(format!("e1-range0-3-{shape}.npz")),
+        )
+        .unwrap();
+        assert!(!report.vllm_envelope_passed);
+        assert!(
+            !report
+                .failures
+                .iter()
+                .any(|failure| failure.contains("missing"))
+        );
+    }
 }

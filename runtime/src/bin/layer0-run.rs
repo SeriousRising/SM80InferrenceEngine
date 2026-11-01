@@ -47,7 +47,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\nRANGE: [--layers 0..3|0..=2|0-2|N] [--ple-dir DIR]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer.\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -78,6 +78,14 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--tune" => tune = Some(PathBuf::from(value)),
             "--layers" => options.layers = Some(parse_layers(&value)?),
             "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
+            "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
+            "--max-context" => {
+                options.max_context = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "--max-context must be a positive integer".to_owned())?,
+                )
+            }
             _ => return Err(format!("unknown argument {argument}")),
         }
     }

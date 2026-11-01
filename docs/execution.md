@@ -191,3 +191,42 @@ done
 ```
 
 `--layers 0..3` (also `0..=2`, `0-2`, `N`) runs a contiguous subset of the package's layers. The defaults run all of them; `--layers 0` with the old `e1-*` references reproduces the layer-0 gates. E1 prints one block per layer. Capture mode prints per-layer native-vs-vLLM and reference-vs-vLLM blocks, a `native ple_lookup` line (host n-gram ids and BF16 embeddings must match vLLM exactly), and `capture-range PASS/FAIL`. Layer 0 is gated by its own envelope and layers 1-2 by theirs (`docs/execution-package.md`, revision 2026-11-01-RANGE).
+
+## Unit T: native layers 0-3 (GDN 0-2 with PLE, QSA layer 3) in one step (prepared, not run)
+
+One `hybrid_decode 0-3` package holds all four layers (`docs/execution-package.md`, revision 2026-11-01-HYBRID). The executor loads the layer-0 kernel set from `--kernels` (18 cubins, unchanged) and the QSA set from `--qsa-kernels` (7 cubins, `tools/build_kernels.py --set qsa`); two directories keep each manifest's count and ABI checks as they are. Layer 3 reuses the HC/MoE launches of the GDN layers and runs `runtime/src/executor/qsa.rs` `attention_ops` in place of the GDN mixer, so its two GEMMs follow `--gemm` like every other BF16 projection. A 0-3 step is 3 x 29 + 3 (PLE) + 27 = 117 launches with split-free attention, 118 when `default_splits` splits it (split + merge, as on the 5-token capture steps), plus `qsa_index_scores` past 2,048 positions. Each request slot owns `--max-context` positions (default 4096) of K/V, compressed-key and ring cache; rows are addressed by position, so commit only advances the position (rejected rows are rewritten before anything reads them). Capture mode rebuilds layer 3's cache from the capture's prefill and earlier decode steps' written rows (complete for all 8 steps of `layers0-3-20261101`: 27 to 62 positions) and gates layer 3 on streams, pending block/injection, router weights, gated attention (`qsa_attention`), the K/V rows written (`kv_key`, `kv_value`) and exact selections; E1 additionally starts the 0-3 range at position -1 (a fresh request) and gates the gated attention and exact selections. The Rust CPU reference has no QSA layer, so capture mode prints `reference-vs-vllm` lines only for layers 0-2; layer 3's envelope comes from `tools/compare_layer0.py --layers 0-3`.
+
+CPU-side artifacts on the desktop: `.local/packages/layers0-3.qep` (see STATUS.md for size and sha256), E1 references `.local/e1-range0-3-{s0-b1-s0,s1-b4-s4,s2-b16-s2}{.npz,.inputs.npz}`, and capture `.local/captures/layers0-3-20261101`. Before the window, `SM80_CAPTURE_DIR=$PWD/../.local/captures/layers0-3-20261101 cargo test --release --lib real_capture -- --ignored` (from `runtime/`) checks the history rebuild and capture parsing on CPU.
+
+```sh
+# Desktop, before the window: code, package, references and capture to VM131.
+bash tools/sync_vm131.sh
+ssh vm131 'mkdir -p SM80InferrenceEngine/.local/packages SM80InferrenceEngine/.local/captures SM80InferrenceEngine/.local/timing'
+rsync -a .local/packages/layers0-3.qep vm131:SM80InferrenceEngine/.local/packages/
+rsync -a .local/e1-range0-3-* vm131:SM80InferrenceEngine/.local/
+rsync -a .local/captures/layers0-3-20261101 vm131:SM80InferrenceEngine/.local/captures/
+# VM131, no GPU needed: rebuild both kernel sets in the serving image without network access.
+ssh vm131 'cd SM80InferrenceEngine && for set in layer0 qsa; do
+  docker run --rm --network none --entrypoint /opt/v/bin/python -v "$PWD:/repo" -w /repo \
+    qwen38-pp2:rebuilt tools/build_kernels.py --set $set --out build/kernels/$set || exit
+done'
+```
+
+In the window, from `runtime/` on VM131:
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/range0-3-$shape.json || exit
+done
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 50 --timing-json "../.local/timing/range0-3-capture-$step.json" || exit
+done
+```
+
+Each run prints one block per layer and `capture-range PASS/FAIL` (capture) or `layer N` blocks with `OVERALL PASS/FAIL` (E1); layer 3 adds `qsa_selection mismatches=`. `--bench` keeps committing the step's last token, so layer 3's context grows by the step's token count per benchmark step (5 x 50 = 250 positions on the capture), well inside 4096. Failure triage: a selection mismatch or `kv_key`/`kv_value` failure points at `qsa_qk_norm_rope_cache`/`qsa_index_prep` (compare against `tests/test_qsa_kernels.py --gpu`); streams failing with clean attention points at the HC/MoE half.

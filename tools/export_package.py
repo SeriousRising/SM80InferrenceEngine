@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export a contiguous range of Qwen4Exp GDN decoder layers into an sm80-exec/v2 package.
+"""Export a contiguous range of Qwen4Exp GDN and QSA decoder layers into an sm80-exec/v2 package.
 
 The PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard tensor becomes a
 `host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
@@ -49,6 +49,21 @@ STATES = (
     ("hc_pending_block", "bf16", "5,2560", "row-major"),
     ("hc_pending_injection", "bf16", "5,4", "row-major"),
     ("position", "i64", "1", "row-major"),
+)
+# Per-request maxima at the native context limit (262,144 positions = max_position_embeddings).
+QSA_STATES = (
+    ("qsa_key", "bf16", "262144,2,256", "qsa-paged-v1"),
+    ("qsa_value", "bf16", "262144,2,256", "qsa-paged-v1"),
+    ("qsa_index_ring", "bf16", "8,128", "row-major"),
+    ("qsa_index_compressed", "bf16", "65536,128", "qsa-paged-v1"),
+    ("hc_streams", "bf16", "5,4,2560", "row-major"),
+    ("position", "i64", "1", "row-major"),
+)
+QSA_TOLERANCES = (
+    ("layer_output", "0.02", "0.02"),
+    ("qsa_attention", "0.02", "0.02"),
+    ("hc_pending", "0.02", "0.02"),
+    ("logits", "0.05", "0.05"),
 )
 TOLERANCES = (
     ("layer_output", "0.02", "0.02"),
@@ -300,11 +315,13 @@ def w8a16(qkv, z):
     return quantized.tobytes(), scales.astype("<f4", copy=False).tobytes()
 
 
-def build_tensors(checkpoint, layer):
-    config = checkpoint.config["text_config"]
+def is_qsa_layer(text_config, layer):
+    layer_types = text_config.get("layer_types")
+    return bool(layer_types) and layer_types[layer] == "full_attention"
+
+
+def _add_gdn_tensors(tensors, config, source, add_direct, package_prefix):
     hidden = config["hidden_size"]
-    hc_count = config["hc_count"]
-    lowrank = config["hc_lowrank"]
     key_size = config["linear_num_key_heads"] * config["linear_key_head_dim"]
     value_size = config["linear_num_value_heads"] * config["linear_value_head_dim"]
     qkv_rows = 2 * key_size + value_size
@@ -312,51 +329,6 @@ def build_tensors(checkpoint, layer):
     qkvz_rows = qkv_rows + z_rows
     value_heads = config["linear_num_value_heads"]
     conv_kernel = config["linear_conv_kernel_dim"]
-    intermediate = config["moe_intermediate_size"]
-    shared_intermediate = config["shared_expert_intermediate_size"]
-    experts = config["num_experts"]
-    group_size = checkpoint.config["quantization_config"]["config_groups"]["group_0"][
-        "weights"
-    ]["group_size"]
-    if hidden % 2 or intermediate % 2 or hidden % group_size or intermediate % group_size:
-        raise ExportError("NVFP4 dimensions must support packed pairs and complete scale groups")
-
-    prefix = f"model.language_model.layers.{layer}"
-    package_prefix = f"layers.{layer}"
-    tensors = []
-
-    def source(suffix, dtype="bf16", shape=None):
-        tensor = checkpoint.tensor(f"{prefix}.{suffix}")
-        return expect(tensor, dtype, shape if shape is not None else tensor.shape)
-
-    def add_direct(package_suffix, source_suffix, shape=None, dtype="bf16", layout="row-major"):
-        src = source(source_suffix, dtype, shape)
-        tensors.append(
-            direct_tensor(f"{package_prefix}.{package_suffix}", src, layout=layout)
-        )
-
-    for branch in ("attn_hyper_connection", "mlp_hyper_connection"):
-        add_direct(f"{branch}.hc_norm.weight", f"{branch}.hc_norm.weight", (hc_count * hidden,))
-        down = source(f"{branch}.input_mix_weight_down.weight", "bf16", (lowrank, hc_count * hidden))
-        inject = source(f"{branch}.block_inject_weight.weight", "bf16", (hc_count, hc_count * hidden))
-        padding = (-(lowrank + hc_count)) % 16
-        tensors.append(
-            concat_tensor(
-                f"{package_prefix}.{branch}.input_mix_weight_down_block_inject.weight",
-                "bf16",
-                (lowrank + hc_count + padding, hc_count * hidden),
-                "hc-down-inject-v1",
-                [down, inject],
-                "concat0-zero-pad16",
-                bytes(padding * hc_count * hidden * 2),
-            )
-        )
-        add_direct(
-            f"{branch}.input_mix_weight_up.weight",
-            f"{branch}.input_mix_weight_up.weight",
-            (hc_count * hidden, lowrank),
-        )
-
     qkv = source("linear_attn.in_proj_qkv.weight", "bf16", (qkv_rows, hidden))
     z = source("linear_attn.in_proj_z.weight", "bf16", (z_rows, hidden))
     qkvz_sources = [qkv, z]
@@ -433,6 +405,97 @@ def build_tensors(checkpoint, layer):
         (config["linear_value_head_dim"],),
     )
     add_direct("linear_attn.out_proj.weight", "linear_attn.out_proj.weight", (hidden, value_size))
+
+
+def _add_qsa_tensors(tensors, config, source, add_direct, package_prefix):
+    """QSA attention weights; the indexer projection joins Q/gate, K and V in one BF16 GEMM."""
+    hidden = config["hidden_size"]
+    heads = config["num_attention_heads"]
+    kv_heads = config["num_key_value_heads"]
+    head_dim = config["head_dim"]
+    index_rows = (config["indexer_n_heads"] + config["indexer_kv_heads"]) * config["indexer_head_dim"]
+    if config["indexer_kv_heads"] != 1:
+        raise ExportError("QSA export supports one indexer key head")
+    projections = [
+        source("self_attn.q_proj.weight", "bf16", (2 * heads * head_dim, hidden)),
+        source("self_attn.k_proj.weight", "bf16", (kv_heads * head_dim, hidden)),
+        source("self_attn.v_proj.weight", "bf16", (kv_heads * head_dim, hidden)),
+        source("self_attn.indexer.index_qk_proj.weight", "bf16", (index_rows, hidden)),
+    ]
+    tensors.append(
+        concat_tensor(
+            f"{package_prefix}.self_attn.qkv_index_proj.weight",
+            "bf16",
+            (sum(projection.shape[0] for projection in projections), hidden),
+            "row-major",
+            projections,
+        )
+    )
+    for name in ("q_norm", "k_norm"):
+        add_direct(f"self_attn.{name}.weight", f"self_attn.{name}.weight", (head_dim,))
+    for name in ("q_layernorm", "k_layernorm"):
+        add_direct(
+            f"self_attn.indexer.{name}.weight",
+            f"self_attn.indexer.{name}.weight",
+            (config["indexer_head_dim"],),
+        )
+    add_direct("self_attn.o_proj.weight", "self_attn.o_proj.weight", (hidden, heads * head_dim))
+
+
+def build_tensors(checkpoint, layer):
+    config = checkpoint.config["text_config"]
+    hidden = config["hidden_size"]
+    hc_count = config["hc_count"]
+    lowrank = config["hc_lowrank"]
+    intermediate = config["moe_intermediate_size"]
+    shared_intermediate = config["shared_expert_intermediate_size"]
+    experts = config["num_experts"]
+    group_size = checkpoint.config["quantization_config"]["config_groups"]["group_0"][
+        "weights"
+    ]["group_size"]
+    if hidden % 2 or intermediate % 2 or hidden % group_size or intermediate % group_size:
+        raise ExportError("NVFP4 dimensions must support packed pairs and complete scale groups")
+
+    prefix = f"model.language_model.layers.{layer}"
+    package_prefix = f"layers.{layer}"
+    tensors = []
+
+    def source(suffix, dtype="bf16", shape=None):
+        tensor = checkpoint.tensor(f"{prefix}.{suffix}")
+        return expect(tensor, dtype, shape if shape is not None else tensor.shape)
+
+    def add_direct(package_suffix, source_suffix, shape=None, dtype="bf16", layout="row-major"):
+        src = source(source_suffix, dtype, shape)
+        tensors.append(
+            direct_tensor(f"{package_prefix}.{package_suffix}", src, layout=layout)
+        )
+
+    for branch in ("attn_hyper_connection", "mlp_hyper_connection"):
+        add_direct(f"{branch}.hc_norm.weight", f"{branch}.hc_norm.weight", (hc_count * hidden,))
+        down = source(f"{branch}.input_mix_weight_down.weight", "bf16", (lowrank, hc_count * hidden))
+        inject = source(f"{branch}.block_inject_weight.weight", "bf16", (hc_count, hc_count * hidden))
+        padding = (-(lowrank + hc_count)) % 16
+        tensors.append(
+            concat_tensor(
+                f"{package_prefix}.{branch}.input_mix_weight_down_block_inject.weight",
+                "bf16",
+                (lowrank + hc_count + padding, hc_count * hidden),
+                "hc-down-inject-v1",
+                [down, inject],
+                "concat0-zero-pad16",
+                bytes(padding * hc_count * hidden * 2),
+            )
+        )
+        add_direct(
+            f"{branch}.input_mix_weight_up.weight",
+            f"{branch}.input_mix_weight_up.weight",
+            (hc_count * hidden, lowrank),
+        )
+
+    if is_qsa_layer(config, layer):
+        _add_qsa_tensors(tensors, config, source, add_direct, package_prefix)
+    else:
+        _add_gdn_tensors(tensors, config, source, add_direct, package_prefix)
     add_direct("mlp.gate.weight", "mlp.gate.weight", (experts, hidden))
     add_direct("mlp.shared_expert_gate.weight", "mlp.shared_expert_gate.weight", (1, hidden))
 
@@ -662,6 +725,9 @@ def align(value):
 
 
 def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
+    text = checkpoint.config["text_config"]
+    qsa = any(is_qsa_layer(text, layer) for layer in layers)
+    gdn = not all(is_qsa_layer(text, layer) for layer in layers)
     lines = [
         FORMAT_VERSION,
         f"model {checkpoint.config['model_type']}",
@@ -669,23 +735,29 @@ def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
     ]
     for shard in sorted(checkpoint.used_shards):
         lines.append(f"checkpoint {shard} {sha256_file(checkpoint.root / shard)}")
-    kernel_files = (
-        ("nvfp4-moe", "original-layout-v1", project_root / "tools/nvfp4_moe_triton.py"),
-        ("w8a16-sm80", "v1", project_root / "patches/vllm/w8a16/low_latency_gemm.py"),
-    )
+    kernel_files = [("nvfp4-moe", "original-layout-v1", project_root / "tools/nvfp4_moe_triton.py")]
+    if gdn:
+        kernel_files.append(("w8a16-sm80", "v1", project_root / "patches/vllm/w8a16/low_latency_gemm.py"))
+    if qsa:
+        kernel_files.append(("qsa-sm80", "v1", project_root / "kernels/qsa/qsa.py"))
+    span = layers[0] if layers[0] == layers[-1] else f"{layers[0]}-{layers[-1]}"
+    kind = "hybrid_decode" if qsa and gdn else "qsa_decode" if qsa else "gdn_decode"
     for name, revision, path in kernel_files:
         lines.append(f"kernel {name} {revision} {sha256_file(path)}")
     lines.extend(
         (
             "exporter export_package.py v2",
-            f"shape gdn_decode {layers[0] if layers[0] == layers[-1] else f'{layers[0]}-{layers[-1]}'} 1 16 4",
+            f"shape {kind} {span} 1 16 4",
             f"alignment {ALIGNMENT}",
             f"file_bytes {file_bytes}",
         )
     )
-    for name, dtype, shape, layout in STATES + (PLE_STATES if host else ()):
+    states = (STATES if gdn else ()) + (QSA_STATES if qsa else ()) + (PLE_STATES if host else ())
+    tolerances = (TOLERANCES if gdn else ()) + (QSA_TOLERANCES if qsa else ())
+    # Dict keys dedupe the records both layer kinds share (hc_streams, position, layer_output, ...).
+    for name, dtype, shape, layout in {state[0]: state for state in states}.values():
         lines.append(f"state {name} {dtype} {shape} {layout}")
-    for name, absolute, relative in TOLERANCES:
+    for name, absolute, relative in {tolerance[0]: tolerance for tolerance in tolerances}.values():
         lines.append(f"tolerance {name} {absolute} {relative}")
     lines.append(f"tensor_count {len(tensors)}")
     for tensor in tensors:
@@ -723,7 +795,7 @@ def build_manifest(checkpoint, tensors, host, layers, project_root):
 
 
 def export_package(layers, checkpoint_dir, output_file):
-    """Export `layers`: one layer index or an inclusive (first, last) pair."""
+    """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix."""
     first, last = (layers, layers) if isinstance(layers, int) else layers
     layers = list(range(first, last + 1))
     if not layers or first < 0:
@@ -735,8 +807,10 @@ def export_package(layers, checkpoint_dir, output_file):
             raise ExportError("output must be outside the read-only checkpoint directory")
         text = checkpoint.config["text_config"]
         layer_types = text.get("layer_types")
-        if layer_types and any(layer_types[layer] != "linear_attention" for layer in layers):
-            raise ExportError("every exported layer must be a GDN (linear_attention) layer")
+        if layer_types and any(
+            layer_types[layer] not in ("linear_attention", "full_attention") for layer in layers
+        ):
+            raise ExportError("every exported layer must be a GDN or QSA layer")
         project_root = Path(__file__).resolve().parents[1]
         tensors = []
         host = []

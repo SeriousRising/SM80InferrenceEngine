@@ -75,9 +75,20 @@ def make_checkpoint(root, layers=(0,), ple_layer=None):
             'num_experts': experts,
         },
     }
+    qsa = 3 in layers
+    if ple_layer is not None or qsa:
+        config['text_config']['layer_types'] = ['linear_attention'] * 3 + ['full_attention']
+    if qsa:
+        config['text_config'].update({
+            'num_attention_heads': 2,
+            'num_key_value_heads': 1,
+            'head_dim': 4,
+            'indexer_n_heads': 1,
+            'indexer_kv_heads': 1,
+            'indexer_head_dim': 4,
+        })
     if ple_layer is not None:
         config['text_config'].update({
-            'layer_types': ['linear_attention'] * 3 + ['full_attention'],
             'ple_layer_ids': [ple_layer + 1],
             'ple_embed_dim': 8,
             'ngram_size': 3,
@@ -93,7 +104,8 @@ def make_checkpoint(root, layers=(0,), ple_layer=None):
     routed = {}
     for layer in layers:
         add_layer(dense, routed, f'model.language_model.layers.{layer}', hidden, hc_count, lowrank,
-                  value_heads, value_head_dim, qkv_rows, z_rows, intermediate, shared_intermediate, experts)
+                  value_heads, value_head_dim, qkv_rows, z_rows, intermediate, shared_intermediate, experts,
+                  qsa=layer == 3)
     write_safetensors(root / 'dense.safetensors', dense)
     write_safetensors(root / 'experts.safetensors', routed)
     weight_map = {name: 'dense.safetensors' for name in dense}
@@ -128,7 +140,7 @@ def make_checkpoint(root, layers=(0,), ple_layer=None):
 
 
 def add_layer(dense, routed, prefix, hidden, hc_count, lowrank, value_heads, value_head_dim,
-              qkv_rows, z_rows, intermediate, shared_intermediate, experts):
+              qkv_rows, z_rows, intermediate, shared_intermediate, experts, qsa=False):
     def add(suffix, shape, bits=0x3F80):
         dense[f'{prefix}.{suffix}'] = ('BF16', shape, encode('BF16', shape, bits))
 
@@ -137,15 +149,26 @@ def add_layer(dense, routed, prefix, hidden, hc_count, lowrank, value_heads, val
         add(f'{branch}.input_mix_weight_down.weight', (lowrank, hc_count * hidden))
         add(f'{branch}.block_inject_weight.weight', (hc_count, hc_count * hidden))
         add(f'{branch}.input_mix_weight_up.weight', (hc_count * hidden, lowrank))
-    add('linear_attn.in_proj_qkv.weight', (qkv_rows, hidden))
-    add('linear_attn.in_proj_z.weight', (z_rows, hidden), 0xBF00)
-    add('linear_attn.in_proj_b.weight', (value_heads, hidden))
-    add('linear_attn.in_proj_a.weight', (value_heads, hidden))
-    add('linear_attn.conv1d.weight', (qkv_rows, 1, 4))
-    add('linear_attn.dt_bias', (value_heads,))
-    add('linear_attn.A_log', (value_heads,))
-    add('linear_attn.norm.weight', (value_head_dim,))
-    add('linear_attn.out_proj.weight', (hidden, z_rows))
+    if qsa:
+        add('self_attn.q_proj.weight', (16, hidden), 0x3F00)
+        add('self_attn.k_proj.weight', (4, hidden), 0x3E80)
+        add('self_attn.v_proj.weight', (4, hidden), 0x3E00)
+        add('self_attn.indexer.index_qk_proj.weight', (8, hidden), 0x3D80)
+        add('self_attn.q_norm.weight', (4,))
+        add('self_attn.k_norm.weight', (4,))
+        add('self_attn.indexer.q_layernorm.weight', (4,))
+        add('self_attn.indexer.k_layernorm.weight', (4,))
+        add('self_attn.o_proj.weight', (hidden, 8))
+    else:
+        add('linear_attn.in_proj_qkv.weight', (qkv_rows, hidden))
+        add('linear_attn.in_proj_z.weight', (z_rows, hidden), 0xBF00)
+        add('linear_attn.in_proj_b.weight', (value_heads, hidden))
+        add('linear_attn.in_proj_a.weight', (value_heads, hidden))
+        add('linear_attn.conv1d.weight', (qkv_rows, 1, 4))
+        add('linear_attn.dt_bias', (value_heads,))
+        add('linear_attn.A_log', (value_heads,))
+        add('linear_attn.norm.weight', (value_head_dim,))
+        add('linear_attn.out_proj.weight', (hidden, z_rows))
     add('mlp.gate.weight', (experts, hidden))
     add('mlp.shared_expert_gate.weight', (1, hidden))
     add('mlp.shared_expert.gate_proj.weight', (shared_intermediate, hidden))
@@ -359,8 +382,55 @@ class ExportPackageTests(unittest.TestCase):
                 self.assertIn(
                     f"checkpoint table-{shard}.safetensors {hashlib.sha256(table).hexdigest()}", lines
                 )
-            with self.assertRaisesRegex(ExportError, 'GDN'):
-                export_package((2, 3), checkpoint, root / 'bad.qep')
+
+    def test_qsa_layer_exports_attention_indexer_and_cache_states(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            sources = make_checkpoint(checkpoint, layers=(3,))
+            result = export_package(3, checkpoint, root / 'layer3.qep')
+            data = (root / 'layer3.qep').read_bytes()
+            lines, tensors, provenance = parse_package(data)
+            self.assertEqual(result['tensor_count'], 22)
+            self.assertIn('shape qsa_decode 3 1 16 4', lines)
+            self.assertIn('state qsa_key bf16 262144,2,256 qsa-paged-v1', lines)
+            self.assertIn('state qsa_index_ring bf16 8,128 row-major', lines)
+            self.assertIn('tolerance qsa_attention 0.02 0.02', lines)
+            self.assertFalse(any('gdn' in line or 'w8a16' in line for line in lines))
+            self.assertTrue(any(line.startswith('kernel qsa-sm80 v1 ') for line in lines))
+            prefix = 'model.language_model.layers.3.self_attn'
+            fused = tensors['layers.3.self_attn.qkv_index_proj.weight']
+            self.assertEqual((fused['dtype'], fused['shape']), ('bf16', '32,16'))
+            names = [f'{prefix}.{p}_proj.weight' for p in 'qkv'] + [f'{prefix}.indexer.index_qk_proj.weight']
+            self.assertEqual(payload(data, fused), b''.join(sources[name][2] for name in names))
+            self.assertEqual(provenance['layers.3.self_attn.qkv_index_proj.weight'], ('concat0', names))
+            for name in ('q_norm', 'k_norm', 'indexer.q_layernorm', 'indexer.k_layernorm'):
+                self.assertEqual(tensors[f'layers.3.self_attn.{name}.weight']['shape'], '4')
+            self.assertEqual(tensors['layers.3.self_attn.o_proj.weight']['shape'], '16,8')
+            self.assertEqual(tensors['layers.3.mlp.experts.w2_weight']['shape'], '2,16,8')
+
+    def test_hybrid_range_unions_gdn_and_qsa_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            make_checkpoint(checkpoint, layers=(0, 1, 2, 3), ple_layer=1)
+            result = export_package((0, 3), checkpoint, root / 'hybrid.qep')
+            lines, tensors, _ = parse_package((root / 'hybrid.qep').read_bytes())
+            self.assertEqual(result['tensor_count'], 3 * 25 + 10 + 22)
+            self.assertIn('shape hybrid_decode 0-3 1 16 4', lines)
+            for record in ('state gdn_conv bf16 10240,7 dim-major', 'state qsa_key bf16 262144,2,256 qsa-paged-v1',
+                           'state ple_conv bf16 10240,9 dim-major', 'tolerance gdn_recurrent 0.0001 0.0001',
+                           'tolerance qsa_attention 0.02 0.02'):
+                self.assertIn(record, lines)
+            for name in ('state hc_streams', 'state position', 'tolerance layer_output'):
+                self.assertEqual(sum(line.startswith(name + ' ') for line in lines), 1, name)
+            for kernel in ('w8a16-sm80', 'qsa-sm80', 'nvfp4-moe'):
+                self.assertTrue(any(line.startswith(f'kernel {kernel} ') for line in lines), kernel)
+            self.assertIn('layers.3.self_attn.qkv_index_proj.weight', tensors)
+            self.assertIn('layers.2.linear_attn.out_proj.weight', tensors)
+
 
     def test_output_cannot_be_written_into_checkpoint(self):
         with tempfile.TemporaryDirectory() as temporary:

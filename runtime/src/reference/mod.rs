@@ -1,11 +1,12 @@
 pub mod npz;
 mod numeric;
+pub mod qsa;
 #[cfg(test)]
 mod tests;
 
 pub use numeric::{decode_bf16, decode_e2m1, decode_fp8_e4m3};
 
-use crate::execution_package::{DType, ExecutionShape, Layout, PackageError, ValidatedPackage};
+use crate::execution_package::{DType, Layout, PackageError, ValidatedPackage};
 use crate::host_tensors::HostTensors;
 use crate::ple::PleHost;
 use std::cmp::Ordering;
@@ -1042,7 +1043,11 @@ impl<'a> RangeReference<'a> {
         package: &ValidatedPackage<'a>,
         host: Option<Arc<HostTensors>>,
     ) -> Result<Self, ReferenceError> {
-        let ExecutionShape::GdnDecode(shape) = package.manifest().shape;
+        let shape = package
+            .manifest()
+            .shape
+            .layer_range()
+            .ok_or_else(|| ReferenceError("package has no layer range".to_owned()))?;
         Self::for_layers(package, host, &shape.layers().collect::<Vec<_>>())
     }
 

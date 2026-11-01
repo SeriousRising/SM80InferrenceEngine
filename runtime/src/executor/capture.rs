@@ -15,10 +15,11 @@ use super::e1::{
     BenchmarkReport, PhaseTiming, benchmark_report, bf16_to_f32, expect_shape, f32_to_bf16,
 };
 use super::npz::NpzFile;
+use super::qsa::{COMPRESS_RATIO, INDEX_DIM, RING, SELECTION_STRIDE};
 use super::{
     CONV_DIM, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, InitialState,
-    Layer0Executor, LayerState, PLE_STATE_LEN, PendingInput, RECURRENT_STATE_ELEMENTS,
-    RequestOutput as NativeRequestOutput,
+    Layer0Executor, LayerState, PLE_STATE_LEN, PendingInput, QSA_ROW, QsaHistory,
+    RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput,
 };
 
 /// Array-name prefix of one layer in a capture: layer 0 is unprefixed, layer L uses
@@ -109,9 +110,15 @@ pub fn run_capture_comparison_with_bench(
         &options,
     )?;
     let validated = ExecutionPackage::parse(&package_bytes)?.validate()?;
-    let reference =
-        RangeReference::for_layers(&validated, options.host_tensors.clone(), executor.layers())
-            .map_err(|error| ExecutorError::Npz(error.to_string()))?;
+    // shortcut: the Rust reference has no QSA layer, so it covers only the GDN layers before the
+    // first QSA layer; the QSA layer's envelope comes from tools/compare_layer0.py.
+    let gdn_prefix = executor.layer_kinds().take_while(|qsa| !qsa).count();
+    let reference = RangeReference::for_layers(
+        &validated,
+        options.host_tensors.clone(),
+        &executor.layers()[..gdn_prefix],
+    )
+    .map_err(|error| ExecutorError::Npz(error.to_string()))?;
     timing.load = load_timing;
     run_with_executor(
         executor,
@@ -158,11 +165,39 @@ fn run_with_executor(
     }
     let capture = NpzFile::read(capture_dir.join(format!("{step}.npz")))?;
     let layers = executor.layers().to_vec();
+    let kinds: Vec<bool> = executor.layer_kinds().collect();
+    if kinds[0] {
+        return Err(ExecutorError::Npz(
+            "capture mode needs a GDN layer first; its metadata describes the requests".to_owned(),
+        ));
+    }
     let prefixes: Vec<String> = layers.iter().map(|&layer| layer_prefix(layer)).collect();
     // Requests of every layer, in the same group/request order (one metadata builder per step).
-    let per_layer = prefixes
+    let mut per_layer: Vec<Vec<CaptureRequest>> = Vec::with_capacity(layers.len());
+    for (prefix, &qsa) in prefixes.iter().zip(&kinds) {
+        per_layer.push(if qsa {
+            read_qsa_requests(&capture, prefix, &per_layer[0])?
+        } else {
+            read_requests(&capture, prefix)?
+        });
+    }
+    let histories = prefixes
         .iter()
-        .map(|prefix| read_requests(&capture, prefix))
+        .zip(&kinds)
+        .zip(&per_layer)
+        .map(|((prefix, &qsa), requests)| {
+            if !qsa {
+                return Ok(None);
+            }
+            // shortcut: positions identify rows only for one request; multi-request captures
+            // need slot mapping through the block tables.
+            if requests.len() != 1 {
+                return Err(ExecutorError::Npz(
+                    "QSA history rebuild supports single-request captures".to_owned(),
+                ));
+            }
+            read_qsa_history(capture_dir, step, prefix, requests[0].state.position).map(Some)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let requests = &per_layer[0];
     if per_layer.iter().any(|layer| layer.len() != requests.len()) {
@@ -182,7 +217,8 @@ fn run_with_executor(
             &InitialState {
                 layers: per_layer
                     .iter()
-                    .map(|layer| LayerState {
+                    .zip(&histories)
+                    .map(|(layer, history)| LayerState {
                         conv_history_bf16: layer[index]
                             .state
                             .conv_history
@@ -191,6 +227,7 @@ fn run_with_executor(
                             .map(f32_to_bf16)
                             .collect(),
                         recurrent_f32: layer[index].state.recurrent.clone(),
+                        qsa: history.clone(),
                     })
                     .collect(),
                 position: request.state.position,
@@ -230,7 +267,7 @@ fn run_with_executor(
             },
         });
     }
-    let reference_outputs = match reference {
+    let reference_outputs = match reference.filter(|model| !model.layers.is_empty()) {
         Some(model) => {
             let inputs: Vec<_> = requests
                 .iter()
@@ -245,7 +282,7 @@ fn run_with_executor(
                 .collect();
             let states: Vec<_> = (0..requests.len())
                 .map(|index| RangeState {
-                    layers: per_layer
+                    layers: per_layer[..model.layers.len()]
                         .iter()
                         .enumerate()
                         .map(|(position, layer)| {
@@ -281,6 +318,7 @@ fn run_with_executor(
     for (position, prefix) in prefixes.iter().enumerate() {
         let mut report = CaptureComparison {
             layer: layers[position],
+            qsa: kinds[position],
             ..CaptureComparison::default()
         };
         for (index, request) in per_layer[position].iter().enumerate() {
@@ -292,7 +330,8 @@ fn run_with_executor(
                 &native.layers[position].requests[index],
                 reference_outputs
                     .as_ref()
-                    .map(|outputs| &outputs[position][index]),
+                    .and_then(|outputs| outputs.get(position))
+                    .map(|outputs| &outputs[index]),
                 &mut report,
             )?;
         }
@@ -685,6 +724,244 @@ pub(super) fn read_requests(
     Ok(requests)
 }
 
+/// A QSA layer's requests: the first layer's request grouping (QSA metadata has no spec/non-spec
+/// split) with this layer's own input streams and positions.
+fn read_qsa_requests(
+    capture: &NpzFile,
+    layer: &str,
+    template: &[CaptureRequest],
+) -> Result<Vec<CaptureRequest>, ExecutorError> {
+    let positions = text_positions(capture, layer)?;
+    let input_streams = layer_array(capture, layer, "input_streams")?;
+    expect_shape(input_streams, &[positions.len(), HC_STREAMS, HIDDEN_SIZE])?;
+    let input_streams = input_streams.f32()?;
+    let width = HC_STREAMS * HIDDEN_SIZE;
+    Ok(template
+        .iter()
+        .map(|request| {
+            let first = request.token_indices[0];
+            let streams = request
+                .token_indices
+                .iter()
+                .flat_map(|&token| input_streams[token * width..(token + 1) * width].to_vec())
+                .collect();
+            CaptureRequest {
+                group: request.group,
+                request: request.request,
+                accepted: request.accepted,
+                token_indices: request.token_indices.clone(),
+                input: RequestInput {
+                    tokens: request.token_indices.len(),
+                    streams,
+                },
+                state: RequestState {
+                    conv_history: Vec::new(),
+                    recurrent: Vec::new(),
+                    position: positions[first] - 1,
+                    pending_block: None,
+                    pending_injection: None,
+                },
+            }
+        })
+        .collect())
+}
+
+/// Order of a capture step: prefills before decodes, then by index.
+fn step_order(name: &str) -> Option<(bool, u64)> {
+    let (kind, index) = name.rsplit_once('_')?;
+    let decode = match kind {
+        "prefill" => false,
+        "decode" => true,
+        _ => return None,
+    };
+    Some((decode, index.parse().ok()?))
+}
+
+/// The QSA layer's caches before `step`, rebuilt from the rows every earlier step wrote (the
+/// capture records only each step's written rows; tools/compare_qsa.py `CapturedHistory`).
+/// Fails unless every position, compressed block and open-group ring row the step reads is known.
+/// `position` is the last position before the step.
+pub(super) fn read_qsa_history(
+    capture_dir: &Path,
+    step: &str,
+    layer: &str,
+    position: i64,
+) -> Result<QsaHistory, ExecutorError> {
+    let invalid = |reason: String| ExecutorError::Npz(reason);
+    let current = step_order(step).ok_or_else(|| invalid(format!("unknown step name {step}")))?;
+    let before = usize::try_from(position + 1)
+        .map_err(|_| invalid("negative QSA history position".to_owned()))?;
+    let mut earlier = Vec::new();
+    for entry in std::fs::read_dir(capture_dir).map_err(|source| ExecutorError::Io {
+        path: capture_dir.to_owned(),
+        source,
+    })? {
+        let path = entry
+            .map_err(|source| ExecutorError::Io {
+                path: capture_dir.to_owned(),
+                source,
+            })?
+            .path();
+        if path.extension().is_some_and(|extension| extension == "npz")
+            && let Some(order) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(step_order)
+            && order < current
+        {
+            earlier.push((order, path));
+        }
+    }
+    earlier.sort();
+    let mut key = vec![0; before * QSA_ROW];
+    let mut value = vec![0; before * QSA_ROW];
+    let mut compressed = vec![0; before / COMPRESS_RATIO * INDEX_DIM];
+    let mut ring = vec![0; RING * INDEX_DIM];
+    let mut kv_known = vec![false; before];
+    let mut block_known = vec![false; before / COMPRESS_RATIO];
+    let mut ring_position = [-1_i64; RING];
+    for (_, path) in earlier {
+        let file = NpzFile::read(&path)?;
+        let array = |name: &str| file.get(&format!("{layer}qsa_{name}"));
+        if array("main_query_start_loc")?.len() != 2 {
+            return Err(invalid(format!(
+                "{}: QSA history rebuild supports single-request captures",
+                path.display()
+            )));
+        }
+        let positions = text_positions(&file, layer)?;
+        let rows = |mapping: &str, rows: &str, width: usize| {
+            written_rows(&file, layer, mapping, rows, width, &positions)
+        };
+        let keys = rows("main_slot_mapping", "kv_written_key", QSA_ROW)?;
+        let values = rows("main_slot_mapping", "kv_written_value", QSA_ROW)?;
+        for ((position, key_row), (_, value_row)) in keys.into_iter().zip(values) {
+            if position < before {
+                key[position * QSA_ROW..(position + 1) * QSA_ROW].copy_from_slice(&key_row);
+                value[position * QSA_ROW..(position + 1) * QSA_ROW].copy_from_slice(&value_row);
+                kv_known[position] = true;
+            }
+        }
+        for (position, row) in rows("raw_slot_mapping", "raw_key_written", INDEX_DIM)? {
+            let slot = position % RING;
+            ring[slot * INDEX_DIM..(slot + 1) * INDEX_DIM].copy_from_slice(&row);
+            ring_position[slot] = position as i64;
+        }
+        for (position, row) in rows(
+            "compressed_slot_mapping",
+            "compressed_key_written",
+            INDEX_DIM,
+        )? {
+            let block = position / COMPRESS_RATIO;
+            if block < block_known.len() {
+                compressed[block * INDEX_DIM..(block + 1) * INDEX_DIM].copy_from_slice(&row);
+                block_known[block] = true;
+            }
+        }
+    }
+    let open = before - before % COMPRESS_RATIO..before;
+    if kv_known.iter().any(|known| !known)
+        || block_known.iter().any(|known| !known)
+        || open
+            .clone()
+            .any(|position| ring_position[position % RING] != position as i64)
+    {
+        return Err(invalid(format!(
+            "earlier capture steps do not cover the QSA history before {step}"
+        )));
+    }
+    Ok(QsaHistory {
+        key_bf16: key,
+        value_bf16: value,
+        ring_bf16: ring,
+        compressed_bf16: compressed,
+    })
+}
+
+/// `(position, BF16 row)` for each token whose `{layer}qsa_{mapping}` slot was written, in
+/// token order; `rows` holds only the written rows.
+fn written_rows(
+    file: &NpzFile,
+    layer: &str,
+    mapping: &str,
+    rows: &str,
+    width: usize,
+    positions: &[i64],
+) -> Result<Vec<(usize, Vec<u16>)>, ExecutorError> {
+    let mapping = file.get(&format!("{layer}qsa_{mapping}"))?.integers()?;
+    let rows = file.get(&format!("{layer}qsa_{rows}"))?.f32()?;
+    let tokens: Vec<_> = (0..mapping.len())
+        .filter(|&token| mapping[token] >= 0)
+        .collect();
+    if rows.len() != tokens.len() * width {
+        return Err(ExecutorError::Npz(
+            "written QSA rows do not match the slot mapping".to_owned(),
+        ));
+    }
+    Ok(tokens
+        .into_iter()
+        .zip(rows.chunks(width))
+        .map(|(token, row)| {
+            (
+                positions[token] as usize,
+                row.iter().copied().map(f32_to_bf16).collect(),
+            )
+        })
+        .collect())
+}
+
+/// QSA diagnostics of one request: gated attention, written K/V rows and the exact selection.
+fn compare_qsa(
+    executor: &Layer0Executor<'_>,
+    capture: &NpzFile,
+    layer: &str,
+    request: &CaptureRequest,
+    native: &NativeRequestOutput,
+    comparison: &mut CaptureComparison,
+) -> Result<(), ExecutorError> {
+    let array = |name: &str| capture.get(&format!("{layer}qsa_{name}"));
+    let gated = array("attn_output")?.f32()?;
+    let selected = array("selected")?.i32()?;
+    let mapping = array("main_slot_mapping")?.integers()?;
+    let keys = array("kv_written_key")?.f32()?;
+    let values = array("kv_written_value")?.f32()?;
+    let attention = executor.tolerance("qsa_attention").unwrap();
+    let layer_output = executor.tolerance("layer_output").unwrap();
+    let width = super::qsa::ATTENTION_WIDTH;
+    for (token, &flat) in request.token_indices.iter().enumerate() {
+        let snapshot = &native.snapshots[token];
+        for (index, &captured) in gated[flat * width..(flat + 1) * width].iter().enumerate() {
+            comparison.record(
+                "qsa_attention",
+                bf16_to_f32(snapshot.qsa_gated_bf16[index]),
+                None,
+                captured,
+                attention,
+            );
+        }
+        comparison.native_gates.selection_mismatches += usize::from(
+            selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE]
+                != snapshot.qsa_selection[..],
+        );
+        if mapping[flat] < 0 {
+            continue;
+        }
+        let row = mapping[..flat].iter().filter(|&&slot| slot >= 0).count();
+        for (name, captured, native) in [
+            ("kv_key", &keys, &snapshot.qsa_key_bf16),
+            ("kv_value", &values, &snapshot.qsa_value_bf16),
+        ] {
+            for (index, &value) in captured[row * QSA_ROW..(row + 1) * QSA_ROW]
+                .iter()
+                .enumerate()
+            {
+                comparison.record(name, bf16_to_f32(native[index]), None, value, layer_output);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn text_positions(capture: &NpzFile, layer: &str) -> Result<Vec<i64>, ExecutorError> {
     let positions = layer_array(capture, layer, "input_positions")?;
     let values = positions.i64()?;
@@ -726,6 +1003,7 @@ struct CaptureComparison {
     ple_lookup: Option<(usize, usize)>,
     /// Decoder layer whose envelope gates these outputs.
     layer: u32,
+    qsa: bool,
 }
 
 impl CaptureComparison {
@@ -788,6 +1066,7 @@ impl CaptureComparison {
     fn passed(&self) -> bool {
         self.native_gates.router_mismatches == 0
             && self.native_gates.position_mismatches == 0
+            && self.native_gates.selection_mismatches == 0
             && self.ple_lookup.is_none_or(|lookup| lookup == (0, 0))
             && self.native.iter().all(|(name, stats)| {
                 let (_, failed, p99) = self.gate(name, stats);
@@ -841,6 +1120,13 @@ impl CaptureComparison {
             self.reference_gates.router_tie_exceptions,
             self.reference_gates.router_near_tie_exceptions,
         );
+        if self.qsa {
+            println!(
+                "native qsa_selection mismatches={} {}",
+                self.native_gates.selection_mismatches,
+                verdict(self.native_gates.selection_mismatches == 0)
+            );
+        }
         if let Some((ids, embeddings)) = self.ple_lookup {
             println!(
                 "native ple_lookup ngram_id_mismatches={ids} embedding_mismatches={embeddings} {}",
@@ -869,25 +1155,23 @@ fn compare_request(
     let captured_weights = array("router_weights")?.f32()?;
     let captured_logits = array("router_logits")?.f32()?;
     let positions = text_positions(capture, layer)?;
-    let after_conv_array = array(&format!("{}_gdn_conv_after", request.group.prefix()))?;
-    let after_recurrent_array = array(&format!("{}_gdn_recurrent_after", request.group.prefix()))?;
-    let conv_slots = if request.group == Group::Spec {
-        after_conv_array.shape[1]
-    } else {
-        1
-    };
-    let recurrent_slots = if request.group == Group::Spec {
-        after_recurrent_array.shape[1]
-    } else {
-        1
-    };
-    let after_conv = after_conv_array.f32()?;
-    let after_recurrent = after_recurrent_array.f32()?;
     let layer_output = executor.tolerance("layer_output").unwrap();
     let hc_pending = executor.tolerance("hc_pending").unwrap();
-    let gdn_conv = executor.tolerance("gdn_conv").unwrap();
-    let gdn_recurrent = executor.tolerance("gdn_recurrent").unwrap();
     let tokens = request.token_indices.len();
+    let gdn_after = if comparison.qsa {
+        compare_qsa(executor, capture, layer, request, native, comparison)?;
+        None
+    } else {
+        let conv = array(&format!("{}_gdn_conv_after", request.group.prefix()))?;
+        let recurrent = array(&format!("{}_gdn_recurrent_after", request.group.prefix()))?;
+        let spec = request.group == Group::Spec;
+        Some((
+            if spec { conv.shape[1] } else { 1 },
+            if spec { recurrent.shape[1] } else { 1 },
+            conv.f32()?,
+            recurrent.f32()?,
+        ))
+    };
     let request_ids: Vec<i32> = request
         .token_indices
         .iter()
@@ -997,7 +1281,12 @@ fn compare_request(
         }
         let include_state =
             request.group == Group::Spec || token + 1 == request.token_indices.len();
-        if include_state {
+        if include_state
+            && let Some((conv_slots, recurrent_slots, after_conv, after_recurrent)) = &gdn_after
+        {
+            let (conv_slots, recurrent_slots) = (*conv_slots, *recurrent_slots);
+            let gdn_conv = executor.tolerance("gdn_conv").unwrap();
+            let gdn_recurrent = executor.tolerance("gdn_recurrent").unwrap();
             let reference_token = if request.group == Group::Spec {
                 token
             } else {

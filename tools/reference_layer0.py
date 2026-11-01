@@ -59,6 +59,7 @@ class RequestState:
     position: int
     pending_block: np.ndarray | None = None
     pending_injection: np.ndarray | None = None
+    qsa_cache: "QSACache | None" = None  # QSA layers only; conv_history/recurrent are None there
 
 
 @dataclass
@@ -94,9 +95,15 @@ class RequestOutput:
 
 @dataclass
 class LayerOutput(RequestOutput):
-    """One layer of a range step; PLE layers add the post-token short-convolution histories."""
+    """One layer of a range step; PLE layers add the post-token short-convolution histories.
+    QSA layers have no conv/recurrent states and add the gated attention [T, heads*D], the o_proj
+    output [T, H], the packed selection rows [T, width+1] and the cache after the step."""
 
     ple_conv_states: np.ndarray | None = None
+    attn_gated: np.ndarray | None = None
+    attn_output: np.ndarray | None = None
+    selected: np.ndarray | None = None
+    qsa_cache: "QSACache | None" = None
 
 
 @dataclass(frozen=True)
@@ -472,10 +479,18 @@ class DecoderLayer:
     def from_checkpoint(cls, root: str | Path, index: int) -> "DecoderLayer":
         with (Path(root) / "config.json").open() as f:
             text = json.load(f)["text_config"]
-        if text["layer_types"][index] != "linear_attention":
-            raise ValueError(f"layer {index} is not a GDN layer")
         ple = PLEReference.from_checkpoint(root, index) if index + 1 in text["ple_layer_ids"] else None
+        if text["layer_types"][index] == "full_attention" and ple is None:
+            from reference_qsa import QSALayerReference  # imports this module
+
+            return cls(index, QSALayerReference.from_checkpoint(root, index))
+        if text["layer_types"][index] != "linear_attention":
+            raise ValueError(f"layer {index} is neither a GDN layer nor a QSA layer without PLE")
         return cls(index, Layer0Reference.from_checkpoint(root, index), ple)
+
+    @property
+    def is_qsa(self) -> bool:
+        return hasattr(self.layer, "qsa")
 
 
 class Layer0Reference:
@@ -697,6 +712,26 @@ def _run_layer(
     layer = decoder.layer
     c = layer.config
     streams = np.asarray(streams, dtype=np.float32).reshape(-1, c.hc_count, c.hidden_size)
+    if decoder.is_qsa:
+        # Token t sits at position state.position + 1 + t; the step writes its own cache rows.
+        positions = np.arange(state.position + 1, state.position + 1 + len(streams), dtype=np.int64)
+        cache = state.qsa_cache.copy()
+        step = layer.run_step(streams, positions, cache, *(pending or (None, None)))
+        return LayerOutput(
+            streams=step.streams,
+            pending_block=step.pending_block,
+            pending_injection=step.pending_injection,
+            conv_states=None,
+            recurrent_states=None,
+            positions=positions,
+            router_indices=step.router_indices,
+            router_weights=step.router_weights,
+            router_logits=step.router_logits,
+            attn_gated=np.stack([token.attn_output.reshape(-1) for token in step.attention]),
+            attn_output=np.stack([token.output for token in step.attention]),
+            selected=np.stack([token.selected for token in step.attention]),
+            qsa_cache=cache,
+        )
     combined = np.stack([
         layer._combine(token, *((pending[0][index], pending[1][index]) if pending else (None, None)))
         for index, token in enumerate(streams)
@@ -772,7 +807,10 @@ def commit_range_state(
     context = np.concatenate([state.ngram_context, np.asarray(tokens[: accepted_speculative + 1], np.int64)])
     return RangeRequestState(
         layers=[
-            RequestState(
+            # QSA rollback needs no state: rows of rejected tokens are rewritten when their positions recur.
+            RequestState(None, None, int(output.positions[accepted_speculative]), qsa_cache=output.qsa_cache)
+            if output.qsa_cache is not None
+            else RequestState(
                 output.conv_states[accepted_speculative].copy(),
                 output.recurrent_states[accepted_speculative].copy(),
                 int(output.positions[accepted_speculative]),
@@ -833,17 +871,25 @@ def main() -> None:
     token_lists = [token_ids(token_count) for _ in range(args.batch)]
     contexts = [token_ids(text["ngram_size"] - 1) for _ in range(args.batch)]
 
-    def zero_state() -> RequestState:
+    # A range with a QSA layer models a fresh request: nothing committed (position -1), empty caches.
+    has_qsa = any(decoder.is_qsa for decoder in layers)
+    start_position = -1 if has_qsa else 0
+
+    def zero_state(decoder: DecoderLayer) -> RequestState:
+        if decoder.is_qsa:
+            from reference_qsa import QSACache
+
+            return RequestState(None, None, start_position, qsa_cache=QSACache(decoder.layer.qsa.config))
         return RequestState(
             conv_history=np.zeros((config.conv_dim, config.conv_kernel_size - 1), dtype=np.float32),
             recurrent=np.zeros((config.num_value_heads, config.value_head_dim, config.key_head_dim), dtype=np.float32),
-            position=0,
+            position=start_position,
         )
 
     ple = next((decoder.ple for decoder in layers if decoder.ple is not None), None)
     states = [
         RangeRequestState(
-            [zero_state() for _ in layers],
+            [zero_state(decoder) for decoder in layers],
             context,
             None if ple is None else np.zeros((ple.config.width, ple.config.state_len), dtype=np.float32),
         )
@@ -861,11 +907,13 @@ def main() -> None:
             for target in (arrays, input_arrays):
                 target[f"request_{request}_token_ids"] = token_lists[request]
                 target[f"request_{request}_ngram_context"] = contexts[request]
+                if has_qsa:
+                    target[f"request_{request}_position"] = np.array([start_position], dtype=np.int64)
     for index, layer_outputs in zip(layer_indices, outputs, strict=True):
         for request, output in enumerate(layer_outputs):
             prefix = f"request_{request}_" if single else f"request_{request}_layer_{index}_"
             for name, value in vars(output).items():
-                if value is not None:
+                if isinstance(value, np.ndarray):
                     arrays[prefix + name] = value
     input_output = args.input_output or args.output.with_name(args.output.stem + ".inputs.npz")
     args.output.parent.mkdir(parents=True, exist_ok=True)

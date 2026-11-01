@@ -1,4 +1,5 @@
 import hashlib
+import json
 import importlib.util
 import tempfile
 import unittest
@@ -104,6 +105,30 @@ class KernelManifestTest(unittest.TestCase):
         names = {kernel["name"] for kernel in self.manifest["kernels"]}
         for step, kernel in REFERENCE_STEPS.items():
             self.assertIn(kernel, names, step)
+
+
+@unittest.skipUnless(HAS_TRITON, "Triton is not installed")
+class QsaKernelManifestTest(unittest.TestCase):
+    def test_qsa_set_builds_the_executor_abi(self):
+        from tools.build_kernels import build
+
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = build(Path(directory), "qsa")
+            self.assertEqual(
+                [kernel["name"] for kernel in manifest["kernels"]],
+                [
+                    "qsa_qk_norm_rope_cache", "qsa_index_prep", "qsa_index_scores", "qsa_select",
+                    "qsa_attention", "qsa_attention_split", "qsa_attention_merge",
+                ],
+            )
+            for kernel in manifest["kernels"]:
+                self.assertEqual([hidden["bytes"] for hidden in kernel["hidden_arguments"]], [0, 0])
+                self.assertLessEqual(kernel["shared_memory_bytes"], 48 * 1024)
+                cubin = (Path(directory) / kernel["cubin"]).read_bytes()
+                self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+            committed = json.loads((Path(__file__).resolve().parents[1] / "docs/kernels-qsa.manifest.json").read_text())
+            strip = lambda m: [{k: v for k, v in kernel.items() if k != "sha256"} for kernel in m["kernels"]]  # noqa: E731
+            self.assertEqual(strip(committed), strip(manifest))
 
 
 if __name__ == "__main__":
