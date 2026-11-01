@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU64;
 
-pub const FORMAT_VERSION: &str = "sm80-exec/v1";
+pub const FORMAT_VERSION: &str = "sm80-exec/v2";
 pub const TENSOR_ALIGNMENT: u64 = 256;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -87,9 +87,9 @@ pub enum Layout {
     HeadValueKey,
     HcDownInjectV1,
     GdnConvV1,
-    MarlinNvfp4V1,
-    MarlinNvfp4ScaleV1,
-    PerExpertScaleV1,
+    ModeloptNvfp4WeightV1,
+    ModeloptNvfp4BlockScaleV1,
+    ModeloptNvfp4GlobalScaleV1,
     W8a16Sm80V1,
     W8a16Sm80ScaleV1,
 }
@@ -102,9 +102,9 @@ impl Layout {
             "head-value-key" => Ok(Self::HeadValueKey),
             "hc-down-inject-v1" => Ok(Self::HcDownInjectV1),
             "gdn-conv-v1" => Ok(Self::GdnConvV1),
-            "marlin-nvfp4-v1" => Ok(Self::MarlinNvfp4V1),
-            "marlin-nvfp4-scale-v1" => Ok(Self::MarlinNvfp4ScaleV1),
-            "per-expert-scale-v1" => Ok(Self::PerExpertScaleV1),
+            "modelopt-nvfp4-weight-v1" => Ok(Self::ModeloptNvfp4WeightV1),
+            "modelopt-nvfp4-block-scale-v1" => Ok(Self::ModeloptNvfp4BlockScaleV1),
+            "modelopt-nvfp4-global-scale-v1" => Ok(Self::ModeloptNvfp4GlobalScaleV1),
             "w8a16-sm80-v1" => Ok(Self::W8a16Sm80V1),
             "w8a16-sm80-scale-v1" => Ok(Self::W8a16Sm80ScaleV1),
             _ => Err(PackageError::UnknownLayout(value.to_owned())),
@@ -113,8 +113,9 @@ impl Layout {
 
     fn accepts(self, dtype: DType) -> bool {
         match self {
-            Self::MarlinNvfp4V1 => dtype == DType::I32,
-            Self::MarlinNvfp4ScaleV1 | Self::PerExpertScaleV1 => dtype == DType::Bf16,
+            Self::ModeloptNvfp4WeightV1 => dtype == DType::U8,
+            Self::ModeloptNvfp4BlockScaleV1 => dtype == DType::Fp8E4m3,
+            Self::ModeloptNvfp4GlobalScaleV1 => dtype == DType::F32,
             Self::W8a16Sm80V1 => dtype == DType::I8,
             Self::W8a16Sm80ScaleV1 => dtype == DType::F32,
             _ => true,
@@ -146,7 +147,7 @@ pub struct ModelFingerprint {
     pub model_id: String,
     pub config_sha256: Sha256,
     pub checkpoint_shards: Vec<CheckpointShard>,
-    pub tokenizer_revision: String,
+    pub tokenizer_revision: Option<String>,
     pub tokenizer_files: Vec<TokenizerFile>,
 }
 
@@ -224,6 +225,13 @@ impl TensorDescriptor {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct TensorProvenance {
+    pub tensor: String,
+    pub transform: String,
+    pub sources: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
     pub model: ModelFingerprint,
     pub kernels: Vec<KernelRevision>,
@@ -234,6 +242,7 @@ pub struct Manifest {
     pub states: Vec<StateBuffer>,
     pub tolerances: Vec<(String, Tolerance)>,
     pub tensors: Vec<TensorDescriptor>,
+    pub provenance: Vec<TensorProvenance>,
     pub declared_tensor_count: u64,
 }
 
@@ -280,6 +289,7 @@ impl<'a> ExecutionPackage<'a> {
         let mut states = Vec::new();
         let mut tolerances = Vec::new();
         let mut tensors = Vec::new();
+        let mut provenance = Vec::new();
         let mut declared_tensor_count = None;
         let mut alignment = None;
         let mut singletons = HashSet::new();
@@ -358,7 +368,7 @@ impl<'a> ExecutionPackage<'a> {
                     let layer_index = parse_number(fields[2], line_number)?;
                     if layer_index != 0 {
                         return Err(PackageError::InvalidExecutionShape(
-                            "v1 supports only layer 0".to_owned(),
+                            "v2 supports only layer 0".to_owned(),
                         ));
                     }
                     let batch = BatchBounds::new(
@@ -427,6 +437,21 @@ impl<'a> ExecutionPackage<'a> {
                         sha256: Sha256::parse(fields[7], line_number)?,
                     });
                 }
+                "provenance" => {
+                    expect_fields(&fields, 4, line_number)?;
+                    let sources: Vec<String> = fields[3].split(',').map(str::to_owned).collect();
+                    if sources.iter().any(|source| source.is_empty()) {
+                        return Err(PackageError::MalformedLine {
+                            line: line_number,
+                            reason: "provenance sources must be nonempty",
+                        });
+                    }
+                    provenance.push(TensorProvenance {
+                        tensor: fields[1].to_owned(),
+                        transform: fields[2].to_owned(),
+                        sources,
+                    });
+                }
                 _ => return Err(PackageError::UnknownRecord(kind.to_owned())),
             }
         }
@@ -435,8 +460,7 @@ impl<'a> ExecutionPackage<'a> {
             model_id: model_id.ok_or(PackageError::MissingRecord("model"))?,
             config_sha256: config_sha256.ok_or(PackageError::MissingRecord("config_sha256"))?,
             checkpoint_shards,
-            tokenizer_revision: tokenizer_revision
-                .ok_or(PackageError::MissingRecord("tokenizer"))?,
+            tokenizer_revision,
             tokenizer_files,
         };
         let (exporter_name, exporter_revision) =
@@ -451,6 +475,7 @@ impl<'a> ExecutionPackage<'a> {
             states,
             tolerances,
             tensors,
+            provenance,
             declared_tensor_count: declared_tensor_count
                 .ok_or(PackageError::MissingRecord("tensor_count"))?,
         };
@@ -477,9 +502,6 @@ impl<'a> ExecutionPackage<'a> {
         }
         if self.manifest.model.checkpoint_shards.is_empty() {
             return Err(PackageError::MissingRecord("checkpoint"));
-        }
-        if self.manifest.model.tokenizer_files.is_empty() {
-            return Err(PackageError::MissingRecord("tokenizer_file"));
         }
         if self.manifest.kernels.is_empty() {
             return Err(PackageError::MissingRecord("kernel"));
@@ -525,6 +547,35 @@ impl<'a> ExecutionPackage<'a> {
                 .map(|tensor| tensor.name.as_str()),
             "tensor",
         )?;
+        ensure_unique(
+            self.manifest
+                .provenance
+                .iter()
+                .map(|provenance| provenance.tensor.as_str()),
+            "provenance",
+        )?;
+        for provenance in &self.manifest.provenance {
+            if !self
+                .manifest
+                .tensors
+                .iter()
+                .any(|tensor| tensor.name == provenance.tensor)
+            {
+                return Err(PackageError::UnknownProvenanceTensor(
+                    provenance.tensor.clone(),
+                ));
+            }
+        }
+        for tensor in &self.manifest.tensors {
+            if !self
+                .manifest
+                .provenance
+                .iter()
+                .any(|provenance| provenance.tensor == tensor.name)
+            {
+                return Err(PackageError::MissingProvenance(tensor.name.clone()));
+            }
+        }
 
         for state in [
             "gdn_conv",
@@ -720,6 +771,8 @@ pub enum PackageError {
     InvalidTolerance(String),
     MissingState(String),
     MissingTolerance(String),
+    MissingProvenance(String),
+    UnknownProvenanceTensor(String),
     MissingTensors {
         declared: u64,
         actual: u64,
@@ -776,6 +829,12 @@ impl fmt::Display for PackageError {
             Self::InvalidTolerance(name) => write!(formatter, "invalid tolerance: {name}"),
             Self::MissingState(name) => write!(formatter, "missing state buffer: {name}"),
             Self::MissingTolerance(name) => write!(formatter, "missing tolerance: {name}"),
+            Self::MissingProvenance(tensor) => {
+                write!(formatter, "missing provenance for tensor: {tensor}")
+            }
+            Self::UnknownProvenanceTensor(tensor) => {
+                write!(formatter, "provenance references unknown tensor: {tensor}")
+            }
             Self::MissingTensors { declared, actual } => write!(
                 formatter,
                 "tensor count mismatch: declared {declared}, found {actual}"
