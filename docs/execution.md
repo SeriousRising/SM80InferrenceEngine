@@ -39,3 +39,14 @@ systemctl --user stop rw-sm80-qwen-window          # releases the lock, stops sm
 systemd-run --user --unit=rw-sm80-qwen-window2 ... flock ~/.local/state/ds41-vm131.lock sleep <until end>
 systemctl --user stop rw-sm80-swap
 ```
+
+## Unit H CUDA driver smoke (prepared, not run)
+
+During a separate approved GPU window, after the operator confirms an idle SM80 device, run the ignored integration test from this checkout:
+
+```sh
+cd runtime
+cargo test --test cuda_smoke -- --ignored --nocapture
+```
+
+The test uses device ordinal 0 (respecting `CUDA_VISIBLE_DEVICES`), requires compute capability 8.0, loads the embedded vector-add PTX through `libcuda.so.1`, checks all 256 output elements, and prints CUDA-event elapsed time. It needs the NVIDIA driver but no CUDA toolkit. A PTX JIT/module-load failure, wrong output, invalid timing, or non-SM80 device is a failed gate; do not change drivers or services to make it pass.
