@@ -83,6 +83,7 @@ from .layer0_capture import (
     capture_attention_output,
     capture_layer_finish,
     capture_layer_start,
+    capture_step_end,
     capture_ple,
     capture_qsa,
     capture_router,
@@ -311,6 +312,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             prev_injection,
             positions,
             query_start_loc,
+            input_ids,
         )
         if prev_block_output is None:
             assert prev_injection is None
@@ -606,7 +608,9 @@ class Qwen4ExpModel(nn.Module):
                 hidden_states = last_layer.mlp_hyper_connection.combine(
                     hidden_states, block_output, injection
                 )
+            capture_step_end(self.config, hidden_states)
             return IntermediateTensors({"hidden_states": hidden_states})
+        capture_step_end(self.config)
 
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.

@@ -34,6 +34,7 @@ type MemoryAllocate = unsafe extern "C" fn(*mut DevicePointer, usize) -> DriverR
 type MemoryFree = unsafe extern "C" fn(DevicePointer) -> DriverResult;
 type MemoryAllocateHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> DriverResult;
 type MemoryFreeHost = unsafe extern "C" fn(*mut c_void) -> DriverResult;
+type MemoryGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> DriverResult;
 type CopyHostToDevice =
     unsafe extern "C" fn(DevicePointer, *const c_void, usize, StreamHandle) -> DriverResult;
 type CopyDeviceToHost =
@@ -100,6 +101,7 @@ pub(crate) struct DriverApi {
     memory_free: MemoryFree,
     memory_allocate_host: MemoryAllocateHost,
     memory_free_host: MemoryFreeHost,
+    memory_get_info: MemoryGetInfo,
     copy_host_to_device: CopyHostToDevice,
     copy_device_to_host: CopyDeviceToHost,
     copy_device_to_device: CopyDeviceToDevice,
@@ -148,6 +150,7 @@ impl Driver {
             memory_free: MemoryFree = "cuMemFree" / "cuMemFree_v2",
             memory_allocate_host: MemoryAllocateHost = "cuMemAllocHost" / "cuMemAllocHost_v2",
             memory_free_host: MemoryFreeHost = "cuMemFreeHost" / "cuMemFreeHost",
+            memory_get_info: MemoryGetInfo = "cuMemGetInfo" / "cuMemGetInfo_v2",
             copy_host_to_device: CopyHostToDevice = "cuMemcpyHtoDAsync" / "cuMemcpyHtoDAsync_v2",
             copy_device_to_host: CopyDeviceToHost = "cuMemcpyDtoHAsync" / "cuMemcpyDtoHAsync_v2",
             copy_device_to_device: CopyDeviceToDevice = "cuMemcpyDtoDAsync" / "cuMemcpyDtoDAsync_v2",
@@ -337,6 +340,17 @@ impl Driver {
             unsafe { (self.api.memory_free_host)(pointer) },
             "cuMemFreeHost",
         )
+    }
+
+    /// (free, total) bytes of the current context's device.
+    pub(crate) fn memory_get_info(&self) -> Result<(usize, usize)> {
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: both are valid output pointers; a context is current on this thread.
+        self.check(
+            unsafe { (self.api.memory_get_info)(&mut free, &mut total) },
+            "cuMemGetInfo",
+        )?;
+        Ok((free, total))
     }
 
     pub(crate) fn copy_host_to_device(
@@ -577,6 +591,7 @@ pub(crate) mod mock {
         MemoryFree,
         MemoryAllocateHost,
         MemoryFreeHost,
+        MemoryGetInfo,
         CopyHostToDevice,
         CopyDeviceToHost,
         CopyDeviceToDevice,
@@ -609,6 +624,9 @@ pub(crate) mod mock {
         functions: HashMap<usize, String>,
         launches: Vec<LaunchRecord>,
         device_copies: Vec<DeviceCopy>,
+        allocated_bytes: usize,
+        /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
+        memory_info: Option<(usize, usize)>,
     }
 
     thread_local! {
@@ -633,6 +651,15 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_launches() {
         STATE.with(|state| state.borrow_mut().launches.clear());
+    }
+
+    /// Bytes requested from cuMemAlloc since the last reset (frees are not subtracted).
+    pub(crate) fn allocated_bytes() -> usize {
+        STATE.with(|state| state.borrow().allocated_bytes)
+    }
+
+    pub(crate) fn set_memory_info(free: usize, total: usize) {
+        STATE.with(|state| state.borrow_mut().memory_info = Some((free, total)));
     }
 
     pub(crate) fn device_copies() -> Vec<DeviceCopy> {
@@ -774,9 +801,13 @@ pub(crate) mod mock {
         record(Operation::EventDestroy)
     }
 
-    unsafe extern "C" fn memory_allocate(pointer: *mut DevicePointer, _: usize) -> DriverResult {
+    unsafe extern "C" fn memory_allocate(
+        pointer: *mut DevicePointer,
+        bytes: usize,
+    ) -> DriverResult {
         let result = record(Operation::MemoryAllocate);
         if result == 0 {
+            STATE.with(|state| state.borrow_mut().allocated_bytes += bytes);
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *pointer = handle() as DevicePointer };
         }
@@ -806,6 +837,21 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn memory_free_host(_: *mut c_void) -> DriverResult {
         record(Operation::MemoryFreeHost)
+    }
+
+    unsafe extern "C" fn memory_get_info(free: *mut usize, total: *mut usize) -> DriverResult {
+        let result = record(Operation::MemoryGetInfo);
+        if result == 0 {
+            let (bytes_free, bytes_total) = STATE
+                .with(|state| state.borrow().memory_info)
+                .unwrap_or((64 << 30, 64 << 30));
+            // SAFETY: mock receives the same valid output pointers as the real driver.
+            unsafe {
+                *free = bytes_free;
+                *total = bytes_total;
+            }
+        }
+        result
     }
 
     unsafe extern "C" fn copy_host_to_device(
@@ -966,6 +1012,7 @@ pub(crate) mod mock {
             memory_free,
             memory_allocate_host,
             memory_free_host,
+            memory_get_info,
             copy_host_to_device,
             copy_device_to_host,
             copy_device_to_device,

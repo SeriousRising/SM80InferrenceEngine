@@ -270,6 +270,11 @@ impl Context {
         })
     }
 
+    /// (free, total) device memory in bytes, as cuMemGetInfo reports it for this context.
+    pub fn memory_info(&self) -> Result<(usize, usize)> {
+        self.inner.driver.memory_get_info()
+    }
+
     pub fn load_module(&self, image: &[u8]) -> Result<Module<'_>> {
         if image.is_empty() {
             return Err(CudaError::InvalidLength {

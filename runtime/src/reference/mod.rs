@@ -1293,7 +1293,7 @@ fn read_f32(bytes: &[u8], index: usize) -> f32 {
     f32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
 }
 
-fn combine(
+pub(crate) fn combine(
     streams: &[f32],
     block: Option<&[f32]>,
     injection: Option<&[f32]>,

@@ -158,7 +158,7 @@ def qsa_metadata():
               token_to_req=T([0, 0]))
 
 
-def load_capture(directory, layers):
+def load_capture(directory, layers, full=None):
     vllm = types.ModuleType("vllm")
     forward_context = types.ModuleType("vllm.forward_context")
     mamba_utils = types.ModuleType("vllm.model_executor.layers.mamba.mamba_utils")
@@ -185,6 +185,8 @@ def load_capture(directory, layers):
     }
     env = {"SM80_CAPTURE_DIR": str(directory), "SM80_CAPTURE_LAYERS": str(layers),
            "SM80_CAPTURE_STEPS": "1"}
+    if full is not None:
+        env["SM80_CAPTURE_FULL_LAYERS"] = full
     stack = contextlib.ExitStack()
     stack.enter_context(mock.patch.dict(sys.modules, modules))
     stack.enter_context(mock.patch.dict(os.environ, env))
@@ -213,7 +215,7 @@ class FakeLayer:
         positions = T(np.arange(TOKENS, dtype=np.int64))
         qsl = T(np.array([0, TOKENS], np.int32))
         c.capture_layer_start(self, streams, pending, None if pending is None else T(np.ones((TOKENS, HC))),
-                              positions, qsl)
+                              positions, qsl, T(np.array([5, 6], np.int64)))
         if self.ple is not None:
             with c.capture_ple(self, streams, T([5, 6]), qsl, T([[1, 2]])) if c.capture_active() else contextlib.nullcontext():
                 streams = self.ple.forward(streams, T([5, 6]), qsl, T([[1, 2]]))
@@ -241,13 +243,15 @@ def run_model(capture):
     pending = None
     for layer in layers:
         streams, pending = layer.forward(streams, pending)
+    # model.forward on a non-last PP rank: materialize, then the step is written.
+    capture.capture_step_end(layers[0].config, T(streams.a * 10))
 
 
 class CaptureLayersTest(unittest.TestCase):
-    def capture(self, layers):
+    def capture(self, layers, full=None):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (directory / "ARM").touch()
-        capture, stack = load_capture(directory, layers)
+        capture, stack = load_capture(directory, layers, full)
         with stack:
             run_model(capture)
             self.assertFalse(capture.capture_active())
@@ -316,6 +320,41 @@ class CaptureLayersTest(unittest.TestCase):
             self.assertEqual(inspect_capture.main([str(directory)]), 0)
         self.assertIn("layers [0, 1, 2, 3]", stdout.getvalue())
         self.assertIn("== decode_000000 layer 3 (full_attention)", stdout.getvalue())
+
+    def test_layer_lists_and_light_layers_keep_only_boundary_arrays(self):
+        arrays, sidecar, directory = self.capture("0-1,3-4", full="3")
+        self.assertEqual(sorted(sidecar["layers"]), ["0", "1", "3", "4"])
+        self.assertEqual(sidecar["light_layers"], [1, 4])
+        np.testing.assert_array_equal(arrays["input_ids"], [5, 6])
+        self.assertEqual(arrays["rank_output"].shape, (TOKENS, HC, HIDDEN))
+        boundary = ("input_streams", "input_pending_block", "input_pending_injection", "output_streams",
+                    "output_pending_block", "output_pending_injection", "router_logits", "router_indices",
+                    "router_weights", "attn_output", "input_positions")
+        for layer in (1, 4):
+            names = {name[len(f"layer{layer:02d}_"):] for name in arrays if name.startswith(f"layer{layer:02d}_")}
+            self.assertEqual(names, set(boundary), layer)
+            # A skipped layer (2) must not overwrite the light layer's arrays.
+            np.testing.assert_array_equal(arrays[f"layer{layer:02d}_output_pending_block"], float(layer))
+        self.assertFalse([name for name in arrays if name.startswith("layer02_")])
+        self.assertIn("layer03_qsa_selected", arrays)
+        self.assertIn("spec_gdn_recurrent_after", arrays)  # layer 0 is always full
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(inspect_capture.main([str(directory)]), 0)
+        self.assertIn("layers [0, 1, 3, 4]", stdout.getvalue())
+
+    def test_layer_list_grammar(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        capture, stack = load_capture(directory, "0-23")
+        with stack:
+            self.assertEqual(capture.parse_layers("4"), {0, 1, 2, 3})
+            self.assertEqual(capture.parse_layers("0-23"), set(range(24)))
+            self.assertEqual(capture.parse_layers("0-3, 7,20-23"), {0, 1, 2, 3, 7, 20, 21, 22, 23})
+            self.assertEqual(capture.parse_layers("5-5"), {5})
+            self.assertEqual(capture.parse_layers("3", count=False), {3})
+            for bad in ("3-1", "x", "1-"):
+                with self.assertRaises(ValueError):
+                    capture.parse_layers(bad)
+            self.assertEqual(capture._FULL_LAYERS, set(range(24)))
 
     def test_inspect_reports_missing_layer(self):
         _, _, directory = self.capture(4)

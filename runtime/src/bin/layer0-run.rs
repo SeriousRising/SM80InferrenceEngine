@@ -8,15 +8,29 @@ use sm80_runtime::executor::capture::run_capture_comparison_with_bench;
 use sm80_runtime::executor::e1::{
     BenchmarkReport, PhaseTiming, TimingSummary, run_e1_comparison_with_bench,
 };
+use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
     ExecutorOptions, GemmBackend, Layer0Executor, StepTiming, W8A16_TUNE_M, compare::verdict,
     open_host_tensors,
 };
 
 enum Mode {
-    E1 { input: PathBuf, expected: PathBuf },
-    Capture { directory: PathBuf, step: String },
-    Tune { output: PathBuf },
+    E1 {
+        input: PathBuf,
+        expected: PathBuf,
+    },
+    Capture {
+        directory: PathBuf,
+        step: String,
+    },
+    /// `envelope` None: `--replay none`, statistics only (every gate fails).
+    Replay {
+        directory: PathBuf,
+        envelope: Option<PathBuf>,
+    },
+    Tune {
+        output: PathBuf,
+    },
 }
 
 struct Arguments {
@@ -36,6 +50,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut expected = None;
     let mut capture = None;
     let mut step = None;
+    let mut replay = None;
     let mut device = 0;
     let mut bench = 0;
     let mut timing_json = None;
@@ -47,7 +62,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -61,6 +76,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--expected" => expected = Some(PathBuf::from(value)),
             "--capture" => capture = Some(PathBuf::from(value)),
             "--step" => step = Some(value),
+            "--replay" => replay = Some((value != "none").then(|| PathBuf::from(value))),
             "--device" => {
                 device = value
                     .parse()
@@ -94,13 +110,17 @@ fn arguments() -> Result<Option<Arguments>, String> {
         "cublas" => GemmBackend::Cublas { library: cublaslt },
         _ => return Err("--gemm must be triton or cublas".to_owned()),
     };
-    let mode = match (input, expected, capture, step, tune) {
-        (Some(input), Some(expected), None, None, None) => Mode::E1 { input, expected },
-        (None, None, Some(directory), Some(step), None) => Mode::Capture { directory, step },
-        (None, None, None, None, Some(output)) => Mode::Tune { output },
+    let mode = match (input, expected, capture, step, replay, tune) {
+        (Some(input), Some(expected), None, None, None, None) => Mode::E1 { input, expected },
+        (None, None, Some(directory), Some(step), None, None) => Mode::Capture { directory, step },
+        (None, None, Some(directory), None, Some(envelope), None) => Mode::Replay {
+            directory,
+            envelope,
+        },
+        (None, None, None, None, None, Some(output)) => Mode::Tune { output },
         _ => {
             return Err(
-                "use exactly one of --input with --expected, --capture with --step, or --tune"
+                "use exactly one of --input with --expected, --capture with --step or --replay, or --tune"
                     .to_owned(),
             );
         }
@@ -324,12 +344,40 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             finish(report.passed, &[]);
         }
+        Mode::Replay {
+            directory,
+            envelope,
+        } => {
+            let envelope = envelope
+                .map(|path| ReplayEnvelope::read(&path))
+                .transpose()?;
+            let report = run_capture_replay(
+                &context,
+                arguments.package,
+                arguments.kernels,
+                &directory,
+                &ReplayOptions {
+                    envelope: envelope.as_ref(),
+                    benchmark_steps: arguments.bench,
+                },
+                &arguments.options,
+            )?;
+            print_timing(&report.timing, report.benchmark.as_ref());
+            if let Some(path) = arguments.timing_json {
+                let mut value = timing_json(&report.timing, report.benchmark.as_ref());
+                value["replay"] = json!(directory);
+                let mut bytes = serde_json::to_vec_pretty(&value)?;
+                bytes.push(b'\n');
+                std::fs::write(path, bytes)?;
+            }
+            finish(report.passed, &[]);
+        }
         Mode::Tune { output } => {
-            let bytes = std::fs::read(&arguments.package)?;
-            let (options, _) = open_host_tensors(&bytes, &arguments.options)?;
+            let mapped = sm80_runtime::host_tensors::MappedFile::open(&arguments.package)?;
+            let (options, _) = open_host_tensors(mapped.bytes(), &arguments.options)?;
             let (executor, _) = Layer0Executor::load_with_options(
                 &context,
-                ExecutionPackage::parse(&bytes)?,
+                ExecutionPackage::parse(mapped.bytes())?,
                 &arguments.kernels,
                 &options,
             )?;

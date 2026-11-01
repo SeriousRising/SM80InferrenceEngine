@@ -1,0 +1,19 @@
+{
+  "name": "capture-layer0",
+  "description": "Retained model with MTP4 and eager execution; captures PP rank 0 for the native 0-23 replay gate: layers 0-23 with full state on 0-3 (GDN, PLE at layer 1, QSA layer 3, so the Unit Q/T step-mode tools still work) and boundary arrays only on 4-23, plus input_ids and the rank output. Container name is shared with capture-layer0 so tools/capture_layer0.sh drives either variant.",
+  "args": {
+    "--enforce-eager": true,
+    "--speculative-config": "{\"method\":\"mtp\",\"num_speculative_tokens\":4}"
+  },
+  "overlays": {
+    "patches/vllm/capture/models/qwen4_exp/nvidia/layer0_capture.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/layer0_capture.py",
+    "patches/vllm/capture/models/qwen4_exp/nvidia/model.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/model.py",
+    "patches/vllm/capture/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py": "/build/vllm/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"
+  },
+  "env": {
+    "SM80_CAPTURE_DIR": "/root/.cache/capture",
+    "SM80_CAPTURE_STEPS": "8",
+    "SM80_CAPTURE_LAYERS": "0-23",
+    "SM80_CAPTURE_FULL_LAYERS": "0-3"
+  }
+}

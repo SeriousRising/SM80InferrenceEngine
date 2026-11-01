@@ -838,12 +838,39 @@ impl<'a> ExecutionPackage<'a> {
                 });
             }
         }
-        for tensor in &self.manifest.tensors {
-            let start = tensor.offset as usize;
-            let end = start + tensor.byte_length as usize;
-            if sha256(&self.bytes[start..end]) != tensor.sha256 {
-                return Err(PackageError::HashMismatch(tensor.name.clone()));
-            }
+        // Hash in parallel: a 24-layer package is ~36 GiB (about 2 minutes on one core).
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let tensors = &self.manifest.tensors;
+        let workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(tensors.len().max(1));
+        let bytes = self.bytes;
+        let mismatch = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut first = None;
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(tensor) = tensors.get(index) else {
+                                return first;
+                            };
+                            let start = tensor.offset as usize;
+                            let end = start + tensor.byte_length as usize;
+                            if first.is_none() && sha256(&bytes[start..end]) != tensor.sha256 {
+                                first = Some(index);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().expect("hash worker panicked"))
+                .min()
+        });
+        if let Some(index) = mismatch {
+            return Err(PackageError::HashMismatch(tensors[index].name.clone()));
         }
         Ok(ValidatedPackage {
             manifest: self.manifest,

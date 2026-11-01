@@ -3,7 +3,9 @@
 
 The PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard tensor becomes a
 `host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
-maps those files read-only and checks every hash before use.
+maps those files read-only and checks every hash before use. `--embedding` (ranges starting at
+layer 0, PP rank 0) adds the BF16 token embedding the same way, as host tensor
+`embed_tokens.weight`.
 """
 
 import argparse
@@ -752,7 +754,8 @@ def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
             f"file_bytes {file_bytes}",
         )
     )
-    states = (STATES if gdn else ()) + (QSA_STATES if qsa else ()) + (PLE_STATES if host else ())
+    ple = any(layer + 1 in text.get("ple_layer_ids", []) for layer in layers)
+    states = (STATES if gdn else ()) + (QSA_STATES if qsa else ()) + (PLE_STATES if ple else ())
     tolerances = (TOLERANCES if gdn else ()) + (QSA_TOLERANCES if qsa else ())
     # Dict keys dedupe the records both layer kinds share (hc_streams, position, layer_output, ...).
     for name, dtype, shape, layout in {state[0]: state for state in states}.values():
@@ -794,12 +797,15 @@ def build_manifest(checkpoint, tensors, host, layers, project_root):
     raise ExportError("manifest offsets did not converge")
 
 
-def export_package(layers, checkpoint_dir, output_file):
-    """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix."""
+def export_package(layers, checkpoint_dir, output_file, embedding=False):
+    """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix.
+    `embedding` adds the token embedding as a host tensor (ranges that start at layer 0)."""
     first, last = (layers, layers) if isinstance(layers, int) else layers
     layers = list(range(first, last + 1))
     if not layers or first < 0:
         raise ExportError("layer range must be nonempty and ascending")
+    if embedding and first != 0:
+        raise ExportError("the token embedding belongs to a range that starts at layer 0")
     output = Path(output_file)
     checkpoint = Checkpoint(checkpoint_dir)
     try:
@@ -821,6 +827,14 @@ def export_package(layers, checkpoint_dir, output_file):
                 ple_tensors, ple_host = build_ple(checkpoint, layer)
                 tensors.extend(ple_tensors)
                 host.extend(ple_host)
+        if embedding:
+            # vLLM embeds on PP rank 0 and repeats the row per HC stream (model.py:539-540).
+            source = expect(
+                checkpoint.tensor("model.language_model.embed_tokens.weight"),
+                "bf16",
+                (text["vocab_size"], text["hidden_size"]),
+            )
+            host.append(HostTensor("embed_tokens.weight", source))
         for tensor in tensors:
             tensor.hash()
         hash_host_tensors(host)
@@ -869,6 +883,7 @@ def main():
     parser.add_argument("--layers", help="inclusive layer range such as 0-2")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--embedding", action="store_true", help="add embed_tokens as a host tensor (first layer 0)")
     args = parser.parse_args()
     if (args.layer is None) == (args.layers is None):
         parser.error("use exactly one of --layer or --layers")
@@ -878,7 +893,7 @@ def main():
     else:
         layers = args.layer
     try:
-        result = export_package(layers, args.checkpoint, args.output)
+        result = export_package(layers, args.checkpoint, args.output, embedding=args.embedding)
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")
     print(json.dumps(result, sort_keys=True))

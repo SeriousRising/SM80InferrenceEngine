@@ -91,14 +91,17 @@ pub fn run_e1_comparison_with_bench(
     let mut timing = PhaseTiming::default();
     let package_path = package_path.as_ref();
     let started = Instant::now();
-    let package_bytes = std::fs::read(package_path).map_err(|source| ExecutorError::Io {
-        path: package_path.to_owned(),
-        source,
+    let mapped = crate::host_tensors::MappedFile::open(package_path).map_err(|source| {
+        ExecutorError::Io {
+            path: package_path.to_owned(),
+            source,
+        }
     })?;
+    let package_bytes = mapped.bytes();
     timing.package_read_seconds = started.elapsed().as_secs_f64();
-    let (options, host_seconds) = super::open_host_tensors(&package_bytes, options)?;
+    let (options, host_seconds) = super::open_host_tensors(package_bytes, options)?;
     timing.host_table_seconds = host_seconds;
-    let package = ExecutionPackage::parse(&package_bytes)?;
+    let package = ExecutionPackage::parse(package_bytes)?;
     let (executor, load_timing) =
         Layer0Executor::load_with_options(ctx, package, kernels_dir, &options)?;
     timing.load = load_timing;
@@ -202,6 +205,7 @@ fn run_e1_with_executor_and_bench(
             tokens_bf16,
             token_ids,
             entry_pending: None,
+            layer_inputs: Vec::new(),
         });
     }
     let (output, step_timing) = executor.step_timed(&decodes)?;

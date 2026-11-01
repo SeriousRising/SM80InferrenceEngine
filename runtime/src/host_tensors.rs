@@ -113,6 +113,22 @@ impl Drop for Mapping {
     }
 }
 
+/// A whole file mapped read-only, e.g. a multi-gigabyte execution package: its pages come
+/// from the page cache on demand instead of a heap copy.
+pub struct MappedFile(Mapping);
+
+impl MappedFile {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let mapping = Mapping::open(path)?;
+        mapping.advise(MADV_SEQUENTIAL);
+        Ok(Self(mapping))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 pub struct HostTensors {
     mappings: Vec<Mapping>,
     tensors: HashMap<String, (HostTensorDescriptor, usize)>,

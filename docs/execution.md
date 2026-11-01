@@ -246,3 +246,85 @@ done
 ```
 
 Each run prints one block per layer and `capture-range PASS/FAIL` (capture) or `layer N` blocks with `OVERALL PASS/FAIL` (E1); layer 3 adds `qsa_selection mismatches=`. `--bench` keeps committing the step's last token, so layer 3's context grows by the step's token count per benchmark step (5 x 50 = 250 positions on the capture), well inside 4096. Failure triage: a selection mismatch or `kv_key`/`kv_value` failure points at `qsa_qk_norm_rope_cache`/`qsa_index_prep` (compare against `tests/test_qsa_kernels.py --gpu`); streams failing with clean attention points at the HC/MoE half.
+
+## PP rank 0 natively: embedding + layers 0-23 (prepared, not run)
+
+Everything vLLM's PP rank 0 runs per decode step, in one executor step: the BF16 token embedding (repeated once per HC stream, `model.py:539-540`), 18 GDN layers with PLE at layer 1, and 6 QSA layers (3, 7, ..., 23). The executor gives each QSA layer its own K/V, compressed-key and ring caches plus its own gated-attention/selection outputs; the step scratch and per-step metadata are shared. The rank's output is layer 23's streams combined with its pending block, which the replay compares with vLLM's `rank_output`.
+
+CPU-side artifacts on the desktop:
+
+- Package `.local/packages/layers0-23.qep`: 38,452,230,144 bytes, sha256 `bd97cde1e020651d902e22be42f0bbe3579ba4f9b6c490f9411c1e5faa820d28`, 592 tensors plus 129 host tensors (the 128 PLE table shards and `embed_tokens.weight`, which points into `model-bf16-00012.safetensors`; neither is copied). Exported in 3 min 31 s with `python3 tools/export_package.py --layers 0-23 --embedding --checkpoint .local/model-layers0-23 --output .local/packages/layers0-23.qep`. The package is mapped, not read into memory; validation hashes tensors in parallel (14 s on the desktop, warm cache), and upload keeps at most 1 GiB of pinned staging in flight.
+- Device footprint (computed at load from the package and options, checked against `cuMemGetInfo` before anything is allocated; `layer0-run --replay` prints it as `device_footprint`): weights 35.80 GiB, GDN state 4.66 GiB (18 layers x 16 slots, mostly the five recurrent snapshots per slot), QSA caches 0.78 GiB at `--max-context 4096` (6.20 GiB at 32768), QSA scratch 0.03, PLE state 0.02, step scratch 0.07, cuBLASLt workspace 0.03, plus a 1 GiB reserve for the context, modules and cuBLASLt: 42.41 GiB in total (47.83 GiB at 32768). vLLM's rank 0 held 38.6 GiB of weights on the same card. A range that does not fit fails at load with the per-component list.
+- E1 references `.local/e1-range0-23-{s0-b1-s0,s1-b4-s4,s2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-23 --checkpoint .local/model-layers0-23`, 17 s / 115 s / 254 s; 0.06 / 1.1 / 2.7 GB).
+
+### Capture mode for 0-23: replay against per-layer envelopes
+
+A full capture of 24 layers would be about 5 GB per step, so `experiments/vllm/capture-rank0.json` records layers 0-23 with full state only for 0-3 (`SM80_CAPTURE_LAYERS=0-23`, `SM80_CAPTURE_FULL_LAYERS=0-3`). Layers 4-23 are light: input streams, entry pending block/injection, output streams and pending block/injection, router logits/ids/weights, positions and the token-mixer output. Each step also records `input_ids` and `rank_output` (the PP payload). Estimated size: about 0.87 GB for full layers 0-3 (as `layers0-3-20261101`) plus about 0.15 GB for the light layers (113 KB per token per layer x 67 tokens x 20 layers): about 1 GB in total, unmeasured. `SM80_CAPTURE_LAYERS=N` keeps its old meaning (layers 0..N-1, all full), so the Unit R variant and every existing capture are unchanged.
+
+Without layer state the gate replays the request from position 0 (`runtime/src/executor/replay.rs`, `tools/compare_range.py`): the 27 prefill tokens in chunks of at most 5, each fully accepted, then each decode step, committing the accepted count the next step's first position implies (a gap fails). Each chunk is one executor step with two requests:
+
+- chained: the executor embeds the token ids itself (`native embedding mismatches=` must be 0 against vLLM's layer-0 input) and every later layer consumes the previous native layer;
+- isolated: every layer takes vLLM's captured input and pending block/injection, so its error is its own.
+
+`tools/compare_range.py` runs the NumPy reference through the same schedule and writes the pooled p99/max per (layer, mode, output) and for `rank_output`. On `layers0-3-20261101` it passes (no real router mismatches, all 67 QSA selections exact) in 80 s, and its chained layer-3 envelope equals the step-mode one in `docs/execution-package.md`. Expect about 8 minutes for 0-23 on the desktop. `layer0-run --capture DIR --replay ENVELOPE.json` gates every native (layer, mode) output at 1.5x that envelope with the usual BF16-ulp, router tie/near-tie and p99 (at least 1,000 values) rules; outputs the file does not cover fail. QSA layers captured in full add exact selections and the gated attention/K/V rows. It prints `capture-replay PASS/FAIL` and `OVERALL PASS/FAIL`; `--replay none` prints the statistics with every gate failing. Before the GPU run, `SM80_CAPTURE_DIR=$PWD/../.local/captures/<dir> cargo test --release --lib real_capture_replays -- --ignored --nocapture` (from `runtime/`) checks parsing and the schedule through the mock driver (14 chunks, positions 0..66 on `layers0-3-20261101`).
+
+### Window steps
+
+Before the window (desktop and VM131, no GPU). Check VM131's free disk first: the package is 36 GiB, the E1 references 3.9 GB.
+
+```sh
+ssh vm131 'df -h ~'
+bash tools/sync_vm131.sh
+ssh vm131 'mkdir -p SM80InferrenceEngine/.local/packages SM80InferrenceEngine/.local/captures SM80InferrenceEngine/.local/timing SM80InferrenceEngine/.local/replay'
+rsync -a --info=progress2 .local/packages/layers0-23.qep vm131:SM80InferrenceEngine/.local/packages/
+rsync -a .local/e1-range0-23-* vm131:SM80InferrenceEngine/.local/
+rsync -a .local/replay/layers0-3.envelope.json vm131:SM80InferrenceEngine/.local/replay/
+ssh vm131 'cd SM80InferrenceEngine && sha256sum .local/packages/layers0-23.qep'   # bd97cde1...
+# Both kernel sets in the serving image, no network (unchanged since Unit T; rebuild after the sync).
+ssh vm131 'cd SM80InferrenceEngine && for set in layer0 qsa; do
+  docker run --rm --network none --entrypoint /opt/v/bin/python -v "$PWD:/repo" -w /repo \
+    qwen38-pp2:rebuilt tools/build_kernels.py --set $set --out build/kernels/$set || exit
+done'
+```
+
+The capture needs its own approved window (about 25 minutes, Maya restored by the script):
+
+```sh
+VARIANT=experiments/vllm/capture-rank0.json CAPTURE_NAME=rank0 bash tools/capture_window.sh 45
+CAP=$(ls -d .local/captures/rank0-* | tail -1)
+python3 tools/inspect_capture.py "$CAP"                        # layers 0-23, light layers 4-23
+python3 tools/compare_layer0.py "$CAP" --layers 0-3 --checkpoint .local/model-layers0-23 --output "$CAP/compare-0-3.json"
+python3 tools/compare_range.py "$CAP" --checkpoint .local/model-layers0-23 --layers 0-23 \
+  --output .local/replay/rank0.json --envelope-output .local/replay/rank0.envelope.json
+(cd runtime && SM80_CAPTURE_DIR=$PWD/../$CAP cargo test --release --lib real_capture_replays -- --ignored --nocapture)
+rsync -a "$CAP" vm131:SM80InferrenceEngine/.local/captures/
+rsync -a .local/replay/rank0.envelope.json vm131:SM80InferrenceEngine/.local/replay/
+```
+
+GPU window, from `runtime/` on VM131. The first two loops need no new capture; the 0-3 replay is the cheapest end-to-end check of the replay path, the multi-QSA executor and the embedding.
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers0-23.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+# 1. Old capture, layers 0-3 of the 24-layer package: step mode (as Unit T) and the replay.
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --layers 0-3 \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" || exit
+done
+SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --layers 0-3 \
+  --capture ../.local/captures/layers0-3-20261101 --replay ../.local/replay/layers0-3.envelope.json \
+  --timing-json ../.local/timing/replay0-3.json
+# 2. E1 timing of the full rank (b1, b4 with S=4, b16 with S=2).
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-23-$shape.inputs.npz --expected ../.local/e1-range0-23-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/range0-23-$shape.json
+done
+# 3. After the rank-0 capture: the 0-23 gate (chained + isolated, every layer, rank output).
+CAP=../.local/captures/$(ls ../.local/captures | grep '^rank0-' | tail -1)
+SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+  --capture "$CAP" --replay ../.local/replay/rank0.envelope.json \
+  --bench 50 --timing-json ../.local/timing/rank0-replay.json
+```
+
+E1 (loop 2) has measured envelopes only for layers 0-3, so its `OVERALL` is FAIL for a 0-23 range by design (layers without an envelope fail; their GDN state cannot be measured from a light capture). Use it for the per-layer `fixed=` lines and timing; the replay (loop 3) is the acceptance gate. Each load maps the 51 GB PLE table and hashes it with the package and the embedding (VM131 speed unmeasured; 17-30 s for the table on the desktop). Triage: a failure in an isolated layer is that layer's kernels; a chained-only failure with clean isolated layers is accumulated drift beyond the reference's (compare the two envelopes in `.local/replay/rank0.json`); `embedding mismatches` points at the host gather; selection mismatches at the QSA cache-write kernels (`tests/test_qsa_kernels.py --gpu`).

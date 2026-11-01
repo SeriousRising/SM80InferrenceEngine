@@ -6,6 +6,7 @@ mod grid;
 mod manifest;
 pub mod npz;
 pub mod qsa;
+pub mod replay;
 mod tuning;
 
 use std::cell::{Cell, RefCell};
@@ -47,6 +48,10 @@ const QKVZ_WIDTH: usize = 16384;
 const RMS_EPS: f32 = 1e-6;
 const Q_SCALE: f32 = 0.088_388_35;
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
+/// Pinned staging allowed in flight while uploading weights.
+const MAX_STAGED_BYTES: usize = 1 << 30;
+/// Host tensor holding the BF16 token embedding `[vocab, 2560]` (PP rank 0 only).
+pub const EMBEDDING: &str = "embed_tokens.weight";
 /// PLE short-convolution window: (kernel 4 - 1) * dilation 3 (the n-gram size).
 pub const PLE_STATE_LEN: usize = 9;
 const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
@@ -85,6 +90,74 @@ pub struct ExecutorOptions {
     /// Per-request QSA cache capacity in positions (a multiple of 64); None means
     /// [`DEFAULT_MAX_CONTEXT`].
     pub max_context: Option<usize>,
+    /// Allocate per-layer input buffers so a request may carry [`DecodeRequest::layer_inputs`]
+    /// (isolated capture runs feed every layer vLLM's own inputs).
+    pub layer_inputs: bool,
+}
+
+/// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
+pub const DEVICE_RESERVE_BYTES: usize = 1 << 30;
+
+/// The executor's device allocations by component, computed before anything is allocated.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceFootprint {
+    pub weights: usize,
+    /// GDN conv/recurrent pools, snapshots and zero sources, all GDN layers.
+    pub gdn_state: usize,
+    /// QSA K/V, compressed-key and ring caches plus per-layer gated/selection, all QSA layers.
+    pub qsa_cache: usize,
+    /// Shared QSA step scratch (projections, scores, split partials, RoPE table, metadata).
+    pub qsa_scratch: usize,
+    pub ple_state: usize,
+    /// Step scratch, metadata and per-layer step-output snapshots.
+    pub step_scratch: usize,
+    /// Per-layer input buffers for isolated runs.
+    pub layer_inputs: usize,
+    pub cublas_workspace: usize,
+    pub reserve: usize,
+}
+
+impl DeviceFootprint {
+    /// Bytes the executor allocates itself (everything but the reserve).
+    pub fn allocated(&self) -> usize {
+        self.weights
+            + self.gdn_state
+            + self.qsa_cache
+            + self.qsa_scratch
+            + self.ple_state
+            + self.step_scratch
+            + self.layer_inputs
+            + self.cublas_workspace
+    }
+
+    pub fn total(&self) -> usize {
+        self.allocated() + self.reserve
+    }
+
+    /// `(component, bytes)` in report order.
+    pub fn components(&self) -> [(&'static str, usize); 9] {
+        [
+            ("weights", self.weights),
+            ("gdn_state", self.gdn_state),
+            ("qsa_cache", self.qsa_cache),
+            ("qsa_scratch", self.qsa_scratch),
+            ("ple_state", self.ple_state),
+            ("step_scratch", self.step_scratch),
+            ("layer_inputs", self.layer_inputs),
+            ("cublas_workspace", self.cublas_workspace),
+            ("reserve", self.reserve),
+        ]
+    }
+}
+
+impl fmt::Display for DeviceFootprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const GIB: f64 = (1u64 << 30) as f64;
+        for (name, bytes) in self.components() {
+            write!(formatter, "{name}={:.3}GiB ", bytes as f64 / GIB)?;
+        }
+        write!(formatter, "total={:.3}GiB", self.total() as f64 / GIB)
+    }
 }
 
 /// Maps and hash-checks the package's host tensors from `options.host_dir` once, so the
@@ -136,6 +209,11 @@ pub enum ExecutorError {
     Npz(String),
     Tuning(String),
     Ple(String),
+    DeviceMemory {
+        footprint: DeviceFootprint,
+        free: usize,
+        total: usize,
+    },
 }
 
 impl fmt::Display for ExecutorError {
@@ -174,6 +252,21 @@ impl fmt::Display for ExecutorError {
             Self::Npz(message) => write!(formatter, "invalid NPZ input: {message}"),
             Self::Tuning(message) => write!(formatter, "invalid W8A16 tuning table: {message}"),
             Self::Ple(message) => write!(formatter, "PLE: {message}"),
+            Self::DeviceMemory {
+                footprint,
+                free,
+                total,
+            } => {
+                const GIB: f64 = (1u64 << 30) as f64;
+                write!(
+                    formatter,
+                    "the range needs {:.3} GiB of device memory but only {:.3} GiB of {:.3} GiB is free \
+                     (stop other GPU work, run fewer layers, or lower --max-context): {footprint}",
+                    footprint.total() as f64 / GIB,
+                    *free as f64 / GIB,
+                    *total as f64 / GIB,
+                )
+            }
         }
     }
 }
@@ -219,14 +312,37 @@ pub struct PendingInput {
     pub injection_bf16: Vec<u16>,
 }
 
+/// vLLM's own input of one layer for every token of a request, `[tokens, ...]` BF16.
+#[derive(Clone, Debug)]
+pub struct LayerInput {
+    pub streams_bf16: Vec<u16>,
+    pub block_bf16: Vec<u16>,
+    pub injection_bf16: Vec<u16>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodeRequest {
     pub request: Request,
-    /// HC streams entering the first layer of the range, `[tokens, 4, 2560]`.
+    /// HC streams entering the first layer of the range, `[tokens, 4, 2560]`. Empty means the
+    /// executor embeds `token_ids` (range starting at layer 0 with `embed_tokens.weight`).
     pub tokens_bf16: Vec<u16>,
-    /// Token ids, one per token; required when a layer has PLE.
+    /// Token ids, one per token; required when a layer has PLE or the streams are empty.
     pub token_ids: Vec<i64>,
     pub entry_pending: Option<PendingInput>,
+    /// Empty for a chained run. Otherwise one entry per executed layer after the first: that
+    /// layer takes these streams and per-token pending block/injection instead of the previous
+    /// layer's outputs (needs [`ExecutorOptions::layer_inputs`]).
+    pub layer_inputs: Vec<LayerInput>,
+}
+
+impl DecodeRequest {
+    pub fn token_count(&self) -> usize {
+        if self.tokens_bf16.is_empty() {
+            self.token_ids.len()
+        } else {
+            self.tokens_bf16.len() / HC_WIDTH
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -385,6 +501,12 @@ struct PleState<'ctx> {
 }
 
 impl<'ctx> PleState<'ctx> {
+    const DEVICE_BYTES: usize = 2
+        * ((MAX_REQUESTS + 1) * PLE_STATE_ELEMENTS
+            + MAX_REQUESTS * MAX_TOKENS * PLE_STATE_ELEMENTS
+            + PLE_STATE_ELEMENTS
+            + MAX_TOKENS * MAX_REQUESTS * (PLE_EMBED + PLE_KV_WIDTH + 2 * HC_WIDTH));
+
     fn new(ctx: &'ctx Context, position: usize, host: PleHost) -> Result<Self, ExecutorError> {
         if host.hash.context_len() != 2 || host.hash.heads() * host.row_bytes() != PLE_EMBED {
             return Err(ExecutorError::InvalidPackage(
@@ -423,6 +545,11 @@ pub struct Layer0Executor<'ctx> {
     ple: Option<PleState<'ctx>>,
     /// Present when the range has a QSA layer.
     qsa: Option<QsaScratch<'ctx>>,
+    /// Present when the range starts at layer 0 and the package has `embed_tokens.weight`.
+    embedding: Option<Arc<HostTensors>>,
+    /// Present with [`ExecutorOptions::layer_inputs`].
+    layer_inputs: Option<LayerInputs<'ctx>>,
+    footprint: DeviceFootprint,
     scratch: Scratch<'ctx>,
     staging: Staging<'ctx>,
     slots: [Slot; MAX_REQUESTS],
@@ -527,13 +654,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .tensor(&format!("layers.{layer}.{QSA_MARKER}"))
                 .is_some()
         };
-        // shortcut: one QSA layer per range shares the step scratch and diagnostics; give each
-        // QSA layer its own gated/selection buffers before running ranges such as 3..=7.
-        if layers.iter().filter(|&&layer| is_qsa(layer)).count() > 1 {
-            return Err(ExecutorError::InvalidPackage(
-                "at most one QSA layer per range is supported".to_owned(),
-            ));
-        }
         if matches!(package.manifest().shape, ExecutionShape::GdnDecode(_))
             && package_layers.iter().any(|&layer| is_qsa(layer))
         {
@@ -559,6 +679,71 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::InvalidPackage(
                 "max_context must be a positive multiple of 64".to_owned(),
             ));
+        }
+        let selected = |name: &str| {
+            layers
+                .iter()
+                .any(|layer| name.starts_with(&format!("layers.{layer}.")))
+        };
+        let embedding = match options.host_tensors.as_ref() {
+            Some(host) if layers[0] == 0 => match host.get(EMBEDDING) {
+                Some((descriptor, _)) => {
+                    let shape = dimensions(&descriptor.shape);
+                    if descriptor.dtype != DType::Bf16
+                        || shape.len() != 2
+                        || shape[1] != HIDDEN_SIZE as u64
+                    {
+                        return Err(ExecutorError::InvalidPackage(format!(
+                            "{EMBEDDING} must be BF16 [vocab, {HIDDEN_SIZE}]"
+                        )));
+                    }
+                    Some(host.clone())
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        let qsa_count = layers.iter().filter(|&&layer| is_qsa(layer)).count();
+        let footprint = DeviceFootprint {
+            weights: package
+                .manifest()
+                .tensors
+                .iter()
+                .filter(|descriptor| selected(&descriptor.name))
+                .map(|descriptor| descriptor.byte_length as usize)
+                .sum(),
+            gdn_state: (layers.len() - qsa_count) * StatePools::DEVICE_BYTES,
+            qsa_cache: qsa_count * QsaCaches::device_bytes(max_context),
+            qsa_scratch: if qsa_count > 0 {
+                QsaScratch::device_bytes(max_context)
+            } else {
+                0
+            },
+            ple_state: if ple_layers.is_empty() {
+                0
+            } else {
+                PleState::DEVICE_BYTES
+            },
+            step_scratch: Scratch::device_bytes(layers.len()),
+            layer_inputs: if options.layer_inputs {
+                LayerInputs::device_bytes(layers.len())
+            } else {
+                0
+            },
+            cublas_workspace: if matches!(options.gemm, GemmBackend::Triton) {
+                0
+            } else {
+                CUBLAS_WORKSPACE_BYTES
+            },
+            reserve: DEVICE_RESERVE_BYTES,
+        };
+        let (free, total) = ctx.memory_info()?;
+        if footprint.total() > free {
+            return Err(ExecutorError::DeviceMemory {
+                footprint,
+                free,
+                total,
+            });
         }
         let stream = ctx.stream()?;
         let states = layers
@@ -590,11 +775,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let mut tensors = HashMap::new();
         let mut copies = Vec::new();
-        let selected = |name: &str| {
-            layers
-                .iter()
-                .any(|layer| name.starts_with(&format!("layers.{layer}.")))
-        };
+        let mut staged_bytes = 0;
         for descriptor in &package.manifest().tensors {
             if !selected(&descriptor.name) {
                 continue;
@@ -606,6 +787,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 upload_tensor(ctx, &stream, descriptor, bytes, &mut tensors, &mut copies)?;
             timing.pinned_staging_seconds += staged.as_secs_f64();
             timing.h2d_upload_seconds += uploaded.as_secs_f64();
+            // Pinned staging lives until its copy completes; bound it so a 24-layer package
+            // never pins its whole size in host RAM.
+            staged_bytes += bytes.len();
+            if staged_bytes >= MAX_STAGED_BYTES
+                && let Some(last) = copies.last()
+            {
+                let started = Instant::now();
+                last.synchronize()?;
+                copies.clear();
+                staged_bytes = 0;
+                timing.h2d_upload_seconds += started.elapsed().as_secs_f64();
+            }
         }
         if strict_shapes {
             for pool in states.iter().filter_map(LayerPools::gdn) {
@@ -709,6 +902,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .transpose()?;
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
+        let layers_len = layers.len();
         Ok((
             Self {
                 stream,
@@ -722,6 +916,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 states,
                 ple,
                 qsa,
+                embedding,
+                layer_inputs: if options.layer_inputs {
+                    Some(LayerInputs::new(ctx, layers_len)?)
+                } else {
+                    None
+                },
+                footprint,
                 staging: Staging::new(ctx)?,
                 slots: [Slot::FREE; MAX_REQUESTS],
                 generations: [1; MAX_REQUESTS],
@@ -742,6 +943,30 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Per executed layer, in range order: whether it is a QSA layer.
     pub fn layer_kinds(&self) -> impl Iterator<Item = bool> + '_ {
         self.states.iter().map(|pool| pool.qsa().is_some())
+    }
+
+    /// Device bytes by component, as checked against free memory at load.
+    pub fn footprint(&self) -> &DeviceFootprint {
+        &self.footprint
+    }
+
+    /// Whether requests may omit streams and pass token ids for the executor to embed.
+    pub fn has_embedding(&self) -> bool {
+        self.embedding.is_some()
+    }
+
+    /// The HC streams `[tokens, 4, 2560]` the executor stages for `ids`, when it can embed.
+    pub fn embed(&self, ids: &[i64]) -> Option<Vec<u16>> {
+        let (descriptor, table) = self.embedding.as_ref()?.get(EMBEDDING)?;
+        let vocab = descriptor.shape[0].get() as i64;
+        if ids.iter().any(|id| !(0..vocab).contains(id)) {
+            return None;
+        }
+        let mut streams = vec![0; ids.len() * HC_WIDTH];
+        for (&id, target) in ids.iter().zip(streams.as_chunks_mut::<HC_WIDTH>().0) {
+            embed_token(table, id, target);
+        }
+        Some(streams)
     }
 
     pub fn has_ple(&self) -> bool {
@@ -1060,12 +1285,44 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "a request appears more than once".to_owned(),
                 ));
             }
-            let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+            let token_count = decode.token_count();
             if !(1..=MAX_TOKENS).contains(&token_count)
-                || decode.tokens_bf16.len() != token_count * HC_WIDTH
+                || !decode.tokens_bf16.is_empty()
+                    && decode.tokens_bf16.len() != token_count * HC_WIDTH
             {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} must contain 1..=5 complete HC tokens"
+                )));
+            }
+            if decode.tokens_bf16.is_empty() {
+                let Some(host) = &self.embedding else {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "request {index} has no streams and the range cannot embed token ids"
+                    )));
+                };
+                let vocab = host.get(EMBEDDING).expect("checked at load").0.shape[0].get();
+                if decode
+                    .token_ids
+                    .iter()
+                    .any(|&id| !(0..vocab as i64).contains(&id))
+                {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "request {index} has a token id outside the {vocab}-entry vocabulary"
+                    )));
+                }
+            }
+            if !decode.layer_inputs.is_empty()
+                && (self.layer_inputs.is_none()
+                    || decode.layer_inputs.len() + 1 != self.layers.len()
+                    || decode.layer_inputs.iter().any(|input| {
+                        input.streams_bf16.len() != token_count * HC_WIDTH
+                            || input.block_bf16.len() != token_count * HIDDEN_SIZE
+                            || input.injection_bf16.len() != token_count * HC_STREAMS
+                    }))
+            {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "request {index} needs per-token inputs for every layer after the first \
+                     (and an executor loaded with layer_inputs)"
                 )));
             }
             if let Some(qsa) = &self.qsa {
@@ -1109,7 +1366,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         for (request_index, decode) in batch.iter().enumerate() {
             let slot_index = decode.request.slot_index();
             let slot = self.slots[slot_index];
-            let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+            let token_count = decode.token_count();
             self.staging.query_starts.as_mut_slice()?[request_index] = compact as i32;
             self.scratch.output_tokens[slot_index] = token_count;
             self.staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
@@ -1124,9 +1381,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (1 + slot_index * MAX_TOKENS + logical) as i32;
             }
             for token in 0..token_count {
-                let source = &decode.tokens_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH];
-                self.staging.inputs.as_mut_slice()?[compact * HC_WIDTH..(compact + 1) * HC_WIDTH]
-                    .copy_from_slice(source);
+                let target = &mut self.staging.inputs.as_mut_slice()?
+                    [compact * HC_WIDTH..(compact + 1) * HC_WIDTH];
+                if decode.tokens_bf16.is_empty() {
+                    let (_, table) = self
+                        .embedding
+                        .as_ref()
+                        .and_then(|host| host.get(EMBEDDING))
+                        .expect("validated batch");
+                    embed_token(table, decode.token_ids[token], target);
+                } else {
+                    target.copy_from_slice(
+                        &decode.tokens_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH],
+                    );
+                }
                 self.staging.token_request.as_mut_slice()?[compact] = request_index as i32;
                 self.scratch.output_compact[slot_index][token] = compact;
                 if let Some(pending) = &decode.entry_pending {
@@ -1150,7 +1418,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             for (request_index, decode) in batch.iter().enumerate() {
                 let slot_index = decode.request.slot_index();
                 let first = self.slots[slot_index].position + 1;
-                for offset in 0..decode.tokens_bf16.len() / HC_WIDTH {
+                for offset in 0..decode.token_count() {
                     let position = (first + offset as i64) as u32;
                     qsa.staged_positions.as_mut_slice()?[token] = position as i32;
                     qsa.max_position = qsa.max_position.max(position);
@@ -1195,6 +1463,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dequant_seconds: (upload_started - dequant_started).as_secs_f64(),
                 upload_seconds: upload_started.elapsed().as_secs_f64(),
             };
+        }
+        if let Some(inputs) = &mut self.layer_inputs {
+            inputs.used = batch.iter().any(|decode| !decode.layer_inputs.is_empty());
+            if inputs.used {
+                inputs.stage(batch, &self.scratch.output_compact)?;
+                for (staged, device) in [
+                    (&inputs.staged_streams, &inputs.streams),
+                    (&inputs.staged_block, &inputs.block),
+                    (&inputs.staged_injection, &inputs.injection),
+                ] {
+                    self.stream.copy_from_host_async(staged, device)?;
+                }
+            }
         }
         let copies = vec![
             self.stream
@@ -1248,6 +1529,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 (&self.scratch.streams_b, &self.scratch.ones)
             };
+            if position > 0
+                && let Some(inputs) = self.layer_inputs.as_ref().filter(|inputs| inputs.used)
+            {
+                inputs.apply(&self.stream, &self.scratch, requests, position)?;
+            }
             self.launch(
                 "hc_combine",
                 tokens,
@@ -1299,7 +1585,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
             for decode in requests {
                 let slot = decode.request.slot_index();
-                for token in 0..decode.tokens_bf16.len() / HC_WIDTH {
+                for token in 0..decode.token_count() {
                     let compact = self.scratch.output_compact[slot][token];
                     self.scratch.save_snapshot(
                         &self.stream,
@@ -1696,7 +1982,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             B::Qkv => Bf16(&scratch.qkv),
             B::Query => Bf16(&scratch.query),
             B::IndexQuery => Bf16(&scratch.index_query),
-            B::Gated => Bf16(&scratch.gated),
+            B::Gated => Bf16(&caches.gated),
             B::CosSin => Bf16(&scratch.cos_sin),
             B::KeyCache => Bf16(&caches.key),
             B::ValueCache => Bf16(&caches.value),
@@ -1705,7 +1991,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             B::Scores => F32(&scratch.scores),
             B::PartialOut => F32(&scratch.partial_out),
             B::PartialLse => F32(&scratch.partial_lse),
-            B::Selection => I32(&scratch.selection),
+            B::Selection => I32(&caches.selection),
             B::Positions => I32(&scratch.positions),
             B::RequestSlot => I32(&scratch.request_slot),
             B::PageTable => I32(&scratch.page_table),
@@ -2038,7 +2324,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             for decode in batch {
                 let slot_index = decode.request.slot_index();
                 let slot = self.slots[slot_index];
-                let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+                let token_count = decode.token_count();
                 let mut snapshots = Vec::with_capacity(token_count);
                 for token in 0..token_count {
                     let output = (position * MAX_REQUESTS + slot_index) * MAX_TOKENS + token;
@@ -2092,20 +2378,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                             )?;
                         }
                         LayerPools::Qsa(caches) => {
-                            // Valid because the range has one QSA layer (checked at load).
                             let scratch = self.qsa.as_ref().expect("QSA scratch");
                             let row = slot_index * scratch.max_context
                                 + (slot.position + 1) as usize
                                 + token;
                             snapshot.qsa_gated_bf16 = read_range(
                                 &self.stream,
-                                &scratch.gated,
+                                &caches.gated,
                                 compact * qsa::ATTENTION_WIDTH,
                                 qsa::ATTENTION_WIDTH,
                             )?;
                             snapshot.qsa_selection = read_range(
                                 &self.stream,
-                                &scratch.selection,
+                                &caches.selection,
                                 compact * SELECTION_STRIDE,
                                 SELECTION_STRIDE,
                             )?;
@@ -2335,20 +2620,35 @@ struct QsaCaches<'ctx> {
     value: DeviceBuffer<'ctx, u16>,
     compressed: DeviceBuffer<'ctx, u16>,
     ring: DeviceBuffer<'ctx, u16>,
+    /// This layer's step outputs, read back after the whole range ran.
+    gated: DeviceBuffer<'ctx, u16>,
+    selection: DeviceBuffer<'ctx, i32>,
 }
 
 impl<'ctx> QsaCaches<'ctx> {
+    fn device_bytes(max_context: usize) -> usize {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
+        2 * (2 * MAX_REQUESTS * max_context * QSA_ROW
+            + MAX_REQUESTS * max_context / COMPRESS_RATIO * INDEX_DIM
+            + MAX_REQUESTS * RING * INDEX_DIM
+            + flat * qsa::ATTENTION_WIDTH)
+            + 4 * flat * SELECTION_STRIDE
+    }
+
     fn new(ctx: &'ctx Context, max_context: usize) -> Result<Self, ExecutorError> {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
         Ok(Self {
             key: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
             value: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
             compressed: ctx.allocate(MAX_REQUESTS * max_context / COMPRESS_RATIO * INDEX_DIM)?,
             ring: ctx.allocate(MAX_REQUESTS * RING * INDEX_DIM)?,
+            gated: ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
+            selection: ctx.allocate(flat * SELECTION_STRIDE)?,
         })
     }
 }
 
-/// Scratch and per-step metadata shared by the range's QSA layer.
+/// Scratch and per-step metadata shared by the range's QSA layers.
 struct QsaScratch<'ctx> {
     max_context: usize,
     /// Largest position staged for the current step.
@@ -2356,12 +2656,10 @@ struct QsaScratch<'ctx> {
     qkv: DeviceBuffer<'ctx, u16>,
     query: DeviceBuffer<'ctx, u16>,
     index_query: DeviceBuffer<'ctx, u16>,
-    gated: DeviceBuffer<'ctx, u16>,
     cos_sin: DeviceBuffer<'ctx, u16>,
     scores: DeviceBuffer<'ctx, f32>,
     partial_out: DeviceBuffer<'ctx, f32>,
     partial_lse: DeviceBuffer<'ctx, f32>,
-    selection: DeviceBuffer<'ctx, i32>,
     positions: DeviceBuffer<'ctx, i32>,
     request_slot: DeviceBuffer<'ctx, i32>,
     page_table: DeviceBuffer<'ctx, i32>,
@@ -2371,6 +2669,18 @@ struct QsaScratch<'ctx> {
 }
 
 impl<'ctx> QsaScratch<'ctx> {
+    fn device_bytes(max_context: usize) -> usize {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let splits = qsa::MAX_SPLITS as usize;
+        2 * (flat * (qsa::QKV_INDEX_ROWS + qsa::ATTENTION_WIDTH + qsa::INDEX_HEADS * INDEX_DIM)
+            + max_context * crate::reference::qsa::ROTARY_DIM)
+            + 4 * (flat * max_context / COMPRESS_RATIO
+                + flat * splits * (qsa::ATTENTION_WIDTH + qsa::NUM_HEADS)
+                + flat
+                + MAX_REQUESTS
+                + MAX_REQUESTS * max_context / PAGE)
+    }
+
     fn new(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -2384,12 +2694,10 @@ impl<'ctx> QsaScratch<'ctx> {
             qkv: ctx.allocate(flat * qsa::QKV_INDEX_ROWS)?,
             query: ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
             index_query: ctx.allocate(flat * qsa::INDEX_HEADS * INDEX_DIM)?,
-            gated: ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
             cos_sin: ctx.allocate(max_context * rotary)?,
             scores: ctx.allocate(flat * max_context / COMPRESS_RATIO)?,
             partial_out: ctx.allocate(flat * qsa::MAX_SPLITS as usize * qsa::ATTENTION_WIDTH)?,
             partial_lse: ctx.allocate(flat * qsa::MAX_SPLITS as usize * qsa::NUM_HEADS)?,
-            selection: ctx.allocate(flat * SELECTION_STRIDE)?,
             positions: ctx.allocate(flat)?,
             request_slot: ctx.allocate(MAX_REQUESTS)?,
             page_table: ctx.allocate(MAX_REQUESTS * max_context / PAGE)?,
@@ -2453,6 +2761,14 @@ struct StatePools<'ctx> {
 }
 
 impl<'ctx> StatePools<'ctx> {
+    const DEVICE_BYTES: usize = 2
+        * ((MAX_REQUESTS + 1) * CONV_DIM * 7
+            + MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS
+            + CONV_DIM * 7)
+        + 4 * ((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS
+            + MAX_TOKENS * RECURRENT_STATE_ELEMENTS)
+        + 8 * (MAX_REQUESTS + 1);
+
     fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
         Ok(Self {
             conv: ctx.allocate((MAX_REQUESTS + 1) * CONV_DIM * 7)?,
@@ -2584,6 +2900,34 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
+    fn device_bytes(layers: usize) -> usize {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let outputs = flat * layers;
+        let bf16 = flat
+            * (5 * HC_WIDTH
+                + 336
+                + 320
+                + 5 * HIDDEN_SIZE
+                + HC_STREAMS
+                + QKVZ_WIDTH
+                + 96
+                + 2 * 48
+                + CONV_HISTORY_ELEMENTS
+                + CONV_DIM
+                + 2 * 2048
+                + 3 * 6144
+                + 512
+                + 10 * 640
+                + 10 * HIDDEN_SIZE
+                + 1280
+                + 640
+                + 1)
+            + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS);
+        let four_byte =
+            flat * (10 + 10 + 3) + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2) + 1 + outputs * 20;
+        2 * bf16 + 4 * four_byte
+    }
+
     /// Step-output snapshots are kept for every executed layer.
     fn new(ctx: &'ctx Context, layers: usize) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
@@ -2689,6 +3033,103 @@ impl<'ctx> Scratch<'ctx> {
     }
 }
 
+/// Per-layer inputs of isolated requests: `[layer - 1, compact token, ...]`, staged with the
+/// step's inputs and copied over the previous layer's outputs before each layer's entry combine.
+struct LayerInputs<'ctx> {
+    /// Whether the current step has any isolated request.
+    used: bool,
+    staged_streams: PinnedBuffer<'ctx, u16>,
+    staged_block: PinnedBuffer<'ctx, u16>,
+    staged_injection: PinnedBuffer<'ctx, u16>,
+    streams: DeviceBuffer<'ctx, u16>,
+    block: DeviceBuffer<'ctx, u16>,
+    injection: DeviceBuffer<'ctx, u16>,
+}
+
+impl<'ctx> LayerInputs<'ctx> {
+    const TOKEN_ELEMENTS: usize = HC_WIDTH + HIDDEN_SIZE + HC_STREAMS;
+
+    fn device_bytes(layers: usize) -> usize {
+        2 * layers.saturating_sub(1).max(1) * MAX_TOKENS * MAX_REQUESTS * Self::TOKEN_ELEMENTS
+    }
+
+    fn new(ctx: &'ctx Context, layers: usize) -> Result<Self, ExecutorError> {
+        let rows = layers.saturating_sub(1).max(1) * MAX_TOKENS * MAX_REQUESTS;
+        Ok(Self {
+            used: false,
+            staged_streams: ctx.allocate_pinned(rows * HC_WIDTH)?,
+            staged_block: ctx.allocate_pinned(rows * HIDDEN_SIZE)?,
+            staged_injection: ctx.allocate_pinned(rows * HC_STREAMS)?,
+            streams: ctx.allocate(rows * HC_WIDTH)?,
+            block: ctx.allocate(rows * HIDDEN_SIZE)?,
+            injection: ctx.allocate(rows * HC_STREAMS)?,
+        })
+    }
+
+    fn stage(
+        &mut self,
+        batch: &[DecodeRequest],
+        compact: &[[usize; MAX_TOKENS]; MAX_REQUESTS],
+    ) -> Result<(), ExecutorError> {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
+        for decode in batch {
+            let slot = decode.request.slot_index();
+            for (layer, input) in decode.layer_inputs.iter().enumerate() {
+                for token in 0..decode.token_count() {
+                    let row = layer * flat + compact[slot][token];
+                    for (source, target, width) in [
+                        (&input.streams_bf16, &mut self.staged_streams, HC_WIDTH),
+                        (&input.block_bf16, &mut self.staged_block, HIDDEN_SIZE),
+                        (
+                            &input.injection_bf16,
+                            &mut self.staged_injection,
+                            HC_STREAMS,
+                        ),
+                    ] {
+                        target.as_mut_slice()?[row * width..(row + 1) * width]
+                            .copy_from_slice(&source[token * width..(token + 1) * width]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Overwrites the isolated requests' rows of the layer at `position`'s entry buffers.
+    fn apply(
+        &self,
+        stream: &Stream<'ctx>,
+        scratch: &Scratch<'ctx>,
+        batch: &[DecodeRequest],
+        position: usize,
+    ) -> Result<(), ExecutorError> {
+        let flat = MAX_TOKENS * MAX_REQUESTS;
+        for decode in batch
+            .iter()
+            .filter(|decode| !decode.layer_inputs.is_empty())
+        {
+            // A request's tokens are contiguous in compact order (stage_inputs).
+            let first = scratch.output_compact[decode.request.slot_index()][0];
+            let row = (position - 1) * flat + first;
+            let tokens = decode.token_count();
+            for (source, target, width) in [
+                (&self.streams, &scratch.streams_b, HC_WIDTH),
+                (&self.block, &scratch.pending_block, HIDDEN_SIZE),
+                (&self.injection, &scratch.pending_injection, HC_STREAMS),
+            ] {
+                stream.copy_device_range(
+                    source,
+                    row * width,
+                    target,
+                    first * width,
+                    tokens * width,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Staging<'ctx> {
     inputs: PinnedBuffer<'ctx, u16>,
     pending_block: PinnedBuffer<'ctx, u16>,
@@ -2723,6 +3164,22 @@ impl<'ctx> Staging<'ctx> {
             ones: ctx.allocate_pinned(flat)?,
             position: ctx.allocate_pinned(MAX_REQUESTS)?,
         })
+    }
+}
+
+/// One token's HC streams from the BF16 embedding table: vLLM repeats the row once per stream
+/// (model.py:539-540). `id` is in range (checked by the caller).
+fn embed_token(table: &[u8], id: i64, target: &mut [u16]) {
+    let row = id as usize * HIDDEN_SIZE * 2;
+    let (first, rest) = target.split_at_mut(HIDDEN_SIZE);
+    for (value, bytes) in first
+        .iter_mut()
+        .zip(table[row..row + HIDDEN_SIZE * 2].as_chunks::<2>().0)
+    {
+        *value = u16::from_le_bytes(*bytes);
+    }
+    for stream in rest.as_chunks_mut::<HIDDEN_SIZE>().0 {
+        stream.copy_from_slice(first);
     }
 }
 
