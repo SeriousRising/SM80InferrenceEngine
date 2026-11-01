@@ -19,6 +19,15 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Milestone 6: native layer 0 on SM80 (2026-11-01, GPU window approved by Cody until 2026-11-02 17:29Z)
+
+The Rust executor runs decoder layer 0 natively (29 launches per step, package v2, AOT sm_80 Triton cubins, optional cuBLASLt) and matches vLLM on a real capture.
+
+- Capture mode, `SM80_QKVZ_BF16=1`, all 8 recorded decode steps (5 tokens each): **PASS with `--gemm triton` and with `--gemm cublas`**. Gates (`docs/execution-package.md`): 1.5x the tie-free capture-wide vLLM envelope (max and p99), one BF16 ulp for BF16-stored outputs, router mismatches only on near-ties, near-tie tokens excluded from MoE-derived outputs.
+- With cuBLAS the native output is nearly bit-identical to vLLM (decode_000001: streams, conv history 0; recurrent max 5.6e-6; no router exceptions), since vLLM's BF16 projections use cuBLAS too. With Triton the same step needs 24 ulp allowances and one near-tie exclusion.
+- GPU step median (`--bench`, CUDA events): capture steps 3.30 ms Triton -> 2.75 ms cuBLAS. E1 shapes Triton -> cuBLAS+tuned W8A16: b1 2.25 -> 1.74 ms, b4 6.16 -> 5.63-6.85 ms (noisy), b16 12.13 -> 11.64 ms. Host enqueue 1.1-3.6 ms per step.
+- W8A16 tuning (`--tune`, in_proj_qkvz N=16384 K=2560): `n32_k512_w4` wins every M bucket, 12-14 % faster than the default tile (0.118 -> 0.101 ms at M=1). W8 qkvz stays opt-in; BF16 qkvz is the correctness path.
+
 ## Hillclimb on VM131 (2026-10-31 21:45Z to 2026-11-01 15:30Z, Maya paused with Cody's approval)
 
 **Recommended config: `experiments/vllm/rec-v2.json`** = retained command + W8A16 overlay (`patches/vllm/w8a16/`, `SM80_W8A16=1`) + `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `TRITON_CACHE_DIR=/root/.cache/triton`. It runs on either the retained image or `qwen38-pp2:rebuilt` (`build/`).
