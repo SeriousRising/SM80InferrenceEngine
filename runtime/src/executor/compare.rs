@@ -10,7 +10,8 @@ pub struct Envelope {
     pub max: f64,
 }
 
-// docs/reference-layer0.md, capture 2026-11-01: greatest per-output p99 and max over all nine steps.
+// `vllm_envelope` from tools/compare_layer0.py on capture 2026-11-01: greatest per-request p99 and max
+// over all nine steps, router tie/near-tie tokens excluded from MoE-derived outputs (revision 2026-11-01-ENV).
 pub const VLLM_ENVELOPE_2026_11_01: &[(&str, Envelope)] = &[
     (
         "streams",
@@ -22,8 +23,8 @@ pub const VLLM_ENVELOPE_2026_11_01: &[(&str, Envelope)] = &[
     (
         "pending_block",
         Envelope {
-            p99: 0.007121767690405254,
-            max: 0.04630017280578613,
+            p99: 0.001161567158997059,
+            max: 0.0073767900466918945,
         },
     ),
     (
@@ -51,7 +52,7 @@ pub const VLLM_ENVELOPE_2026_11_01: &[(&str, Envelope)] = &[
         "router_weights",
         Envelope {
             p99: 0.0026791304349899282,
-            max: 0.005165308713912964,
+            max: 0.0031527280807495117,
         },
     ),
 ];
@@ -83,6 +84,7 @@ pub struct ErrorStats {
     ulps: Vec<f64>,
     fixed_failures: usize,
     nonfinite: usize,
+    pub excluded_tokens: usize,
 }
 
 impl ErrorStats {
@@ -99,6 +101,30 @@ impl ErrorStats {
         self.ulps.push(bf16_ulp(reference));
         if error > tolerance.absolute + tolerance.relative * f64::from(reference.abs()) {
             self.fixed_failures += 1;
+        }
+    }
+
+    /// Records one token's values; a router-exception token only has to be finite.
+    pub fn record_token(
+        &mut self,
+        actual: &[f32],
+        reference: &[f32],
+        tolerance: Tolerance,
+        excluded: bool,
+    ) {
+        if !excluded {
+            for (&actual, &reference) in actual.iter().zip(reference) {
+                self.record(actual, reference, tolerance);
+            }
+            return;
+        }
+        self.excluded_tokens += 1;
+        for _ in actual
+            .iter()
+            .chain(reference)
+            .filter(|value| !value.is_finite())
+        {
+            self.record(f32::NAN, 0.0, tolerance);
         }
     }
 
@@ -168,8 +194,9 @@ impl ErrorStats {
 
     pub fn print(&self, name: &str) {
         println!(
-            "{name} n={} p50={:.9} p99={:.9} max={:.9} fixed={} vllm-envelope={}",
+            "{name} n={} excluded_tokens={} p50={:.9} p99={:.9} max={:.9} fixed={} vllm-envelope={}",
             self.len(),
+            self.excluded_tokens,
             self.p50(),
             self.p99(),
             self.max(),
@@ -194,6 +221,20 @@ impl OutputComparisons {
             .entry(name.to_owned())
             .or_default()
             .record(actual, reference, tolerance);
+    }
+
+    pub fn record_token(
+        &mut self,
+        name: &str,
+        actual: &[f32],
+        reference: &[f32],
+        tolerance: Tolerance,
+        excluded: bool,
+    ) {
+        self.values
+            .entry(name.to_owned())
+            .or_default()
+            .record_token(actual, reference, tolerance, excluded);
     }
 
     pub fn fixed_pass(&self) -> bool {
@@ -270,13 +311,17 @@ impl OutputComparisons {
 
 /// A set mismatch is allowed when the expected logits' 10th/11th gap is at most one BF16 ulp of the
 /// 10th logit: an exact tie, or a near-tie that BF16 logit rounding can flip. Anything else fails.
+/// Returns, per token, whether it is such an allowed exception; its MoE-derived outputs
+/// (pending block, router weights) then follow a different expert set and are excluded from the
+/// element gates.
 pub fn compare_router_sets(
     actual: &[i32],
     reference: &[i32],
     reference_logits: Option<&[f32]>,
     top_k: usize,
     comparisons: &mut OutputComparisons,
-) {
+) -> Vec<bool> {
+    let mut exceptions = vec![false; actual.len() / top_k];
     for token in 0..actual.len() / top_k {
         let actual = &actual[token * top_k..(token + 1) * top_k];
         let reference = &reference[token * top_k..(token + 1) * top_k];
@@ -295,9 +340,14 @@ pub fn compare_router_sets(
             Some((tenth, eleventh)) if f64::from(tenth - eleventh) <= bf16_ulp(tenth) => {
                 comparisons.router_near_tie_exceptions += 1;
             }
-            _ => comparisons.router_mismatches += 1,
+            _ => {
+                comparisons.router_mismatches += 1;
+                continue;
+            }
         }
+        exceptions[token] = true;
     }
+    exceptions
 }
 
 pub fn verdict(passed: bool) -> &'static str {

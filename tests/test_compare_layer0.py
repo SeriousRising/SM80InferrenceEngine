@@ -253,6 +253,50 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["summary"]["router_mismatches"], 1)
 
+    def _run_perturbed_exception(self, gap):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            arrays = write_fake_capture(root, layer)
+            self._swap_first_router_expert(arrays, layer)
+            arrays["router_logits"][0] = self._cutoff_logits(layer, gap)
+            arrays["output_pending_block"][0, 0] += 0.5
+            np.savez(root / "decode_000000.npz", **arrays)
+            status, output = self.run_cli(temporary, layer)
+        report = json.loads(output)
+        checks = {
+            check["name"].rsplit(".", 1)[-1]: check for check in report["steps"][0]["checks"]
+        }
+        return status, report, checks
+
+    def test_tie_token_is_excluded_from_moe_outputs_and_envelope(self):
+        status, report, checks = self._run_perturbed_exception(0.0)
+        self.assertEqual(status, 0)
+        self.assertEqual(report["summary"]["router_tie_exceptions"], 1)
+        for name in ("hc_pending_block", "router_weights"):
+            self.assertTrue(checks[name]["pass"])
+            self.assertEqual(checks[name]["excluded_tokens"], 1)
+        self.assertEqual(checks["hc_pending_injection"]["excluded_tokens"], 0)
+        self.assertLess(report["vllm_envelope"]["pending_block"]["max"], 0.5)
+
+    def test_real_router_mismatch_keeps_moe_outputs_in_the_gates(self):
+        status, report, checks = self._run_perturbed_exception(2.0**-5)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["summary"]["router_mismatches"], 1)
+        self.assertFalse(checks["hc_pending_block"]["pass"])
+        self.assertEqual(checks["hc_pending_block"]["excluded_tokens"], 0)
+        self.assertGreaterEqual(report["vllm_envelope"]["pending_block"]["max"], 0.5)
+
+    def test_excluded_tokens_must_still_be_finite(self):
+        actual = np.zeros((2, 3), dtype=np.float32)
+        actual[0, 1] = np.nan
+        result = compare_layer0._numerical_check(
+            "x", "hc_pending", actual, np.zeros_like(actual), excluded=[True, False]
+        )
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["excluded_tokens"], 1)
+        self.assertEqual(result["elements"], 3)
+
 
 class Bf16UlpTests(unittest.TestCase):
     def test_ulp_follows_binade_and_floors_at_subnormal_spacing(self):
