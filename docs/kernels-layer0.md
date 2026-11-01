@@ -1,0 +1,62 @@
+# Layer-0 SM80 Triton kernels
+
+`tools/build_kernels.py` compiles 16 fixed model-shape specializations without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+
+## Reference order and launches
+
+| Reference operation | Kernel | Grid |
+| --- | --- | --- |
+| `_combine`: pending HC block/injection | `hc_combine` | `(M, 4)` |
+| `_mix`: per-stream Gemma RMSNorm | `hc_gemma_rms_norm` | `(M, 4)` |
+| `_mix`: fused down + injection projection | `bf16_gemm` (`N=336,K=10240`) | `(cdiv(M,16),cdiv(336,32))` |
+| `_mix`: low-rank SiLU | `hc_lowrank_silu` | `(M,1)` |
+| `_mix`: up projection | `bf16_gemm` (`N=10240,K=320`) | `(cdiv(M,16),320)` |
+| `_mix`: sigmoid gates and stream mean | `hc_gated_mix` | `(M,1)` |
+| `_gdn`: fused QKVZ projection | `w8a16_gemm` (`N=14336,K=2560`) | `(cdiv(M,16),224)` |
+| `_gdn`: B/A projection | `bf16_gemm` (`N=96,K=2560`) | `(cdiv(M,16),3)` |
+| `run_decode_step`: raw-QKV history snapshot before in-place state update | `gdn_conv_history` | `(M,80)` |
+| `_gdn`: four-tap convolution and committed rolling state | `causal_conv1d_update` | `(B,80)` |
+| `_gdn`: split contiguous Q/K/V head layouts | `gdn_unpack_qkv` | `(M,80)` |
+| `_gdn`: Q/K normalization, decay, delta rule, per-token recurrent snapshots | `fused_sigmoid_gating_delta_rule_update` | `(1,4,B*48)` |
+| `_gdn`: value-head RMSNorm and sigmoid(Z) gate | `gdn_gated_rms_norm` | `(M,48)` |
+| `_gdn`: output projection | `bf16_gemm` (`N=2560,K=6144`) | `(cdiv(M,16),80)` |
+| `_moe`: router projection | `bf16_gemm` (`N=512,K=2560`) | `(cdiv(M,16),16)` |
+| `_moe`: full softmax, stable top 10, selected renormalization | `router_top10` | `(M,1)` |
+| Selected experts: gate/up projection and SiLU-and-mul | `nvfp4_gate_up` | `(M*200,1)` |
+| Selected experts: down projection and router weighting | `nvfp4_down` | `(M*800,1)` |
+| Shared expert: fused gate/up projection | `bf16_gemm` (`N=1280,K=2560`) | `(cdiv(M,16),40)` |
+| Shared expert: SiLU-and-mul | `silu_and_mul` | `(M,1)` |
+| Shared expert: down and scalar-gate projections | `bf16_gemm` (`N=2560,K=640`; `N=1,K=2560`) | `(cdiv(M,16),80)`; `(cdiv(M,16),1)` |
+| `_moe`: routed sum plus sigmoid-gated shared output | `moe_reduce_shared_gate` | `(M,1)` |
+
+The attention and MLP HC sections reuse the same five HC/GEMM entries. HC pending state makes the whole layer token-serial within each request: Rust must not batch all five draft positions through the complete table as though they were independent. It can batch requests at a token position; the GEMM/NVFP4 entries still support flattened buffers up to M=80. Rust advances positions and chooses accepted state slots; those control operations are deliberately not GPU kernels. The QKVZ base passed to convolution points at column 0 with token stride 14336. The Z pointer passed to gated norm points at column 10240 with the same stride. BA columns `0..47` are B and `48..95` are A.
+
+Convolution uses seven columns per state slot (three committed plus four draft), while `gdn_conv_history` writes compact `[M,10240,3]` snapshots and must launch before `causal_conv1d_update` mutates the source slot. Recurrent state uses `[slot,48,128,128]` FP32. Both vendored state kernels retain vLLM's slot-0-null convention, so native state indices must reserve slot 0. `num_accepted_tokens` selects the incoming rollback point; `ssm_state_indices[:,t]` receives the state after token `t`.
+
+NVFP4 experts consume the original modelopt layout, not Marlin-packed weights: packed W13 `[512,1280,1280]` bytes, W13 FP8 scales `[512,1280,160]` bytes, W13 global scales `[512,2]` FP32; packed W2 `[512,2560,320]` bytes, W2 scales `[512,2560,40]` bytes, and W2 global scales `[512]` FP32. The gate global scale is selected with stride 2. FP8 scales are decoded from bits because SM80 Triton lacks the required FP8 conversion.
+
+## Reused and vendored sources
+
+The recovered root is `/home/charrison/Projects/SM80InferrenceEngine/.local/recovered/final-reconstruction/vllm` (`$VLLM`). No recovered file is modified.
+
+- `kernels/layer0/vllm_causal_conv1d.py`: `_causal_conv1d_update_kernel` from `$VLLM/model_executor/layers/mamba/ops/causal_conv1d.py:762-1093`, narrowed to the model's four taps and without PDL. The speculative serving call is at `$VLLM/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:1354-1367` and the fused-norm decode call at `:1728-1738`.
+- `kernels/layer0/vllm_fused_sigmoid_gating.py`: kernel from `$VLLM/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py:24-178`, retaining its Apache/MIT provenance notices. Spec decode launches it at `qwen_gdn_linear_attn.py:1466-1484`. The packed `fused_recurrent_gated_delta_rule_packed_decode` path at `:1688-1699` is non-speculative only; using the speculative-capable kernel for every request keeps snapshot behavior uniform.
+- `kernels/layer0/dense.py`: W8A16 math comes from `patches/vllm/w8a16/low_latency_gemm.py:249-265`; M tiling is added so one entry covers all 80 flattened tokens. The BF16 GEMM is the simple interim kernel permitted by Unit F.
+- `kernels/layer0/moe.py`: E2M1/E4M3 decoding and expert kernels adapt `tools/nvfp4_moe_triton.py:26-117`, with fixed group size 16 and no autotuner or torch wrapper.
+- HC, router, unpacking/snapshot, normalization, activation, and reduction entries are compact native kernels.
+
+## GPU validation still required
+
+Compilation and manifest checks do not establish numerical correctness. On an approved GPU window, compare every entry first, then the complete Rust launch sequence against `tools/reference_layer0.py` and a recovered-vLLM capture. Cover B=1/16, every token count 1..5, empty and populated pending HC state, zero and nonzero recurrent/convolution state, and rollback after every acceptance count. Check exact router expert sets and deterministic ties, router weights, FP8 subnormal scales, W8A16 saturation, and all tolerances in `docs/execution-package.md`. Verify recurrent and convolution snapshots independently before accepting layer output.
+
+Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argument order and widths, grid bounds, shared-memory limits, and BF16 intermediate layouts. Benchmark later; the current tiles are correctness-oriented and are not claimed to match Marlin or cuBLAS performance.
+
+## Reproducible build
+
+```bash
+docker run --rm --entrypoint /opt/v/bin/python \
+  -v "$REPO:/repo" -w /repo IMAGE \
+  tools/build_kernels.py --out build/kernels/layer0
+```
+
+The manifest has no timestamps or host paths. JSON keys and kernel ordering are stable; cubin and PTX hashes can be compared across repeated builds in the same serving image.

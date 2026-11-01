@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Compile the native layer-0 Triton kernels for SM80 without a GPU."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+
+@dataclass(frozen=True)
+class KernelSpec:
+    name: str
+    function: Callable[..., Any]
+    types: dict[str, str]
+    constants: dict[str, Any]
+    num_warps: int
+    num_stages: int
+    grid: str
+
+
+def kernel_specs() -> tuple[KernelSpec, ...]:
+    from kernels.layer0 import dense, gdn, hc, moe
+    from kernels.layer0 import vllm_causal_conv1d as conv
+    from kernels.layer0 import vllm_fused_sigmoid_gating as recurrent
+
+    bf16 = {"x_ptr": "*bf16", "w_ptr": "*bf16", "out_ptr": "*bf16", "M": "i32", "N": "i32", "K": "i32"}
+    return (
+        KernelSpec(
+            "hc_combine", hc.hc_combine_kernel,
+            {"streams_ptr": "*bf16", "block_ptr": "*bf16", "injection_ptr": "*bf16", "has_pending_ptr": "*i32", "out_ptr": "*bf16"},
+            {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",
+        ),
+        KernelSpec(
+            "hc_gemma_rms_norm", hc.hc_gemma_rms_norm_kernel,
+            {"x_ptr": "*bf16", "weight_ptr": "*bf16", "out_ptr": "*bf16", "eps": "fp32"},
+            {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",
+        ),
+        KernelSpec("bf16_gemm", dense.bf16_gemm_kernel, bf16,
+                   {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64}, 4, 3,
+                   "(cdiv(M, 16), cdiv(N, 32), 1)"),
+        KernelSpec(
+            "hc_lowrank_silu", hc.hc_lowrank_silu_kernel,
+            {"x_ptr": "*bf16", "out_ptr": "*bf16"},
+            {"R": 320, "HC": 4, "BLOCK_R": 512}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
+            "hc_gated_mix", hc.hc_gated_mix_kernel,
+            {"normed_ptr": "*bf16", "gates_ptr": "*bf16", "out_ptr": "*bf16"},
+            {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
+            "w8a16_gemm", dense.w8a16_gemm_kernel,
+            {"x_ptr": "*bf16", "w_ptr": "*i8", "s_ptr": "*fp32", "out_ptr": "*bf16", "M": "i32", "N": "i32", "K": "i32"},
+            {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, 4, 3,
+            "(cdiv(M, 16), cdiv(N, 64), 1)",
+        ),
+        KernelSpec(
+            "causal_conv1d_update", conv.causal_conv1d_update_kernel,
+            {
+                "x_ptr": "*bf16", "w_ptr": "*bf16", "bias_ptr": "*bf16",
+                "conv_state_ptr": "*bf16", "conv_state_indices_ptr": "*i32",
+                "num_accepted_tokens_ptr": "*i32", "query_start_loc_ptr": "*i32",
+                "block_idx_last_scheduled_token": "*i32", "initial_state_idx": "*i32",
+                "o_ptr": "*bf16", "batch": "i32", "num_cache_lines": "i32",
+                "stride_x_token": "i64", "stride_o_token": "i64",
+            },
+            {
+                "dim": 10240, "seqlen": 5, "state_len": 7,
+                "stride_x_seq": 0, "stride_x_dim": 1,
+                "stride_w_dim": 4, "stride_w_width": 1,
+                "stride_conv_state_seq": 71680, "stride_conv_state_dim": 7,
+                "stride_conv_state_tok": 1, "stride_state_indices": 5,
+                "stride_o_seq": 0, "stride_o_dim": 1, "null_block_id": 0,
+                "HAS_BIAS": False, "KERNEL_WIDTH": 4, "SILU_ACTIVATION": True,
+                "IS_VARLEN": True, "IS_APC_ENABLED": False,
+                "IS_SPEC_DECODING": True, "NP2_STATELEN": 8,
+                "HAS_NULL_BLOCK": True, "BLOCK_N": 128,
+            }, 4, 2, "(B, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
+            "gdn_conv_history", gdn.gdn_conv_history_kernel,
+            {"qkv_ptr": "*bf16", "conv_state_ptr": "*bf16", "state_indices_ptr": "*i32", "token_request_ptr": "*i32", "query_start_ptr": "*i32", "out_ptr": "*bf16"},
+            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "QKVZ_STRIDE": 14336, "BLOCK_C": 128},
+            4, 2, "(M, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
+            "gdn_unpack_qkv", gdn.gdn_unpack_qkv_kernel,
+            {"conv_ptr": "*bf16", "q_ptr": "*bf16", "k_ptr": "*bf16", "v_ptr": "*bf16"},
+            {"KEY_DIM": 2048, "VALUE_DIM": 6144, "CONV_DIM": 10240, "HEAD_DIM": 128},
+            4, 2, "(M, 80, 1)",
+        ),
+        KernelSpec(
+            "fused_sigmoid_gating_delta_rule_update",
+            recurrent.fused_sigmoid_gating_delta_rule_update_kernel,
+            {
+                "A_log": "*fp32", "a": "*bf16", "b": "*bf16", "dt_bias": "*bf16",
+                "beta": "fp32", "threshold": "fp32", "q": "*bf16", "k": "*bf16",
+                "v": "*bf16", "o": "*bf16", "h0": "*fp32", "ht": "*fp32",
+                "cu_seqlens": "*i32", "ssm_state_indices": "*i32",
+                "num_accepted_tokens": "*i32", "scale": "fp32", "N": "i64", "T": "i64",
+            },
+            {
+                "B": 1, "H": 16, "HV": 48, "K": 128, "V": 128, "BK": 128, "BV": 32,
+                "stride_init_state_token": 786432, "stride_final_state_token": 786432,
+                "stride_indices_seq": 5, "stride_indices_tok": 1,
+                "USE_INITIAL_STATE": True, "INPLACE_FINAL_STATE": True,
+                "USE_QK_L2NORM_IN_KERNEL": True, "IS_VARLEN": True,
+                "IS_CONTINUOUS_BATCHING": True, "IS_SPEC_DECODING": True, "IS_KDA": False,
+            }, 4, 3, "(1, 4, B * 48)",
+        ),
+        KernelSpec(
+            "gdn_gated_rms_norm", gdn.gdn_gated_rms_norm_kernel,
+            {"core_ptr": "*bf16", "z_ptr": "*bf16", "weight_ptr": "*bf16", "out_ptr": "*bf16", "eps": "fp32"},
+            {"NUM_VALUE_HEADS": 48, "VALUE_DIM": 6144, "QKVZ_STRIDE": 14336, "HEAD_DIM": 128},
+            4, 2, "(M, 48, 1)",
+        ),
+        KernelSpec(
+            "router_top10", moe.router_top10_kernel,
+            {"logits_ptr": "*bf16", "ids_ptr": "*i32", "weights_ptr": "*fp32"},
+            {"E": 512, "TOPK": 10, "BLOCK_E": 512}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
+            "silu_and_mul", moe.silu_and_mul_kernel,
+            {"x_ptr": "*bf16", "out_ptr": "*bf16"},
+            {"N": 640, "BLOCK_N": 1024}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
+            "nvfp4_gate_up", moe.nvfp4_gate_up_kernel,
+            {"x": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_ids": "*i32", "act": "*bf16"},
+            {"K": 2560, "N": 640, "TOPK": 10, "GSTRIDE": 2, "BLOCK_N": 32, "BLOCK_K": 128},
+            4, 3, "(M * 10 * 20, 1, 1)",
+        ),
+        KernelSpec(
+            "nvfp4_down", moe.nvfp4_down_kernel,
+            {"act": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_weights": "*fp32", "topk_ids": "*i32", "out": "*bf16"},
+            {"K": 2560, "N": 640, "TOPK": 10, "BLOCK_N": 32, "BLOCK_K": 128},
+            4, 3, "(M * 10 * 80, 1, 1)",
+        ),
+        KernelSpec(
+            "moe_reduce_shared_gate", moe.moe_reduce_shared_gate_kernel,
+            {"partial_ptr": "*bf16", "shared_ptr": "*bf16", "shared_gate_ptr": "*bf16", "out_ptr": "*bf16"},
+            {"H": 2560, "TOPK": 10, "BLOCK_H": 4096}, 4, 2, "(M, 1, 1)",
+        ),
+    )
+
+
+def compile_kernel(spec: KernelSpec, out: Path) -> dict[str, Any]:
+    params = {param.name: param for param in spec.function.params}
+    if set(params) != set(spec.types) | set(spec.constants):
+        raise ValueError(f"{spec.name}: incomplete signature/constexpr definition")
+    runtime_names = [name for name, param in params.items() if not param.is_constexpr]
+    if list(spec.types) != runtime_names:
+        raise ValueError(f"{spec.name}: runtime argument order does not match the kernel")
+    signature = {
+        name: "constexpr" if params[name].is_constexpr else spec.types[name]
+        for name in params
+    }
+    source = ASTSource(fn=spec.function, signature=signature, constexprs=spec.constants)
+    compiled = triton.compile(
+        source,
+        target=GPUTarget("cuda", 80, 32),
+        options={"num_warps": spec.num_warps, "num_stages": spec.num_stages},
+    )
+    cubin = compiled.asm["cubin"]
+    ptx = compiled.asm["ptx"]
+    (out / f"{spec.name}.cubin").write_bytes(cubin)
+    (out / f"{spec.name}.ptx").write_text(ptx, encoding="utf-8", newline="\n")
+    return {
+        "name": spec.name,
+        "entry_symbol": compiled.metadata.name,
+        "arguments": [{"name": name, "type": spec.types[name]} for name in spec.types],
+        "constexprs": spec.constants,
+        "num_warps": spec.num_warps,
+        "num_stages": spec.num_stages,
+        "shared_memory_bytes": compiled.metadata.shared,
+        "grid": spec.grid,
+        "cubin": f"{spec.name}.cubin",
+        "ptx": f"{spec.name}.ptx",
+        "sha256": hashlib.sha256(cubin).hexdigest(),
+    }
+
+
+def build(out: Path) -> dict[str, Any]:
+    out.mkdir(parents=True, exist_ok=True)
+    kernels = [compile_kernel(spec, out) for spec in kernel_specs()]
+    manifest = {
+        "format": "sm80-triton-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "triton_version": triton.__version__,
+        "kernels": kernels,
+    }
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=Path("build/kernels/layer0"))
+    args = parser.parse_args()
+    manifest = build(args.out)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,96 @@
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def gdn_unpack_qkv_kernel(
+    conv_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    KEY_DIM: tl.constexpr,
+    VALUE_DIM: tl.constexpr,
+    CONV_DIM: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    token = tl.program_id(0)
+    chunk = tl.program_id(1)
+    offs = tl.arange(0, HEAD_DIM)
+    key_chunks: tl.constexpr = KEY_DIM // HEAD_DIM
+    if chunk < key_chunks:
+        tl.store(q_ptr + token * KEY_DIM + chunk * HEAD_DIM + offs,
+                 tl.load(conv_ptr + token * CONV_DIM + chunk * HEAD_DIM + offs))
+    elif chunk < 2 * key_chunks:
+        source_chunk = chunk
+        output_chunk = chunk - key_chunks
+        tl.store(k_ptr + token * KEY_DIM + output_chunk * HEAD_DIM + offs,
+                 tl.load(conv_ptr + token * CONV_DIM + source_chunk * HEAD_DIM + offs))
+    else:
+        source_chunk = chunk
+        output_chunk = chunk - 2 * key_chunks
+        tl.store(v_ptr + token * VALUE_DIM + output_chunk * HEAD_DIM + offs,
+                 tl.load(conv_ptr + token * CONV_DIM + source_chunk * HEAD_DIM + offs))
+
+
+@triton.jit
+def gdn_conv_history_kernel(
+    qkv_ptr,
+    conv_state_ptr,
+    state_indices_ptr,
+    token_request_ptr,
+    query_start_ptr,
+    out_ptr,
+    CONV_DIM: tl.constexpr,
+    CONV_STATE_STRIDE: tl.constexpr,
+    QKVZ_STRIDE: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    token = tl.program_id(0)
+    channel = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = channel < CONV_DIM
+    request = tl.load(token_request_ptr + token)
+    bos = tl.load(query_start_ptr + request)
+    state = tl.load(state_indices_ptr + request)
+    for column in tl.static_range(3):
+        local = token - bos + column - 3
+        initial = tl.load(
+            conv_state_ptr
+            + state * CONV_DIM * CONV_STATE_STRIDE
+            + channel * CONV_STATE_STRIDE
+            + column,
+            mask=mask & (local < 0),
+            other=0.0,
+        )
+        projected = tl.load(
+            qkv_ptr + (bos + local) * QKVZ_STRIDE + channel,
+            mask=mask & (local >= 0),
+            other=0.0,
+        )
+        tl.store(
+            out_ptr + token * CONV_DIM * 3 + channel * 3 + column,
+            tl.where(local < 0, initial, projected),
+            mask=mask,
+        )
+
+
+@triton.jit
+def gdn_gated_rms_norm_kernel(
+    core_ptr,
+    z_ptr,
+    weight_ptr,
+    out_ptr,
+    eps,
+    NUM_VALUE_HEADS: tl.constexpr,
+    VALUE_DIM: tl.constexpr,
+    QKVZ_STRIDE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    offs = tl.arange(0, HEAD_DIM)
+    core = tl.load(core_ptr + (token * NUM_VALUE_HEADS + head) * HEAD_DIM + offs).to(tl.float32)
+    z = tl.load(z_ptr + token * QKVZ_STRIDE + head * HEAD_DIM + offs).to(tl.float32)
+    weight = tl.load(weight_ptr + offs).to(tl.float32)
+    normalized = core * tl.rsqrt(tl.sum(core * core, axis=0) / HEAD_DIM + eps) * weight
+    result = normalized * tl.sigmoid(z)
+    tl.store(out_ptr + token * VALUE_DIM + head * HEAD_DIM + offs, result.to(tl.bfloat16))
