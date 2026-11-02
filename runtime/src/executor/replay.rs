@@ -669,6 +669,33 @@ mod tests {
     }
 
     #[test]
+    fn schedule_continues_across_prefill_files() {
+        let names = vec![
+            "prefill_000000".to_owned(),
+            "prefill_000001".to_owned(),
+            "decode_000000".to_owned(),
+        ];
+        let positions = vec![
+            (0..5).collect::<Vec<i64>>(),
+            (5..9).collect(),
+            (9..14).collect(),
+        ];
+        let chunks = schedule(&names, &positions).unwrap();
+        let summary: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.step,
+                    chunk.positions[0],
+                    chunk.tokens.len(),
+                    chunk.accepted,
+                )
+            })
+            .collect();
+        assert_eq!(summary, [(0, 0, 5, 4), (1, 5, 4, 3), (2, 9, 5, 4)]);
+    }
+
+    #[test]
     fn envelope_files_parse_per_layer_and_mode() {
         let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [0, 5],
             "envelope": {"5": {"chained": {"streams": {"p99": 0.001, "max": 0.01, "n": 5}},

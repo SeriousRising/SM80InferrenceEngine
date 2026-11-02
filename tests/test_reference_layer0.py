@@ -343,6 +343,44 @@ class ReferenceLayer0Tests(unittest.TestCase):
         for name in vars(actual):
             self.assert_array_equal(getattr(actual, name), getattr(expected, name))
 
+    def test_router_rounds_to_bf16_and_breaks_ties_toward_lower_expert_ids(self):
+        layer = make_tiny_layer()
+        layer.tensors["router"].fill(0.0)
+        layer.tensors["router"][:, 0] = -10.0
+        layer.tensors["router"][0, 0] = 1.0
+        layer.tensors["router"][1, 0] = 1.002
+        x = np.zeros(layer.config.hidden_size, dtype=np.float32)
+        x[0] = 1.0
+        _, indices, _, logits = layer._moe(x)
+        self.assert_array_equal(indices, [0, 1])
+        self.assertEqual(logits[0], 1.0)
+        self.assertEqual(logits[1], 1.0)
+
+    def test_router_teacher_force_uses_an_allowed_captured_tie_set(self):
+        layer = make_tiny_layer()
+        layer.tensors["router"].fill(0.0)
+        rng = np.random.default_rng(10)
+        state = make_state(layer, rng)
+        tokens = rng.standard_normal(
+            (1, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32
+        )
+        natural = run_decode_step(layer, [tokens], [state])[0]
+        forced_ids = np.array([[2, 1]], dtype=np.int32)
+        forced = run_decode_step(
+            layer, [tokens], [state], [forced_ids], [np.zeros((1, 6), dtype=np.float32)]
+        )[0]
+        self.assert_array_equal(natural.router_indices[0], [0, 1])
+        self.assert_array_equal(forced.router_indices, forced_ids)
+        self.assertFalse(np.array_equal(natural.pending_block, forced.pending_block))
+        rejected = run_decode_step(
+            layer,
+            [tokens],
+            [state],
+            [forced_ids],
+            [np.array([[3.0, 3.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)],
+        )[0]
+        self.assert_array_equal(rejected.router_indices, natural.router_indices)
+
     def test_speculative_tokens_match_sequential_decode(self):
         layer = make_tiny_layer()
         rng = np.random.default_rng(11)

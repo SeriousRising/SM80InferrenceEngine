@@ -2067,6 +2067,98 @@ fn range_step_with_ple_matches_golden_launches_and_stages_embeddings() {
 }
 
 #[test]
+fn flatten_injections_places_compact_tokens_per_layer_slot() {
+    let injection = |streams: Vec<Vec<u16>>, pending: bool| LayerInjection {
+        streams_bf16: streams,
+        pending_block_bf16: pending.then(|| vec![vec![7; 2 * HIDDEN_SIZE], vec![8; HIDDEN_SIZE]]),
+        pending_injection_bf16: pending
+            .then(|| vec![vec![9; 2 * HC_STREAMS], vec![10; HC_STREAMS]]),
+    };
+    let flat = flatten_injections(
+        &[2, 1],
+        3,
+        &[
+            injection(vec![vec![1; 2 * HC_WIDTH], vec![2; HC_WIDTH]], true),
+            injection(vec![vec![3; 2 * HC_WIDTH], vec![4; HC_WIDTH]], false),
+        ],
+    )
+    .unwrap();
+    let slot = MAX_TOKENS * MAX_REQUESTS;
+    assert_eq!(flat.streams[0], 1);
+    assert_eq!(flat.streams[2 * HC_WIDTH], 2);
+    assert_eq!(flat.streams[slot * HC_WIDTH], 3);
+    assert_eq!(flat.streams[(slot + 2) * HC_WIDTH], 4);
+    assert_eq!(flat.block[0], 7);
+    assert_eq!(flat.block[2 * HIDDEN_SIZE], 8);
+    assert_eq!(flat.injection[0], 9);
+    assert_eq!(flat.has_pending[..4], [1, 1, 1, 0]);
+    assert!(
+        flat.has_pending[slot..slot + 3]
+            .iter()
+            .all(|flag| *flag == 0)
+    );
+
+    // Wrong slot count, ragged rows and half a pending pair are typed errors.
+    assert!(matches!(
+        flatten_injections(&[1], 3, &[]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    let mut ragged = injection(vec![vec![0; HC_WIDTH]], false);
+    ragged.streams_bf16[0].pop();
+    assert!(matches!(
+        flatten_injections(&[1], 2, &[ragged]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    let mut half = injection(vec![vec![0; HC_WIDTH]], false);
+    half.pending_block_bf16 = Some(vec![vec![0; HIDDEN_SIZE]]);
+    assert!(matches!(
+        flatten_injections(&[1], 2, &[half]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    assert!(flatten_injections(&[1], 1, &[]).unwrap().streams.is_empty());
+}
+
+#[test]
+fn isolated_step_keeps_the_chained_launch_list_and_stays_eager() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let directory = kernels();
+    let table = ple_directory();
+    let mut options = ple_options(&package, &table);
+    options.cuda_graph = true;
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    let decodes = vec![decode(request, 2)];
+    let injections: Vec<_> = (0..2)
+        .map(|_| LayerInjection {
+            streams_bf16: vec![vec![0; 2 * HC_WIDTH]],
+            pending_block_bf16: Some(vec![vec![0; 2 * HIDDEN_SIZE]]),
+            pending_injection_bf16: Some(vec![vec![0; 2 * HC_STREAMS]]),
+        })
+        .collect();
+    mock::clear_launches();
+    mock::clear_graph_launches();
+    let (output, timing) = executor.step_isolated_timed(&decodes, &injections).unwrap();
+    let isolated: Vec<_> = mock::launches()
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(isolated, range_golden(2, 1));
+    assert!(!timing.graph.replay);
+    assert_eq!(mock::graph_launch_count(), 0);
+    assert_eq!(executor.graph_bucket_count(), 0);
+    assert_eq!(output.layers.len(), 3);
+    executor.commit(request, 1).unwrap();
+    // A wrong injection count fails before any launch.
+    mock::clear_launches();
+    assert!(matches!(
+        executor.step_isolated_timed(&decodes, &injections[..1]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    assert!(mock::launches().is_empty());
+}
+
+#[test]
 fn range_commit_restores_every_layer_and_the_ple_state() {
     let ctx = context();
     let package = range_package(2, true);
@@ -2302,6 +2394,57 @@ fn capture_range_reads_layer_prefixed_arrays_and_checks_the_ple_lookup() {
     .unwrap();
     assert!(report.passed);
     assert_eq!(report.timing.step.kernels.len(), 3 * 29 + 3);
+}
+
+#[test]
+fn capture_rejects_missing_layer_arrays_and_out_of_range_ple_windows() {
+    let captures = Directory::new();
+    write_npz(
+        &captures.0.join("decode_000003.npz"),
+        spec_capture_arrays(""),
+    );
+    let parsed = NpzFile::read(captures.0.join("decode_000003.npz")).unwrap();
+    let error = super::capture::read_requests(&parsed, "layer01_")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("layer01_input_positions"));
+
+    let mut arrays = spec_capture_arrays("");
+    arrays.extend(spec_capture_arrays("layer01_"));
+    arrays.extend(spec_capture_arrays("layer02_"));
+    arrays.extend([
+        (
+            "layer01_ple_input_ids".to_owned(),
+            values_i64(&[2], &[0, 0]),
+        ),
+        (
+            "layer01_ple_ngram_context".to_owned(),
+            values_i64(&[1, 2], &[0, 0]),
+        ),
+        (
+            "layer01_ple_ngram_ids".to_owned(),
+            values_i64(&[2, 16], &[0; 32]),
+        ),
+        (
+            "layer01_ple_embeddings".to_owned(),
+            zeros_f32(&[2, PLE_EMBED]),
+        ),
+        (
+            "layer01_ple_spec_conv_before".to_owned(),
+            zeros_f32(&[1, HC_WIDTH, PLE_STATE_LEN]),
+        ),
+        (
+            "layer01_ple_spec_conv_after".to_owned(),
+            zeros_f32(&[1, HC_WIDTH, PLE_STATE_LEN]),
+        ),
+    ]);
+    write_npz(&captures.0.join("decode_000004.npz"), arrays);
+    let parsed = NpzFile::read(captures.0.join("decode_000004.npz")).unwrap();
+    let requests = super::capture::read_requests(&parsed, "layer02_").unwrap();
+    let error = super::capture::read_ple(&parsed, "layer01_", &requests)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("out of range"));
 }
 
 /// CPU check of the host PLE lookup against a real Unit R capture:
@@ -3265,6 +3408,50 @@ fn isolated_requests_take_their_own_inputs_at_every_later_layer() {
                 layer + 1
             );
         }
+    }
+}
+
+#[test]
+fn isolated_step_supports_six_qsa_layers_and_id_only_requests() {
+    let ctx = context();
+    let package = hybrid_package_through(23, true);
+    let (directory, table, qsa) = (kernels(), embedding_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    assert_eq!(kinds.iter().filter(|&&qsa| qsa).count(), 6);
+    let request = executor.acquire().unwrap();
+    executor
+        .initialize(request, &fresh_state_for(&kinds))
+        .unwrap();
+    let decodes = [DecodeRequest {
+        tokens_bf16: Vec::new(),
+        token_ids: vec![2, 5],
+        ..decode(request, 0)
+    }];
+    let injections: Vec<_> = (1..=23_u16)
+        .map(|layer| LayerInjection {
+            streams_bf16: vec![vec![layer; 2 * HC_WIDTH]],
+            pending_block_bf16: Some(vec![vec![layer; 2 * HIDDEN_SIZE]]),
+            pending_injection_bf16: Some(vec![vec![layer; 2 * HC_STREAMS]]),
+        })
+        .collect();
+    let (output, timing) = executor.step_isolated_timed(&decodes, &injections).unwrap();
+    assert!(!timing.graph.replay);
+    assert_eq!(output.layers.len(), 24);
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|launch| launch.name == "qsa_select_kernel")
+            .count(),
+        6
+    );
+    assert_eq!(mock::graph_launch_count(), 0);
+    for layer in [3, 7, 11, 15, 19, 23] {
+        assert_eq!(output.layers[layer].requests[0].snapshots.len(), 2);
     }
 }
 

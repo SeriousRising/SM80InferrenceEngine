@@ -458,3 +458,23 @@ done
 ```
 
 Pass: `OVERALL PASS` on all three shapes with and without `--cuda-graph`; `capture-range PASS` on all 8 steps with `--cuda-graph`; every `--compare-eager` run `passed` with `first_difference: null` and `replay_steps >= 2`. Timing: compare `host_enqueue_median_ms` eager vs graph per shape (graph should collapse the launch part toward the staging floor; the first-step instantiate appears once) and check `gpu_median_ms` does not regress. Failure triage: `cuStreamBeginCapture`/`cuStreamEndCapture`/`cuGraphInstantiateWithFlags` errors point at a non-capturable call inside `launch_step` (candidates: a fresh cuBLASLt plan during capture if a GEMM shape bypassed the warmup, or a library-internal allocation); a `first_difference` at a QSA field with clean GDN fields points at a bucket that replayed across a position-derived shape change (the QSA sub-bucket in `GraphKey`).
+
+## Isolated capture gate, layers 0-3 (prepared, not run)
+
+Capture mode now runs every decode step twice (`docs/execution-package.md`, revision 2026-11-02-ISOLATED). The acceptance gate is the isolated run: each layer takes vLLM's captured inputs for that layer and gates against the isolated envelopes. The chained run follows from the same captured states as a drift report; layers downstream of a native router tie/near-tie exception print `chained: skipped (upstream tie at layer N token t)` and are not gated. Output prints one `layer N isolated` and one `layer N chained` block per layer, then `capture-range PASS/FAIL` (isolated, plus chained where it applies). The isolated step is always eager, so leave `--cuda-graph` off for this gate; `--bench` still times the normal chained step.
+
+In an approved window, after the Unit T sync and kernel rebuild steps, from `runtime/` on VM131:
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
+    --package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 \
+    --qsa-kernels ../build/kernels/qsa --ple-dir "$PLE" \
+    --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 50 --timing-json "../.local/timing/isolated-range0-3-capture-$step.json" || exit
+done
+```
+
+Pass: `capture-range PASS` on all 8 steps. Expect `chained: skipped` lines on steps where native routing takes a tie exception at layers 1-3 (7 of 8 steps at the TIES head; only `decode_000006` was exception-free chained). An isolated failure is a real per-layer regression: read that layer's `isolated` block first; a chained failure with no skip line upstream of it is drift beyond the chained envelope, not a tie artifact.

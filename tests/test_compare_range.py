@@ -95,6 +95,33 @@ class PoolTest(unittest.TestCase):
         streams.add([64.4, 66.0], [64.0, 64.0])
         self.assertEqual(streams.summary()["fixed_tolerance_failures"], 1)
 
+    def test_teacher_forced_router_tie_stays_in_the_envelope(self):
+        report = compare_range.LayerReport()
+        output = types.SimpleNamespace(
+            router_indices=np.array([[0, 2]], np.int32),
+            router_logits=np.array([[2.0, 2.0, 2.0]], np.float32),
+            router_weights=np.array([[0.5, 0.5]], np.float32),
+            streams=np.zeros((1, 4, 1), np.float32),
+            pending_block=np.zeros((1, 1), np.float32),
+            pending_injection=np.zeros((1, 1), np.float32),
+            selected=None,
+        )
+        arrays = {
+            "router_indices": np.array([[0, 2]], np.int32),
+            "router_logits": np.array([[2.0, 2.0, 2.0]], np.float32),
+            "router_weights": np.array([[0.5, 0.5]], np.float32),
+            "output_streams": np.zeros((1, 4, 1), np.float32),
+            "output_pending_block": np.zeros((1, 1), np.float32),
+            "output_pending_injection": np.zeros((1, 1), np.float32),
+            "qsa_selected": None,
+        }
+        compare_range.compare_layer(report, output, arrays, 0, np.array([0]), "test")
+        self.assertEqual(report.router["mismatched"], 0)
+        self.assertEqual(report.router["natural_matched"], 0)
+        self.assertEqual(report.router["teacher_forced"], 1)
+        self.assertEqual(report.router["tie"], 0)
+        self.assertEqual(report.pools["pending_block"].excluded_tokens, 0)
+
     def test_envelope_document_matches_the_rust_reader(self):
         report = compare_range.LayerReport()
         report.pool("streams").add([0.0, 0.25], [0.0, 0.0])

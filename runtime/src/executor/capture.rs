@@ -9,8 +9,9 @@ use crate::reference::{
 };
 
 use super::compare::{
-    ENVELOPE_SCALE, Envelope, ErrorStats, OutputComparisons, compare_router_sets, envelope_for,
-    selection_tie, verdict,
+    ENVELOPE_SCALE, Envelope, EnvelopeMode, ErrorStats, OutputComparisons, UpstreamExceptions,
+    compare_router_sets, envelope_for_mode, selection_tie, shared_router_weights,
+    upstream_exceptions, verdict,
 };
 use super::e1::{
     BenchmarkReport, PhaseTiming, benchmark_report, bf16_to_f32, expect_shape, f32_to_bf16,
@@ -19,8 +20,8 @@ use super::npz::NpzFile;
 use super::qsa::{COMPRESS_RATIO, INDEX_DIM, RING, SELECTION_STRIDE};
 use super::{
     CONV_DIM, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, InitialState,
-    Layer0Executor, LayerState, PLE_STATE_LEN, PendingInput, QSA_ROW, QsaHistory,
-    RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput,
+    Layer0Executor, LayerInjection, LayerState, PLE_STATE_LEN, PendingInput, QSA_ROW, QsaHistory,
+    RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput, StepOutput,
 };
 
 /// Array-name prefix of one layer in a capture: layer 0 is unprefixed, layer L uses
@@ -33,16 +34,13 @@ pub(super) fn layer_prefix(layer: u32) -> String {
     }
 }
 
-/// `{prefix}{name}`, falling back to the unprefixed step-wide array.
+/// `{prefix}{name}`; layers above zero never fall back to layer 0's arrays.
 fn layer_array<'a>(
     capture: &'a NpzFile,
     prefix: &str,
     name: &str,
 ) -> Result<&'a super::npz::NpyArray, ExecutorError> {
-    match capture.arrays.get(&format!("{prefix}{name}")) {
-        Some(array) => Ok(array),
-        None => capture.get(name),
-    }
+    capture.get(&format!("{prefix}{name}"))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -59,6 +57,10 @@ pub(super) struct CaptureRequest {
     token_indices: Vec<usize>,
     input: RequestInput,
     pub(super) state: RequestState,
+    /// This layer's captured per-token entry pending (block `[tokens, hidden]`,
+    /// injection `[tokens, streams]` flattened); None when the capture has none.
+    /// Feeds the isolated step; `state.pending_*` keeps only the first token.
+    pending_tokens: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 impl CaptureRequest {
@@ -80,6 +82,7 @@ impl CaptureRequest {
                 pending_block: None,
                 pending_injection: None,
             },
+            pending_tokens: None,
         }
     }
 }
@@ -257,7 +260,7 @@ fn graph_parity_with_executors(
             return Ok(report);
         }
         for (eager_decode, graph_decode) in eager_decodes.iter().zip(&graph_decodes) {
-            let tokens = eager_decode.tokens_bf16.len() / (HC_STREAMS * HIDDEN_SIZE);
+            let tokens = eager_decode.token_count();
             eager.commit(eager_decode.request, tokens - 1)?;
             graph.commit(graph_decode.request, tokens - 1)?;
         }
@@ -411,6 +414,12 @@ fn run_with_executor(
     if step.is_empty() || step.contains(['/', '\\', '\0']) || step == "." || step == ".." {
         return Err(ExecutorError::Npz("invalid capture step name".to_owned()));
     }
+    // The envelopes are measured on decode steps only (revision 2026-11-02-TIES).
+    if step_order(step).is_none_or(|(decode, _)| !decode) {
+        return Err(ExecutorError::Npz(format!(
+            "capture mode gates decode steps only, not {step}"
+        )));
+    }
     let capture = NpzFile::read(capture_dir.join(format!("{step}.npz")))?;
     let layers = executor.layers().to_vec();
     let kinds: Vec<bool> = executor.layer_kinds().collect();
@@ -457,40 +466,40 @@ fn run_with_executor(
         Some((layer, _)) => Some(read_ple(&capture, &layer_prefix(layer), requests)?),
         None => None,
     };
+    // Initial states are kept: the chained run re-initializes from them after the
+    // isolated run commits, so both runs start from the captured `*_before` states.
+    let mut initials = Vec::with_capacity(requests.len());
     let mut decodes = Vec::with_capacity(requests.len());
     for (index, request) in requests.iter().enumerate() {
         let handle = executor.acquire()?;
-        executor.initialize(
-            handle,
-            &InitialState {
-                layers: per_layer
-                    .iter()
-                    .zip(&histories)
-                    .map(|(layer, history)| LayerState {
-                        conv_history_bf16: layer[index]
-                            .state
-                            .conv_history
-                            .iter()
-                            .copied()
-                            .map(f32_to_bf16)
-                            .collect(),
-                        recurrent_f32: layer[index].state.recurrent.clone(),
-                        qsa: history.clone(),
-                    })
-                    .collect(),
-                position: request.state.position,
-                ngram_context: ple
-                    .as_ref()
-                    .map_or_else(Vec::new, |ple| ple.contexts[index].clone()),
-                ple_conv_bf16: ple.as_ref().map_or_else(Vec::new, |ple| {
-                    ple.histories[index]
+        initials.push(InitialState {
+            layers: per_layer
+                .iter()
+                .zip(&histories)
+                .map(|(layer, history)| LayerState {
+                    conv_history_bf16: layer[index]
+                        .state
+                        .conv_history
                         .iter()
                         .copied()
                         .map(f32_to_bf16)
-                        .collect()
-                }),
-            },
-        )?;
+                        .collect(),
+                    recurrent_f32: layer[index].state.recurrent.clone(),
+                    qsa: history.clone(),
+                })
+                .collect(),
+            position: request.state.position,
+            ngram_context: ple
+                .as_ref()
+                .map_or_else(Vec::new, |ple| ple.contexts[index].clone()),
+            ple_conv_bf16: ple.as_ref().map_or_else(Vec::new, |ple| {
+                ple.histories[index]
+                    .iter()
+                    .copied()
+                    .map(f32_to_bf16)
+                    .collect()
+            }),
+        });
         decodes.push(DecodeRequest {
             request: handle,
             tokens_bf16: request
@@ -516,6 +525,10 @@ fn run_with_executor(
             layer_inputs: Vec::new(),
         });
     }
+    for (decode, initial) in decodes.iter().zip(&initials) {
+        executor.initialize(decode.request, initial)?;
+    }
+    let injections = layer_injections(&per_layer[1..])?;
     let reference_outputs = match reference.filter(|model| !model.layers.is_empty()) {
         Some(model) => {
             let inputs: Vec<_> = requests
@@ -551,34 +564,268 @@ fn run_with_executor(
                         .map_or_else(Vec::new, |ple| ple.histories[index].clone()),
                 })
                 .collect();
+            let teacher_force = (0..model.layers.len())
+                .map(|position| {
+                    let captured = capture
+                        .get(&format!("{}router_indices", prefixes[position]))?
+                        .i32()?;
+                    Ok(per_layer[position]
+                        .iter()
+                        .map(|request| {
+                            request
+                                .token_indices
+                                .iter()
+                                .flat_map(|&flat| captured[flat * 10..(flat + 1) * 10].to_vec())
+                                .collect()
+                        })
+                        .collect::<Vec<Vec<i32>>>())
+                })
+                .collect::<Result<Vec<Vec<Vec<i32>>>, ExecutorError>>()?;
+            let teacher_logits = (0..model.layers.len())
+                .map(|position| {
+                    let captured = capture
+                        .get(&format!("{}router_logits", prefixes[position]))?
+                        .f32()?;
+                    Ok(per_layer[position]
+                        .iter()
+                        .map(|request| {
+                            request
+                                .token_indices
+                                .iter()
+                                .flat_map(|&flat| captured[flat * 512..(flat + 1) * 512].to_vec())
+                                .collect()
+                        })
+                        .collect::<Vec<Vec<f32>>>())
+                })
+                .collect::<Result<Vec<Vec<Vec<f32>>>, ExecutorError>>()?;
             Some(
                 model
-                    .run_decode_step(&inputs, &states)
+                    .run_decode_step_with_teacher_force(
+                        &inputs,
+                        &states,
+                        &teacher_force,
+                        &teacher_logits,
+                    )
                     .map_err(|error| ExecutorError::Npz(error.to_string()))?,
             )
         }
         None => None,
     };
-    let (native, step_timing) = executor.step_timed(&decodes)?;
+    // Acceptance gate: the isolated run, every layer fed vLLM's captured inputs for
+    // that layer. A single-layer range has nothing to inject, so it gates once.
+    // The teacher-forced reference is chained, so it only accompanies the chained run.
+    let single = layers.len() == 1;
+    let (native, step_timing) = if single {
+        executor.step_timed(&decodes)?
+    } else {
+        executor.step_isolated_timed(&decodes, &injections)?
+    };
     timing.step = step_timing;
     let started = Instant::now();
+    let mut passed = compare_step(
+        &executor,
+        &capture,
+        &prefixes,
+        &layers,
+        &kinds,
+        &per_layer,
+        &ple,
+        &native,
+        if single {
+            reference_outputs.as_ref()
+        } else {
+            None
+        },
+        if single {
+            EnvelopeMode::Chained
+        } else {
+            EnvelopeMode::Isolated
+        },
+        None,
+    )?;
+    commit_decodes(&mut executor, &decodes)?;
+    if !single {
+        // Drift report: the chained run from the same captured states. A request's
+        // layers downstream of a native router tie/near-tie exception are reported
+        // but not gated: the different expert set, not kernel error, drives them.
+        for (decode, initial) in decodes.iter().zip(&initials) {
+            executor.initialize(decode.request, initial)?;
+        }
+        let (chained, _) = executor.step_timed(&decodes)?;
+        let exceptions = prefixes
+            .iter()
+            .enumerate()
+            .map(|(position, prefix)| {
+                per_layer[position]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, request)| {
+                        native_exceptions(
+                            &capture,
+                            prefix,
+                            request,
+                            &chained.layers[position].requests[index],
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let upstream = upstream_exceptions(&exceptions, &layers);
+        passed &= compare_step(
+            &executor,
+            &capture,
+            &prefixes,
+            &layers,
+            &kinds,
+            &per_layer,
+            &ple,
+            &chained,
+            reference_outputs.as_ref(),
+            EnvelopeMode::Chained,
+            Some(&upstream),
+        )?;
+        commit_decodes(&mut executor, &decodes)?;
+    }
+    timing.comparison_seconds = started.elapsed().as_secs_f64();
+    if !single {
+        println!("capture-range {}", verdict(passed));
+    }
+    let mut benchmark = None;
+    if benchmark_steps > 0 {
+        let mut steps = Vec::with_capacity(benchmark_steps);
+        for _ in 0..benchmark_steps {
+            steps.push(executor.bench_step(&decodes)?);
+            commit_decodes(&mut executor, &decodes)?;
+        }
+        benchmark = Some(benchmark_report(steps));
+    }
+    Ok(CaptureReport {
+        passed,
+        timing,
+        benchmark,
+    })
+}
+
+fn commit_decodes(
+    executor: &mut Layer0Executor<'_>,
+    decodes: &[DecodeRequest],
+) -> Result<(), ExecutorError> {
+    for decode in decodes {
+        let tokens = decode.token_count();
+        executor.commit(decode.request, tokens - 1)?;
+    }
+    Ok(())
+}
+
+/// Isolated-step injections of layers after the first, from their captured inputs.
+fn layer_injections(layers: &[Vec<CaptureRequest>]) -> Result<Vec<LayerInjection>, ExecutorError> {
+    layers
+        .iter()
+        .map(|requests| {
+            let convert = |values: &[f32]| values.iter().copied().map(f32_to_bf16).collect();
+            let pending = requests
+                .iter()
+                .map(|request| request.pending_tokens.is_some());
+            let (block, injection) = if pending.clone().all(|flag| flag) {
+                (
+                    Some(
+                        requests
+                            .iter()
+                            .map(|request| convert(&request.pending_tokens.as_ref().unwrap().0))
+                            .collect(),
+                    ),
+                    Some(
+                        requests
+                            .iter()
+                            .map(|request| convert(&request.pending_tokens.as_ref().unwrap().1))
+                            .collect(),
+                    ),
+                )
+            } else if pending.clone().all(|flag| !flag) {
+                (None, None)
+            } else {
+                return Err(ExecutorError::Npz(
+                    "capture layer mixes requests with and without entry pending".to_owned(),
+                ));
+            };
+            Ok(LayerInjection {
+                streams_bf16: requests
+                    .iter()
+                    .map(|request| convert(&request.input.streams))
+                    .collect(),
+                pending_block_bf16: block,
+                pending_injection_bf16: injection,
+            })
+        })
+        .collect()
+}
+
+/// Per-token native router tie/near-tie exceptions of one request against the capture.
+fn native_exceptions(
+    capture: &NpzFile,
+    layer: &str,
+    request: &CaptureRequest,
+    native: &NativeRequestOutput,
+) -> Result<Vec<bool>, ExecutorError> {
+    let captured_ids = capture.get(&format!("{layer}router_indices"))?.i32()?;
+    let captured_logits = capture.get(&format!("{layer}router_logits"))?.f32()?;
+    let tokens = request.token_indices.len();
+    let request_ids: Vec<i32> = request
+        .token_indices
+        .iter()
+        .flat_map(|&flat| captured_ids[flat * 10..(flat + 1) * 10].to_vec())
+        .collect();
+    let request_logits: Vec<f32> = request
+        .token_indices
+        .iter()
+        .flat_map(|&flat| captured_logits[flat * 512..(flat + 1) * 512].to_vec())
+        .collect();
+    Ok(compare_router_sets(
+        &native.router_indices[..tokens * 10],
+        &request_ids,
+        Some(&request_logits),
+        10,
+        &mut OutputComparisons::default(),
+    ))
+}
+
+/// Compares one native step against the capture under `mode`'s envelopes. Requests
+/// with an upstream exception (`upstream[position][request]`) are skipped, not gated.
+#[allow(clippy::too_many_arguments)]
+fn compare_step(
+    executor: &Layer0Executor<'_>,
+    capture: &NpzFile,
+    prefixes: &[String],
+    layers: &[u32],
+    kinds: &[bool],
+    per_layer: &[Vec<CaptureRequest>],
+    ple: &Option<CapturePle>,
+    native: &StepOutput,
+    reference_outputs: Option<&Vec<Vec<RequestOutput>>>,
+    mode: EnvelopeMode,
+    upstream: Option<&UpstreamExceptions>,
+) -> Result<bool, ExecutorError> {
     let mut passed = true;
-    let single = layers == [0];
+    let single = layers.len() == 1;
     for (position, prefix) in prefixes.iter().enumerate() {
+        let skipped = |index: usize| upstream.and_then(|rows| rows[position][index]);
         let mut report = CaptureComparison {
             layer: layers[position],
             qsa: kinds[position],
+            mode,
             ..CaptureComparison::default()
         };
         for (index, request) in per_layer[position].iter().enumerate() {
+            if skipped(index).is_some() {
+                continue;
+            }
             compare_request(
-                &executor,
-                &capture,
+                executor,
+                capture,
                 prefix,
                 request,
                 &native.layers[position].requests[index],
                 reference_outputs
-                    .as_ref()
                     .and_then(|outputs| outputs.get(position))
                     .map(|outputs| &outputs[index]),
                 None,
@@ -587,7 +834,7 @@ fn run_with_executor(
             )?;
         }
         if !single {
-            println!("layer {}", layers[position]);
+            println!("layer {} {}", layers[position], mode.label());
         }
         if let (Some(ple), Some((layer, host))) = (&ple, executor.ple_host())
             && layer == layers[position]
@@ -596,6 +843,9 @@ fn run_with_executor(
             let tolerance = executor.tolerance("gdn_conv").unwrap();
             let size = PLE_WIDTH * PLE_STATE_LEN;
             for (index, request) in per_layer[position].iter().enumerate() {
+                if skipped(index).is_some() {
+                    continue;
+                }
                 let output = &native.layers[position].requests[index];
                 let tokens = request.token_indices.len();
                 // Non-speculative captures keep only the final state, like the GDN state gates.
@@ -622,33 +872,17 @@ fn run_with_executor(
         }
         passed &= report.passed();
         report.print();
-    }
-    timing.comparison_seconds = started.elapsed().as_secs_f64();
-    if !single {
-        println!("capture-range {}", verdict(passed));
-    }
-
-    for decode in &decodes {
-        let tokens = decode.token_count();
-        executor.commit(decode.request, tokens - 1)?;
-    }
-    let mut benchmark = None;
-    if benchmark_steps > 0 {
-        let mut steps = Vec::with_capacity(benchmark_steps);
-        for _ in 0..benchmark_steps {
-            steps.push(executor.bench_step(&decodes)?);
-            for decode in &decodes {
-                let tokens = decode.token_count();
-                executor.commit(decode.request, tokens - 1)?;
+        let mut noted = Vec::new();
+        for index in 0..per_layer[position].len() {
+            if let Some((layer, token)) = skipped(index)
+                && !noted.contains(&(layer, token))
+            {
+                noted.push((layer, token));
+                println!("chained: skipped (upstream tie at layer {layer} token {token})");
             }
         }
-        benchmark = Some(benchmark_report(steps));
     }
-    Ok(CaptureReport {
-        passed,
-        timing,
-        benchmark,
-    })
+    Ok(passed)
 }
 
 /// PLE inputs and state of the captured PLE layer, per request in `requests` order.
@@ -758,32 +992,39 @@ pub(super) fn read_ple(
         };
         // The committed history starts at the accepted-count offset (ops/ple.py:382-386).
         let offset = match request.group {
-            Group::Spec => request
-                .accepted
-                .saturating_sub(1)
-                .min(window - PLE_STATE_LEN),
+            Group::Spec => request.accepted.checked_sub(1).ok_or_else(|| {
+                ExecutorError::Npz("speculative accepted_counts must be positive".to_owned())
+            })?,
             Group::NonSpec => 0,
         };
         let before = row(before)?;
         let after = row(after)?;
         let tokens = request.token_indices.len();
-        let window_at = |values: &[f32], start: usize| -> Vec<f32> {
+        let window_at = |values: &[f32], start: usize| -> Result<Vec<f32>, ExecutorError> {
+            if start + PLE_STATE_LEN > window {
+                return Err(ExecutorError::Npz(
+                    "PLE short-conv window is out of range".to_owned(),
+                ));
+            }
             let mut history = vec![0.0; PLE_WIDTH * PLE_STATE_LEN];
             for channel in 0..PLE_WIDTH {
                 for column in 0..PLE_STATE_LEN {
                     history[channel * PLE_STATE_LEN + column] =
-                        values[channel * window + (start + column).min(window - 1)];
+                        values[channel * window + start + column];
                 }
             }
-            history
+            Ok(history)
         };
-        result.histories.push(window_at(&before, offset));
+        result.histories.push(window_at(&before, offset)?);
         result.after.push(
             (0..tokens)
-                .flat_map(|token| match request.group {
+                .map(|token| match request.group {
                     Group::Spec => window_at(&after, token),
                     Group::NonSpec => window_at(&after, 0),
                 })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
                 .collect(),
         );
     }
@@ -904,6 +1145,19 @@ pub(super) fn read_requests(
                     pending_injection[first * HC_STREAMS..(first + 1) * HC_STREAMS].to_vec(),
                 )
             });
+            let pending_tokens = (!pending_block.is_empty()).then(|| {
+                let mut blocks = Vec::with_capacity(tokens * HIDDEN_SIZE);
+                let mut injections = Vec::with_capacity(tokens * HC_STREAMS);
+                for &token in &token_indices {
+                    blocks.extend_from_slice(
+                        &pending_block[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
+                    );
+                    injections.extend_from_slice(
+                        &pending_injection[token * HC_STREAMS..(token + 1) * HC_STREAMS],
+                    );
+                }
+                (blocks, injections)
+            });
             let (mut conv_history, mut recurrent) = match group {
                 Group::Spec => {
                     let initial = accepted.as_ref().unwrap()[request] - 1;
@@ -964,6 +1218,7 @@ pub(super) fn read_requests(
                     pending_block: pending.as_ref().map(|pending| pending.0.clone()),
                     pending_injection: pending.map(|pending| pending.1),
                 },
+                pending_tokens,
             });
         }
     }
@@ -986,6 +1241,15 @@ fn read_qsa_requests(
     let input_streams = layer_array(capture, layer, "input_streams")?;
     expect_shape(input_streams, &[positions.len(), HC_STREAMS, HIDDEN_SIZE])?;
     let input_streams = input_streams.f32()?;
+    let pending_block = layer_array(capture, layer, "input_pending_block")?.f32()?;
+    let pending_injection = layer_array(capture, layer, "input_pending_injection")?.f32()?;
+    if pending_block.len() / HIDDEN_SIZE != pending_injection.len() / HC_STREAMS
+        || (!pending_block.is_empty() && pending_block.len() != positions.len() * HIDDEN_SIZE)
+    {
+        return Err(ExecutorError::Npz(
+            "invalid entry pending shapes".to_owned(),
+        ));
+    }
     let width = HC_STREAMS * HIDDEN_SIZE;
     Ok(template
         .iter()
@@ -996,6 +1260,19 @@ fn read_qsa_requests(
                 .iter()
                 .flat_map(|&token| input_streams[token * width..(token + 1) * width].to_vec())
                 .collect();
+            let pending_tokens = (!pending_block.is_empty()).then(|| {
+                let mut blocks = Vec::with_capacity(request.token_indices.len() * HIDDEN_SIZE);
+                let mut injections = Vec::with_capacity(request.token_indices.len() * HC_STREAMS);
+                for &token in &request.token_indices {
+                    blocks.extend_from_slice(
+                        &pending_block[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
+                    );
+                    injections.extend_from_slice(
+                        &pending_injection[token * HC_STREAMS..(token + 1) * HC_STREAMS],
+                    );
+                }
+                (blocks, injections)
+            });
             CaptureRequest {
                 group: request.group,
                 request: request.request,
@@ -1012,6 +1289,7 @@ fn read_qsa_requests(
                     pending_block: None,
                     pending_injection: None,
                 },
+                pending_tokens,
             }
         })
         .collect())
@@ -1354,6 +1632,7 @@ pub(super) struct CaptureComparison {
     /// Decoder layer whose envelope gates these outputs.
     pub(super) layer: u32,
     pub(super) qsa: bool,
+    mode: EnvelopeMode,
     /// Measured envelopes that replace the built-in tables (replay mode); outputs missing from
     /// the map are unmeasured and fail.
     pub(super) envelope: Option<BTreeMap<String, Envelope>>,
@@ -1373,7 +1652,7 @@ impl CaptureComparison {
     fn envelope(&self, name: &str) -> Option<Envelope> {
         match &self.envelope {
             Some(table) => table.get(name).copied(),
-            None => envelope_for(self.layer, name),
+            None => envelope_for_mode(self.mode, self.layer, name),
         }
     }
 
@@ -1729,24 +2008,6 @@ pub(super) fn compare_request(
     Ok(())
 }
 
-/// (actual, captured) weights for the experts both sides selected, aligned by expert ID.
-fn shared_router_weights(
-    ids: &[i32],
-    weights: &[f32],
-    captured_ids: &[i32],
-    captured_weights: &[f32],
-) -> (Vec<f32>, Vec<f32>) {
-    ids.iter()
-        .zip(weights)
-        .filter_map(|(expert, &weight)| {
-            captured_ids
-                .iter()
-                .position(|candidate| candidate == expert)
-                .map(|index| (weight, captured_weights[index]))
-        })
-        .unzip()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,18 +2018,19 @@ mod tests {
             absolute: 0.0,
             relative: 0.0,
         };
-        let mut tie = vec![0.0; 512];
-        tie[0] = 2.0;
-        tie[1] = 2.0;
+        let tie = vec![2.0; 512];
         let mut gap = vec![0.0; 512];
         for (expert, logit) in gap.iter_mut().take(11).enumerate() {
             *logit = expert as f32;
         }
+        let actual: Vec<i32> = (0..10).collect();
+        let mut reference = actual.clone();
+        reference[0] = 10;
         for (logits, exception) in [(tie, true), (gap, false)] {
             let mut comparison = CaptureComparison::default();
             let excluded = compare_router_sets(
-                &[0; 10],
-                &[1; 10],
+                &actual,
+                &reference,
                 Some(&logits),
                 10,
                 &mut comparison.native_gates,
@@ -1810,7 +2072,10 @@ mod tests {
             absolute: 0.0,
             relative: 0.0,
         };
-        let limit = ENVELOPE_SCALE * envelope_for(0, "router_weights").unwrap().max;
+        let limit = ENVELOPE_SCALE
+            * envelope_for_mode(EnvelopeMode::Chained, 0, "router_weights")
+                .unwrap()
+                .max;
         let mut comparison = CaptureComparison::default();
         comparison.record("router_weights", 0.0, Some(0.0), 0.0, tolerance);
         for _ in 0..200 {

@@ -507,22 +507,70 @@ impl<'a> Layer0Reference<'a> {
         inputs: &[RequestInput],
         states: &[RequestState],
     ) -> Result<Vec<RequestOutput>, ReferenceError> {
+        self.run_decode_step_impl(inputs, states, None, None)
+    }
+
+    pub fn run_decode_step_with_teacher_force(
+        &self,
+        inputs: &[RequestInput],
+        states: &[RequestState],
+        teacher_force: &[Vec<i32>],
+        teacher_logits: &[Vec<f32>],
+    ) -> Result<Vec<RequestOutput>, ReferenceError> {
+        self.run_decode_step_impl(inputs, states, Some(teacher_force), Some(teacher_logits))
+    }
+
+    fn run_decode_step_impl(
+        &self,
+        inputs: &[RequestInput],
+        states: &[RequestState],
+        teacher_force: Option<&[Vec<i32>]>,
+        teacher_logits: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<RequestOutput>, ReferenceError> {
         if inputs.is_empty() || inputs.len() > 16 || inputs.len() != states.len() {
             return Err(ReferenceError(
                 "decode batch must contain 1..=16 matching requests".to_owned(),
             ));
         }
-        for (input, state) in inputs.iter().zip(states) {
+        if teacher_force.is_some_and(|forced| forced.len() != inputs.len())
+            || teacher_logits.is_some_and(|logits| logits.len() != inputs.len())
+        {
+            return Err(ReferenceError(
+                "teacher-forced router data must match the request count".to_owned(),
+            ));
+        }
+        for (index, (input, state)) in inputs.iter().zip(states).enumerate() {
             self.validate_request(input, state)?;
+            if teacher_force
+                .is_some_and(|forced| forced[index].len() != input.tokens * self.config.top_k)
+                || teacher_logits.is_some_and(|logits| {
+                    logits[index].len() != input.tokens * self.config.num_experts
+                })
+            {
+                return Err(ReferenceError(
+                    "teacher-forced router data has an invalid shape".to_owned(),
+                ));
+            }
         }
         if inputs.len() == 1 {
-            return Ok(vec![self.run_request(&inputs[0], &states[0])]);
+            let forced = teacher_force
+                .zip(teacher_logits)
+                .map(|(indices, logits)| (indices[0].as_slice(), logits[0].as_slice()));
+            return Ok(vec![self.run_request(&inputs[0], &states[0], forced)]);
         }
         Ok(std::thread::scope(|scope| {
             let handles: Vec<_> = inputs
                 .iter()
                 .zip(states)
-                .map(|(input, state)| scope.spawn(move || self.run_request(input, state)))
+                .enumerate()
+                .map(|(index, (input, state))| {
+                    scope.spawn(move || {
+                        let forced = teacher_force.zip(teacher_logits).map(|(indices, logits)| {
+                            (indices[index].as_slice(), logits[index].as_slice())
+                        });
+                        self.run_request(input, state, forced)
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
@@ -558,7 +606,12 @@ impl<'a> Layer0Reference<'a> {
         Ok(())
     }
 
-    fn run_request(&self, input: &RequestInput, initial: &RequestState) -> RequestOutput {
+    fn run_request(
+        &self,
+        input: &RequestInput,
+        initial: &RequestState,
+        teacher_force: Option<(&[i32], &[f32])>,
+    ) -> RequestOutput {
         let pending = initial
             .pending_block
             .as_ref()
@@ -571,6 +624,7 @@ impl<'a> Layer0Reference<'a> {
                 .map(|(block, injection)| (block.as_slice(), injection.as_slice())),
             initial,
             None,
+            teacher_force,
         );
         output.ple_conv_states.clear();
         output
@@ -584,6 +638,7 @@ impl<'a> Layer0Reference<'a> {
         pending: Option<(&[f32], &[f32])>,
         initial: &RequestState,
         ple: Option<PleStep<'_>>,
+        teacher_force: Option<(&[i32], &[f32])>,
     ) -> RequestOutput {
         let c = &self.config;
         let token_size = c.hc_count * c.hidden_size;
@@ -633,7 +688,13 @@ impl<'a> Layer0Reference<'a> {
                 c.hc_count,
             );
             let (mlp_input, mlp_injection) = self.mix(&self.mlp, &combined);
-            let (mlp_output, indices, weights, probabilities) = self.moe(&mlp_input);
+            let forced = teacher_force.map(|(indices, logits)| {
+                (
+                    &indices[token * c.top_k..(token + 1) * c.top_k],
+                    &logits[token * c.num_experts..(token + 1) * c.num_experts],
+                )
+            });
+            let (mlp_output, indices, weights, probabilities) = self.moe(&mlp_input, forced);
             output.streams.extend_from_slice(&combined);
             output.pending_block.extend_from_slice(&mlp_output);
             output.pending_injection.extend_from_slice(&mlp_injection);
@@ -791,9 +852,16 @@ impl<'a> Layer0Reference<'a> {
         )
     }
 
-    fn moe(&self, input: &[f32]) -> (Vec<f32>, Vec<i32>, Vec<f32>, Vec<f32>) {
+    fn moe(
+        &self,
+        input: &[f32],
+        teacher_force: Option<(&[i32], &[f32])>,
+    ) -> (Vec<f32>, Vec<i32>, Vec<f32>, Vec<f32>) {
         let c = &self.config;
-        let logits = linear(input, &self.router, c.num_experts, c.hidden_size);
+        let logits: Vec<f32> = linear(input, &self.router, c.num_experts, c.hidden_size)
+            .into_iter()
+            .map(round_bf16)
+            .collect();
         let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut probabilities: Vec<f32> = logits
             .iter()
@@ -808,8 +876,14 @@ impl<'a> Layer0Reference<'a> {
             probabilities[right]
                 .partial_cmp(&probabilities[left])
                 .unwrap_or(Ordering::Equal)
+                .then_with(|| left.cmp(&right))
         });
         order.truncate(c.top_k);
+        if let Some(forced) = teacher_force.and_then(|(captured, expected_logits)| {
+            teacher_forced_order(&order, captured, expected_logits)
+        }) {
+            order = forced;
+        }
         let mut weights: Vec<f32> = order.iter().map(|&index| probabilities[index]).collect();
         let selected_sum = weights.iter().copied().sum::<f32>();
         for weight in &mut weights {
@@ -869,6 +943,65 @@ impl<'a> Layer0Reference<'a> {
         }
         (shared, indices, weights, probabilities)
     }
+}
+
+fn round_bf16(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let rounding = 0x7fff + ((bits >> 16) & 1);
+    f32::from_bits(bits.wrapping_add(rounding) & 0xffff_0000)
+}
+
+fn reference_bf16_ulp(value: f32) -> f64 {
+    let biased = (value.to_bits() >> 23) & 0xff;
+    let exponent = i32::try_from(biased).unwrap().max(1) - 127;
+    2f64.powi(exponent - 7)
+}
+
+fn teacher_forced_order(
+    natural: &[usize],
+    captured: &[i32],
+    expected_logits: &[f32],
+) -> Option<Vec<usize>> {
+    let top_k = natural.len();
+    if captured.len() != top_k
+        || top_k == 0
+        || top_k >= expected_logits.len()
+        || captured
+            .iter()
+            .any(|&expert| expert < 0 || expert as usize >= expected_logits.len())
+        || (natural
+            .iter()
+            .all(|expert| captured.contains(&(*expert as i32)))
+            && captured
+                .iter()
+                .all(|expert| natural.contains(&(*expert as usize))))
+    {
+        return None;
+    }
+    let mut ordered = expected_logits.to_vec();
+    ordered.sort_by(f32::total_cmp);
+    let tenth = ordered[ordered.len() - top_k];
+    let eleventh = ordered[ordered.len() - top_k - 1];
+    let ulp = reference_bf16_ulp(tenth);
+    if f64::from(tenth - eleventh) > ulp {
+        return None;
+    }
+    let differs = natural
+        .iter()
+        .copied()
+        .filter(|expert| !captured.contains(&(*expert as i32)))
+        .chain(
+            captured
+                .iter()
+                .map(|&expert| expert as usize)
+                .filter(|expert| !natural.contains(expert)),
+        );
+    for expert in differs {
+        if f64::from((expected_logits[expert] - tenth).abs()) > ulp {
+            return None;
+        }
+    }
+    Some(captured.iter().map(|&expert| expert as usize).collect())
 }
 
 struct PleStep<'r> {
@@ -1130,12 +1263,39 @@ impl<'a> RangeReference<'a> {
         inputs: &[RangeInput],
         states: &[RangeState],
     ) -> Result<Vec<Vec<RequestOutput>>, ReferenceError> {
+        self.run_decode_step_impl(inputs, states, None, None)
+    }
+
+    pub fn run_decode_step_with_teacher_force(
+        &self,
+        inputs: &[RangeInput],
+        states: &[RangeState],
+        teacher_force: &[Vec<Vec<i32>>],
+        teacher_logits: &[Vec<Vec<f32>>],
+    ) -> Result<Vec<Vec<RequestOutput>>, ReferenceError> {
+        self.run_decode_step_impl(inputs, states, Some(teacher_force), Some(teacher_logits))
+    }
+
+    fn run_decode_step_impl(
+        &self,
+        inputs: &[RangeInput],
+        states: &[RangeState],
+        teacher_force: Option<&[Vec<Vec<i32>>]>,
+        teacher_logits: Option<&[Vec<Vec<f32>>]>,
+    ) -> Result<Vec<Vec<RequestOutput>>, ReferenceError> {
         if inputs.is_empty() || inputs.len() > 16 || inputs.len() != states.len() {
             return Err(ReferenceError(
                 "decode batch must contain 1..=16 matching requests".to_owned(),
             ));
         }
-        for (input, state) in inputs.iter().zip(states) {
+        if teacher_force.is_some_and(|forced| forced.len() != self.layers.len())
+            || teacher_logits.is_some_and(|logits| logits.len() != self.layers.len())
+        {
+            return Err(ReferenceError(
+                "teacher-forced router data must match the layer count".to_owned(),
+            ));
+        }
+        for (request, (input, state)) in inputs.iter().zip(states).enumerate() {
             if state.layers.len() != self.layers.len()
                 || input.token_ids.len() != input.input.tokens
             {
@@ -1143,8 +1303,23 @@ impl<'a> RangeReference<'a> {
                     "each request needs one state per layer and one token id per token".to_owned(),
                 ));
             }
-            for (layer, layer_state) in self.layers.iter().zip(&state.layers) {
+            for (position, (layer, layer_state)) in
+                self.layers.iter().zip(&state.layers).enumerate()
+            {
                 layer.model.validate_request(&input.input, layer_state)?;
+                if teacher_force.is_some_and(|forced| {
+                    forced[position].len() != inputs.len()
+                        || forced[position][request].len()
+                            != input.input.tokens * layer.model.config.top_k
+                }) || teacher_logits.is_some_and(|logits| {
+                    logits[position].len() != inputs.len()
+                        || logits[position][request].len()
+                            != input.input.tokens * layer.model.config.num_experts
+                }) {
+                    return Err(ReferenceError(
+                        "teacher-forced router data has an invalid shape".to_owned(),
+                    ));
+                }
             }
             if let Some(ple) = self.ple() {
                 let width = ple.hc_count * ple.hidden_size;
@@ -1159,7 +1334,27 @@ impl<'a> RangeReference<'a> {
             let handles: Vec<_> = inputs
                 .iter()
                 .zip(states)
-                .map(|(input, state)| scope.spawn(move || self.run_request(input, state)))
+                .enumerate()
+                .map(|(request, (input, state))| {
+                    scope.spawn(move || {
+                        self.run_request(
+                            input,
+                            state,
+                            teacher_force.map(|forced| {
+                                forced
+                                    .iter()
+                                    .map(|layer| layer[request].clone())
+                                    .collect::<Vec<_>>()
+                            }),
+                            teacher_logits.map(|logits| {
+                                logits
+                                    .iter()
+                                    .map(|layer| layer[request].clone())
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
@@ -1176,7 +1371,13 @@ impl<'a> RangeReference<'a> {
             .collect())
     }
 
-    fn run_request(&self, input: &RangeInput, state: &RangeState) -> Vec<RequestOutput> {
+    fn run_request(
+        &self,
+        input: &RangeInput,
+        state: &RangeState,
+        teacher_force: Option<Vec<Vec<i32>>>,
+        teacher_logits: Option<Vec<Vec<f32>>>,
+    ) -> Vec<RequestOutput> {
         let first = &state.layers[0];
         let mut pending = first
             .pending_block
@@ -1190,7 +1391,7 @@ impl<'a> RangeReference<'a> {
             });
         let mut streams = input.input.clone();
         let mut outputs = Vec::with_capacity(self.layers.len());
-        for (layer, layer_state) in self.layers.iter().zip(&state.layers) {
+        for (position, (layer, layer_state)) in self.layers.iter().zip(&state.layers).enumerate() {
             let step = layer.ple.as_ref().map(|ple| PleStep {
                 ple,
                 tokens: &input.token_ids,
@@ -1204,6 +1405,12 @@ impl<'a> RangeReference<'a> {
                     .map(|(block, injection)| (block.as_slice(), injection.as_slice())),
                 layer_state,
                 step,
+                teacher_force
+                    .as_ref()
+                    .zip(teacher_logits.as_ref())
+                    .map(|(forced, logits)| {
+                        (forced[position].as_slice(), logits[position].as_slice())
+                    }),
             );
             streams.streams.clone_from(&output.streams);
             pending = Some((

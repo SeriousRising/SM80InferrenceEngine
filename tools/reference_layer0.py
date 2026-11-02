@@ -221,6 +221,52 @@ def bf16_to_float32(values: np.ndarray) -> np.ndarray:
     return (values.astype(np.uint32) << 16).view(np.float32)
 
 
+def bf16_round(values: np.ndarray) -> np.ndarray:
+    """Round float32 to nearest BF16 (ties to even), returned as float32."""
+    bits = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    rounded = (bits + (np.uint32(0x7FFF) + ((bits >> 16) & 1))) & np.uint32(0xFFFF0000)
+    return rounded.view(np.float32)
+
+
+def bf16_ulp(values):
+    """One BF16 ulp at |value|: 2^(floor(log2|v|) - 7); zero and subnormals use 2^-133."""
+    magnitude = np.abs(np.asarray(values, dtype=np.float64))
+    _, exponent = np.frexp(magnitude)
+    exponent = np.where(magnitude >= 2.0**-126, exponent - 1, -126)
+    return np.ldexp(1.0, exponent - 7)
+
+
+def router_cutoff(logits, top_k):
+    """Classify the top-k cutoff as "tie", "near_tie" (gap <= 1 BF16 ulp) or None."""
+    ordered = np.sort(np.asarray(logits, dtype=np.float32))
+    if top_k >= len(ordered):
+        return None
+    kth, next_ = ordered[-top_k], ordered[-top_k - 1]
+    if kth == next_:
+        return "tie"
+    if float(kth) - float(next_) <= bf16_ulp(kth):
+        return "near_tie"
+    return None
+
+
+def router_set_cutoff(actual, expected, logits, top_k):
+    """Return the cutoff kind only when every differing expert is within one ulp of it."""
+    actual = np.asarray(actual, dtype=np.int32)
+    expected = np.asarray(expected, dtype=np.int32)
+    if actual.shape != expected.shape or actual.size != top_k:
+        return None
+    differing = set(actual.tolist()) ^ set(expected.tolist())
+    if not differing:
+        return None
+    cutoff = router_cutoff(logits, top_k)
+    if cutoff is None:
+        return None
+    kth = np.sort(np.asarray(logits, dtype=np.float32))[-top_k]
+    if any(abs(float(logits[expert]) - float(kth)) > bf16_ulp(kth) for expert in differing):
+        return None
+    return cutoff
+
+
 def _fp8_e4m3_table() -> np.ndarray:
     bits = np.arange(256, dtype=np.uint16)
     sign = np.where(bits & 0x80, -1.0, 1.0).astype(np.float32)
@@ -623,12 +669,24 @@ class Layer0Reference:
         gate = _sigmoid(z) if c.output_gate_type == "sigmoid" else _silu(z)
         return _linear((core * gate).reshape(-1), self.tensors["out"]), next_history, state
 
-    def _moe(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _moe(
+        self,
+        x: np.ndarray,
+        teacher_forced: np.ndarray | None = None,
+        expected_logits: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         c = self.config
-        logits = _linear(x, self.tensors["router"])
+        logits = bf16_round(_linear(x, self.tensors["router"]))
         probabilities = np.exp(logits - np.max(logits))
         probabilities /= np.sum(probabilities, dtype=np.float32)
+        # vLLM's fused topkGating breaks equal-score ties toward the lower expert index
+        # (csrc/libtorch_stable/moe/topk_softmax_kernels.cu:515-537).
         indices = np.argsort(-probabilities, kind="stable")[: c.top_k].astype(np.int32)
+        if teacher_forced is not None:
+            captured = np.asarray(teacher_forced, dtype=np.int32)
+            expected = logits if expected_logits is None else np.asarray(expected_logits, dtype=np.float32)
+            if router_set_cutoff(indices, captured, expected, c.top_k) is not None:
+                indices = captured
         weights = probabilities[indices].copy()
         weights /= np.sum(weights, dtype=np.float32)
         routed = np.zeros(c.hidden_size, dtype=np.float32)
@@ -645,21 +703,36 @@ class Layer0Reference:
         return routed + shared, indices, weights, logits
 
     def token(
-        self, streams: np.ndarray, state: RequestState
+        self,
+        streams: np.ndarray,
+        state: RequestState,
+        teacher_forced: np.ndarray | None = None,
+        expected_logits: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         c = self.config
         streams = np.asarray(streams, dtype=np.float32).reshape(c.hc_count, c.hidden_size)
-        return self.token_combined(self._combine(streams, state.pending_block, state.pending_injection), state)
+        return self.token_combined(
+            self._combine(streams, state.pending_block, state.pending_injection),
+            state,
+            teacher_forced,
+            expected_logits,
+        )
 
     def token_combined(
-        self, combined: np.ndarray, state: RequestState
+        self,
+        combined: np.ndarray,
+        state: RequestState,
+        teacher_forced: np.ndarray | None = None,
+        expected_logits: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """The layer after its entry combine (and PLE, when present) produced `combined`."""
         attn_input, attn_injection = self._mix("attn", combined)
         attn_output, conv_history, recurrent = self._gdn(attn_input, state.conv_history, state.recurrent.copy())
         combined = self._combine(combined, attn_output, attn_injection)
         mlp_input, mlp_injection = self._mix("mlp", combined)
-        mlp_output, router_indices, router_weights, router_logits = self._moe(mlp_input)
+        mlp_output, router_indices, router_weights, router_logits = self._moe(
+            mlp_input, teacher_forced, expected_logits
+        )
         return combined, mlp_output, mlp_injection, conv_history, recurrent, router_indices, router_weights, router_logits
 
 
@@ -667,11 +740,17 @@ def run_decode_step(
     layer: Layer0Reference,
     input_streams: Sequence[np.ndarray],
     states: Sequence[RequestState],
+    teacher_force: Sequence[np.ndarray] | None = None,
+    teacher_logits: Sequence[np.ndarray] | None = None,
 ) -> list[RequestOutput]:
     if not 1 <= len(input_streams) <= 16 or len(input_streams) != len(states):
         raise ValueError("decode batch must contain 1..16 requests and matching states")
+    if teacher_force is not None and len(teacher_force) != len(input_streams):
+        raise ValueError("teacher-forced router indices must match the request count")
+    if teacher_logits is not None and len(teacher_logits) != len(input_streams):
+        raise ValueError("teacher-forced router logits must match the request count")
     outputs = []
-    for streams, state in zip(input_streams, states, strict=True):
+    for request, (streams, state) in enumerate(zip(input_streams, states, strict=True)):
         tokens = np.asarray(streams, dtype=np.float32)
         if tokens.ndim != 3 or tokens.shape[1:] != (layer.config.hc_count, layer.config.hidden_size):
             raise ValueError("each request input must have shape [T, HC, H]")
@@ -679,6 +758,12 @@ def run_decode_step(
             raise ValueError("each request must contain 1..5 tokens")
         if (state.pending_block is None) != (state.pending_injection is None):
             raise ValueError("pending HC block and injection must be provided together")
+        forced = None if teacher_force is None else np.asarray(teacher_force[request], dtype=np.int32)
+        if forced is not None and forced.shape != (len(tokens), layer.config.top_k):
+            raise ValueError("teacher-forced router indices must have shape [T, top_k]")
+        expected = None if teacher_logits is None else np.asarray(teacher_logits[request], dtype=np.float32)
+        if expected is not None and expected.shape != (len(tokens), layer.config.num_experts):
+            raise ValueError("teacher-forced router logits must have shape [T, experts]")
         token_outputs = []
         current = RequestState(
             conv_history=state.conv_history.copy(),
@@ -687,8 +772,13 @@ def run_decode_step(
             pending_block=state.pending_block,
             pending_injection=state.pending_injection,
         )
-        for token in tokens:
-            result = layer.token(token, current)
+        for index, token in enumerate(tokens):
+            result = layer.token(
+                token,
+                current,
+                None if forced is None else forced[index],
+                None if expected is None else expected[index],
+            )
             combined, block, injection, conv, recurrent, router_ids, router_weights, router_logits = result
             token_outputs.append((combined, block, injection, conv, recurrent, router_ids, router_weights, router_logits))
             current = RequestState(
@@ -765,16 +855,33 @@ def _run_layer(
     context: np.ndarray,
     ple_history: np.ndarray | None,
     trace: dict | None = None,
+    teacher_force: np.ndarray | None = None,
+    teacher_logits: np.ndarray | None = None,
 ) -> LayerOutput:
     """One request through one layer; `pending` holds per-token block [T,H] and injection [T,HC]."""
     layer = decoder.layer
     c = layer.config
     streams = np.asarray(streams, dtype=np.float32).reshape(-1, c.hc_count, c.hidden_size)
+    if teacher_force is not None:
+        teacher_force = np.asarray(teacher_force, dtype=np.int32)
+        if teacher_force.shape != (len(streams), c.top_k):
+            raise ValueError("teacher-forced router indices must have shape [T, top_k]")
+    if teacher_logits is not None:
+        teacher_logits = np.asarray(teacher_logits, dtype=np.float32)
+        if teacher_logits.shape != (len(streams), c.num_experts):
+            raise ValueError("teacher-forced router logits must have shape [T, experts]")
     if decoder.is_qsa:
         # Token t sits at position state.position + 1 + t; the step writes its own cache rows.
         positions = np.arange(state.position + 1, state.position + 1 + len(streams), dtype=np.int64)
         cache = state.qsa_cache.copy()
-        step = layer.run_step(streams, positions, cache, *(pending or (None, None)))
+        step = layer.run_step(
+            streams,
+            positions,
+            cache,
+            *(pending or (None, None)),
+            teacher_force=teacher_force,
+            teacher_logits=teacher_logits,
+        )
         tied = [qsa_tied_blocks(token.selected, token.scores) for token in step.attention]
         tied_blocks = np.full((len(tied), max((len(row) for row in tied), default=0)), -1, np.int32)
         for row, blocks in enumerate(tied):
@@ -809,8 +916,10 @@ def _run_layer(
         combined = combined.reshape(-1, c.hc_count, c.hidden_size)
     results = []
     current = state
-    for token in combined:
-        result = layer.token_combined(token, current)
+    for index, token in enumerate(combined):
+        forced = None if teacher_force is None else teacher_force[index]
+        expected = None if teacher_logits is None else teacher_logits[index]
+        result = layer.token_combined(token, current, forced, expected)
         results.append(result)
         current = RequestState(result[3], result[4], current.position + 1)
     return LayerOutput(
@@ -832,11 +941,17 @@ def run_decode_step_range(
     input_streams: Sequence[np.ndarray],
     token_ids: Sequence[np.ndarray],
     states: Sequence[RangeRequestState],
+    teacher_force: Sequence[Sequence[np.ndarray]] | None = None,
+    teacher_logits: Sequence[Sequence[np.ndarray]] | None = None,
 ) -> list[list[LayerOutput]]:
     """Outputs indexed [layer][request]. Each layer consumes the previous layer's per-token
     streams and pending block/injection, token-parallel within the step (model.py:535-543)."""
     if not 1 <= len(input_streams) <= 16 or not len(input_streams) == len(states) == len(token_ids):
         raise ValueError("decode batch must contain 1..16 requests and matching states/tokens")
+    if teacher_force is not None and len(teacher_force) != len(layers):
+        raise ValueError("teacher-forced router indices must match the layer count")
+    if teacher_logits is not None and len(teacher_logits) != len(layers):
+        raise ValueError("teacher-forced router logits must match the layer count")
     outputs: list[list[LayerOutput]] = []
     for request, (streams, tokens, state) in enumerate(zip(input_streams, token_ids, states, strict=True)):
         if len(state.layers) != len(layers) or len(tokens) != len(streams) or not 1 <= len(tokens) <= 5:
@@ -847,8 +962,11 @@ def run_decode_step_range(
             pending = (np.repeat(first.pending_block[None], len(tokens), 0),
                        np.repeat(first.pending_injection[None], len(tokens), 0))
         for position, decoder in enumerate(layers):
+            forced = None if teacher_force is None else teacher_force[position][request]
+            expected = None if teacher_logits is None else teacher_logits[position][request]
             output = _run_layer(
-                decoder, streams, pending, state.layers[position], tokens, state.ngram_context, state.ple_history
+                decoder, streams, pending, state.layers[position], tokens, state.ngram_context,
+                state.ple_history, teacher_force=forced, teacher_logits=expected,
             )
             if request == 0:
                 outputs.append([])

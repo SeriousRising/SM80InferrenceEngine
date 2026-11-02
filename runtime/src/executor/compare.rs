@@ -10,49 +10,49 @@ pub struct Envelope {
     pub max: f64,
 }
 
-// `vllm_envelope` from tools/compare_layer0.py on capture 2026-11-01: greatest per-request p99 and max
-// over all nine steps, router tie/near-tie tokens excluded from MoE-derived outputs (revision 2026-11-01-ENV).
-pub const VLLM_ENVELOPE_2026_11_01: &[(&str, Envelope)] = &[
+// Decode-only `vllm_envelope` from tools/compare_layer0.py on capture 2026-11-01, revision
+// 2026-11-02-TIES. Prefill stays in the report as a diagnostic but never sets native limits.
+pub const VLLM_ENVELOPE_2026_11_02: &[(&str, Envelope)] = &[
     (
         "streams",
         Envelope {
-            p99: 0.00022489780560135955,
-            max: 0.00160256028175354,
+            p99: 0.00012038839980959931,
+            max: 0.0008529499173164368,
         },
     ),
     (
         "pending_block",
         Envelope {
-            p99: 0.001161567158997059,
-            max: 0.0073767900466918945,
+            p99: 0.0012209476530551913,
+            max: 0.007600605487823486,
         },
     ),
     (
         "pending_injection",
         Envelope {
-            p99: 0.26145263671874985,
-            max: 0.27130889892578125,
+            p99: 0.23182533264160152,
+            max: 0.23914718627929688,
         },
     ),
     (
         "conv_history",
         Envelope {
-            p99: 0.018169517517089846,
+            p99: 0.014189720153808594,
             max: 0.0804290771484375,
         },
     ),
     (
         "recurrent",
         Envelope {
-            p99: 0.00019275846891105139,
-            max: 0.028310775756835938,
+            p99: 8.088350296020508e-05,
+            max: 0.0247652530670166,
         },
     ),
     (
         "router_weights",
         Envelope {
-            p99: 0.0026791304349899282,
-            max: 0.0031527280807495117,
+            p99: 0.003458368480205536,
+            max: 0.0034599602222442627,
         },
     ),
 ];
@@ -86,63 +86,60 @@ pub fn bf16_ulp(value: f32) -> f64 {
     2f64.powi(exponent - 7)
 }
 
-/// Chained reference-vs-vLLM envelopes for layers 1 and 2 (each layer fed the reference's own
-/// previous-layer output, as native capture and E1 runs are), from
-/// `tools/compare_layer0.py --layers 0-2` on capture layers0-3-20261101 (`vllm_envelope_layers`,
-/// `.local/captures/compare-range.json`). `ple_conv` is layer 1's PLE short-convolution history.
-/// Layer 3 (QSA) comes from `--layers 0-3` (`.local/captures/compare-range0-3.json`): its cache
-/// is rebuilt teacher-forced from the capture, so `kv_key`/`kv_value` carry layers 0-2's drift.
-pub const VLLM_ENVELOPE_LAYERS_2026_11_01: &[(u32, &[(&str, Envelope)])] = &[
+/// Decode-only chained reference-vs-vLLM envelopes from `--layers 0-3` on capture
+/// layers0-3-20261101, revision 2026-11-02-TIES
+/// (`.local/captures/compare-range0-3-ties-decode-20261102.json`). Prefill remains diagnostic.
+pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
     (
         1,
         &[
             (
                 "streams",
                 Envelope {
-                    p99: 0.0009015227574855184,
-                    max: 0.013627886772155762,
+                    p99: 0.0002322275005280972,
+                    max: 0.0027862414717674255,
                 },
             ),
             (
                 "pending_block",
                 Envelope {
-                    p99: 0.0007950876676477492,
-                    max: 0.0016245096921920776,
+                    p99: 0.0004997347109019758,
+                    max: 0.001631312072277069,
                 },
             ),
             (
                 "pending_injection",
                 Envelope {
-                    p99: 0.2599143600463867,
-                    max: 0.26819801330566406,
+                    p99: 0.1348374938964843,
+                    max: 0.145538330078125,
                 },
             ),
             (
                 "conv_history",
                 Envelope {
-                    p99: 0.04588648408651374,
-                    max: 0.1448068618774414,
+                    p99: 0.011332483440637618,
+                    max: 0.06534767150878906,
                 },
             ),
             (
                 "recurrent",
                 Envelope {
-                    p99: 0.0001121242181397966,
-                    max: 0.003684699535369873,
+                    p99: 3.724227601196637e-05,
+                    max: 0.001528419554233551,
                 },
             ),
             (
                 "router_weights",
                 Envelope {
-                    p99: 0.003496655449271201,
-                    max: 0.004376262426376343,
+                    p99: 0.003154887184500694,
+                    max: 0.0033677220344543457,
                 },
             ),
             (
                 "ple_conv",
                 Envelope {
-                    p99: 0.007485288381576565,
-                    max: 0.18322086334228516,
+                    p99: 0.004323944449424744,
+                    max: 0.1823711395263672,
                 },
             ),
         ],
@@ -153,43 +150,43 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_01: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "streams",
                 Envelope {
-                    p99: 0.0011285993200726816,
-                    max: 0.012033343315124512,
+                    p99: 0.00024190559983253558,
+                    max: 0.0028114765882492065,
                 },
             ),
             (
                 "pending_block",
                 Envelope {
-                    p99: 0.0032254119962453866,
-                    max: 0.020539283752441406,
+                    p99: 0.0009434929117560394,
+                    max: 0.003353416919708252,
                 },
             ),
             (
                 "pending_injection",
                 Envelope {
-                    p99: 0.2216567420959472,
-                    max: 0.33288097381591797,
+                    p99: 0.20874097824096674,
+                    max: 0.217010498046875,
                 },
             ),
             (
                 "conv_history",
                 Envelope {
-                    p99: 0.07652318477630615,
-                    max: 0.23394161462783813,
+                    p99: 0.015866994857788086,
+                    max: 0.05546760559082031,
                 },
             ),
             (
                 "recurrent",
                 Envelope {
-                    p99: 0.0001974920005886827,
-                    max: 0.006547987461090088,
+                    p99: 5.790256895124926e-05,
+                    max: 0.0015085041522979736,
                 },
             ),
             (
                 "router_weights",
                 Envelope {
-                    p99: 0.009314121305942525,
-                    max: 0.012058854103088379,
+                    p99: 0.0037648428976535756,
+                    max: 0.0047533512115478516,
                 },
             ),
         ],
@@ -200,55 +197,234 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_01: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "streams",
                 Envelope {
-                    p99: 0.001934855,
-                    max: 0.04447865,
+                    p99: 0.0003198822215199472,
+                    max: 0.002801336348056793,
                 },
             ),
             (
                 "pending_block",
                 Envelope {
-                    p99: 0.001232446,
-                    max: 0.004352674,
+                    p99: 0.00048658802174031743,
+                    max: 0.001195887103676796,
                 },
             ),
             (
                 "pending_injection",
                 Envelope {
-                    p99: 0.2484645,
-                    max: 0.2755184,
+                    p99: 0.11230875015258786,
+                    max: 0.11777114868164062,
                 },
             ),
             (
                 "router_weights",
                 Envelope {
-                    p99: 0.004511257,
-                    max: 0.007956862,
+                    p99: 0.004591265618801116,
+                    max: 0.004791051149368286,
                 },
             ),
             (
                 "qsa_attention",
                 Envelope {
-                    p99: 0.004113573,
-                    max: 0.04521045,
+                    p99: 0.0015859747678041464,
+                    max: 0.00859743356704712,
                 },
             ),
             (
                 "kv_key",
                 Envelope {
-                    p99: 0.09367798,
-                    max: 0.1875,
+                    p99: 0.0234375,
+                    max: 0.046875,
                 },
             ),
             (
                 "kv_value",
                 Envelope {
-                    p99: 0.03515625,
-                    max: 0.1003418,
+                    p99: 0.0087890625,
+                    max: 0.015625,
                 },
             ),
         ],
     ),
 ];
+
+/// Decode-only isolated reference-vs-vLLM envelopes: each layer fed vLLM's own captured
+/// inputs, same capture and revision as the chained table above
+/// (`.local/captures/compare-range0-3-ties-decode-20261102.json`, `vllm_envelope_layers.*.isolated`).
+pub const VLLM_ENVELOPE_ISOLATED_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
+    (
+        1,
+        &[
+            (
+                "streams",
+                Envelope {
+                    p99: 0.0001201578602194787,
+                    max: 0.002460658550262451,
+                },
+            ),
+            (
+                "pending_block",
+                Envelope {
+                    p99: 0.0005159906484186649,
+                    max: 0.0012698210775852203,
+                },
+            ),
+            (
+                "pending_injection",
+                Envelope {
+                    p99: 0.15117500305175777,
+                    max: 0.15853309631347656,
+                },
+            ),
+            (
+                "conv_history",
+                Envelope {
+                    p99: 0.006362438201904297,
+                    max: 0.05567359924316406,
+                },
+            ),
+            (
+                "recurrent",
+                Envelope {
+                    p99: 2.5438860757276676e-05,
+                    max: 0.0010062754154205322,
+                },
+            ),
+            (
+                "router_weights",
+                Envelope {
+                    p99: 0.0034344477206468575,
+                    max: 0.0037119686603546143,
+                },
+            ),
+            (
+                "ple_conv",
+                Envelope {
+                    p99: 0.0037760138511657715,
+                    max: 0.1490316390991211,
+                },
+            ),
+        ],
+    ),
+    (
+        2,
+        &[
+            (
+                "streams",
+                Envelope {
+                    p99: 0.00010462176054716125,
+                    max: 0.000446908175945282,
+                },
+            ),
+            (
+                "pending_block",
+                Envelope {
+                    p99: 0.0006764438003301625,
+                    max: 0.0029414892196655273,
+                },
+            ),
+            (
+                "pending_injection",
+                Envelope {
+                    p99: 0.1215565109252929,
+                    max: 0.13152313232421875,
+                },
+            ),
+            (
+                "conv_history",
+                Envelope {
+                    p99: 0.006309032440185547,
+                    max: 0.035843849182128906,
+                },
+            ),
+            (
+                "recurrent",
+                Envelope {
+                    p99: 3.3915823441930124e-05,
+                    max: 0.0014594495296478271,
+                },
+            ),
+            (
+                "router_weights",
+                Envelope {
+                    p99: 0.0030114740133285506,
+                    max: 0.0034529268741607666,
+                },
+            ),
+        ],
+    ),
+    (
+        3,
+        &[
+            (
+                "streams",
+                Envelope {
+                    p99: 0.000124700926244259,
+                    max: 0.0008133202791213989,
+                },
+            ),
+            (
+                "pending_block",
+                Envelope {
+                    p99: 0.000348726793890819,
+                    max: 0.0009293556213378906,
+                },
+            ),
+            (
+                "pending_injection",
+                Envelope {
+                    p99: 0.08957324981689449,
+                    max: 0.09630584716796875,
+                },
+            ),
+            (
+                "router_weights",
+                Envelope {
+                    p99: 0.003849194198846815,
+                    max: 0.00438334047794342,
+                },
+            ),
+            (
+                "qsa_attention",
+                Envelope {
+                    p99: 0.0010931694507598888,
+                    max: 0.004922926425933838,
+                },
+            ),
+            (
+                "kv_key",
+                Envelope {
+                    p99: 0.015625,
+                    max: 0.03125,
+                },
+            ),
+            (
+                "kv_value",
+                Envelope {
+                    p99: 0.00390625,
+                    max: 0.015625,
+                },
+            ),
+        ],
+    ),
+];
+
+/// Whether a comparison feeds each layer its own captured inputs (isolated) or the
+/// previous layer's outputs (chained). Layer 0 has no predecessor: the modes agree there.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EnvelopeMode {
+    Isolated,
+    #[default]
+    Chained,
+}
+
+impl EnvelopeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::Chained => "chained",
+        }
+    }
+}
 
 pub const P99_MIN_SAMPLES: usize = 1000;
 
@@ -256,12 +432,21 @@ pub fn envelope(name: &str) -> Option<Envelope> {
     envelope_for(0, name)
 }
 
-/// The envelope of one output of one layer; None for layers or outputs never measured.
+/// The chained envelope of one output of one layer; None for layers or outputs never measured.
 pub fn envelope_for(layer: u32, name: &str) -> Option<Envelope> {
+    envelope_for_mode(EnvelopeMode::Chained, layer, name)
+}
+
+/// The envelope of one output of one layer under `mode`; layer 0 is mode-independent.
+pub fn envelope_for_mode(mode: EnvelopeMode, layer: u32, name: &str) -> Option<Envelope> {
+    let layers = match mode {
+        EnvelopeMode::Chained => VLLM_ENVELOPE_LAYERS_2026_11_02,
+        EnvelopeMode::Isolated => VLLM_ENVELOPE_ISOLATED_2026_11_02,
+    };
     let table = if layer == 0 {
-        VLLM_ENVELOPE_2026_11_01
+        VLLM_ENVELOPE_2026_11_02
     } else {
-        VLLM_ENVELOPE_LAYERS_2026_11_01
+        layers
             .iter()
             .find_map(|(candidate, table)| (*candidate == layer).then_some(*table))?
     };
@@ -290,7 +475,7 @@ impl ErrorStats {
         }
         let error = f64::from((actual - reference).abs());
         self.errors.push(error);
-        self.ulps.push(bf16_ulp(reference));
+        self.ulps.push(bf16_ulp(reference).min(bf16_ulp(actual)));
         if error > tolerance.absolute + tolerance.relative * f64::from(reference.abs()) {
             self.fixed_failures += 1;
         }
@@ -382,12 +567,15 @@ impl ErrorStats {
     }
 
     pub fn envelope_pass(&self, layer: u32, name: &str) -> bool {
-        let Some(envelope) = envelope_for(layer, name) else {
+        self.envelope_pass_mode(EnvelopeMode::Chained, layer, name)
+    }
+
+    pub fn envelope_pass_mode(&self, mode: EnvelopeMode, layer: u32, name: &str) -> bool {
+        let Some(envelope) = envelope_for_mode(mode, layer, name) else {
             return false;
         };
-        self.nonfinite == 0
-            && self.p99_within(ENVELOPE_SCALE * envelope.p99)
-            && self.max() <= ENVELOPE_SCALE * envelope.max
+        let (_, failed) = self.over_limit(name, ENVELOPE_SCALE * envelope.max);
+        self.nonfinite == 0 && failed == 0 && self.p99_within(ENVELOPE_SCALE * envelope.p99)
     }
 
     pub fn print(&self, layer: u32, name: &str) {
@@ -583,11 +771,9 @@ impl OutputComparisons {
     }
 }
 
-/// A set mismatch is allowed when the expected logits' 10th/11th gap is at most one BF16 ulp of the
-/// 10th logit: an exact tie, or a near-tie that BF16 logit rounding can flip. Anything else fails.
-/// Returns, per token, whether it is such an allowed exception; its MoE-derived outputs
-/// (pending block, router weights) then follow a different expert set and are excluded from the
-/// element gates.
+/// A set mismatch is allowed only at an exact/near tie and when every differing expert's expected
+/// logit is within one BF16 ulp of the 10th logit. Returns, per token, whether it is such an allowed
+/// exception; its MoE-derived outputs (pending block, router weights) are excluded from the gates.
 pub fn compare_router_sets(
     actual: &[i32],
     reference: &[i32],
@@ -596,6 +782,10 @@ pub fn compare_router_sets(
     comparisons: &mut OutputComparisons,
 ) -> Vec<bool> {
     let mut exceptions = vec![false; actual.len() / top_k];
+    if actual.len() != reference.len() {
+        comparisons.router_mismatches += 1;
+        return exceptions;
+    }
     for token in 0..actual.len() / top_k {
         let actual = &actual[token * top_k..(token + 1) * top_k];
         let reference = &reference[token * top_k..(token + 1) * top_k];
@@ -604,17 +794,32 @@ pub fn compare_router_sets(
         if matches {
             continue;
         }
-        let cutoff = reference_logits.map(|logits| {
-            let mut row = logits[token * 512..(token + 1) * 512].to_vec();
-            row.sort_by(f32::total_cmp);
-            (row[512 - top_k], row[512 - top_k - 1])
+        let cutoff = reference_logits.and_then(|logits| {
+            let row = &logits[token * 512..(token + 1) * 512];
+            let mut ordered = row.to_vec();
+            ordered.sort_by(f32::total_cmp);
+            let tenth = ordered[512 - top_k];
+            let eleventh = ordered[512 - top_k - 1];
+            let ulp = bf16_ulp(tenth);
+            let differing = actual
+                .iter()
+                .filter(|expert| !reference.contains(expert))
+                .chain(reference.iter().filter(|expert| !actual.contains(expert)));
+            if f64::from(tenth - eleventh) > ulp
+                || differing.into_iter().any(|&expert| {
+                    expert < 0
+                        || expert as usize >= row.len()
+                        || f64::from((row[expert as usize] - tenth).abs()) > ulp
+                })
+            {
+                return None;
+            }
+            Some((tenth, eleventh))
         });
         match cutoff {
             Some((tenth, eleventh)) if tenth == eleventh => comparisons.router_tie_exceptions += 1,
-            Some((tenth, eleventh)) if f64::from(tenth - eleventh) <= bf16_ulp(tenth) => {
-                comparisons.router_near_tie_exceptions += 1;
-            }
-            _ => {
+            Some(_) => comparisons.router_near_tie_exceptions += 1,
+            None => {
                 comparisons.router_mismatches += 1;
                 continue;
             }
@@ -622,6 +827,52 @@ pub fn compare_router_sets(
         exceptions[token] = true;
     }
     exceptions
+}
+
+/// (actual, expected) weights for experts selected on both sides, aligned by expert ID.
+pub fn shared_router_weights(
+    ids: &[i32],
+    weights: &[f32],
+    expected_ids: &[i32],
+    expected_weights: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    ids.iter()
+        .zip(weights)
+        .filter_map(|(expert, &weight)| {
+            expected_ids
+                .iter()
+                .position(|candidate| candidate == expert)
+                .map(|index| (weight, expected_weights[index]))
+        })
+        .unzip()
+}
+
+/// Per (layer position, request): the first upstream exception as `(layer, token)`.
+pub type UpstreamExceptions = Vec<Vec<Option<(u32, usize)>>>;
+
+/// First native router tie/near-tie exception upstream of each (layer position, request):
+/// `exceptions[position][request]` is that layer's per-token exception flags. Result entry
+/// `(layer, token)` means the chained comparison at that position for that request is a
+/// drift report only; the exception's own layer is still gated. Layer 0 is never skipped.
+pub fn upstream_exceptions(exceptions: &[Vec<Vec<bool>>], layers: &[u32]) -> UpstreamExceptions {
+    exceptions
+        .iter()
+        .enumerate()
+        .map(|(position, requests)| {
+            requests
+                .iter()
+                .enumerate()
+                .map(|(request, _)| {
+                    (0..position).find_map(|earlier| {
+                        exceptions[earlier][request]
+                            .iter()
+                            .position(|flag| *flag)
+                            .map(|token| (layers[earlier], token))
+                    })
+                })
+                .collect()
+        })
+        .collect()
 }
 
 pub fn verdict(passed: bool) -> &'static str {
@@ -711,16 +962,17 @@ mod tests {
         assert!(envelope_for(0, "ple_conv").is_none());
 
         let mut comparisons = OutputComparisons::default();
-        let mut logits = vec![0.0; 512];
-        logits[0] = 2.0;
-        logits[1] = 2.0;
-        compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
+        let actual: Vec<i32> = (0..10).collect();
+        let mut reference = actual.clone();
+        reference[0] = 10;
+        let mut logits = vec![2.0; 512];
+        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 0);
         assert_eq!(comparisons.router_tie_exceptions, 1);
         for (expert, logit) in logits.iter_mut().take(11).enumerate() {
             *logit = expert as f32;
         }
-        compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
+        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 1);
     }
 
@@ -767,6 +1019,14 @@ mod tests {
         stats.record(16.25, 16.0, tolerance);
         assert_eq!(stats.over_limit("conv_history", 0.1), (1, 1));
 
+        let mut below_power = ErrorStats::default();
+        below_power.record(15.9375, 16.0, tolerance);
+        assert_eq!(below_power.over_limit("conv_history", 0.0), (1, 0));
+        assert!(below_power.envelope_pass(0, "streams"));
+        below_power.record(15.875, 16.0, tolerance);
+        assert_eq!(below_power.over_limit("conv_history", 0.0), (1, 1));
+        assert!(!below_power.envelope_pass(0, "streams"));
+
         let mut zeros = ErrorStats::default();
         zeros.record(0.0, 0.0, tolerance);
         zeros.record(1e-30, 0.0, tolerance);
@@ -779,22 +1039,127 @@ mod tests {
     }
 
     #[test]
-    fn router_allows_bf16_near_ties_and_fails_real_mismatches() {
+    fn router_allows_only_near_tie_differences_and_aligns_weights_by_expert() {
+        let actual: Vec<i32> = (0..10).collect();
+        let mut reference = actual.clone();
+        reference[0] = 10;
         let mut comparisons = OutputComparisons::default();
         let mut logits = vec![0.0; 512];
         for (expert, logit) in logits.iter_mut().take(10).enumerate() {
             *logit = 3.0 + expert as f32;
         }
         logits[10] = 3.0 - 0.015625;
-        compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
+        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
         assert_eq!(comparisons.router_near_tie_exceptions, 1);
         assert_eq!(comparisons.router_tie_exceptions, 0);
         assert_eq!(comparisons.router_mismatches, 0);
 
         logits[10] = 3.0 - 0.03125;
-        compare_router_sets(&[0; 10], &[1; 10], Some(&logits), 10, &mut comparisons);
+        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 1);
-        compare_router_sets(&[0; 10], &[1; 10], None, 10, &mut comparisons);
+        logits[10] = 3.0 - 0.015625;
+        logits[0] = 4.5;
+        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 2);
+        compare_router_sets(&actual, &reference, None, 10, &mut comparisons);
+        assert_eq!(comparisons.router_mismatches, 3);
+        let excluded = compare_router_sets(
+            &actual,
+            &reference[..9],
+            Some(&logits),
+            10,
+            &mut comparisons,
+        );
+        assert_eq!(excluded, [false]);
+        assert_eq!(comparisons.router_mismatches, 4);
+
+        let (weights, expected) =
+            shared_router_weights(&[2, 1], &[0.2, 0.1], &[1, 2], &[10.0, 20.0]);
+        assert_eq!(weights, [0.2, 0.1]);
+        assert_eq!(expected, [20.0, 10.0]);
+    }
+
+    #[test]
+    fn isolated_envelopes_cover_layers_1_to_3_and_layer_0_is_mode_independent() {
+        for (layer, names) in [
+            (
+                1,
+                &[
+                    "streams",
+                    "pending_block",
+                    "pending_injection",
+                    "conv_history",
+                    "recurrent",
+                    "router_weights",
+                    "ple_conv",
+                ][..],
+            ),
+            (
+                2,
+                &[
+                    "streams",
+                    "pending_block",
+                    "pending_injection",
+                    "conv_history",
+                    "recurrent",
+                    "router_weights",
+                ][..],
+            ),
+            (
+                3,
+                &[
+                    "streams",
+                    "pending_block",
+                    "pending_injection",
+                    "router_weights",
+                    "qsa_attention",
+                    "kv_key",
+                    "kv_value",
+                ][..],
+            ),
+        ] {
+            for name in names {
+                let isolated = envelope_for_mode(EnvelopeMode::Isolated, layer, name)
+                    .unwrap_or_else(|| panic!("isolated layer {layer} {name}"));
+                assert!(isolated.p99 > 0.0 && isolated.max >= isolated.p99);
+            }
+        }
+        // Measured decode values (compare-range0-3-ties-decode-20261102.json).
+        let conv2 = envelope_for_mode(EnvelopeMode::Isolated, 2, "conv_history").unwrap();
+        assert_eq!(
+            (conv2.p99, conv2.max),
+            (0.006309032440185547, 0.035843849182128906)
+        );
+        let key3 = envelope_for_mode(EnvelopeMode::Isolated, 3, "kv_key").unwrap();
+        assert_eq!((key3.p99, key3.max), (0.015625, 0.03125));
+        for name in ["streams", "recurrent", "router_weights"] {
+            let chained = envelope_for(0, name).unwrap();
+            let isolated = envelope_for_mode(EnvelopeMode::Isolated, 0, name).unwrap();
+            assert_eq!((chained.p99, chained.max), (isolated.p99, isolated.max));
+        }
+        assert!(envelope_for_mode(EnvelopeMode::Isolated, 4, "streams").is_none());
+    }
+
+    #[test]
+    fn upstream_skip_names_the_first_exception_and_gates_its_own_layer() {
+        let layers = [0, 1, 2, 3];
+        let exceptions = vec![
+            vec![vec![false, false], vec![false, false]],
+            vec![vec![false, true], vec![false, false]],
+            vec![vec![true, false], vec![false, false]],
+            vec![vec![false, false], vec![false, false]],
+        ];
+        let upstream = upstream_exceptions(&exceptions, &layers);
+        assert_eq!(upstream[0], [None, None]);
+        assert_eq!(upstream[1], [None, None]);
+        assert_eq!(upstream[2], [Some((1, 1)), None]);
+        assert_eq!(upstream[3], [Some((1, 1)), None]);
+        let clean = vec![vec![vec![false]]; 4];
+        assert!(
+            upstream_exceptions(&clean, &layers)
+                .iter()
+                .flatten()
+                .all(Option::is_none)
+        );
     }
 }

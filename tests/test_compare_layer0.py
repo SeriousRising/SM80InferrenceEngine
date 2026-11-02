@@ -299,6 +299,27 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertIn('"status": "FAIL"', output)
         self.assertIn("layer_output", output)
 
+    def test_prefill_outlier_stays_diagnostic_without_inflating_decode_envelope(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fake_capture(root, layer)
+            arrays = write_fake_non_spec_capture(root, layer)
+            arrays["output_pending_block"][0, 0] += 0.5
+            # The prefill must end where decode_000000 starts (position 8) to pass the chunk check.
+            arrays["input_positions"] = arrays["input_positions"] - (arrays["input_positions"].max() - 7)
+            np.savez(root / "prefill_000000.npz", **arrays)
+            status, output = self.run_cli(temporary, layer)
+        report = json.loads(output)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["vllm_envelope_steps"], "decode")
+        self.assertLess(report["vllm_envelope"]["pending_block"]["max"], 0.5)
+        prefill = next(step for step in report["steps"] if step["kind"] == "prefill")
+        pending = next(
+            check for check in prefill["checks"] if check["name"].endswith(".hc_pending_block")
+        )
+        self.assertGreaterEqual(pending["max_abs"], 0.5)
+
     def test_perturbed_router_selection_fails_exact_gate(self):
         layer = make_tiny_layer()
         with tempfile.TemporaryDirectory() as temporary:
@@ -326,20 +347,21 @@ class CompareLayer0Tests(unittest.TestCase):
         row[top_k] = np.float32(3.0 - gap)
         return row
 
-    def test_router_near_tie_mismatch_is_allowed_and_reported(self):
+    def test_router_tie_requires_every_differing_expert_near_the_cutoff(self):
         layer = make_tiny_layer()
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            arrays = write_fake_capture(root, layer)
-            self._swap_first_router_expert(arrays, layer)
-            arrays["router_logits"][0] = self._cutoff_logits(layer, 2.0**-6)
-            np.savez(root / "decode_000000.npz", **arrays)
-            status, output = self.run_cli(temporary, layer)
-        report = json.loads(output)
-        self.assertEqual(status, 0)
-        self.assertEqual(report["summary"]["router_near_tie_exceptions"], 1)
-        self.assertEqual(report["summary"]["router_tie_exceptions"], 0)
-        self.assertEqual(report["summary"]["router_mismatches"], 0)
+        top_k = layer.config.top_k
+        actual = np.arange(top_k, dtype=np.int32)
+        expected = actual.copy()
+        expected[0] = top_k
+        logits = self._cutoff_logits(layer, 2.0**-6)
+        self.assertEqual(
+            compare_layer0.router_set_cutoff(actual, expected, logits, top_k), "near_tie"
+        )
+        logits[0] = 4.5
+        self.assertIsNone(compare_layer0.router_set_cutoff(actual, expected, logits, top_k))
+        self.assertIsNone(
+            compare_layer0.router_set_cutoff(actual[:1], expected[:1], logits, top_k)
+        )
 
     def test_router_mismatch_beyond_one_ulp_fails(self):
         layer = make_tiny_layer()
@@ -370,15 +392,32 @@ class CompareLayer0Tests(unittest.TestCase):
         }
         return status, report, checks
 
-    def test_tie_token_is_excluded_from_moe_outputs_and_envelope(self):
-        status, report, checks = self._run_perturbed_exception(0.0)
+    def test_tie_teacher_force_matches_the_captured_expert_set(self):
+        layer = make_tiny_layer()
+        layer.tensors["router"].fill(0.0)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            arrays = write_fake_capture(root, layer)
+            captured_ids = arrays["router_indices"].copy()
+            captured_ids[0, 0] = 2
+            rng = np.random.default_rng(91)
+            state = make_state(layer, rng)
+            tokens = (
+                rng.standard_normal((2, layer.config.hc_count, layer.config.hidden_size)) * 0.3
+            ).astype(np.float32)
+            forced = run_decode_step(layer, [tokens], [state], [captured_ids])[0]
+            np.testing.assert_array_equal(forced.router_indices, captured_ids)
+            arrays["router_indices"] = captured_ids
+            arrays["output_pending_block"] = forced.pending_block
+            arrays["router_weights"] = forced.router_weights
+            arrays["router_logits"] = forced.router_logits
+            np.savez(root / "decode_000000.npz", **arrays)
+            status, output = self.run_cli(temporary, layer)
+        report = json.loads(output)
         self.assertEqual(status, 0)
-        self.assertEqual(report["summary"]["router_tie_exceptions"], 1)
-        for name in ("hc_pending_block", "router_weights"):
-            self.assertTrue(checks[name]["pass"])
-            self.assertEqual(checks[name]["excluded_tokens"], 1)
-        self.assertEqual(checks["hc_pending_injection"]["excluded_tokens"], 0)
-        self.assertLess(report["vllm_envelope"]["pending_block"]["max"], 0.5)
+        self.assertEqual(report["summary"]["router_exact_match_rate"], 1.0)
+        self.assertEqual(report["summary"]["router_tie_exceptions"], 0)
+        self.assertEqual(report["summary"]["router_mismatches"], 0)
 
     def test_real_router_mismatch_keeps_moe_outputs_in_the_gates(self):
         status, report, checks = self._run_perturbed_exception(2.0**-5)
@@ -399,6 +438,45 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertEqual(result["elements"], 3)
 
 
+class ModeSummaryTests(unittest.TestCase):
+    def test_checks_split_into_isolated_and_chained(self):
+        checks = [
+            {"name": "decode_000000.spec.request_0.layer_output", "pass": True},
+            {"name": "decode_000000.layer01.spec.request_0.layer_output", "pass": False},
+            {"name": "decode_000000.chained.layer01.spec.request_0.layer_output", "pass": False},
+            {"name": "decode_000000.chained.layer02.spec.request_0.gdn_conv", "pass": True},
+        ]
+        self.assertEqual(compare_layer0.check_mode(checks[0]["name"]), "isolated")
+        self.assertEqual(compare_layer0.check_mode(checks[2]["name"]), "chained")
+        self.assertEqual(
+            compare_layer0.mode_summary(checks),
+            {
+                "isolated_checks": 2,
+                "isolated_failed_checks": 1,
+                "chained_checks": 2,
+                "chained_failed_checks": 1,
+            },
+        )
+
+    def test_layer_envelopes_keep_isolated_and_chained_separate(self):
+        def check(name, value):
+            return {
+                "name": name,
+                "pass": True,
+                "max_abs": value,
+                "abs_percentiles": {"p99": value / 2},
+            }
+
+        class Decoder:
+            index = 1
+
+        checks = [
+            check("s.layer01.r.layer_output", 0.2),
+            check("s.chained.layer01.r.layer_output", 0.9),
+        ]
+        envelopes = compare_layer0.layer_envelopes(checks, [object(), Decoder()])
+        self.assertEqual(envelopes["layer01"]["isolated"]["streams"]["max"], 0.2)
+        self.assertEqual(envelopes["layer01"]["chained"]["streams"]["max"], 0.9)
 LONG_CAPTURE = Path(
     "/home/charrison/Projects/SM80InferrenceEngine/.local/captures/layers0-3-long-20261102"
 )
@@ -459,6 +537,10 @@ class Bf16UlpTests(unittest.TestCase):
         self.assertTrue(result["pass"])
         self.assertEqual(result["bf16_ulp_allowed"], 1)
         self.assertFalse(self.check("gdn_conv", 16.25, 16.0)["pass"])
+
+    def test_power_of_two_uses_the_smaller_ulp_on_either_side(self):
+        self.assertTrue(self.check("gdn_conv", 15.9375, 16.0)["pass"])
+        self.assertFalse(self.check("gdn_conv", 15.875, 16.0)["pass"])
 
     def test_float32_gate_gets_no_ulp_allowance(self):
         self.assertFalse(self.check("gdn_recurrent", 16.125, 16.0)["pass"])

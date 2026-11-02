@@ -31,7 +31,7 @@ import time
 
 import numpy as np
 
-from compare_layer0 import _align_router_weights, _text_positions, bf16_ulp, router_cutoff
+from compare_layer0 import _align_router_weights, _text_positions, bf16_ulp, router_set_cutoff
 from reference_layer0 import (
     DecoderLayer, RangeRequestState, RequestState, _run_layer, commit_range_state, qsa_tied_blocks,
 )
@@ -194,7 +194,10 @@ class Pool:
 class LayerReport:
     def __init__(self):
         self.pools: dict[str, Pool] = {}
-        self.router = {"tokens": 0, "matched": 0, "tie": 0, "near_tie": 0, "mismatched": 0}
+        self.router = {
+            "tokens": 0, "matched": 0, "natural_matched": 0, "teacher_forced": 0,
+            "tie": 0, "near_tie": 0, "mismatched": 0,
+        }
         self.selection = {"tokens": 0, "matched": 0, "tie": 0}
         self.reference_ties: list[dict] = []
         self.mismatches: list[dict] = []
@@ -242,12 +245,16 @@ def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens:
     capture_ids = capture("router_indices")[tokens]
     logits = capture("router_logits")[tokens]
     excluded = np.zeros(len(tokens), bool)
+    natural_ids = np.argsort(-output.router_logits, axis=1, kind="stable")[:, : reference_ids.shape[1]].astype(np.int32)
     for row, (ours, theirs) in enumerate(zip(reference_ids, capture_ids, strict=True)):
         report.router["tokens"] += 1
+        natural_match = set(natural_ids[row].tolist()) == set(theirs.tolist())
+        report.router["natural_matched"] += int(natural_match)
         if set(ours.tolist()) == set(theirs.tolist()):
             report.router["matched"] += 1
+            report.router["teacher_forced"] += int(not natural_match)
             continue
-        cutoff = router_cutoff(logits[row], reference_ids.shape[1])
+        cutoff = router_set_cutoff(natural_ids[row], theirs, logits[row], reference_ids.shape[1])
         if cutoff is None:
             report.router["mismatched"] += 1
             report.mismatches.append({"at": where, "token": int(tokens[row])})
@@ -305,6 +312,8 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                 output = _run_layer(
                     decoder, streams, pending, chained.layers[position], ids,
                     chained.ngram_context, chained.ple_history,
+                    teacher_force=layer_array(arrays, decoder.index, "router_indices")[tokens],
+                    teacher_logits=layer_array(arrays, decoder.index, "router_logits")[tokens],
                 )
                 compare_layer(reports["chained"][decoder.index], output, arrays, decoder.index, tokens, where)
                 outputs.append(output)
@@ -326,7 +335,11 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                 if block is not None and block.size:
                     pending = (block[tokens], layer_array(arrays, decoder.index, "input_pending_injection")[tokens])
                 state = isolated[position]
-                output = _run_layer(decoder, streams, pending, state.layers[0], ids, state.ngram_context, state.ple_history)
+                output = _run_layer(
+                    decoder, streams, pending, state.layers[0], ids, state.ngram_context, state.ple_history,
+                    teacher_force=layer_array(arrays, decoder.index, "router_indices")[tokens],
+                    teacher_logits=layer_array(arrays, decoder.index, "router_logits")[tokens],
+                )
                 compare_layer(reports["isolated"][decoder.index], output, arrays, decoder.index, tokens, where)
                 isolated[position] = commit_range_state([decoder], [output], ids, state, chunk["accepted"])
         if log:
