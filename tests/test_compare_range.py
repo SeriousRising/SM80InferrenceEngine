@@ -143,26 +143,62 @@ class PoolTest(unittest.TestCase):
             "qsa_selected": None,
         }
         mismatches = compare_range.compare_layer(report, output, arrays, 0, np.array([0]), "test")
-        self.assertEqual(mismatches, [0])
+        self.assertEqual(mismatches, ([0], []))
         self.assertEqual(report.router["mismatched"], 1)
 
-    def test_status_depends_only_on_isolated_health(self):
+    def test_real_qsa_selection_mismatch_is_returned_for_the_chained_cut(self):
+        report = compare_range.LayerReport()
+        selected = np.array([[0, 1, 2, 3, -1, 4]], np.int32)
+        output = types.SimpleNamespace(
+            router_indices=np.array([[0, 2]], np.int32),
+            router_logits=np.array([[3.0, 2.0, 1.0]], np.float32),
+            router_weights=np.array([[0.5, 0.5]], np.float32),
+            streams=np.zeros((1, 4, 1), np.float32),
+            pending_block=np.zeros((1, 1), np.float32),
+            pending_injection=np.zeros((1, 1), np.float32),
+            selected=selected,
+            qsa_scores=np.array([[1.0, 0.0]], np.float32),
+            positions=np.array([7], np.int64),
+            attn_gated=np.zeros((1, 1), np.float32),
+            qsa_cache=None,
+        )
+        arrays = {
+            "router_indices": np.array([[0, 2]], np.int32),
+            "router_logits": np.array([[3.0, 2.0, 1.0]], np.float32),
+            "router_weights": np.array([[0.5, 0.5]], np.float32),
+            "output_streams": np.zeros((1, 4, 1), np.float32),
+            "output_pending_block": np.zeros((1, 1), np.float32),
+            "output_pending_injection": np.zeros((1, 1), np.float32),
+            "qsa_selected": np.array([[4, 5, 6, 7, -1, 4]], np.int32),
+            "qsa_attn_output": np.zeros((1, 1), np.float32),
+            "qsa_main_slot_mapping": np.array([-1], np.int32),
+        }
+        mismatches = compare_range.compare_layer(report, output, arrays, 0, np.array([0]), "test")
+        self.assertEqual(mismatches, ([], [0]))
+
+    def test_status_rejects_nonfinite_measurements_in_either_mode(self):
         isolated = compare_range.LayerReport()
         chained = compare_range.LayerReport()
         chained.router["mismatched"] = 1
-        chained.pool("streams").nonfinite = 1
         chained.selection["tokens"] = 1
         reports = {"chained": {11: chained}, "isolated": {11: isolated}}
-        self.assertTrue(compare_range.isolated_health(reports))
+        rank = compare_range.Pool("rank_output")
+        self.assertTrue(compare_range.replay_health(reports, rank))
+        chained.pool("streams").nonfinite = 1
+        self.assertFalse(compare_range.replay_health(reports, rank))
+        chained.pools.clear()
+        rank.nonfinite = 1
+        self.assertFalse(compare_range.replay_health(reports, rank))
+        rank.nonfinite = 0
         isolated.router["mismatched"] = 1
-        self.assertFalse(compare_range.isolated_health(reports))
+        self.assertFalse(compare_range.replay_health(reports, rank))
         isolated.router["mismatched"] = 0
         isolated.pool("streams").nonfinite = 1
-        self.assertFalse(compare_range.isolated_health(reports))
+        self.assertFalse(compare_range.replay_health(reports, rank))
         isolated.pools.clear()
         isolated.selection["tokens"] = 1
-        self.assertFalse(compare_range.isolated_health(reports))
-        self.assertFalse(compare_range.isolated_health({"chained": {11: chained}}))
+        self.assertFalse(compare_range.replay_health(reports, rank))
+        self.assertFalse(compare_range.replay_health({"chained": {11: chained}}, rank))
 
     def test_chained_cut_keeps_its_layer_and_excludes_later_positions(self):
         cut = {"chunk": 6, "layer": 11, "token": 3}
@@ -183,9 +219,12 @@ class PoolTest(unittest.TestCase):
         report.reference_ties = [{"position": 2048, "blocks": [1, 3]}]
         rank = compare_range.Pool("rank_output")
         decoders = [types.SimpleNamespace(index=0)]
-        document = compare_range.envelope_document("capture", decoders, {"chained": {0: report}}, rank)
+        document = compare_range.envelope_document(
+            "capture", decoders, {"chained": {0: report}}, rank, chunk_count=14,
+        )
         self.assertEqual(document["format"], "sm80-replay-envelope/v1")
         self.assertEqual(document["status"], "PASS")
+        self.assertEqual(document["chunk_count"], 14)
         self.assertEqual(document["envelope"]["0"]["chained"]["streams"]["max"], 0.25)
         self.assertEqual(document["qsa_selection_ties"]["0"]["chained"], report.reference_ties)
         self.assertNotIn("rank_output", document)

@@ -1,6 +1,6 @@
-//! Checkpoint-backed package tensors: read-only mappings of caller-supplied files, hash-checked
-//! before use. PLE and embeddings stay on the host; unchanged device weights are uploaded from
-//! the same validated mappings instead of duplicated in the package.
+//! Checkpoint-backed package tensors, hash-checked before use. PLE and embeddings use read-only
+//! mappings; unchanged device weights use checked `pread` from the same validated files instead
+//! of being duplicated in the package or accessed through truncation-unsafe device-range mappings.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -72,7 +72,7 @@ unsafe extern "C" {
 }
 
 impl Mapping {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    fn open(path: &Path) -> std::io::Result<(Self, File)> {
         let file = File::open(path)?;
         let length = usize::try_from(file.metadata()?.len())
             .map_err(|_| std::io::Error::other("file does not fit the address space"))?;
@@ -93,7 +93,7 @@ impl Mapping {
         if address as isize == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Self { address, length })
+        Ok((Self { address, length }, file))
     }
 
     fn bytes(&self) -> &[u8] {
@@ -121,7 +121,7 @@ pub struct MappedFile(Mapping);
 
 impl MappedFile {
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        let mapping = Mapping::open(path)?;
+        let (mapping, _) = Mapping::open(path)?;
         mapping.advise(MADV_SEQUENTIAL);
         Ok(Self(mapping))
     }
@@ -131,8 +131,17 @@ impl MappedFile {
     }
 }
 
+pub struct DeviceRangeSource<'a> {
+    pub file: &'a File,
+    pub path: &'a Path,
+    pub offset: u64,
+    pub byte_length: usize,
+}
+
 pub struct HostTensors {
     mappings: Vec<Mapping>,
+    files: Vec<File>,
+    paths: Vec<PathBuf>,
     tensors: HashMap<String, (HostTensorDescriptor, usize)>,
     device_tensors: HashMap<String, (DeviceTensorDescriptor, Vec<usize>)>,
 }
@@ -185,13 +194,19 @@ impl HostTensors {
                 .collect();
             device_tensors.insert(descriptor.name.clone(), (descriptor.clone(), indices));
         }
-        let mappings = files
-            .iter()
-            .map(|file| {
-                let path = directory.join(file);
-                Mapping::open(&path).map_err(|source| HostTensorError::Io { path, source })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut mappings = Vec::with_capacity(files.len());
+        let mut sources = Vec::with_capacity(files.len());
+        let mut paths = Vec::with_capacity(files.len());
+        for file in &files {
+            let path = directory.join(file);
+            let (mapping, source) = Mapping::open(&path).map_err(|source| HostTensorError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            mappings.push(mapping);
+            sources.push(source);
+            paths.push(path);
+        }
         for (descriptor, index) in tensors.values() {
             let end = descriptor.offset.checked_add(descriptor.byte_length);
             if end.is_none_or(|end| end > mappings[*index].length as u64) {
@@ -260,6 +275,8 @@ impl HostTensors {
         }
         Ok(Self {
             mappings,
+            files: sources,
+            paths,
             tensors,
             device_tensors,
         })
@@ -273,16 +290,20 @@ impl HostTensors {
         })
     }
 
-    pub fn device(&self, name: &str) -> Option<(&DeviceTensorDescriptor, Vec<&[u8]>)> {
+    pub fn device(
+        &self,
+        name: &str,
+    ) -> Option<(&DeviceTensorDescriptor, Vec<DeviceRangeSource<'_>>)> {
         self.device_tensors.get(name).map(|(descriptor, indices)| {
             let ranges = descriptor
                 .ranges
                 .iter()
                 .zip(indices)
-                .map(|(range, &index)| {
-                    let start = range.offset as usize;
-                    let end = start + range.byte_length as usize;
-                    &self.mappings[index].bytes()[start..end]
+                .map(|(range, &index)| DeviceRangeSource {
+                    file: &self.files[index],
+                    path: &self.paths[index],
+                    offset: range.offset,
+                    byte_length: range.byte_length as usize,
                 })
                 .collect();
             (descriptor, ranges)

@@ -473,7 +473,12 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
         Err(PackageError::MisalignedDeviceRange(name)) if name == reference_name
     ));
 
+    mock::clear_calls();
     let _embedded = load(&ctx, &embedded, &directory);
+    let embedded_pinned = mock::calls()
+        .iter()
+        .filter(|operation| **operation == Operation::MemoryAllocateHost)
+        .count();
     let mut embedded_uploads = mock::upload_contents();
     let embedded_range = embedded_uploads
         .iter()
@@ -487,7 +492,13 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
         ..ExecutorOptions::default()
     };
     let options = open_host_tensors(&referenced, &options).unwrap().0;
+    mock::clear_calls();
     let _referenced = load_with(&ctx, &referenced, &directory, &options).unwrap();
+    let referenced_pinned = mock::calls()
+        .iter()
+        .filter(|operation| **operation == Operation::MemoryAllocateHost)
+        .count();
+    assert_eq!(referenced_pinned, embedded_pinned);
     let mut referenced_uploads = mock::upload_contents();
     let tail = referenced_uploads.split_off(referenced_uploads.len() - 1);
     assert_eq!(tail, [reference_bytes.to_vec()]);
@@ -503,6 +514,17 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+
+    let options = ExecutorOptions {
+        host_dir: Some(checkpoint.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let options = open_host_tensors(&referenced, &options).unwrap().0;
+    std::fs::write(checkpoint.0.join("weights.bin"), [0; 3]).unwrap();
+    let error = load_with(&ctx, &referenced, &directory, &options)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("weights.bin"), "{error}");
 }
 
 #[test]

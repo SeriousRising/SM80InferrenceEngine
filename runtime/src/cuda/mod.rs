@@ -1050,6 +1050,40 @@ impl<'ctx> Stream<'ctx> {
         Ok(())
     }
 
+    /// Copies one typed device buffer from a byte range of shared pinned staging. The source may
+    /// already have other reads in flight; mutable access stays blocked until they complete.
+    pub fn copy_from_host_bytes_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, u8>,
+        source_offset: usize,
+        destination: &DeviceBuffer<'ctx, T>,
+    ) -> Result<()> {
+        let source_end = source_offset.checked_add(destination.byte_len());
+        if source_end.is_none_or(|end| end > source.len) {
+            return Err(CudaError::InvalidLength {
+                what: "pinned source byte range",
+                expected: source.len,
+                actual: source_end.unwrap_or(usize::MAX),
+            });
+        }
+        let source_pointer = (source.allocation.allocation.pointer.get() as usize)
+            .checked_add(source_offset)
+            .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
+            as *mut std::ffi::c_void;
+        self.inner.context.driver.copy_host_to_device(
+            destination.allocation.pointer.get(),
+            source_pointer,
+            destination.byte_len(),
+            self.inner.handle.get(),
+        )?;
+        source.allocation.in_flight.set(true);
+        self.inner.submit([
+            Resource::Device(Rc::clone(&destination.allocation)),
+            Resource::Host(Rc::clone(&source.allocation)),
+        ]);
+        Ok(())
+    }
+
     pub fn copy_to_host<T: Element>(
         &self,
         source: &DeviceBuffer<'ctx, T>,
