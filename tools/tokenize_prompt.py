@@ -41,7 +41,9 @@ def main():
             add_generation_prompt=True,
             enable_thinking=False,
         )
-        print(json.dumps({"prompt_ids": ids}))
+        # Newer transformers return a BatchEncoding here, older ones a plain list.
+        ids = ids["input_ids"] if hasattr(ids, "keys") else ids
+        print(json.dumps({"prompt_ids": [int(i) for i in ids]}))
     elif args.raw_ids is not None:
         print(json.dumps({"prompt_ids": parse_ids(args.raw_ids)}))
     else:
