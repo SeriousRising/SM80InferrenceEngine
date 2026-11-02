@@ -250,5 +250,37 @@ class SampledRowsTest(unittest.TestCase):
         self.assertEqual(compare_range.sampled_rows({}, np.array([0])), {})
 
 
+class TopkBoundaryTest(unittest.TestCase):
+    def logits_with_tie_at_rank_32(self):
+        # 40 ids: strictly descending except ids 31/32 tied exactly at the rank-32 cutoff.
+        logits = np.arange(40, 0, -1, dtype=np.float32)
+        logits[32] = logits[31]
+        return logits
+
+    def test_exact_tie_at_rank_32_is_exempt_but_a_real_swap_is_not(self):
+        logits = self.logits_with_tie_at_rank_32()
+        wanted = np.array(list(range(31)) + [32])  # capture kept the other tied id
+        values = logits[wanted]
+        self.assertTrue(compare_range.topk_boundary_exempt(logits, wanted, values))
+        swapped = np.array(list(range(31)) + [39])  # a genuinely worse id: not a boundary tie
+        self.assertFalse(compare_range.topk_boundary_exempt(logits, swapped, logits[swapped]))
+
+    def test_one_bf16_step_at_rank_32_is_exempt(self):
+        from reference_layer0 import bf16_ulp
+
+        logits = self.logits_with_tie_at_rank_32()
+        logits[32] = np.float32(logits[31] - bf16_ulp(float(logits[31])))
+        wanted = np.array(list(range(31)) + [32])
+        self.assertTrue(compare_range.topk_boundary_exempt(logits, wanted, logits[wanted]))
+
+    def test_head_argmax_mismatch_fails_replay_health(self):
+        isolated = compare_range.LayerReport()
+        reports = {"isolated": {47: isolated}}
+        rank = compare_range.Pool("rank_output")
+        self.assertTrue(compare_range.replay_health(reports, rank))
+        isolated.head["mismatched"] = 1
+        self.assertFalse(compare_range.replay_health(reports, rank))
+
+
 if __name__ == "__main__":
     unittest.main()

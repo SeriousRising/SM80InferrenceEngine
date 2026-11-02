@@ -1206,7 +1206,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(layers.len()),
+            step_scratch: Scratch::device_bytes(layers.len(), options.final_head),
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
             } else {
@@ -1512,7 +1512,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 functions,
                 kernels,
-                scratch: Scratch::new(ctx, layers.len())?,
+                scratch: Scratch::new(ctx, layers.len(), options.final_head)?,
                 layers,
                 states,
                 ple,
@@ -4110,9 +4110,16 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
-    fn device_bytes(layers: usize) -> usize {
+    fn device_bytes(layers: usize, final_head: bool) -> usize {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
+        // Head scratch exists only with --final-head (rank 0 never allocates the logits row).
+        let head_bf16 = if final_head {
+            HIDDEN_SIZE + VOCAB_SIZE
+        } else {
+            0
+        };
+        let head_i32 = usize::from(final_head);
         let bf16 = flat
             * (5 * HC_WIDTH
                 + 336
@@ -4131,10 +4138,9 @@ impl<'ctx> Scratch<'ctx> {
                 + 1280
                 + 640
                 + 1
-                + HIDDEN_SIZE
-                + VOCAB_SIZE)
+                + head_bf16)
             + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS);
-        let four_byte = flat * (10 + 10 + 3 + 10 * 16 + 10 + 1)
+        let four_byte = flat * (10 + 10 + 3 + 10 * 16 + 10 + head_i32)
             + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2)
             + 1
             + 1
@@ -4142,13 +4148,15 @@ impl<'ctx> Scratch<'ctx> {
         let injections = layers.saturating_sub(1).max(1)
             * flat
             * (2 * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS) + 4);
-        2 * bf16 + 4 * four_byte + injections
+        // The three dummy head elements (2 + 2 + 4 bytes) when the head is unused.
+        2 * bf16 + 4 * four_byte + injections + if final_head { 0 } else { 8 }
     }
 
     /// Step-output snapshots are kept for every executed layer.
-    fn new(ctx: &'ctx Context, layers: usize) -> Result<Self, ExecutorError> {
+    fn new(ctx: &'ctx Context, layers: usize, final_head: bool) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
+        let head_flat = if final_head { flat } else { 0 };
         let inject = (layers.saturating_sub(1) * flat).max(1);
         Ok(Self {
             inputs: ctx.allocate(flat * HC_WIDTH)?,
@@ -4198,9 +4206,10 @@ impl<'ctx> Scratch<'ctx> {
             inject_block: ctx.allocate(inject * HIDDEN_SIZE)?,
             inject_injection: ctx.allocate(inject * HC_STREAMS)?,
             inject_has_pending: ctx.allocate(inject)?,
-            head_sample: ctx.allocate(flat * HIDDEN_SIZE)?,
-            head_logits: ctx.allocate(flat * VOCAB_SIZE)?,
-            head_argmax: ctx.allocate(flat)?,
+            // Zero-length buffers are rejected; one dummy element stands in when unused.
+            head_sample: ctx.allocate((head_flat * HIDDEN_SIZE).max(1))?,
+            head_logits: ctx.allocate((head_flat * VOCAB_SIZE).max(1))?,
+            head_argmax: ctx.allocate(head_flat.max(1))?,
             router_ids_history: ctx.allocate(outputs * 10)?,
             router_weights_history: ctx.allocate(outputs * 10)?,
             output_streams: ctx.allocate(outputs * HC_WIDTH)?,

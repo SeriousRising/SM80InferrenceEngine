@@ -339,6 +339,33 @@ def sampled_rows(arrays: dict, tokens: np.ndarray) -> dict[int, int]:
     return {}
 
 
+
+def topk_boundary_exempt(logits: np.ndarray, wanted_ids: np.ndarray, wanted_values: np.ndarray) -> bool:
+    """Whether a top-k set difference is only boundary ambiguity at rank k: every id in
+    the symmetric difference sits within one BF16 step of its own side's k-th value
+    (reference logits for reference-only ids, captured `logits_topk_values` for
+    captured-only ids). Mirrors runtime/src/executor/replay.rs `topk_boundary_exempt`."""
+    k = len(wanted_ids)
+    if k == 0 or len(wanted_values) != k or len(logits) < k:
+        return False
+    order = np.lexsort((np.arange(len(logits)), -logits))
+    ours = set(order[:k].tolist())
+    wanted = set(int(i) for i in wanted_ids)
+    ours_cutoff = float(np.partition(logits, -k)[-k])
+    captured_cutoff = float(wanted_values[k - 1])
+    values = {int(i): float(v) for i, v in zip(wanted_ids, wanted_values, strict=True)}
+
+    def at_boundary(value):
+        # Anchored on both cutoffs, so a bogus wanted set cannot self-validate.
+        return abs(value - ours_cutoff) <= bf16_ulp(ours_cutoff) and abs(
+            value - captured_cutoff
+        ) <= bf16_ulp(captured_cutoff)
+
+    return all(at_boundary(float(logits[i])) for i in ours - wanted) and all(
+        at_boundary(values[i]) for i in wanted - ours
+    )
+
+
 def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.ndarray) -> None:
     """Final mixer + lm_head against the capture (docs/rank1.md), tie-aware argmax."""
     result = head.forward(
@@ -351,25 +378,33 @@ def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.nda
         last = max(rows)
         report.pool("logits").add(result.logits[last], arrays["logits_last"])
     topk_ids = arrays.get("logits_topk_ids")
+    topk_values = arrays.get("logits_topk_values")
     captured_argmax = arrays.get("logits_argmax")
     for token, row in rows.items():
         local = int(np.flatnonzero(tokens == token)[0])
-        if topk_ids is not None:
-            wanted = topk_ids[row]
-            ours = np.argpartition(-result.logits[local], len(wanted) - 1)[: len(wanted)]
-            if set(ours.tolist()) != set(wanted.tolist()) and not result.near_tie[local]:
-                report.head["mismatched"] += 1
-                report.head["rows"] += 1
-                continue
         report.head["rows"] += 1
-        if captured_argmax is None:
-            continue
-        if int(result.argmax[local]) == int(captured_argmax[row]):
-            report.head["matched"] += 1
-        elif result.near_tie[local]:
+        near_tie = bool(result.near_tie[local])
+        # Top-k set differences at the rank-k BF16 boundary are tie-order noise, not
+        # errors; without captured values the set check is not decidable and skipped.
+        topk_mismatch = boundary_exempt = False
+        if topk_ids is not None and topk_values is not None:
+            wanted, values = topk_ids[row], topk_values[row]
+            order = np.lexsort((np.arange(len(result.logits[local])), -result.logits[local]))
+            differ = set(order[: len(wanted)].tolist()) != set(int(i) for i in wanted)
+            boundary_exempt = differ and topk_boundary_exempt(result.logits[local], wanted, values)
+            topk_mismatch = differ and not boundary_exempt
+        argmax_mismatch = (
+            captured_argmax is not None and int(result.argmax[local]) != int(captured_argmax[row])
+        )
+        if argmax_mismatch or topk_mismatch:
+            if near_tie:
+                report.head["tie"] += 1
+            else:
+                report.head["mismatched"] += 1
+        elif boundary_exempt:
             report.head["tie"] += 1
-        else:
-            report.head["mismatched"] += 1
+        elif captured_argmax is not None:
+            report.head["matched"] += 1
 
 
 def chained_position_measured(cut: dict | None, chunk: int, layer: int) -> bool:
@@ -455,7 +490,10 @@ def replay_health(reports: dict, rank_output: Pool) -> bool:
     layers = reports.get("isolated")
     if not layers:
         return False
-    real = sum(report.router["mismatched"] for report in layers.values())
+    # A wrong reference head must not yield a PASS envelope with loose head limits.
+    real = sum(
+        report.router["mismatched"] + report.head["mismatched"] for report in layers.values()
+    )
     nonfinite = rank_output.nonfinite + sum(
         pool.nonfinite
         for mode in reports.values()

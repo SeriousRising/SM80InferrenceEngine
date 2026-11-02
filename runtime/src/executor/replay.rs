@@ -268,13 +268,54 @@ fn sampled_rows(capture: &NpzFile, step_tokens: usize, tokens: &[usize]) -> BTre
 
 /// Native final head vs the capture for one chunk (both modes); returns
 /// (argmax/top-k mismatches outside near ties, tie exceptions).
+/// Whether a top-k set difference is only boundary ambiguity at rank k: every id in the
+/// symmetric difference sits within one BF16 step of its own side's k-th value (native
+/// logits for native-only ids, captured `logits_topk_values` for captured-only ids).
+/// BF16 logits make exact/one-step ties at rank 32 routine, and the capture's
+/// argpartition tie order is arbitrary, so the raw set comparison must not gate.
+/// Mirrors tools/compare_range.py `topk_boundary_exempt`.
+fn topk_boundary_exempt(logits: &[f32], wanted_ids: &[i64], wanted_values: &[f32]) -> bool {
+    let k = wanted_ids.len();
+    if k == 0 || wanted_values.len() != k || logits.len() < k {
+        return false;
+    }
+    let mut ranked: Vec<f32> = logits.to_vec();
+    ranked.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let ours_cutoff = ranked[k - 1];
+    let captured_cutoff = wanted_values[k - 1];
+    let mut indices: Vec<i64> = (0..logits.len() as i64).collect();
+    indices.sort_by(|&a, &b| {
+        logits[b as usize]
+            .partial_cmp(&logits[a as usize])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    let ours: std::collections::BTreeSet<i64> = indices[..k].iter().copied().collect();
+    let wanted: std::collections::BTreeSet<i64> = wanted_ids.iter().copied().collect();
+    // Anchored on both cutoffs, so a bogus wanted set cannot self-validate.
+    let at_boundary = |value: f32| {
+        [ours_cutoff, captured_cutoff]
+            .iter()
+            .all(|&cutoff| f64::from((value - cutoff).abs()) <= bf16_ulp(cutoff))
+    };
+    ours.difference(&wanted)
+        .all(|&id| at_boundary(logits[id as usize]))
+        && wanted.difference(&ours).all(|&id| {
+            wanted_ids
+                .iter()
+                .position(|&wanted| wanted == id)
+                .is_some_and(|at| at_boundary(wanted_values[at]))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compare_head(
     capture: &NpzFile,
     native: &super::StepOutput,
     tokens: &[usize],
     step_tokens: usize,
-    chained_exception: bool,
+    chunk_index: usize,
+    chained_exception: Option<(usize, u32, usize)>,
     sample_tolerance: Tolerance,
     logits_tolerance: Option<Tolerance>,
     comparisons: &mut BTreeMap<ReplayMode, CaptureComparison>,
@@ -300,6 +341,11 @@ fn compare_head(
         .get("logits_topk_ids")
         .map(|a| a.i64())
         .transpose()?;
+    let captured_topk_values = capture
+        .arrays
+        .get("logits_topk_values")
+        .map(|a| a.f32())
+        .transpose()?;
     let topk = capture
         .arrays
         .get("logits_topk_ids")
@@ -312,7 +358,12 @@ fn compare_head(
         .into_iter()
         .enumerate()
     {
-        if mode == ReplayMode::Chained && chained_exception {
+        // Same sticky rule as the layer loop (and compare_range.py): the chained head is
+        // measured unless an exception already cut this chunk at or below the last layer.
+        if mode == ReplayMode::Chained
+            && chained_exception
+                .is_some_and(|(chunk, layer, _)| chunk_index > chunk || LAST_LAYER > layer)
+        {
             continue;
         }
         let actual = &native.head[index];
@@ -358,30 +409,34 @@ fn compare_head(
             ranked.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
             let near_tie =
                 ranked.len() > 1 && f64::from(ranked[0] - ranked[1]) <= bf16_ulp(ranked[0]);
-            let mut mismatch = false;
-            if let Some(expected_ids) = &captured_argmax
-                && expected_ids[row] != i64::from(actual.argmax[local])
-            {
-                mismatch = true;
+            let argmax_mismatch = captured_argmax
+                .as_ref()
+                .is_some_and(|expected_ids| expected_ids[row] != i64::from(actual.argmax[local]));
+            // Top-k set differences at the rank-k BF16 boundary are tie-order noise, not
+            // errors; without captured values the set check is not decidable and skipped.
+            let (topk_mismatch, boundary_exempt) = match (&captured_topk, &captured_topk_values) {
+                (Some(expected_topk), Some(expected_values)) => {
+                    let wanted_ids = &expected_topk[row * topk..(row + 1) * topk];
+                    let wanted_values = &expected_values[row * topk..(row + 1) * topk];
+                    let mut indices: Vec<i64> = (0..logits.len() as i64).collect();
+                    indices.sort_by(|&a, &b| {
+                        logits[b as usize]
+                            .partial_cmp(&logits[a as usize])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(a.cmp(&b))
+                    });
+                    let ours: std::collections::BTreeSet<i64> =
+                        indices[..topk].iter().copied().collect();
+                    let differ = ours != wanted_ids.iter().copied().collect();
+                    let exempt = differ && topk_boundary_exempt(logits, wanted_ids, wanted_values);
+                    (differ && !exempt, exempt)
+                }
+                _ => (false, false),
+            };
+            if boundary_exempt && !argmax_mismatch {
+                ties += 1;
             }
-            if let Some(expected_topk) = &captured_topk {
-                let wanted: std::collections::BTreeSet<i64> = expected_topk
-                    [row * topk..(row + 1) * topk]
-                    .iter()
-                    .copied()
-                    .collect();
-                let mut indices: Vec<i64> = (0..logits.len() as i64).collect();
-                indices.sort_by(|&a, &b| {
-                    logits[b as usize]
-                        .partial_cmp(&logits[a as usize])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(a.cmp(&b))
-                });
-                let ours: std::collections::BTreeSet<i64> =
-                    indices[..topk].iter().copied().collect();
-                mismatch |= ours != wanted;
-            }
-            if mismatch {
+            if argmax_mismatch || topk_mismatch {
                 if near_tie {
                     ties += 1;
                 } else {
@@ -902,7 +957,8 @@ pub(super) fn replay_with_executor(
                 &native,
                 &chunk.tokens,
                 positions[chunk.step].len(),
-                current_exception.is_some(),
+                chunk_index,
+                current_exception,
                 tolerance,
                 logits_tolerance,
                 &mut head_comparisons,
@@ -1131,5 +1187,37 @@ mod tests {
         let mut unmeasured = CaptureComparison::measured(9, false, BTreeMap::new());
         unmeasured.record("streams", 0.0, None, 0.0, tolerance);
         assert!(!unmeasured.passed());
+    }
+
+    #[test]
+    fn topk_boundary_ties_at_rank_32_are_exempt_but_real_swaps_are_not() {
+        // 40 ids, strictly descending except ids 31/32 tied exactly at the rank-32 cutoff.
+        let mut logits: Vec<f32> = (1..=40).rev().map(|value| value as f32).collect();
+        logits[32] = logits[31];
+        let wanted = |last: i64| -> Vec<i64> { (0..31).chain([last]).collect() };
+        let values = |logits: &[f32], ids: &[i64]| -> Vec<f32> {
+            ids.iter().map(|&id| logits[id as usize]).collect()
+        };
+        let tied = wanted(32);
+        assert!(topk_boundary_exempt(
+            &logits,
+            &tied,
+            &values(&logits, &tied)
+        ));
+        // One BF16 step below the cutoff is still boundary ambiguity.
+        logits[32] = logits[31] - bf16_ulp(logits[31]) as f32;
+        assert!(topk_boundary_exempt(
+            &logits,
+            &tied,
+            &values(&logits, &tied)
+        ));
+        // A genuinely worse id in the wanted set is a real mismatch.
+        logits[32] = logits[31];
+        let swapped = wanted(39);
+        assert!(!topk_boundary_exempt(
+            &logits,
+            &swapped,
+            &values(&logits, &swapped)
+        ));
     }
 }

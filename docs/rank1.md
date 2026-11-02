@@ -144,7 +144,8 @@ parity is ever gated on.
   logits, argmax per request). The native head computes all T token rows;
   vLLM's captured logits rows are sampled rows (`logits_indices`: one per
   request plus speculative rows), which map to the native rows at each
-  request's cumulative token end (and its speculative positions). The
+  request's cumulative token end (and its speculative positions). The capture client must not request prompt logprobs:
+  those add sampled rows the replay mapping cannot place. The
   argmax kernel matches `torch.argmax`: first index on ties, and a NaN
   logit's index wins over any finite value. Both CPU references round to
   BF16 at every point vLLM stores a BF16 tensor in the final mixer: the
