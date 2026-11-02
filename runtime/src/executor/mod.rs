@@ -1361,6 +1361,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
             if injections.is_some() {
+                *self.last_graph.borrow_mut() = GraphStepInfo::default();
                 self.launch_step(tokens, batch.len() as u32, true)?;
             } else {
                 self.launch_step_graphed(batch, tokens)?;
