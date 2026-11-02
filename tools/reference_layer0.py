@@ -287,13 +287,16 @@ def router_set_cutoff(actual, expected, logits, top_k, actual_logits=None):
     if actual_logits.shape != logits.shape:
         return None
     gap_steps = bf16_steps_between(kth, next_)
-    if gap_steps is None or gap_steps > 2:
+    cutoff_rounding = gap_steps is not None and gap_steps <= 2
+    row_rounding = all(
+        bf16_steps_between(own, captured) in (0, 1)
+        for own, captured in zip(actual_logits, logits, strict=True)
+    )
+    differing_near_cutoff = all(
+        bf16_steps_between(logits[expert], kth) in (0, 1, 2) for expert in differing
+    )
+    if not cutoff_rounding or not row_rounding or not differing_near_cutoff:
         return None
-    for expert in differing:
-        captured_steps = bf16_steps_between(logits[expert], kth)
-        own_steps = bf16_steps_between(actual_logits[expert], logits[expert])
-        if captured_steps is None or captured_steps > 2 or own_steps is None or own_steps > 1:
-            return None
     return "rounding_swap"
 
 

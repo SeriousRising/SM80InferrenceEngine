@@ -393,12 +393,17 @@ class CompareLayer0Tests(unittest.TestCase):
             compare_layer0.router_set_cutoff(actual, expected, captured, 10, two_step_native)
         )
 
-        far_below = captured.copy()
-        far_below[0] = -6.0
-        far_native = native.copy()
-        far_native[0] = -6.0
+        row_outlier = native.copy()
+        row_outlier[400] = 0.0
         self.assertIsNone(
-            compare_layer0.router_set_cutoff(actual, expected, far_below, 10, far_native)
+            compare_layer0.router_set_cutoff(actual, expected, captured, 10, row_outlier)
+        )
+
+        far_actual = np.append(np.arange(1, 10, dtype=np.int32), 11)
+        far_below = captured.copy()
+        far_below[11] = -6.0
+        self.assertIsNone(
+            compare_layer0.router_set_cutoff(far_actual, expected, far_below, 10, far_below)
         )
 
     def test_router_mismatch_beyond_one_ulp_fails(self):

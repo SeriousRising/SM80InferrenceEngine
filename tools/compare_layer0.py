@@ -384,6 +384,10 @@ def _output_checks(actual, arrays, group, request, token_indices, positions, pre
                 for i, cutoff in cutoffs.items()
                 if cutoff == "rounding_swap" and not set_matches[i]
             ],
+            "rounding_swap_exceptions": sum(
+                cutoff == "rounding_swap" and not set_matches[i]
+                for i, cutoff in cutoffs.items()
+            ),
             "mismatched_tokens": mismatched,
             "ordered_ids_match": bool(np.array_equal(reference_ids, capture_ids)),
         }

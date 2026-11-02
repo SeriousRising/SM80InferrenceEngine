@@ -1837,7 +1837,8 @@ impl CaptureComparison {
             }
         }
         println!(
-            "native router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={} positions_mismatches={} {}",
+            "layer={} native router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={} positions_mismatches={} {}",
+            self.layer,
             self.native_gates.router_mismatches,
             self.native_gates.router_tie_exceptions,
             self.native_gates.router_near_tie_exceptions,
@@ -1849,7 +1850,8 @@ impl CaptureComparison {
             ),
         );
         println!(
-            "reference router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={}",
+            "layer={} reference router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={}",
+            self.layer,
             self.reference_gates.router_mismatches,
             self.reference_gates.router_tie_exceptions,
             self.reference_gates.router_near_tie_exceptions,

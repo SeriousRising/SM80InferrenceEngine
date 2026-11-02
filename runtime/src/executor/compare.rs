@@ -748,7 +748,8 @@ impl OutputComparisons {
             stats.print(self.layer, name);
         }
         println!(
-            "router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={} {}",
+            "layer={} router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={} {}",
+            self.layer,
             self.router_mismatches,
             self.router_tie_exceptions,
             self.router_near_tie_exceptions,
@@ -845,14 +846,18 @@ pub fn router_set_exception(
         });
     }
     let actual_logits = actual_logits.filter(|row| row.len() == expected_logits.len())?;
-    if bf16_steps_between(tenth, eleventh)? > 2
-        || differing.iter().any(|&expert| {
-            let expert = expert as usize;
-            bf16_steps_between(expected_logits[expert], tenth).is_none_or(|steps| steps > 2)
-                || bf16_steps_between(actual_logits[expert], expected_logits[expert])
-                    .is_none_or(|steps| steps > 1)
-        })
-    {
+    let cutoff_rounding = bf16_steps_between(tenth, eleventh)? <= 2;
+    let row_rounding = actual_logits
+        .iter()
+        .zip(expected_logits)
+        .all(|(&actual, &expected)| matches!(bf16_steps_between(actual, expected), Some(0 | 1)));
+    let differing_near_cutoff = differing.iter().all(|&expert| {
+        matches!(
+            bf16_steps_between(expected_logits[expert as usize], tenth),
+            Some(0..=2)
+        )
+    });
+    if !cutoff_rounding || !row_rounding || !differing_near_cutoff {
         return None;
     }
     Some(RouterException::RoundingSwap)
@@ -1250,12 +1255,18 @@ mod tests {
             None
         );
 
-        let mut far_below = captured.clone();
-        far_below[0] = -6.0;
-        let mut far_native = native.clone();
-        far_native[0] = -6.0;
+        let mut row_outlier = native.clone();
+        row_outlier[400] = 0.0;
         assert_eq!(
-            router_set_exception(&actual, &expected, Some(&far_native), &far_below, 10),
+            router_set_exception(&actual, &expected, Some(&row_outlier), &captured, 10),
+            None
+        );
+
+        let far_actual: Vec<i32> = (1..10).chain([11]).collect();
+        let mut far_below = captured.clone();
+        far_below[11] = -6.0;
+        assert_eq!(
+            router_set_exception(&far_actual, &expected, Some(&far_below), &far_below, 10),
             None
         );
     }
