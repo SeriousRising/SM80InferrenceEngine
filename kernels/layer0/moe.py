@@ -639,3 +639,260 @@ def nvfp4_down_splitk_finalize_kernel(
     global_scale = tl.load(global_scales + expert, mask=valid, other=0.0)
     result = acc * weight * global_scale
     tl.store(out + pair * K + offs, result.to(tl.bfloat16), mask=live)
+
+
+@triton.jit
+def _e2m1_lut(nibble):
+    # Every E2M1 value is an exact FP16 with a zero low byte. One PRMT selects
+    # its high byte; an FP16->FP32 convert replaces the general E2M1 selects.
+    return tl.inline_asm_elementwise(
+        """{
+        .reg .b32 magnitude;
+        .reg .b32 sign;
+        .reg .b16 value;
+        and.b32 magnitude, $1, 7;
+        prmt.b32 magnitude, 0x3e3c3800, 0x46444240, magnitude;
+        shl.b32 magnitude, magnitude, 8;
+        and.b32 sign, $1, 8;
+        shl.b32 sign, sign, 12;
+        or.b32 magnitude, magnitude, sign;
+        cvt.u16.u32 value, magnitude;
+        cvt.f32.f16 $0, value;
+        }""",
+        "=f,r",
+        [nibble],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _lut16_gate_up_impl(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    tiles: tl.constexpr = N // BLOCK_N
+    pid = tl.program_id(0)
+    pair = pid // (tiles * MOE_SPLITS)
+    rem = pid % (tiles * MOE_SPLITS)
+    offs_n = (rem // MOE_SPLITS) * BLOCK_N + tl.arange(0, BLOCK_N)
+    split = rem % MOE_SPLITS
+    token = pair // TOPK
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs_w = tl.arange(0, BLOCK_K // 8)
+    offs_s = tl.arange(0, BLOCK_K // 16)
+    w32 = (w + expert * tl.full((), 2 * N * (K // 2), tl.int32)).to(tl.pointer_type(tl.uint32))
+    sbase = scales + expert * tl.full((), 2 * N * (K // 16), tl.int32)
+    iters_per_split: tl.constexpr = (K // BLOCK_K + MOE_SPLITS - 1) // MOE_SPLITS
+    k_start = split * (iters_per_split * BLOCK_K)
+    k_end = tl.minimum(k_start + iters_per_split * BLOCK_K, K)
+    acc_gate = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    acc_up = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        words_g = tl.load(w32 + offs_n[:, None] * (K // 8) + (k0 // 8 + offs_w)[None, :])
+        words_u = tl.load(w32 + (N + offs_n[:, None]) * (K // 8) + (k0 // 8 + offs_w)[None, :])
+        sg = _e4m3(tl.load(sbase + offs_n[:, None] * (K // 16) + (k0 // 16 + offs_s)[None, :]))
+        su = _e4m3(tl.load(sbase + (N + offs_n[:, None]) * (K // 16) + (k0 // 16 + offs_s)[None, :]))
+        words_g = tl.reshape(words_g, (BLOCK_N, BLOCK_K // 16, 2))
+        words_u = tl.reshape(words_u, (BLOCK_N, BLOCK_K // 16, 2))
+        partial_gate = tl.zeros((BLOCK_N, BLOCK_K // 16), dtype=tl.float32)
+        partial_up = tl.zeros((BLOCK_N, BLOCK_K // 16), dtype=tl.float32)
+        for lane in tl.static_range(8):
+            a = tl.load(
+                x + token * K + k0 + lane + 8 * offs_w, mask=valid, other=0.0
+            ).to(tl.float32)
+            a = tl.reshape(a, (BLOCK_K // 16, 2))
+            wg = _e2m1_lut((words_g >> (4 * lane)) & 15)
+            wu = _e2m1_lut((words_u >> (4 * lane)) & 15)
+            partial_gate += tl.sum(wg * a[None, :, :], axis=2)
+            partial_up += tl.sum(wu * a[None, :, :], axis=2)
+        acc_gate += tl.sum(partial_gate * sg, axis=1)
+        acc_up += tl.sum(partial_up * su, axis=1)
+    if MOE_SPLITS == 1:
+        global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+        gate = acc_gate * global_scale
+        up = acc_up * global_scale
+        result = gate * tl.sigmoid(gate) * up
+        tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
+    else:
+        base = sorted_pairs + ((split * (M * TOPK) + pair) * 2) * N + offs_n
+        tl.store(base, acc_gate, mask=valid)
+        tl.store(base + N, acc_up, mask=valid)
+
+
+@triton.jit
+def nvfp4_gate_up_lut16_kernel(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    _lut16_gate_up_impl(
+        x, w, scales, global_scales, topk_ids, act, sorted_pairs,
+        block_expert_ids, block_count, M, K, N, TOPK, GSTRIDE, BLOCK_N, BLOCK_K, 1,
+    )
+
+
+@triton.jit
+def nvfp4_gate_up_lut16_splitk_kernel(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    _lut16_gate_up_impl(
+        x, w, scales, global_scales, topk_ids, act, sorted_pairs,
+        block_expert_ids, block_count, M, K, N, TOPK, GSTRIDE, BLOCK_N, BLOCK_K, MOE_SPLITS,
+    )
+
+
+@triton.jit
+def _lut16_down_impl(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    tiles: tl.constexpr = K // BLOCK_N
+    pid = tl.program_id(0)
+    pair = pid // (tiles * MOE_SPLITS)
+    rem = pid % (tiles * MOE_SPLITS)
+    offs_k = (rem // MOE_SPLITS) * BLOCK_N + tl.arange(0, BLOCK_N)
+    split = rem % MOE_SPLITS
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs_w = tl.arange(0, BLOCK_K // 8)
+    offs_s = tl.arange(0, BLOCK_K // 16)
+    w32 = (w + expert * tl.full((), K * (N // 2), tl.int32)).to(tl.pointer_type(tl.uint32))
+    sbase = scales + expert * tl.full((), K * (N // 16), tl.int32)
+    iters_per_split: tl.constexpr = (N // BLOCK_K + MOE_SPLITS - 1) // MOE_SPLITS
+    n_start = split * (iters_per_split * BLOCK_K)
+    n_end = tl.minimum(n_start + iters_per_split * BLOCK_K, N)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for n0 in range(n_start, n_end, BLOCK_K):
+        words = tl.load(w32 + offs_k[:, None] * (N // 8) + (n0 // 8 + offs_w)[None, :])
+        scales16 = _e4m3(tl.load(sbase + offs_k[:, None] * (N // 16) + (n0 // 16 + offs_s)[None, :]))
+        words = tl.reshape(words, (BLOCK_N, BLOCK_K // 16, 2))
+        partial = tl.zeros((BLOCK_N, BLOCK_K // 16), dtype=tl.float32)
+        for lane in tl.static_range(8):
+            a = tl.load(
+                act + pair * N + n0 + lane + 8 * offs_w, mask=valid, other=0.0
+            ).to(tl.float32)
+            a = tl.reshape(a, (BLOCK_K // 16, 2))
+            values = _e2m1_lut((words >> (4 * lane)) & 15)
+            partial += tl.sum(values * a[None, :, :], axis=2)
+        acc += tl.sum(partial * scales16, axis=1)
+    if MOE_SPLITS == 1:
+        weight = tl.load(topk_weights + pair, mask=valid, other=0.0)
+        global_scale = tl.load(global_scales + expert, mask=valid, other=0.0)
+        result = acc * weight * global_scale
+        tl.store(out + pair * K + offs_k, result.to(tl.bfloat16), mask=valid)
+    else:
+        base = sorted_pairs + (split * (M * TOPK) + pair) * K + offs_k
+        tl.store(base, acc, mask=valid)
+
+
+@triton.jit
+def nvfp4_down_lut16_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    _lut16_down_impl(
+        act, w, scales, global_scales, topk_weights, topk_ids, out, sorted_pairs,
+        block_expert_ids, block_count, M, K, N, TOPK, BLOCK_N, BLOCK_K, 1,
+    )
+
+
+@triton.jit
+def nvfp4_down_lut16_splitk_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    _lut16_down_impl(
+        act, w, scales, global_scales, topk_weights, topk_ids, out, sorted_pairs,
+        block_expert_ids, block_count, M, K, N, TOPK, BLOCK_N, BLOCK_K, MOE_SPLITS,
+    )
