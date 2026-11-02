@@ -19,6 +19,10 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Rank-0 staging (Unit PP, merged 2026-11-02)
+
+Rank 0 spent 16.9 ms of every 49.7 ms MTP round in host `stage_inputs`; rank 1 spent 0.2 ms. PP hashes the PLE n-gram ids first and issues `madvise(MADV_WILLNEED)` on the needed PLE and embedding rows (memory-mapped host tables), marks those mappings `MADV_RANDOM` instead of `MADV_SEQUENTIAL`, prefetches the next round's rows while the drafter runs, and drops the staging fence. Ids are identical to the previous main build on the short MTP4, long greedy and long MTP4 runs. Long prompt, MTP4, `--phase-timing` medians: rank-0 staging 16.85 -> 0.43 ms (PLE gather 0.24 ms), round 49.7 -> 32.1 ms = rank 0 13.2 + rank 1 12.2 + drafter 6.3 ms, **87.4 tok/s** (from 58.1); greedy 20.4 ms/token; prefill ~450 ms. vLLM's retained config measured ~124-137 tok/s on the same kind of request.
+
 ## Marlin NVFP4 MoE (Unit OO, merged 2026-11-02)
 
 `--moe-backend marlin` (with `--marlin-kernels build/kernels/marlin_moe`, built by `tools/build_kernels.py --set marlin_moe`) runs the routed experts with a raw-CUDA port of vLLM's Marlin MoE (a5a30471, Apache-2.0), weights repacked on the GPU at load one projection at a time. Default stays Triton. On SM80:
