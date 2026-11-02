@@ -87,11 +87,12 @@ kernels. Rank totals at 5 tokens should land near 20 ms per rank in replay
 6. **Untimed D2D copies inside the step.** Per layer: 2 strided split copies
    per HC mix (x2 mixes), the GDN B/A split (2), and `save_snapshots`
    (5 copies) — ~11 copies/layer, ~260/rank step, none of them timed before
-   this change. `unaccounted_gpu_ms` now measures their bucket. Generation
-   never reads the per-layer snapshots; skipping `save_snapshots` for
-   generation steps is the obvious follow-up, but it must be keyed into the
-   CUDA-graph bucket (the captured launch list changes), so it is not in this
-   branch.
+   this change. `unaccounted_gpu_ms` now measures their bucket. Unit NN
+   did the generation follow-up: `step_generation_timed` skips
+   `save_snapshots` (the flag is in the CUDA-graph bucket key, as noted
+   here). `--perf-step` uses `bench_step` and still pays them, so its
+   `unaccounted_gpu_ms` now overstates a generation step by the snapshot
+   share; the HC/B/A split copies remain in both paths.
 7. **Host staging (fixed in this branch).** `stage_inputs` zeroed and uploaded
    the full 16x5 staging buffers every step (~2.5 MB: inputs 1.64 MB,
    pending block 0.41 MB, PLE embeddings 0.41 MB) and then waited on an event
@@ -110,20 +111,20 @@ fence each. The payload itself is `[T,10240]` BF16 = 20 KB (T=1) to 100 KB
 compare `transfer_ms` in `sm80-generate` output before/after; whatever remains
 is two event synchronizations, not bytes.
 
-Peer copy: `sm80-generate` now probes `cuDeviceCanAccessPeer` in both
-directions at startup (probe only; enabling waits for the unit that adds the
-device-to-device path, since mappings tax every later alloc), prints
-`pp peer access: device0->device1=... device1->device0=...` and records
-`pp_peer_access` in the output JSON. The transfer itself still uses pinned
-host staging — the executor stages rank inputs from host buffers, so a real
-peer bypass needs a device-source variant of `stage_inputs` in the executor
-(rank 0's `streams_a` rows -> rank 1's `scratch.inputs` via
-`cuMemcpyPeerAsync`), which is deliberately not smuggled into this branch.
-If the probe prints `false` (plausible: the two CMP 170HX may sit on different
-PCIe roots with asymmetric Gen2 links), that route is closed on this rig and
-the remaining lever is removing one of the two sync fences. Overlapping rank 1
-with the transfer is not possible per step — rank 1's first kernel consumes
-the payload — only across steps (speculative overlap is Unit JJ's drafter).
+Peer copy: Unit LL probed `cuDeviceCanAccessPeer` in both directions
+(true both ways on VM131), and Unit NN built the device-source path this
+section scoped: rank 0 keeps the payload in `streams_a`, rank 1 copies
+it into `scratch.inputs` with `cuMemcpyPeerAsync` and stages with
+`DecodeRequest::device_inputs` (docs/mtp.md, "Round overhead cuts").
+Peer access is enabled once at setup after all executors allocated
+(mappings tax later allocs); `--pp-peer auto|on|off` selects, with the
+pinned-host path as the `auto` fallback. `sm80-generate` prints
+`pp peer access: ...` and `pp payload: peer|host`, and the JSON records
+`pp_peer_access`, `payload_mode` and `payload_transfer`. One staging
+fence remains per rank step (`stage_inputs` ends with a record+sync that
+releases the pinned staging buffers; in peer mode it also waits out the
+payload copy). Overlapping rank 1 with the transfer is not possible per
+step — rank 1's first kernel consumes the payload — only across steps.
 
 ## Fixes in this branch
 
@@ -168,3 +169,16 @@ Read `benchmark.families` / `benchmark.layer_families` in the four perf JSONs,
 compute the 5/1 ratio per family, and check `unaccounted_gpu_ms` and that
 `other` is absent. Note the first perf step of each shape also pays cuBLASLt
 heuristic queries; warmup absorbs them.
+
+## Unit NN follow-up (prepared, not GPU-run)
+
+`sm80-generate --phase-timing` reports the per-round wall-clock split
+this doc could only estimate (rank stage/enqueue/GPU, transfer, argmax
+download, accept, both commits, draft chain, host glue remainder), and
+the cuts above landed: peer payload copy, no `save_snapshots` on
+generation steps, commit position fan-out without per-pool event syncs,
+no duplicate argmax download. Design and the exact GPU gate (greedy +
+MTP4 long prompt, `--record-margins`, bit-identity peer-vs-host, then
+`tools/compare_generation.py` against the pre-NN outputs) are in
+docs/mtp.md, "Unit NN GPU gate". Nothing here changes numerics: peer and
+host modes of the same binary must produce identical `generated_ids`.

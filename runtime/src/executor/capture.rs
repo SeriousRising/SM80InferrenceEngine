@@ -378,6 +378,7 @@ fn prepare_decodes(
             },
             layer_inputs: Vec::new(),
             mtp_glue: None,
+            device_inputs: false,
         });
     }
     Ok(decodes)
@@ -529,6 +530,7 @@ fn run_with_executor(
             },
             layer_inputs: Vec::new(),
             mtp_glue: None,
+            device_inputs: false,
         });
     }
     for (decode, initial) in decodes.iter().zip(&initials) {

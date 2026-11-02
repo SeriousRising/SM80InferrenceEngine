@@ -4,10 +4,9 @@ use super::mtp::{Accepted, greedy_accept};
 use super::{DecodeRequest, ExecutorError, Layer0Executor, Request, StepTiming};
 
 /// `cuDeviceCanAccessPeer` result for the two PP devices, both directions.
-/// The payload still moves through pinned host staging either way (the
-/// executor stages rank inputs from host buffers); this probe tells the
-/// operator whether a future device-to-device staging bypass can work on
-/// this rig at all. Directions are independent on asymmetric PCIe topologies.
+/// Directions are independent on asymmetric PCIe topologies; the peer
+/// payload path requires both (the destination context must map the
+/// source allocation, and enabling is done in both directions at setup).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerAccess {
     pub rank0_to_rank1: bool,
@@ -17,6 +16,74 @@ pub struct PeerAccess {
 impl PeerAccess {
     pub fn both(self) -> bool {
         self.rank0_to_rank1 && self.rank1_to_rank0
+    }
+}
+
+/// How the `[T,10240]` PP payload moves from rank 0 to rank 1 each step.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PpPayloadMode {
+    /// Rank-0 payload D2H into pinned host memory, rank-1 staging H2D.
+    #[default]
+    Host,
+    /// `cuMemcpyPeerAsync` straight into rank 1's input buffer; identical
+    /// bytes, no host staging or payload download.
+    Peer,
+}
+
+impl PpPayloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Peer => "peer",
+        }
+    }
+}
+
+/// Operator request for the peer payload path (`--pp-peer`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PpPeerRequest {
+    /// Peer when the probe and enable succeed, pinned host otherwise.
+    #[default]
+    Auto,
+    /// Peer or fail: a false probe or a failed enable is an error.
+    On,
+    /// Always pinned host (the A/B baseline).
+    Off,
+}
+
+impl PpPeerRequest {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Setup-time payload-mode selection. `Ok(Host)` with `Auto` is the
+/// fallback the caller logs; only an explicit `On` request fails.
+pub fn select_payload_mode(
+    request: PpPeerRequest,
+    probe: Option<PeerAccess>,
+) -> Result<PpPayloadMode, ExecutorError> {
+    match request {
+        PpPeerRequest::Off => Ok(PpPayloadMode::Host),
+        PpPeerRequest::Auto => Ok(if probe.is_some_and(PeerAccess::both) {
+            PpPayloadMode::Peer
+        } else {
+            PpPayloadMode::Host
+        }),
+        PpPeerRequest::On => match probe {
+            Some(access) if access.both() => Ok(PpPayloadMode::Peer),
+            Some(access) => Err(ExecutorError::InvalidBatch(format!(
+                "--pp-peer on but cuDeviceCanAccessPeer is rank0->rank1={} rank1->rank0={}",
+                access.rank0_to_rank1, access.rank1_to_rank0
+            ))),
+            None => Err(ExecutorError::InvalidBatch(
+                "--pp-peer on but the peer-access probe failed".to_owned(),
+            )),
+        },
     }
 }
 
@@ -34,12 +101,38 @@ pub struct TwoRankStep {
     pub rank1: StepTiming,
     pub rank0_wall_seconds: f64,
     pub rank1_wall_seconds: f64,
+    /// How this step's payload crossed between the ranks.
+    pub payload_mode: PpPayloadMode,
+    /// Phase fields below are filled only with phase timing on
+    /// (`TwoRankGenerator::set_phase_timing`); they add no synchronization.
+    pub phases_timed: bool,
+    /// Peer mode: host wall time to enqueue the peer copy.
+    pub peer_enqueue_seconds: f64,
+    /// Peer mode with phase timing: GPU time of the peer copy (event pair
+    /// read after rank 1's already-synchronized step).
+    pub peer_copy_gpu_seconds: Option<f64>,
+    /// Host greedy-accept time (`verify_round`; 0 for plain chunks).
+    pub accept_seconds: f64,
+    /// Host wall time of `commit` on each rank for this step.
+    pub commit_rank0_seconds: f64,
+    pub commit_rank1_seconds: f64,
 }
 
 impl TwoRankStep {
-    /// Sequential rank-0 payload D2H plus rank-1 input/payload staging, not a peer-copy time.
+    /// Payload movement time under the active mode's definition. Host:
+    /// sequential rank-0 payload D2H plus rank-1 input/payload staging.
+    /// Peer: the copy's GPU time when phase timing recorded it, else its
+    /// host enqueue time (the copy itself then waits inside rank 1's
+    /// staging fence, counted in rank-1 stage time).
     pub fn transfer_seconds(&self) -> f64 {
-        self.rank0.output_download_seconds + self.rank1.stage_inputs_seconds
+        match self.payload_mode {
+            PpPayloadMode::Host => {
+                self.rank0.output_download_seconds + self.rank1.stage_inputs_seconds
+            }
+            PpPayloadMode::Peer => self
+                .peer_copy_gpu_seconds
+                .unwrap_or(self.peer_enqueue_seconds),
+        }
     }
 
     pub fn rank0_seconds(&self) -> f64 {
@@ -61,6 +154,10 @@ pub struct TwoRankGenerator<'ctx0, 'ctx1> {
     rank1: Layer0Executor<'ctx1>,
     request0: Request,
     request1: Request,
+    payload_mode: PpPayloadMode,
+    phase_timing: bool,
+    /// (rank 0, rank 1) host wall time of the latest `commit`, phase timing only.
+    last_commit_seconds: (f64, f64),
 }
 
 impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
@@ -87,7 +184,66 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             rank1,
             request0,
             request1,
+            payload_mode: PpPayloadMode::Host,
+            phase_timing: false,
+            last_commit_seconds: (0.0, 0.0),
         })
+    }
+
+    pub fn payload_mode(&self) -> PpPayloadMode {
+        self.payload_mode
+    }
+
+    /// Per-round phase breakdown on steps (`TwoRankStep` phase fields).
+    /// Cheap by construction: host `Instant`s around work that already
+    /// synchronizes, plus one event pair around the peer copy whose
+    /// elapsed time is read after rank 1's existing step sync.
+    pub fn set_phase_timing(&mut self, enabled: bool) {
+        self.phase_timing = enabled;
+    }
+
+    /// Selects and, for peer mode, enables the payload path once at setup
+    /// (after both ranks — and ideally the drafter — have allocated, since
+    /// peer mappings tax later allocations). Enabling is idempotent
+    /// (`CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED` is success). Returns the
+    /// active mode and, when `Auto` fell back, the reason to log. A failed
+    /// enable under `On` is an error; under `Auto` it falls back to host.
+    pub fn configure_payload(
+        &mut self,
+        request: PpPeerRequest,
+        probe: Option<PeerAccess>,
+    ) -> Result<(PpPayloadMode, Option<String>), ExecutorError> {
+        let selected = select_payload_mode(request, probe)?;
+        if selected == PpPayloadMode::Host {
+            self.payload_mode = PpPayloadMode::Host;
+            let reason = (request == PpPeerRequest::Auto).then(|| match probe {
+                Some(access) => format!(
+                    "peer probe rank0->rank1={} rank1->rank0={}",
+                    access.rank0_to_rank1, access.rank1_to_rank0
+                ),
+                None => "peer probe failed".to_owned(),
+            });
+            return Ok((PpPayloadMode::Host, reason));
+        }
+        let enabled = self
+            .rank0
+            .context
+            .enable_peer_access(self.rank1.context)
+            .and_then(|()| self.rank1.context.enable_peer_access(self.rank0.context));
+        match enabled {
+            Ok(()) => {
+                self.payload_mode = PpPayloadMode::Peer;
+                Ok((PpPayloadMode::Peer, None))
+            }
+            Err(error) if request == PpPeerRequest::Auto => {
+                self.payload_mode = PpPayloadMode::Host;
+                Ok((
+                    PpPayloadMode::Host,
+                    Some(format!("cuCtxEnablePeerAccess failed: {error}")),
+                ))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Runs one prefill or decode chunk and commits every token. Empty
@@ -99,8 +255,12 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         rank0_streams: Vec<u16>,
     ) -> Result<TwoRankStep, ExecutorError> {
         let accepted = token_ids.len().saturating_sub(1);
-        let step = self.run_verify(token_ids, rank0_streams)?;
+        let mut step = self.run_verify(token_ids, rank0_streams)?;
         self.commit(accepted)?;
+        if self.phase_timing {
+            step.commit_rank0_seconds = self.last_commit_seconds.0;
+            step.commit_rank1_seconds = self.last_commit_seconds.1;
+        }
         Ok(step)
     }
 
@@ -125,11 +285,36 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             entry_pending: None,
             layer_inputs: Vec::new(),
             mtp_glue: None,
+            device_inputs: false,
         };
+        let tokens = token_ids.len();
+        let peer = self.payload_mode == PpPayloadMode::Peer;
         let rank0_started = Instant::now();
-        let (mut output0, timing0) = self.rank0.step_generation_timed(&[input0])?;
+        // Peer mode keeps the payload on rank 0's device and copies it
+        // device-to-device below; the rank-0 generation step has already
+        // synchronized, so the copy on rank 1's stream needs no extra wait.
+        let (mut output0, timing0) = if peer {
+            self.rank0.step_generation_timed_keep_payload(&[input0])?
+        } else {
+            self.rank0.step_generation_timed(&[input0])?
+        };
         let rank0_wall_seconds = rank0_started.elapsed().as_secs_f64();
-        let payload = std::mem::take(&mut output0.requests[0].payload_bf16);
+        let (payload, peer_events, peer_enqueue_seconds) = if peer {
+            let enqueue_started = Instant::now();
+            let events = self.rank1.copy_peer_payload_into_inputs(
+                &self.rank0,
+                self.request0,
+                tokens,
+                self.phase_timing,
+            )?;
+            (Vec::new(), events, enqueue_started.elapsed().as_secs_f64())
+        } else {
+            (
+                std::mem::take(&mut output0.requests[0].payload_bf16),
+                None,
+                0.0,
+            )
+        };
         let input1 = DecodeRequest {
             request: self.request1,
             tokens_bf16: payload,
@@ -137,10 +322,14 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             entry_pending: None,
             layer_inputs: Vec::new(),
             mtp_glue: None,
+            device_inputs: peer,
         };
         let rank1_started = Instant::now();
         let (output1, timing1) = self.rank1.step_generation_timed(&[input1])?;
         let rank1_wall_seconds = rank1_started.elapsed().as_secs_f64();
+        // Rank 1's step synchronized its end event, so the copy's events
+        // are complete; reading them adds no synchronization.
+        let peer_copy_gpu_seconds = peer_events.map(|events| events.gpu_seconds()).transpose()?;
         let next_token = output1.requests[0].next_token.ok_or_else(|| {
             ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
         })?;
@@ -153,11 +342,18 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             rank1: timing1,
             rank0_wall_seconds,
             rank1_wall_seconds,
+            payload_mode: self.payload_mode,
+            phases_timed: self.phase_timing,
+            peer_enqueue_seconds,
+            peer_copy_gpu_seconds,
+            accept_seconds: 0.0,
+            commit_rank0_seconds: 0.0,
+            commit_rank1_seconds: 0.0,
         })
     }
 
-    /// Peer-access capability between the two rank devices (probe only; the
-    /// transfer stays on pinned host staging, see [`PeerAccess`]).
+    /// Peer-access capability between the two rank devices (probe only;
+    /// [`Self::configure_payload`] acts on it).
     pub fn peer_access(&self) -> Result<PeerAccess, ExecutorError> {
         let ordinal0 = self.rank0.context.device_info().ordinal;
         let ordinal1 = self.rank1.context.device_info().ordinal;
@@ -170,6 +366,15 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     /// Commits the pending step on both ranks through input-token index
     /// `accepted` (the executor's commit contract).
     pub fn commit(&mut self, accepted: usize) -> Result<(), ExecutorError> {
+        if self.phase_timing {
+            let started = Instant::now();
+            self.rank0.commit(self.request0, accepted)?;
+            let rank0_seconds = started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            self.rank1.commit(self.request1, accepted)?;
+            self.last_commit_seconds = (rank0_seconds, started.elapsed().as_secs_f64());
+            return Ok(());
+        }
         self.rank0.commit(self.request0, accepted)?;
         self.rank1.commit(self.request1, accepted)
     }
@@ -188,9 +393,17 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     ) -> Result<(Accepted, TwoRankStep), ExecutorError> {
         let mut input = vec![current];
         input.extend(drafts.iter().map(|id| i64::from(*id)));
-        let step = self.run_verify(input, rank0_streams)?;
+        let mut step = self.run_verify(input, rank0_streams)?;
+        let accept_started = Instant::now();
         let accepted = greedy_accept(drafts, &step.argmax)?;
+        if self.phase_timing {
+            step.accept_seconds = accept_started.elapsed().as_secs_f64();
+        }
         self.commit(accepted.count)?;
+        if self.phase_timing {
+            step.commit_rank0_seconds = self.last_commit_seconds.0;
+            step.commit_rank1_seconds = self.last_commit_seconds.1;
+        }
         Ok((accepted, step))
     }
 
@@ -209,6 +422,11 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         self.request0
     }
 
+    #[cfg(test)]
+    pub(crate) fn rank1_executor(&self) -> &Layer0Executor<'ctx1> {
+        &self.rank1
+    }
+
     pub fn committed_positions(&self) -> Result<(i64, i64), ExecutorError> {
         Ok((
             self.rank0.committed_position(self.request0)?,
@@ -219,5 +437,47 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     pub fn release(mut self) -> Result<(), ExecutorError> {
         self.rank0.release(self.request0)?;
         self.rank1.release(self.request1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOTH: Option<PeerAccess> = Some(PeerAccess {
+        rank0_to_rank1: true,
+        rank1_to_rank0: true,
+    });
+    const ONE_WAY: Option<PeerAccess> = Some(PeerAccess {
+        rank0_to_rank1: true,
+        rank1_to_rank0: false,
+    });
+
+    #[test]
+    fn payload_mode_selection_falls_back_unless_peer_is_proven() {
+        // Off always wins; Auto needs both probe directions.
+        assert_eq!(
+            select_payload_mode(PpPeerRequest::Off, BOTH).unwrap(),
+            PpPayloadMode::Host
+        );
+        assert_eq!(
+            select_payload_mode(PpPeerRequest::Auto, BOTH).unwrap(),
+            PpPayloadMode::Peer
+        );
+        assert_eq!(
+            select_payload_mode(PpPeerRequest::Auto, ONE_WAY).unwrap(),
+            PpPayloadMode::Host
+        );
+        assert_eq!(
+            select_payload_mode(PpPeerRequest::Auto, None).unwrap(),
+            PpPayloadMode::Host
+        );
+        // On is explicit: anything short of a both-ways probe is an error.
+        assert_eq!(
+            select_payload_mode(PpPeerRequest::On, BOTH).unwrap(),
+            PpPayloadMode::Peer
+        );
+        assert!(select_payload_mode(PpPeerRequest::On, ONE_WAY).is_err());
+        assert!(select_payload_mode(PpPeerRequest::On, None).is_err());
     }
 }

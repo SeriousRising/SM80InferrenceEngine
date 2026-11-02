@@ -268,6 +268,66 @@ step — accepted as a genuine near-tie.)
   Prefill chunks run step 3 per chunk instead (row `P` embeds prompt
   token `P+1`, or the first generated token after the last chunk), so
   draft KV covers the prompt exactly as vLLM's per-chunk `propose` does.
+- **Round overhead cuts (Unit NN, CPU-side only, not yet GPU-run)**. The
+  computation is unchanged — only data movement and scheduling — so
+  generated ids must be bit-identical to the pre-NN binary for the same
+  flags, greedy and MTP (GPU gate below).
+  - **Peer PP payload** (`sm80-generate --pp-peer auto|on|off`, default
+    `auto`): rank 0 keeps the `[T,10240]` payload on device
+    (`step_generation_timed_keep_payload`), rank 1 pulls it with
+    `cuMemcpyPeerAsync` into its input buffer
+    (`Layer0Executor::copy_peer_payload_into_inputs`) and stages the step
+    with `DecodeRequest::device_inputs` (every other staged byte is the
+    host path's). Peer access is enabled once at setup, after all
+    executors allocated, in both directions;
+    `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED` (704) counts as success.
+    Selection (`generate::select_payload_mode`): `auto` = peer iff
+    `cuDeviceCanAccessPeer` is true both ways and enabling succeeds, else
+    the pinned-host path (unchanged) with the reason logged; `on` makes a
+    false probe or failed enable an error; `off` is the A/B baseline.
+    VM131 probes true both ways (Unit LL). Ordering needs no extra wait:
+    generation steps synchronize before returning, and the copy plus
+    rank 1's staging fence and kernels are all on rank 1's stream.
+  - **No `save_snapshots` on generation steps**: the five per-layer D2D
+    copies into the step-output arrays are read only by
+    `collect_outputs` (E1/capture/replay), never by generation (payload
+    and head outputs come straight from scratch). `step_generation_timed`
+    skips them; the flag is in the CUDA-graph bucket key because the
+    captured launch list changes. Full steps and `layer0-run
+    --perf-step` (which uses `bench_step`) still pay them, so perf-step
+    `unaccounted_gpu_ms` overstates generation by that bucket.
+  - **Fewer syncs**: `commit` uploads the GDN position array once and
+    fans it out device-to-device (one final stream sync per commit,
+    replacing one event sync per GDN pool — 18 per rank), and a head
+    step with per-row argmax no longer downloads the last row's argmax a
+    second time. The staging fence at the end of `stage_inputs` stays:
+    it is what releases the pinned staging buffers, and in peer mode it
+    is also where the payload copy's completion is waited on.
+  - **Phase timing** (`--phase-timing`, off by default): every step gains
+    a `phases` object (rank-0 stage/enqueue/GPU/wall, payload download or
+    peer enqueue + peer-copy GPU, rank-1 stage/enqueue/GPU/wall, argmax
+    download, greedy accept, both commits) and every spec round adds
+    draft phases, `round_ms` and `host_glue_ms` (round wall minus the
+    named phases) plus a `spec round_phase ...` log line; the report's
+    `mtp.phases_median_ms` summarizes. Cost: `Instant`s around work that
+    already synchronizes and one event pair around the peer copy read
+    after rank 1's existing step sync — no extra synchronization. The
+    report also records `payload_mode`, `pp_peer_request` and
+    `payload_transfer` (`peer-device-copy` vs `pinned-host-staging`);
+    `transfer_ms` in peer mode is the copy's GPU time when phase-timed,
+    else its host enqueue time (the copy then waits inside rank-1
+    staging). Draft steps additionally report `draft_commit_ms` /
+    per-step `commit_ms`. The drafter's host glue cannot overlap GPU
+    work and was left alone: each draft step's norms need the previous
+    step's downloaded multi row and argmax.
+  - Mock evidence (`runtime/src/executor/tests.rs`, `cuda/tests.rs`):
+    peer mode enqueues exactly one `cuMemcpyPeerAsync` per step (rank-0
+    `streams_a` -> rank-1 `inputs`, whole payload), downloads only
+    argmax+multi, uploads no payload, and enqueues no snapshot copies;
+    a one-way probe falls back to the host path under `auto` and errors
+    under `on`; a generation step and a full step of the same shape
+    return identical mock outputs with only the snapshot copies missing;
+    a two-rank commit records zero event syncs and two stream syncs.
 - **Capture-based drafter check (not done)**: the rank-1 capture records
   MTP *verify* steps (5 positions) but the overlay hooks decoder layers
   and the final head only — vLLM's draft tokens and MTP-layer tensors
@@ -280,3 +340,91 @@ step — accepted as a genuine near-tie.)
   `--record-margins` on both runs), which makes it a strict test of
   the verify/commit logic but only a smoke test of draft quality
   (acceptance length is reported per step).
+
+## Unit NN GPU gate (approved window, from `runtime/` on VM131)
+
+Bit-identity first, speed second. The host path of this branch is the
+pre-NN computation, so `--pp-peer off` here is the in-binary reference;
+existing outputs (e.g. `.local/generation/jj3-*`, the LL/KK runs) are the
+cross-binary reference where present. Use the same MoE tuning table as
+the outputs being compared (LUT16: `.local/timing/moe-tuning-lut16b.json`
+for the 63 ms/round baseline). Do not read timings from the
+`--record-margins` runs; the timing pair at the end has no margins.
+
+```sh
+CHECKPOINT=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+LONG='Explain in detail how a steam turbine converts heat into electricity, step by step.'
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep \
+  --checkpoint-dir $CHECKPOINT \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --moe-tuning ../.local/timing/moe-tuning-lut16b.json --cuda-graph --max-context 4096 \
+  --device0 0 --device1 1 --tokenizer-command ../tools/tokenize_image.sh"
+ls ../.local/generation/   # note the pre-NN greedy/MTP4 long-prompt outputs to compare against
+# 1. Greedy, long prompt, margins: host path (reference) vs peer path.
+$GEN --max-tokens 256 --record-margins --pp-peer off --prompt "$LONG" \
+  --output ../.local/generation/nn-greedy-long-host.json || exit
+$GEN --max-tokens 256 --record-margins --pp-peer on --phase-timing --prompt "$LONG" \
+  --output ../.local/generation/nn-greedy-long-peer.json || exit
+# 2. MTP4, same prompt/flags: host vs peer.
+$GEN --max-tokens 256 --record-margins --pp-peer off \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/nn-mtp4-long-host.json || exit
+$GEN --max-tokens 256 --record-margins --pp-peer on --phase-timing \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/nn-mtp4-long-peer.json || exit
+# 3. Peer must be BIT-identical to host for the same flags (stricter than
+#    the near-tie rule: only data movement changed).
+python3 - <<'EOF' || exit
+import json, sys
+def ids(p):
+    d = json.load(open(p)); return d["prompt_ids"], d["generated_ids"]
+for kind in ("greedy", "mtp4"):
+    host = ids(f"../.local/generation/nn-{kind}-long-host.json")
+    peer = ids(f"../.local/generation/nn-{kind}-long-peer.json")
+    print(kind, "peer==host:", host == peer)
+    sys.exit(1) if host != peer else None
+EOF
+# 4. Greedy-vs-MTP4 on the peer path, and against the pre-NN outputs
+#    (substitute the existing file names from the ls above; margins runs
+#    only, same tuning table).
+python3 ../tools/compare_generation.py \
+  ../.local/generation/nn-greedy-long-peer.json ../.local/generation/nn-mtp4-long-peer.json \
+  --output ../.local/generation/nn-comparison-long-peer.json || exit
+python3 ../tools/compare_generation.py \
+  ../.local/generation/nn-greedy-long-host.json ../.local/generation/nn-mtp4-long-host.json \
+  --output ../.local/generation/nn-comparison-long-host.json || exit
+# e.g. python3 ../tools/compare_generation.py ../.local/generation/nn-mtp4-long-peer.json \
+#        ../.local/generation/<pre-NN mtp4 long margins output> --output ../.local/generation/nn-comparison-pre-nn.json
+# 5. Timing pair (no margins): peer + phase timing, greedy and MTP4.
+$GEN --max-tokens 256 --pp-peer on --phase-timing --prompt "$LONG" \
+  --output ../.local/generation/nn-greedy-long-timing.json || exit
+$GEN --max-tokens 256 --pp-peer on --phase-timing \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/nn-mtp4-long-timing.json || exit
+# 6. Host-mode timing control (same binary, snapshot-skip still applies):
+$GEN --max-tokens 256 --pp-peer off --phase-timing \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/nn-mtp4-long-timing-host.json || exit
+python3 -c "import json; d=json.load(open('../.local/generation/nn-mtp4-long-timing.json')); \
+  print('payload', d['payload_mode'], d['payload_transfer']); \
+  print('phases_median_ms', json.dumps(d['mtp']['phases_median_ms'], indent=1))"
+```
+
+Pass: step 3 prints `peer==host: True` for both kinds (any difference is
+a staging bug, not numerics — the kernels and staged bytes are
+identical); step 4 matches the pre-NN verdicts (exact, or the known
+token-73 `PASS_NEAR_TIE` with the same swapped pair); the peer runs log
+`pp peer access: ...=true ...=true` and `pp payload: peer`, and every
+`spec` step's `payload_mode` is `peer` with `phases.peer_copy_gpu_ms`
+present. Readout vs the 63 ms/round LUT16 baseline: `decode_steady_state`
+and `mtp.phases_median_ms` of run 5 against the run-6 host control and
+the pre-NN numbers — expected movement is `transfer_ms` ~2.7 ms ->
+peer-copy GPU time (well under 1 ms), both ranks' `gpu_ms` down by the
+snapshot-copy share of the old ~2.8-3.0 ms unaccounted bucket, and
+`commit_*_ms` down from 36 event syncs per round to two stream syncs.
+If `pp payload: host ... (fallback: ...)` appears with `--pp-peer on`
+failing instead, the probe/enable result on this rig changed — record
+it; do not work around it in the window.

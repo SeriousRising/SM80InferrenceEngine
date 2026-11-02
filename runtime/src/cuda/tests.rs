@@ -27,6 +27,37 @@ fn peer_access_probe_and_prefix_copy_go_through_the_driver() {
     assert!(calls.contains(&Operation::DeviceCanAccessPeer));
     assert!(calls.contains(&Operation::ContextEnablePeerAccess));
 
+    // Enabling twice is fine: the driver answers
+    // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED (704), which counts as success.
+    mock::fail_once_with(Operation::ContextEnablePeerAccess, 704);
+    context.enable_peer_access(&peer).unwrap();
+    mock::fail_once(Operation::ContextEnablePeerAccess);
+    assert!(context.enable_peer_access(&peer).is_err());
+
+    // A peer range copy goes through cuMemcpyPeerAsync with exact bounds.
+    let peer_stream = peer.stream().unwrap();
+    let source = context.allocate::<u16>(8).unwrap();
+    let destination = peer.allocate::<u16>(8).unwrap();
+    peer_stream
+        .copy_peer_range(&source, &context, 2, &destination, 1, 4)
+        .unwrap();
+    let copies = mock::peer_copies();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].bytes, 8);
+    assert!(matches!(
+        peer_stream.copy_peer_range(&source, &context, 6, &destination, 0, 4),
+        Err(CudaError::InvalidLength { .. })
+    ));
+    assert!(matches!(
+        peer_stream.copy_peer_range(&source, &context, 0, &destination, 0, 0),
+        Err(CudaError::InvalidLength { .. })
+    ));
+    assert_eq!(
+        mock::peer_copies().len(),
+        1,
+        "rejected copies never enqueue"
+    );
+
     let stream = context.stream().unwrap();
     let host = context.allocate_pinned::<u16>(8).unwrap();
     let device = context.allocate::<u16>(8).unwrap();

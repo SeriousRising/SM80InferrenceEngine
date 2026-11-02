@@ -6,7 +6,9 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::execution_package::ExecutionPackage;
-use sm80_runtime::executor::generate::{TwoRankGenerator, TwoRankStep};
+use sm80_runtime::executor::generate::{
+    PpPayloadMode, PpPeerRequest, TwoRankGenerator, TwoRankStep,
+};
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round};
 use sm80_runtime::executor::{
     ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, open_host_tensors,
@@ -18,6 +20,8 @@ struct Arguments {
     mtp_package: Option<PathBuf>,
     mtp: usize,
     record_margins: bool,
+    pp_peer: PpPeerRequest,
+    phase_timing: bool,
     kernels: PathBuf,
     device0: i32,
     device1: i32,
@@ -59,6 +63,8 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut mtp_package = None;
     let mut mtp = 0usize;
     let mut record_margins = false;
+    let mut pp_peer = PpPeerRequest::Auto;
+    let mut phase_timing = false;
     let mut kernels = None;
     let mut device0 = 0;
     let mut device1 = 1;
@@ -89,7 +95,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
                  --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
                  --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
-                 Prefill and decode both use chunks of at most 5 tokens. The PP payload uses pinned host staging."
+                 --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
+                 --phase-timing               per-round wall-clock phase breakdown in steps[] and log lines (no extra syncs)\n\
+                 Prefill and decode both use chunks of at most 5 tokens."
             );
             return Ok(None);
         }
@@ -105,6 +113,10 @@ fn arguments() -> Result<Option<Arguments>, String> {
             record_margins = true;
             continue;
         }
+        if argument == "--phase-timing" {
+            phase_timing = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {argument}"))?;
@@ -112,6 +124,14 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--rank0-package" => rank0_package = Some(PathBuf::from(value)),
             "--rank1-package" => rank1_package = Some(PathBuf::from(value)),
             "--mtp-package" => mtp_package = Some(PathBuf::from(value)),
+            "--pp-peer" => {
+                pp_peer = match value.as_str() {
+                    "auto" => PpPeerRequest::Auto,
+                    "on" => PpPeerRequest::On,
+                    "off" => PpPeerRequest::Off,
+                    _ => return Err("--pp-peer must be auto, on or off".to_owned()),
+                }
+            }
             "--mtp" => {
                 mtp = value
                     .parse::<usize>()
@@ -191,6 +211,8 @@ fn arguments() -> Result<Option<Arguments>, String> {
         mtp_package,
         mtp,
         record_margins,
+        pp_peer,
+        phase_timing,
         kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,
         device0,
         device1,
@@ -356,6 +378,38 @@ fn margin_json(id: i32, margin: &sm80_runtime::executor::TokenMargin) -> Value {
     })
 }
 
+/// Wall-clock phase breakdown of one two-rank step (`--phase-timing`).
+/// GPU times are the step events; host times are `Instant`s around work
+/// that already synchronizes, so enabling this adds no sync. Fields the
+/// active payload mode does not produce are null, not zero.
+fn phases_json(step: &TwoRankStep) -> Value {
+    if !step.phases_timed {
+        return Value::Null;
+    }
+    let peer = step.payload_mode == PpPayloadMode::Peer;
+    json!({
+        "payload_mode": step.payload_mode.as_str(),
+        "rank0_stage_ms": milliseconds(step.rank0.stage_inputs_seconds),
+        "rank0_enqueue_ms": milliseconds(
+            step.rank0.host_enqueue_seconds - step.rank0.stage_inputs_seconds),
+        "rank0_gpu_ms": milliseconds(step.rank0.gpu_seconds),
+        "rank0_wall_ms": milliseconds(step.rank0_wall_seconds),
+        "payload_download_ms": (!peer)
+            .then(|| milliseconds(step.rank0.output_download_seconds)),
+        "peer_enqueue_ms": peer.then(|| milliseconds(step.peer_enqueue_seconds)),
+        "peer_copy_gpu_ms": step.peer_copy_gpu_seconds.map(milliseconds),
+        "rank1_stage_ms": milliseconds(step.rank1.stage_inputs_seconds),
+        "rank1_enqueue_ms": milliseconds(
+            step.rank1.host_enqueue_seconds - step.rank1.stage_inputs_seconds),
+        "rank1_gpu_ms": milliseconds(step.rank1.gpu_seconds),
+        "rank1_wall_ms": milliseconds(step.rank1_wall_seconds),
+        "argmax_download_ms": milliseconds(step.rank1.output_download_seconds),
+        "accept_ms": milliseconds(step.accept_seconds),
+        "commit_rank0_ms": milliseconds(step.commit_rank0_seconds),
+        "commit_rank1_ms": milliseconds(step.commit_rank1_seconds),
+    })
+}
+
 fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRankStep) -> Value {
     json!({
         "phase": phase,
@@ -367,7 +421,13 @@ fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRank
         "rank0_wall_ms": milliseconds(step.rank0_wall_seconds),
         "rank1_wall_ms": milliseconds(step.rank1_wall_seconds),
         "transfer_ms": milliseconds(step.transfer_seconds()),
-        "transfer_definition": "rank0 pinned payload D2H plus rank1 input/payload H2D staging",
+        "payload_mode": step.payload_mode.as_str(),
+        "transfer_definition": if step.payload_mode == PpPayloadMode::Peer {
+            "cuMemcpyPeerAsync rank0->rank1 device copy (GPU event time when phase-timed, else host enqueue; the copy waits inside rank1 staging)"
+        } else {
+            "rank0 pinned payload D2H plus rank1 input/payload H2D staging"
+        },
+        "phases": phases_json(step),
         "rank0_gpu_ms": milliseconds(step.rank0.gpu_seconds),
         "rank1_gpu_ms": milliseconds(step.rank1.gpu_seconds),
         "rank0_host_enqueue_ms": milliseconds(step.rank0.host_enqueue_seconds),
@@ -411,6 +471,52 @@ fn median(values: &[f64]) -> Option<f64> {
 
 fn latency_summary(values: &[f64]) -> Value {
     json!({"mean_ms": mean(values).map(milliseconds), "median_ms": median(values).map(milliseconds)})
+}
+
+/// Median of every numeric phase field across the phase-timed spec steps
+/// (values are already milliseconds in the step entries); null when no
+/// step was phase-timed.
+fn phase_summary(steps: &[Value]) -> Value {
+    const KEYS: &[&str] = &[
+        "rank0_stage_ms",
+        "rank0_enqueue_ms",
+        "rank0_gpu_ms",
+        "rank0_wall_ms",
+        "payload_download_ms",
+        "peer_enqueue_ms",
+        "peer_copy_gpu_ms",
+        "rank1_stage_ms",
+        "rank1_enqueue_ms",
+        "rank1_gpu_ms",
+        "rank1_wall_ms",
+        "argmax_download_ms",
+        "accept_ms",
+        "commit_rank0_ms",
+        "commit_rank1_ms",
+        "draft_ms",
+        "draft_glue_ms",
+        "draft_gpu_ms",
+        "draft_stage_ms",
+        "draft_download_ms",
+        "draft_commit_ms",
+        "host_glue_ms",
+        "round_ms",
+    ];
+    let mut summary = serde_json::Map::new();
+    for key in KEYS {
+        let values: Vec<f64> = steps
+            .iter()
+            .filter_map(|step| step["phases"][key].as_f64())
+            .collect();
+        if let Some(value) = median(&values) {
+            summary.insert((*key).into(), json!(value));
+        }
+    }
+    if summary.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(summary)
+    }
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -485,28 +591,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         None
     };
     let mut generator = TwoRankGenerator::new(rank0, rank1)?;
-    // PP peer probe (docs/perf-step.md): the payload still uses pinned host
-    // staging; the probe records whether a peer bypass could work here.
-    let peer_access = match generator.peer_access() {
-        Ok(access) => {
-            eprintln!(
-                "pp peer access: device{}->device{}={} device{}->device{}={} (payload transfer stays pinned-host-staging)",
-                arguments.device0,
-                arguments.device1,
-                access.rank0_to_rank1,
-                arguments.device1,
-                arguments.device0,
-                access.rank1_to_rank0,
-            );
-            Some(access)
-        }
-        Err(error) => {
-            eprintln!(
-                "pp peer access probe failed: {error} (payload transfer stays pinned-host-staging)"
-            );
-            None
-        }
-    };
+    generator.set_phase_timing(arguments.phase_timing);
     let mut drafter = match &arguments.mtp_package {
         Some(package) => {
             let bytes = std::fs::read(package)?;
@@ -534,6 +619,38 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         None => None,
     };
+    // PP payload path (docs/perf-step.md): probe + enable peer access once,
+    // after every executor has allocated (peer mappings tax later allocs).
+    // Selection falls back to pinned host unless --pp-peer on demands peer.
+    let probe = match generator.peer_access() {
+        Ok(access) => Some(access),
+        Err(error) => {
+            if arguments.pp_peer == PpPeerRequest::On {
+                return Err(error.into());
+            }
+            eprintln!("pp peer access probe failed: {error} (pinned-host fallback)");
+            None
+        }
+    };
+    let (payload_mode, fallback) = generator.configure_payload(arguments.pp_peer, probe)?;
+    let peer_access = probe;
+    if let Some(access) = &peer_access {
+        eprintln!(
+            "pp peer access: device{}->device{}={} device{}->device{}={}",
+            arguments.device0,
+            arguments.device1,
+            access.rank0_to_rank1,
+            arguments.device1,
+            arguments.device0,
+            access.rank1_to_rank0,
+        );
+    }
+    eprintln!(
+        "pp payload: {} (--pp-peer {}){}",
+        payload_mode.as_str(),
+        arguments.pp_peer.as_str(),
+        fallback.map_or_else(String::new, |reason| format!(" (fallback: {reason})")),
+    );
 
     let mut generated_ids = Vec::with_capacity(arguments.max_tokens);
     // Aligned with generated_ids when --record-margins (docs/mtp.md).
@@ -634,6 +751,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             entry["emitted"] = json!(accepted.emitted);
             entry["emitted_counted"] = json!(emitted_now);
             let mut round_seconds = verify_seconds;
+            // (wall, glue, gpu, stage, download, commit) of the draft chain.
+            let mut draft_phase: Option<(f64, f64, f64, f64, f64, f64)> = None;
             if !stopped_on_eos && generated_ids.len() < arguments.max_tokens {
                 let round =
                     draft_next_round(drafter, &accepted, &drafts, &step.multi_bf16, arguments.mtp)?;
@@ -645,6 +764,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 entry["draft_gpu_ms"] = json!(milliseconds(round.gpu_seconds()));
                 entry["draft_host_enqueue_ms"] = json!(milliseconds(round.host_enqueue_seconds()));
                 entry["draft_stage_ms"] = json!(milliseconds(round.stage_seconds()));
+                entry["draft_commit_ms"] = json!(milliseconds(round.commit_seconds()));
+                entry["draft_download_ms"] = json!(milliseconds(round.download_seconds()));
+                draft_phase = Some((
+                    round.wall_seconds(),
+                    round.glue_seconds(),
+                    round.gpu_seconds(),
+                    round.stage_seconds(),
+                    round.download_seconds(),
+                    round.commit_seconds(),
+                ));
                 entry["draft_steps"] = json!(
                     round
                         .steps
@@ -657,6 +786,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             "host_enqueue_ms": milliseconds(step.timing.host_enqueue_seconds),
                             "stage_ms": milliseconds(step.timing.stage_inputs_seconds),
                             "download_ms": milliseconds(step.timing.output_download_seconds),
+                            "commit_ms": milliseconds(step.commit_seconds),
                             "graph_replay": step.timing.graph.replay,
                         }))
                         .collect::<Vec<_>>()
@@ -680,6 +810,54 @@ fn run() -> Result<(), Box<dyn Error>> {
                 milliseconds(verify_seconds),
                 milliseconds(round_seconds),
             );
+            if step.phases_timed {
+                let draft_wall = draft_phase.map_or(0.0, |(wall, ..)| wall);
+                // Everything the named phases do not cover: emitted-token
+                // bookkeeping, Instant gaps and the peer copy's wait inside
+                // rank-1 staging (peer mode, when not separately timed).
+                let accounted = step.rank0_wall_seconds
+                    + step.peer_enqueue_seconds
+                    + step.rank1_wall_seconds
+                    + step.accept_seconds
+                    + step.commit_rank0_seconds
+                    + step.commit_rank1_seconds
+                    + draft_wall;
+                let host_glue = (round_seconds - accounted).max(0.0);
+                if let Some(phases) = entry["phases"].as_object_mut() {
+                    phases.insert("round_ms".into(), json!(milliseconds(round_seconds)));
+                    phases.insert("host_glue_ms".into(), json!(milliseconds(host_glue)));
+                    if let Some((wall, glue, gpu, stage, download, commit)) = draft_phase {
+                        phases.insert("draft_ms".into(), json!(milliseconds(wall)));
+                        phases.insert("draft_glue_ms".into(), json!(milliseconds(glue)));
+                        phases.insert("draft_gpu_ms".into(), json!(milliseconds(gpu)));
+                        phases.insert("draft_stage_ms".into(), json!(milliseconds(stage)));
+                        phases.insert("draft_download_ms".into(), json!(milliseconds(download)));
+                        phases.insert("draft_commit_ms".into(), json!(milliseconds(commit)));
+                    }
+                }
+                println!(
+                    "spec round_phase round={} mode={} rank0_stage_ms={:.3} rank0_gpu_ms={:.3} \
+                     transfer_ms={:.3} peer_copy_gpu_ms={} rank1_stage_ms={:.3} rank1_gpu_ms={:.3} \
+                     argmax_download_ms={:.3} accept_ms={:.3} commit_ms={:.3}+{:.3} \
+                     draft_ms={:.3} host_glue_ms={:.3} round_ms={:.3}",
+                    accepted_counts.len(),
+                    step.payload_mode.as_str(),
+                    milliseconds(step.rank0.stage_inputs_seconds),
+                    milliseconds(step.rank0.gpu_seconds),
+                    milliseconds(step.transfer_seconds()),
+                    step.peer_copy_gpu_seconds
+                        .map_or_else(|| "n/a".to_owned(), |v| format!("{:.3}", milliseconds(v))),
+                    milliseconds(step.rank1.stage_inputs_seconds),
+                    milliseconds(step.rank1.gpu_seconds),
+                    milliseconds(step.rank1.output_download_seconds),
+                    milliseconds(step.accept_seconds),
+                    milliseconds(step.commit_rank0_seconds),
+                    milliseconds(step.commit_rank1_seconds),
+                    milliseconds(draft_wall),
+                    milliseconds(host_glue),
+                    milliseconds(round_seconds),
+                );
+            }
             steps.push(entry);
         }
     }
@@ -776,7 +954,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         "decode_rank1": latency_summary(&decode_rank1_seconds),
         "decode_transfer": latency_summary(&decode_transfer_seconds),
         "prefill_chunk_tokens": MAX_TOKENS,
-        "payload_transfer": "pinned-host-staging",
+        "payload_transfer": if payload_mode == PpPayloadMode::Peer {
+            "peer-device-copy"
+        } else {
+            "pinned-host-staging"
+        },
+        "payload_mode": payload_mode.as_str(),
+        "pp_peer_request": arguments.pp_peer.as_str(),
+        "phase_timing": arguments.phase_timing,
         "pp_peer_access": peer_access.map(|access| json!({
             "rank0_to_rank1": access.rank0_to_rank1,
             "rank1_to_rank0": access.rank1_to_rank0,
@@ -800,6 +985,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .then(|| emitted as f64 / decode_seconds),
                 "draft_wall_ms_total_including_prefill_absorb": milliseconds(draft_seconds),
                 "draft_glue_ms_total_decode_rounds": milliseconds(glue_seconds),
+                // Median per-round phase times with --phase-timing, else null.
+                "phases_median_ms": phase_summary(&steps),
             })
         },
         "steps": steps,
@@ -826,8 +1013,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use sm80_runtime::executor::StepTiming;
+    use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
 
-    use super::{eos_ids_from_configs, mean, median, parse_ids};
+    use super::{eos_ids_from_configs, mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
     fn prompt_ids_and_latency_statistics_are_well_defined() {
@@ -838,6 +1027,72 @@ mod tests {
         assert_eq!(median(&[]), None);
         assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
         assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    }
+
+    fn timed_step(mode: PpPayloadMode) -> TwoRankStep {
+        let rank0 = StepTiming {
+            stage_inputs_seconds: 0.001,
+            host_enqueue_seconds: 0.003,
+            gpu_seconds: 0.020,
+            output_download_seconds: 0.002,
+            ..StepTiming::default()
+        };
+        let rank1 = StepTiming {
+            stage_inputs_seconds: 0.0015,
+            host_enqueue_seconds: 0.004,
+            gpu_seconds: 0.022,
+            output_download_seconds: 0.0005,
+            ..StepTiming::default()
+        };
+        TwoRankStep {
+            next_token: 7,
+            argmax: vec![7],
+            multi_bf16: Vec::new(),
+            margins: Vec::new(),
+            rank0,
+            rank1,
+            rank0_wall_seconds: 0.025,
+            rank1_wall_seconds: 0.027,
+            payload_mode: mode,
+            phases_timed: true,
+            peer_enqueue_seconds: 0.0002,
+            peer_copy_gpu_seconds: Some(0.0004),
+            accept_seconds: 0.0001,
+            commit_rank0_seconds: 0.0003,
+            commit_rank1_seconds: 0.0006,
+        }
+    }
+
+    #[test]
+    fn phase_json_shape_distinguishes_payload_modes() {
+        let peer = step_json("spec", 5, 0.06, &timed_step(PpPayloadMode::Peer));
+        assert_eq!(peer["payload_mode"], "peer");
+        let phases = &peer["phases"];
+        assert_eq!(phases["payload_mode"], "peer");
+        assert_eq!(phases["rank0_gpu_ms"], 20.0);
+        assert_eq!(phases["rank0_enqueue_ms"], 2.0);
+        assert_eq!(phases["peer_copy_gpu_ms"], 0.4);
+        assert!(phases["peer_enqueue_ms"].is_number());
+        assert!(phases["payload_download_ms"].is_null());
+        assert_eq!(phases["argmax_download_ms"], 0.5);
+        assert_eq!(phases["commit_rank1_ms"], 0.6);
+        // Peer transfer reports the copy's GPU time when phase-timed.
+        assert_eq!(peer["transfer_ms"], 0.4);
+
+        let host = step_json("spec", 5, 0.06, &timed_step(PpPayloadMode::Host));
+        assert_eq!(host["phases"]["payload_download_ms"], 2.0);
+        assert!(host["phases"]["peer_enqueue_ms"].is_null());
+        // Host transfer keeps its old definition: D2H + rank-1 staging.
+        assert_eq!(host["transfer_ms"], 3.5);
+
+        let mut untimed = timed_step(PpPayloadMode::Peer);
+        untimed.phases_timed = false;
+        assert!(step_json("spec", 5, 0.06, &untimed)["phases"].is_null());
+
+        let summary = phase_summary(&[peer, host]);
+        assert_eq!(summary["rank0_gpu_ms"], 20.0);
+        assert_eq!(summary["peer_copy_gpu_ms"], 0.4);
+        assert!(phase_summary(&[]).is_null());
     }
 
     #[test]

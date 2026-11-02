@@ -271,6 +271,7 @@ impl Context {
 
     /// `cuCtxEnablePeerAccess` for `peer`'s context from this one. Call only
     /// after [`Context::can_access_peer`] returned true in this direction.
+    /// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED` counts as success.
     pub fn enable_peer_access(&self, peer: &Context) -> Result<()> {
         self.make_current()?;
         self.inner
@@ -1383,6 +1384,68 @@ impl<'ctx> Stream<'ctx> {
         self.inner.context.driver.copy_device_to_device(
             destination_pointer,
             source_pointer,
+            bytes,
+            self.inner.handle.get(),
+        )?;
+        self.inner.submit([
+            Resource::Device(Rc::clone(&source.allocation)),
+            Resource::Device(Rc::clone(&destination.allocation)),
+        ]);
+        Ok(())
+    }
+
+    /// `cuMemcpyPeerAsync` of one contiguous range from a peer context's
+    /// buffer into this stream's context's buffer, ordered on this stream.
+    /// Peer access must already be enabled between the two contexts
+    /// ([`Context::enable_peer_access`]); this copy does not enable it.
+    /// Bytes move device-to-device: identical contents, no host staging.
+    pub fn copy_peer_range<T: Element>(
+        &self,
+        source: &DeviceBuffer<'_, T>,
+        source_context: &Context,
+        source_offset: usize,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        let source_end = source_offset.checked_add(len);
+        let destination_end = destination_offset.checked_add(len);
+        if len == 0 || source_end.is_none_or(|end| end > source.len) {
+            return Err(CudaError::InvalidLength {
+                what: "peer source range",
+                expected: source.len,
+                actual: source_end.unwrap_or(usize::MAX),
+            });
+        }
+        if destination_end.is_none_or(|end| end > destination.len) {
+            return Err(CudaError::InvalidLength {
+                what: "peer destination range",
+                expected: destination.len,
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
+        let width = std::mem::size_of::<T>();
+        let bytes = len
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("peer copy"))?;
+        let source_pointer = source
+            .allocation
+            .pointer
+            .get()
+            .checked_add((source_offset * width) as u64)
+            .ok_or(CudaError::SizeOverflow("peer source pointer"))?;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add((destination_offset * width) as u64)
+            .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
+        self.inner.context.driver.copy_peer(
+            destination_pointer,
+            self.inner.context.handle.get(),
+            source_pointer,
+            source_context.inner.handle.get(),
             bytes,
             self.inner.handle.get(),
         )?;

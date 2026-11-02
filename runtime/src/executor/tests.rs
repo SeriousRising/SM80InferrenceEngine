@@ -317,6 +317,7 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
         entry_pending: None,
         layer_inputs: Vec::new(),
         mtp_glue: None,
+        device_inputs: false,
     }
 }
 
@@ -2265,8 +2266,18 @@ fn range_commit_restores_every_layer_and_the_ple_state() {
     mock::clear_device_copies();
     executor.commit(request, 1).unwrap();
     let copies = mock::device_copies();
-    // One conv restore per layer, then the accepted PLE snapshot into slot 0's state.
-    assert_eq!(copies.len(), 4);
+    // One conv restore per layer, then the accepted PLE snapshot into slot 0's
+    // state, then the position fan-out to the other two GDN pools.
+    assert_eq!(copies.len(), 6);
+    assert_eq!(
+        copies[4..]
+            .iter()
+            .map(|copy| copy.destination)
+            .collect::<Vec<_>>(),
+        (1..3)
+            .map(|layer| executor.states[layer].gdn().unwrap().position.address())
+            .collect::<Vec<_>>()
+    );
     let ple = executor.ple.as_ref().unwrap();
     assert_eq!(
         copies[3].source,
@@ -2921,7 +2932,17 @@ fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
         })
         .collect();
     let copies = mock::device_copies();
-    assert_eq!(copies.len(), 4);
+    // 3 conv restores + PLE history + position fan-out to the other two pools.
+    assert_eq!(copies.len(), 6);
+    assert_eq!(
+        copies[4..]
+            .iter()
+            .map(|copy| copy.destination)
+            .collect::<Vec<_>>(),
+        (1..3)
+            .map(|layer| executor.states[layer].gdn().unwrap().position.address())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         copies[..3]
             .iter()
@@ -4781,6 +4802,7 @@ fn mtp_glue_stages_normed_rows_byte_exact() {
         entry_pending: None,
         layer_inputs: Vec::new(),
         mtp_glue: Some(prepared.clone()),
+        device_inputs: false,
     };
     executor.step_generation_timed(&[decode]).unwrap();
     assert_eq!(
@@ -5302,6 +5324,237 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
         );
     }
     generator.release().unwrap();
+}
+
+/// Exact destinations of one rank's per-layer `save_snapshots` stream
+/// copies, for asserting generation steps enqueue none of them.
+fn snapshot_stream_destinations(executor: &Layer0Executor<'_>) -> Vec<u64> {
+    let base = executor.scratch.output_streams.address();
+    (0..executor.layers().len())
+        .map(|position| base + (position * MAX_REQUESTS * MAX_TOKENS * HC_WIDTH * 2) as u64)
+        .collect()
+}
+
+#[test]
+fn two_rank_peer_payload_skips_host_staging_and_snapshots() {
+    use generate::{PpPayloadMode, PpPeerRequest};
+
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = range_package(23, false);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let options0 = ExecutorOptions {
+        pipeline_payload: true,
+        ..ExecutorOptions::default()
+    };
+    let options1 = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        head_multi: true,
+        ..ExecutorOptions::default()
+    };
+    let executor0 = load_range(&ctx0, &package0, &directory, &options0).unwrap();
+    let executor1 = load_range(&ctx1, &package1, &directory, &options1).unwrap();
+    let mut generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
+    let probe = generator.peer_access().unwrap();
+    assert!(probe.both(), "the mock's two devices peer both ways");
+    let (mode, fallback) = generator
+        .configure_payload(PpPeerRequest::Auto, Some(probe))
+        .unwrap();
+    assert_eq!((mode, fallback), (PpPayloadMode::Peer, None));
+    generator.set_phase_timing(true);
+
+    let payload_source = generator.rank0_executor().scratch.streams_a.address();
+    let inputs_destination = generator.rank1_executor().scratch.inputs.address();
+    let snapshot_destinations: Vec<u64> = [
+        snapshot_stream_destinations(generator.rank0_executor()),
+        snapshot_stream_destinations(generator.rank1_executor()),
+    ]
+    .concat();
+
+    let mut expected_position = -1;
+    for tokens in [5usize, 1] {
+        mock::clear_calls();
+        mock::clear_launches();
+        mock::clear_uploads();
+        mock::clear_peer_copies();
+        mock::clear_device_copies();
+        let step = generator
+            .run_chunk(vec![100; tokens], vec![0; tokens * HC_WIDTH])
+            .unwrap();
+        assert_eq!(step.next_token, 0);
+        assert_eq!(step.payload_mode, PpPayloadMode::Peer);
+        assert!(step.phases_timed);
+        assert!(step.peer_copy_gpu_seconds.is_some());
+        // Exactly one peer copy of the whole payload, rank 0 streams_a
+        // into rank 1 inputs; no payload download, no payload upload.
+        let copies = mock::peer_copies();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].source, payload_source);
+        assert_eq!(copies[0].destination, inputs_destination);
+        assert_eq!(copies[0].bytes, tokens * HC_WIDTH * 2);
+        assert_eq!(
+            mock::downloads(),
+            [tokens * 4, tokens * HC_WIDTH * 2],
+            "rank-1 argmax + multi downloads only (no payload, no duplicate argmax)"
+        );
+        assert_eq!(
+            mock::uploads()
+                .iter()
+                .filter(|upload| upload.bytes == tokens * HC_WIDTH * 2)
+                .count(),
+            1,
+            "only rank 0's own input upload remains"
+        );
+        assert!(
+            mock::device_copies()
+                .iter()
+                .all(|copy| !snapshot_destinations.contains(&copy.destination)),
+            "generation steps enqueue no save_snapshots copies"
+        );
+        expected_position += tokens as i64;
+        assert_eq!(
+            generator.committed_positions().unwrap(),
+            (expected_position, expected_position)
+        );
+    }
+
+    // Commit fan-out witness: one final stream sync per rank, and no
+    // per-GDN-pool event syncs (18 pools per rank before).
+    let step = generator
+        .run_verify(vec![100; 2], vec![0; 2 * HC_WIDTH])
+        .unwrap();
+    assert_eq!(step.next_token, 0);
+    mock::clear_calls();
+    generator.commit(1).unwrap();
+    let calls = mock::calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| **call == Operation::EventSynchronize)
+            .count(),
+        0
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| **call == Operation::StreamSynchronize)
+            .count(),
+        2
+    );
+    generator.release().unwrap();
+}
+
+#[test]
+fn two_rank_peer_fallback_keeps_the_host_payload_path() {
+    use generate::{PeerAccess, PpPayloadMode, PpPeerRequest};
+
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = range_package(23, false);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let options0 = ExecutorOptions {
+        pipeline_payload: true,
+        ..ExecutorOptions::default()
+    };
+    let options1 = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let executor0 = load_range(&ctx0, &package0, &directory, &options0).unwrap();
+    let executor1 = load_range(&ctx1, &package1, &directory, &options1).unwrap();
+    let mut generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
+    // A one-way probe under Auto falls back with a reason; On refuses.
+    let one_way = PeerAccess {
+        rank0_to_rank1: true,
+        rank1_to_rank0: false,
+    };
+    assert!(
+        generator
+            .configure_payload(PpPeerRequest::On, Some(one_way))
+            .is_err()
+    );
+    let (mode, fallback) = generator
+        .configure_payload(PpPeerRequest::Auto, Some(one_way))
+        .unwrap();
+    assert_eq!(mode, PpPayloadMode::Host);
+    assert!(
+        fallback
+            .expect("fallback reason")
+            .contains("rank1->rank0=false")
+    );
+
+    mock::clear_peer_copies();
+    mock::clear_uploads();
+    let step = generator
+        .run_chunk(vec![100; 2], vec![0; 2 * HC_WIDTH])
+        .unwrap();
+    assert_eq!(step.payload_mode, PpPayloadMode::Host);
+    assert!(mock::peer_copies().is_empty());
+    assert_eq!(mock::downloads(), [2 * HC_WIDTH * 2, 4]);
+    generator.release().unwrap();
+}
+
+#[test]
+fn generation_steps_skip_snapshots_without_changing_outputs() {
+    let ctx = context();
+    let package = head_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        final_head: true,
+        head_multi: true,
+        ..ExecutorOptions::default()
+    };
+    let (mut executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let destinations = snapshot_stream_destinations(&executor);
+    assert!(!destinations.is_empty());
+
+    // Full step: snapshots are saved and collected.
+    mock::clear_device_copies();
+    let (full, _) = executor.step_timed(&[decode(request, 3)]).unwrap();
+    assert!(
+        mock::device_copies()
+            .iter()
+            .any(|copy| destinations.contains(&copy.destination)),
+        "full steps still save snapshots"
+    );
+    assert_eq!(full.layers.len(), executor.layers().len());
+    assert_eq!(full.head[0].argmax.len(), 3);
+    executor.commit(request, 2).unwrap();
+
+    // Generation step of the same shape: no snapshot copies, same outputs.
+    mock::clear_device_copies();
+    let (generation, _) = executor
+        .step_generation_timed(&[decode(request, 3)])
+        .unwrap();
+    assert!(
+        mock::device_copies()
+            .iter()
+            .all(|copy| !destinations.contains(&copy.destination)),
+        "generation steps save no snapshots"
+    );
+    let generated = &generation.requests[0];
+    assert_eq!(generated.argmax, full.head[0].argmax);
+    assert_eq!(generated.multi_bf16, full.head[0].multi_bf16);
+    assert_eq!(generated.next_token, full.head[0].argmax.last().copied());
+    executor.commit(request, 2).unwrap();
+    executor.release(request).unwrap();
 }
 
 #[test]

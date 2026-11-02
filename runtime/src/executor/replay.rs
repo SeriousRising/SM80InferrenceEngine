@@ -1074,6 +1074,7 @@ pub(super) fn replay_with_executor(
                 entry_pending: None,
                 layer_inputs: Vec::new(),
                 mtp_glue: None,
+                device_inputs: false,
             },
             DecodeRequest {
                 request: isolated,
@@ -1082,6 +1083,7 @@ pub(super) fn replay_with_executor(
                 entry_pending: None,
                 layer_inputs,
                 mtp_glue: None,
+                device_inputs: false,
             },
         ];
         let (native, step_timing) = executor.step_timed(&decodes)?;

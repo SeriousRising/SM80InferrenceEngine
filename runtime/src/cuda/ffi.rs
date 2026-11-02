@@ -48,6 +48,15 @@ type CopyDeviceToHost =
     unsafe extern "C" fn(*mut c_void, DevicePointer, usize, StreamHandle) -> DriverResult;
 type CopyDeviceToDevice =
     unsafe extern "C" fn(DevicePointer, DevicePointer, usize, StreamHandle) -> DriverResult;
+/// `cuMemcpyPeerAsync(dst, dstCtx, src, srcCtx, bytes, stream)` (CUDA 13.1 `cuda.h`).
+type CopyPeer = unsafe extern "C" fn(
+    DevicePointer,
+    ContextHandle,
+    DevicePointer,
+    ContextHandle,
+    usize,
+    StreamHandle,
+) -> DriverResult;
 type CopyDeviceToDevice2D = unsafe extern "C" fn(*const Memory2D, StreamHandle) -> DriverResult;
 type ModuleLoadData = unsafe extern "C" fn(*mut ModuleHandle, *const c_void) -> DriverResult;
 type ModuleGetFunction =
@@ -174,6 +183,7 @@ pub(crate) struct DriverApi {
     copy_device_to_host: CopyDeviceToHost,
     copy_device_to_device: CopyDeviceToDevice,
     copy_device_to_device_2d: CopyDeviceToDevice2D,
+    copy_peer: CopyPeer,
     module_load_data: ModuleLoadData,
     module_get_function: ModuleGetFunction,
     launch_kernel: LaunchKernel,
@@ -238,6 +248,7 @@ impl Driver {
             copy_device_to_host: CopyDeviceToHost = "cuMemcpyDtoHAsync" / "cuMemcpyDtoHAsync_v2",
             copy_device_to_device: CopyDeviceToDevice = "cuMemcpyDtoDAsync" / "cuMemcpyDtoDAsync_v2",
             copy_device_to_device_2d: CopyDeviceToDevice2D = "cuMemcpy2DAsync" / "cuMemcpy2DAsync_v2",
+            copy_peer: CopyPeer = "cuMemcpyPeerAsync" / "cuMemcpyPeerAsync",
             module_load_data: ModuleLoadData = "cuModuleLoadData" / "cuModuleLoadData",
             module_get_function: ModuleGetFunction = "cuModuleGetFunction" / "cuModuleGetFunction",
             launch_kernel: LaunchKernel = "cuLaunchKernel" / "cuLaunchKernel",
@@ -352,11 +363,16 @@ impl Driver {
     }
 
     pub(crate) fn context_enable_peer_access(&self, peer: ContextHandle) -> Result<()> {
+        // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED (704): enabling is idempotent
+        // for callers, so a second enable (or one done by another owner of
+        // this context pair) is success, not an error.
+        const PEER_ACCESS_ALREADY_ENABLED: DriverResult = 704;
         // SAFETY: the caller made its own context current; peer is a live context handle.
-        self.check(
-            unsafe { (self.api.context_enable_peer_access)(peer, 0) },
-            "cuCtxEnablePeerAccess",
-        )
+        let result = unsafe { (self.api.context_enable_peer_access)(peer, 0) };
+        if result == PEER_ACCESS_ALREADY_ENABLED {
+            return Ok(());
+        }
+        self.check(result, "cuCtxEnablePeerAccess")
     }
 
     pub(crate) fn context_set_current(&self, context: ContextHandle) -> Result<()> {
@@ -516,6 +532,32 @@ impl Driver {
         self.check(
             unsafe { (self.api.copy_device_to_device)(destination, source, bytes, stream) },
             "cuMemcpyDtoDAsync",
+        )
+    }
+
+    pub(crate) fn copy_peer(
+        &self,
+        destination: DevicePointer,
+        destination_context: ContextHandle,
+        source: DevicePointer,
+        source_context: ContextHandle,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: the ownership layer retains both allocations until the copy
+        // fence completes; peer access was enabled between the contexts.
+        self.check(
+            unsafe {
+                (self.api.copy_peer)(
+                    destination,
+                    destination_context,
+                    source,
+                    source_context,
+                    bytes,
+                    stream,
+                )
+            },
+            "cuMemcpyPeerAsync",
         )
     }
 
@@ -888,6 +930,7 @@ pub(crate) mod mock {
         CopyHostToDevice,
         CopyDeviceToHost,
         CopyDeviceToDevice,
+        CopyPeer,
         ModuleLoadData,
         ModuleGetFunction,
         LaunchKernel,
@@ -947,6 +990,7 @@ pub(crate) mod mock {
         functions: HashMap<usize, String>,
         launches: Vec<LaunchRecord>,
         device_copies: Vec<DeviceCopy>,
+        peer_copies: Vec<DeviceCopy>,
         allocated_bytes: usize,
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
@@ -1011,6 +1055,14 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_device_copies() {
         STATE.with(|state| state.borrow_mut().device_copies.clear());
+    }
+
+    pub(crate) fn peer_copies() -> Vec<DeviceCopy> {
+        STATE.with(|state| state.borrow().peer_copies.clone())
+    }
+
+    pub(crate) fn clear_peer_copies() {
+        STATE.with(|state| state.borrow_mut().peer_copies.clear());
     }
 
     pub(crate) fn uploads() -> Vec<Upload> {
@@ -1081,8 +1133,12 @@ pub(crate) mod mock {
     }
 
     pub(crate) fn fail_once(operation: Operation) {
+        fail_once_with(operation, 999);
+    }
+
+    pub(crate) fn fail_once_with(operation: Operation, code: DriverResult) {
         STATE.with(|state| {
-            state.borrow_mut().failures.insert(operation, 999);
+            state.borrow_mut().failures.insert(operation, code);
         });
     }
 
@@ -1453,6 +1509,31 @@ pub(crate) mod mock {
                 };
                 state.device_copies.push(copy);
                 state.capture_node(CapturedNode::Copy(copy));
+            });
+        }
+        result
+    }
+
+    unsafe extern "C" fn copy_peer(
+        destination: DevicePointer,
+        _: ContextHandle,
+        source: DevicePointer,
+        _: ContextHandle,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> DriverResult {
+        let result = record(Operation::CopyPeer);
+        if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
+            STATE.with(|state| {
+                state.borrow_mut().peer_copies.push(DeviceCopy {
+                    source,
+                    destination,
+                    bytes,
+                });
             });
         }
         result
@@ -1855,6 +1936,7 @@ pub(crate) mod mock {
             copy_device_to_host,
             copy_device_to_device,
             copy_device_to_device_2d,
+            copy_peer,
             module_load_data,
             module_get_function,
             launch_kernel,

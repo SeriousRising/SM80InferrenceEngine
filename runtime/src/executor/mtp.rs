@@ -224,6 +224,8 @@ pub struct DraftStep {
     /// Host time for embedding gather + the two norms (FCs are device GEMMs
     /// inside `timing`).
     pub glue_seconds: f64,
+    /// Host wall time of this step's executor commit (position advance).
+    pub commit_seconds: f64,
     pub wall_seconds: f64,
 }
 
@@ -250,6 +252,17 @@ impl DraftRound {
         self.steps
             .iter()
             .map(|step| step.timing.host_enqueue_seconds)
+            .sum()
+    }
+    /// Executor-commit time summed over the draft steps.
+    pub fn commit_seconds(&self) -> f64 {
+        self.steps.iter().map(|step| step.commit_seconds).sum()
+    }
+    /// Output download (argmax + multi rows) time of the draft steps.
+    pub fn download_seconds(&self) -> f64 {
+        self.steps
+            .iter()
+            .map(|step| step.timing.output_download_seconds)
             .sum()
     }
     /// Input staging (uploads + fence) time of the draft steps.
@@ -323,6 +336,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             entry_pending: None,
             layer_inputs: Vec::new(),
             mtp_glue: Some(glue),
+            device_inputs: false,
         };
         let (output, timing) = self.executor.step_generation_timed(&[decode])?;
         let result = &output.requests[0];
@@ -333,15 +347,17 @@ impl<'ctx> MtpDrafter<'ctx> {
                 "the drafter step returned no per-token argmax/multi rows".to_owned(),
             ));
         }
-        let step = DraftStep {
+        let commit_started = Instant::now();
+        self.executor.commit(self.request, token_ids.len() - 1)?;
+        let commit_seconds = commit_started.elapsed().as_secs_f64();
+        Ok(DraftStep {
             argmax: result.argmax.clone(),
             multi_bf16: result.multi_bf16.clone(),
             timing,
             glue_seconds,
+            commit_seconds,
             wall_seconds: started.elapsed().as_secs_f64(),
-        };
-        self.executor.commit(self.request, token_ids.len() - 1)?;
-        Ok(step)
+        })
     }
 
     /// Rebuilds draft rows for newly committed target positions and drafts
