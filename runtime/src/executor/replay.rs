@@ -63,7 +63,9 @@ pub struct ReplayEnvelope {
     pub layers: BTreeMap<(u32, ReplayMode), BTreeMap<String, Envelope>>,
     /// Reference exact cutoff-tie blocks by layer, mode and token position.
     pub selection_ties: BTreeMap<(u32, ReplayMode), BTreeMap<i64, BTreeSet<usize>>>,
-    /// First real chained reference router mismatch as (chunk, layer, token within chunk).
+    /// Number of replay chunks; absent in envelopes written before this validation was added.
+    pub chunk_count: Option<usize>,
+    /// First real chained router or QSA-selection mismatch as (chunk, layer, token within chunk).
     pub chained_reference_cut: Option<(usize, u32, usize)>,
     pub rank_output: Option<Envelope>,
 }
@@ -150,6 +152,17 @@ impl ReplayEnvelope {
                 }
             }
         }
+        if !root["chunk_count"].is_null() {
+            result.chunk_count = Some(
+                usize::try_from(
+                    root["chunk_count"]
+                        .as_u64()
+                        .filter(|count| *count > 0)
+                        .ok_or_else(|| invalid("chunk_count must be a positive integer"))?,
+                )
+                .map_err(|_| invalid("chunk_count does not fit this host"))?,
+            );
+        }
         if !root["chained_reference_cut"].is_null() {
             let cut = root["chained_reference_cut"]
                 .as_object()
@@ -159,13 +172,34 @@ impl ReplayEnvelope {
                     invalid("cut chunk, layer and token must be nonnegative integers")
                 })
             };
-            result.chained_reference_cut = Some((
+            let parsed = (
                 usize::try_from(integer("chunk")?)
                     .map_err(|_| invalid("cut chunk does not fit this host"))?,
                 u32::try_from(integer("layer")?).map_err(|_| invalid("cut layer exceeds u32"))?,
                 usize::try_from(integer("token")?)
                     .map_err(|_| invalid("cut token does not fit this host"))?,
-            ));
+            );
+            let declared_layers = root["layers"]
+                .as_array()
+                .ok_or_else(|| invalid("a cut needs the envelope's layers"))?
+                .iter()
+                .map(|layer| {
+                    layer
+                        .as_u64()
+                        .and_then(|layer| u32::try_from(layer).ok())
+                        .ok_or_else(|| invalid("layers must be nonnegative integers"))
+                })
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if !declared_layers.contains(&parsed.1) {
+                return Err(invalid("cut layer is outside the envelope's layers"));
+            }
+            if parsed.2 >= MAX_TOKENS {
+                return Err(invalid("cut token is outside a replay chunk"));
+            }
+            if result.chunk_count.is_some_and(|count| parsed.0 >= count) {
+                return Err(invalid("cut chunk is outside the envelope's chunk count"));
+            }
+            result.chained_reference_cut = Some(parsed);
         }
         if !root["rank_output"].is_null() {
             result.rank_output = Some(envelope(&root["rank_output"])?);
@@ -415,6 +449,27 @@ pub(super) fn replay_with_executor(
         return Err(ExecutorError::Npz(
             "the replay runs ranges that start at layer 0".to_owned(),
         ));
+    }
+    if let Some(envelope) = replay.envelope {
+        if envelope
+            .chunk_count
+            .is_some_and(|count| count != chunks.len())
+        {
+            return Err(ExecutorError::Npz(format!(
+                "replay envelope chunk count does not match the capture schedule ({})",
+                chunks.len()
+            )));
+        }
+        if let Some((chunk, layer, token)) = envelope.chained_reference_cut
+            && (!layers.contains(&layer)
+                || chunks
+                    .get(chunk)
+                    .is_none_or(|chunk| token >= chunk.tokens.len()))
+        {
+            return Err(ExecutorError::Npz(
+                "replay envelope cut is outside the executed layers or capture schedule".to_owned(),
+            ));
+        }
     }
     let eos = executor.ple_host().map_or(0, |(_, host)| host.hash.eos());
     let fresh = InitialState {
@@ -781,7 +836,8 @@ mod tests {
 
     #[test]
     fn envelope_files_parse_per_layer_and_mode() {
-        let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [0, 5],
+        let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [0, 5, 11],
+            "chunk_count": 14,
             "envelope": {"5": {"chained": {"streams": {"p99": 0.001, "max": 0.01, "n": 5}},
                                "isolated": {"streams": {"p99": 0.0005, "max": 0.004}}}},
             "qsa_selection_ties": {"5": {"chained": [{"position": 2048, "blocks": [1, 3]}]}},
@@ -800,13 +856,30 @@ mod tests {
             envelope.selection_ties[&(5, ReplayMode::Chained)][&2048],
             BTreeSet::from([1, 3])
         );
+        assert_eq!(envelope.chunk_count, Some(14));
         assert_eq!(envelope.chained_reference_cut, Some((6, 11, 3)));
         assert_eq!(envelope.rank_output.unwrap().max, 0.03);
         assert!(ReplayEnvelope::parse(&text.replace("v1", "v0")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("\"token\": 3", "\"token\": -1")).is_err());
+        assert!(ReplayEnvelope::parse(&text.replace("\"token\": 3", "\"token\": 5")).is_err());
+        assert!(ReplayEnvelope::parse(&text.replace("\"chunk\": 6", "\"chunk\": 14")).is_err());
+        assert!(ReplayEnvelope::parse(&text.replace("\"layer\": 11", "\"layer\": 12")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("PASS", "FAIL")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("\"max\": 0.01", "\"max\": -1")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("isolated", "other")).is_err());
+    }
+
+    #[test]
+    fn chunk_zero_cut_accepts_empty_chained_tables_above_it() {
+        let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [0, 1],
+            "chunk_count": 1,
+            "envelope": {"0": {"chained": {"streams": {"p99": 0.001, "max": 0.01}},
+                                      "isolated": {}},
+                         "1": {"chained": {}, "isolated": {}}},
+            "chained_reference_cut": {"chunk": 0, "layer": 0, "token": 0}}"#;
+        let envelope = ReplayEnvelope::parse(text).unwrap();
+        assert!(envelope.layers[&(1, ReplayMode::Chained)].is_empty());
+        assert_eq!(envelope.chained_reference_cut, Some((0, 0, 0)));
     }
 
     #[test]
