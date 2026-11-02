@@ -22,6 +22,7 @@ REFERENCE_STEPS = {
     "gdn_output_norm": "gdn_gated_rms_norm",
     "router_softmax_top10": "router_top10",
     "shared_silu_and_mul": "silu_and_mul",
+    "moe_grouped_alignment": "moe_align_block_size",
     "nvfp4_gate_up": "nvfp4_gate_up",
     "nvfp4_down": "nvfp4_down",
     "moe_reduce_shared_gate": "moe_reduce_shared_gate",
@@ -50,7 +51,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 18)
+        self.assertEqual(len(self.manifest["kernels"]), 19)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -115,7 +116,7 @@ class KernelManifestTest(unittest.TestCase):
                     self.assertEqual(variant["constexprs"]["E"], 512)
                     self.assertEqual(variant["constexprs"]["BLOCK_M"], 16)
                     self.assertEqual(variant["entry_symbol"], f"{name}_grouped_kernel")
-                    self.assertEqual(variant["grid"], f"(512 * {tiles}, 1, 1)")
+                    self.assertEqual(variant["grid"], f"(M * 10 * 2 * {tiles}, 1, 1)")
                 else:
                     self.assertEqual(variant["grid"], f"(M * 10 * {tiles}, 1, 1)")
                 self.assertEqual(variant["cubin"], f"{name}.{variant['name']}.cubin")

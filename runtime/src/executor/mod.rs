@@ -98,6 +98,65 @@ pub struct ExecutorOptions {
     pub kernel_timing: bool,
 }
 
+/// Real router selections used by `--tune-moe`: layer-0 decode rows for small M and a
+/// round-robin sample of all four layers' prefill rows for larger M.
+#[derive(Clone, Debug)]
+pub struct MoeTuningRouting {
+    decode: Vec<i32>,
+    prefill: [Vec<i32>; 4],
+}
+
+impl MoeTuningRouting {
+    pub fn from_capture(directory: &Path, step: &str) -> Result<Self, ExecutorError> {
+        let decode = npz::NpzFile::read(directory.join(format!("{step}.npz")))?;
+        let decode = decode.get("router_indices")?.i32()?;
+        let prefill = npz::NpzFile::read(directory.join("prefill_000000.npz"))?;
+        let prefixes = ["", "layer01_", "layer02_", "layer03_"];
+        let prefill = prefixes.map(|prefix| {
+            prefill
+                .get(&format!("{prefix}router_indices"))
+                .and_then(|array| array.i32())
+        });
+        let [zero, one, two, three] = prefill;
+        let routing = Self {
+            decode,
+            prefill: [zero?, one?, two?, three?],
+        };
+        if routing.decode.len() < 50
+            || !routing.decode.len().is_multiple_of(10)
+            || routing
+                .prefill
+                .iter()
+                .any(|ids| ids.is_empty() || !ids.len().is_multiple_of(10))
+            || routing
+                .decode
+                .iter()
+                .chain(routing.prefill.iter().flatten())
+                .any(|id| !(0..512).contains(id))
+        {
+            return Err(ExecutorError::Npz(
+                "MoE tuning capture needs valid top-10 router indices for four layers".to_owned(),
+            ));
+        }
+        Ok(routing)
+    }
+
+    fn ids_for_m(&self, m: u32) -> Vec<i32> {
+        let tokens = m as usize;
+        if tokens <= 5 {
+            return self.decode[..tokens * 10].to_vec();
+        }
+        let mut ids = Vec::with_capacity(tokens * 10);
+        for token in 0..tokens {
+            let layer = token % 4;
+            let source = &self.prefill[layer];
+            let row = (token / 4) % (source.len() / 10);
+            ids.extend_from_slice(&source[row * 10..(row + 1) * 10]);
+        }
+        ids
+    }
+}
+
 /// Maps and hash-checks the package's host tensors from `options.host_dir` once, so the
 /// executor and the CPU reference can share them. Returns the options and seconds spent.
 pub fn open_host_tensors(
@@ -1739,9 +1798,26 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.router_weights.as_arg(),
             ],
         )?;
+        let gate_up_build = self.moe_build("nvfp4_gate_up", batch);
+        let down_build = self.moe_build("nvfp4_down", batch);
+        if gate_up_build.name.starts_with("grouped_") || down_build.name.starts_with("grouped_") {
+            self.launch(
+                "moe_align_block_size",
+                batch,
+                batch,
+                1,
+                &[
+                    self.scratch.router_ids.as_arg(),
+                    self.scratch.sorted_expert_pairs.as_arg(),
+                    self.scratch.expert_block_ids.as_arg(),
+                    self.scratch.expert_block_count.as_arg(),
+                    (batch as i32).into(),
+                ],
+            )?;
+        }
         self.launch_spec(
             "nvfp4_gate_up",
-            self.moe_build("nvfp4_gate_up", batch),
+            gate_up_build,
             batch,
             batch,
             1,
@@ -1752,12 +1828,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.tensor(&name("experts.w13_weight_scale_2"))?.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_act.as_arg(),
+                self.scratch.sorted_expert_pairs.as_arg(),
+                self.scratch.expert_block_ids.as_arg(),
+                self.scratch.expert_block_count.as_arg(),
                 (batch as i32).into(),
             ],
         )?;
         self.launch_spec(
             "nvfp4_down",
-            self.moe_build("nvfp4_down", batch),
+            down_build,
             batch,
             batch,
             1,
@@ -1769,6 +1848,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.router_weights.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_partial.as_arg(),
+                self.scratch.sorted_expert_pairs.as_arg(),
+                self.scratch.expert_block_ids.as_arg(),
+                self.scratch.expert_block_count.as_arg(),
                 (batch as i32).into(),
             ],
         )?;
@@ -1963,12 +2045,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(tuning)
     }
 
-    /// Times both expert projections with valid deterministic routing on the first layer's real
+    /// Times both expert projections with capture-derived routing on the first layer's real
     /// weights. Only kernel time is measured; correctness is checked by the E1 and capture gates.
     pub fn tune_moe(
         &self,
         m_values: &[u32],
         repetitions: usize,
+        routing: &MoeTuningRouting,
     ) -> Result<MoeTuning, ExecutorError> {
         if repetitions == 0 || m_values.iter().any(|m| !(1..=80).contains(m)) {
             return Err(ExecutorError::InvalidBatch(
@@ -1978,17 +2061,29 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut tuning = MoeTuning::default();
         for &m in m_values {
             let pairs = m as usize * 10;
+            let sampled = routing.ids_for_m(m);
             let mut ids = self.stream.allocate_pinned::<i32>(pairs)?;
             let mut weights = self.stream.allocate_pinned::<f32>(pairs)?;
-            for pair in 0..pairs {
-                ids.as_mut_slice()?[pair] = ((pair * 37 + (pair / 10) * 11) % 512) as i32;
-                weights.as_mut_slice()?[pair] = 0.1;
-            }
+            ids.as_mut_slice()?.copy_from_slice(&sampled);
+            weights.as_mut_slice()?.fill(0.1);
             self.stream
                 .copy_from_host_range(&ids, &self.scratch.router_ids, 0)?;
             self.stream
                 .copy_from_host_range(&weights, &self.scratch.router_weights, 0)?;
             self.stream.record_event()?.synchronize()?;
+            self.launch(
+                "moe_align_block_size",
+                m,
+                1,
+                1,
+                &[
+                    self.scratch.router_ids.as_arg(),
+                    self.scratch.sorted_expert_pairs.as_arg(),
+                    self.scratch.expert_block_ids.as_arg(),
+                    self.scratch.expert_block_count.as_arg(),
+                    (m as i32).into(),
+                ],
+            )?;
             for name in ["nvfp4_gate_up", "nvfp4_down"] {
                 let spec = &self.kernels[name];
                 let mut best: Option<(f64, &str)> = None;
@@ -2011,6 +2106,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                                         .as_arg(),
                                     self.scratch.router_ids.as_arg(),
                                     self.scratch.expert_act.as_arg(),
+                                    self.scratch.sorted_expert_pairs.as_arg(),
+                                    self.scratch.expert_block_ids.as_arg(),
+                                    self.scratch.expert_block_count.as_arg(),
                                     (m as i32).into(),
                                 ],
                             )
@@ -2030,6 +2128,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                                     self.scratch.router_weights.as_arg(),
                                     self.scratch.router_ids.as_arg(),
                                     self.scratch.expert_partial.as_arg(),
+                                    self.scratch.sorted_expert_pairs.as_arg(),
+                                    self.scratch.expert_block_ids.as_arg(),
+                                    self.scratch.expert_block_count.as_arg(),
                                     (m as i32).into(),
                                 ],
                             )
@@ -2713,6 +2814,9 @@ struct Scratch<'ctx> {
     router_logits: DeviceBuffer<'ctx, u16>,
     router_ids: DeviceBuffer<'ctx, i32>,
     router_weights: DeviceBuffer<'ctx, f32>,
+    sorted_expert_pairs: DeviceBuffer<'ctx, i32>,
+    expert_block_ids: DeviceBuffer<'ctx, i32>,
+    expert_block_count: DeviceBuffer<'ctx, i32>,
     expert_act: DeviceBuffer<'ctx, u16>,
     expert_partial: DeviceBuffer<'ctx, u16>,
     shared_gate_up: DeviceBuffer<'ctx, u16>,
@@ -2768,6 +2872,9 @@ impl<'ctx> Scratch<'ctx> {
             router_logits: ctx.allocate(flat * 512)?,
             router_ids: ctx.allocate(flat * 10)?,
             router_weights: ctx.allocate(flat * 10)?,
+            sorted_expert_pairs: ctx.allocate(flat * 10 * 32)?,
+            expert_block_ids: ctx.allocate(flat * 10 * 2)?,
+            expert_block_count: ctx.allocate(1)?,
             expert_act: ctx.allocate(flat * 10 * 640)?,
             expert_partial: ctx.allocate(flat * 10 * HIDDEN_SIZE)?,
             shared_gate_up: ctx.allocate(flat * 1280)?,

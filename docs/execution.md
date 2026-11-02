@@ -286,7 +286,7 @@ Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps
 
 ## NVFP4 MoE variants and tuning (prepared, not run)
 
-`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. `layer0-run --tune-moe` stages valid deterministic router IDs and weights, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. It writes `sm80-moe-tuning/v1` with every median and one selected variant per projection/M bucket. `--moe-tuning TABLE.json` applies those choices; no table keeps the defaults. Timing is not a numerical gate.
+`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, stable-sorting pairs into 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. It writes `sm80-moe-tuning/v1` with every median and one selected variant per projection/M bucket. `--moe-tuning TABLE.json` applies those choices; no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass.
 
 Rebuild both kernel sets in the serving image without network access, then tune and run the gates from `runtime/` on VM131 in an approved window:
 
@@ -302,7 +302,8 @@ mkdir -p ../.local/timing
 PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
 RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
 cargo run --release --bin layer0-run -- $RANGE \
-  --tune-moe ../.local/timing/moe-tuning.json --bench 50 || exit
+  --tune-moe ../.local/timing/moe-tuning.json \
+  --capture ../.local/captures/layers0-3-20261101 --step decode_000003 --bench 50 || exit
 
 for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
   cargo run --release --bin layer0-run -- $RANGE \

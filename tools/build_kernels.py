@@ -138,14 +138,19 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"N": 640, "BLOCK_N": 1024}, 4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
+            "moe_align_block_size", moe.moe_align_block_size_kernel,
+            {"topk_ids": "*i32", "sorted_pairs": "*i32", "block_expert_ids": "*i32", "block_count": "*i32", "M": "i32"},
+            {"E": 512, "TOPK": 10, "BLOCK_M": 16, "BLOCK_PAIRS": 1024}, 4, 2, "(1, 1, 1)",
+        ),
+        KernelSpec(
             "nvfp4_gate_up", moe.nvfp4_gate_up_kernel,
-            {"x": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_ids": "*i32", "act": "*bf16", "M": "i32"},
+            {"x": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_ids": "*i32", "act": "*bf16", "sorted_pairs": "*i32", "block_expert_ids": "*i32", "block_count": "*i32", "M": "i32"},
             {"K": 2560, "N": 640, "TOPK": 10, "GSTRIDE": 2, "BLOCK_N": 32, "BLOCK_K": 128},
             4, 3, "(M * 10 * 20, 1, 1)",
         ),
         KernelSpec(
             "nvfp4_down", moe.nvfp4_down_kernel,
-            {"act": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_weights": "*fp32", "topk_ids": "*i32", "out": "*bf16", "M": "i32"},
+            {"act": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_weights": "*fp32", "topk_ids": "*i32", "out": "*bf16", "sorted_pairs": "*i32", "block_expert_ids": "*i32", "block_count": "*i32", "M": "i32"},
             {"K": 2560, "N": 640, "TOPK": 10, "BLOCK_N": 32, "BLOCK_K": 128},
             4, 3, "(M * 10 * 80, 1, 1)",
         ),
@@ -223,7 +228,7 @@ def moe_variants(
         variants.append((
             f"grouped_m16_n32_k{block_k}_w4",
             replace(default, function=grouped, constants=constants,
-                    grid=f"(512 * {output_width // 32}, 1, 1)"),
+                    grid=f"(M * 10 * 2 * {output_width // 32}, 1, 1)"),
         ))
     return variants
 

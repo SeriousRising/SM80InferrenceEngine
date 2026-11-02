@@ -130,8 +130,9 @@ def run_checks(gpu=False):
     from kernels.layer0 import moe
     from reference_layer0 import dequantize_nvfp4
 
-    m, e, topk, k, n = 3, 4, 2, 256, 128
+    m, e, topk, k, n = 7, 16, 10, 256, 128
     pairs = m * topk
+    padded_pairs = pairs + 10
     rng = np.random.default_rng(20261101)
     x = to_bf16(rng.normal(0, 0.25, (m, k)).astype(np.float32))
     w13 = rng.integers(0, 256, (e, 2 * n, k // 2), dtype=np.uint8)
@@ -140,8 +141,11 @@ def run_checks(gpu=False):
     w2 = rng.integers(0, 256, (e, k, n // 2), dtype=np.uint8)
     s2 = rng.integers(0x30, 0x38, (e, k, n // 16), dtype=np.uint8)
     g2 = rng.uniform(0.1, 0.3, e).astype(np.float32)
-    ids = np.array([0, 1, 1, 2, 3, 1], dtype=np.int32)
-    weights = np.array([0.6, 0.4, 0.7, 0.3, 0.5, 0.5], dtype=np.float32)
+    ids = np.array([0] * 20 + [1] + [2 + (3 * index) % 14 for index in range(49)], dtype=np.int32)
+    weights = rng.uniform(0.05, 0.95, pairs).astype(np.float32)
+    sorted_pairs = np.full(padded_pairs * 32, -7, dtype=np.int32)
+    block_expert_ids = np.full(padded_pairs * 2, -7, dtype=np.int32)
+    block_count = np.zeros(1, dtype=np.int32)
 
     def dequant_bf16(packed, scales):
         return bf16_round(dequantize_nvfp4(packed, scales, 1.0))
@@ -157,54 +161,81 @@ def run_checks(gpu=False):
         out = expected_act[pair] @ dequant_bf16(w2[expert], s2[expert]).T
         expected_out[pair] = bf16_round(out * weights[pair] * g2[expert])
 
-    def launch(spec, grid, arrays, constants):
-        arguments = [*arrays, m]
+    def device_arrays(arrays):
+        if not gpu:
+            return [Buffer(array) for array in arrays]
+        import torch
+
+        def device(array):
+            if array.dtype == np.uint16:
+                return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
+            return torch.from_numpy(array).cuda()
+
+        return [device(array) for array in arrays]
+
+    def copy_back(tensors, arrays):
         if gpu:
             import torch
 
-            def device(array):
-                if array.dtype == np.uint16:
-                    return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
-                return torch.from_numpy(array).cuda()
-
-            tensors = [device(array) for array in arrays]
-            spec.function[grid](
-                *tensors, m, **constants, num_warps=spec.num_warps, num_stages=spec.num_stages
-            )
             torch.cuda.synchronize()
             for tensor, array in zip(tensors, arrays, strict=True):
                 array[:] = tensor.cpu().numpy().view(array.dtype)
+
+    def launch(spec, grid, arrays, constants):
+        tensors = device_arrays(arrays)
+        if gpu:
+            spec.function[grid](
+                *tensors, m, **constants, num_warps=spec.num_warps, num_stages=spec.num_stages
+            )
         else:
-            wrapped = [Buffer(array) for array in arrays]
-            spec.function[grid](*wrapped, m, **constants)
+            spec.function[grid](*tensors, m, **constants)
+        copy_back(tensors, arrays)
+
+    align_constants = {"E": e, "TOPK": topk, "BLOCK_M": 16, "BLOCK_PAIRS": 1024}
+    align_args = [ids, sorted_pairs, block_expert_ids, block_count]
+    align_tensors = device_arrays(align_args)
+    if gpu:
+        moe.moe_align_block_size_kernel[(1,)](*align_tensors, m, **align_constants, num_warps=4, num_stages=2)
+    else:
+        moe.moe_align_block_size_kernel[(1,)](*align_tensors, m, **align_constants)
+    copy_back(align_tensors, align_args)
+    assert 2 < block_count[0] < 2 * pairs
 
     specs = {spec.name: spec for spec in kernel_specs() if spec.name.startswith("nvfp4_")}
     for name, output_width in (("nvfp4_gate_up", n), ("nvfp4_down", k)):
         default = specs[name]
         grouped = moe.nvfp4_gate_up_grouped_kernel if name == "nvfp4_gate_up" else moe.nvfp4_down_grouped_kernel
         variants = [("default", default), *moe_variants(default, grouped, output_width)]
+        default_bits = None
         for label, spec in variants:
             constants = {
                 key: value for key, value in spec.constants.items()
                 if key not in ("E", "BLOCK_M")
             }
             constants.update(K=k, N=n, TOPK=topk)
+            tiles = output_width // constants["BLOCK_N"]
             if "E" in spec.constants:
                 constants.update(E=e, BLOCK_M=16)
-            tiles = output_width // constants["BLOCK_N"]
-            grid = (e * tiles,) if "E" in spec.constants else (pairs * tiles,)
-            act = np.full((pairs, n), 0x7E7E, dtype=np.uint16)
+                grid = (padded_pairs * 2 * tiles,)
+            else:
+                grid = (padded_pairs * tiles,)
+            metadata = [sorted_pairs, block_expert_ids, block_count]
             if name == "nvfp4_gate_up":
-                launch(spec, grid, [x, w13, s13, g13, ids, act], constants)
-                got = from_bf16(act)
+                out = np.full((padded_pairs, n), 0x7E7E, dtype=np.uint16)
+                launch(spec, grid, [x, w13, s13, g13, ids, out, *metadata], constants)
                 expected = expected_act
             else:
-                out = np.full((pairs, k), 0x7E7E, dtype=np.uint16)
+                out = np.full((padded_pairs, k), 0x7E7E, dtype=np.uint16)
                 act = to_bf16(expected_act)
-                launch(spec, grid, [act, w2, s2, g2, weights, ids, out], constants)
-                got = from_bf16(out)
+                launch(spec, grid, [act, w2, s2, g2, weights, ids, out, *metadata], constants)
                 expected = expected_out
+            got = from_bf16(out[:pairs])
             np.testing.assert_allclose(got, expected, rtol=2e-2, atol=2e-2, err_msg=f"{name}/{label}")
+            np.testing.assert_array_equal(out[pairs:], 0x7E7E, err_msg=f"{name}/{label} padding")
+            if default_bits is None:
+                default_bits = out.copy()
+            else:
+                np.testing.assert_array_equal(out, default_bits, err_msg=f"{name}/{label} vs default")
             print(f"PASS {name}/{label}", flush=True)
 
 

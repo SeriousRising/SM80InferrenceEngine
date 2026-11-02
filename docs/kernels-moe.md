@@ -20,10 +20,10 @@ One selected expert reads 2,764,800 bytes of packed weights and block scales: 1,
 
 | tokens | selected pairs | weight bytes per layer | ideal per layer | four-layer bytes | ideal four layers |
 |---:|---:|---:|---:|---:|---:|
-| 5 | 50 | 138,240,000 (131.84 MiB) | 0.0868 ms | 552,960,000 (527.34 MiB) | 0.3472 ms |
-| 48 | 480 | 1,327,104,000 (1,265.66 MiB) | 0.8334 ms | 5,308,416,000 (5,062.59 MiB) | 3.3346 ms |
+| 5 | 50 | 138,240,000 (131.84 MiB) | 0.0868 ms | 552,960,000 (527.34 MiB) | 0.3473 ms |
+| 48 | 480 | 1,327,104,000 (1,265.63 MiB) | 0.8336 ms | 5,308,416,000 (5,062.50 MiB) | 3.3344 ms |
 
-The measured 5-token MoE time corresponds to only 151.9 GB/s (9.5% of 1,592 GB/s) over four layers, 10.5 times the pair-byte ideal. The 48-token three-layer measurement corresponds to 203.1 GB/s (12.8%), 5.6 times its 2.5003 ms ideal. These are not pure DRAM measurements, but the gap is large enough that memory bandwidth alone does not explain the kernels.
+The measured 5-token MoE time corresponds to only 151.9 GB/s (9.5% of 1,592 GB/s) over four layers, 10.5 times the pair-byte ideal. The 48-token three-layer measurement corresponds to 203.1 GB/s (12.8%), 7.84 times its 2.5008 ms ideal. These are not pure DRAM measurements, but the gap is large enough that memory bandwidth alone does not explain the kernels.
 
 ### Dequantization work
 
@@ -33,6 +33,6 @@ The current E2M1 path uses masking, shifts, integer bit construction, two specia
 
 ## Variant design
 
-The manifest default remains the capture-proven pair-major `BLOCK_N=32`, `BLOCK_K=128`, four-warp kernel. Each projection has two hash-checked variants: `n16_k128_w4` doubles the number of smaller pair tiles, and `grouped_m16_n32_k128_w4` uses expert-major scheduling. Pair tiles preserve the current schedule while changing occupancy. Grouped kernels launch one program per expert/output tile, scan the flat pair list in chunks of 16, and skip chunks with no pair for that expert. A matching chunk loads the weight tile once and computes all matching pairs with BF16 `tl.dot` and FP32 accumulators, then scatters results to their original pair rows. This avoids a host synchronization or a device sort; inactive experts retire after metadata scans. It is intended primarily for larger M and repeated experts, so tuning must decide where it wins.
+The manifest default remains the capture-proven pair-major `BLOCK_N=32`, `BLOCK_K=128`, four-warp kernel. Each projection has two hash-checked variants: `n16_k128_w4` doubles the number of smaller pair tiles, and `grouped_m16_n32_k128_w4` uses expert-grouped scheduling. Pair tiles preserve the current schedule while changing occupancy. When either grouped projection is selected, `moe_align_block_size` first stable-sorts the at-most-800 pairs by expert on device, pads each expert's list to 16-row blocks with a sentinel, and records each block's expert and the actual block count. There is no host synchronization. Grouped launch grids use a conservative `2*M*10` block bound rather than 512 experts and retire blocks above the recorded count. Each active block builds its pair rows before one K loop, so its weight tile is loaded and dequantized once for all 16 rows; experts with more than 16 selections use multiple blocks. Results scatter to their original pair rows. Tuning uses layer-0 decode router IDs through M=5 and round-robin prefill rows from all four captured layers for larger M, so repeated experts are represented.
 
 All variants consume the original weights and preserve each pair's K-loop order and FP32 accumulation tiling (`BLOCK_K=128`). Grouping does not sum across tokens or reorder the final top-10 reduction. Outputs must pass the existing NumPy/interpreter and vLLM-capture tolerances. GPU speed and SM80 MMA numerics remain unverified until the commands in `docs/execution.md` run in an approved window.
