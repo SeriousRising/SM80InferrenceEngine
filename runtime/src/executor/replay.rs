@@ -32,6 +32,7 @@ use super::capture::{
     native_exceptions, text_positions,
 };
 use super::compare::{Envelope, bf16_ulp, verdict};
+use super::dump::{DumpCollector, DumpContext, DumpContextMeta};
 use super::e1::{PhaseTiming, benchmark_report, bf16_to_f32, f32_to_bf16};
 use super::npz::NpzFile;
 use super::{
@@ -319,6 +320,7 @@ fn compare_head(
     sample_tolerance: Tolerance,
     logits_tolerance: Option<Tolerance>,
     comparisons: &mut BTreeMap<ReplayMode, CaptureComparison>,
+    mut dump: Option<(&mut DumpCollector, usize, &str)>,
 ) -> Result<(usize, usize), ExecutorError> {
     let widen = |values: &[u16]| values.iter().copied().map(bf16_to_f32).collect::<Vec<_>>();
     let captured_sample = capture
@@ -379,6 +381,23 @@ fn compare_head(
                     sample_tolerance,
                     [false, false],
                 );
+                if let Some((collector, chunk, step)) = &mut dump {
+                    let meta = DumpContextMeta {
+                        chunk: Some(*chunk),
+                        step: (*step).to_owned(),
+                        mode: mode.name().to_owned(),
+                        layer: LAST_LAYER,
+                    };
+                    collector.record_row(
+                        (&meta, "final_sample"),
+                        token,
+                        None,
+                        &actual_values[local * HIDDEN_SIZE..(local + 1) * HIDDEN_SIZE],
+                        None,
+                        &expected[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
+                        comparison.limit("final_sample"),
+                    );
+                }
             }
         }
         let actual_logits = widen(&actual.logits_bf16);
@@ -397,6 +416,23 @@ fn compare_head(
                     tolerance,
                     [false, false],
                 );
+                if let Some((collector, chunk, step)) = &mut dump {
+                    let meta = DumpContextMeta {
+                        chunk: Some(*chunk),
+                        step: (*step).to_owned(),
+                        mode: mode.name().to_owned(),
+                        layer: LAST_LAYER,
+                    };
+                    collector.record_row(
+                        (&meta, "logits"),
+                        last_token,
+                        None,
+                        &actual_logits[local * VOCAB_SIZE..(local + 1) * VOCAB_SIZE],
+                        None,
+                        expected_last,
+                        comparison.limit("logits"),
+                    );
+                }
             }
         }
         for (&token, &row) in &rows {
@@ -675,6 +711,9 @@ pub(super) fn replay_with_executor(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let chunks = schedule(&names, &positions)?;
+    let mut dump = executor
+        .dump_worst()
+        .map(|(_, top)| DumpCollector::new(top));
     let layers = executor.layers().to_vec();
     let kinds: Vec<bool> = executor.layer_kinds().collect();
     let prefixes: Vec<String> = layers.iter().map(|&layer| layer_prefix(layer)).collect();
@@ -918,6 +957,13 @@ pub(super) fn replay_with_executor(
                 }
                 let request =
                     CaptureRequest::boundary(chunk.tokens.clone(), chunk.positions[0] - 1);
+                let mut context = dump.as_mut().map(|collector| DumpContext {
+                    collector,
+                    chunk: Some(chunk_index),
+                    step: names[chunk.step].clone(),
+                    mode: mode.name().to_owned(),
+                    layer: layers[position],
+                });
                 compare_request(
                     &executor,
                     capture,
@@ -930,6 +976,7 @@ pub(super) fn replay_with_executor(
                     }),
                     comparisons.get_mut(&(mode, position)).expect("every layer"),
                     false,
+                    context.as_mut(),
                 )?;
             }
         }
@@ -948,14 +995,35 @@ pub(super) fn replay_with_executor(
                     Some(&widen(&snapshot.pending_injection_bf16)),
                     HC_STREAMS,
                 );
-                for (index, value) in combined.into_iter().enumerate() {
-                    // vLLM's combine writes BF16.
+                // vLLM's combine writes BF16.
+                let combined: Vec<f32> = combined
+                    .into_iter()
+                    .map(|value| bf16_to_f32(f32_to_bf16(value)))
+                    .collect();
+                for (index, &value) in combined.iter().enumerate() {
                     rank_output.record(
                         "rank_output",
-                        bf16_to_f32(f32_to_bf16(value)),
+                        value,
                         None,
                         captured[token * WIDTH + index],
                         tolerance,
+                    );
+                }
+                if let Some(collector) = &mut dump {
+                    let meta = DumpContextMeta {
+                        chunk: Some(chunk_index),
+                        step: names[chunk.step].clone(),
+                        mode: ReplayMode::Chained.name().to_owned(),
+                        layer: *layers.last().expect("a nonempty range"),
+                    };
+                    collector.record_row(
+                        (&meta, "rank_output"),
+                        token,
+                        None,
+                        &combined,
+                        None,
+                        &captured[token * WIDTH..(token + 1) * WIDTH],
+                        rank_output.limit("rank_output"),
                     );
                 }
             }
@@ -971,6 +1039,8 @@ pub(super) fn replay_with_executor(
                 tolerance,
                 logits_tolerance,
                 &mut head_comparisons,
+                dump.as_mut()
+                    .map(|collector| (collector, chunk_index, names[chunk.step].as_str())),
             )?;
             head_argmax_mismatches += mismatches;
             head_argmax_ties += ties;
@@ -1027,6 +1097,15 @@ pub(super) fn replay_with_executor(
         println!("rank_output not captured");
     }
     println!("capture-replay {}", verdict(passed));
+    if let (Some(collector), Some((directory, _))) = (&dump, executor.dump_worst()) {
+        let path = collector.write(directory)?;
+        println!(
+            "dump-worst {} entries={} router={}",
+            path.display(),
+            collector.entry_count(),
+            collector.router_count()
+        );
+    }
 
     let mut benchmark = None;
     if replay.benchmark_steps > 0 {
