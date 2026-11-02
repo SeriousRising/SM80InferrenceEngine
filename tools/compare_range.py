@@ -375,8 +375,9 @@ def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.nda
         report.pool("final_sample").add(result.sample, arrays["final_sample"][tokens])
     rows = sampled_rows(arrays, tokens)
     if "logits_last" in arrays and rows:
-        last = max(rows)
-        report.pool("logits").add(result.logits[last], arrays["logits_last"])
+        # `result` rows are chunk-local; `rows` keys are step token indices.
+        last_local = int(np.flatnonzero(tokens == max(rows))[0])
+        report.pool("logits").add(result.logits[last_local], arrays["logits_last"])
     topk_ids = arrays.get("logits_topk_ids")
     topk_values = arrays.get("logits_topk_values")
     captured_argmax = arrays.get("logits_argmax")

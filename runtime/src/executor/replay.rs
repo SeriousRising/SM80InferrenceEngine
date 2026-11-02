@@ -405,10 +405,19 @@ fn compare_head(
                 .position(|&t| t == token)
                 .expect("mapped token");
             let logits = &actual_logits[local * VOCAB_SIZE..(local + 1) * VOCAB_SIZE];
-            let mut ranked: Vec<f32> = logits.to_vec();
-            ranked.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            let near_tie =
-                ranked.len() > 1 && f64::from(ranked[0] - ranked[1]) <= bf16_ulp(ranked[0]);
+            // Tie evidence comes from the captured (vLLM) top-2 gap when available, like
+            // the router rule: a native row that is flat or wrong must not excuse itself.
+            let near_tie = match &captured_topk_values {
+                Some(values) if topk > 1 => {
+                    let top = values[row * topk];
+                    f64::from(top - values[row * topk + 1]) <= bf16_ulp(top)
+                }
+                _ => {
+                    let mut ranked: Vec<f32> = logits.to_vec();
+                    ranked.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                    ranked.len() > 1 && f64::from(ranked[0] - ranked[1]) <= bf16_ulp(ranked[0])
+                }
+            };
             let argmax_mismatch = captured_argmax
                 .as_ref()
                 .is_some_and(|expected_ids| expected_ids[row] != i64::from(actual.argmax[local]));
