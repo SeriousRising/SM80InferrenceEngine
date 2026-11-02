@@ -61,6 +61,8 @@ The Rust executor runs decoder layer 0 natively (29 launches per step, package v
 
 - **Rounding-swap router rule (Unit II, 2026-11-02, revision ROUNDING-SWAP):** a router set difference counts as rounding when vLLM's 10th/11th gap is <= 2 BF16 steps, all 512 own logits are within 1 representable step of vLLM's row, and every differing expert is within 2 steps of vLLM's 10th; the token's MoE outputs are excluded like ties. SM80 rank-1 replay: layer 36 isolated now PASS (rounding_swap_exceptions=1, pending_block max 0.0039 vs 0.0042). Remaining rank-1 failures: L25 chained p99 (chunk-0 prefix, 0.00195 vs 0.00149), L45 isolated one MoE element, final_sample one element.
 
+- **LUT16 decode MoE kernels (Unit KK, 2026-11-02):** one `prmt` decodes E2M1 through FP16, FP8 scale applied once per 16-value FP32 partial, split-K and GEMV builds. SM80 device tests (incl. exact 16-code decode) pass; tuner picks splitk5_lut16 gate_up and lut16 down for M=1..20. Per 4 layers at M=5: MoE 2.72 -> 1.79 ms (-34%); capture steps 4.4 -> 3.47 ms GPU; capture gates unchanged (7/8, decode_000005 chained drift). Table: `.local/timing/moe-tuning-lut16b.json`.
+
 ## Hillclimb on VM131 (2026-10-31 21:45Z to 2026-11-01 15:30Z, Maya paused with Cody's approval)
 
 **Recommended config: `experiments/vllm/rec-v2.json`** = retained command + W8A16 overlay (`patches/vllm/w8a16/`, `SM80_W8A16=1`) + `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `TRITON_CACHE_DIR=/root/.cache/triton`. It runs on either the retained image or `qwen38-pp2:rebuilt` (`build/`).

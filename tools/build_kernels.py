@@ -262,6 +262,14 @@ def moe_variants(
             replace(default, function=gemv, constants=constants, num_warps=warps,
                     grid=f"(M * 10 * {output_width // block_n}, 1, 1)"),
         ))
+    lut16 = moe.nvfp4_gate_up_lut16_kernel if gate_up else moe.nvfp4_down_lut16_kernel
+    for block_n, block_k, warps in gemv_tiles:
+        constants = {**default.constants, "BLOCK_N": block_n, "BLOCK_K": block_k}
+        variants.append((
+            f"lut16_n{block_n}_k{block_k}_w{warps}",
+            replace(default, function=lut16, constants=constants, num_warps=warps,
+                    grid=f"(M * 10 * {output_width // block_n}, 1, 1)"),
+        ))
     # Split-K builds reuse the sorted_pairs argument slot for the FP32 partials
     # buffer; the finalize build is never a tuning candidate on its own.
     splitk_types = {**default.types, "sorted_pairs": "*fp32"}
@@ -271,13 +279,23 @@ def moe_variants(
         replace(default, function=splitk, types=splitk_types, constants=constants,
                 grid=f"(M * 10 * {output_width // 32 * MOE_SPLITS}, 1, 1)"),
     ))
-    finalize_block = 1024 if gate_up else 4096
-    constants = {**constants, "BLOCK_N": finalize_block}
+    lut16_splitk = (
+        moe.nvfp4_gate_up_lut16_splitk_kernel if gate_up
+        else moe.nvfp4_down_lut16_splitk_kernel
+    )
     variants.append((
-        f"splitk{MOE_SPLITS}_n32_k128_w4_fin",
-        replace(default, function=finalize, types=splitk_types, constants=constants,
-                grid="(M * 10, 1, 1)"),
+        f"splitk{MOE_SPLITS}_lut16_n32_k128_w4",
+        replace(default, function=lut16_splitk, types=splitk_types, constants=constants,
+                grid=f"(M * 10 * {output_width // 32 * MOE_SPLITS}, 1, 1)"),
     ))
+    finalize_block = 1024 if gate_up else 4096
+    finalize_constants = {**constants, "BLOCK_N": finalize_block}
+    for prefix in (f"splitk{MOE_SPLITS}_n32_k128_w4", f"splitk{MOE_SPLITS}_lut16_n32_k128_w4"):
+        variants.append((
+            f"{prefix}_fin",
+            replace(default, function=finalize, types=splitk_types,
+                    constants=finalize_constants, grid="(M * 10, 1, 1)"),
+        ))
     return variants
 
 

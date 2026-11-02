@@ -108,12 +108,16 @@ class KernelManifestTest(unittest.TestCase):
         gate_labels = [
             "n16_k128_w4", "n64_k256_w4", "grouped_m16_n32_k128_w4",
             "gemv_n32_k256_w4", "gemv_n16_k128_w2",
-            "splitk5_n32_k128_w4", "splitk5_n32_k128_w4_fin",
+            "lut16_n32_k256_w4", "lut16_n16_k128_w2",
+            "splitk5_n32_k128_w4", "splitk5_lut16_n32_k128_w4",
+            "splitk5_n32_k128_w4_fin", "splitk5_lut16_n32_k128_w4_fin",
         ]
         down_labels = [
             "n16_k128_w4", "n64_k128_w4", "grouped_m16_n32_k128_w4",
             "gemv_n32_k128_w4", "gemv_n16_k128_w2",
-            "splitk5_n32_k128_w4", "splitk5_n32_k128_w4_fin",
+            "lut16_n32_k128_w4", "lut16_n16_k128_w2",
+            "splitk5_n32_k128_w4", "splitk5_lut16_n32_k128_w4",
+            "splitk5_n32_k128_w4_fin", "splitk5_lut16_n32_k128_w4_fin",
         ]
         for name, width, labels in (
             ("nvfp4_gate_up", 640, gate_labels), ("nvfp4_down", 2560, down_labels),
@@ -129,7 +133,8 @@ class KernelManifestTest(unittest.TestCase):
                     self.assertEqual(variant["constexprs"]["MOE_SPLITS"], 5)
                     self.assertEqual(variant["grid"], "(M * 10, 1, 1)")
                 elif label.startswith("splitk"):
-                    self.assertEqual(variant["entry_symbol"], f"{name}_splitk_kernel")
+                    symbol = "lut16_splitk" if "lut16" in label else "splitk"
+                    self.assertEqual(variant["entry_symbol"], f"{name}_{symbol}_kernel")
                     self.assertEqual(variant["constexprs"]["MOE_SPLITS"], 5)
                     self.assertEqual(
                         variant["grid"], f"(M * 10 * {width // block_n * 5}, 1, 1)"
@@ -139,12 +144,17 @@ class KernelManifestTest(unittest.TestCase):
                     self.assertEqual(variant["constexprs"]["BLOCK_M"], 16)
                     self.assertEqual(variant["entry_symbol"], f"{name}_grouped_kernel")
                     self.assertEqual(variant["grid"], f"(M * 10 * {width // block_n}, 1, 1)")
-                elif label.startswith("gemv_"):
-                    self.assertEqual(variant["entry_symbol"], f"{name}_gemv_kernel")
+                elif label.startswith(("gemv_", "lut16_")):
+                    symbol = "lut16" if label.startswith("lut16_") else "gemv"
+                    self.assertEqual(variant["entry_symbol"], f"{name}_{symbol}_kernel")
                     self.assertEqual(variant["grid"], f"(M * 10 * {width // block_n}, 1, 1)")
                 else:
                     self.assertEqual(variant["entry_symbol"], f"{name}_kernel")
                     self.assertEqual(variant["grid"], f"(M * 10 * {width // block_n}, 1, 1)")
+                if "lut16" in label and not label.endswith("_fin"):
+                    ptx = (self.out / variant["ptx"]).read_text()
+                    self.assertIn("prmt.b32", ptx)
+                    self.assertNotIn("mma.sync", ptx)
                 self.assertEqual(variant["cubin"], f"{name}.{label}.cubin")
 
     def test_reference_steps_have_kernels(self):
