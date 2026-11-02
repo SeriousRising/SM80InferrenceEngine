@@ -111,7 +111,8 @@ compare `transfer_ms` in `sm80-generate` output before/after; whatever remains
 is two event synchronizations, not bytes.
 
 Peer copy: `sm80-generate` now probes `cuDeviceCanAccessPeer` in both
-directions at startup, enables peer access where allowed, prints
+directions at startup (probe only; enabling waits for the unit that adds the
+device-to-device path, since mappings tax every later alloc), prints
 `pp peer access: device0->device1=... device1->device0=...` and records
 `pp_peer_access` in the output JSON. The transfer itself still uses pinned
 host staging — the executor stages rank inputs from host buffers, so a real
@@ -132,7 +133,7 @@ the payload — only across steps (speculative overlap is Unit JJ's drafter).
   identical to before; no numerics change. Mock step tests cover the path;
   re-run one capture gate on GPU (below) before trusting it.
 - PP payload is moved, not cloned, between ranks (`generate.rs`).
-- Peer probe + enable + reporting (above); fallback is the unchanged host path.
+- Peer probe + reporting (above); fallback is the unchanged host path.
 - No kernel, MoE, drafter or graph changes; capture gates must pass as before.
 
 ## GPU commands (approved window, from `runtime/` on VM131)

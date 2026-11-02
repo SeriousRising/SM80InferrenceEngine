@@ -2718,6 +2718,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
             }
+            self.set_timing_section(perf::TimingSection::Hc);
             self.launch(
                 "hc_combine",
                 tokens,

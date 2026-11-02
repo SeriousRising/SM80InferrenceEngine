@@ -4770,6 +4770,13 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
         );
     }
     assert!(!families.contains(&"other"), "{families:?}");
+    assert!(
+        kernels
+            .iter()
+            .filter(|kernel| kernel.name == "hc_combine")
+            .all(|kernel| kernel.family == "hc"),
+        "every hc_combine belongs to hc"
+    );
     let moe = kernels
         .iter()
         .find(|kernel| kernel.name == "nvfp4_gate_up")

@@ -141,20 +141,6 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         })
     }
 
-    /// Enables peer access in both directions when the probe allows it, so a
-    /// later device-to-device staging bypass needs no new setup step. Returns
-    /// the probe; a `false` direction is left disabled (fallback unchanged).
-    pub fn enable_peer_access(&self) -> Result<PeerAccess, ExecutorError> {
-        let access = self.peer_access()?;
-        if access.rank0_to_rank1 {
-            self.rank0.context.enable_peer_access(self.rank1.context)?;
-        }
-        if access.rank1_to_rank0 {
-            self.rank1.context.enable_peer_access(self.rank0.context)?;
-        }
-        Ok(access)
-    }
-
     pub fn committed_positions(&self) -> Result<(i64, i64), ExecutorError> {
         Ok((
             self.rank0.committed_position(self.request0)?,

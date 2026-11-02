@@ -269,6 +269,15 @@ pub(super) fn run_perf_with_executor(
     mut timing: PhaseTiming,
 ) -> Result<PerfReport, ExecutorError> {
     let layers = executor.layers().to_vec();
+    if let Some(qsa) = &executor.qsa {
+        let needed = (warmup_steps + benchmark_steps) * tokens;
+        if needed >= qsa.max_context {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "--perf-step needs {needed} positions ((warmup + bench) x tokens); \
+                 raise --max-context above {needed} or lower --bench"
+            )));
+        }
+    }
     let request = executor.acquire()?;
     executor.initialize_fresh(request)?;
     let decode = DecodeRequest {

@@ -403,7 +403,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut generator = TwoRankGenerator::new(rank0, rank1)?;
     // PP peer probe (docs/perf-step.md): the payload still uses pinned host
     // staging; the probe records whether a peer bypass could work here.
-    let peer_access = match generator.enable_peer_access() {
+    let peer_access = match generator.peer_access() {
         Ok(access) => {
             eprintln!(
                 "pp peer access: device{}->device{}={} device{}->device{}={} (payload transfer stays pinned-host-staging)",
