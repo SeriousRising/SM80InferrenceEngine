@@ -130,6 +130,226 @@ pub fn run_capture_comparison_with_bench(
     )
 }
 
+pub struct GraphParityReport {
+    pub steps_compared: usize,
+    /// Steps the graph executor ran as one `cuGraphLaunch`.
+    pub replay_steps: usize,
+    /// First bit difference between eager and graph outputs, when any.
+    pub first_difference: Option<String>,
+}
+
+/// `--compare-eager`: the same capture step on two identically initialized executors,
+/// one eager and one with CUDA graphs, stepped and committed in lockstep. Every step's
+/// outputs must match bit-for-bit, and the run only proves replay when at least two
+/// steps actually replayed (the first step of a bucket executes eagerly and captures).
+pub fn run_capture_graph_parity(
+    ctx: &Context,
+    package_path: impl AsRef<Path>,
+    kernels_dir: impl AsRef<Path>,
+    capture_dir: impl AsRef<Path>,
+    step: &str,
+    options: &ExecutorOptions,
+) -> Result<GraphParityReport, ExecutorError> {
+    let package_path = package_path.as_ref();
+    let package_bytes = std::fs::read(package_path).map_err(|source| ExecutorError::Io {
+        path: package_path.to_owned(),
+        source,
+    })?;
+    let (options, _) = super::open_host_tensors(&package_bytes, options)?;
+    let mut eager_options = options.clone();
+    eager_options.cuda_graph = false;
+    let mut graph_options = options.clone();
+    graph_options.cuda_graph = true;
+    let (eager, _) = Layer0Executor::load_with_options(
+        ctx,
+        ExecutionPackage::parse(&package_bytes)?,
+        &kernels_dir,
+        &eager_options,
+    )?;
+    let (graph, _) = Layer0Executor::load_with_options(
+        ctx,
+        ExecutionPackage::parse(&package_bytes)?,
+        &kernels_dir,
+        &graph_options,
+    )?;
+    graph_parity_with_executors(eager, graph, capture_dir.as_ref(), step)
+}
+
+#[cfg(test)]
+pub(super) fn run_capture_graph_parity_without_reference(
+    ctx: &Context,
+    package_bytes: &[u8],
+    kernels_dir: impl AsRef<Path>,
+    capture_dir: impl AsRef<Path>,
+    step: &str,
+    options: &ExecutorOptions,
+) -> Result<GraphParityReport, ExecutorError> {
+    let mut eager_options = options.clone();
+    eager_options.cuda_graph = false;
+    let mut graph_options = options.clone();
+    graph_options.cuda_graph = true;
+    let (eager, _) = Layer0Executor::load_timed_impl(
+        ctx,
+        ExecutionPackage::parse(package_bytes)?,
+        kernels_dir.as_ref(),
+        false,
+        &eager_options,
+    )?;
+    let (graph, _) = Layer0Executor::load_timed_impl(
+        ctx,
+        ExecutionPackage::parse(package_bytes)?,
+        kernels_dir.as_ref(),
+        false,
+        &graph_options,
+    )?;
+    graph_parity_with_executors(eager, graph, capture_dir.as_ref(), step)
+}
+
+fn graph_parity_with_executors(
+    mut eager: Layer0Executor<'_>,
+    mut graph: Layer0Executor<'_>,
+    capture_dir: &Path,
+    step: &str,
+) -> Result<GraphParityReport, ExecutorError> {
+    let eager_decodes = prepare_decodes(&mut eager, capture_dir, step)?;
+    let graph_decodes = prepare_decodes(&mut graph, capture_dir, step)?;
+    let mut report = GraphParityReport {
+        steps_compared: 0,
+        replay_steps: 0,
+        first_difference: None,
+    };
+    for _ in 0..8 {
+        let eager_output = eager.step(&eager_decodes)?;
+        let (graph_output, timing) = graph.step_timed(&graph_decodes)?;
+        report.steps_compared += 1;
+        if timing.graph.replay {
+            report.replay_steps += 1;
+        }
+        if let Some(found) = super::outputs_first_bit_difference(&eager_output, &graph_output) {
+            report.first_difference = Some(found);
+            return Ok(report);
+        }
+        for (eager_decode, graph_decode) in eager_decodes.iter().zip(&graph_decodes) {
+            let tokens = eager_decode.tokens_bf16.len() / (HC_STREAMS * HIDDEN_SIZE);
+            eager.commit(eager_decode.request, tokens - 1)?;
+            graph.commit(graph_decode.request, tokens - 1)?;
+        }
+        if report.replay_steps >= 2 {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+/// Capture-step setup shared with `run_with_executor`'s first half: acquires and
+/// initializes one executor request per captured request and returns its decodes.
+fn prepare_decodes(
+    executor: &mut Layer0Executor<'_>,
+    capture_dir: &Path,
+    step: &str,
+) -> Result<Vec<DecodeRequest>, ExecutorError> {
+    if step.is_empty() || step.contains(['/', '\\', '\0']) || step == "." || step == ".." {
+        return Err(ExecutorError::Npz("invalid capture step name".to_owned()));
+    }
+    let capture = NpzFile::read(capture_dir.join(format!("{step}.npz")))?;
+    let layers = executor.layers().to_vec();
+    let kinds: Vec<bool> = executor.layer_kinds().collect();
+    if kinds[0] {
+        return Err(ExecutorError::Npz(
+            "capture mode needs a GDN layer first; its metadata describes the requests".to_owned(),
+        ));
+    }
+    let prefixes: Vec<String> = layers.iter().map(|&layer| layer_prefix(layer)).collect();
+    let mut per_layer: Vec<Vec<CaptureRequest>> = Vec::with_capacity(layers.len());
+    for (prefix, &qsa) in prefixes.iter().zip(&kinds) {
+        per_layer.push(if qsa {
+            read_qsa_requests(&capture, prefix, &per_layer[0])?
+        } else {
+            read_requests(&capture, prefix)?
+        });
+    }
+    let histories = prefixes
+        .iter()
+        .zip(&kinds)
+        .zip(&per_layer)
+        .map(|((prefix, &qsa), requests)| {
+            if !qsa {
+                return Ok(None);
+            }
+            if requests.len() != 1 {
+                return Err(ExecutorError::Npz(
+                    "QSA history rebuild supports single-request captures".to_owned(),
+                ));
+            }
+            read_qsa_history(capture_dir, step, prefix, requests[0].state.position).map(Some)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let requests = &per_layer[0];
+    let ple = match executor.ple_host() {
+        Some((layer, _)) => Some(read_ple(&capture, &layer_prefix(layer), requests)?),
+        None => None,
+    };
+    let mut decodes = Vec::with_capacity(requests.len());
+    for (index, request) in requests.iter().enumerate() {
+        let handle = executor.acquire()?;
+        executor.initialize(
+            handle,
+            &InitialState {
+                layers: per_layer
+                    .iter()
+                    .zip(&histories)
+                    .map(|(layer, history)| LayerState {
+                        conv_history_bf16: layer[index]
+                            .state
+                            .conv_history
+                            .iter()
+                            .copied()
+                            .map(f32_to_bf16)
+                            .collect(),
+                        recurrent_f32: layer[index].state.recurrent.clone(),
+                        qsa: history.clone(),
+                    })
+                    .collect(),
+                position: request.state.position,
+                ngram_context: ple
+                    .as_ref()
+                    .map_or_else(Vec::new, |ple| ple.contexts[index].clone()),
+                ple_conv_bf16: ple.as_ref().map_or_else(Vec::new, |ple| {
+                    ple.histories[index]
+                        .iter()
+                        .copied()
+                        .map(f32_to_bf16)
+                        .collect()
+                }),
+            },
+        )?;
+        decodes.push(DecodeRequest {
+            request: handle,
+            tokens_bf16: request
+                .input
+                .streams
+                .iter()
+                .copied()
+                .map(f32_to_bf16)
+                .collect(),
+            token_ids: ple
+                .as_ref()
+                .map_or_else(Vec::new, |ple| ple.token_ids[index].clone()),
+            entry_pending: match (
+                &request.state.pending_block,
+                &request.state.pending_injection,
+            ) {
+                (Some(block), Some(injection)) => Some(PendingInput {
+                    block_bf16: block.iter().copied().map(f32_to_bf16).collect(),
+                    injection_bf16: injection.iter().copied().map(f32_to_bf16).collect(),
+                }),
+                _ => None,
+            },
+        });
+    }
+    Ok(decodes)
+}
+
 #[cfg(test)]
 pub(super) fn run_capture_without_reference(
     ctx: &Context,

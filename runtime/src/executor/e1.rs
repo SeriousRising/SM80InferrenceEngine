@@ -45,6 +45,10 @@ pub struct BenchmarkReport {
     pub host_split: Vec<(&'static str, TimingSummary)>,
     pub gpu: TimingSummary,
     pub kernels: Vec<KernelBenchmark>,
+    /// CUDA graphs: total instantiate time across bench steps that captured a bucket.
+    pub graph_instantiate_seconds: Option<f64>,
+    /// Bench steps that ran as one `cuGraphLaunch`.
+    pub graph_replay_steps: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -323,12 +327,19 @@ pub(super) fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
             gpu: summarize(values),
         })
         .collect();
+    let graph_instantiate_seconds = steps
+        .iter()
+        .filter_map(|step| step.graph.instantiate_seconds)
+        .reduce(|total, seconds| total + seconds);
+    let graph_replay_steps = steps.iter().filter(|step| step.graph.replay).count();
     BenchmarkReport {
         steps,
         host_enqueue,
         host_split,
         gpu,
         kernels,
+        graph_instantiate_seconds,
+        graph_replay_steps,
     }
 }
 
