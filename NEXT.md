@@ -31,6 +31,7 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | W | 6 | PP rank 0 natively: layers 0-23 (18 GDN + 6 QSA), embedding, memory budget, boundary-mode capture for 0-23, isolated + chained gates | 0-23 capture passes per layer | started 2026-11-01 (Opus 5.5) |
 | X | 6 | Faster NVFP4 MoE kernels (58 % of the 4-layer step: gate_up 2.38 + down 1.26 ms) + MoE tuning table | lower MoE GPU time, capture still PASS | started 2026-11-02 (Kimi K3.1 Pro) |
 | Y | 6 | CUDA graph capture/replay of the range step per shape bucket (`--cuda-graph`), eager path default and bit-identical | replay bit-identical to eager; lower step time | started 2026-11-02 (Muse Wonder Full) |
+| Z | 6 | Opus review 1 fixes: chained envelopes inflated by upstream router ties (teacher-force vLLM sets on ties, re-measure layers 1-3), BF16-rounded reference routing, stricter tie rule, E1 weight alignment, no silent capture fallbacks, ulp min | tighter layer 1-3 envelopes; capture still PASS on SM80 | started 2026-11-02 (Kimi K3.1 Pro) |
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native layer 0 runs on SM80 and matches references on outputs (state gates pending K) |
 
 Rules: one change per unit, verify before the next; every delegate branch gets an independent Opus 5.5 review before merge (Cody, 2026-11-02); delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
