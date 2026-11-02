@@ -217,6 +217,17 @@ extern "C" __global__ void marlin_nvfp4_process_global_scales(
   output[expert] = input[expert * input_stride] * exp2f(119.0f) / scale_factor;
 }
 
+// One CTA. Output contract (Unit RR parallel version): for every element
+// the Marlin GEMMs read -- sorted_token_ids[0, total), expert_ids[0,
+// total / 8) and *total_tokens_post_pad, with total = offsets[experts] --
+// the values are bit-identical to the original serial kernel: experts in
+// ascending order, pairs stable within each expert, per-expert block
+// padding filled with the sentinel `pairs`. Elements at or past `total`
+// (sorted) and `total / 8` (expert) are no longer written: the GEMM bounds
+// every block by num_tokens_past_padded (marlin_template.h: `parallel =
+// num_tokens_past_padded / moe_block_size`), so the old full-buffer fill
+// was pure serial work on thread 0. The caller still guarantees
+// total <= max_num_tokens_padded and total / 8 <= max_num_m_blocks.
 extern "C" __global__ void marlin_moe_align8(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -226,39 +237,69 @@ extern "C" __global__ void marlin_moe_align8(
   constexpr int experts = 512;
   constexpr int topk = 10;
   constexpr int block_size = 8;
-  __shared__ int counts[experts];
+  __shared__ int scan[experts];
+  __shared__ int scratch[experts];
   __shared__ int offsets[experts + 1];
-  __shared__ int cursors[experts];
   const int pairs = tokens * topk;
-  for (int expert = threadIdx.x; expert < experts; expert += blockDim.x)
-    counts[expert] = 0;
+  const int tid = threadIdx.x;
+  const int nthreads = blockDim.x;
+  (void)max_num_tokens_padded;
+  (void)max_num_m_blocks;
+
+  for (int expert = tid; expert < experts; expert += nthreads) scan[expert] = 0;
   __syncthreads();
-  for (int pair = threadIdx.x; pair < pairs; pair += blockDim.x) {
+  for (int pair = tid; pair < pairs; pair += nthreads) {
     const int expert = topk_ids[pair];
-    if (expert >= 0 && expert < experts) atomicAdd(&counts[expert], 1);
+    if (expert >= 0 && expert < experts) atomicAdd(&scan[expert], 1);
   }
   __syncthreads();
 
-  if (threadIdx.x == 0) {
-    offsets[0] = 0;
-    for (int expert = 0; expert < experts; ++expert) {
-      offsets[expert + 1] = offsets[expert] +
-          ((counts[expert] + block_size - 1) / block_size) * block_size;
-      cursors[expert] = offsets[expert];
-    }
-    for (int index = 0; index < max_num_tokens_padded; ++index)
-      sorted_token_ids[index] = pairs;
-    for (int index = 0; index < max_num_m_blocks; ++index) expert_ids[index] = -1;
-    for (int expert = 0; expert < experts; ++expert) {
-      for (int index = offsets[expert]; index < offsets[expert + 1];
-           index += block_size)
-        expert_ids[index / block_size] = expert;
-    }
-    for (int pair = 0; pair < pairs; ++pair) {
-      const int expert = topk_ids[pair];
-      if (expert >= 0 && expert < experts)
-        sorted_token_ids[cursors[expert]++] = pair;
-    }
-    *total_tokens_post_pad = offsets[experts];
+  // Block-wide inclusive prefix sum of the per-expert block-padded counts
+  // (Hillis-Steele, double-buffered through `scratch`).
+  for (int expert = tid; expert < experts; expert += nthreads)
+    scan[expert] =
+        ((scan[expert] + block_size - 1) / block_size) * block_size;
+  __syncthreads();
+  for (int stride = 1; stride < experts; stride <<= 1) {
+    for (int expert = tid; expert < experts; expert += nthreads)
+      scratch[expert] =
+          scan[expert] + (expert >= stride ? scan[expert - stride] : 0);
+    __syncthreads();
+    for (int expert = tid; expert < experts; expert += nthreads)
+      scan[expert] = scratch[expert];
+    __syncthreads();
+  }
+  for (int expert = tid; expert < experts; expert += nthreads)
+    offsets[expert] = expert == 0 ? 0 : scan[expert - 1];
+  if (tid == 0) {
+    offsets[experts] = scan[experts - 1];
+    *total_tokens_post_pad = scan[experts - 1];
+  }
+  __syncthreads();
+  const int total = offsets[experts];
+
+  for (int index = tid; index < total; index += nthreads)
+    sorted_token_ids[index] = pairs;
+  for (int expert = tid; expert < experts; expert += nthreads) {
+    for (int index = offsets[expert]; index < offsets[expert + 1];
+         index += block_size)
+      expert_ids[index / block_size] = expert;
+  }
+  // The scatter overwrites sentinel slots, so every fill above must be
+  // visible to the whole block before any scatter store lands.
+  __syncthreads();
+
+  // Stable cooperative scatter: a pair's slot is its expert's offset plus
+  // the number of earlier pairs routed to the same expert. That is the
+  // serial kernel's cursor order, without atomics (whose order would be
+  // nondeterministic). pairs <= 800 in the executor, so the O(pairs^2 /
+  // nthreads) rank count is a few thousand cached loads per thread.
+  for (int pair = tid; pair < pairs; pair += nthreads) {
+    const int expert = topk_ids[pair];
+    if (expert < 0 || expert >= experts) continue;
+    int rank = 0;
+    for (int earlier = 0; earlier < pair; ++earlier)
+      rank += topk_ids[earlier] == expert ? 1 : 0;
+    sorted_token_ids[offsets[expert] + rank] = pair;
   }
 }
