@@ -632,6 +632,7 @@ pub struct Layer0Executor<'ctx> {
     /// execs are destroyed (after the stream's drop-time sync) before any buffer frees.
     graphs: HashMap<GraphKey, GraphExec<'ctx>>,
     graph_nodes: HashMap<GraphKey, usize>,
+    eager_only: HashSet<GraphKey>,
     cuda_graph: bool,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
@@ -934,6 +935,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 stream,
                 graphs: HashMap::new(),
                 graph_nodes: HashMap::new(),
+                eager_only: HashSet::new(),
                 cuda_graph: options.cuda_graph,
                 qkvz_bf16: options
                     .qkvz_bf16
@@ -1407,7 +1409,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
             return Ok(());
         }
-        if self.graphs.len() >= MAX_GRAPH_BUCKETS {
+        // Past the top-k budget the scores grid changes every 4 positions, so capturing would churn buckets.
+        if key.qsa_scores_tokens != 0
+            || self.graphs.len() >= MAX_GRAPH_BUCKETS
+            || self.eager_only.contains(&key)
+        {
             return self.launch_step(tokens, batch.len() as u32);
         }
         self.launch_step(tokens, batch.len() as u32)?;
@@ -1426,12 +1432,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                 enqueued.and(graph)
             });
         self.record_kernel_timing.set(timing_was_on);
-        let graph = captured?;
-        let nodes = graph.node_count().unwrap_or(0);
         let started = Instant::now();
-        let exec = graph.instantiate()?;
+        // The eager step already ran and changed device state, so a capture failure must not fail
+        // (and invite a retry of) this step: the bucket just stays eager.
+        let (exec, nodes) = match captured.and_then(|graph| {
+            let nodes = graph.node_count().unwrap_or(0);
+            Ok((graph.instantiate()?, nodes))
+        }) {
+            Ok(built) => built,
+            Err(error) => {
+                eprintln!(
+                    "layer0-run: CUDA graph capture failed for {key:?}, running it eagerly: {error}"
+                );
+                self.eager_only.insert(key);
+                return Ok(());
+            }
+        };
         let instantiate_seconds = started.elapsed().as_secs_f64();
-        drop(graph);
         self.graphs.insert(key, exec);
         self.graph_nodes.insert(key, nodes);
         *self.last_graph.borrow_mut() = GraphStepInfo {

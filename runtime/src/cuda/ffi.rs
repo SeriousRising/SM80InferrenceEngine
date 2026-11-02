@@ -230,7 +230,7 @@ impl Driver {
             launch_kernel: LaunchKernel = "cuLaunchKernel" / "cuLaunchKernel",
             get_error_name: GetErrorName = "cuGetErrorName" / "cuGetErrorName",
             get_error_string: GetErrorString = "cuGetErrorString" / "cuGetErrorString",
-            stream_begin_capture: StreamBeginCapture = "cuStreamBeginCapture" / "cuStreamBeginCapture_v2",
+            stream_begin_capture: StreamBeginCapture = "cuStreamBeginCapture_v2" / "cuStreamBeginCapture_v2",
             stream_end_capture: StreamEndCapture = "cuStreamEndCapture" / "cuStreamEndCapture",
             stream_is_capturing: StreamIsCapturing = "cuStreamIsCapturing" / "cuStreamIsCapturing",
             graph_instantiate: GraphInstantiate = "cuGraphInstantiateWithFlags" / "cuGraphInstantiateWithFlags",
@@ -239,9 +239,9 @@ impl Driver {
             graph_destroy: GraphDestroy = "cuGraphDestroy" / "cuGraphDestroy",
             graph_get_nodes: GraphGetNodes = "cuGraphGetNodes" / "cuGraphGetNodes",
             graph_node_get_type: GraphNodeGetType = "cuGraphNodeGetType" / "cuGraphNodeGetType",
-            graph_kernel_node_get_params: GraphKernelNodeGetParams = "cuGraphKernelNodeGetParams" / "cuGraphKernelNodeGetParams_v2",
-            graph_exec_kernel_node_set_params: GraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams" / "cuGraphExecKernelNodeSetParams_v2",
-            graph_exec_update: GraphExecUpdate = "cuGraphExecUpdate" / "cuGraphExecUpdate_v2",
+            graph_kernel_node_get_params: GraphKernelNodeGetParams = "cuGraphKernelNodeGetParams_v2" / "cuGraphKernelNodeGetParams_v2",
+            graph_exec_kernel_node_set_params: GraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams_v2" / "cuGraphExecKernelNodeSetParams_v2",
+            graph_exec_update: GraphExecUpdate = "cuGraphExecUpdate_v2" / "cuGraphExecUpdate_v2",
         };
         Ok(Rc::new(Self { api }))
     }
@@ -622,7 +622,7 @@ impl Driver {
         )?;
         let mut nodes = vec![ptr::null_mut(); count];
         if count > 0 {
-            let mut written = 0;
+            let mut written = count;
             // SAFETY: nodes has room for the count just queried from this unchanging graph.
             self.check(
                 unsafe { (self.api.graph_get_nodes)(graph, nodes.as_mut_ptr(), &mut written) },
@@ -1404,10 +1404,17 @@ pub(crate) mod mock {
                     .get(&(graph as usize))
                     .map_or(0, Vec::len)
             });
-            // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *count = total };
+            // Like the driver: with an array, *count is its capacity on input and the number written on output.
+            // SAFETY: mock receives the same valid in/out pointer as the real driver.
+            let filled = if nodes.is_null() {
+                total
+            } else {
+                total.min(unsafe { *count })
+            };
+            // SAFETY: as above.
+            unsafe { *count = filled };
             if !nodes.is_null() {
-                for index in 0..total {
+                for index in 0..filled {
                     let node = handle();
                     STATE.with(|state| {
                         let mut state = state.borrow_mut();
