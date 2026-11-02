@@ -10,6 +10,7 @@ use sm80_runtime::executor::capture::{
 use sm80_runtime::executor::e1::{
     BenchmarkReport, PhaseTiming, TimingSummary, run_e1_comparison_with_bench,
 };
+use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
     ExecutorOptions, GemmBackend, Layer0Executor, MOE_TUNE_M, MoeTuningRouting, StepTiming,
     W8A16_TUNE_M, compare::verdict, open_host_tensors,
@@ -23,6 +24,11 @@ enum Mode {
     Capture {
         directory: PathBuf,
         step: String,
+    },
+    /// `envelope` None: `--replay none`, statistics only (every gate fails).
+    Replay {
+        directory: PathBuf,
+        envelope: Option<PathBuf>,
     },
     Tune {
         output: PathBuf,
@@ -52,6 +58,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut expected = None;
     let mut capture = None;
     let mut step = None;
+    let mut replay = None;
     let mut device = 0;
     let mut bench = 0;
     let mut timing_json = None;
@@ -65,7 +72,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch (default off; cannot combine with --kernel-timing).\n  --compare-eager (capture mode) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\nRANGE: [--layers 0..4|0..=3|0-3|N] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -95,6 +102,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--expected" => expected = Some(PathBuf::from(value)),
             "--capture" => capture = Some(PathBuf::from(value)),
             "--step" => step = Some(value),
+            "--replay" => replay = Some((value != "none").then(|| PathBuf::from(value))),
             "--device" => {
                 device = value
                     .parse()
@@ -113,7 +121,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--tune" => tune = Some(PathBuf::from(value)),
             "--tune-moe" => tune_moe = Some(PathBuf::from(value)),
             "--layers" => options.layers = Some(parse_layers(&value)?),
-            "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
+            "--ple-dir" | "--checkpoint-dir" => options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
             "--max-context" => {
                 options.max_context = Some(
@@ -136,21 +144,27 @@ fn arguments() -> Result<Option<Arguments>, String> {
                 .to_owned(),
         );
     }
-    if compare_eager && capture.is_none() {
-        return Err("--compare-eager needs capture mode (--capture with --step)".to_owned());
+    if compare_eager && (capture.is_none() || step.is_none()) {
+        return Err("--compare-eager needs capture-step mode (--capture with --step)".to_owned());
     }
-    let mode = match (input, expected, capture, step, tune, tune_moe) {
-        (Some(input), Some(expected), None, None, None, None) => Mode::E1 { input, expected },
-        (None, None, Some(directory), Some(step), None, None) => Mode::Capture { directory, step },
-        (None, None, None, None, Some(output), None) => Mode::Tune { output },
-        (None, None, Some(directory), step, None, Some(output)) => Mode::TuneMoe {
+    let mode = match (input, expected, capture, step, replay, tune, tune_moe) {
+        (Some(input), Some(expected), None, None, None, None, None) => Mode::E1 { input, expected },
+        (None, None, Some(directory), Some(step), None, None, None) => {
+            Mode::Capture { directory, step }
+        }
+        (None, None, Some(directory), None, Some(envelope), None, None) => Mode::Replay {
+            directory,
+            envelope,
+        },
+        (None, None, None, None, None, Some(output), None) => Mode::Tune { output },
+        (None, None, Some(directory), step, None, None, Some(output)) => Mode::TuneMoe {
             output,
             directory,
             step: step.unwrap_or_else(|| "decode_000003".to_owned()),
         },
         _ => {
             return Err(
-                "use --input with --expected, --capture with --step, --tune, or --tune-moe with --capture"
+                "use exactly one of --input with --expected, --capture with --step or --replay, --tune, or --tune-moe with --capture"
                     .to_owned(),
             );
         }
@@ -232,7 +246,9 @@ fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Val
         "package_read_ms": milliseconds(timing.package_read_seconds),
         "host_table_ms": milliseconds(timing.host_table_seconds),
         "package_validation_ms": milliseconds(timing.load.package_validation_seconds),
+        "weight_upload_ms": milliseconds(timing.load.weight_upload_seconds),
         "pinned_staging_fill_ms": milliseconds(timing.load.pinned_staging_seconds),
+        "device_range_hash_ms": milliseconds(timing.load.device_range_hash_seconds),
         "h2d_upload_fence_ms": milliseconds(timing.load.h2d_upload_seconds),
         "kernel_load_ms": milliseconds(timing.load.kernel_load_seconds),
         "step": step_json(&timing.step),
@@ -259,7 +275,9 @@ fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
         ("package_read", timing.package_read_seconds),
         ("host_table", timing.host_table_seconds),
         ("package_validation", timing.load.package_validation_seconds),
+        ("weight_upload", timing.load.weight_upload_seconds),
         ("pinned_staging_fill", timing.load.pinned_staging_seconds),
+        ("device_range_hash", timing.load.device_range_hash_seconds),
         ("h2d_upload_fence", timing.load.h2d_upload_seconds),
         ("kernel_load", timing.load.kernel_load_seconds),
     ] {
@@ -445,12 +463,40 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             finish(report.passed, &[]);
         }
+        Mode::Replay {
+            directory,
+            envelope,
+        } => {
+            let envelope = envelope
+                .map(|path| ReplayEnvelope::read(&path))
+                .transpose()?;
+            let report = run_capture_replay(
+                &context,
+                arguments.package,
+                arguments.kernels,
+                &directory,
+                &ReplayOptions {
+                    envelope: envelope.as_ref(),
+                    benchmark_steps: arguments.bench,
+                },
+                &arguments.options,
+            )?;
+            print_timing(&report.timing, report.benchmark.as_ref());
+            if let Some(path) = arguments.timing_json {
+                let mut value = timing_json(&report.timing, report.benchmark.as_ref());
+                value["replay"] = json!(directory);
+                let mut bytes = serde_json::to_vec_pretty(&value)?;
+                bytes.push(b'\n');
+                std::fs::write(path, bytes)?;
+            }
+            finish(report.passed, &[]);
+        }
         Mode::Tune { output } => {
-            let bytes = std::fs::read(&arguments.package)?;
-            let (options, _) = open_host_tensors(&bytes, &arguments.options)?;
+            let mapped = sm80_runtime::host_tensors::MappedFile::open(&arguments.package)?;
+            let (options, _) = open_host_tensors(mapped.bytes(), &arguments.options)?;
             let (executor, _) = Layer0Executor::load_with_options(
                 &context,
-                ExecutionPackage::parse(&bytes)?,
+                ExecutionPackage::parse(mapped.bytes())?,
                 &arguments.kernels,
                 &options,
             )?;

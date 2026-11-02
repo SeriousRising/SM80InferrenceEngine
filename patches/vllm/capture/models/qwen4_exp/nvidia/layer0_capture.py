@@ -3,7 +3,14 @@
 """Opt-in decoder-layer tensor capture for numerical reference comparisons.
 
 Layer 0 keeps its original unprefixed array names; layer N>0 arrays are named
-``layerNN_<name>``. One .npz per step holds every captured layer."""
+``layerNN_<name>``. One .npz per step holds every captured layer.
+
+``SM80_CAPTURE_LAYERS`` selects layers: a bare count ``N`` keeps its original meaning
+(layers 0..N-1); otherwise a comma list of layers and inclusive ranges such as
+``0-23`` or ``0-3,7,20-23``. ``SM80_CAPTURE_FULL_LAYERS`` (list form only, so ``3`` is
+layer 3; default: every captured layer) names the layers that also record GDN/PLE/QSA state and internals; the
+other captured layers are light and record only their boundary arrays (inputs, outputs,
+router, token-mixer output). Layer 0 is always captured in full: it anchors each step."""
 
 from contextlib import contextmanager
 import json
@@ -16,10 +23,29 @@ import numpy as np
 
 _CAPTURE_DIR = os.environ.get("SM80_CAPTURE_DIR")
 _CAPTURE_STEPS = int(os.environ.get("SM80_CAPTURE_STEPS", "8"))
-_CAPTURE_LAYERS = int(os.environ.get("SM80_CAPTURE_LAYERS", "1"))
-# Rank-1 capture (docs/rank1.md): in the PP-rank-1 worker the first local layer
-# is 24, so the record starts there; the ARM file is shared container-wide.
+def parse_layers(text, count=True):
+    """Layer indices of a list of layers and ranges; with `count`, a bare number N means
+    layers 0..N-1 (SM80_CAPTURE_LAYERS's original form)."""
+    text = text.strip()
+    if count and text.isdigit():
+        return set(range(int(text)))
+    layers = set()
+    for part in text.split(","):
+        first, dash, last = part.strip().partition("-")
+        first, last = int(first), int(last) if dash else int(first)
+        if first < 0 or last < first:
+            raise ValueError(f"invalid layer range {part!r}")
+        layers.update(range(first, last + 1))
+    return layers
+
+
 _FIRST_LAYER = int(os.environ.get("SM80_CAPTURE_FIRST_LAYER", "0"))
+_CAPTURE_LAYERS = parse_layers(os.environ.get("SM80_CAPTURE_LAYERS", "1")) | {_FIRST_LAYER}
+_FULL_LAYERS = (
+    parse_layers(os.environ["SM80_CAPTURE_FULL_LAYERS"], count=False) & _CAPTURE_LAYERS
+    if os.environ.get("SM80_CAPTURE_FULL_LAYERS")
+    else set(_CAPTURE_LAYERS)
+) | {_FIRST_LAYER}
 _CAPTURE_FINAL = os.environ.get("SM80_CAPTURE_FINAL", "0") == "1"
 _LOGITS_TOPK = int(os.environ.get("SM80_CAPTURE_LOGITS_TOPK", "32"))
 _ARMED = False
@@ -31,6 +57,8 @@ _PROMPT_LEN = None
 
 _ARRAY_MEANINGS = {
     "input_streams": "Layer input before pending HC combine; [token, HC, hidden].",
+    "input_ids": "Token IDs of the step in flattened order (PP rank 0 embeds these); [token].",
+    "rank_output": "PP rank output: the last layer's streams after its pending HC combine, as sent to the next rank; [token, HC, hidden].",
     "input_positions": "vLLM position for each flattened input token; [token].",
     "input_pending_block": "Delayed HC block at layer entry, or empty when None; [token, hidden].",
     "input_pending_injection": "Delayed HC injection at layer entry, or empty when None; [token, HC].",
@@ -118,7 +146,14 @@ def capture_active():
 
 
 def _put(record, name, value):
-    record["arrays"][record["prefix"] + name] = value
+    # prefix None: the current layer is not captured.
+    if record["prefix"] is not None:
+        record["arrays"][record["prefix"] + name] = value
+
+
+def _full(record):
+    """Whether the current layer records state and internals (not light, not skipped)."""
+    return record["prefix"] is not None and not record["light"]
 
 
 def _streams(layer_config, tensor):
@@ -200,7 +235,13 @@ def _step_kind(metadata, record):
 
 
 def capture_layer_start(
-    layer, hidden_states, prev_block_output, prev_injection, positions, query_start_loc
+    layer,
+    hidden_states,
+    prev_block_output,
+    prev_injection,
+    positions,
+    query_start_loc,
+    input_ids=None,
 ):
     global _CURRENT, _ARMED, _PREFILL_COUNT, _DECODE_COUNT, _DECODE_STARTED
     global _PROMPT_LEN
@@ -208,10 +249,14 @@ def capture_layer_start(
         return
     if layer.layer_idx != _FIRST_LAYER:
         record = _CURRENT
-        if record is None or not (_FIRST_LAYER < layer.layer_idx <= record["last_layer"]):
+        if record is None:
+            return
+        record["state_groups"] = []
+        if layer.layer_idx not in _CAPTURE_LAYERS:
+            record["prefix"] = None
             return
         record["prefix"] = f"layer{layer.layer_idx:02d}_"
-        record["state_groups"] = []
+        record["light"] = layer.layer_idx not in _FULL_LAYERS
         record["layers"][layer.layer_idx] = layer.layer_type
         _put(record, "input_streams", _streams(layer.config, hidden_states))
         _put(record, "input_positions", _integer(positions))
@@ -249,18 +294,21 @@ def capture_layer_start(
         "query_start_loc": query_start,
         "num_tokens_per_request": np.diff(query_start),
     }
-    last_layer = min(_FIRST_LAYER + _CAPTURE_LAYERS, layer.config.num_hidden_layers) - 1
+    last_layer = max(_CAPTURE_LAYERS)
     if _CAPTURE_FINAL and last_layer != layer.config.num_hidden_layers - 1:
         raise RuntimeError(
             "SM80_CAPTURE_FINAL=1 defers the record write to the final mixer, "
             f"but this record ends at layer {last_layer}, not the last model layer "
             f"{layer.config.num_hidden_layers - 1}; it would never be written"
         )
+    if input_ids is not None:
+        arrays["input_ids"] = _integer(input_ids.reshape(-1))
     _CURRENT = {
         "arrays": arrays,
         "batch": {},
         "state_groups": [],
         "prefix": prefix,
+        "light": False,
         "layers": {layer.layer_idx: layer.layer_type},
         "last_layer": last_layer,
     }
@@ -274,6 +322,8 @@ def capture_gdn_before(module):
     global _CURRENT, _PROMPT_LEN
     record = _CURRENT
     if record is None:
+        return
+    if not _full(record):
         return
     metadata = _metadata(module)
     if metadata is None:
@@ -398,7 +448,7 @@ def _ple_conv_rows(record, ple, phase):
 def capture_ple(layer, hidden_states, input_ids, query_start_loc, ngram_context):
     """Record PLE inputs, lookup, projections and short-conv state for this layer."""
     record = _CURRENT
-    if record is None:
+    if record is None or not _full(record):
         yield
         return
     ple = layer.ple
@@ -493,7 +543,7 @@ def capture_ple(layer, hidden_states, input_ids, query_start_loc, ngram_context)
 def capture_qsa(attention):
     """Record QSA q/k/v, indexer input and selection, cache writes and output."""
     record = _CURRENT
-    if record is None or not hasattr(attention, "_run_qsa"):
+    if record is None or not _full(record) or not hasattr(attention, "_run_qsa"):
         yield
         return
     original = attention._run_qsa
@@ -607,9 +657,6 @@ def capture_layer_finish(layer, hidden_states, block_output, injection):
     _put(record, "output_streams", _streams(layer.config, hidden_states))
     _put(record, "output_pending_block", _float(block_output))
     _put(record, "output_pending_injection", _float(injection))
-    if layer.layer_idx < record["last_layer"] or _CAPTURE_FINAL:
-        return
-    _write_record(record)
 
 
 def capture_final(config, multi_hidden, sample_hidden):
@@ -634,6 +681,27 @@ def capture_logits(logits):
     record["arrays"]["logits_topk_values"] = np.take_along_axis(values, ids, axis=1)
     record["arrays"]["logits_last"] = values[-1].copy()
     record["arrays"]["logits_argmax"] = np.argmax(values, axis=1).astype(np.int64)
+    _write_record(record)
+
+
+def capture_step_end(config, rank_output=None):
+    """Write the step after the rank's last layer; `rank_output` is what PP sends onward.
+
+    With SM80_CAPTURE_FINAL=1 on the last rank (rank_output is None) the write is
+    deferred to capture_logits so the final mixer outputs join the same record."""
+    global _CURRENT
+    record = _CURRENT
+    if record is None:
+        return
+    if "kind" not in record:
+        # The first captured layer never saw GDN metadata (profiling/dummy): nothing to write.
+        _CURRENT = None
+        return
+    record["prefix"] = ""
+    if rank_output is not None:
+        _put(record, "rank_output", _streams(config, rank_output))
+    if _CAPTURE_FINAL and rank_output is None:
+        return
     _write_record(record)
 
 
@@ -667,6 +735,7 @@ def _write_record(record):
             else {}
         ),
         "layers": {str(idx): layer_type for idx, layer_type in record["layers"].items()},
+        "light_layers": sorted(set(record["layers"]) - _FULL_LAYERS),
         "arrays": {
             name: {
                 "shape": list(value.shape),

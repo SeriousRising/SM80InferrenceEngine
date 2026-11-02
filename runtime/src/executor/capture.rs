@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -9,8 +9,9 @@ use crate::reference::{
 };
 
 use super::compare::{
-    ENVELOPE_SCALE, EnvelopeMode, ErrorStats, OutputComparisons, UpstreamExceptions,
-    compare_router_sets, envelope_for_mode, shared_router_weights, upstream_exceptions, verdict,
+    ENVELOPE_SCALE, Envelope, EnvelopeMode, ErrorStats, OutputComparisons, UpstreamExceptions,
+    compare_router_sets, envelope_for_mode, selection_tie, shared_router_weights,
+    upstream_exceptions, verdict,
 };
 use super::e1::{
     BenchmarkReport, PhaseTiming, benchmark_report, bf16_to_f32, expect_shape, f32_to_bf16,
@@ -25,7 +26,7 @@ use super::{
 
 /// Array-name prefix of one layer in a capture: layer 0 is unprefixed, layer L uses
 /// `layerLL_` (patches/vllm/capture/models/qwen4_exp/nvidia/layer0_capture.py, Unit R).
-fn layer_prefix(layer: u32) -> String {
+pub(super) fn layer_prefix(layer: u32) -> String {
     if layer == 0 {
         String::new()
     } else {
@@ -60,6 +61,30 @@ pub(super) struct CaptureRequest {
     /// injection `[tokens, streams]` flattened); None when the capture has none.
     /// Feeds the isolated step; `state.pending_*` keeps only the first token.
     pending_tokens: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+impl CaptureRequest {
+    /// A request seen only through its layer-boundary arrays (replay of light layers).
+    pub(super) fn boundary(token_indices: Vec<usize>, position: i64) -> Self {
+        Self {
+            group: Group::Spec,
+            request: 0,
+            accepted: 0,
+            input: RequestInput {
+                tokens: token_indices.len(),
+                streams: Vec::new(),
+            },
+            token_indices,
+            state: RequestState {
+                conv_history: Vec::new(),
+                recurrent: Vec::new(),
+                position,
+                pending_block: None,
+                pending_injection: None,
+            },
+            pending_tokens: None,
+        }
+    }
 }
 
 pub struct CaptureReport {
@@ -98,20 +123,23 @@ pub fn run_capture_comparison_with_bench(
     let mut timing = PhaseTiming::default();
     let package_path = package_path.as_ref();
     let started = Instant::now();
-    let package_bytes = std::fs::read(package_path).map_err(|source| ExecutorError::Io {
-        path: package_path.to_owned(),
-        source,
+    let mapped = crate::host_tensors::MappedFile::open(package_path).map_err(|source| {
+        ExecutorError::Io {
+            path: package_path.to_owned(),
+            source,
+        }
     })?;
+    let package_bytes = mapped.bytes();
     timing.package_read_seconds = started.elapsed().as_secs_f64();
-    let (options, host_seconds) = super::open_host_tensors(&package_bytes, options)?;
+    let (options, host_seconds) = super::open_host_tensors(package_bytes, options)?;
     timing.host_table_seconds = host_seconds;
     let (executor, load_timing) = Layer0Executor::load_with_options(
         ctx,
-        ExecutionPackage::parse(&package_bytes)?,
+        ExecutionPackage::parse(package_bytes)?,
         kernels_dir,
         &options,
     )?;
-    let validated = ExecutionPackage::parse(&package_bytes)?.validate()?;
+    let validated = ExecutionPackage::parse(package_bytes)?.validate()?;
     // shortcut: the Rust reference has no QSA layer, so it covers only the GDN layers before the
     // first QSA layer; the QSA layer's envelope comes from tools/compare_layer0.py.
     let gdn_prefix = executor.layer_kinds().take_while(|qsa| !qsa).count();
@@ -232,7 +260,7 @@ fn graph_parity_with_executors(
             return Ok(report);
         }
         for (eager_decode, graph_decode) in eager_decodes.iter().zip(&graph_decodes) {
-            let tokens = eager_decode.tokens_bf16.len() / (HC_STREAMS * HIDDEN_SIZE);
+            let tokens = eager_decode.token_count();
             eager.commit(eager_decode.request, tokens - 1)?;
             graph.commit(graph_decode.request, tokens - 1)?;
         }
@@ -347,6 +375,7 @@ fn prepare_decodes(
                 }),
                 _ => None,
             },
+            layer_inputs: Vec::new(),
         });
     }
     Ok(decodes)
@@ -493,6 +522,7 @@ fn run_with_executor(
                 }),
                 _ => None,
             },
+            layer_inputs: Vec::new(),
         });
     }
     for (decode, initial) in decodes.iter().zip(&initials) {
@@ -635,6 +665,7 @@ fn run_with_executor(
                             prefix,
                             request,
                             &chained.layers[position].requests[index],
+                            None,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -681,7 +712,7 @@ fn commit_decodes(
     decodes: &[DecodeRequest],
 ) -> Result<(), ExecutorError> {
     for decode in decodes {
-        let tokens = decode.tokens_bf16.len() / (HC_STREAMS * HIDDEN_SIZE);
+        let tokens = decode.token_count();
         executor.commit(decode.request, tokens - 1)?;
     }
     Ok(())
@@ -730,12 +761,13 @@ fn layer_injections(layers: &[Vec<CaptureRequest>]) -> Result<Vec<LayerInjection
         .collect()
 }
 
-/// Per-token native router tie/near-tie exceptions of one request against the capture.
-fn native_exceptions(
+/// Per-token native router tie/near-tie and reference-allowed QSA selection-tie exceptions.
+pub(super) fn native_exceptions(
     capture: &NpzFile,
     layer: &str,
     request: &CaptureRequest,
     native: &NativeRequestOutput,
+    selection_ties: Option<&BTreeMap<i64, BTreeSet<usize>>>,
 ) -> Result<Vec<bool>, ExecutorError> {
     let captured_ids = capture.get(&format!("{layer}router_indices"))?.i32()?;
     let captured_logits = capture.get(&format!("{layer}router_logits"))?.f32()?;
@@ -750,13 +782,43 @@ fn native_exceptions(
         .iter()
         .flat_map(|&flat| captured_logits[flat * 512..(flat + 1) * 512].to_vec())
         .collect();
-    Ok(compare_router_sets(
+    let mut exceptions = compare_router_sets(
         &native.router_indices[..tokens * 10],
         &request_ids,
         Some(&request_logits),
         10,
         &mut OutputComparisons::default(),
-    ))
+    );
+    let Some(selected) = capture.arrays.get(&format!("{layer}qsa_selected")) else {
+        return Ok(exceptions);
+    };
+    let selected = selected.i32()?;
+    let as_set = |positions: &[i32]| {
+        let mut valid: Vec<i32> = positions.iter().copied().filter(|&p| p >= 0).collect();
+        valid.sort_unstable();
+        valid.dedup();
+        valid
+    };
+    for (token, exception) in exceptions.iter_mut().enumerate() {
+        let flat = request.token_indices[token];
+        let expected = &selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE];
+        let actual = &native.snapshots[token].qsa_selection;
+        if as_set(expected) != as_set(actual) {
+            let snapshot = &native.snapshots[token];
+            let complete_blocks =
+                usize::try_from(snapshot.position + 1).unwrap_or(0) / COMPRESS_RATIO;
+            if selection_tie(
+                actual,
+                expected,
+                complete_blocks,
+                selection_ties.and_then(|ties| ties.get(&snapshot.position)),
+                COMPRESS_RATIO,
+            ) {
+                *exception = true;
+            }
+        }
+    }
+    Ok(exceptions)
 }
 
 /// Compares one native step against the capture under `mode`'s envelopes. Requests
@@ -798,7 +860,9 @@ fn compare_step(
                 reference_outputs
                     .and_then(|outputs| outputs.get(position))
                     .map(|outputs| &outputs[index]),
+                None,
                 &mut report,
+                true,
             )?;
         }
         if !single {
@@ -1492,6 +1556,7 @@ fn compare_qsa(
     layer: &str,
     request: &CaptureRequest,
     native: &NativeRequestOutput,
+    selection_ties: Option<&BTreeMap<i64, BTreeSet<usize>>>,
     comparison: &mut CaptureComparison,
 ) -> Result<(), ExecutorError> {
     let array = |name: &str| capture.get(&format!("{layer}qsa_{name}"));
@@ -1514,16 +1579,30 @@ fn compare_qsa(
                 attention,
             );
         }
-        // vLLM lists the selected positions in top-k order past 2,048 positions; compare them as sets.
+        // vLLM lists selected positions in top-k order past 2,048; compare sets, with
+        // exceptions only inside the NumPy reference's exact cutoff-tie set.
         let as_set = |positions: &[i32]| {
             let mut valid: Vec<i32> = positions.iter().copied().filter(|&p| p >= 0).collect();
             valid.sort_unstable();
+            valid.dedup();
             valid
         };
-        comparison.native_gates.selection_mismatches += usize::from(
-            as_set(&selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE])
-                != as_set(&snapshot.qsa_selection),
-        );
+        let expected = &selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE];
+        if as_set(expected) != as_set(&snapshot.qsa_selection) {
+            let complete_blocks =
+                usize::try_from(snapshot.position + 1).unwrap_or(0) / COMPRESS_RATIO;
+            if selection_tie(
+                &snapshot.qsa_selection,
+                expected,
+                complete_blocks,
+                selection_ties.and_then(|ties| ties.get(&snapshot.position)),
+                COMPRESS_RATIO,
+            ) {
+                comparison.native_gates.selection_tie_exceptions += 1;
+            } else {
+                comparison.native_gates.selection_mismatches += 1;
+            }
+        }
         if mapping[flat] < 0 {
             continue;
         }
@@ -1543,7 +1622,7 @@ fn compare_qsa(
     Ok(())
 }
 
-fn text_positions(capture: &NpzFile, layer: &str) -> Result<Vec<i64>, ExecutorError> {
+pub(super) fn text_positions(capture: &NpzFile, layer: &str) -> Result<Vec<i64>, ExecutorError> {
     let positions = layer_array(capture, layer, "input_positions")?;
     let values = positions.i64()?;
     match positions.shape.as_slice() {
@@ -1575,7 +1654,7 @@ impl Group {
 }
 
 #[derive(Default)]
-struct CaptureComparison {
+pub(super) struct CaptureComparison {
     native: BTreeMap<String, ErrorStats>,
     reference: BTreeMap<String, ErrorStats>,
     native_gates: OutputComparisons,
@@ -1583,13 +1662,33 @@ struct CaptureComparison {
     /// PLE layer: host n-gram id and embedding mismatches against vLLM (both must be exact).
     ple_lookup: Option<(usize, usize)>,
     /// Decoder layer whose envelope gates these outputs.
-    layer: u32,
-    qsa: bool,
+    pub(super) layer: u32,
+    pub(super) qsa: bool,
     mode: EnvelopeMode,
+    /// Measured envelopes that replace the built-in tables (replay mode); outputs missing from
+    /// the map are unmeasured and fail.
+    pub(super) envelope: Option<BTreeMap<String, Envelope>>,
 }
 
 impl CaptureComparison {
-    fn record(
+    /// A comparison gated by `envelope` instead of the built-in tables.
+    pub(super) fn measured(layer: u32, qsa: bool, envelope: BTreeMap<String, Envelope>) -> Self {
+        Self {
+            layer,
+            qsa,
+            envelope: Some(envelope),
+            ..Self::default()
+        }
+    }
+
+    fn envelope(&self, name: &str) -> Option<Envelope> {
+        match &self.envelope {
+            Some(table) => table.get(name).copied(),
+            None => envelope_for_mode(self.mode, self.layer, name),
+        }
+    }
+
+    pub(super) fn record(
         &mut self,
         name: &str,
         native: f32,
@@ -1634,7 +1733,7 @@ impl CaptureComparison {
     /// (ulp-allowed elements, failed elements, p99 within the envelope) against the capture-wide envelope.
     /// Unmeasured outputs (no envelope for this layer) fail the gate.
     fn gate(&self, name: &str, stats: &ErrorStats) -> (usize, usize, bool) {
-        let Some(envelope) = envelope_for_mode(self.mode, self.layer, name) else {
+        let Some(envelope) = self.envelope(name) else {
             return (0, stats.len().max(1), false);
         };
         let (allowed, failed) = stats.over_limit(name, ENVELOPE_SCALE * envelope.max);
@@ -1645,7 +1744,11 @@ impl CaptureComparison {
         )
     }
 
-    fn passed(&self) -> bool {
+    pub(super) fn has_outputs(&self) -> bool {
+        !self.native.is_empty()
+    }
+
+    pub(super) fn passed(&self) -> bool {
         self.native_gates.router_mismatches == 0
             && self.native_gates.position_mismatches == 0
             && self.native_gates.selection_mismatches == 0
@@ -1656,14 +1759,12 @@ impl CaptureComparison {
             })
     }
 
-    fn print(&self) {
+    pub(super) fn print(&self) {
         for (name, native) in &self.native {
-            let envelope = envelope_for_mode(self.mode, self.layer, name).unwrap_or(
-                super::compare::Envelope {
-                    p99: f64::NAN,
-                    max: f64::NAN,
-                },
-            );
+            let envelope = self.envelope(name).unwrap_or(Envelope {
+                p99: f64::NAN,
+                max: f64::NAN,
+            });
             let (ulp_allowed, failed, p99_pass) = self.gate(name, native);
             println!(
                 "native-vs-vllm {name} n={} excluded_tokens={} p50={:.9} p99={:.9} max={:.9} p99_limit={:.9} limit={:.9} bf16_ulp_allowed={ulp_allowed} failed={failed} {}",
@@ -1706,8 +1807,9 @@ impl CaptureComparison {
         );
         if self.qsa {
             println!(
-                "native qsa_selection mismatches={} {}",
+                "native qsa_selection mismatches={} tie_exceptions={} {}",
                 self.native_gates.selection_mismatches,
+                self.native_gates.selection_tie_exceptions,
                 verdict(self.native_gates.selection_mismatches == 0)
             );
         }
@@ -1721,15 +1823,19 @@ impl CaptureComparison {
     }
 }
 
+/// `with_state` gates GDN conv/recurrent after-states (full captures in step mode); QSA
+/// diagnostics run whenever the layer's `qsa_*` arrays exist.
 #[allow(clippy::too_many_arguments)]
-fn compare_request(
+pub(super) fn compare_request(
     executor: &Layer0Executor<'_>,
     capture: &NpzFile,
     layer: &str,
     request: &CaptureRequest,
     native: &NativeRequestOutput,
     reference: Option<&RequestOutput>,
+    selection_ties: Option<&BTreeMap<i64, BTreeSet<usize>>>,
     comparison: &mut CaptureComparison,
+    with_state: bool,
 ) -> Result<(), ExecutorError> {
     let array = |name: &str| capture.get(&format!("{layer}{name}"));
     let output_streams = array("output_streams")?.f32()?;
@@ -1743,7 +1849,19 @@ fn compare_request(
     let hc_pending = executor.tolerance("hc_pending").unwrap();
     let tokens = request.token_indices.len();
     let gdn_after = if comparison.qsa {
-        compare_qsa(executor, capture, layer, request, native, comparison)?;
+        if capture.arrays.contains_key(&format!("{layer}qsa_selected")) {
+            compare_qsa(
+                executor,
+                capture,
+                layer,
+                request,
+                native,
+                selection_ties,
+                comparison,
+            )?;
+        }
+        None
+    } else if !with_state {
         None
     } else {
         let conv = array(&format!("{}_gdn_conv_after", request.group.prefix()))?;

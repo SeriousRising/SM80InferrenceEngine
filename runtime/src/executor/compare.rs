@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::execution_package::Tolerance;
 
@@ -592,6 +592,52 @@ impl ErrorStats {
     }
 }
 
+pub const MAX_SELECTION_TIE_SWAPS: usize = 16;
+
+/// Whether two packed QSA selections differ only by a bounded number of swaps inside the
+/// NumPy reference's exact cutoff-tie set. The reference, not either native implementation,
+/// supplies `tied_blocks`; missing evidence never permits an exception.
+pub fn selection_tie(
+    actual: &[i32],
+    expected: &[i32],
+    complete_blocks: usize,
+    tied_blocks: Option<&BTreeSet<usize>>,
+    ratio: usize,
+) -> bool {
+    let Some(tied_blocks) = tied_blocks.filter(|blocks| blocks.len() > 1) else {
+        return false;
+    };
+    let blocks = |row: &[i32]| -> Option<(BTreeSet<usize>, Vec<i32>)> {
+        let count = usize::try_from(*row.last()?).ok()?;
+        let mut blocks = BTreeSet::new();
+        let mut tail = Vec::new();
+        for &token in row.get(..count)? {
+            let block = usize::try_from(token).ok()? / ratio;
+            if block < complete_blocks {
+                blocks.insert(block);
+            } else {
+                tail.push(token);
+            }
+        }
+        Some((blocks, tail))
+    };
+    let (Some((actual, actual_tail)), Some((expected, expected_tail))) =
+        (blocks(actual), blocks(expected))
+    else {
+        return false;
+    };
+    let gained: Vec<_> = actual.difference(&expected).collect();
+    let lost: Vec<_> = expected.difference(&actual).collect();
+    actual_tail == expected_tail
+        && !gained.is_empty()
+        && gained.len() == lost.len()
+        && gained.len() <= MAX_SELECTION_TIE_SWAPS
+        && gained
+            .iter()
+            .chain(&lost)
+            .all(|block| tied_blocks.contains(*block))
+}
+
 #[derive(Default)]
 pub struct OutputComparisons {
     /// Decoder layer whose envelope gates these outputs.
@@ -603,6 +649,9 @@ pub struct OutputComparisons {
     pub position_mismatches: usize,
     /// QSA layers: tokens whose packed top-k selection differs (must be exact).
     pub selection_mismatches: usize,
+    /// QSA layers: differing selections whose differing blocks all score exactly the top-k
+    /// cutoff ([`selection_tie`]); allowed and counted.
+    pub selection_tie_exceptions: usize,
     pub qsa: bool,
 }
 
@@ -711,8 +760,9 @@ impl OutputComparisons {
         );
         if self.qsa {
             println!(
-                "qsa_selection mismatches={} {}",
+                "qsa_selection mismatches={} tie_exceptions={} {}",
                 self.selection_mismatches,
+                self.selection_tie_exceptions,
                 verdict(self.selection_mismatches == 0),
             );
         }
@@ -827,6 +877,67 @@ pub fn upstream_exceptions(exceptions: &[Vec<Vec<bool>>], layers: &[u32]) -> Ups
 
 pub fn verdict(passed: bool) -> &'static str {
     if passed { "PASS" } else { "FAIL" }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use std::collections::BTreeSet;
+
+    use super::{MAX_SELECTION_TIE_SWAPS, selection_tie};
+
+    /// Packed row of `blocks` (4 tokens each) plus the open tail, padded to `width`.
+    fn row(blocks: &[i32], tail: &[i32], width: usize) -> Vec<i32> {
+        let mut tokens: Vec<i32> = blocks
+            .iter()
+            .flat_map(|block| (0..4).map(move |offset| block * 4 + offset))
+            .chain(tail.iter().copied())
+            .collect();
+        let count = tokens.len() as i32;
+        tokens.resize(width - 1, -1);
+        tokens.push(count);
+        tokens
+    }
+
+    #[test]
+    fn only_reference_cutoff_ties_may_swap_and_swaps_are_capped() {
+        let expected = row(&[0, 1, 2], &[20, 21], 20);
+        let tied = BTreeSet::from([1, 3]);
+        assert!(selection_tie(
+            &row(&[0, 2, 3], &[20, 21], 20),
+            &expected,
+            5,
+            Some(&tied),
+            4
+        ));
+        for actual in [
+            row(&[0, 2, 4], &[20, 21], 20),
+            row(&[1, 2, 3], &[20, 21], 20),
+            row(&[0, 2, 3], &[20], 20),
+            row(&[0, 2], &[20, 21], 20),
+            expected.clone(),
+        ] {
+            assert!(!selection_tie(&actual, &expected, 5, Some(&tied), 4));
+        }
+        assert!(!selection_tie(
+            &row(&[0, 2, 3], &[20, 21], 20),
+            &expected,
+            5,
+            None,
+            4
+        ));
+
+        let count = MAX_SELECTION_TIE_SWAPS + 1;
+        let expected_blocks: Vec<i32> = (0..count as i32).collect();
+        let actual_blocks: Vec<i32> = (count as i32..2 * count as i32).collect();
+        let tied: BTreeSet<usize> = (0..2 * count).collect();
+        assert!(!selection_tie(
+            &row(&actual_blocks, &[], 4 * 2 * count + 1),
+            &row(&expected_blocks, &[], 4 * 2 * count + 1),
+            2 * count,
+            Some(&tied),
+            4
+        ));
+    }
 }
 
 #[cfg(test)]

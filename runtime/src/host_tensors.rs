@@ -1,6 +1,6 @@
-//! Package tensors that stay in host memory: read-only mappings of caller-supplied files,
-//! hash-checked before use. The PLE n-gram table (~51 GB of FP8 rows) lives here instead of
-//! in the package file or on the GPU.
+//! Checkpoint-backed package tensors: read-only mappings of caller-supplied files, hash-checked
+//! before use. PLE and embeddings stay on the host; unchanged device weights are uploaded from
+//! the same validated mappings instead of duplicated in the package.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -11,7 +11,9 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::execution_package::{HostTensorDescriptor, PackageError, sha256};
+use crate::execution_package::{
+    DeviceTensorDescriptor, HostTensorDescriptor, PackageError, sha256,
+};
 
 #[derive(Debug)]
 pub enum HostTensorError {
@@ -113,9 +115,26 @@ impl Drop for Mapping {
     }
 }
 
+/// A whole file mapped read-only, e.g. a multi-gigabyte execution package: its pages come
+/// from the page cache on demand instead of a heap copy.
+pub struct MappedFile(Mapping);
+
+impl MappedFile {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let mapping = Mapping::open(path)?;
+        mapping.advise(MADV_SEQUENTIAL);
+        Ok(Self(mapping))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 pub struct HostTensors {
     mappings: Vec<Mapping>,
     tensors: HashMap<String, (HostTensorDescriptor, usize)>,
+    device_tensors: HashMap<String, (DeviceTensorDescriptor, Vec<usize>)>,
 }
 
 impl fmt::Debug for HostTensors {
@@ -124,28 +143,47 @@ impl fmt::Debug for HostTensors {
             .debug_struct("HostTensors")
             .field("files", &self.mappings.len())
             .field("tensors", &self.tensors.len())
+            .field("device_tensors", &self.device_tensors.len())
             .finish()
     }
 }
 
 impl HostTensors {
-    /// Maps each referenced file in `directory` once and checks every tensor's bounds and
-    /// SHA-256, hashing tensors in parallel. Validation is not optional.
     pub fn open(
         descriptors: &[HostTensorDescriptor],
         directory: &Path,
     ) -> Result<Self, HostTensorError> {
-        let mut files: Vec<&str> = Vec::new();
+        Self::open_with_device(descriptors, &[], directory)
+    }
+
+    /// Maps each referenced file once, checks bounds, validates host tensors in parallel,
+    /// and retains ordered ranges for hash-checked device upload. Validation is not optional.
+    pub fn open_with_device(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
+    ) -> Result<Self, HostTensorError> {
+        let mut files: Vec<String> = Vec::new();
+        let mut file_index = |file: &str| match files.iter().position(|known| known == file) {
+            Some(index) => index,
+            None => {
+                files.push(file.to_owned());
+                files.len() - 1
+            }
+        };
         let mut tensors = HashMap::new();
         for descriptor in descriptors {
-            let index = match files.iter().position(|file| *file == descriptor.file) {
-                Some(index) => index,
-                None => {
-                    files.push(&descriptor.file);
-                    files.len() - 1
-                }
-            };
+            let index = file_index(&descriptor.file);
             tensors.insert(descriptor.name.clone(), (descriptor.clone(), index));
+        }
+        let mut device_tensors = HashMap::new();
+        for descriptor in device_descriptors {
+            let indices: Vec<usize> = descriptor
+                .ranges
+                .iter()
+                .map(|range| file_index(&range.file))
+                .collect();
+            device_tensors.insert(descriptor.name.clone(), (descriptor.clone(), indices));
         }
         let mappings = files
             .iter()
@@ -162,10 +200,29 @@ impl HostTensors {
                 )));
             }
         }
+        for (descriptor, indices) in device_tensors.values() {
+            for (range, &index) in descriptor.ranges.iter().zip(indices) {
+                let end = range.offset.checked_add(range.byte_length);
+                if end.is_none_or(|end| end > mappings[index].length as u64) {
+                    return Err(HostTensorError::Package(PackageError::TensorOutOfBounds(
+                        descriptor.name.clone(),
+                    )));
+                }
+            }
+        }
         for mapping in &mappings {
             mapping.advise(MADV_SEQUENTIAL);
         }
-        let work: Vec<_> = tensors.values().collect();
+        let mut work = Vec::new();
+        for (descriptor, index) in tensors.values() {
+            let start = descriptor.offset as usize;
+            let end = start + descriptor.byte_length as usize;
+            work.push((
+                descriptor.name.as_str(),
+                &mappings[*index].bytes()[start..end],
+                &descriptor.sha256,
+            ));
+        }
         let next = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
@@ -173,14 +230,14 @@ impl HostTensors {
         let mismatch = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
-                    scope.spawn(|| {
+                    let next = &next;
+                    let work = &work;
+                    scope.spawn(move || {
                         loop {
                             let item = next.fetch_add(1, Ordering::Relaxed);
-                            let (descriptor, index) = work.get(item)?;
-                            let start = descriptor.offset as usize;
-                            let end = start + descriptor.byte_length as usize;
-                            if sha256(&mappings[*index].bytes()[start..end]) != descriptor.sha256 {
-                                return Some(descriptor.name.clone());
+                            let (name, bytes, expected) = work.get(item)?;
+                            if sha256(bytes) != **expected {
+                                return Some((*name).to_owned());
                             }
                         }
                     })
@@ -194,11 +251,18 @@ impl HostTensors {
         if let Some(name) = mismatch {
             return Err(HostTensorError::Package(PackageError::HashMismatch(name)));
         }
-        // Lookups touch scattered rows; readahead would only evict useful pages.
         for mapping in &mappings {
-            mapping.advise(MADV_RANDOM);
+            mapping.advise(if device_descriptors.is_empty() {
+                MADV_RANDOM
+            } else {
+                MADV_SEQUENTIAL
+            });
         }
-        Ok(Self { mappings, tensors })
+        Ok(Self {
+            mappings,
+            tensors,
+            device_tensors,
+        })
     }
 
     pub fn get(&self, name: &str) -> Option<(&HostTensorDescriptor, &[u8])> {
@@ -206,6 +270,22 @@ impl HostTensors {
             let start = descriptor.offset as usize;
             let end = start + descriptor.byte_length as usize;
             (descriptor, &self.mappings[*index].bytes()[start..end])
+        })
+    }
+
+    pub fn device(&self, name: &str) -> Option<(&DeviceTensorDescriptor, Vec<&[u8]>)> {
+        self.device_tensors.get(name).map(|(descriptor, indices)| {
+            let ranges = descriptor
+                .ranges
+                .iter()
+                .zip(indices)
+                .map(|(range, &index)| {
+                    let start = range.offset as usize;
+                    let end = start + range.byte_length as usize;
+                    &self.mappings[index].bytes()[start..end]
+                })
+                .collect();
+            (descriptor, ranges)
         })
     }
 }

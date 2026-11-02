@@ -286,9 +286,48 @@ done
 
 Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps; compare `host_enqueue_median_ms` and `gpu_median_ms` against the Unit T numbers. Add `--kernel-timing` to one run for the per-kernel breakdown.
 
+## PP rank 0 natively: embedding + layers 0-23 (prepared, not run)
+
+Everything vLLM's PP rank 0 runs per decode step, in one executor step: the BF16 token embedding (repeated once per HC stream, `model.py:539-540`), 18 GDN layers with PLE at layer 1, and 6 QSA layers (3, 7, ..., 23). The executor gives each QSA layer its own K/V, compressed-key and ring caches plus its own gated-attention/selection outputs; the step scratch and per-step metadata are shared. The rank's output is layer 23's streams combined with its pending block, which the replay compares with vLLM's `rank_output`.
+
+CPU-side artifacts on the desktop:
+
+- Package `.local/packages/layers0-23.qep`: 38,452,230,144 bytes, sha256 `bd97cde1e020651d902e22be42f0bbe3579ba4f9b6c490f9411c1e5faa820d28`, 592 tensors plus 129 host tensors (the 128 PLE table shards and `embed_tokens.weight`, which points into `model-bf16-00012.safetensors`; neither is copied). Exported in 3 min 31 s with `python3 tools/export_package.py --layers 0-23 --embedding --checkpoint .local/model-layers0-23 --output .local/packages/layers0-23.qep`. The package is mapped, not read into memory; validation hashes tensors in parallel (14 s on the desktop, warm cache), and upload keeps at most 1 GiB of pinned staging in flight.
+- By-reference package `.local/packages/layers0-23.ref.qep`: 778,563,520 bytes, sha256 `086ee09cc29c339279f6a5a8aedb74824bed345bab833407af19f899ea4a4ab5`, 55 embedded tensors + 537 multi-range device tensors + 129 host-only PLE/embedding tensors, 86,494 ranges and 88,076 total manifest records. Exported with the original command plus `--reference-weights`; all 592 device-tensor upload payloads compare byte-identical with the embedded package. `layers0-3.ref.qep` is 129,786,816 bytes (10 embedded + 97 multi-range tensors, 14,424 ranges and 14,953 records), sha256 `d09444556b767ea809cf37918c5e7d307646598e423e5eaac04badbc717261e5`. Use `--checkpoint-dir` for referenced weights and PLE. Only W8A16 outputs, `A_log` conversion and the PLE EOS config value remain embedded.
+- Device footprint (computed at load from the package and options, checked against `cuMemGetInfo` before anything is allocated; `layer0-run --replay` prints it as `device_footprint`): weights 35.80 GiB, GDN state 4.66 GiB (18 layers x 16 slots, mostly the five recurrent snapshots per slot), QSA caches 0.785 GiB at `--max-context 4096` (6.21 GiB at 32768; each QSA layer also keeps its own gated attention, selection and indexer scores), QSA scratch 0.03, PLE state 0.02, step scratch 0.07, cuBLASLt workspace 0.03, plus a 1 GiB reserve for the context, modules and cuBLASLt: 42.40 GiB in total (47.83 GiB at 32768). vLLM's rank 0 held 38.6 GiB of weights on the same card. A range that does not fit fails at load with the per-component list.
+- E1 references `.local/e1-range0-23-{s0-b1-s0,s1-b4-s4,s2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-23 --checkpoint .local/model-layers0-23`, 17 s / 115 s / 254 s). The b4 and b16 files were re-saved uncompressed (`np.savez`, 1.2 / 2.9 GB): the runtime's own inflate needed 22 minutes for the compressed 2.7 GB b16 file and reads the stored one in 2.4 s. Entries past 2 GiB carry ZIP64 offsets, which the NPZ reader now follows. All three parse through the mock executor (`SM80_E1_DIR=$PWD/../.local SM80_E1_LAST=23 cargo test --release --lib real_e1_range -- --ignored`, 106 s).
+
+### Capture mode for 0-23: replay against per-layer envelopes
+
+A full capture of 24 layers would be about 5 GB per step, so `experiments/vllm/capture-rank0.json` records layers 0-23 with full state only for 0-3 (`SM80_CAPTURE_LAYERS=0-23`, `SM80_CAPTURE_FULL_LAYERS=0-3`). Layers 4-23 are light: input streams, entry pending block/injection, output streams and pending block/injection, router logits/ids/weights, positions and the token-mixer output. Each step also records `input_ids` and `rank_output` (the PP payload). Estimated size: about 0.87 GB for full layers 0-3 (as `layers0-3-20261101`) plus about 0.15 GB for the light layers (113 KB per token per layer x 67 tokens x 20 layers): about 1 GB in total, unmeasured. `SM80_CAPTURE_LAYERS=N` keeps its old meaning (layers 0..N-1, all full), so the Unit R variant and every existing capture are unchanged.
+
+Without layer state the gate replays the request from position 0 (`runtime/src/executor/replay.rs`, `tools/compare_range.py`): the 27 prefill tokens in chunks of at most 5, each fully accepted, then each decode step, committing the accepted count the next step's first position implies (a gap fails). Each chunk is one executor step with two requests:
+
+- chained: the executor embeds the token ids itself (`native embedding mismatches=` must be 0 against vLLM's layer-0 input) and every later layer consumes the previous native layer;
+- isolated: every layer takes vLLM's captured input and pending block/injection, so its error is its own.
+
+`tools/compare_range.py` runs the NumPy reference through the same schedule and writes the pooled p99/max per (layer, mode, output) and for `rank_output`. Its `status: PASS` describes isolated health only: no real isolated router mismatches, nonfinite outputs or selection mismatches. The first real chained router mismatch is a drift cut recorded as `chained_reference_cut` (zero-based chunk, layer and token within chunk); chained measurements include that layer but exclude layers above it and every later chunk while execution continues for state propagation. On `layers0-3-20261101` the reference passes with no cut and 30 teacher-forced tokens (20 chained, 10 isolated); all 67 QSA selections are exact. On `rank0-20261102` it passes in 443 s with a cut at chunk 3, layer 17, token 2 (prefill position 17) and 111 teacher-forced tokens (30 chained, 81 isolated). `layer0-run --capture DIR --replay ENVELOPE.json` requires this PASS and gates native outputs at 1.5x the envelope with the usual BF16-ulp, router tie/near-tie and p99 (at least 1,000 values) rules; outputs the file does not cover fail. QSA layers captured in full add the selections and gated attention/K/V rows. A selection may differ from vLLM's only through at most 16 swaps inside the NumPy reference's exact cutoff-tie set at that token (`compare::selection_tie`, with equal gained/lost counts and the same open-group tail). `compare_range.py` records those sets per layer/mode/position in the envelope, and E1 references carry the same evidence; missing reference evidence fails the selection rather than trusting native scores. Such tokens count as `tie_exceptions`.
+
+`rank_output` is compared and exported only when the executed range ends at the capture's last layer and no chained cut has occurred. Exact ties become likely past 2,048 positions, where more than 512 blocks compete and scores are sums of ReLU'd terms (often 0.0). Native chained replay skips from the earlier of its first allowed router/QSA selection-tie exception and the reference's first real mismatch: layers above it in that chunk, every later chunk and `rank_output`. The exception layer and all isolated outputs stay gated. Replay ignores auxiliary arrays such as `layer01_ple_*` when discovering the captured layer range. `compare_range.py` prints the cut and teacher-forced counts. Native replay prints `capture-replay PASS/FAIL` and `OVERALL PASS/FAIL`; `--replay none` prints the statistics with every gate failing. Before the GPU run, `SM80_CAPTURE_DIR=$PWD/../.local/captures/<dir> cargo test --release --lib real_capture_replays -- --ignored --nocapture` (from `runtime/`) checks parsing and the schedule through the mock driver (14 chunks, positions 0..66 on `layers0-3-20261101`).
+
+### Window steps
+
+Before the window (desktop and VM131, no GPU). Check VM131's free disk first: the by-reference package is 0.73 GiB and the E1 references 4.2 GB, which fits the reported ~29 GB free. The 0-3 envelope was regenerated with the merged reference code using `python3 tools/compare_range.py .local/captures/layers0-3-20261101 --checkpoint .local/model-layers0-23 --layers 0-3 --output .local/replay/layers0-3.json --envelope-output .local/replay/layers0-3.envelope.json`; it reports `status: PASS`. The rank-0 report and envelope are `.local/replay/rank0{,.envelope}.json`, generated with capture `.local/captures/rank0-20261102` and `--layers 0-23`; they also report `status: PASS`.
+
+```sh
+ssh vm131 'df -h ~'
+bash tools/sync_vm131.sh
+ssh vm131 'mkdir -p SM80InferrenceEngine/.local/packages SM80InferrenceEngine/.local/captures SM80InferrenceEngine/.local/timing SM80InferrenceEngine/.local/replay'
+rsync -a --info=progress2 .local/packages/layers0-23.ref.qep vm131:SM80InferrenceEngine/.local/packages/
+rsync -a .local/e1-range0-23-* vm131:SM80InferrenceEngine/.local/
+rsync -a .local/replay/layers0-3.envelope.json vm131:SM80InferrenceEngine/.local/replay/
+ssh vm131 'cd SM80InferrenceEngine && sha256sum .local/packages/layers0-23.ref.qep'   # 086ee09c...
+# Both kernel sets in the serving image, no network (unchanged since Unit T; rebuild after the sync).
+```
+
 ## NVFP4 MoE variants and tuning (prepared, not run)
 
-`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, and each median is the sum of alignment and projection time for that repetition. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured.
+`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, and each median is the sum of alignment and projection time for that repetition. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. `--moe-tuning` also works with the full 0-23 range and `--replay`. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured. Alignment buffers are fixed scratch allocations shared by layer launches, so they remain valid during graph capture and replay.
 
 Rebuild both kernel sets in the serving image without network access, then tune and run the gates from `runtime/` on VM131 in an approved window:
 
@@ -298,6 +337,49 @@ ssh vm131 'cd SM80InferrenceEngine && for set in layer0 qsa; do
   docker run --rm --network none --entrypoint /opt/v/bin/python -v "$PWD:/repo" -w /repo \
     qwen38-pp2:rebuilt tools/build_kernels.py --set $set --out build/kernels/$set || exit
 done'
+```
+
+The capture needs its own approved window (about 25 minutes, Maya restored by the script):
+
+```sh
+VARIANT=experiments/vllm/capture-rank0.json CAPTURE_NAME=rank0 bash tools/capture_window.sh 45
+CAP=$(ls -d .local/captures/rank0-* | tail -1)
+python3 tools/inspect_capture.py "$CAP"                        # layers 0-23, light layers 4-23
+python3 tools/compare_layer0.py "$CAP" --layers 0-3 --checkpoint .local/model-layers0-23 --output "$CAP/compare-0-3.json"
+python3 tools/compare_range.py "$CAP" --checkpoint .local/model-layers0-23 --layers 0-23 \
+  --output .local/replay/rank0.json --envelope-output .local/replay/rank0.envelope.json
+(cd runtime && SM80_CAPTURE_DIR=$PWD/../$CAP cargo test --release --lib real_capture_replays -- --ignored --nocapture)
+rsync -a "$CAP" vm131:SM80InferrenceEngine/.local/captures/
+rsync -a .local/replay/rank0.envelope.json vm131:SM80InferrenceEngine/.local/replay/
+```
+
+GPU window, from `runtime/` on VM131. The first two loops need no new capture; the 0-3 replay is the cheapest end-to-end check of the replay path, the multi-QSA executor and the embedding.
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers0-23.ref.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+# 1. Old capture, layers 0-3 of the 24-layer package: step mode (as Unit T) and the replay.
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --layers 0-3 \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" || exit
+done
+SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --layers 0-3 \
+  --capture ../.local/captures/layers0-3-20261101 --replay ../.local/replay/layers0-3.envelope.json \
+  --timing-json ../.local/timing/replay0-3.json
+# 2. E1 timing of the full rank (b1, b4 with S=4, b16 with S=2).
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-23-$shape.inputs.npz --expected ../.local/e1-range0-23-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/range0-23-$shape.json
+done
+# 3. After the rank-0 capture: the 0-23 gate (chained + isolated, every layer, rank output).
+CAP=../.local/captures/$(ls ../.local/captures | grep '^rank0-' | tail -1)
+SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+  --capture "$CAP" --replay ../.local/replay/rank0.envelope.json \
+  --bench 50 --timing-json ../.local/timing/rank0-replay.json
+```
+
+E1 (loop 2) has measured envelopes only for layers 0-3, so its `OVERALL` is FAIL for a 0-23 range by design (layers without an envelope fail; their GDN state cannot be measured from a light capture). Use it for the per-layer `fixed=` lines and timing; the replay (loop 3) is the acceptance gate. Each load maps and hashes 86,494 device ranges, the 51 GB PLE table and the embedding. The full CPU upload run took 112.36 s on the desktop (17.28 s host table, 111.92 s weight upload, 7.51 s pinned staging, 86.32 s aggregate range hashing, 648 H2D copies); VM131 speed is unmeasured. Timing JSON includes `weight_upload_ms`, `pinned_staging_fill_ms`, `device_range_hash_ms` and `h2d_upload_fence_ms`. Triage: a failure in an isolated layer is that layer's kernels; a chained-only failure with clean isolated layers is accumulated drift beyond the reference's (compare the two envelopes in `.local/replay/rank0.json`); `embedding mismatches` points at the host gather; selection mismatches at the QSA cache-write kernels (`tests/test_qsa_kernels.py --gpu`).
 
 # From runtime/ on VM131.
 mkdir -p ../.local/timing
@@ -344,7 +426,7 @@ Pass: `OVERALL PASS` on all three E1 shapes and `capture-range PASS` on every de
 
 ## CUDA graphs for the range step (prepared, not run)
 
-`--cuda-graph` (off by default; `ExecutorOptions::cuda_graph`) captures one graph per step bucket and replays it with one `cuGraphLaunch` after the usual input uploads. A bucket is (batch, tokens per request, first..=last layer) plus, when the range has a QSA layer, the two host scalars `launch_qsa` derives from `max_position`: `default_splits` and the `qsa_index_scores` grid (0 below 2,049 positions). Everything else that varies per step — token inputs, metadata, positions, slot and page indices, accepted counts, PLE embeddings — already reaches the kernels through the executor's fixed device buffers, refilled by `stage_inputs` before each launch, so no kernel-node parameter updates are needed (the FFI wraps `cuGraphExecKernelNodeSetParams`/`cuGraphExecUpdate` anyway; checked against the CUDA 13.1 `cuda.h` bundled with Triton under `.local/triton-venv`). Requests with unequal token counts have no bucket and stay eager, as do new buckets once 32 are captured (past 2,048 positions the QSA part of the key changes every few steps, so those graphs would never replay).
+`--cuda-graph` (off by default; `ExecutorOptions::cuda_graph`) captures one graph per step bucket and replays it with one `cuGraphLaunch` after the usual input uploads. It applies to E1, capture-step and whole-capture `--replay`; `--compare-eager` remains a separate capture-step-only lockstep check. A bucket is (batch, `DecodeRequest::token_count()` per request, first..=last layer, `layer_inputs.used`) plus, when the range has a QSA layer, the two host scalars `launch_qsa` derives from `max_position`: `default_splits` and the `qsa_index_scores` grid (0 below 2,049 positions). Everything else that varies per step — token inputs, metadata, positions, slot and page indices, accepted counts, PLE embeddings — already reaches the kernels through the executor's fixed device buffers, refilled by `stage_inputs` before each launch, so no kernel-node parameter updates are needed (the FFI wraps `cuGraphExecKernelNodeSetParams`/`cuGraphExecUpdate` anyway; checked against the CUDA 13.1 `cuda.h` bundled with Triton under `.local/triton-venv`). Requests with unequal token counts have no bucket and stay eager, as do new buckets once 32 are captured (past 2,048 positions the QSA part of the key changes every few steps, so those graphs would never replay).
 
 The first step of a bucket executes eagerly — warming the cuBLASLt heuristic plans and any other lazy library state capture forbids — then re-enqueues the identical step under `cuStreamBeginCapture` (captured work does not execute, so the step still runs once) and instantiates it. Capture-safe inside `launch_step`: only fixed executor allocations, the fixed 32 MiB cuBLASLt workspace with cached plans, no allocations, synchronizations, downloads or events (per-kernel timing events are suppressed for the capture enqueue, and `--cuda-graph` refuses `--kernel-timing`). Kept outside the graph: `stage_inputs` (host PLE gather/dequant, uploads, the metadata fence), `initialize`, `commit` and output downloads; step start/end events stay at step boundaries. Two timing notes for comparisons: the timed step's start event now records after the staging fence in both paths, so `gpu_ms` is launch work only (expect an apparent drop against pre-graph numbers, which included host staging); and the first step of a bucket additionally pays the capture enqueue plus instantiate inside its `host_enqueue`.
 

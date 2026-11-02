@@ -1,14 +1,17 @@
 #!/bin/bash
 # capture_window.sh [MINUTES]: run on the DESKTOP during a GPU window Cody approved. Holds the shared ds41-vm131
-# lock with an rw-* unit (keep-serving skips while one is active), stops Maya, runs the layer-0 vLLM capture on
-# VM131 (layers 0-3, see experiments/vllm/capture-layer0.json), copies it back, lists it with inspect_capture.py, and always restores and verifies Maya on exit, including after a failed step.
+# lock with an rw-* unit (keep-serving skips while one is active), stops Maya, runs the vLLM capture on VM131
+# (VARIANT, default experiments/vllm/capture-layer0.json = layers 0-3; experiments/vllm/capture-rank0.json = layers
+# 0-23 with light layers 4-23), copies it back to .local/captures/$CAPTURE_NAME-<time>, lists it with
+# inspect_capture.py, and always restores and verifies Maya on exit, including after a failed step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MINUTES=${1:-40}
 UNIT=rw-sm80-capture
 LOCK=$HOME/.local/state/ds41-vm131.lock
 D=/mnt/cmpmodel/ds41
-OUT=.local/captures/layers0-3-$(date -u +%Y%m%dT%H%M%SZ)
+VARIANT=${VARIANT:-experiments/vllm/capture-layer0.json}
+OUT=.local/captures/${CAPTURE_NAME:-layers0-3}-$(date -u +%Y%m%dT%H%M%SZ)
 
 restore_maya() {
   set +e
@@ -38,7 +41,7 @@ echo "== window held $(date -u +%T); stopping Maya"
 ssh vm131 "bash $D/serve.sh stop"
 tools/sync_vm131.sh
 ssh vm131 'cd ~/SM80InferrenceEngine && python3 tools/inspect_host.py --output .local/capture-preflight.json >/dev/null \
-  && sudo rm -rf .local/vllm-cache/capture && sudo docker rm sm80-qwen-capture-layer0 >/dev/null 2>&1; python3 tools/launch_baseline.py --execute --variant experiments/vllm/capture-layer0.json \
+  && sudo rm -rf .local/vllm-cache/capture && sudo docker rm sm80-qwen-capture-layer0 >/dev/null 2>&1; python3 tools/launch_baseline.py --execute --variant '"$VARIANT"' \
   && s=$(date +%s) && until curl -sf -m 5 127.0.0.1:18421/health >/dev/null; do \
   [ "$(sudo docker inspect -f "{{.State.Status}}" sm80-qwen-capture-layer0)" = running ] || { sudo docker logs --tail 20 sm80-qwen-capture-layer0; exit 3; }; \
   [ $(( $(date +%s) - s )) -lt 1500 ] || exit 4; sleep 10; done && bash tools/capture_layer0.sh .local/captures/layer0 \

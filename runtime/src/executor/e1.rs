@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -95,14 +95,17 @@ pub fn run_e1_comparison_with_bench(
     let mut timing = PhaseTiming::default();
     let package_path = package_path.as_ref();
     let started = Instant::now();
-    let package_bytes = std::fs::read(package_path).map_err(|source| ExecutorError::Io {
-        path: package_path.to_owned(),
-        source,
+    let mapped = crate::host_tensors::MappedFile::open(package_path).map_err(|source| {
+        ExecutorError::Io {
+            path: package_path.to_owned(),
+            source,
+        }
     })?;
+    let package_bytes = mapped.bytes();
     timing.package_read_seconds = started.elapsed().as_secs_f64();
-    let (options, host_seconds) = super::open_host_tensors(&package_bytes, options)?;
+    let (options, host_seconds) = super::open_host_tensors(package_bytes, options)?;
     timing.host_table_seconds = host_seconds;
-    let package = ExecutionPackage::parse(&package_bytes)?;
+    let package = ExecutionPackage::parse(package_bytes)?;
     let (executor, load_timing) =
         Layer0Executor::load_with_options(ctx, package, kernels_dir, &options)?;
     timing.load = load_timing;
@@ -206,6 +209,7 @@ fn run_e1_with_executor_and_bench(
             tokens_bf16,
             token_ids,
             entry_pending: None,
+            layer_inputs: Vec::new(),
         });
     }
     let (output, step_timing) = executor.step_timed(&decodes)?;
@@ -452,12 +456,50 @@ fn compare_request(
         );
         let selected = expected.get(&(prefix.clone() + "selected"))?;
         expect_shape(selected, &[tokens, qsa::SELECTION_STRIDE])?;
-        for (expected, snapshot) in selected
+        let exact_ties = expected.arrays.get(&(prefix.clone() + "qsa_exact_tie"));
+        let tied_blocks = expected.arrays.get(&(prefix.clone() + "qsa_tied_blocks"));
+        for (row, (expected, snapshot)) in selected
             .i32()?
             .chunks(qsa::SELECTION_STRIDE)
             .zip(&actual.snapshots)
+            .enumerate()
         {
-            comparison.selection_mismatches += usize::from(expected != snapshot.qsa_selection);
+            if expected != snapshot.qsa_selection {
+                let tied = match (exact_ties, tied_blocks) {
+                    (Some(exact), Some(blocks)) if exact.bool()?.get(row) == Some(&true) => {
+                        let width = blocks.shape.get(1).copied().ok_or_else(|| {
+                            ExecutorError::Npz("qsa_tied_blocks must be a matrix".to_owned())
+                        })?;
+                        if blocks.shape.first() != Some(&tokens) || width == 0 {
+                            return Err(ExecutorError::Npz(
+                                "qsa_tied_blocks has the wrong shape".to_owned(),
+                            ));
+                        }
+                        let blocks = blocks.i32()?;
+                        Some(
+                            blocks[row * width..(row + 1) * width]
+                                .iter()
+                                .filter(|&&block| block >= 0)
+                                .map(|&block| block as usize)
+                                .collect::<BTreeSet<_>>(),
+                        )
+                    }
+                    _ => None,
+                };
+                let complete_blocks =
+                    usize::try_from(snapshot.position + 1).unwrap_or(0) / qsa::COMPRESS_RATIO;
+                if super::compare::selection_tie(
+                    &snapshot.qsa_selection,
+                    expected,
+                    complete_blocks,
+                    tied.as_ref(),
+                    qsa::COMPRESS_RATIO,
+                ) {
+                    comparison.selection_tie_exceptions += 1;
+                } else {
+                    comparison.selection_mismatches += 1;
+                }
+            }
         }
     } else {
         let conv = expected.get(&(prefix.clone() + "conv_states"))?;

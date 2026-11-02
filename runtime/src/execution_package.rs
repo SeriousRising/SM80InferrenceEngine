@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
@@ -323,9 +324,9 @@ fn expected_byte_length(
         .ok_or_else(|| PackageError::InvalidShape(name.to_owned()))
 }
 
-/// A tensor kept outside the package in a host-resident file (the PLE n-gram table), mapped by
-/// the executor and hash-checked like package tensors. `file` is a logical name the caller
-/// resolves inside a directory it supplies.
+/// A tensor kept outside the package in a checkpoint file (PLE, embedding, or an unchanged
+/// device weight), mapped and hash-checked like package tensors. `file` is a logical name the
+/// caller resolves inside a directory it supplies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostTensorDescriptor {
     pub name: String,
@@ -336,6 +337,26 @@ pub struct HostTensorDescriptor {
     pub offset: u64,
     pub byte_length: u64,
     pub sha256: Sha256,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceRangeDescriptor {
+    pub file: String,
+    pub offset: u64,
+    pub byte_length: u64,
+    pub sha256: Sha256,
+}
+
+/// A device tensor assembled in order from checkpoint ranges and an optional zero tail.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceTensorDescriptor {
+    pub name: String,
+    pub dtype: DType,
+    pub shape: Vec<NonZeroU64>,
+    pub layout: Layout,
+    pub range_count: u64,
+    pub zero_tail_bytes: u64,
+    pub ranges: Vec<DeviceRangeDescriptor>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -357,6 +378,7 @@ pub struct Manifest {
     pub tolerances: Vec<(String, Tolerance)>,
     pub tensors: Vec<TensorDescriptor>,
     pub host_tensors: Vec<HostTensorDescriptor>,
+    pub device_tensors: Vec<DeviceTensorDescriptor>,
     pub provenance: Vec<TensorProvenance>,
     pub declared_tensor_count: u64,
 }
@@ -371,6 +393,8 @@ pub struct ValidatedPackage<'a> {
     manifest: Manifest,
     bytes: &'a [u8],
 }
+
+pub type TensorWithHost<'a> = (DType, &'a [NonZeroU64], Layout, Cow<'a, [u8]>);
 
 impl<'a> ExecutionPackage<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PackageError> {
@@ -405,6 +429,7 @@ impl<'a> ExecutionPackage<'a> {
         let mut tolerances = Vec::new();
         let mut tensors = Vec::new();
         let mut host_tensors = Vec::new();
+        let mut device_tensors = Vec::new();
         let mut provenance = Vec::new();
         let mut declared_tensor_count = None;
         let mut alignment = None;
@@ -598,6 +623,41 @@ impl<'a> ExecutionPackage<'a> {
                         sha256: Sha256::parse(fields[8], line_number)?,
                     });
                 }
+                "device_tensor" => {
+                    expect_fields(&fields, 7, line_number)?;
+                    device_tensors.push(DeviceTensorDescriptor {
+                        name: fields[1].to_owned(),
+                        dtype: DType::parse(fields[2], line_number)?,
+                        shape: parse_shape(fields[3], line_number)?,
+                        layout: parse_layout(fields[4])?,
+                        range_count: parse_number(fields[5], line_number)?,
+                        zero_tail_bytes: parse_number(fields[6], line_number)?,
+                        ranges: Vec::new(),
+                    });
+                }
+                "device_range" => {
+                    expect_fields(&fields, 6, line_number)?;
+                    let file = fields[2];
+                    if file.contains(['/', '\\']) || file == "." || file == ".." {
+                        return Err(PackageError::MalformedLine {
+                            line: line_number,
+                            reason: "device range file must be a plain file name",
+                        });
+                    }
+                    let tensor = device_tensors
+                        .iter_mut()
+                        .find(|tensor| tensor.name == fields[1])
+                        .ok_or(PackageError::MalformedLine {
+                            line: line_number,
+                            reason: "device range references an unknown tensor",
+                        })?;
+                    tensor.ranges.push(DeviceRangeDescriptor {
+                        file: file.to_owned(),
+                        offset: parse_number(fields[3], line_number)?,
+                        byte_length: parse_number(fields[4], line_number)?,
+                        sha256: Sha256::parse(fields[5], line_number)?,
+                    });
+                }
                 "provenance" => {
                     expect_fields(&fields, 4, line_number)?;
                     let sources: Vec<String> = fields[3].split(',').map(str::to_owned).collect();
@@ -637,6 +697,7 @@ impl<'a> ExecutionPackage<'a> {
             tolerances,
             tensors,
             host_tensors,
+            device_tensors,
             provenance,
             declared_tensor_count: declared_tensor_count
                 .ok_or(PackageError::MissingRecord("tensor_count"))?,
@@ -712,6 +773,12 @@ impl<'a> ExecutionPackage<'a> {
                         .host_tensors
                         .iter()
                         .map(|tensor| tensor.name.as_str()),
+                )
+                .chain(
+                    self.manifest
+                        .device_tensors
+                        .iter()
+                        .map(|tensor| tensor.name.as_str()),
                 ),
             "tensor",
         )?;
@@ -733,6 +800,11 @@ impl<'a> ExecutionPackage<'a> {
                     .host_tensors
                     .iter()
                     .any(|tensor| tensor.name == provenance.tensor)
+                && !self
+                    .manifest
+                    .device_tensors
+                    .iter()
+                    .any(|tensor| tensor.name == provenance.tensor)
             {
                 return Err(PackageError::UnknownProvenanceTensor(
                     provenance.tensor.clone(),
@@ -745,6 +817,12 @@ impl<'a> ExecutionPackage<'a> {
             .iter()
             .map(|tensor| &tensor.name)
             .chain(self.manifest.host_tensors.iter().map(|tensor| &tensor.name))
+            .chain(
+                self.manifest
+                    .device_tensors
+                    .iter()
+                    .map(|tensor| &tensor.name),
+            )
         {
             if !self
                 .manifest
@@ -769,6 +847,43 @@ impl<'a> ExecutionPackage<'a> {
             }
             if tensor.offset.checked_add(tensor.byte_length).is_none() {
                 return Err(PackageError::TensorOutOfBounds(tensor.name.clone()));
+            }
+        }
+        for tensor in &self.manifest.device_tensors {
+            if !tensor.layout.accepts(tensor.dtype) {
+                return Err(PackageError::LayoutDTypeMismatch(tensor.name.clone()));
+            }
+            if tensor.range_count == 0 || tensor.range_count != tensor.ranges.len() as u64 {
+                return Err(PackageError::MissingTensors {
+                    declared: tensor.range_count,
+                    actual: tensor.ranges.len() as u64,
+                });
+            }
+            let width = tensor.dtype.byte_width();
+            if !tensor.zero_tail_bytes.is_multiple_of(width)
+                || tensor
+                    .ranges
+                    .iter()
+                    .any(|range| !range.byte_length.is_multiple_of(width))
+            {
+                return Err(PackageError::MisalignedDeviceRange(tensor.name.clone()));
+            }
+            let mut actual = tensor.zero_tail_bytes;
+            for range in &tensor.ranges {
+                if range.byte_length == 0 || range.offset.checked_add(range.byte_length).is_none() {
+                    return Err(PackageError::TensorOutOfBounds(tensor.name.clone()));
+                }
+                actual = actual
+                    .checked_add(range.byte_length)
+                    .ok_or_else(|| PackageError::TensorOutOfBounds(tensor.name.clone()))?;
+            }
+            let expected = expected_byte_length(&tensor.name, &tensor.shape, tensor.dtype)?;
+            if expected != actual {
+                return Err(PackageError::ByteLengthMismatch {
+                    tensor: tensor.name.clone(),
+                    expected,
+                    declared: actual,
+                });
             }
         }
 
@@ -838,12 +953,39 @@ impl<'a> ExecutionPackage<'a> {
                 });
             }
         }
-        for tensor in &self.manifest.tensors {
-            let start = tensor.offset as usize;
-            let end = start + tensor.byte_length as usize;
-            if sha256(&self.bytes[start..end]) != tensor.sha256 {
-                return Err(PackageError::HashMismatch(tensor.name.clone()));
-            }
+        // Hash in parallel: a 24-layer package is ~36 GiB (about 2 minutes on one core).
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let tensors = &self.manifest.tensors;
+        let workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(tensors.len().max(1));
+        let bytes = self.bytes;
+        let mismatch = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut first = None;
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(tensor) = tensors.get(index) else {
+                                return first;
+                            };
+                            let start = tensor.offset as usize;
+                            let end = start + tensor.byte_length as usize;
+                            if first.is_none() && sha256(&bytes[start..end]) != tensor.sha256 {
+                                first = Some(index);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().expect("hash worker panicked"))
+                .min()
+        });
+        if let Some(index) = mismatch {
+            return Err(PackageError::HashMismatch(tensors[index].name.clone()));
         }
         Ok(ValidatedPackage {
             manifest: self.manifest,
@@ -867,6 +1009,73 @@ impl<'a> ValidatedPackage<'a> {
                 let end = start + tensor.byte_length as usize;
                 (tensor, &self.bytes[start..end])
             })
+    }
+
+    /// Tensor metadata without assembling a multi-range device tensor.
+    pub fn tensor_metadata_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b crate::host_tensors::HostTensors>,
+    ) -> Option<(DType, &'b [NonZeroU64], Layout)> {
+        if let Some((descriptor, _)) = self.tensor(name) {
+            return Some((descriptor.dtype, &descriptor.shape, descriptor.layout));
+        }
+        let host = host?;
+        if let Some((descriptor, _)) = host.get(name) {
+            return Some((
+                descriptor.dtype,
+                descriptor.shape.as_slice(),
+                descriptor.layout,
+            ));
+        }
+        host.device(name).map(|(descriptor, _)| {
+            (
+                descriptor.dtype,
+                descriptor.shape.as_slice(),
+                descriptor.layout,
+            )
+        })
+    }
+
+    /// An embedded or mapped checkpoint tensor, with the same validated metadata contract.
+    /// Multi-range device tensors are assembled for CPU-side consumers.
+    pub fn tensor_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b crate::host_tensors::HostTensors>,
+    ) -> Option<TensorWithHost<'b>> {
+        if let Some((descriptor, bytes)) = self.tensor(name) {
+            return Some((
+                descriptor.dtype,
+                &descriptor.shape,
+                descriptor.layout,
+                Cow::Borrowed(bytes),
+            ));
+        }
+        let host = host?;
+        if let Some((descriptor, bytes)) = host.get(name) {
+            return Some((
+                descriptor.dtype,
+                descriptor.shape.as_slice(),
+                descriptor.layout,
+                Cow::Borrowed(bytes),
+            ));
+        }
+        let (descriptor, ranges) = host.device(name)?;
+        let mut bytes = Vec::with_capacity(
+            ranges.iter().map(|range| range.len()).sum::<usize>()
+                + descriptor.zero_tail_bytes as usize,
+        );
+        for range in ranges {
+            bytes.extend_from_slice(range);
+        }
+        bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
+        Some((
+            descriptor.dtype,
+            descriptor.shape.as_slice(),
+            descriptor.layout,
+            Cow::Owned(bytes),
+        ))
     }
 }
 
@@ -970,6 +1179,7 @@ pub enum PackageError {
         tensor: String,
         offset: u64,
     },
+    MisalignedDeviceRange(String),
     TensorInHeader(String),
     TensorOutOfBounds(String),
     OverlappingTensors {
@@ -1035,6 +1245,12 @@ impl fmt::Display for PackageError {
             ),
             Self::MisalignedOffset { tensor, offset } => {
                 write!(formatter, "misaligned offset {offset} for {tensor}")
+            }
+            Self::MisalignedDeviceRange(tensor) => {
+                write!(
+                    formatter,
+                    "device range length is not dtype-aligned for {tensor}"
+                )
             }
             Self::TensorInHeader(tensor) => {
                 write!(formatter, "tensor starts in manifest: {tensor}")

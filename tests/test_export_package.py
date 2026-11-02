@@ -213,7 +213,7 @@ def add_layer(dense, routed, prefix, hidden, hc_count, lowrank, value_heads, val
             )
 
 
-def parse_package(data, host=None):
+def parse_package(data, host=None, device=None):
     header_end = data.index(b'end\n') + 4
     lines = data[:header_end].decode('ascii').splitlines()
     tensors = {}
@@ -222,9 +222,19 @@ def parse_package(data, host=None):
         fields = line.split()
         if fields[0] == 'host_tensor' and host is not None:
             host[fields[1]] = {
-                'dtype': fields[2], 'shape': fields[3], 'file': fields[5],
+                'dtype': fields[2], 'shape': fields[3], 'layout': fields[4], 'file': fields[5],
                 'offset': int(fields[6]), 'byte_length': int(fields[7]), 'sha256': fields[8],
             }
+        if fields[0] == 'device_tensor' and device is not None:
+            device[fields[1]] = {
+                'dtype': fields[2], 'shape': fields[3], 'layout': fields[4],
+                'range_count': int(fields[5]), 'zero_tail': int(fields[6]), 'ranges': [],
+            }
+        if fields[0] == 'device_range' and device is not None:
+            device[fields[1]]['ranges'].append({
+                'file': fields[2], 'offset': int(fields[3]),
+                'byte_length': int(fields[4]), 'sha256': fields[5],
+            })
         fields = line.split()
         if fields[0] == 'tensor':
             tensors[fields[1]] = {
@@ -350,6 +360,50 @@ class ExportPackageTests(unittest.TestCase):
                     lines,
                 )
 
+    def test_reference_weights_match_embedded_upload_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            make_checkpoint(checkpoint)
+            export_package(0, checkpoint, root / 'embedded.qep')
+            result = export_package(0, checkpoint, root / 'reference.qep', reference_weights=True)
+            embedded_data = (root / 'embedded.qep').read_bytes()
+            reference_data = (root / 'reference.qep').read_bytes()
+            _, embedded, _ = parse_package(embedded_data)
+            device = {}
+            _, referenced, provenance = parse_package(reference_data, device=device)
+            self.assertEqual(result['device_reference_count'], 22)
+            self.assertEqual(len(device), 22)
+            self.assertEqual(len(referenced), 3)
+            self.assertEqual(
+                set(referenced),
+                {
+                    'layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q',
+                    'layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale',
+                    'layers.0.linear_attn.A_log',
+                },
+            )
+            self.assertLess(len(reference_data), len(embedded_data))
+            for name, descriptor in device.items():
+                stored = b''.join(
+                    (checkpoint / range_['file']).read_bytes()[
+                        range_['offset']:range_['offset'] + range_['byte_length']
+                    ]
+                    for range_ in descriptor['ranges']
+                ) + bytes(descriptor['zero_tail'])
+                original = embedded[name]
+                self.assertEqual(stored, payload(embedded_data, original), name)
+                self.assertEqual(descriptor['range_count'], len(descriptor['ranges']), name)
+                self.assertEqual(descriptor['dtype'], original['dtype'], name)
+                self.assertEqual(descriptor['shape'], original['shape'], name)
+                self.assertEqual(descriptor['layout'], original['layout'], name)
+                self.assertEqual(provenance[name][0], 'host-copy')
+            for name, descriptor in referenced.items():
+                self.assertEqual(
+                    payload(reference_data, descriptor), payload(embedded_data, embedded[name]), name,
+                )
+
     def test_layer_range_with_ple_keeps_the_table_outside_the_package(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -395,6 +449,43 @@ class ExportPackageTests(unittest.TestCase):
                 self.assertIn(
                     f"checkpoint table-{shard}.safetensors {hashlib.sha256(table).hexdigest()}", lines
                 )
+
+    def test_embedding_is_a_host_tensor_of_the_checkpoint_shard(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            make_checkpoint(checkpoint, layers=(0,))
+            config = json.loads((checkpoint / 'config.json').read_text())
+            config['text_config']['vocab_size'] = 5
+            (checkpoint / 'config.json').write_text(json.dumps(config, sort_keys=True))
+            name = 'model.language_model.embed_tokens.weight'
+            rows = bytes(range(5 * 16 * 2))
+            write_safetensors(checkpoint / 'embed.safetensors', {
+                'lm_head.weight': ('BF16', (2,), b'\x00' * 4),
+                name: ('BF16', (5, 16), rows),
+            })
+            index = json.loads((checkpoint / 'model.safetensors.index.json').read_text())
+            index['weight_map'][name] = 'embed.safetensors'
+            (checkpoint / 'model.safetensors.index.json').write_text(json.dumps(index))
+            with self.assertRaises(ExportError):
+                export_package(1, checkpoint, root / 'bad.qep', embedding=True)
+            result = export_package(0, checkpoint, root / 'rank0.qep', embedding=True)
+            data = (root / 'rank0.qep').read_bytes()
+            host = {}
+            lines, tensors, provenance = parse_package(data, host)
+            self.assertEqual(result['host_tensor_count'], 1)
+            self.assertNotIn('embed_tokens.weight', tensors)
+            descriptor = host['embed_tokens.weight']
+            self.assertEqual((descriptor['dtype'], descriptor['shape'], descriptor['file']),
+                             ('bf16', '5,16', 'embed.safetensors'))
+            shard = (checkpoint / 'embed.safetensors').read_bytes()
+            stored = shard[descriptor['offset']:descriptor['offset'] + descriptor['byte_length']]
+            self.assertEqual(stored, rows)
+            self.assertEqual(descriptor['sha256'], hashlib.sha256(stored).hexdigest())
+            self.assertEqual(provenance['embed_tokens.weight'], ('host-copy', [name]))
+            self.assertIn(f"checkpoint embed.safetensors {hashlib.sha256(shard).hexdigest()}", lines)
+            self.assertFalse(any(line.startswith('state ple_conv') for line in lines))
 
     def test_qsa_layer_exports_attention_indexer_and_cache_states(self):
         with tempfile.TemporaryDirectory() as temporary:

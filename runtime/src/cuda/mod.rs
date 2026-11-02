@@ -272,6 +272,11 @@ impl Context {
         })
     }
 
+    /// (free, total) device memory in bytes, as cuMemGetInfo reports it for this context.
+    pub fn memory_info(&self) -> Result<(usize, usize)> {
+        self.inner.driver.memory_get_info()
+    }
+
     pub fn load_module(&self, image: &[u8]) -> Result<Module<'_>> {
         if image.is_empty() {
             return Err(CudaError::InvalidLength {
@@ -457,6 +462,17 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
         Ok(ffi::host_slice_mut(
             self.allocation.allocation.pointer.get() as *mut T,
             self.len,
+        ))
+    }
+
+    pub fn as_mut_bytes(&mut self) -> Result<&mut [u8]> {
+        if self.allocation.in_flight.get() {
+            return Err(CudaError::HostInFlight);
+        }
+        let len = self.byte_len();
+        Ok(ffi::host_slice_mut(
+            self.allocation.allocation.pointer.get() as *mut u8,
+            len,
         ))
     }
 
@@ -993,6 +1009,16 @@ impl<'ctx> Stream<'ctx> {
         destination: &DeviceBuffer<'ctx, T>,
         destination_offset: usize,
     ) -> Result<()> {
+        self.copy_from_host_range_async(source, destination, destination_offset)?;
+        self.record_event()?.synchronize()
+    }
+
+    pub fn copy_from_host_range_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, T>,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+    ) -> Result<()> {
         let destination_end = destination_offset.checked_add(source.len);
         if destination_end.is_none_or(|end| end > destination.len) {
             return Err(CudaError::InvalidLength {
@@ -1021,7 +1047,7 @@ impl<'ctx> Stream<'ctx> {
             Resource::Device(Rc::clone(&destination.allocation)),
             Resource::Host(Rc::clone(&source.allocation)),
         ]);
-        self.record_event()?.synchronize()
+        Ok(())
     }
 
     pub fn copy_to_host<T: Element>(

@@ -7,6 +7,7 @@ use super::{
     ReferenceError, combine, decode_bf16, dimensions, linear, rms_norm, sigmoid,
 };
 use crate::execution_package::{DType, ExecutionShape, Layout, ValidatedPackage};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// Hyperparameters the package does not carry; its `config_sha256` pins the config.json they come
@@ -476,7 +477,13 @@ impl<'a> QsaLayerReference<'a> {
         let intermediate = config.intermediate_size;
         let hc = |role: &str| hyper_connection(package, &format!("{prefix}{role}"), &config);
         let raw = |suffix: &str, dtype, layout, shape: &[usize]| {
-            tensor_bytes(package, &format!("{prefix}{suffix}"), dtype, layout, shape)
+            Ok::<Cow<'_, [u8]>, ReferenceError>(Cow::Borrowed(tensor_bytes(
+                package,
+                &format!("{prefix}{suffix}"),
+                dtype,
+                layout,
+                shape,
+            )?))
         };
         let experts = config.num_experts;
         let layer = Layer0Reference {

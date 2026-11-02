@@ -20,6 +20,8 @@ pub(crate) struct KernelSpec {
     pub shared_memory_bytes: u32,
     /// Alternative tile builds with the same arguments; `name` holds the variant label.
     pub variants: Vec<KernelSpec>,
+    /// Integer compile-time constants the cubin was built with (booleans omitted).
+    pub constexprs: BTreeMap<String, u32>,
 }
 
 /// Tuning-table name for a kernel's top-level build.
@@ -159,7 +161,16 @@ fn compiled_kernel(
             "{name} needs {shared_memory_bytes} bytes of shared memory, above 48 KiB"
         )));
     }
+    let mut constexprs = BTreeMap::new();
+    if let Some(values) = entry.get("constexprs") {
+        for (key, value) in object(values, "kernel.constexprs")? {
+            if let Json::Number(_) = value {
+                constexprs.insert(key.clone(), number(value, "kernel.constexprs")?);
+            }
+        }
+    }
     let spec = KernelSpec {
+        constexprs,
         grid: Grid::parse(string(required(entry, "grid")?, "kernel.grid")?)?,
         name,
         entry_symbol: string(required(entry, "entry_symbol")?, "kernel.entry_symbol")?.to_owned(),

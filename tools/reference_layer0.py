@@ -93,6 +93,18 @@ class RequestOutput:
         )
 
 
+def qsa_tied_blocks(selected: np.ndarray, scores: np.ndarray, ratio: int = 4) -> np.ndarray:
+    """The reference's exact top-k cutoff-tie set, or empty when the cutoff is unique."""
+    tokens = selected[: selected[-1]]
+    blocks = np.unique(tokens // ratio)
+    blocks = blocks[blocks < len(scores)]
+    if not blocks.size:
+        return np.zeros(0, np.int32)
+    cutoff = np.float32(min(scores[block] for block in blocks))
+    tied = [int(block) for block in range(len(scores)) if np.float32(scores[block]).tobytes() == cutoff.tobytes()]
+    return np.asarray(tied if len(tied) > 1 else [], np.int32)
+
+
 @dataclass
 class LayerOutput(RequestOutput):
     """One layer of a range step; PLE layers add the post-token short-convolution histories.
@@ -104,6 +116,10 @@ class LayerOutput(RequestOutput):
     attn_output: np.ndarray | None = None
     selected: np.ndarray | None = None
     qsa_cache: "QSACache | None" = None
+    # Per token: the indexer score of each complete block (QSA layers).
+    qsa_scores: list | None = None
+    qsa_exact_tie: np.ndarray | None = None
+    qsa_tied_blocks: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -866,6 +882,10 @@ def _run_layer(
             teacher_force=teacher_force,
             teacher_logits=teacher_logits,
         )
+        tied = [qsa_tied_blocks(token.selected, token.scores) for token in step.attention]
+        tied_blocks = np.full((len(tied), max((len(row) for row in tied), default=0)), -1, np.int32)
+        for row, blocks in enumerate(tied):
+            tied_blocks[row, : len(blocks)] = blocks
         return LayerOutput(
             streams=step.streams,
             pending_block=step.pending_block,
@@ -880,6 +900,9 @@ def _run_layer(
             attn_output=np.stack([token.output for token in step.attention]),
             selected=np.stack([token.selected for token in step.attention]),
             qsa_cache=cache,
+            qsa_scores=[token.scores for token in step.attention],
+            qsa_exact_tie=np.asarray([bool(len(blocks)) for blocks in tied], np.bool_),
+            qsa_tied_blocks=tied_blocks,
         )
     combined = np.stack([
         layer._combine(token, *((pending[0][index], pending[1][index]) if pending else (None, None)))

@@ -3,7 +3,10 @@
 
 The PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard tensor becomes a
 `host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
-maps those files read-only and checks every hash before use.
+maps those files read-only and checks every hash before use. `--embedding` (ranges starting at
+layer 0, PP rank 0) adds the BF16 token embedding the same way, as host tensor
+`embed_tokens.weight`. `--reference-weights` assembles device tensors from ordered checkpoint
+ranges plus an optional zero tail. Only data changed by quantization or dtype conversion stays embedded.
 """
 
 import argparse
@@ -617,15 +620,56 @@ class ConfigValue:
 
 
 class HostTensor:
-    def __init__(self, name, source):
+    def __init__(self, name, source, dtype=None, shape=None, layout="row-major"):
         self.name = name
         self.source = source
-        self.dtype = source.dtype
-        self.shape = source.shape
+        self.dtype = source.dtype if dtype is None else dtype
+        self.shape = source.shape if shape is None else tuple(shape)
+        self.layout = layout
         self.file = Path(source.shard.path).name
         self.offset = source.shard.data_start + source.start
         self.byte_length = source.byte_length
         self.sha256 = None
+
+
+class DeviceRange:
+    def __init__(self, source):
+        self.path = source.shard.path
+        self.file = Path(source.shard.path).name
+        self.offset = source.shard.data_start + source.start
+        self.byte_length = source.byte_length
+        self.sha256 = None
+
+
+class DeviceTensor:
+    def __init__(self, tensor, ranges, zero_tail):
+        self.name = tensor.name
+        self.dtype = tensor.dtype
+        self.shape = tensor.shape
+        self.layout = tensor.layout
+        self.sources = tensor.sources
+        self.ranges = ranges
+        self.zero_tail = zero_tail
+
+
+def by_reference(tensor):
+    """Byte-preserving copies, joins and stacks can reference ordered checkpoint ranges."""
+    transforms = {"copy", "reshape-row-major", "concat0", "concat0-zero-pad16", "stack0", "stack0-gate-up"}
+    if tensor.transform not in transforms or any(not hasattr(source, "shard") for source in tensor.sources):
+        return None
+    ranges = []
+    for source in tensor.sources:
+        current = DeviceRange(source)
+        previous = ranges[-1] if ranges else None
+        if previous and previous.path == current.path and previous.offset + previous.byte_length == current.offset:
+            previous.byte_length += current.byte_length
+        else:
+            ranges.append(current)
+    referenced_bytes = sum(source.byte_length for source in tensor.sources)
+    zero_tail = tensor.byte_length - referenced_bytes
+    if zero_tail < 0:
+        raise ExportError(f"{tensor.name}: reference ranges exceed the tensor byte length")
+    return DeviceTensor(tensor, ranges, zero_tail)
 
 
 def build_ple(checkpoint, layer):
@@ -762,11 +806,27 @@ def hash_host_tensors(host):
         list(pool.map(run, by_file.items()))
 
 
+def hash_device_tensors(device):
+    by_file = {}
+    for tensor in device:
+        for range_ in tensor.ranges:
+            by_file.setdefault(range_.path, []).append(range_)
+
+    def run(item):
+        path, ranges = item
+        bounds = [(range_.offset, range_.offset + range_.byte_length) for range_ in ranges]
+        for range_, digest in zip(ranges, hash_file_and_ranges(path, bounds)):
+            range_.sha256 = digest
+
+    with ThreadPoolExecutor(max_workers=min(8, len(by_file) or 1)) as pool:
+        list(pool.map(run, by_file.items()))
+
+
 def align(value):
     return (value + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
 
 
-def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
+def manifest_lines(checkpoint, tensors, host, device, layers, file_bytes, project_root):
     text = checkpoint.config["text_config"]
     qsa = any(is_qsa_layer(text, layer) for layer in layers)
     gdn = not all(is_qsa_layer(text, layer) for layer in layers)
@@ -794,7 +854,8 @@ def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
             f"file_bytes {file_bytes}",
         )
     )
-    states = (STATES if gdn else ()) + (QSA_STATES if qsa else ()) + (PLE_STATES if host else ())
+    ple = any(layer + 1 in text.get("ple_layer_ids", []) for layer in layers)
+    states = (STATES if gdn else ()) + (QSA_STATES if qsa else ()) + (PLE_STATES if ple else ())
     tolerances = (TOLERANCES if gdn else ()) + (QSA_TOLERANCES if qsa else ())
     # Dict keys dedupe the records both layer kinds share (hc_streams, position, layer_output, ...).
     for name, dtype, shape, layout in {state[0]: state for state in states}.values():
@@ -809,22 +870,35 @@ def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
         )
     for tensor in host:
         lines.append(
-            f"host_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} row-major "
+            f"host_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} {tensor.layout} "
             f"{tensor.file} {tensor.offset} {tensor.byte_length} {tensor.sha256}"
         )
+    for tensor in device:
+        lines.append(
+            f"device_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} "
+            f"{tensor.layout} {len(tensor.ranges)} {tensor.zero_tail}"
+        )
+        for range_ in tensor.ranges:
+            lines.append(
+                f"device_range {tensor.name} {range_.file} {range_.offset} "
+                f"{range_.byte_length} {range_.sha256}"
+            )
     for tensor in tensors:
         sources = ",".join(source.name for source in tensor.sources)
         lines.append(f"provenance {tensor.name} {tensor.transform} {sources}")
     for tensor in host:
         lines.append(f"provenance {tensor.name} host-copy {tensor.source.name}")
+    for tensor in device:
+        sources = ",".join(source.name for source in tensor.sources)
+        lines.append(f"provenance {tensor.name} host-copy {sources}")
     lines.append("end")
     return lines
 
 
-def build_manifest(checkpoint, tensors, host, layers, project_root):
+def build_manifest(checkpoint, tensors, host, device, layers, project_root):
     file_bytes = 0
     for _ in range(100):
-        lines = manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root)
+        lines = manifest_lines(checkpoint, tensors, host, device, layers, file_bytes, project_root)
         offset = align(len("\n".join(lines).encode("ascii")) + 1)
         for tensor in tensors:
             tensor.offset = offset
@@ -836,12 +910,21 @@ def build_manifest(checkpoint, tensors, host, layers, project_root):
     raise ExportError("manifest offsets did not converge")
 
 
-def export_package(layers, checkpoint_dir, output_file, head=False, mtp=False):
-    """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix."""
+def export_package(
+    layers, checkpoint_dir, output_file, embedding=False, reference_weights=False,
+    head=False, mtp=False,
+):
+    """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix.
+    `embedding` adds the token embedding as a host tensor (ranges that start at layer 0).
+    `head` adds the final HC mixer + lm_head and `mtp` the unexecuted mtp.* section
+    (ranges that end at the last model layer; docs/rank1.md).
+    `reference_weights` leaves unchanged direct device weights in the checkpoint."""
     first, last = (layers, layers) if isinstance(layers, int) else layers
     layers = list(range(first, last + 1))
     if not layers or first < 0:
         raise ExportError("layer range must be nonempty and ascending")
+    if embedding and first != 0:
+        raise ExportError("the token embedding belongs to a range that starts at layer 0")
     output = Path(output_file)
     checkpoint = Checkpoint(checkpoint_dir)
     try:
@@ -856,6 +939,7 @@ def export_package(layers, checkpoint_dir, output_file, head=False, mtp=False):
         project_root = Path(__file__).resolve().parents[1]
         tensors = []
         host = []
+        device = []
         for layer in layers:
             tensors.extend(build_tensors(checkpoint, layer))
             # vLLM attaches PLE to zero-based layer i when i + 1 is in ple_layer_ids (model.py:209-224).
@@ -873,10 +957,25 @@ def export_package(layers, checkpoint_dir, output_file, head=False, mtp=False):
             tensors.extend(build_head(checkpoint))
         if mtp:
             tensors.extend(build_mtp(checkpoint))
+        if embedding:
+            # vLLM embeds on PP rank 0 and repeats the row per HC stream (model.py:539-540).
+            source = expect(
+                checkpoint.tensor("model.language_model.embed_tokens.weight"),
+                "bf16",
+                (text["vocab_size"], text["hidden_size"]),
+            )
+            host.append(HostTensor("embed_tokens.weight", source))
+        reference_count = 0
+        if reference_weights:
+            referenced = [by_reference(tensor) for tensor in tensors]
+            reference_count = sum(tensor is not None for tensor in referenced)
+            device.extend(tensor for tensor in referenced if tensor is not None)
+            tensors = [tensor for tensor, reference in zip(tensors, referenced) if reference is None]
         for tensor in tensors:
             tensor.hash()
         hash_host_tensors(host)
-        header = build_manifest(checkpoint, tensors, host, layers, project_root)
+        hash_device_tensors(device)
+        header = build_manifest(checkpoint, tensors, host, device, layers, project_root)
         if tensors[0].offset != align(len(header)):
             raise ExportError("internal manifest alignment error")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -910,6 +1009,8 @@ def export_package(layers, checkpoint_dir, output_file, head=False, mtp=False):
             "sha256": sha256_file(output),
             "tensor_count": len(tensors),
             "host_tensor_count": len(host),
+            "device_reference_count": reference_count,
+            "device_range_count": sum(len(tensor.ranges) for tensor in device),
         }
     finally:
         checkpoint.close()
@@ -921,6 +1022,8 @@ def main():
     parser.add_argument("--layers", help="inclusive layer range such as 0-2")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--embedding", action="store_true", help="add embed_tokens as a host tensor (first layer 0)")
+    parser.add_argument("--reference-weights", action="store_true", help="reference unchanged direct weights in the checkpoint")
     parser.add_argument("--head", action="store_true", help="append final HC mixer + lm_head (rank 1)")
     parser.add_argument("--mtp", action="store_true", help="append mtp.* tensors verbatim (unexecuted)")
     args = parser.parse_args()
@@ -932,7 +1035,10 @@ def main():
     else:
         layers = args.layer
     try:
-        result = export_package(layers, args.checkpoint, args.output, head=args.head, mtp=args.mtp)
+        result = export_package(
+            layers, args.checkpoint, args.output, embedding=args.embedding,
+            reference_weights=args.reference_weights, head=args.head, mtp=args.mtp,
+        )
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")
     print(json.dumps(result, sort_keys=True))

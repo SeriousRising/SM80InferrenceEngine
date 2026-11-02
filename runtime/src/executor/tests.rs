@@ -314,6 +314,7 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
         tokens_bf16: vec![0; tokens * HC_WIDTH],
         token_ids: (0..tokens as i64).map(|token| 100 + token).collect(),
         entry_pending: None,
+        layer_inputs: Vec::new(),
     }
 }
 
@@ -406,6 +407,102 @@ fn load_uploads_with_one_fence() {
             .count(),
         1
     );
+}
+
+#[test]
+fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
+    let ctx = context();
+    mock::enable_upload_contents();
+    let directory = kernels();
+    let checkpoint = Directory::new();
+    let reference_name = "layers.0.linear_attn.dt_bias";
+    let reference_bytes = [0x34, 0x12, 0x56, 0x78, 0, 0];
+    std::fs::write(
+        checkpoint.0.join("weights.bin"),
+        [0, 0, 0, 0x34, 0x12, 0, 0, 0, 0, 0x56, 0x78],
+    )
+    .unwrap();
+    let tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            let (shape, payload) = if spec.name == "linear_attn.dt_bias" {
+                (vec![3], reference_bytes.to_vec())
+            } else {
+                (vec![1], vec![0; spec.dtype.byte_width() as usize])
+            };
+            (
+                format!("layers.0.{}", spec.name),
+                spec.dtype,
+                shape,
+                payload,
+            )
+        })
+        .collect();
+    let shape = "shape gdn_decode 0 1 16 4".to_owned();
+    let embedded = build_package(&tensors, std::slice::from_ref(&shape));
+    let extra = [
+        shape,
+        format!("device_tensor {reference_name} bf16 3 row-major 2 2"),
+        format!(
+            "device_range {reference_name} weights.bin 3 2 {}",
+            digest_hex(sha256(&reference_bytes[..2]).as_bytes())
+        ),
+        format!(
+            "device_range {reference_name} weights.bin 9 2 {}",
+            digest_hex(sha256(&reference_bytes[2..4]).as_bytes())
+        ),
+        format!("provenance {reference_name} host-copy synthetic.source"),
+    ];
+    let referenced_tensors: Vec<_> = tensors
+        .iter()
+        .filter(|tensor| tensor.0 != reference_name)
+        .cloned()
+        .collect();
+    let referenced = build_package(&referenced_tensors, &extra);
+    let mut malformed = referenced.clone();
+    let needle = b"bf16 3 row-major 2 2";
+    let at = malformed
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap()
+        + needle.len()
+        - 1;
+    malformed[at] = b'3';
+    assert!(matches!(
+        ExecutionPackage::parse(&malformed).unwrap().validate(),
+        Err(PackageError::MisalignedDeviceRange(name)) if name == reference_name
+    ));
+
+    let _embedded = load(&ctx, &embedded, &directory);
+    let mut embedded_uploads = mock::upload_contents();
+    let embedded_range = embedded_uploads
+        .iter()
+        .position(|bytes| bytes == &reference_bytes)
+        .unwrap();
+    embedded_uploads.remove(embedded_range);
+    embedded_uploads.sort();
+    mock::clear_uploads();
+    let options = ExecutorOptions {
+        host_dir: Some(checkpoint.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let options = open_host_tensors(&referenced, &options).unwrap().0;
+    let _referenced = load_with(&ctx, &referenced, &directory, &options).unwrap();
+    let mut referenced_uploads = mock::upload_contents();
+    let tail = referenced_uploads.split_off(referenced_uploads.len() - 1);
+    assert_eq!(tail, [reference_bytes.to_vec()]);
+    referenced_uploads.sort();
+    assert_eq!(referenced_uploads, embedded_uploads);
+    std::fs::write(checkpoint.0.join("weights.bin"), [0; 11]).unwrap();
+    let options = ExecutorOptions {
+        host_dir: Some(checkpoint.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let options = open_host_tensors(&referenced, &options).unwrap().0;
+    let error = load_with(&ctx, &referenced, &directory, &options)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
 }
 
 #[test]
@@ -835,6 +932,58 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
 }
 
 #[test]
+fn cuda_graph_id_only_requests_use_token_count() {
+    let ctx = context();
+    let package = hybrid_package_through(3, true);
+    let (directory, table, qsa) = (kernels(), embedding_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize(request, &fresh_state()).unwrap();
+    let embedded = || DecodeRequest {
+        tokens_bf16: Vec::new(),
+        token_ids: vec![2, 5],
+        ..decode(request, 0)
+    };
+    executor.step(&[embedded()]).unwrap();
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 1).unwrap();
+    mock::clear_graph_launches();
+    executor.step(&[embedded()]).unwrap();
+    assert_eq!(mock::graph_launch_count(), 1);
+}
+
+#[test]
+fn cuda_graph_key_distinguishes_layer_input_mode() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize(request, &fresh_state()).unwrap();
+    executor.step(&[decode(request, 2)]).unwrap();
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 1).unwrap();
+    let input = || LayerInput {
+        streams_bf16: vec![0; 2 * HC_WIDTH],
+        block_bf16: vec![0; 2 * HIDDEN_SIZE],
+        injection_bf16: vec![0; 2 * HC_STREAMS],
+    };
+    let mut isolated = decode(request, 2);
+    isolated.layer_inputs = (1..4).map(|_| input()).collect();
+    executor.step(&[isolated]).unwrap();
+    assert_eq!(executor.graph_bucket_count(), 2);
+}
+
+#[test]
 fn cuda_graph_captures_tuned_grouped_moe_and_alignment() {
     let ctx = context();
     let package = tiny_package();
@@ -844,8 +993,8 @@ fn cuda_graph_captures_tuned_grouped_moe_and_alignment() {
         ..write_moe_tuning(
             &directory,
             &[
-                ("nvfp4_gate_up", 1, "grouped_m16_n32_k128_w4"),
-                ("nvfp4_down", 1, "grouped_m16_n32_k128_w4"),
+                ("nvfp4_gate_up", 80, "grouped_m16_n32_k128_w4"),
+                ("nvfp4_down", 80, "grouped_m16_n32_k128_w4"),
             ],
         )
     };
@@ -2388,12 +2537,29 @@ const QSA_MANIFEST: &str = include_str!("../../../docs/kernels-qsa.manifest.json
 
 /// GDN layers 0..=2 (PLE on layer 1) and QSA layer 3 with `[1]` shapes, `hybrid_decode 0-3`.
 fn hybrid_package() -> Vec<u8> {
-    let mut tensors: Vec<_> = (0..=3_u32)
+    hybrid_package_through(3, false)
+}
+
+const EMBEDDING_FILE: &str = "embed.bin";
+const TEST_VOCAB: usize = 8;
+
+/// `[TEST_VOCAB, 2560]` BF16 rows whose values encode (token, column).
+fn embedding_table() -> Vec<u8> {
+    (0..TEST_VOCAB * HIDDEN_SIZE)
+        .flat_map(|index| ((index / HIDDEN_SIZE * 1000 + index % 997) as u16).to_le_bytes())
+        .collect()
+}
+
+/// Layers 0..=last in the real [linear x3, full] pattern (QSA at 3, 7, ...), PLE at layer 1, and
+/// optionally the token embedding as a host tensor.
+fn hybrid_package_through(last: u32, embedding: bool) -> Vec<u8> {
+    let qsa = |layer: u32| layer % 4 == 3;
+    let mut tensors: Vec<_> = (0..=last)
         .flat_map(|layer| {
-            let mixer: &[TensorSpec] = if layer == 3 { QSA_TENSOR_SPECS } else { &[] };
+            let mixer: &[TensorSpec] = if qsa(layer) { QSA_TENSOR_SPECS } else { &[] };
             TENSOR_SPECS
                 .iter()
-                .filter(move |spec| !(layer == 3 && spec.name.starts_with("linear_attn.")))
+                .filter(move |spec| !(qsa(layer) && spec.name.starts_with("linear_attn.")))
                 .chain(mixer)
                 .map(move |spec| {
                     (
@@ -2406,18 +2572,25 @@ fn hybrid_package() -> Vec<u8> {
         })
         .collect();
     tensors.extend(ple_tensors());
-    build_package(
-        &tensors,
-        &[
-            "shape hybrid_decode 0-3 1 16 4".to_owned(),
-            format!(
-                "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
-                digest_hex(sha256(&ple_table()).as_bytes())
-            ),
-            "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
-                .to_owned(),
-        ],
-    )
+    let mut extra = vec![
+        format!("shape hybrid_decode 0-{last} 1 16 4"),
+        format!(
+            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
+            digest_hex(sha256(&ple_table()).as_bytes())
+        ),
+        "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
+            .to_owned(),
+    ];
+    if embedding {
+        let table = embedding_table();
+        extra.push(format!(
+            "host_tensor {EMBEDDING} bf16 {TEST_VOCAB},{HIDDEN_SIZE} row-major {EMBEDDING_FILE} 0 {} {}",
+            table.len(),
+            digest_hex(sha256(&table).as_bytes())
+        ));
+        extra.push(format!("provenance {EMBEDDING} host-copy synthetic"));
+    }
+    build_package(&tensors, &extra)
 }
 
 /// The QSA manifest with mock cubins, in its own directory like a `--set qsa` build.
@@ -2512,9 +2685,14 @@ fn hybrid_step_runs_layers_0_to_3_with_the_qsa_attention_section() {
 }
 
 fn fresh_state() -> InitialState {
+    fresh_state_for(&[false, false, false, true])
+}
+
+fn fresh_state_for(kinds: &[bool]) -> InitialState {
     InitialState {
-        layers: [false, false, false, true]
-            .into_iter()
+        layers: kinds
+            .iter()
+            .copied()
             .map(|qsa| {
                 if qsa {
                     LayerState::default()
@@ -2680,7 +2858,8 @@ fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
     far.layers[3].qsa = Some(QsaHistory {
         key_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
         value_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
-        ring_bf16: Vec::new(),
+        // Position MAX-3 leaves an open compression group (MAX-2 positions), so the ring is due.
+        ring_bf16: vec![0; RING * INDEX_DIM],
         compressed_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) / 4 * INDEX_DIM],
     });
     executor.initialize(request, &far).unwrap();
@@ -2893,11 +3072,12 @@ fn real_capture_parses_through_the_mock_hybrid_executor() {
 }
 
 #[test]
-#[ignore = "set SM80_E1_DIR to the directory holding e1-range0-3-* references"]
-fn real_e1_range0_3_references_parse_through_the_mock_hybrid_executor() {
+#[ignore = "set SM80_E1_DIR to the directory holding e1-range0-3-* (or SM80_E1_LAST=23: e1-range0-23-*) references"]
+fn real_e1_range_references_parse_through_the_mock_hybrid_executor() {
     let directory = PathBuf::from(std::env::var_os("SM80_E1_DIR").unwrap());
+    let last: u32 = std::env::var("SM80_E1_LAST").map_or(3, |value| value.parse().unwrap());
     let ctx = context();
-    let package = hybrid_package();
+    let package = hybrid_package_through(last, false);
     let (kernels, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
     for shape in ["s0-b1-s0", "s1-b4-s4", "s2-b16-s2"] {
         let executor = load_range(
@@ -2910,8 +3090,8 @@ fn real_e1_range0_3_references_parse_through_the_mock_hybrid_executor() {
         // Mock device memory reads back zeros: only names, shapes and plumbing are checked.
         let report = e1::run_e1_with_executor(
             executor,
-            directory.join(format!("e1-range0-3-{shape}.inputs.npz")),
-            directory.join(format!("e1-range0-3-{shape}.npz")),
+            directory.join(format!("e1-range0-{last}-{shape}.inputs.npz")),
+            directory.join(format!("e1-range0-{last}-{shape}.npz")),
         )
         .unwrap();
         assert!(!report.vllm_envelope_passed);
@@ -2919,9 +3099,910 @@ fn real_e1_range0_3_references_parse_through_the_mock_hybrid_executor() {
             !report
                 .failures
                 .iter()
-                .any(|failure| failure.contains("missing"))
+                .any(|failure| failure.contains("missing")),
+            "{:?}",
+            report.failures
         );
     }
+}
+
+fn embedding_directory() -> Directory {
+    let directory = ple_directory();
+    std::fs::write(directory.0.join(EMBEDDING_FILE), embedding_table()).unwrap();
+    directory
+}
+
+#[test]
+fn ranges_hold_several_qsa_layers_each_with_its_own_caches_and_outputs() {
+    let ctx = context();
+    let package = hybrid_package_through(7, false);
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let mut executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    assert_eq!(
+        kinds,
+        [false, false, false, true, false, false, false, true]
+    );
+    let request = executor.acquire().unwrap();
+    executor
+        .initialize(request, &fresh_state_for(&kinds))
+        .unwrap();
+    mock::clear_launches();
+    let output = executor.step(&[decode(request, 2)]).unwrap();
+    let selects = mock::launches()
+        .iter()
+        .filter(|launch| launch.name == "qsa_select_kernel")
+        .count();
+    assert_eq!(selects, 2);
+    for layer in [3, 7] {
+        let snapshots = &output.layers[layer].requests[0].snapshots;
+        assert_eq!(snapshots[1].qsa_selection.len(), SELECTION_STRIDE);
+        assert_eq!(snapshots[1].qsa_gated_bf16.len(), qsa::ATTENTION_WIDTH);
+    }
+    let address = |position, buffer| match executor.qsa_operand(position, buffer).unwrap() {
+        QsaOperand::Bf16(buffer) => buffer.address(),
+        QsaOperand::I32(buffer) => buffer.address(),
+        QsaOperand::F32(buffer) => buffer.address(),
+    };
+    for buffer in [
+        qsa::Buffer::Gated,
+        qsa::Buffer::Selection,
+        qsa::Buffer::KeyCache,
+        qsa::Buffer::Ring,
+    ] {
+        assert_ne!(address(3, buffer), address(7, buffer), "{buffer:?}");
+    }
+    // Scores are per layer too and remain addressable after the whole range ran.
+    assert_ne!(
+        address(3, qsa::Buffer::Scores),
+        address(7, qsa::Buffer::Scores)
+    );
+    assert_eq!(
+        address(3, qsa::Buffer::QueryStart),
+        address(7, qsa::Buffer::QueryStart)
+    );
+    executor.commit(request, 1).unwrap();
+}
+
+#[test]
+fn cuda_graph_covers_six_qsa_layers_with_fixed_per_layer_caches() {
+    let ctx = context();
+    let package = hybrid_package_through(23, false);
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        moe_tuning: write_moe_tuning(
+            &directory,
+            &[
+                ("nvfp4_gate_up", 80, "grouped_m16_n32_k128_w4"),
+                ("nvfp4_down", 80, "grouped_m16_n32_k128_w4"),
+            ],
+        )
+        .moe_tuning,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    assert_eq!(kinds.iter().filter(|&&qsa| qsa).count(), 6);
+    let cache_addresses: Vec<_> = [3, 7, 11, 15, 19, 23]
+        .into_iter()
+        .map(|position| {
+            match executor
+                .qsa_operand(position, qsa::Buffer::KeyCache)
+                .unwrap()
+            {
+                QsaOperand::Bf16(buffer) => buffer.address(),
+                _ => unreachable!(),
+            }
+        })
+        .collect();
+    let request = executor.acquire().unwrap();
+    executor
+        .initialize(request, &fresh_state_for(&kinds))
+        .unwrap();
+    executor.step(&[decode(request, 2)]).unwrap();
+    assert_eq!(
+        mock::captured_launches()
+            .iter()
+            .filter(|launch| launch.name == "qsa_select_kernel")
+            .count(),
+        6
+    );
+    assert_eq!(
+        mock::captured_launches()
+            .iter()
+            .filter(|launch| launch.name == "moe_align_block_size_kernel")
+            .count(),
+        24
+    );
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 1).unwrap();
+    mock::clear_graph_launches();
+    executor.step(&[decode(request, 2)]).unwrap();
+    assert_eq!(mock::graph_launch_count(), 1);
+    for (position, &address) in [3, 7, 11, 15, 19, 23].into_iter().zip(&cache_addresses) {
+        match executor
+            .qsa_operand(position, qsa::Buffer::KeyCache)
+            .unwrap()
+        {
+            QsaOperand::Bf16(buffer) => assert_eq!(buffer.address(), address),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn footprint_is_exactly_what_the_executor_allocates() {
+    for (last, layer_inputs) in [(3, false), (7, true)] {
+        let ctx = context();
+        let package = hybrid_package_through(last, false);
+        let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            layer_inputs,
+            max_context: Some(1024),
+            ..hybrid_options(&package, &table, &qsa)
+        };
+        let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+        let footprint = executor.footprint();
+        assert_eq!(footprint.allocated(), mock::allocated_bytes());
+        assert_eq!(footprint.reserve, DEVICE_RESERVE_BYTES);
+        assert!(footprint.qsa_cache > 0 && footprint.ple_state > 0);
+        assert_eq!(footprint.layer_inputs > 0, layer_inputs);
+        assert!(footprint.to_string().contains("gdn_state="));
+    }
+}
+
+#[test]
+fn load_refuses_a_range_that_does_not_fit_in_free_device_memory() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    let needed = load_range(&ctx, &package, &directory, &options)
+        .unwrap()
+        .footprint()
+        .total();
+    mock::set_memory_info(needed - 1, 64 << 30);
+    let allocated = mock::allocated_bytes();
+    let Err(error) = load_range(&ctx, &package, &directory, &options) else {
+        panic!("load must fail when free memory is short");
+    };
+    let ExecutorError::DeviceMemory {
+        footprint, free, ..
+    } = &error
+    else {
+        panic!("unexpected error {error}");
+    };
+    assert_eq!((footprint.total(), *free), (needed, needed - 1));
+    let message = error.to_string();
+    assert!(message.contains("--max-context") && message.contains("weights="));
+    assert_eq!(
+        mock::allocated_bytes(),
+        allocated,
+        "nothing may be allocated before the check"
+    );
+    mock::set_memory_info(needed, 64 << 30);
+    load_range(&ctx, &package, &directory, &options).unwrap();
+}
+
+#[test]
+fn token_ids_are_embedded_once_per_hc_stream_when_streams_are_omitted() {
+    let ctx = context();
+    let package = hybrid_package_through(3, true);
+    let (directory, table, qsa) = (kernels(), embedding_directory(), qsa_kernels());
+    let mut executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .unwrap();
+    assert!(executor.has_embedding());
+    let request = executor.acquire().unwrap();
+    executor.initialize(request, &fresh_state()).unwrap();
+    let embedded = |ids: Vec<i64>| DecodeRequest {
+        tokens_bf16: Vec::new(),
+        token_ids: ids,
+        ..decode(request, 0)
+    };
+    assert!(matches!(
+        executor.step(&[embedded(vec![2, TEST_VOCAB as i64])]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    executor.step(&[embedded(vec![2, 5])]).unwrap();
+    let staged = executor.staging.inputs.as_slice().unwrap();
+    let rows = embedding_table();
+    for (token, id) in [2_usize, 5].into_iter().enumerate() {
+        let row: Vec<u16> = rows[id * HIDDEN_SIZE * 2..(id + 1) * HIDDEN_SIZE * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| u16::from_le_bytes(*bytes))
+            .collect();
+        for stream in 0..HC_STREAMS {
+            let start = token * HC_WIDTH + stream * HIDDEN_SIZE;
+            assert_eq!(staged[start..start + HIDDEN_SIZE], row[..]);
+        }
+    }
+    executor.commit(request, 1).unwrap();
+
+    // A range that does not start at layer 0 has no embedding to run.
+    let options = ExecutorOptions {
+        layers: Some((1, 3)),
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert!(!executor.has_embedding());
+    let request = executor.acquire().unwrap();
+    let state = InitialState {
+        layers: fresh_state().layers[1..].to_vec(),
+        ..fresh_state()
+    };
+    executor.initialize(request, &state).unwrap();
+    assert!(matches!(
+        executor.step(&[DecodeRequest {
+            tokens_bf16: Vec::new(),
+            ..decode(request, 2)
+        }]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+}
+
+#[test]
+fn isolated_requests_take_their_own_inputs_at_every_later_layer() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let chained = executor.acquire().unwrap();
+    let isolated = executor.acquire().unwrap();
+    for request in [chained, isolated] {
+        executor.initialize(request, &fresh_state()).unwrap();
+    }
+    let tokens = 3;
+    let input = |layer: u16| LayerInput {
+        streams_bf16: vec![layer; tokens * HC_WIDTH],
+        block_bf16: vec![layer + 10; tokens * HIDDEN_SIZE],
+        injection_bf16: vec![layer + 20; tokens * HC_STREAMS],
+    };
+    let mut wrong = decode(isolated, tokens);
+    wrong.layer_inputs = vec![input(1)];
+    assert!(matches!(
+        executor.step(&[wrong]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    let mut request = decode(isolated, tokens);
+    request.layer_inputs = (1..4).map(input).collect();
+    let before = mock::device_copies().len();
+    executor.step(&[decode(chained, 2), request]).unwrap();
+    let inputs = executor.layer_inputs.as_ref().unwrap();
+    let flat = MAX_TOKENS * MAX_REQUESTS;
+    // The isolated request's tokens follow the chained request's two (compact rows 2..5).
+    let staged = inputs.staged_streams.as_slice().unwrap();
+    for layer in 0..3 {
+        let row = layer * flat + 2;
+        assert_eq!(staged[row * HC_WIDTH], layer as u16 + 1);
+    }
+    let copies = &mock::device_copies()[before..];
+    for layer in 0..3 {
+        let row = layer * flat + 2;
+        for (source, target, width) in [
+            (&inputs.streams, &executor.scratch.streams_b, HC_WIDTH),
+            (&inputs.block, &executor.scratch.pending_block, HIDDEN_SIZE),
+            (
+                &inputs.injection,
+                &executor.scratch.pending_injection,
+                HC_STREAMS,
+            ),
+        ] {
+            let expected = mock::DeviceCopy {
+                source: source.address() + (row * width * 2) as u64,
+                destination: target.address() + (2 * width * 2) as u64,
+                bytes: tokens * width * 2,
+            };
+            assert_eq!(
+                copies.iter().filter(|copy| **copy == expected).count(),
+                1,
+                "layer {} entry copy of width {width}",
+                layer + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn isolated_step_supports_six_qsa_layers_and_id_only_requests() {
+    let ctx = context();
+    let package = hybrid_package_through(23, true);
+    let (directory, table, qsa) = (kernels(), embedding_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    assert_eq!(kinds.iter().filter(|&&qsa| qsa).count(), 6);
+    let request = executor.acquire().unwrap();
+    executor
+        .initialize(request, &fresh_state_for(&kinds))
+        .unwrap();
+    let decodes = [DecodeRequest {
+        tokens_bf16: Vec::new(),
+        token_ids: vec![2, 5],
+        ..decode(request, 0)
+    }];
+    let injections: Vec<_> = (1..=23_u16)
+        .map(|layer| LayerInjection {
+            streams_bf16: vec![vec![layer; 2 * HC_WIDTH]],
+            pending_block_bf16: Some(vec![vec![layer; 2 * HIDDEN_SIZE]]),
+            pending_injection_bf16: Some(vec![vec![layer; 2 * HC_STREAMS]]),
+        })
+        .collect();
+    let (output, timing) = executor.step_isolated_timed(&decodes, &injections).unwrap();
+    assert!(!timing.graph.replay);
+    assert_eq!(output.layers.len(), 24);
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|launch| launch.name == "qsa_select_kernel")
+            .count(),
+        6
+    );
+    assert_eq!(mock::graph_launch_count(), 0);
+    for layer in [3, 7, 11, 15, 19, 23] {
+        assert_eq!(output.layers[layer].requests[0].snapshots.len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "set SM80_RANGE_PACKAGE to a real package (e.g. layers0-23.qep); validates it on CPU"]
+fn real_package_validates_and_reports_its_device_footprint() {
+    let path = PathBuf::from(std::env::var_os("SM80_RANGE_PACKAGE").unwrap());
+    let mapped = crate::host_tensors::MappedFile::open(&path).unwrap();
+    let ctx = context();
+    // No free memory: load validates the package, computes the footprint and stops there.
+    mock::set_memory_info(0, 64 << 30);
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        host_dir: std::env::var_os("SM80_PLE_DIR").map(PathBuf::from),
+        ..ExecutorOptions::default()
+    };
+    let (options, _) = if options.host_dir.is_some() {
+        open_host_tensors(mapped.bytes(), &options).unwrap()
+    } else {
+        (options, 0.0)
+    };
+    for max_context in [4096, 32768] {
+        let options = ExecutorOptions {
+            max_context: Some(max_context),
+            ..options.clone()
+        };
+        let error = Layer0Executor::load_with_options(
+            &ctx,
+            ExecutionPackage::parse(mapped.bytes()).unwrap(),
+            "/nonexistent",
+            &options,
+        )
+        .err()
+        .unwrap();
+        let ExecutorError::DeviceMemory { footprint, .. } = error else {
+            panic!("{error}");
+        };
+        println!("max_context={max_context} {footprint}");
+    }
+}
+
+#[test]
+#[ignore = "set SM80_RANGE_PACKAGE and SM80_PLE_DIR for a full CPU-side upload timing run"]
+fn real_package_loads_and_times_multi_range_upload() {
+    let path = PathBuf::from(std::env::var_os("SM80_RANGE_PACKAGE").unwrap());
+    let mapped = crate::host_tensors::MappedFile::open(&path).unwrap();
+    let ctx = context();
+    let options = ExecutorOptions {
+        host_dir: Some(PathBuf::from(std::env::var_os("SM80_PLE_DIR").unwrap())),
+        ..ExecutorOptions::default()
+    };
+    let (options, host_seconds) = open_host_tensors(mapped.bytes(), &options).unwrap();
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        ..options
+    };
+    let started = std::time::Instant::now();
+    let (_executor, timing) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(mapped.bytes()).unwrap(),
+        &directory.0,
+        true,
+        &options,
+    )
+    .unwrap();
+    println!(
+        "real_load total_ms={:.3} host_table_ms={:.3} package_validation_ms={:.3} weight_upload_ms={:.3} pinned_staging_fill_ms={:.3} device_range_hash_ms={:.3} h2d_upload_fence_ms={:.3} kernel_load_ms={:.3} uploads={}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        host_seconds * 1000.0,
+        timing.package_validation_seconds * 1000.0,
+        timing.weight_upload_seconds * 1000.0,
+        timing.pinned_staging_seconds * 1000.0,
+        timing.device_range_hash_seconds * 1000.0,
+        timing.h2d_upload_seconds * 1000.0,
+        timing.kernel_load_seconds * 1000.0,
+        mock::uploads().len(),
+    );
+    assert!(timing.device_range_hash_seconds > 0.0);
+    assert!(mock::uploads().len() < 1000);
+}
+
+/// One light-capture step of layers 0-3 at `positions`: boundary arrays only, all zero.
+fn light_step_arrays(positions: &[i64]) -> Vec<(String, TestNpy)> {
+    let tokens = positions.len();
+    let mut arrays = vec![
+        (
+            "query_start_loc".to_owned(),
+            values_i32(&[3], &[0, tokens as i32, tokens as i32]),
+        ),
+        (
+            "input_ids".to_owned(),
+            values_i64(&[tokens], &vec![3; tokens]),
+        ),
+        (
+            "rank_output".to_owned(),
+            zeros_f32(&[tokens, HC_STREAMS, HIDDEN_SIZE]),
+        ),
+        (
+            "layer01_ple_input_streams".to_owned(),
+            zeros_f32(&[tokens, HC_STREAMS, HIDDEN_SIZE]),
+        ),
+    ];
+    for layer in 0..4_u32 {
+        let prefix = capture::layer_prefix(layer);
+        let pending = if layer == 0 { 0 } else { tokens };
+        for (name, array) in [
+            ("input_positions", values_i64(&[tokens], positions)),
+            (
+                "input_streams",
+                zeros_f32(&[tokens, HC_STREAMS, HIDDEN_SIZE]),
+            ),
+            ("input_pending_block", zeros_f32(&[pending, HIDDEN_SIZE])),
+            ("input_pending_injection", zeros_f32(&[pending, HC_STREAMS])),
+            (
+                "output_streams",
+                zeros_f32(&[tokens, HC_STREAMS, HIDDEN_SIZE]),
+            ),
+            ("output_pending_block", zeros_f32(&[tokens, HIDDEN_SIZE])),
+            ("output_pending_injection", zeros_f32(&[tokens, HC_STREAMS])),
+            ("router_indices", zeros_i32(&[tokens, 10])),
+            ("router_weights", zeros_f32(&[tokens, 10])),
+            ("router_logits", zeros_f32(&[tokens, 512])),
+        ] {
+            arrays.push((format!("{prefix}{name}"), array));
+        }
+    }
+    arrays
+}
+
+#[test]
+fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requests() {
+    let capture = Directory::new();
+    write_npz(
+        &capture.0.join("prefill_000000.npz"),
+        light_step_arrays(&(0..7).collect::<Vec<_>>()),
+    );
+    // decode 0 accepts one draft (decode 1 starts at 9); decode 1 is the last step.
+    write_npz(
+        &capture.0.join("decode_000000.npz"),
+        light_step_arrays(&(7..12).collect::<Vec<_>>()),
+    );
+    write_npz(
+        &capture.0.join("decode_000001.npz"),
+        light_step_arrays(&(9..14).collect::<Vec<_>>()),
+    );
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let zero = compare::Envelope { p99: 0.0, max: 0.0 };
+    let mut envelope = replay::ReplayEnvelope {
+        rank_output: Some(zero),
+        ..replay::ReplayEnvelope::default()
+    };
+    for layer in 0..4 {
+        for mode in [replay::ReplayMode::Chained, replay::ReplayMode::Isolated] {
+            let outputs = [
+                "streams",
+                "pending_block",
+                "pending_injection",
+                "router_weights",
+            ]
+            .map(|name| (name.to_owned(), zero));
+            envelope
+                .layers
+                .insert((layer, mode), outputs.into_iter().collect());
+        }
+    }
+    for (envelope, passes) in [(Some(&envelope), true), (None, false)] {
+        let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+        mock::clear_launches();
+        // Mock device memory reads back zeros, matching the all-zero capture.
+        let report = replay::replay_with_executor(
+            executor,
+            &capture.0,
+            &replay::ReplayOptions {
+                envelope,
+                benchmark_steps: 2,
+            },
+            e1::PhaseTiming::default(),
+        )
+        .unwrap();
+        assert_eq!(report.passed, passes);
+        assert_eq!(report.benchmark.unwrap().steps.len(), 2);
+        // Prefill 7 = 5 + 2, two decode steps, then two benchmark steps: one router launch
+        // per layer per step.
+        let routers = mock::launches()
+            .iter()
+            .filter(|launch| launch.name == "router_top10_kernel")
+            .count();
+        assert_eq!(routers, (4 + 2) * 4);
+    }
+
+    let partial_options = ExecutorOptions {
+        layers: Some((0, 2)),
+        ..options.clone()
+    };
+    let mut partial_envelope = envelope.clone();
+    partial_envelope.rank_output = Some(compare::Envelope {
+        p99: -1.0,
+        max: -1.0,
+    });
+    let executor = load_range(&ctx, &package, &directory, &partial_options).unwrap();
+    let report = replay::replay_with_executor(
+        executor,
+        &capture.0,
+        &replay::ReplayOptions {
+            envelope: Some(&partial_envelope),
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert!(report.passed, "partial ranges must skip rank_output");
+
+    // A capture whose next step does not continue the committed positions is rejected.
+    write_npz(
+        &capture.0.join("decode_000001.npz"),
+        light_step_arrays(&(13..18).collect::<Vec<_>>()),
+    );
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let error = replay::replay_with_executor(
+        executor,
+        &capture.0,
+        &replay::ReplayOptions {
+            envelope: None,
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("outside this step"), "{error}");
+}
+
+#[test]
+fn replay_chained_exceptions_are_sticky_and_rank_output_skips_last_layer_ties() {
+    let capture = Directory::new();
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let zero = compare::Envelope { p99: 0.0, max: 0.0 };
+    let wide = compare::Envelope { p99: 2.0, max: 2.0 };
+    let failing = compare::Envelope {
+        p99: -1.0,
+        max: -1.0,
+    };
+    let mut envelope = replay::ReplayEnvelope {
+        rank_output: Some(failing),
+        ..replay::ReplayEnvelope::default()
+    };
+    for layer in 0..4 {
+        for mode in [replay::ReplayMode::Chained, replay::ReplayMode::Isolated] {
+            let outputs = [
+                "streams",
+                "pending_block",
+                "pending_injection",
+                "router_weights",
+            ]
+            .map(|name| (name.to_owned(), zero));
+            envelope
+                .layers
+                .insert((layer, mode), outputs.into_iter().collect());
+        }
+    }
+    for layer in [1, 2] {
+        envelope
+            .layers
+            .get_mut(&(layer, replay::ReplayMode::Isolated))
+            .unwrap()
+            .insert("streams".to_owned(), wide);
+    }
+
+    let inject_router = |arrays: &mut [(String, TestNpy)], layer: u32, allowed_tie: bool| {
+        let prefix = capture::layer_prefix(layer);
+        for (name, array) in arrays {
+            if name == &format!("{prefix}router_indices") {
+                let tokens = array.shape[0];
+                let mut ids = vec![0; tokens * 10];
+                ids[..10].fill(1);
+                *array = values_i32(&[tokens, 10], &ids);
+            } else if !allowed_tie && name == &format!("{prefix}router_logits") {
+                let tokens = array.shape[0];
+                let logits: Vec<f32> = (0..tokens * 512)
+                    .map(|index| (index % 512) as f32)
+                    .collect();
+                *array = test_npy(
+                    "<f4",
+                    &[tokens, 512],
+                    logits
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect(),
+                );
+            }
+        }
+    };
+    let inject_drift = |arrays: &mut [(String, TestNpy)], layers: &[u32]| {
+        let targets: Vec<String> = layers
+            .iter()
+            .map(|layer| format!("{}output_streams", capture::layer_prefix(*layer)))
+            .collect();
+        for (name, array) in arrays {
+            if targets.contains(name) {
+                let tokens = array.shape[0];
+                *array = test_npy(
+                    "<f4",
+                    &[tokens, HC_STREAMS, HIDDEN_SIZE],
+                    std::iter::repeat_n(1.0_f32, tokens * HC_STREAMS * HIDDEN_SIZE)
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect(),
+                );
+            }
+        }
+    };
+    let run = |envelope: &replay::ReplayEnvelope| {
+        let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+        replay::replay_with_executor(
+            executor,
+            &capture.0,
+            &replay::ReplayOptions {
+                envelope: Some(envelope),
+                benchmark_steps: 0,
+            },
+            e1::PhaseTiming::default(),
+        )
+        .unwrap()
+        .passed
+    };
+
+    for (step, positions) in [
+        ("prefill_000000", 0..7),
+        ("decode_000000", 7..12),
+        ("decode_000001", 9..14),
+    ] {
+        let mut arrays = light_step_arrays(&positions.collect::<Vec<_>>());
+        inject_drift(&mut arrays, &[1, 2]);
+        if step == "prefill_000000" {
+            inject_router(&mut arrays, 0, true);
+        }
+        write_npz(&capture.0.join(format!("{step}.npz")), arrays);
+    }
+    assert!(
+        run(&envelope),
+        "a layer-0 tie must skip nonzero chained drift in its own and every later chunk"
+    );
+
+    let mut isolated_failure = envelope.clone();
+    for layer in [1, 2] {
+        isolated_failure
+            .layers
+            .get_mut(&(layer, replay::ReplayMode::Isolated))
+            .unwrap()
+            .insert("streams".to_owned(), zero);
+    }
+    assert!(
+        !run(&isolated_failure),
+        "isolated outputs must remain gated while chained drift is skipped"
+    );
+
+    let mut exception_gated = envelope.clone();
+    exception_gated
+        .layers
+        .get_mut(&(0, replay::ReplayMode::Isolated))
+        .unwrap()
+        .insert("streams".to_owned(), wide);
+    let mut exception_layer = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_router(&mut exception_layer, 0, true);
+    inject_drift(&mut exception_layer, &[0]);
+    write_npz(&capture.0.join("prefill_000000.npz"), exception_layer);
+    assert!(
+        !run(&exception_gated),
+        "the exception layer's own chained outputs must remain gated"
+    );
+
+    let mut before_exception = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_router(&mut before_exception, 1, true);
+    inject_drift(&mut before_exception, &[0]);
+    write_npz(&capture.0.join("prefill_000000.npz"), before_exception);
+    assert!(
+        !run(&exception_gated),
+        "chained layers before the exception must remain gated"
+    );
+
+    let mut mismatch = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_drift(&mut mismatch, &[1, 2]);
+    inject_router(&mut mismatch, 0, false);
+    write_npz(&capture.0.join("prefill_000000.npz"), mismatch);
+    assert!(!run(&envelope), "a non-tie router mismatch must fail");
+
+    let mut last_layer_tie = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_router(&mut last_layer_tie, 3, true);
+    write_npz(&capture.0.join("prefill_000000.npz"), last_layer_tie);
+    for (step, positions) in [("decode_000000", 7..12), ("decode_000001", 9..14)] {
+        write_npz(
+            &capture.0.join(format!("{step}.npz")),
+            light_step_arrays(&positions.collect::<Vec<_>>()),
+        );
+    }
+    assert!(
+        run(&envelope),
+        "a last-layer tie must skip rank_output as well as later chunks"
+    );
+
+    let mut reference_cut = envelope.clone();
+    reference_cut.chained_reference_cut = Some((0, 1, 0));
+    for (step, positions) in [
+        ("prefill_000000", 0..7),
+        ("decode_000000", 7..12),
+        ("decode_000001", 9..14),
+    ] {
+        let mut arrays = light_step_arrays(&positions.collect::<Vec<_>>());
+        inject_drift(&mut arrays, &[2]);
+        write_npz(&capture.0.join(format!("{step}.npz")), arrays);
+    }
+    assert!(
+        run(&reference_cut),
+        "the reference cut must skip downstream drift, later chunks and rank_output"
+    );
+}
+
+#[test]
+fn native_exceptions_include_reference_allowed_qsa_selection_ties() {
+    let directory = Directory::new();
+    let mut expected = vec![-1; qsa::SELECTION_STRIDE];
+    expected[0] = 0;
+    expected[1] = 4;
+    expected[qsa::SELECTION_STRIDE - 1] = 2;
+    let mut actual = expected.clone();
+    actual[1] = 8;
+    write_npz(
+        &directory.0.join("step.npz"),
+        vec![
+            ("router_indices", zeros_i32(&[1, 10])),
+            ("router_logits", zeros_f32(&[1, 512])),
+            (
+                "qsa_selected",
+                values_i32(&[1, qsa::SELECTION_STRIDE], &expected),
+            ),
+        ],
+    );
+    let capture = NpzFile::read(directory.0.join("step.npz")).unwrap();
+    let request = capture::CaptureRequest::boundary(vec![0], -1);
+    let native = RequestOutput {
+        request: Request {
+            slot: 0,
+            generation: 0,
+        },
+        snapshots: vec![StateSnapshot {
+            position: 15,
+            qsa_selection: actual,
+            ..StateSnapshot::default()
+        }],
+        router_indices: vec![0; 10],
+        router_weights: vec![0.0; 10],
+    };
+    let ties = std::collections::BTreeMap::from([(15, std::collections::BTreeSet::from([1, 2]))]);
+    assert_eq!(
+        capture::native_exceptions(&capture, "", &request, &native, Some(&ties)).unwrap(),
+        vec![true]
+    );
+    assert_eq!(
+        capture::native_exceptions(&capture, "", &request, &native, None).unwrap(),
+        vec![false]
+    );
+}
+
+#[test]
+fn replay_rejects_out_of_vocab_ids_instead_of_using_captured_streams() {
+    let capture = Directory::new();
+    let mut arrays = light_step_arrays(&[0, 1]);
+    arrays.retain(|(name, _)| name != "input_ids");
+    arrays.push((
+        "input_ids".to_owned(),
+        values_i64(&[2], &[TEST_VOCAB as i64, TEST_VOCAB as i64]),
+    ));
+    write_npz(&capture.0.join("prefill_000000.npz"), arrays);
+    let ctx = context();
+    let package = hybrid_package_through(3, true);
+    let (directory, table, qsa) = (kernels(), embedding_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let error = replay::replay_with_executor(
+        executor,
+        &capture.0,
+        &replay::ReplayOptions {
+            envelope: None,
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error.to_string().contains("embedding lookup failed"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "set SM80_CAPTURE_DIR to a layers 0-3 (or 0-23) capture"]
+fn real_capture_replays_through_the_mock_hybrid_executor() {
+    let directory = PathBuf::from(std::env::var_os("SM80_CAPTURE_DIR").unwrap());
+    let ctx = context();
+    let package = hybrid_package();
+    let (kernels, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &kernels, &options).unwrap();
+    mock::clear_launches();
+    // Mock device memory reads back zeros: schedule, parsing and plumbing only.
+    let report = replay::replay_with_executor(
+        executor,
+        &directory,
+        &replay::ReplayOptions {
+            envelope: None,
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert!(!report.passed);
+    let steps = mock::launches()
+        .iter()
+        .filter(|launch| launch.name == "router_top10_kernel")
+        .count()
+        / 4;
+    println!("replayed {steps} chunks");
 }
 
 /// Driver calls of one steady-state benchmark step of the layers 0-3 range (Triton GEMMs; with
@@ -3096,4 +4177,126 @@ fn final_head_requires_last_layer() {
         result,
         Err(ExecutorError::InvalidPackage(message)) if message.contains("last model layer")
     ));
+}
+
+#[test]
+fn reused_slots_never_read_the_previous_requests_qsa_ring() {
+    let ctx = context();
+    let package = hybrid_package_through(7, false);
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let mut executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    // acquire clears the slot's ring rows in each of the two QSA layers.
+    mock::clear_calls();
+    let request = executor.acquire().unwrap();
+    let uploads = mock::calls()
+        .iter()
+        .filter(|call| **call == Operation::CopyHostToDevice)
+        .count();
+    assert_eq!(uploads, 2);
+    // Position 5: positions 4..=5 form an open group whose ring rows must be supplied.
+    let history = |ring: usize| QsaHistory {
+        key_bf16: vec![0; 6 * QSA_ROW],
+        value_bf16: vec![0; 6 * QSA_ROW],
+        ring_bf16: vec![0; ring],
+        compressed_bf16: vec![0; INDEX_DIM],
+    };
+    let mut state = fresh_state_for(&kinds);
+    state.position = 5;
+    for layer in [3, 7] {
+        state.layers[layer].qsa = Some(history(0));
+    }
+    assert!(matches!(
+        executor.initialize(request, &state),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    for layer in [3, 7] {
+        state.layers[layer].qsa = Some(history(RING * INDEX_DIM));
+    }
+    executor.initialize(request, &state).unwrap();
+    // Position 7 closes the group: an empty ring is accepted and uploaded as zeros (ring,
+    // key, value and compressed rows per QSA layer).
+    state.position = 7;
+    for layer in [3, 7] {
+        state.layers[layer].qsa = Some(QsaHistory {
+            key_bf16: vec![0; 8 * QSA_ROW],
+            value_bf16: vec![0; 8 * QSA_ROW],
+            ring_bf16: Vec::new(),
+            compressed_bf16: vec![0; 2 * INDEX_DIM],
+        });
+    }
+    mock::clear_calls();
+    executor.initialize(request, &state).unwrap();
+    let uploads = mock::calls()
+        .iter()
+        .filter(|call| **call == Operation::CopyHostToDevice)
+        .count();
+    assert!(uploads >= 2 * 4, "{uploads}");
+}
+
+#[test]
+fn kernel_constexprs_must_match_the_executor_constants() {
+    let ctx = context();
+    let package = hybrid_package();
+    let table = ple_directory();
+    // Layer-0 set: the GDN conv-history kernel's snapshot depth.
+    let directory = kernels();
+    let manifest = directory.0.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"SNAPSHOT_TOKENS\": 5"));
+    std::fs::write(
+        &manifest,
+        text.replace("\"SNAPSHOT_TOKENS\": 5", "\"SNAPSHOT_TOKENS\": 6"),
+    )
+    .unwrap();
+    let qsa = qsa_kernels();
+    let error = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("SNAPSHOT_TOKENS=6"), "{error}");
+    // QSA set: the ring size.
+    let directory = kernels();
+    let manifest = qsa.0.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"RING\": 8"));
+    std::fs::write(&manifest, text.replace("\"RING\": 8", "\"RING\": 16")).unwrap();
+    let error = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("RING=16"), "{error}");
+}
+
+#[test]
+fn max_context_must_be_a_page_multiple_before_anything_is_allocated() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    for max_context in [0, 100] {
+        let options = ExecutorOptions {
+            max_context: Some(max_context),
+            ..hybrid_options(&package, &table, &qsa)
+        };
+        let allocated = mock::allocated_bytes();
+        assert!(matches!(
+            load_range(&ctx, &package, &directory, &options),
+            Err(ExecutorError::InvalidPackage(_))
+        ));
+        assert_eq!(mock::allocated_bytes(), allocated);
+    }
 }
