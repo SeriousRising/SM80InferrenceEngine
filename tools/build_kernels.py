@@ -214,9 +214,21 @@ def w8a16_variants(default: KernelSpec) -> list[tuple[str, KernelSpec]]:
     return variants
 
 
+MOE_SPLITS = 5
+
+
 def moe_variants(
     default: KernelSpec, grouped: Callable[..., Any], output_width: int,
 ) -> list[tuple[str, KernelSpec]]:
+    from kernels.layer0 import moe
+
+    gate_up = default.name == "nvfp4_gate_up"
+    gemv = moe.nvfp4_gate_up_gemv_kernel if gate_up else moe.nvfp4_down_gemv_kernel
+    splitk = moe.nvfp4_gate_up_splitk_kernel if gate_up else moe.nvfp4_down_splitk_kernel
+    finalize = (
+        moe.nvfp4_gate_up_splitk_finalize_kernel if gate_up
+        else moe.nvfp4_down_splitk_finalize_kernel
+    )
     variants = []
     for block_n, block_k in ((16, 128),):
         constants = {**default.constants, "BLOCK_N": block_n, "BLOCK_K": block_k}
@@ -225,6 +237,13 @@ def moe_variants(
             replace(default, constants=constants,
                     grid=f"(M * 10 * {output_width // block_n}, 1, 1)"),
         ))
+    fat_k = 256 if gate_up else 128
+    constants = {**default.constants, "BLOCK_N": 64, "BLOCK_K": fat_k}
+    variants.append((
+        f"n64_k{fat_k}_w4",
+        replace(default, constants=constants,
+                grid=f"(M * 10 * {output_width // 64}, 1, 1)"),
+    ))
     for block_k in (128,):
         constants = {
             **default.constants, "E": 512, "BLOCK_M": 16,
@@ -235,6 +254,30 @@ def moe_variants(
             replace(default, function=grouped, constants=constants,
                     grid=f"(M * 10 * {output_width // 32}, 1, 1)"),
         ))
+    gemv_tiles = ((32, 256, 4), (16, 128, 2)) if gate_up else ((32, 128, 4), (16, 128, 2))
+    for block_n, block_k, warps in gemv_tiles:
+        constants = {**default.constants, "BLOCK_N": block_n, "BLOCK_K": block_k}
+        variants.append((
+            f"gemv_n{block_n}_k{block_k}_w{warps}",
+            replace(default, function=gemv, constants=constants, num_warps=warps,
+                    grid=f"(M * 10 * {output_width // block_n}, 1, 1)"),
+        ))
+    # Split-K builds reuse the sorted_pairs argument slot for the FP32 partials
+    # buffer; the finalize build is never a tuning candidate on its own.
+    splitk_types = {**default.types, "sorted_pairs": "*fp32"}
+    constants = {**default.constants, "BLOCK_N": 32, "BLOCK_K": 128, "MOE_SPLITS": MOE_SPLITS}
+    variants.append((
+        f"splitk{MOE_SPLITS}_n32_k128_w4",
+        replace(default, function=splitk, types=splitk_types, constants=constants,
+                grid=f"(M * 10 * {output_width // 32 * MOE_SPLITS}, 1, 1)"),
+    ))
+    finalize_block = 1024 if gate_up else 4096
+    constants = {**constants, "BLOCK_N": finalize_block}
+    variants.append((
+        f"splitk{MOE_SPLITS}_n32_k128_w4_fin",
+        replace(default, function=finalize, types=splitk_types, constants=constants,
+                grid="(M * 10, 1, 1)"),
+    ))
     return variants
 
 

@@ -294,7 +294,7 @@ CPU-side artifacts on the desktop:
 
 - Package `.local/packages/layers0-23.qep`: 38,452,230,144 bytes, sha256 `bd97cde1e020651d902e22be42f0bbe3579ba4f9b6c490f9411c1e5faa820d28`, 592 tensors plus 129 host tensors (the 128 PLE table shards and `embed_tokens.weight`, which points into `model-bf16-00012.safetensors`; neither is copied). Exported in 3 min 31 s with `python3 tools/export_package.py --layers 0-23 --embedding --checkpoint .local/model-layers0-23 --output .local/packages/layers0-23.qep`. The package is mapped, not read into memory; validation hashes tensors in parallel (14 s on the desktop, warm cache), and upload keeps at most 1 GiB of pinned staging in flight.
 - By-reference package `.local/packages/layers0-23.ref.qep`: 778,563,520 bytes, sha256 `086ee09cc29c339279f6a5a8aedb74824bed345bab833407af19f899ea4a4ab5`, 55 embedded tensors + 537 multi-range device tensors + 129 host-only PLE/embedding tensors, 86,494 ranges and 88,076 total manifest records. Exported with the original command plus `--reference-weights`; all 592 device-tensor upload payloads compare byte-identical with the embedded package. `layers0-3.ref.qep` is 129,786,816 bytes (10 embedded + 97 multi-range tensors, 14,424 ranges and 14,953 records), sha256 `d09444556b767ea809cf37918c5e7d307646598e423e5eaac04badbc717261e5`. Use `--checkpoint-dir` for referenced weights and PLE. Only W8A16 outputs, `A_log` conversion and the PLE EOS config value remain embedded.
-- Device footprint (computed at load from the package and options, checked against `cuMemGetInfo` before anything is allocated; `layer0-run --replay` prints it as `device_footprint`): weights 35.80 GiB, GDN state 4.66 GiB (18 layers x 16 slots, mostly the five recurrent snapshots per slot), QSA caches 0.785 GiB at `--max-context 4096` (6.21 GiB at 32768; each QSA layer also keeps its own gated attention, selection and indexer scores), QSA scratch 0.03, PLE state 0.02, step scratch 0.07, cuBLASLt workspace 0.03, plus a 1 GiB reserve for the context, modules and cuBLASLt: 42.40 GiB in total (47.83 GiB at 32768). vLLM's rank 0 held 38.6 GiB of weights on the same card. A range that does not fit fails at load with the per-component list.
+- Device footprint (computed at load from the package and options, checked against `cuMemGetInfo` before anything is allocated; `layer0-run --replay` prints it as `device_footprint`): weights 35.80 GiB, GDN state 4.66 GiB (18 layers x 16 slots, mostly the five recurrent snapshots per slot), QSA caches 0.785 GiB at `--max-context 4096` (6.21 GiB at 32768; each QSA layer also keeps its own gated attention, selection and indexer scores), QSA scratch 0.03, PLE state 0.02, step scratch 0.11 (including the 39 MiB FP32 split-K partials buffer, allocated even when no split-K build is selected), cuBLASLt workspace 0.03, plus a 1 GiB reserve for the context, modules and cuBLASLt: 42.44 GiB in total (47.87 GiB at 32768). vLLM's rank 0 held 38.6 GiB of weights on the same card. A range that does not fit fails at load with the per-component list.
 - E1 references `.local/e1-range0-23-{s0-b1-s0,s1-b4-s4,s2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-23 --checkpoint .local/model-layers0-23`, 17 s / 115 s / 254 s). The b4 and b16 files were re-saved uncompressed (`np.savez`, 1.2 / 2.9 GB): the runtime's own inflate needed 22 minutes for the compressed 2.7 GB b16 file and reads the stored one in 2.4 s. Entries past 2 GiB carry ZIP64 offsets, which the NPZ reader now follows. All three parse through the mock executor (`SM80_E1_DIR=$PWD/../.local SM80_E1_LAST=23 cargo test --release --lib real_e1_range -- --ignored`, 106 s).
 
 ### Capture mode for 0-23: replay against per-layer envelopes
@@ -374,7 +374,7 @@ As with rank 0, E1's `OVERALL` also covers the 0-3 capture envelopes, so read th
 
 ## NVFP4 MoE variants and tuning (prepared, not run)
 
-`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, and each median is the sum of alignment and projection time for that repetition. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. `--moe-tuning` also works with the full 0-23 range and `--replay`. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured. Alignment buffers are fixed scratch allocations shared by layer launches, so they remain valid during graph capture and replay.
+`docs/kernels-moe.md` has the bottleneck analysis and the decode-variant design. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4`, a fat-tile build, `grouped_m16_n32_k128_w4`, two GEMV builds and the split-K pair `splitk5_n32_k128_w4`/`_fin`; every cubin is hash-checked at load, and load rejects a split-K build without its finalize partner. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync; split-K execution adds one finalize launch per projection and uses a fixed 39.06 MiB FP32 partials scratch. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times every candidate build of both projections at M = 1, 2, 3, 4, 5, 8, 16, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, every split-K repetition includes its finalize, and each median is the sum of that repetition's kernel times. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. `--moe-tuning` also works with the full 0-23 range and `--replay`. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured. Alignment buffers are fixed scratch allocations shared by layer launches, so they remain valid during graph capture and replay.
 
 Rebuild both kernel sets in the serving image without network access, then tune and run the gates from `runtime/` on VM131 in an approved window:
 
@@ -431,7 +431,7 @@ E1 (loop 2) has measured envelopes only for layers 0-3, so its `OVERALL` is FAIL
 # From runtime/ on VM131.
 mkdir -p ../.local/timing
 PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
-RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+RANGE="--package ../.local/packages/layers0-3.ref.qep --checkpoint-dir $PLE --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
 cargo run --release --bin layer0-run -- $RANGE \
   --tune-moe ../.local/timing/moe-tuning.json \
   --capture ../.local/captures/layers0-3-20261101 --step decode_000003 --bench 50 || exit
@@ -449,7 +449,16 @@ for step in decode_00000{0..7}; do
     --bench 50 --timing-json "../.local/timing/moe-range0-3-capture-$step.json" || exit
 done
 
-# Per-kernel breakdown, including moe_align_block_size when grouped is selected at M=48.
+# Per-kernel breakdown: tuned vs default on a 5-token capture step (the decode
+# target), and at M=48 including moe_align_block_size when grouped is selected.
+for table in tuned default; do
+  extra="--moe-tuning ../.local/timing/moe-tuning.json"
+  [ "$table" = default ] && extra=""
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step decode_000003 \
+    $extra --kernel-timing \
+    --bench 50 --timing-json "../.local/timing/moe-kernel-timing-$table.json" || exit
+done
 cargo run --release --bin layer0-run -- $RANGE \
   --input ../.local/e1-range0-3-s2-b16-s2.inputs.npz \
   --expected ../.local/e1-range0-3-s2-b16-s2.npz \

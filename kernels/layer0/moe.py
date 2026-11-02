@@ -80,6 +80,33 @@ def _dequant_tile(packed, scales):
 
 
 @triton.jit
+def _e2m1_fast(nibble):
+    # Magnitudes 0 and 1 are exactly magnitude * 0.5, so one select covers both
+    # specials of _e2m1; magnitudes 2..7 use the same exponent bit trick.
+    magnitude = nibble & 7
+    bits = 0x3F000000 + (magnitude.to(tl.int32) << 22)
+    value = bits.to(tl.float32, bitcast=True)
+    value = tl.where(magnitude >= 2, value, magnitude.to(tl.float32) * 0.5)
+    return tl.where((nibble & 8) != 0, -value, value)
+
+
+@triton.jit
+def _dequant_tile_fast(packed, scales):
+    low = _e2m1_fast(packed & 15) * scales
+    high = _e2m1_fast((packed >> 4) & 15) * scales
+    return tl.trans(tl.interleave(low, high)).to(tl.bfloat16)
+
+
+@triton.jit
+def _gemv_word_slice(words, scales, shift: tl.constexpr):
+    # One nibble lane of a [rows, words] uint32 tile (8 FP4 values per word),
+    # scaled per word. The BF16 round-trip keeps weight values bit-identical
+    # to the tl.dot path.
+    values = _e2m1_fast((words >> shift) & 15) * scales
+    return values.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
 def moe_align_block_size_kernel(
     topk_ids,
     sorted_pairs,
@@ -338,3 +365,277 @@ def moe_reduce_shared_gate_kernel(
     shared = tl.load(shared_ptr + token * H + offs, mask=mask, other=0.0).to(tl.float32)
     gate = tl.sigmoid(tl.load(shared_gate_ptr + token).to(tl.float32))
     tl.store(out_ptr + token * H + offs, (acc + shared * gate).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def nvfp4_gate_up_gemv_kernel(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pair = pid // (N // BLOCK_N)
+    offs_n = (pid % (N // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
+    token = pair // TOPK
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs_w = tl.arange(0, BLOCK_K // 8)
+    offs_s = tl.arange(0, BLOCK_K // 16)
+    w32 = (w + expert * tl.full((), 2 * N * (K // 2), tl.int32)).to(tl.pointer_type(tl.uint32))
+    sbase = scales + expert * tl.full((), 2 * N * (K // 16), tl.int32)
+    acc_gate = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    acc_up = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        words_g = tl.load(w32 + offs_n[:, None] * (K // 8) + (k0 // 8 + offs_w)[None, :])
+        words_u = tl.load(w32 + (N + offs_n[:, None]) * (K // 8) + (k0 // 8 + offs_w)[None, :])
+        sg = _e4m3(tl.load(sbase + offs_n[:, None] * (K // 16) + (k0 // 16 + offs_s)[None, :]))
+        su = _e4m3(tl.load(sbase + (N + offs_n[:, None]) * (K // 16) + (k0 // 16 + offs_s)[None, :]))
+        sg = tl.interleave(sg, sg)
+        su = tl.interleave(su, su)
+        for lane in tl.static_range(8):
+            a = tl.load(
+                x + token * K + k0 + lane + 8 * offs_w, mask=valid, other=0.0
+            ).to(tl.float32)
+            acc_gate += tl.sum(_gemv_word_slice(words_g, sg, 4 * lane) * a[None, :], axis=1)
+            acc_up += tl.sum(_gemv_word_slice(words_u, su, 4 * lane) * a[None, :], axis=1)
+    global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+    gate = acc_gate * global_scale
+    up = acc_up * global_scale
+    result = gate * tl.sigmoid(gate) * up
+    tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
+
+
+@triton.jit
+def nvfp4_down_gemv_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pair = pid // (K // BLOCK_N)
+    offs_k = (pid % (K // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs_w = tl.arange(0, BLOCK_K // 8)
+    offs_s = tl.arange(0, BLOCK_K // 16)
+    w32 = (w + expert * tl.full((), K * (N // 2), tl.int32)).to(tl.pointer_type(tl.uint32))
+    sbase = scales + expert * tl.full((), K * (N // 16), tl.int32)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for n0 in range(0, N, BLOCK_K):
+        words = tl.load(w32 + offs_k[:, None] * (N // 8) + (n0 // 8 + offs_w)[None, :])
+        s = _e4m3(tl.load(sbase + offs_k[:, None] * (N // 16) + (n0 // 16 + offs_s)[None, :]))
+        s = tl.interleave(s, s)
+        for lane in tl.static_range(8):
+            a = tl.load(
+                act + pair * N + n0 + lane + 8 * offs_w, mask=valid, other=0.0
+            ).to(tl.float32)
+            acc += tl.sum(_gemv_word_slice(words, s, 4 * lane) * a[None, :], axis=1)
+    weight = tl.load(topk_weights + pair, mask=valid, other=0.0)
+    global_scale = tl.load(global_scales + expert, mask=valid, other=0.0)
+    result = acc * weight * global_scale
+    tl.store(out + pair * K + offs_k, result.to(tl.bfloat16), mask=valid)
+
+
+@triton.jit
+def nvfp4_gate_up_splitk_kernel(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    # sorted_pairs carries the FP32 partials buffer [MOE_SPLITS, M * TOPK, 2, N].
+    pid = tl.program_id(0)
+    tiles = N // BLOCK_N
+    pair = pid // (tiles * MOE_SPLITS)
+    rem = pid % (tiles * MOE_SPLITS)
+    offs_n = (rem // MOE_SPLITS) * BLOCK_N + tl.arange(0, BLOCK_N)
+    split = rem % MOE_SPLITS
+    token = pair // TOPK
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs_m = tl.arange(0, 16)
+    offs_kp = tl.arange(0, BLOCK_K // 2)
+    iters_per_split: tl.constexpr = (K // BLOCK_K + MOE_SPLITS - 1) // MOE_SPLITS
+    k_start = split * (iters_per_split * BLOCK_K)
+    k_end = tl.minimum(k_start + iters_per_split * BLOCK_K, K)
+    acc_gate = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+    acc_up = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        a = tl.load(
+            x + token * K + offs_m[:, None] * 0 + k0 + tl.arange(0, BLOCK_K)[None, :],
+            mask=(offs_m[:, None] == 0) & valid,
+            other=0.0,
+        )
+        kp = k0 // 2 + offs_kp
+        qbase = w + expert * tl.full((), 2 * N * (K // 2), tl.int32) + kp[None, :]
+        sbase = scales + expert * tl.full((), 2 * N * (K // 16), tl.int32) + (kp[None, :] // 8)
+        qg = tl.load(qbase + offs_n[:, None] * (K // 2))
+        qu = tl.load(qbase + (N + offs_n[:, None]) * (K // 2))
+        sg = _e4m3(tl.load(sbase + offs_n[:, None] * (K // 16)))
+        su = _e4m3(tl.load(sbase + (N + offs_n[:, None]) * (K // 16)))
+        acc_gate = tl.dot(a, _dequant_tile_fast(qg, sg), acc=acc_gate)
+        acc_up = tl.dot(a, _dequant_tile_fast(qu, su), acc=acc_up)
+    base = sorted_pairs + ((split * (M * TOPK) + pair) * 2) * N + offs_n
+    tl.store(base, tl.sum(acc_gate, axis=0), mask=valid)
+    tl.store(base + N, tl.sum(acc_up, axis=0), mask=valid)
+
+
+@triton.jit
+def nvfp4_gate_up_splitk_finalize_kernel(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    pair = tl.program_id(0)
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs = tl.arange(0, BLOCK_N)
+    live = valid & (offs < N)
+    gate = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    up = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for split in tl.static_range(MOE_SPLITS):
+        base = sorted_pairs + ((split * (M * TOPK) + pair) * 2) * N + offs
+        gate += tl.load(base, mask=live, other=0.0)
+        up += tl.load(base + N, mask=live, other=0.0)
+    global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+    gate = gate * global_scale
+    up = up * global_scale
+    result = gate * tl.sigmoid(gate) * up
+    tl.store(act + pair * N + offs, result.to(tl.bfloat16), mask=live)
+
+
+@triton.jit
+def nvfp4_down_splitk_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    # sorted_pairs carries the FP32 partials buffer [MOE_SPLITS, M * TOPK, K].
+    pid = tl.program_id(0)
+    tiles = K // BLOCK_N
+    pair = pid // (tiles * MOE_SPLITS)
+    rem = pid % (tiles * MOE_SPLITS)
+    offs_k = (rem // MOE_SPLITS) * BLOCK_N + tl.arange(0, BLOCK_N)
+    split = rem % MOE_SPLITS
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs_m = tl.arange(0, 16)
+    offs_np = tl.arange(0, BLOCK_K // 2)
+    iters_per_split: tl.constexpr = (N // BLOCK_K + MOE_SPLITS - 1) // MOE_SPLITS
+    n_start = split * (iters_per_split * BLOCK_K)
+    n_end = tl.minimum(n_start + iters_per_split * BLOCK_K, N)
+    acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+    for n0 in range(n_start, n_end, BLOCK_K):
+        a = tl.load(
+            act + pair * N + offs_m[:, None] * 0 + n0 + tl.arange(0, BLOCK_K)[None, :],
+            mask=(offs_m[:, None] == 0) & valid,
+            other=0.0,
+        ).to(tl.bfloat16)
+        np = n0 // 2 + offs_np
+        q = tl.load(w + expert * tl.full((), K * (N // 2), tl.int32) + offs_k[:, None] * (N // 2) + np[None, :])
+        s = tl.load(scales + expert * tl.full((), K * (N // 16), tl.int32) + offs_k[:, None] * (N // 16) + np[None, :] // 8)
+        acc = tl.dot(a, _dequant_tile_fast(q, _e4m3(s)), acc=acc)
+    base = sorted_pairs + (split * (M * TOPK) + pair) * K + offs_k
+    tl.store(base, tl.sum(acc, axis=0), mask=valid)
+
+
+@triton.jit
+def nvfp4_down_splitk_finalize_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MOE_SPLITS: tl.constexpr,
+):
+    pair = tl.program_id(0)
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
+    offs = tl.arange(0, BLOCK_N)
+    live = valid & (offs < K)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for split in tl.static_range(MOE_SPLITS):
+        base = sorted_pairs + (split * (M * TOPK) + pair) * K + offs
+        acc += tl.load(base, mask=live, other=0.0)
+    weight = tl.load(topk_weights + pair, mask=valid, other=0.0)
+    global_scale = tl.load(global_scales + expert, mask=valid, other=0.0)
+    result = acc * weight * global_scale
+    tl.store(out + pair * K + offs, result.to(tl.bfloat16), mask=live)
