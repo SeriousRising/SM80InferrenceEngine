@@ -161,6 +161,12 @@ fn run_with_executor(
     if step.is_empty() || step.contains(['/', '\\', '\0']) || step == "." || step == ".." {
         return Err(ExecutorError::Npz("invalid capture step name".to_owned()));
     }
+    // The envelopes are measured on decode steps only (revision 2026-11-02-TIES).
+    if step_order(step).is_none_or(|(decode, _)| !decode) {
+        return Err(ExecutorError::Npz(format!(
+            "capture mode gates decode steps only, not {step}"
+        )));
+    }
     let capture = NpzFile::read(capture_dir.join(format!("{step}.npz")))?;
     let layers = executor.layers().to_vec();
     let kinds: Vec<bool> = executor.layer_kinds().collect();
