@@ -110,6 +110,10 @@ fn arguments() -> Result<Option<Arguments>, String> {
             options.kernel_timing = true;
             continue;
         }
+        if argument == "--hc-fusion" {
+            options.hc_fusion = true;
+            continue;
+        }
         if argument == "--record-margins" {
             record_margins = true;
             continue;

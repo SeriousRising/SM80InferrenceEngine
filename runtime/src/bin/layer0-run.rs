@@ -107,6 +107,10 @@ fn arguments() -> Result<Option<Arguments>, String> {
             options.final_head = true;
             continue;
         }
+        if argument == "--hc-fusion" {
+            options.hc_fusion = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {argument}"))?;

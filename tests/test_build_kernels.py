@@ -15,6 +15,8 @@ REFERENCE_STEPS = {
     "gdn_qkvz_projection": "w8a16_gemm",
     "hc_lowrank_activation": "hc_lowrank_silu",
     "hc_gated_mix": "hc_gated_mix",
+    "hc_fused_down": "hc_fused_down",
+    "hc_fused_up_mix": "hc_fused_up_mix",
     "gdn_convolution": "causal_conv1d_update",
     "gdn_conv_snapshots": "gdn_conv_history",
     "gdn_unpack_qkv": "gdn_unpack_qkv",
@@ -51,7 +53,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 20)
+        self.assertEqual(len(self.manifest["kernels"]), 22)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",

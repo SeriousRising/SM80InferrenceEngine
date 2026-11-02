@@ -505,6 +505,89 @@ fn assert_golden(batch: usize, tokens: usize) {
     );
 }
 
+fn fused_golden(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
+    let mut launches = golden(m, batch);
+    let pair = [
+        ("hc_fused_down_kernel".to_owned(), [m, 11, 1]),
+        ("hc_fused_up_mix_kernel".to_owned(), [m, 80, 1]),
+    ];
+    launches.splice(0..6, pair.clone());
+    launches.splice(10..16, pair);
+    launches
+}
+
+fn fused_executor<'ctx>(
+    ctx: &'ctx Context,
+    package: &[u8],
+    directory: &Directory,
+) -> Layer0Executor<'ctx> {
+    load_range(
+        ctx,
+        package,
+        directory,
+        &ExecutorOptions {
+            hc_fusion: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn fused_hc_matches_golden_launches_and_removes_split_copies() {
+    for tokens in 1..=5 {
+        let ctx = context();
+        let package = tiny_package();
+        let directory = kernels();
+        let mut executor = fused_executor(&ctx, &package, &directory);
+        let request = executor.acquire().unwrap();
+        let decodes = [decode(request, tokens)];
+        mock::clear_launches();
+        mock::clear_calls();
+        executor.step(&decodes).unwrap();
+        let actual: Vec<_> = mock::launches()
+            .into_iter()
+            .map(|launch| (launch.name, launch.grid))
+            .collect();
+        assert_eq!(actual, fused_golden(tokens as u32, 1), "tokens={tokens}");
+        assert_eq!(actual.len(), 21);
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|operation| **operation == Operation::CopyDeviceToDevice)
+                .count(),
+            7,
+            "only the seven output snapshots remain at tokens={tokens}"
+        );
+    }
+}
+
+#[test]
+fn fused_hc_falls_back_above_five_flattened_tokens() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = fused_executor(&ctx, &package, &directory);
+    let requests: Vec<_> = (0..2).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 3)).collect();
+    mock::clear_launches();
+    mock::clear_calls();
+    executor.step(&decodes).unwrap();
+    let actual: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    assert_eq!(actual, golden(6, 2));
+    assert_eq!(actual.len(), 29);
+    assert_eq!(
+        mock::calls()
+            .iter()
+            .filter(|operation| **operation == Operation::CopyDeviceToDevice)
+            .count(),
+        11
+    );
+}
+
 #[test]
 fn load_uploads_with_one_fence() {
     let ctx = context();
@@ -975,6 +1058,36 @@ fn qkvz_bf16_option_switches_the_projection() {
             .all(|launch| launch.name != "w8a16_gemm_kernel"),
         "{launches:?}"
     );
+}
+
+#[test]
+fn fused_hc_cuda_graph_captures_fused_launches_and_replays() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        hc_fusion: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    let decodes = [decode(request, 5)];
+    mock::clear_launches();
+    let (_, timing) = executor.step_timed(&decodes).unwrap();
+    assert!(!timing.graph.replay);
+    let captured: Vec<_> = mock::captured_launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    assert_eq!(captured, fused_golden(5, 1));
+    executor.commit(request, 1).unwrap();
+    mock::clear_launches();
+    mock::clear_graph_launches();
+    let (_, timing) = executor.step_timed(&decodes).unwrap();
+    assert!(timing.graph.replay);
+    assert!(mock::launches().is_empty());
+    assert_eq!(mock::graph_launch_count(), 1);
 }
 
 #[test]
@@ -2275,6 +2388,61 @@ fn range_step_with_ple_matches_golden_launches_and_stages_embeddings() {
         let expected = crate::reference::decode_fp8_e4m3(byte) * host.scale;
         assert_eq!(value, e1::f32_to_bf16(expected), "byte {byte:#04x}");
     }
+}
+
+#[test]
+fn fused_hc_keeps_ple_combine_before_ple_and_uses_two_mix_launches() {
+    let ctx = context();
+    let package = range_package(1, true);
+    let directory = kernels();
+    let table = ple_directory();
+    let options = ExecutorOptions {
+        hc_fusion: true,
+        ..ple_options(&package, &table)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    mock::clear_calls();
+    executor.step(&[decode(request, 5)]).unwrap();
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 2 * 21 + 4);
+    let names: Vec<_> = launches.iter().map(|launch| launch.name.as_str()).collect();
+    assert_eq!(
+        &names[21..27],
+        [
+            "hc_combine_kernel",
+            "bf16_gemm_kernel",
+            "ple_gate_kernel",
+            "ple_short_conv_kernel",
+            "hc_fused_down_kernel",
+            "hc_fused_up_mix_kernel",
+        ]
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| **name == "hc_fused_down_kernel")
+            .count(),
+        4
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| **name == "hc_fused_up_mix_kernel")
+            .count(),
+        4
+    );
+    assert!(!names.contains(&"hc_gemma_rms_norm_kernel"));
+    assert!(!names.contains(&"hc_lowrank_silu_kernel"));
+    assert!(!names.contains(&"hc_gated_mix_kernel"));
+    assert_eq!(
+        mock::calls()
+            .iter()
+            .filter(|operation| **operation == Operation::CopyDeviceToDevice)
+            .count(),
+        14
+    );
 }
 
 #[test]
@@ -4716,6 +4884,61 @@ fn rank1_range_24_47_with_final_head_runs_from_the_pp_payload() {
             .filter(|launch| launch.name == "qsa_select_kernel")
             .count(),
         6
+    );
+}
+
+#[test]
+fn fused_hc_final_head_uses_two_mixer_launches() {
+    let ctx = context();
+    let package = rank1_package();
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        hc_fusion: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    let request = executor.acquire().unwrap();
+    executor
+        .initialize(request, &fresh_state_for(&kinds))
+        .unwrap();
+    mock::clear_launches();
+    let output = executor.step(&[decode(request, 5)]).unwrap();
+    assert_eq!(output.head.len(), 1);
+    let launches = mock::launches();
+    let tail: Vec<_> = launches[launches.len() - 4..]
+        .iter()
+        .map(|launch| (launch.name.as_str(), launch.grid))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            ("hc_fused_down_kernel", [5, 10, 1]),
+            ("hc_fused_up_mix_kernel", [5, 80, 1]),
+            ("bf16_gemm_kernel", [1, 7760, 1]),
+            ("lm_argmax_kernel", [5, 1, 1]),
+        ]
+    );
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name == "hc_fused_down_kernel")
+            .count(),
+        49
+    );
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name == "hc_fused_up_mix_kernel")
+            .count(),
+        49
+    );
+    assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name == "hc_combine_kernel")
     );
 }
 

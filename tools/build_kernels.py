@@ -70,6 +70,27 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
+            "hc_fused_down", hc.hc_fused_down_kernel,
+            {
+                "streams_ptr": "*bf16", "block_ptr": "*bf16", "injection_ptr": "*bf16",
+                "has_pending_ptr": "*i32", "norm_weight_ptr": "*bf16", "down_weight_ptr": "*bf16",
+                "combined_out_ptr": "*bf16", "normed_out_ptr": "*bf16", "lowrank_out_ptr": "*bf16",
+                "injection_out_ptr": "*bf16", "down_n": "i32", "combine": "i32", "eps": "fp32",
+            },
+            {
+                "H": 2560, "HC": 4, "R": 320, "BLOCK_H": 4096,
+                "BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64,
+            }, 4, 3, "(M, cdiv(N, 32), 1)",
+        ),
+        KernelSpec(
+            "hc_fused_up_mix", hc.hc_fused_up_mix_kernel,
+            {"normed_ptr": "*bf16", "lowrank_ptr": "*bf16", "up_weight_ptr": "*bf16", "out_ptr": "*bf16"},
+            {
+                "H": 2560, "HC": 4, "R": 320,
+                "BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64,
+            }, 4, 3, "(M, 80, 1)",
+        ),
+        KernelSpec(
             "w8a16_gemm", dense.w8a16_gemm_kernel,
             {"x_ptr": "*bf16", "w_ptr": "*i8", "s_ptr": "*fp32", "out_ptr": "*bf16", "M": "i32", "N": "i32", "K": "i32"},
             {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, 4, 3,

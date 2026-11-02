@@ -271,6 +271,141 @@
     {
       "arguments": [
         {
+          "name": "streams_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "block_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "injection_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "has_pending_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "norm_weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "down_weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "combined_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "normed_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "lowrank_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "injection_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "down_n",
+          "type": "i32"
+        },
+        {
+          "name": "combine",
+          "type": "i32"
+        },
+        {
+          "name": "eps",
+          "type": "fp32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_H": 4096,
+        "BLOCK_K": 64,
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "H": 2560,
+        "HC": 4,
+        "R": 320
+      },
+      "cubin": "hc_fused_down.cubin",
+      "entry_symbol": "hc_fused_down_kernel",
+      "grid": "(M, cdiv(N, 32), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_fused_down",
+      "num_stages": 3,
+      "num_warps": 4,
+      "ptx": "hc_fused_down.ptx",
+      "sha256": "e42ae7e201fddadb4d9b9efed74329d8e184e95fcc8379f98b647e47f024bea3",
+      "shared_memory_bytes": 8192
+    },
+    {
+      "arguments": [
+        {
+          "name": "normed_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "lowrank_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "up_weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "out_ptr",
+          "type": "*bf16"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_K": 64,
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "H": 2560,
+        "HC": 4,
+        "R": 320
+      },
+      "cubin": "hc_fused_up_mix.cubin",
+      "entry_symbol": "hc_fused_up_mix_kernel",
+      "grid": "(M, 80, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_fused_up_mix",
+      "num_stages": 3,
+      "num_warps": 4,
+      "ptx": "hc_fused_up_mix.ptx",
+      "sha256": "f622722a8d52d99d8ca7472ba5e0652ddf201034a463e59ccdefbfbcf911ebeb",
+      "shared_memory_bytes": 6144
+    },
+    {
+      "arguments": [
+        {
           "name": "x_ptr",
           "type": "*bf16"
         },

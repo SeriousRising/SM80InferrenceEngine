@@ -23,6 +23,8 @@ pub(crate) const PLE_KERNEL_NAMES: [&str; 2] = ["ple_gate", "ple_short_conv"];
 
 /// Required only when the final head (docs/rank1.md) is enabled.
 pub(crate) const HEAD_KERNEL_NAMES: [&str; 1] = ["lm_argmax"];
+/// Required only with `ExecutorOptions::hc_fusion`.
+pub(crate) const FUSED_HC_KERNEL_NAMES: [&str; 2] = ["hc_fused_down", "hc_fused_up_mix"];
 
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
@@ -194,6 +196,27 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "bf16_gemm" => Some(BF16_GEMM),
         "hc_lowrank_silu" => Some(LOWRANK),
         "hc_gated_mix" => Some(GATED_MIX),
+        "hc_fused_down" => Some(&[
+            ("streams_ptr", "*bf16"),
+            ("block_ptr", "*bf16"),
+            ("injection_ptr", "*bf16"),
+            ("has_pending_ptr", "*i32"),
+            ("norm_weight_ptr", "*bf16"),
+            ("down_weight_ptr", "*bf16"),
+            ("combined_out_ptr", "*bf16"),
+            ("normed_out_ptr", "*bf16"),
+            ("lowrank_out_ptr", "*bf16"),
+            ("injection_out_ptr", "*bf16"),
+            ("down_n", "i32"),
+            ("combine", "i32"),
+            ("eps", "fp32"),
+        ]),
+        "hc_fused_up_mix" => Some(&[
+            ("normed_ptr", "*bf16"),
+            ("lowrank_ptr", "*bf16"),
+            ("up_weight_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+        ]),
         "w8a16_gemm" => Some(W8A16),
         "causal_conv1d_update" => Some(CONV),
         "gdn_conv_history" => Some(HISTORY),

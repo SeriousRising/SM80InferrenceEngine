@@ -34,7 +34,9 @@ use crate::execution_package::{
 use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
-use abi::{HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
+use abi::{
+    FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments,
+};
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 use qsa::{
@@ -142,6 +144,9 @@ pub struct ExecutorOptions {
     /// separates kernel errors from int8 rounding). None reads the `SM80_QKVZ_BF16`
     /// environment variable once, at executor load.
     pub qkvz_bf16: Option<bool>,
+    /// Fuse each HC mix into two Triton launches for flattened token counts through five.
+    /// The legacy HC kernels remain the default and larger batches always use them.
+    pub hc_fusion: bool,
     /// Run the final HC mixer + lm_head + device argmax after the last layer
     /// (docs/rank1.md). Requires the package's head tensors and the lm_argmax kernel.
     pub final_head: bool,
@@ -1206,6 +1211,7 @@ pub struct Layer0Executor<'ctx> {
     eager_only: HashSet<GraphKey>,
     cuda_graph: bool,
     qkvz_bf16: bool,
+    hc_fusion: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
     w8a16_tuning: Option<W8a16Tuning>,
@@ -1782,10 +1788,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             &[]
         };
         let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
+        let fused_hc_kernels: &[&str] = if options.hc_fusion {
+            &FUSED_HC_KERNEL_NAMES
+        } else {
+            &[]
+        };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
             .chain(head_kernels)
+            .chain(fused_hc_kernels)
             .any(|name| !kernels.contains_key(*name))
         {
             return Err(ExecutorError::Manifest(
@@ -1870,6 +1882,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qkvz_bf16: options
                     .qkvz_bf16
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
+                hc_fusion: options.hc_fusion,
                 last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
                 w8a16_tuning,
@@ -3220,6 +3233,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 HIDDEN_SIZE as u32,
             )?;
         }
+        let fuse_hc = self.hc_fusion && tokens <= MAX_TOKENS as u32;
         for (position, &layer) in self.layers.iter().enumerate() {
             self.set_timing_layer(
                 layer,
@@ -3260,58 +3274,96 @@ impl<'ctx> Layer0Executor<'ctx> {
             {
                 inputs.apply(&self.stream, &self.scratch, position)?;
             }
-            self.launch(
-                "hc_combine",
-                tokens,
-                batch,
-                1,
-                &[
+            let ple = self.ple.as_ref().filter(|ple| ple.position == position);
+            if !fuse_hc || ple.is_some() {
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        streams.clone(),
+                        block.clone(),
+                        injection.clone(),
+                        has_pending.clone(),
+                        self.scratch.streams_a.as_arg(),
+                    ],
+                )?;
+            }
+            if let Some(ple) = ple {
+                self.launch_ple(ple, layer, tokens, batch)?;
+            }
+            if fuse_hc {
+                let (streams, combine) = if ple.is_some() {
+                    (self.scratch.streams_a.as_arg(), false)
+                } else {
+                    (streams, true)
+                };
+                self.launch_mix_fused(
+                    layer,
+                    "attn",
+                    tokens,
                     streams,
                     block,
                     injection,
                     has_pending,
-                    self.scratch.streams_a.as_arg(),
-                ],
-            )?;
-            if let Some(ple) = self.ple.as_ref().filter(|ple| ple.position == position) {
-                self.launch_ple(ple, layer, tokens, batch)?;
+                    &self.scratch.streams_a,
+                    &self.scratch.attn_input,
+                    combine,
+                )?;
+            } else {
+                self.launch_mix(
+                    layer,
+                    "attn",
+                    tokens,
+                    &self.scratch.streams_a,
+                    &self.scratch.attn_input,
+                )?;
             }
-            self.launch_mix(
-                layer,
-                "attn",
-                tokens,
-                &self.scratch.streams_a,
-                &self.scratch.attn_input,
-            )?;
             if self.states[position].qsa().is_some() {
                 self.launch_qsa(position, layer, tokens, batch)?;
             } else {
                 self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
             }
             self.set_timing_section(perf::TimingSection::Hc);
-            self.launch(
-                "hc_combine",
-                tokens,
-                batch,
-                1,
-                &[
+            if fuse_hc {
+                self.launch_mix_fused(
+                    layer,
+                    "mlp",
+                    tokens,
                     self.scratch.streams_a.as_arg(),
                     self.scratch.gdn_output.as_arg(),
                     self.scratch.pending_injection.as_arg(),
                     self.scratch.ones.as_arg(),
-                    self.scratch.streams_b.as_arg(),
-                ],
-            )?;
-            self.launch_mix(
-                layer,
-                "mlp",
-                tokens,
-                &self.scratch.streams_b,
-                &self.scratch.mlp_input,
-            )?;
+                    &self.scratch.streams_b,
+                    &self.scratch.mlp_input,
+                    true,
+                )?;
+            } else {
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.streams_a.as_arg(),
+                        self.scratch.gdn_output.as_arg(),
+                        self.scratch.pending_injection.as_arg(),
+                        self.scratch.ones.as_arg(),
+                        self.scratch.streams_b.as_arg(),
+                    ],
+                )?;
+                self.launch_mix(
+                    layer,
+                    "mlp",
+                    tokens,
+                    &self.scratch.streams_b,
+                    &self.scratch.mlp_input,
+                )?;
+            }
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
             // Generation steps never read the per-layer step outputs
-            // (payload/head come straight from scratch), so the five
+            // (payload/head come straight from scratch), so the seven
             // snapshot copies per layer are pure overhead there. Full
             // steps (E1/capture/replay, `collect_outputs`) keep them.
             if !self.generation_step.get() {
@@ -3349,66 +3401,105 @@ impl<'ctx> Layer0Executor<'ctx> {
             layer: self.layers.last().copied(),
             layer_kind: "head",
         });
-        self.launch(
-            "hc_combine",
-            tokens,
-            tokens,
-            1,
-            &[
-                self.scratch.streams_b.as_arg(),
-                self.scratch.pending_block.as_arg(),
-                self.scratch.pending_injection.as_arg(),
-                self.scratch.ones.as_arg(),
-                self.scratch.streams_a.as_arg(),
-            ],
-        )?;
-        self.launch(
-            "hc_gemma_rms_norm",
-            tokens,
-            tokens,
-            1,
-            &[
-                self.scratch.streams_a.as_arg(),
-                self.tensor("hyper_connection_mixer.hc_norm.weight")?
-                    .as_arg(),
-                self.scratch.normed.as_arg(),
-                RMS_EPS.into(),
-            ],
-        )?;
-        self.gemm(
-            &self.scratch.normed,
-            "hyper_connection_mixer.input_mix_weight_down.weight",
-            &self.scratch.lowrank,
-            tokens,
-            320,
-            10240,
-        )?;
-        self.launch(
-            "hc_lowrank_silu",
-            tokens,
-            tokens,
-            1,
-            &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
-        )?;
-        self.gemm(
-            &self.scratch.lowrank,
-            "hyper_connection_mixer.input_mix_weight_up.weight",
-            &self.scratch.gates,
-            tokens,
-            10240,
-            320,
-        )?;
-        self.launch(
-            "hc_gated_mix",
-            tokens,
-            tokens,
-            1,
-            &[
-                self.scratch.normed.as_arg(),
-                self.scratch.gates.as_arg(),
-                self.scratch.head_sample.as_arg(),
-            ],
-        )?;
+        if self.hc_fusion && tokens <= MAX_TOKENS as u32 {
+            self.launch(
+                "hc_fused_down",
+                tokens,
+                tokens,
+                320,
+                &[
+                    self.scratch.streams_b.as_arg(),
+                    self.scratch.pending_block.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.ones.as_arg(),
+                    self.tensor("hyper_connection_mixer.hc_norm.weight")?
+                        .as_arg(),
+                    self.tensor("hyper_connection_mixer.input_mix_weight_down.weight")?
+                        .as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                    self.scratch.normed.as_arg(),
+                    self.scratch.lowrank.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    320_i32.into(),
+                    1_i32.into(),
+                    RMS_EPS.into(),
+                ],
+            )?;
+            self.launch(
+                "hc_fused_up_mix",
+                tokens,
+                tokens,
+                1,
+                &[
+                    self.scratch.normed.as_arg(),
+                    self.scratch.lowrank.as_arg(),
+                    self.tensor("hyper_connection_mixer.input_mix_weight_up.weight")?
+                        .as_arg(),
+                    self.scratch.head_sample.as_arg(),
+                ],
+            )?;
+        } else {
+            self.launch(
+                "hc_combine",
+                tokens,
+                tokens,
+                1,
+                &[
+                    self.scratch.streams_b.as_arg(),
+                    self.scratch.pending_block.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.ones.as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                ],
+            )?;
+            self.launch(
+                "hc_gemma_rms_norm",
+                tokens,
+                tokens,
+                1,
+                &[
+                    self.scratch.streams_a.as_arg(),
+                    self.tensor("hyper_connection_mixer.hc_norm.weight")?
+                        .as_arg(),
+                    self.scratch.normed.as_arg(),
+                    RMS_EPS.into(),
+                ],
+            )?;
+            self.gemm(
+                &self.scratch.normed,
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                &self.scratch.lowrank,
+                tokens,
+                320,
+                10240,
+            )?;
+            self.launch(
+                "hc_lowrank_silu",
+                tokens,
+                tokens,
+                1,
+                &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
+            )?;
+            self.gemm(
+                &self.scratch.lowrank,
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                &self.scratch.gates,
+                tokens,
+                10240,
+                320,
+            )?;
+            self.launch(
+                "hc_gated_mix",
+                tokens,
+                tokens,
+                1,
+                &[
+                    self.scratch.normed.as_arg(),
+                    self.scratch.gates.as_arg(),
+                    self.scratch.head_sample.as_arg(),
+                ],
+            )?;
+        }
         self.gemm(
             &self.scratch.head_sample,
             "lm_head.weight",
@@ -3485,6 +3576,59 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.conv_indices.as_arg(),
                 self.scratch.token_request.as_arg(),
                 self.scratch.query_starts.as_arg(),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mix_fused(
+        &self,
+        layer: u32,
+        role: &str,
+        tokens: u32,
+        streams: KernelArg<'ctx, '_>,
+        block: KernelArg<'ctx, '_>,
+        injection: KernelArg<'ctx, '_>,
+        has_pending: KernelArg<'ctx, '_>,
+        combined: &DeviceBuffer<'ctx, u16>,
+        output: &DeviceBuffer<'ctx, u16>,
+        combine: bool,
+    ) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::Hc);
+        let prefix = format!("layers.{layer}.{role}_hyper_connection.");
+        self.launch(
+            "hc_fused_down",
+            tokens,
+            tokens,
+            336,
+            &[
+                streams,
+                block,
+                injection,
+                has_pending,
+                self.tensor(&(prefix.clone() + "hc_norm.weight"))?.as_arg(),
+                self.tensor(&(prefix.clone() + "input_mix_weight_down_block_inject.weight"))?
+                    .as_arg(),
+                combined.as_arg(),
+                self.scratch.normed.as_arg(),
+                self.scratch.lowrank.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                336_i32.into(),
+                i32::from(combine).into(),
+                RMS_EPS.into(),
+            ],
+        )?;
+        self.launch(
+            "hc_fused_up_mix",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.normed.as_arg(),
+                self.scratch.lowrank.as_arg(),
+                self.tensor(&(prefix + "input_mix_weight_up.weight"))?
+                    .as_arg(),
+                output.as_arg(),
             ],
         )
     }
