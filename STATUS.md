@@ -19,6 +19,25 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Verify-step profile and staging cut (Unit LL, merged 2026-11-02)
+
+`layer0-run --perf-step --perf-tokens N` times synthetic steps per kernel family (docs/perf-step.md). Per rank, 1 -> 5 tokens (GPU ms, per-kernel timing adds a little overhead):
+
+| family | rank 0 | rank 1 |
+|---|---|---|
+| MoE (LUT16 tuning) | 3.62 -> 9.82 | 3.72 -> 9.99 |
+| hc (hyper-connection mix/combine) | 3.05 -> 2.95 | 3.18 -> 3.09 |
+| GDN projections | 2.91 -> 3.16 | 2.97 -> 3.21 |
+| GDN conv + recurrent | 0.78 -> 1.30 | 0.83 -> 1.33 |
+| QSA attention | 0.78 -> 0.85 | 0.80 -> 0.87 |
+| router | 0.59 -> 0.64 | 0.62 -> 0.66 |
+| unaccounted (copies, gaps) | 2.8 | 2.9-3.0 |
+| total | 14.6 -> 21.6 | 16.0 -> 23.0 |
+
+MoE is nearly all of the 1 -> 5 token growth. Kernel time for a verify step is ~45 ms of a ~60 ms verify; the rest is host staging, the PP transfer and syncs.
+
+`stage_inputs` now uploads only the rows kernels read (~2.5 MB -> ~0.15 MB per step). On SM80, with identical 256-token ids to the JJ runs: greedy 29.5 -> 25.7 ms/token, MTP4 round 77.6 -> 71.2 ms (42.7 tok/s). With KK's LUT16 MoE tuning: greedy 24.5 ms/token, MTP4 63 ms/round, 44.2 tok/s (the text differs from greedy at a 0-1 step near-tie at token 87, so acceptance on this run is 2.87). Both GPUs report peer access in both directions; the transfer still goes through pinned host memory. Layers 0-3 capture 7/8 and rank-0 replay failures unchanged from KK/HH.
+
 ## Native MTP speculative decoding (Unit JJ, merged 2026-11-02)
 
 `sm80-generate --mtp 4 --mtp-package mtp.ref.qep` drafts on rank 1 (sharing the lm_head), verifies 1+4 tokens through both ranks, accepts greedily plus a bonus token, and commits or rolls back state on both ranks. Runs on SM80 with `--cuda-graph --record-margins`:
