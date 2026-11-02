@@ -3423,7 +3423,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.streams_a.as_arg(),
                     self.scratch.normed.as_arg(),
                     self.scratch.lowrank.as_arg(),
-                    self.scratch.pending_injection.as_arg(),
+                    // down_n=320 masks every injection store; `gates` keeps input and output distinct anyway.
+                    self.scratch.gates.as_arg(),
                     320_i32.into(),
                     1_i32.into(),
                     RMS_EPS.into(),
