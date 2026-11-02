@@ -611,6 +611,24 @@ def compare_range_step(decoders, arrays, step_name, histories=None):
     return checks
 
 
+def check_mode(name):
+    """`chained` for `*.chained.layerNN.*` checks, else `isolated` (layer 0 included:
+    it has no predecessor, so native capture mode gates it once as both)."""
+    return "chained" if ".chained." in name else "isolated"
+
+
+def mode_summary(checks):
+    """Fixed-tolerance results split by check mode. Native capture mode's acceptance
+    gate is the isolated run; chained checks are its drift report. The report's
+    overall fixed-tolerance `status` still covers every check."""
+    summary = {}
+    for mode in ("isolated", "chained"):
+        selected = [check for check in checks if check_mode(check["name"]) == mode]
+        summary[f"{mode}_checks"] = len(selected)
+        summary[f"{mode}_failed_checks"] = sum(not check["pass"] for check in selected)
+    return summary
+
+
 def layer_envelopes(checks, decoders):
     """Per-layer capture envelopes: `isolated` and `chained` for layers > 0."""
     result = {}
@@ -677,6 +695,7 @@ def compare_capture(directory, layer, decoders=None):
             "steps": len(steps),
             "checks": len(checks),
             "failed_checks": sum(not check["pass"] for check in checks),
+            **mode_summary(checks),
             "router_ties": len(ties),
             **_router_summary(checks),
         },

@@ -355,6 +355,47 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertEqual(result["elements"], 3)
 
 
+class ModeSummaryTests(unittest.TestCase):
+    def test_checks_split_into_isolated_and_chained(self):
+        checks = [
+            {"name": "decode_000000.spec.request_0.layer_output", "pass": True},
+            {"name": "decode_000000.layer01.spec.request_0.layer_output", "pass": False},
+            {"name": "decode_000000.chained.layer01.spec.request_0.layer_output", "pass": False},
+            {"name": "decode_000000.chained.layer02.spec.request_0.gdn_conv", "pass": True},
+        ]
+        self.assertEqual(compare_layer0.check_mode(checks[0]["name"]), "isolated")
+        self.assertEqual(compare_layer0.check_mode(checks[2]["name"]), "chained")
+        self.assertEqual(
+            compare_layer0.mode_summary(checks),
+            {
+                "isolated_checks": 2,
+                "isolated_failed_checks": 1,
+                "chained_checks": 2,
+                "chained_failed_checks": 1,
+            },
+        )
+
+    def test_layer_envelopes_keep_isolated_and_chained_separate(self):
+        def check(name, value):
+            return {
+                "name": name,
+                "pass": True,
+                "max_abs": value,
+                "abs_percentiles": {"p99": value / 2},
+            }
+
+        class Decoder:
+            index = 1
+
+        checks = [
+            check("s.layer01.r.layer_output", 0.2),
+            check("s.chained.layer01.r.layer_output", 0.9),
+        ]
+        envelopes = compare_layer0.layer_envelopes(checks, [object(), Decoder()])
+        self.assertEqual(envelopes["layer01"]["isolated"]["streams"]["max"], 0.2)
+        self.assertEqual(envelopes["layer01"]["chained"]["streams"]["max"], 0.9)
+
+
 class Bf16UlpTests(unittest.TestCase):
     def test_ulp_follows_binade_and_floors_at_subnormal_spacing(self):
         values = np.array([16.0, -31.9, 1.5, 0.0, -0.0, 2.0**-128, 2.0**-126])

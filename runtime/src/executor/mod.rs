@@ -245,6 +245,102 @@ pub struct DecodeRequest {
     pub entry_pending: Option<PendingInput>,
 }
 
+/// Capture-only inputs of one layer after the first, replacing the previous layer's
+/// outputs so each layer's error is its own (`step_isolated_timed`). One entry per
+/// request of the batch, in batch order; pending is per token, as between layers.
+#[derive(Clone, Debug)]
+pub struct LayerInjection {
+    /// HC streams entering the layer, `[tokens, 4, 2560]` per request.
+    pub streams_bf16: Vec<Vec<u16>>,
+    /// Pending MoE block `[tokens, 2560]` per request; both pending fields together.
+    pub pending_block_bf16: Option<Vec<Vec<u16>>>,
+    /// Pending injection `[tokens, 4]` per request.
+    pub pending_injection_bf16: Option<Vec<Vec<u16>>>,
+}
+
+/// Injection buffers flattened layer-major: slot `position - 1` holds the batch's
+/// compact tokens from offset 0, zero-padded to the scratch slot size.
+pub(crate) struct FlattenedInjections {
+    pub streams: Vec<u16>,
+    pub block: Vec<u16>,
+    pub injection: Vec<u16>,
+    pub has_pending: Vec<i32>,
+}
+
+/// Validates `injections` (one per layer after the first) against the batch's token
+/// counts and flattens them for upload. Pure: no driver calls.
+pub(crate) fn flatten_injections(
+    token_counts: &[usize],
+    layers: usize,
+    injections: &[LayerInjection],
+) -> Result<FlattenedInjections, ExecutorError> {
+    let slots = layers.saturating_sub(1);
+    if injections.len() != slots {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "isolated step needs {slots} layer injections, got {}",
+            injections.len()
+        )));
+    }
+    let flat = MAX_TOKENS * MAX_REQUESTS;
+    let mut result = FlattenedInjections {
+        streams: vec![0; slots * flat * HC_WIDTH],
+        block: vec![0; slots * flat * HIDDEN_SIZE],
+        injection: vec![0; slots * flat * HC_STREAMS],
+        has_pending: vec![0; slots * flat],
+    };
+    let invalid = |what: String| ExecutorError::InvalidBatch(what);
+    for (slot, injection) in injections.iter().enumerate() {
+        if injection.streams_bf16.len() != token_counts.len()
+            || injection
+                .pending_block_bf16
+                .as_ref()
+                .is_some_and(|rows| rows.len() != token_counts.len())
+            || injection
+                .pending_injection_bf16
+                .as_ref()
+                .is_some_and(|rows| rows.len() != token_counts.len())
+        {
+            return Err(invalid(format!(
+                "injection {slot} needs one row per request"
+            )));
+        }
+        if injection.pending_block_bf16.is_some() != injection.pending_injection_bf16.is_some() {
+            return Err(invalid(format!(
+                "injection {slot} pending block and injection must come together"
+            )));
+        }
+        let mut compact = 0;
+        for (request, &tokens) in token_counts.iter().enumerate() {
+            let streams = &injection.streams_bf16[request];
+            if streams.len() != tokens * HC_WIDTH {
+                return Err(invalid(format!(
+                    "injection {slot} request {request} streams must hold {tokens} HC tokens"
+                )));
+            }
+            let dst = (slot * flat + compact) * HC_WIDTH;
+            result.streams[dst..dst + streams.len()].copy_from_slice(streams);
+            if let (Some(blocks), Some(injections)) = (
+                &injection.pending_block_bf16,
+                &injection.pending_injection_bf16,
+            ) {
+                let (block, pending) = (&blocks[request], &injections[request]);
+                if block.len() != tokens * HIDDEN_SIZE || pending.len() != tokens * HC_STREAMS {
+                    return Err(invalid(format!(
+                        "injection {slot} request {request} pending must hold {tokens} tokens"
+                    )));
+                }
+                let dst = (slot * flat + compact) * HIDDEN_SIZE;
+                result.block[dst..dst + block.len()].copy_from_slice(block);
+                let dst = (slot * flat + compact) * HC_STREAMS;
+                result.injection[dst..dst + pending.len()].copy_from_slice(pending);
+                result.has_pending[slot * flat + compact..slot * flat + compact + tokens].fill(1);
+            }
+            compact += tokens;
+        }
+    }
+    Ok(result)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayerState {
     /// GDN layers only (empty for QSA layers).
@@ -1222,7 +1318,31 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.run_timed(batch)
     }
 
+    /// Capture-only step where every layer after the first takes `injections`
+    /// (streams and per-token pending) instead of the previous layer's outputs.
+    /// Always eager: never captured into or replayed from a CUDA graph, so the
+    /// normal step and its graph buckets are unchanged.
+    pub fn step_isolated_timed(
+        &mut self,
+        batch: &[DecodeRequest],
+        injections: &[LayerInjection],
+    ) -> Result<(StepOutput, StepTiming), ExecutorError> {
+        let mut timing = self.run_timed_inner(batch, Some(injections))?;
+        let started = Instant::now();
+        let output = self.collect_outputs(batch)?;
+        timing.output_download_seconds = started.elapsed().as_secs_f64();
+        Ok((output, timing))
+    }
+
     fn run_timed(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
+        self.run_timed_inner(batch, None)
+    }
+
+    fn run_timed_inner(
+        &mut self,
+        batch: &[DecodeRequest],
+        injections: Option<&[LayerInjection]>,
+    ) -> Result<StepTiming, ExecutorError> {
         self.validate_batch(batch)?;
         for decode in batch {
             let index = decode.request.slot_index();
@@ -1233,11 +1353,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         let result = (|| {
             let host_started = Instant::now();
             let tokens = self.stage_inputs(batch)?;
+            if let Some(injections) = injections {
+                self.stage_injections(batch, injections)?;
+            }
             let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
             // Recorded after the staging fence, so gpu_seconds is launch work only and
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
-            self.launch_step_graphed(batch, tokens)?;
+            if injections.is_some() {
+                self.launch_step(tokens, batch.len() as u32, true)?;
+            } else {
+                self.launch_step_graphed(batch, tokens)?;
+            }
             let end = self.stream.record_event()?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             end.synchronize()?;
@@ -1398,7 +1525,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         *self.last_graph.borrow_mut() = GraphStepInfo::default();
         let Some(key) = self.graph_key(batch, tokens) else {
-            return self.launch_step(tokens, batch.len() as u32);
+            return self.launch_step(tokens, batch.len() as u32, false);
         };
         if let Some(exec) = self.graphs.get(&key) {
             self.stream.launch_graph(exec)?;
@@ -1414,9 +1541,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             || self.graphs.len() >= MAX_GRAPH_BUCKETS
             || self.eager_only.contains(&key)
         {
-            return self.launch_step(tokens, batch.len() as u32);
+            return self.launch_step(tokens, batch.len() as u32, false);
         }
-        self.launch_step(tokens, batch.len() as u32)?;
+        self.launch_step(tokens, batch.len() as u32, false)?;
         self.stream.synchronize()?;
         let timing_was_on = self.record_kernel_timing.get();
         self.record_kernel_timing.set(false);
@@ -1425,7 +1552,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .begin_capture(CaptureMode::ThreadLocal)
             .map_err(ExecutorError::from)
             .and_then(|()| {
-                let enqueued = self.launch_step(tokens, batch.len() as u32);
+                let enqueued = self.launch_step(tokens, batch.len() as u32, false);
                 // Always end the capture so the stream is usable again, then report
                 // the first failure.
                 let graph = self.stream.end_capture().map_err(ExecutorError::from);
@@ -1585,14 +1712,63 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(compact as u32)
     }
 
-    fn launch_step(&self, tokens: u32, batch: u32) -> Result<(), ExecutorError> {
+    /// Uploads flattened injections into the scratch slots `launch_step` reads.
+    fn stage_injections(
+        &mut self,
+        batch: &[DecodeRequest],
+        injections: &[LayerInjection],
+    ) -> Result<(), ExecutorError> {
+        let counts: Vec<usize> = batch
+            .iter()
+            .map(|decode| decode.tokens_bf16.len() / HC_WIDTH)
+            .collect();
+        let flat = flatten_injections(&counts, self.layers.len(), injections)?;
+        macro_rules! upload {
+            ($values:expr, $target:expr, $type:ty) => {
+                if !$values.is_empty() {
+                    let mut host = self.stream.allocate_pinned::<$type>($values.len())?;
+                    host.as_mut_slice()?.copy_from_slice($values);
+                    self.stream.copy_from_host_range(&host, $target, 0)?;
+                }
+            };
+        }
+        upload!(&flat.streams, &self.scratch.inject_streams, u16);
+        upload!(&flat.block, &self.scratch.inject_block, u16);
+        upload!(&flat.injection, &self.scratch.inject_injection, u16);
+        upload!(&flat.has_pending, &self.scratch.inject_has_pending, i32);
+        self.stream.record_event()?.synchronize()?;
+        Ok(())
+    }
+
+    /// With `isolated`, layers after the first take the staged injections instead of
+    /// the previous layer's streams/pending. The graph path only ever passes `false`.
+    fn launch_step(&self, tokens: u32, batch: u32, isolated: bool) -> Result<(), ExecutorError> {
         for (position, &layer) in self.layers.iter().enumerate() {
             // The first layer takes the staged inputs and entry pending; later layers take the
-            // previous layer's streams and same-token pending block/injection (model.py:535-543).
-            let (streams, has_pending) = if position == 0 {
-                (&self.scratch.inputs, &self.scratch.has_pending)
+            // previous layer's streams and same-token pending block/injection (model.py:535-543),
+            // or the capture-mode injections staged for this layer.
+            let slot = position.saturating_sub(1) * MAX_TOKENS * MAX_REQUESTS;
+            let (streams, block, injection, has_pending) = if position == 0 {
+                (
+                    self.scratch.inputs.as_arg(),
+                    self.scratch.pending_block.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.has_pending.as_arg(),
+                )
+            } else if isolated {
+                (
+                    self.scratch.inject_streams.as_arg_at(slot * HC_WIDTH)?,
+                    self.scratch.inject_block.as_arg_at(slot * HIDDEN_SIZE)?,
+                    self.scratch.inject_injection.as_arg_at(slot * HC_STREAMS)?,
+                    self.scratch.inject_has_pending.as_arg_at(slot)?,
+                )
             } else {
-                (&self.scratch.streams_b, &self.scratch.ones)
+                (
+                    self.scratch.streams_b.as_arg(),
+                    self.scratch.pending_block.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.ones.as_arg(),
+                )
             };
             self.launch(
                 "hc_combine",
@@ -1600,10 +1776,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 batch,
                 1,
                 &[
-                    streams.as_arg(),
-                    self.scratch.pending_block.as_arg(),
-                    self.scratch.pending_injection.as_arg(),
-                    has_pending.as_arg(),
+                    streams,
+                    block,
+                    injection,
+                    has_pending,
                     self.scratch.streams_a.as_arg(),
                 ],
             )?;
@@ -2908,6 +3084,11 @@ struct Scratch<'ctx> {
     recurrent_accepted: DeviceBuffer<'ctx, i32>,
     has_pending: DeviceBuffer<'ctx, i32>,
     ones: DeviceBuffer<'ctx, i32>,
+    /// Capture-only isolated-step inputs, one slot per layer after the first.
+    inject_streams: DeviceBuffer<'ctx, u16>,
+    inject_block: DeviceBuffer<'ctx, u16>,
+    inject_injection: DeviceBuffer<'ctx, u16>,
+    inject_has_pending: DeviceBuffer<'ctx, i32>,
     router_ids_history: DeviceBuffer<'ctx, i32>,
     router_weights_history: DeviceBuffer<'ctx, f32>,
     output_streams: DeviceBuffer<'ctx, u16>,
@@ -2922,6 +3103,7 @@ impl<'ctx> Scratch<'ctx> {
     fn new(ctx: &'ctx Context, layers: usize) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
+        let inject = (layers.saturating_sub(1) * flat).max(1);
         Ok(Self {
             inputs: ctx.allocate(flat * HC_WIDTH)?,
             streams_a: ctx.allocate(flat * HC_WIDTH)?,
@@ -2963,6 +3145,10 @@ impl<'ctx> Scratch<'ctx> {
             recurrent_accepted: ctx.allocate(MAX_REQUESTS)?,
             has_pending: ctx.allocate(flat)?,
             ones: ctx.allocate(flat)?,
+            inject_streams: ctx.allocate(inject * HC_WIDTH)?,
+            inject_block: ctx.allocate(inject * HIDDEN_SIZE)?,
+            inject_injection: ctx.allocate(inject * HC_STREAMS)?,
+            inject_has_pending: ctx.allocate(inject)?,
             router_ids_history: ctx.allocate(outputs * 10)?,
             router_weights_history: ctx.allocate(outputs * 10)?,
             output_streams: ctx.allocate(outputs * HC_WIDTH)?,

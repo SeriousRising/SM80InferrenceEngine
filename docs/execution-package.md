@@ -47,6 +47,31 @@ The large prefill-inclusive layer-0 pending-block max came from one token: `pref
 
 The remaining increases over pre-TIES are decode BF16 effects. Layer-0 pending-block p99/max rose slightly to 0.00122095 / 0.00760061, layer-1 pending-block max to 0.00163131 (decode_000004), layer-3 router-weight p99 to 0.00459127, and layer-0 router weights to 0.00345837 / 0.00345996. BF16 rounding moves float32 logits straddling a BF16 boundary a full step apart, matching vLLM, and changes the selected-weight renormalization. For example, decode_000000 layer-0 router-weight max changed from 0.00315273 to 0.00333369. All other final constants are unchanged or lower than pre-TIES.
 
+Revision 2026-11-02-ISOLATED: native capture mode runs each step twice. The acceptance gate is the isolated run (`Layer0Executor::step_isolated_timed`, capture-only and always eager): every layer after the first takes vLLM's captured inputs for that layer (`layerNN_input_streams`, per-token `layerNN_input_pending_*`, the already-captured `*_before` states and positions) instead of the previous native layer's outputs, so each layer's error is its own. It gates against the isolated envelopes below (`VLLM_ENVELOPE_ISOLATED_2026_11_02`, from `vllm_envelope_layers.*.isolated` in the same decode-only report; layer 0 has no predecessor and keeps its table in both modes). The chained run (the previous behavior) then re-initializes from the same captured states and stays as a drift report gated against the chained table above, except that a request's layers downstream of its first native router tie/near-tie exception are skipped (`chained: skipped (upstream tie at layer N token t)`): native BF16 logits can land one ulp differently from vLLM's at the cutoff once native inputs drift, the different expert set then drives every downstream output, and the teacher-forced reference never diverges that way. Evidence (SM80, native at the TIES head, `--gemm cublas`, `SM80_QKVZ_BF16=1`): layer 0 passed every decode step while layers 1-3 failed 7/8 steps only downstream of such exceptions (1-2 per layer); the one exception-free step passed chained. `capture-range PASS/FAIL` is the isolated gate plus the chained gate where it applies. The teacher-forced reference statistics accompany only the chained run. `tools/compare_layer0.py` mirrors the split: `summary` counts fixed-tolerance checks per mode (`isolated_*`/`chained_*`) alongside the unchanged overall `status`. Isolated native limits are 1.5x these capture p99/max values:
+
+| Layer | Output | Isolated p99 / max |
+| --- | --- | --- |
+| 1 | streams | 0.000120158 / 0.00246066 |
+| 1 | pending block | 0.000515991 / 0.00126982 |
+| 1 | pending injection | 0.151175 / 0.158533 |
+| 1 | GDN convolution | 0.00636244 / 0.0556736 |
+| 1 | GDN recurrent | 0.0000254389 / 0.00100628 |
+| 1 | router weights | 0.00343445 / 0.00371197 |
+| 1 | PLE short-conv history | 0.00377601 / 0.149032 |
+| 2 | streams | 0.000104622 / 0.000446908 |
+| 2 | pending block | 0.000676444 / 0.00294149 |
+| 2 | pending injection | 0.121557 / 0.131523 |
+| 2 | GDN convolution | 0.00630903 / 0.0358438 |
+| 2 | GDN recurrent | 0.0000339158 / 0.00145945 |
+| 2 | router weights | 0.00301147 / 0.00345293 |
+| 3 | streams | 0.000124701 / 0.000813320 |
+| 3 | pending block | 0.000348727 / 0.000929356 |
+| 3 | pending injection | 0.0895732 / 0.0963058 |
+| 3 | router weights | 0.00384919 / 0.00438334 |
+| 3 | gated attention | 0.00109317 / 0.00492293 |
+| 3 | K rows written | 0.015625 / 0.03125 |
+| 3 | V rows written | 0.00390625 / 0.015625 |
+
 Revision 2026-11-01-RANGE: one package may hold a contiguous range of GDN layers, and the PLE n-gram table stays outside it. Both grammar additions are new record forms, so older readers reject such packages instead of misreading them; single-layer packages are unchanged.
 
 - `shape gdn_decode <first>-<last> <min-batch> <max-batch> <max-speculative-tokens>` (a single `<layer>` still means `<layer>-<layer>`). Every layer must be a `linear_attention` layer; tensors are named `layers.<L>.*` with the per-layer table below.

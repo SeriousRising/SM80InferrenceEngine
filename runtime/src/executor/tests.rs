@@ -1644,6 +1644,98 @@ fn range_step_with_ple_matches_golden_launches_and_stages_embeddings() {
 }
 
 #[test]
+fn flatten_injections_places_compact_tokens_per_layer_slot() {
+    let injection = |streams: Vec<Vec<u16>>, pending: bool| LayerInjection {
+        streams_bf16: streams,
+        pending_block_bf16: pending.then(|| vec![vec![7; 2 * HIDDEN_SIZE], vec![8; HIDDEN_SIZE]]),
+        pending_injection_bf16: pending
+            .then(|| vec![vec![9; 2 * HC_STREAMS], vec![10; HC_STREAMS]]),
+    };
+    let flat = flatten_injections(
+        &[2, 1],
+        3,
+        &[
+            injection(vec![vec![1; 2 * HC_WIDTH], vec![2; HC_WIDTH]], true),
+            injection(vec![vec![3; 2 * HC_WIDTH], vec![4; HC_WIDTH]], false),
+        ],
+    )
+    .unwrap();
+    let slot = MAX_TOKENS * MAX_REQUESTS;
+    assert_eq!(flat.streams[0], 1);
+    assert_eq!(flat.streams[2 * HC_WIDTH], 2);
+    assert_eq!(flat.streams[slot * HC_WIDTH], 3);
+    assert_eq!(flat.streams[(slot + 2) * HC_WIDTH], 4);
+    assert_eq!(flat.block[0], 7);
+    assert_eq!(flat.block[2 * HIDDEN_SIZE], 8);
+    assert_eq!(flat.injection[0], 9);
+    assert_eq!(flat.has_pending[..4], [1, 1, 1, 0]);
+    assert!(
+        flat.has_pending[slot..slot + 3]
+            .iter()
+            .all(|flag| *flag == 0)
+    );
+
+    // Wrong slot count, ragged rows and half a pending pair are typed errors.
+    assert!(matches!(
+        flatten_injections(&[1], 3, &[]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    let mut ragged = injection(vec![vec![0; HC_WIDTH]], false);
+    ragged.streams_bf16[0].pop();
+    assert!(matches!(
+        flatten_injections(&[1], 2, &[ragged]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    let mut half = injection(vec![vec![0; HC_WIDTH]], false);
+    half.pending_block_bf16 = Some(vec![vec![0; HIDDEN_SIZE]]);
+    assert!(matches!(
+        flatten_injections(&[1], 2, &[half]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    assert!(flatten_injections(&[1], 1, &[]).unwrap().streams.is_empty());
+}
+
+#[test]
+fn isolated_step_keeps_the_chained_launch_list_and_stays_eager() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let directory = kernels();
+    let table = ple_directory();
+    let mut options = ple_options(&package, &table);
+    options.cuda_graph = true;
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    let decodes = vec![decode(request, 2)];
+    let injections: Vec<_> = (0..2)
+        .map(|_| LayerInjection {
+            streams_bf16: vec![vec![0; 2 * HC_WIDTH]],
+            pending_block_bf16: Some(vec![vec![0; 2 * HIDDEN_SIZE]]),
+            pending_injection_bf16: Some(vec![vec![0; 2 * HC_STREAMS]]),
+        })
+        .collect();
+    mock::clear_launches();
+    mock::clear_graph_launches();
+    let (output, timing) = executor.step_isolated_timed(&decodes, &injections).unwrap();
+    let isolated: Vec<_> = mock::launches()
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(isolated, range_golden(2, 1));
+    assert!(!timing.graph.replay);
+    assert_eq!(mock::graph_launch_count(), 0);
+    assert_eq!(executor.graph_bucket_count(), 0);
+    assert_eq!(output.layers.len(), 3);
+    executor.commit(request, 1).unwrap();
+    // A wrong injection count fails before any launch.
+    mock::clear_launches();
+    assert!(matches!(
+        executor.step_isolated_timed(&decodes, &injections[..1]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    assert!(mock::launches().is_empty());
+}
+
+#[test]
 fn range_commit_restores_every_layer_and_the_ple_state() {
     let ctx = context();
     let package = range_package(2, true);
