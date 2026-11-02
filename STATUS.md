@@ -42,6 +42,8 @@ The Rust executor runs decoder layer 0 natively (29 launches per step, package v
 
 - **CUDA graph replay (Unit Y, 2026-11-02, `--cuda-graph`, opt-in):** one graph per (batch, tokens/request, layer range, QSA split/scores) bucket, eager path unchanged; not captured past 2,048 positions. SM80, layers 0-3: capture 8/8 PASS with graphs; `--compare-eager` bit-identical on all 8 steps; capture steps GPU 6.3 -> 5.05 ms, host ~1.0 ms. E1 eager -> graph (GPU now excludes host staging): b1 2.66 -> 2.38 ms GPU, host 1.76 -> 0.93; b4 13.48 -> 13.25, host 1.89 -> 1.05; b16 29.94 -> 29.68, host 2.03 -> 1.18. Instantiate 0.8-2.7 ms per bucket, 187 nodes.
 
+- **Expert-grouped NVFP4 MoE (Unit X, 2026-11-02, `--moe-tuning`):** device-side `moe_align_block_size` (histogram + one sort, sync-free, graph-safe) groups token-expert pairs so each 16-row block loads and dequantizes an expert tile once. Tuned on captured router ids: grouped wins from M=5 up (per layer, M=48 gate_up 4.37 -> 2.19 ms, down 2.38 -> 1.28; M=80 7.27 -> 2.96 / 3.91 -> 1.76), default kept at M=1. SM80 layers 0-3: capture 8/8 PASS with the table, GPU 6.3 -> ~4.4 ms on capture steps; E1 b4 13.4 -> 11.3 ms, b16 29.7 -> 19.4 ms; outputs unchanged (identical E1 max errors). Alignment costs 0.14 ms per 4-layer step. Opus-reviewed in 3 rounds.
+
 ## Hillclimb on VM131 (2026-10-31 21:45Z to 2026-11-01 15:30Z, Maya paused with Cody's approval)
 
 **Recommended config: `experiments/vllm/rec-v2.json`** = retained command + W8A16 overlay (`patches/vllm/w8a16/`, `SM80_W8A16=1`) + `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `TRITON_CACHE_DIR=/root/.cache/triton`. It runs on either the retained image or `qwen38-pp2:rebuilt` (`build/`).
