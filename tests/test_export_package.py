@@ -41,7 +41,7 @@ def write_safetensors(path, tensors):
     path.write_bytes(struct.pack('<Q', len(header)) + header + payload)
 
 
-def make_checkpoint(root, layers=(0,), ple_layer=None):
+def make_checkpoint(root, layers=(0,), ple_layer=None, head=False, mtp=False):
     hidden = 16
     hc_count = 2
     lowrank = 3
@@ -106,6 +106,18 @@ def make_checkpoint(root, layers=(0,), ple_layer=None):
         add_layer(dense, routed, f'model.language_model.layers.{layer}', hidden, hc_count, lowrank,
                   value_heads, value_head_dim, qkv_rows, z_rows, intermediate, shared_intermediate, experts,
                   qsa=layer == 3)
+    if head:
+        config['text_config']['vocab_size'] = 32
+        width = hc_count * hidden
+        mixer = 'model.language_model.hyper_connection_mixer'
+        dense[f'{mixer}.hc_norm.weight'] = ('BF16', (width,), encode('BF16', (width,), 0x3C00))
+        dense[f'{mixer}.input_mix_weight_down.weight'] = ('BF16', (lowrank, width), encode('BF16', (lowrank, width), 0x3C40))
+        dense[f'{mixer}.input_mix_weight_up.weight'] = ('BF16', (width, lowrank), encode('BF16', (width, lowrank), 0x3C80))
+        dense['lm_head.weight'] = ('BF16', (32, hidden), encode('BF16', (32, hidden), 0x3CC0))
+        (root / 'config.json').write_text(json.dumps(config, sort_keys=True))
+    if mtp:
+        dense['mtp.fc_hidden.weight'] = ('BF16', (hidden, hidden), encode('BF16', (hidden, hidden), 0x3D00))
+        dense['mtp.layers.0.mlp.gate.weight'] = ('BF16', (experts, hidden), encode('BF16', (experts, hidden), 0x3D40))
     write_safetensors(root / 'dense.safetensors', dense)
     write_safetensors(root / 'experts.safetensors', routed)
     weight_map = {name: 'dense.safetensors' for name in dense}
@@ -431,6 +443,33 @@ class ExportPackageTests(unittest.TestCase):
             self.assertIn('layers.3.self_attn.qkv_index_proj.weight', tensors)
             self.assertIn('layers.2.linear_attn.out_proj.weight', tensors)
 
+
+    def test_head_and_mtp_sections_round_trip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            sources = make_checkpoint(checkpoint, head=True, mtp=True)
+            output = root / 'rank1.qep'
+            result = export_package(0, checkpoint, output, head=True, mtp=True)
+            data = output.read_bytes()
+            _, tensors, _ = parse_package(data)
+            self.assertEqual(result['tensor_count'], 25 + 4 + 2)
+            for name, source_name in (
+                ('hyper_connection_mixer.hc_norm.weight', 'model.language_model.hyper_connection_mixer.hc_norm.weight'),
+                ('hyper_connection_mixer.input_mix_weight_down.weight', 'model.language_model.hyper_connection_mixer.input_mix_weight_down.weight'),
+                ('hyper_connection_mixer.input_mix_weight_up.weight', 'model.language_model.hyper_connection_mixer.input_mix_weight_up.weight'),
+                ('lm_head.weight', 'lm_head.weight'),
+                ('mtp.fc_hidden.weight', 'mtp.fc_hidden.weight'),
+                ('mtp.layers.0.mlp.gate.weight', 'mtp.layers.0.mlp.gate.weight'),
+            ):
+                self.assertIn(name, tensors)
+                self.assertEqual(payload(data, tensors[name]), sources[source_name][2])
+            plain = root / 'plain.qep'
+            export_package(0, checkpoint, plain)
+            _, plain_tensors, _ = parse_package(plain.read_bytes())
+            self.assertNotIn('lm_head.weight', plain_tensors)
+            self.assertFalse(any(name.startswith('mtp.') for name in plain_tensors))
 
     def test_output_cannot_be_written_into_checkpoint(self):
         with tempfile.TemporaryDirectory() as temporary:

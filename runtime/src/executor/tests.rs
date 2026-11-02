@@ -1660,8 +1660,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 19 kernels (16 + two PLE kernels + MoE alignment), 17 W8A16 and 2 x 2 MoE variants.
-    assert_eq!(resolved, 19 + 17 + 4);
+    // 20 kernels (16 + two PLE kernels + MoE alignment + lm_argmax), 17 W8A16 and 2 x 2 MoE variants.
+    assert_eq!(resolved, 20 + 17 + 4);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -1690,7 +1690,17 @@ fn manifest_variants_are_validated() {
         change(&mut kernel["variants"]);
         KernelManifest::parse(&manifest.to_string())
     };
-    assert_eq!(edit(&|_| {}).unwrap().kernels[5].variants.len(), 17);
+    assert_eq!(
+        edit(&|_| {})
+            .unwrap()
+            .kernels
+            .iter()
+            .find(|kernel| kernel.name == "w8a16_gemm")
+            .unwrap()
+            .variants
+            .len(),
+        17
+    );
     let changes: [&dyn Fn(&mut serde_json::Value); 5] = [
         &|variants| variants[1]["name"] = variants[0]["name"].clone(),
         &|variants| variants[0]["name"] = "default".into(),
@@ -2966,4 +2976,90 @@ fn step_driver_calls_do_not_grow_with_batch_or_tokens() {
     // 117 launches, 16 uploads, 42 device copies (2 strided splits per HC mix, 2 for GDN's BA,
     // 5 snapshot arrays per layer), and 3 event records, 2 waits and 1 elapsed-time read.
     assert_eq!(counts, [181, 181, 181]);
+}
+
+fn head_package() -> Vec<u8> {
+    let mut tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            (
+                format!("layers.0.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS {
+        tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    build_package(&tensors, &["shape gdn_decode 0 1 16 4".to_owned()])
+}
+
+#[test]
+fn final_head_launch_tail_and_outputs() {
+    let ctx = context();
+    let package = head_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let (mut executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    let output = executor.step(&[decode(request, 2)]).unwrap();
+    let launches = mock::launches();
+    let tail: Vec<&str> = launches[launches.len() - 8..]
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "hc_combine_kernel",
+            "hc_gemma_rms_norm_kernel",
+            "bf16_gemm_kernel",
+            "hc_lowrank_silu_kernel",
+            "bf16_gemm_kernel",
+            "hc_gated_mix_kernel",
+            "bf16_gemm_kernel",
+            "lm_argmax_kernel",
+        ]
+    );
+    assert_eq!(output.head.len(), 1);
+    assert_eq!(output.head[0].sample_bf16.len(), 2 * HIDDEN_SIZE);
+    assert_eq!(output.head[0].logits_bf16.len(), 2 * VOCAB_SIZE);
+    assert_eq!(output.head[0].argmax.len(), 2);
+}
+
+#[test]
+fn final_head_requires_head_tensors() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let result = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    );
+    assert!(matches!(result, Err(ExecutorError::MissingTensor(_))));
 }

@@ -36,9 +36,9 @@ impl KernelManifest {
         let manifest = Self::parse_any(text)?;
         // Layer-0 builds have 16 kernels, PLE and MoE alignment add up to three; the executor
         // checks the set it needs.
-        if !(16..=19).contains(&manifest.kernels.len()) {
+        if !(16..=20).contains(&manifest.kernels.len()) {
             return Err(ExecutorError::Manifest(format!(
-                "expected 16..=19 kernels, found {}",
+                "expected 16..=20 kernels, found {}",
                 manifest.kernels.len()
             )));
         }

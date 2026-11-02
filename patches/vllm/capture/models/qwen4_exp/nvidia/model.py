@@ -81,8 +81,10 @@ from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .layer0_capture import (
     capture_active,
     capture_attention_output,
+    capture_final,
     capture_layer_finish,
     capture_layer_start,
+    capture_logits,
     capture_ple,
     capture_qsa,
     capture_router,
@@ -615,6 +617,7 @@ class Qwen4ExpModel(nn.Module):
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
+        capture_final(self.config, multi_hidden, sample_hidden_states)
         if self._mtp_hidden_buffer is not None:
             # Capture the pre-final-mixer multi-stream hidden state
             # [T, hc_count*H] for the MTP drafter (zero extra compute:
@@ -872,7 +875,9 @@ class Qwen4ExpForCausalLM(
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        capture_logits(logits)
+        return logits
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.model._mtp_hidden_buffer

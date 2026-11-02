@@ -21,6 +21,9 @@ pub(crate) const KERNEL_NAMES: [&str; 17] = [
 
 pub(crate) const PLE_KERNEL_NAMES: [&str; 2] = ["ple_gate", "ple_short_conv"];
 
+/// Required only when the final head (docs/rank1.md) is enabled.
+pub(crate) const HEAD_KERNEL_NAMES: [&str; 1] = ["lm_argmax"];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),
@@ -203,6 +206,7 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "nvfp4_gate_up" => Some(NVFP4_GATE_UP),
         "nvfp4_down" => Some(NVFP4_DOWN),
         "moe_reduce_shared_gate" => Some(REDUCE),
+        "lm_argmax" => Some(&[("logits_ptr", "*bf16"), ("out_ptr", "*i32")]),
         _ => None,
     }
 }

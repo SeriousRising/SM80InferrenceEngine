@@ -705,6 +705,48 @@ def build_ple(checkpoint, layer):
     return tensors, host
 
 
+def build_head(checkpoint):
+    """Final HC mixer + untied lm_head (docs/rank1.md; vLLM model.py:462-475,712-717)."""
+    text = checkpoint.config["text_config"]
+    hidden = text["hidden_size"]
+    width = text["hc_count"] * hidden
+    lowrank = text["hc_lowrank"]
+    prefix = "model.language_model.hyper_connection_mixer"
+    tensors = [
+        direct_tensor(
+            "hyper_connection_mixer.hc_norm.weight",
+            expect(checkpoint.tensor(f"{prefix}.hc_norm.weight"), "bf16", (width,)),
+        ),
+        direct_tensor(
+            "hyper_connection_mixer.input_mix_weight_down.weight",
+            expect(checkpoint.tensor(f"{prefix}.input_mix_weight_down.weight"), "bf16", (lowrank, width)),
+        ),
+        direct_tensor(
+            "hyper_connection_mixer.input_mix_weight_up.weight",
+            expect(checkpoint.tensor(f"{prefix}.input_mix_weight_up.weight"), "bf16", (width, lowrank)),
+        ),
+        direct_tensor(
+            "lm_head.weight",
+            expect(checkpoint.tensor("lm_head.weight"), "bf16", (text["vocab_size"], hidden)),
+        ),
+    ]
+    return tensors
+
+
+def build_mtp(checkpoint):
+    """Every `mtp.*` checkpoint tensor verbatim (BF16, unexecuted; docs/rank1.md)."""
+    names = sorted(name for name in checkpoint.weight_map if name.startswith("mtp."))
+    if not names:
+        raise ExportError("checkpoint has no mtp.* tensors")
+    tensors = []
+    for name in names:
+        source = checkpoint.tensor(name)
+        if source.dtype != "bf16":
+            raise ExportError(f"{name}: MTP export expects BF16, got {source.dtype}")
+        tensors.append(direct_tensor(name, source))
+    return tensors
+
+
 def hash_host_tensors(host):
     by_file = {}
     for tensor in host:
@@ -794,7 +836,7 @@ def build_manifest(checkpoint, tensors, host, layers, project_root):
     raise ExportError("manifest offsets did not converge")
 
 
-def export_package(layers, checkpoint_dir, output_file):
+def export_package(layers, checkpoint_dir, output_file, head=False, mtp=False):
     """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix."""
     first, last = (layers, layers) if isinstance(layers, int) else layers
     layers = list(range(first, last + 1))
@@ -821,6 +863,10 @@ def export_package(layers, checkpoint_dir, output_file):
                 ple_tensors, ple_host = build_ple(checkpoint, layer)
                 tensors.extend(ple_tensors)
                 host.extend(ple_host)
+        if head:
+            tensors.extend(build_head(checkpoint))
+        if mtp:
+            tensors.extend(build_mtp(checkpoint))
         for tensor in tensors:
             tensor.hash()
         hash_host_tensors(host)
@@ -869,6 +915,8 @@ def main():
     parser.add_argument("--layers", help="inclusive layer range such as 0-2")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--head", action="store_true", help="append final HC mixer + lm_head (rank 1)")
+    parser.add_argument("--mtp", action="store_true", help="append mtp.* tensors verbatim (unexecuted)")
     args = parser.parse_args()
     if (args.layer is None) == (args.layers is None):
         parser.error("use exactly one of --layer or --layers")
@@ -878,7 +926,7 @@ def main():
     else:
         layers = args.layer
     try:
-        result = export_package(layers, args.checkpoint, args.output)
+        result = export_package(layers, args.checkpoint, args.output, head=args.head, mtp=args.mtp)
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")
     print(json.dumps(result, sort_keys=True))

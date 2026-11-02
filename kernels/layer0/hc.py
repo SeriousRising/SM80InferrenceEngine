@@ -63,6 +63,29 @@ def hc_lowrank_silu_kernel(
 
 
 @triton.jit
+def lm_argmax_kernel(
+    logits_ptr,
+    out_ptr,
+    V: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    token = tl.program_id(0)
+    best = -float("inf")
+    best_index = 0
+    for start in tl.range(0, V, BLOCK_V):
+        offs = start + tl.arange(0, BLOCK_V)
+        mask = offs < V
+        x = tl.load(logits_ptr + token * V + offs, mask=mask, other=-float("inf")).to(tl.float32)
+        block_best = tl.max(x, axis=0)
+        if block_best > best:
+            # First index attaining the block maximum; strict > keeps earlier blocks on ties.
+            block_index = tl.min(tl.where(x == block_best, offs, V), axis=0)
+            best = block_best
+            best_index = block_index
+    tl.store(out_ptr + token, best_index.to(tl.int32))
+
+
+@triton.jit
 def hc_gated_mix_kernel(
     normed_ptr,
     gates_ptr,

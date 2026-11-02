@@ -27,7 +27,7 @@ use crate::execution_package::{
 use crate::host_tensors::HostTensors;
 use crate::ple::PleHost;
 
-use abi::{KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
+use abi::{HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 use qsa::{
@@ -43,6 +43,8 @@ pub const MAX_REQUESTS: usize = 16;
 pub const MAX_TOKENS: usize = 5;
 pub const HC_STREAMS: usize = 4;
 pub const HIDDEN_SIZE: usize = 2560;
+/// Checkpoint vocab size (docs/rank1.md); the lm_head tensor shape is checked against it.
+pub const VOCAB_SIZE: usize = 248320;
 pub const CONV_DIM: usize = 10240;
 pub const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
 const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
@@ -108,6 +110,9 @@ pub struct ExecutorOptions {
     /// separates kernel errors from int8 rounding). None reads the `SM80_QKVZ_BF16`
     /// environment variable once, at executor load.
     pub qkvz_bf16: Option<bool>,
+    /// Run the final HC mixer + lm_head + device argmax after the last layer
+    /// (docs/rank1.md). Requires the package's head tensors and the lm_argmax kernel.
+    pub final_head: bool,
 }
 
 /// Real router selections used by `--tune-moe`: layer-0 decode rows for small M and a
@@ -473,10 +478,24 @@ pub struct LayerStepOutput {
     pub requests: Vec<RequestOutput>,
 }
 
+/// Per-request final-head outputs (docs/rank1.md), tokens in request order.
+#[derive(Clone, Debug)]
+pub struct RequestHeadOutput {
+    pub request: Request,
+    /// Final single-stream sample `[tokens, 2560]`.
+    pub sample_bf16: Vec<u16>,
+    /// Vocabulary logits `[tokens, 248320]`.
+    pub logits_bf16: Vec<u16>,
+    /// Greedy next-token id per token (device argmax, first index on ties).
+    pub argmax: Vec<i32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct StepOutput {
     /// One entry per executed layer, in range order.
     pub layers: Vec<LayerStepOutput>,
+    /// Empty unless the executor ran with `final_head`.
+    pub head: Vec<RequestHeadOutput>,
 }
 
 /// Bit-for-bit comparison of two step outputs (floats by bit pattern). Returns the
@@ -819,6 +838,7 @@ pub struct Layer0Executor<'ctx> {
     tolerances: HashMap<String, Tolerance>,
     initialize_states: bool,
     kernel_timing: bool,
+    final_head: bool,
     record_kernel_timing: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
 }
@@ -979,10 +999,24 @@ impl<'ctx> Layer0Executor<'ctx> {
             None => None,
         };
         let mut tensors = HashMap::new();
+        if options.final_head {
+            for name in [
+                "hyper_connection_mixer.hc_norm.weight",
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                "lm_head.weight",
+            ] {
+                package
+                    .tensor(name)
+                    .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))?;
+            }
+        }
         let selected = |name: &str| {
             layers
                 .iter()
                 .any(|layer| name.starts_with(&format!("layers.{layer}.")))
+                || (options.final_head
+                    && (name.starts_with("hyper_connection_mixer.") || name == "lm_head.weight"))
         };
         for descriptor in &package.manifest().tensors {
             if !selected(&descriptor.name) {
@@ -1058,9 +1092,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             &[]
         };
+        let head_kernels: &[&str] = if options.final_head {
+            &HEAD_KERNEL_NAMES
+        } else {
+            &[]
+        };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
+            .chain(head_kernels)
             .any(|name| !kernels.contains_key(*name))
         {
             return Err(ExecutorError::Manifest(
@@ -1127,6 +1167,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tolerances,
                 initialize_states: strict_shapes,
                 kernel_timing: options.kernel_timing,
+                final_head: options.final_head,
                 record_kernel_timing: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
             },
@@ -1897,7 +1938,93 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.scratch
                 .save_snapshots(&self.stream, position, tokens as usize)?;
         }
+        if self.final_head && !isolated {
+            self.launch_final_head(tokens)?;
+        }
         Ok(())
+    }
+
+    /// Final HC mixer + lm_head + argmax (docs/rank1.md). Consumes the last layer's
+    /// delayed tuple: streams in `streams_b`, pending block/injection from its MLP mix.
+    fn launch_final_head(&self, tokens: u32) -> Result<(), ExecutorError> {
+        self.launch(
+            "hc_combine",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.streams_b.as_arg(),
+                self.scratch.pending_block.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                self.scratch.ones.as_arg(),
+                self.scratch.streams_a.as_arg(),
+            ],
+        )?;
+        self.launch(
+            "hc_gemma_rms_norm",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.streams_a.as_arg(),
+                self.tensor("hyper_connection_mixer.hc_norm.weight")?
+                    .as_arg(),
+                self.scratch.normed.as_arg(),
+                RMS_EPS.into(),
+            ],
+        )?;
+        self.gemm(
+            &self.scratch.normed,
+            "hyper_connection_mixer.input_mix_weight_down.weight",
+            &self.scratch.lowrank,
+            tokens,
+            320,
+            10240,
+        )?;
+        self.launch(
+            "hc_lowrank_silu",
+            tokens,
+            tokens,
+            1,
+            &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
+        )?;
+        self.gemm(
+            &self.scratch.lowrank,
+            "hyper_connection_mixer.input_mix_weight_up.weight",
+            &self.scratch.gates,
+            tokens,
+            10240,
+            320,
+        )?;
+        self.launch(
+            "hc_gated_mix",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.normed.as_arg(),
+                self.scratch.gates.as_arg(),
+                self.scratch.head_sample.as_arg(),
+            ],
+        )?;
+        self.gemm(
+            &self.scratch.head_sample,
+            "lm_head.weight",
+            &self.scratch.head_logits,
+            tokens,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+        self.launch(
+            "lm_argmax",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.head_logits.as_arg(),
+                self.scratch.head_argmax.as_arg(),
+            ],
+        )
     }
 
     /// PLE on the materialized streams in `streams_a`, in place: kv_proj, gate, then the
@@ -2915,7 +3042,44 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             layers.push(LayerStepOutput { layer, requests });
         }
-        Ok(StepOutput { layers })
+        let mut head = Vec::new();
+        if self.final_head {
+            for decode in batch {
+                let slot_index = decode.request.slot_index();
+                let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+                let mut sample_bf16 = Vec::with_capacity(token_count * HIDDEN_SIZE);
+                let mut logits_bf16 = Vec::with_capacity(token_count * VOCAB_SIZE);
+                let mut argmax = Vec::with_capacity(token_count);
+                for token in 0..token_count {
+                    let compact = self.scratch.output_compact[slot_index][token];
+                    sample_bf16.extend(read_range(
+                        &self.stream,
+                        &self.scratch.head_sample,
+                        compact * HIDDEN_SIZE,
+                        HIDDEN_SIZE,
+                    )?);
+                    logits_bf16.extend(read_range(
+                        &self.stream,
+                        &self.scratch.head_logits,
+                        compact * VOCAB_SIZE,
+                        VOCAB_SIZE,
+                    )?);
+                    argmax.extend(read_range(
+                        &self.stream,
+                        &self.scratch.head_argmax,
+                        compact,
+                        1,
+                    )?);
+                }
+                head.push(RequestHeadOutput {
+                    request: decode.request,
+                    sample_bf16,
+                    logits_bf16,
+                    argmax,
+                });
+            }
+        }
+        Ok(StepOutput { layers, head })
     }
 
     pub fn commit(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
@@ -3384,6 +3548,9 @@ struct Scratch<'ctx> {
     inject_block: DeviceBuffer<'ctx, u16>,
     inject_injection: DeviceBuffer<'ctx, u16>,
     inject_has_pending: DeviceBuffer<'ctx, i32>,
+    head_sample: DeviceBuffer<'ctx, u16>,
+    head_logits: DeviceBuffer<'ctx, u16>,
+    head_argmax: DeviceBuffer<'ctx, i32>,
     router_ids_history: DeviceBuffer<'ctx, i32>,
     router_weights_history: DeviceBuffer<'ctx, f32>,
     output_streams: DeviceBuffer<'ctx, u16>,
@@ -3447,6 +3614,9 @@ impl<'ctx> Scratch<'ctx> {
             inject_block: ctx.allocate(inject * HIDDEN_SIZE)?,
             inject_injection: ctx.allocate(inject * HC_STREAMS)?,
             inject_has_pending: ctx.allocate(inject)?,
+            head_sample: ctx.allocate(flat * HIDDEN_SIZE)?,
+            head_logits: ctx.allocate(flat * VOCAB_SIZE)?,
+            head_argmax: ctx.allocate(flat)?,
             router_ids_history: ctx.allocate(outputs * 10)?,
             router_weights_history: ctx.allocate(outputs * 10)?,
             output_streams: ctx.allocate(outputs * HC_WIDTH)?,
@@ -3622,6 +3792,24 @@ fn validate_package(
             expected += 1;
         }
     }
+    // The final head is an all-or-none extra section (docs/rank1.md); MTP tensors
+    // (`mtp.*`) are carried unexecuted and only counted, never shape-checked here.
+    let has_head = package.tensor("lm_head.weight").is_some();
+    if has_head {
+        for spec in HEAD_TENSOR_SPECS {
+            let (tensor, _) = package
+                .tensor(spec.name)
+                .ok_or_else(|| ExecutorError::MissingTensor(spec.name.to_owned()))?;
+            validate_descriptor(tensor, spec.dtype, spec.shape, spec.layout)?;
+            expected += 1;
+        }
+    }
+    expected += package
+        .manifest()
+        .tensors
+        .iter()
+        .filter(|tensor| tensor.name.starts_with("mtp."))
+        .count();
     if package.manifest().tensors.len() != expected {
         return Err(ExecutorError::InvalidPackage(
             "unexpected extra tensors".to_owned(),
@@ -3695,6 +3883,34 @@ struct StateSpec {
     shape: &'static [u64],
     layout: Layout,
 }
+
+/// Final-head tensors (docs/rank1.md); present all-or-none in rank-1 packages.
+const HEAD_TENSOR_SPECS: &[TensorSpec] = &[
+    TensorSpec {
+        name: "hyper_connection_mixer.hc_norm.weight",
+        dtype: DType::Bf16,
+        shape: &[10240],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "hyper_connection_mixer.input_mix_weight_down.weight",
+        dtype: DType::Bf16,
+        shape: &[320, 10240],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "hyper_connection_mixer.input_mix_weight_up.weight",
+        dtype: DType::Bf16,
+        shape: &[10240, 320],
+        layout: Layout::RowMajor,
+    },
+    TensorSpec {
+        name: "lm_head.weight",
+        dtype: DType::Bf16,
+        shape: &[248320, 2560],
+        layout: Layout::RowMajor,
+    },
+];
 
 const TENSOR_SPECS: &[TensorSpec] = &[
     TensorSpec {
