@@ -19,6 +19,13 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## First native end-to-end generation (Unit GG, 2026-11-02 10:0xZ)
+
+`sm80-generate` runs the whole model natively on SM80: rank 0 (embedding + layers 0-23) on GPU 0, rank 1 (layers 24-47 + final mixer + lm_head + greedy argmax) on GPU 1, one process with two CUDA contexts, the [T,10240] BF16 PP payload copied through pinned host memory each step. Prompt "List the integers from 1 through 20, separated by spaces." (27 chat-template tokens, matching vLLM's capture prefill), greedy, no MTP:
+- **Output text identical to vLLM's:** "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20", 51 tokens, stopping at <|im_end|> (248046); eager and `--cuda-graph` produce identical ids.
+- Decode per token (median): 29.2 ms eager, 28.6 ms steady with CUDA graphs (~35 tok/s) — rank 0 ~12-13 ms, rank 1 ~11-12 ms, payload transfer ~2.7 ms; prefill 0.59 s (5-token chunks).
+- vLLM (retained config) runs a ~22 ms step that yields ~3.1 tokens with MTP4 (~137 tok/s); per forward pass native is ~1.3x slower, per token ~4x slower until MTP and the kernel work land. Logs/outputs: `.local/generation/native-greedy-{eager,graph}.{log,json}`.
+
 ## Milestone 6: native layer 0 on SM80 (2026-11-01, GPU window approved by Cody until 2026-11-02 17:29Z)
 
 The Rust executor runs decoder layer 0 natively (29 launches per step, package v2, AOT sm_80 Triton cubins, optional cuBLASLt) and matches vLLM on a real capture.
