@@ -19,6 +19,13 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Native MTP speculative decoding (Unit JJ, merged 2026-11-02)
+
+`sm80-generate --mtp 4 --mtp-package mtp.ref.qep` drafts on rank 1 (sharing the lm_head), verifies 1+4 tokens through both ranks, accepts greedily plus a bonus token, and commits or rolls back state on both ranks. Runs on SM80 with `--cuda-graph --record-margins`:
+- Short prompt ("1 ... 20"): ids identical to greedy; 85 ms per round of up to 5 tokens.
+- Long prompt (steam turbine, 256 tokens): 81 rounds = 3.16 tokens/round (vLLM ~3.1); round 77.6 ms steady, ~24.5 ms/token vs greedy 29.5 ms/token. `tools/compare_generation.py` reports PASS_NEAR_TIE: the first 73 tokens are identical, then both runs pick between ids 198 and 318 whose logits are one BF16 step apart (21.375/21.25 and 21.25/21.125), the same swapped pair; text after that stays on topic.
+- The 5-token verify step (~65 ms) dominates the round; Unit LL profiles it. Outputs: `.local/generation/jj3-*` on VM131.
+
 ## First native end-to-end generation (Unit GG, 2026-11-02 10:0xZ)
 
 `sm80-generate` runs the whole model natively on SM80: rank 0 (embedding + layers 0-23) on GPU 0, rank 1 (layers 24-47 + final mixer + lm_head + greedy argmax) on GPU 1, one process with two CUDA contexts, the [T,10240] BF16 PP payload copied through pinned host memory each step. Prompt "List the integers from 1 through 20, separated by spaces." (27 chat-template tokens, matching vLLM's capture prefill), greedy, no MTP:

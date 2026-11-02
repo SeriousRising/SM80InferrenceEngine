@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Compare native greedy token ids with a vLLM chat-completion response."""
+"""Compare native greedy token ids with a vLLM chat-completion response.
+
+When the second file is another sm80-generate report (`generated_ids`
+key), compare native-vs-native instead (the MTP vs plain-greedy A/B): a
+divergence is accepted only as a proven near-tie — at the first differing
+position both `--record-margins` gaps must be at most NEAR_TIE_STEPS BF16
+steps AND the runs must have swapped the same pair (each runner-up is the
+other's token). Accepted runs report PASS_NEAR_TIE with
+matched_prefix_length, never a plain PASS (docs/mtp.md).
+"""
+
+NEAR_TIE_STEPS = 2
 
 import argparse
 import json
@@ -93,10 +104,107 @@ def compare(native, reference, limit, allowed):
     }
 
 
+def _margin_at(report, index, side):
+    """The recorded margin for generated token `index`, or raise."""
+    margins = report.get("margins")
+    if not margins:
+        raise ValueError(
+            f"{side} report has no margins; rerun sm80-generate with --record-margins"
+        )
+    if len(margins) != len(report["generated_ids"]):
+        raise ValueError(f"{side} margins are not aligned with generated_ids")
+    margin = margins[index]
+    if margin.get("id") != report["generated_ids"][index]:
+        raise ValueError(f"{side} margin id does not match generated_ids at {index}")
+    gap = margin.get("gap_steps")
+    if type(gap) is not int or gap < 0:
+        raise ValueError(f"{side} margin at {index} has no valid gap_steps")
+    if type(margin.get("top2_id")) is not int or margin["top2_id"] < 0:
+        raise ValueError(
+            f"{side} margin at {index} has no top2_id; rerun with the current "
+            "sm80-generate (--record-margins records the runner-up id)"
+        )
+    return margin
+
+
+def compare_native(first, second, limit):
+    """MTP-vs-greedy A/B between two sm80-generate reports (docs/mtp.md)."""
+    if first["prompt_ids"] != second["prompt_ids"]:
+        return {
+            "format": "sm80-generation-comparison/v1",
+            "mode": "native-vs-native",
+            "status": "FAIL",
+            "exact_match": False,
+            "reason": "prompt_ids differ",
+            "first_divergence": None,
+            "near_tie_accepted": False,
+        }
+    first_ids, second_ids = first["generated_ids"], second["generated_ids"]
+    bounded = limit is not None
+    if limit is None:
+        limit = min(len(first_ids), len(second_ids))
+    if limit <= 0 or len(first_ids) < limit or len(second_ids) < limit:
+        raise ValueError(f"both outputs must contain at least --tokens={limit} ids")
+    first_diff = next(
+        (i for i in range(limit) if first_ids[i] != second_ids[i]), None
+    )
+    if first_diff is None and not bounded and len(first_ids) != len(second_ids):
+        # Same prefix, different lengths (EOS vs a truncated run) without a
+        # deliberate bound: a divergence at the first missing token.
+        first_diff = limit
+    if first_diff is None:
+        return {
+            "format": "sm80-generation-comparison/v1",
+            "mode": "native-vs-native",
+            "status": "PASS",
+            "exact_match": True,
+            "compared_tokens": limit,
+            "matched_prefix_length": limit,
+            "first_divergence": None,
+            "near_tie_accepted": False,
+        }
+    divergence = {
+        "index": first_diff,
+        "first_id": first_ids[first_diff] if first_diff < len(first_ids) else None,
+        "second_id": second_ids[first_diff] if first_diff < len(second_ids) else None,
+    }
+    # A length-only divergence has no margin pair to judge: never accepted.
+    # Otherwise acceptance needs the same swapped pair on both sides: each
+    # run's runner-up is the other run's emitted token, both gaps tiny.
+    # (A NaN row reports gap_steps u32::MAX, so it always fails here.)
+    accepted = False
+    if first_diff < len(first_ids) and first_diff < len(second_ids):
+        first_margin = _margin_at(first, first_diff, "first")
+        second_margin = _margin_at(second, first_diff, "second")
+        divergence["first_margin"] = first_margin
+        divergence["second_margin"] = second_margin
+        accepted = (
+            first_margin["gap_steps"] <= NEAR_TIE_STEPS
+            and second_margin["gap_steps"] <= NEAR_TIE_STEPS
+            and first_margin["top2_id"] == second_ids[first_diff]
+            and second_margin["top2_id"] == first_ids[first_diff]
+        )
+    return {
+        "format": "sm80-generation-comparison/v1",
+        "mode": "native-vs-native",
+        "status": "PASS_NEAR_TIE" if accepted else "FAIL",
+        "exact_match": False,
+        "compared_tokens": limit,
+        "matched_prefix_length": first_diff,
+        "near_tie_steps": NEAR_TIE_STEPS,
+        "first_divergence": divergence,
+        "near_tie_accepted": accepted,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path, help="sm80-generate --output JSON")
-    parser.add_argument("vllm", type=Path, help="vLLM response.json")
+    parser.add_argument(
+        "vllm",
+        type=Path,
+        help="vLLM response.json, or a second sm80-generate report (native-vs-native)",
+    )
     parser.add_argument("--tokens", type=int, help="compare exactly this many leading tokens")
     parser.add_argument(
         "--allow-mismatch",
@@ -110,17 +218,19 @@ def main():
     allowed = set(args.allow_mismatch)
     if len(allowed) != len(args.allow_mismatch) or any(index < 0 for index in allowed):
         parser.error("--allow-mismatch indices must be distinct nonnegative integers")
-    report = compare(
-        json.loads(args.native.read_text()),
-        json.loads(args.vllm.read_text()),
-        args.tokens,
-        allowed,
-    )
+    first = json.loads(args.native.read_text())
+    second = json.loads(args.vllm.read_text())
+    if "generated_ids" in second:
+        if allowed:
+            parser.error("--allow-mismatch is vLLM-mode only; native mode judges margins")
+        report = compare_native(first, second, args.tokens)
+    else:
+        report = compare(first, second, args.tokens, allowed)
     encoded = json.dumps(report, indent=2) + "\n"
     if args.output:
         args.output.write_text(encoded)
     print(encoded, end="")
-    raise SystemExit(0 if report["status"] == "PASS" else 1)
+    raise SystemExit(0 if report["status"] in ("PASS", "PASS_NEAR_TIE") else 1)
 
 
 if __name__ == "__main__":

@@ -320,6 +320,11 @@ def w8a16(qkv, z):
 
 def is_qsa_layer(text_config, layer):
     layer_types = text_config.get("layer_types")
+    if layer_types and layer == len(layer_types):
+        # The MTP layer sits one past the target layers; it is full attention
+        # (checkpoint text_config.mtp.layer_types, docs/mtp.md).
+        mtp_types = (text_config.get("mtp") or {}).get("layer_types") or []
+        return mtp_types[:1] == ["full_attention"]
     return bool(layer_types) and layer_types[layer] == "full_attention"
 
 
@@ -445,7 +450,123 @@ def _add_qsa_tensors(tensors, config, source, add_direct, package_prefix):
     add_direct("self_attn.o_proj.weight", "self_attn.o_proj.weight", (hidden, heads * head_dim))
 
 
-def build_tensors(checkpoint, layer):
+_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _e4m3_values():
+    """Positive finite FP8 E4M3 values by byte, matching tools/reference_layer0.py."""
+    import numpy as np
+
+    bits = np.arange(128, dtype=np.uint16)
+    exponent = (bits >> 3) & 0xF
+    mantissa = bits & 0x7
+    values = np.where(
+        exponent == 0,
+        np.ldexp(mantissa.astype(np.float32) / 8.0, -6),
+        np.ldexp(1.0 + mantissa.astype(np.float32) / 8.0, exponent.astype(np.int32) - 7),
+    ).astype(np.float32)
+    values[127] = np.inf  # S.1111.111 is NaN in E4M3FN; never encode to it.
+    return values
+
+
+def quantize_nvfp4(weights, group_size=16):
+    """BF16-bytes matrix -> (packed u8, fp8 block scales, f32 global scale).
+
+    The inverse of `dequantize_nvfp4` in tools/reference_layer0.py: value =
+    e2m1(nibble) * e4m3(block scale) * global, one block scale per
+    `group_size` columns, low nibble first. Block scales round up to the
+    next E4M3 value so no group saturates past the FP4 range."""
+    import numpy as np
+
+    rows, columns = weights.shape
+    if columns % group_size or columns % 2:
+        raise ExportError("NVFP4 quantization needs whole scale groups and packed pairs")
+    values = weights.astype(np.float32)
+    amax = float(np.abs(values).max()) if values.size else 0.0
+    global_scale = amax / (6.0 * 448.0) if amax > 0 else 1.0
+    groups = values.reshape(rows, columns // group_size, group_size)
+    group_amax = np.abs(groups).max(axis=2)
+    ideal = group_amax / (6.0 * np.float32(global_scale))
+    table = _e4m3_values()
+    scale_bytes = np.searchsorted(table, ideal.ravel()).astype(np.uint8)
+    scale_bytes = np.minimum(scale_bytes, 126).reshape(ideal.shape)
+    scales = table[scale_bytes]
+    denom = np.repeat(scales, group_size, axis=1) * np.float32(global_scale)
+    normalized = np.where(denom > 0, values / np.where(denom > 0, denom, 1.0), 0.0)
+    magnitudes = np.array(_E2M1_MAGNITUDES, dtype=np.float32)
+    # Round |x| to the nearest E2M1 magnitude via segment midpoints.
+    midpoints = (magnitudes[:-1] + magnitudes[1:]) / 2.0
+    codes = np.searchsorted(midpoints, np.abs(normalized)).astype(np.uint8)
+    codes |= (normalized < 0).astype(np.uint8) << 3
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return (
+        np.ascontiguousarray(packed, dtype=np.uint8),
+        np.ascontiguousarray(scale_bytes, dtype=np.uint8),
+        np.float32(global_scale),
+    )
+
+
+def _bf16_matrix(source):
+    import numpy as np
+
+    bits = np.frombuffer(source.read(), dtype="<u2").reshape(source.shape)
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+
+def _quantized_experts(package_prefix, gate_up, down, experts, intermediate, hidden, group_size):
+    """Package tensors for BF16 stacked experts, quantized per expert/projection.
+
+    `gate_up` rows are [gate; up] per expert (fused checkpoint order); each
+    half gets its own global scale, matching the checkpoint NVFP4 layout
+    (w13 global shape (experts, 2))."""
+    import numpy as np
+
+    gate_up_values = _bf16_matrix(gate_up)
+    down_values = _bf16_matrix(down)
+    w13 = np.empty((experts, 2 * intermediate, hidden // 2), dtype=np.uint8)
+    w13_scales = np.empty((experts, 2 * intermediate, hidden // group_size), dtype=np.uint8)
+    w13_globals = np.empty((experts, 2), dtype=np.float32)
+    w2 = np.empty((experts, hidden, intermediate // 2), dtype=np.uint8)
+    w2_scales = np.empty((experts, hidden, intermediate // group_size), dtype=np.uint8)
+    w2_globals = np.empty((experts,), dtype=np.float32)
+    for expert in range(experts):
+        fused = gate_up_values[expert]
+        for half, part in enumerate((fused[:intermediate], fused[intermediate:])):
+            packed, scales, global_scale = quantize_nvfp4(part, group_size)
+            rows = slice(half * intermediate, (half + 1) * intermediate)
+            w13[expert, rows] = packed
+            w13_scales[expert, rows] = scales
+            w13_globals[expert, half] = global_scale
+        packed, scales, global_scale = quantize_nvfp4(down_values[expert], group_size)
+        w2[expert] = packed
+        w2_scales[expert] = scales
+        w2_globals[expert] = global_scale
+    sources = [gate_up, down]
+    tensors = []
+    for name, dtype, shape, layout, array in (
+        ("w13_weight", "u8", w13.shape, "modelopt-nvfp4-weight-v1", w13),
+        ("w13_weight_scale", "fp8e4m3", w13_scales.shape, "modelopt-nvfp4-block-scale-v1", w13_scales),
+        ("w13_weight_scale_2", "f32", w13_globals.shape, "modelopt-nvfp4-global-scale-v1", w13_globals),
+        ("w2_weight", "u8", w2.shape, "modelopt-nvfp4-weight-v1", w2),
+        ("w2_weight_scale", "fp8e4m3", w2_scales.shape, "modelopt-nvfp4-block-scale-v1", w2_scales),
+        ("w2_weight_scale_2", "f32", w2_globals.shape, "modelopt-nvfp4-global-scale-v1", w2_globals),
+    ):
+        data = np.ascontiguousarray(array).tobytes()
+        tensors.append(
+            PackageTensor(
+                f"{package_prefix}.mlp.experts.{name}",
+                dtype,
+                tuple(int(size) for size in shape),
+                layout,
+                "bf16-to-nvfp4",
+                sources,
+                lambda data=data: iter((data,)),
+            )
+        )
+    return tensors
+
+
+def build_tensors(checkpoint, layer, source_prefix=None, force_qsa=False, bf16_experts=None):
     config = checkpoint.config["text_config"]
     hidden = config["hidden_size"]
     hc_count = config["hc_count"]
@@ -459,7 +580,7 @@ def build_tensors(checkpoint, layer):
     if hidden % 2 or intermediate % 2 or hidden % group_size or intermediate % group_size:
         raise ExportError("NVFP4 dimensions must support packed pairs and complete scale groups")
 
-    prefix = f"model.language_model.layers.{layer}"
+    prefix = source_prefix or f"model.language_model.layers.{layer}"
     package_prefix = f"layers.{layer}"
     tensors = []
 
@@ -495,7 +616,7 @@ def build_tensors(checkpoint, layer):
             (hc_count * hidden, lowrank),
         )
 
-    if is_qsa_layer(config, layer):
+    if force_qsa or is_qsa_layer(config, layer):
         _add_qsa_tensors(tensors, config, source, add_direct, package_prefix)
     else:
         _add_gdn_tensors(tensors, config, source, add_direct, package_prefix)
@@ -520,6 +641,15 @@ def build_tensors(checkpoint, layer):
         "mlp.shared_expert.down_proj.weight",
         (hidden, shared_intermediate),
     )
+
+    if bf16_experts is not None:
+        gate_up, down = bf16_experts
+        tensors.extend(
+            _quantized_experts(
+                package_prefix, gate_up, down, experts, intermediate, hidden, group_size
+            )
+        )
+        return tensors
 
     def expert_sources(projection, suffix, dtype, shape):
         result = []
@@ -749,13 +879,20 @@ def build_ple(checkpoint, layer):
     return tensors, host
 
 
-def build_head(checkpoint):
-    """Final HC mixer + untied lm_head (docs/rank1.md; vLLM model.py:462-475,712-717)."""
+def build_head(
+    checkpoint, mixer_prefix="model.language_model.hyper_connection_mixer", include_lm_head=True
+):
+    """Final HC mixer + untied lm_head (docs/rank1.md; vLLM model.py:462-475,712-717).
+
+    `mixer_prefix` selects the checkpoint mixer: the target's for rank 1,
+    `mtp.hyper_connection_mixer` for the MTP package (docs/mtp.md). The MTP
+    package omits `lm_head.weight`: the drafter shares rank 1's uploaded
+    buffer, exactly as vLLM shares the target head (eagle/utils.py:125)."""
     text = checkpoint.config["text_config"]
     hidden = text["hidden_size"]
     width = text["hc_count"] * hidden
     lowrank = text["hc_lowrank"]
-    prefix = "model.language_model.hyper_connection_mixer"
+    prefix = mixer_prefix
     tensors = [
         direct_tensor(
             "hyper_connection_mixer.hc_norm.weight",
@@ -769,12 +906,86 @@ def build_head(checkpoint):
             "hyper_connection_mixer.input_mix_weight_up.weight",
             expect(checkpoint.tensor(f"{prefix}.input_mix_weight_up.weight"), "bf16", (width, lowrank)),
         ),
-        direct_tensor(
-            "lm_head.weight",
-            expect(checkpoint.tensor("lm_head.weight"), "bf16", (text["vocab_size"], hidden)),
-        ),
     ]
+    if include_lm_head:
+        tensors.append(
+            direct_tensor(
+                "lm_head.weight",
+                expect(checkpoint.tensor("lm_head.weight"), "bf16", (text["vocab_size"], hidden)),
+            )
+        )
     return tensors
+
+
+MTP_PACKAGE_LAYER = 48
+
+# Host-side MTP glue tensors (docs/mtp.md): read by the drafter's host norms/FCs.
+# Norms stay on the host (elementwise); the FCs are device tensors the
+# executor GEMMs against in the step (host GEMVs measured ~78 ms/absorb).
+MTP_GLUE_HOST_TENSORS = (
+    "mtp.pre_fc_norm_embedding.weight",
+    "mtp.pre_fc_norm_hidden.weight",
+)
+MTP_GLUE_DEVICE_TENSORS = (
+    "mtp.fc_embedding.weight",
+    "mtp.fc_hidden.weight",
+)
+
+
+def build_mtp_layer(checkpoint):
+    """The MTP decoder layer as package layer 48 plus its mixer/head and glue.
+
+    Returns (tensors, host): the layer in the executor's per-layer format
+    (BF16 experts quantized to NVFP4), the MTP final mixer under the head
+    names, and host tensors for the embedding table and glue FCs/norms."""
+    text = checkpoint.config["text_config"]
+    hidden = text["hidden_size"]
+    width = text["hc_count"] * hidden
+    experts = text["num_experts"]
+    intermediate = text["moe_intermediate_size"]
+    gate_up = expect(
+        checkpoint.tensor("mtp.layers.0.mlp.experts.gate_up_proj"),
+        "bf16",
+        (experts, 2 * intermediate, hidden),
+    )
+    down = expect(
+        checkpoint.tensor("mtp.layers.0.mlp.experts.down_proj"),
+        "bf16",
+        (experts, hidden, intermediate),
+    )
+    tensors = build_tensors(
+        checkpoint,
+        MTP_PACKAGE_LAYER,
+        source_prefix="mtp.layers.0",
+        force_qsa=True,
+        bf16_experts=(gate_up, down),
+    )
+    tensors.extend(
+        build_head(checkpoint, mixer_prefix="mtp.hyper_connection_mixer", include_lm_head=False)
+    )
+    host = [
+        HostTensor(
+            "embed_tokens.weight",
+            expect(
+                checkpoint.tensor("model.language_model.embed_tokens.weight"),
+                "bf16",
+                (text["vocab_size"], hidden),
+            ),
+        )
+    ]
+    glue_shapes = {
+        "mtp.fc_embedding.weight": (hidden, hidden),
+        "mtp.fc_hidden.weight": (hidden, hidden),
+        "mtp.pre_fc_norm_embedding.weight": (hidden,),
+        "mtp.pre_fc_norm_hidden.weight": (width,),
+    }
+    for name in MTP_GLUE_DEVICE_TENSORS:
+        tensors.append(
+            direct_tensor(name, expect(checkpoint.tensor(name), "bf16", glue_shapes[name]))
+        )
+    for name in MTP_GLUE_HOST_TENSORS:
+        host.append(HostTensor(name, expect(checkpoint.tensor(name), "bf16", glue_shapes[name])))
+    return tensors, host
 
 
 def build_mtp(checkpoint):
@@ -826,10 +1037,14 @@ def align(value):
     return (value + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
 
 
-def manifest_lines(checkpoint, tensors, host, device, layers, file_bytes, project_root):
+def manifest_lines(
+    checkpoint, tensors, host, device, layers, file_bytes, project_root, force_hybrid=False
+):
     text = checkpoint.config["text_config"]
-    qsa = any(is_qsa_layer(text, layer) for layer in layers)
-    gdn = not all(is_qsa_layer(text, layer) for layer in layers)
+    # The MTP package is one QSA layer, but the executor validates the full
+    # hybrid state set, so it declares hybrid_decode with both state groups.
+    qsa = force_hybrid or any(is_qsa_layer(text, layer) for layer in layers)
+    gdn = force_hybrid or not all(is_qsa_layer(text, layer) for layer in layers)
     lines = [
         FORMAT_VERSION,
         f"model {checkpoint.config['model_type']}",
@@ -895,10 +1110,12 @@ def manifest_lines(checkpoint, tensors, host, device, layers, file_bytes, projec
     return lines
 
 
-def build_manifest(checkpoint, tensors, host, device, layers, project_root):
+def build_manifest(checkpoint, tensors, host, device, layers, project_root, force_hybrid=False):
     file_bytes = 0
     for _ in range(100):
-        lines = manifest_lines(checkpoint, tensors, host, device, layers, file_bytes, project_root)
+        lines = manifest_lines(
+            checkpoint, tensors, host, device, layers, file_bytes, project_root, force_hybrid
+        )
         offset = align(len("\n".join(lines).encode("ascii")) + 1)
         for tensor in tensors:
             tensor.offset = offset
@@ -912,19 +1129,27 @@ def build_manifest(checkpoint, tensors, host, device, layers, project_root):
 
 def export_package(
     layers, checkpoint_dir, output_file, embedding=False, reference_weights=False,
-    head=False, mtp=False,
+    head=False, mtp=False, mtp_package=False,
 ):
     """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix.
     `embedding` adds the token embedding as a host tensor (ranges that start at layer 0).
     `head` adds the final HC mixer + lm_head and `mtp` the unexecuted mtp.* section
     (ranges that end at the last model layer; docs/rank1.md).
+    `mtp_package` instead exports the executable MTP drafter package (layer 48,
+    docs/mtp.md) and ignores `layers`/`embedding`/`head`/`mtp`.
     `reference_weights` leaves unchanged direct device weights in the checkpoint."""
-    first, last = (layers, layers) if isinstance(layers, int) else layers
-    layers = list(range(first, last + 1))
-    if not layers or first < 0:
-        raise ExportError("layer range must be nonempty and ascending")
-    if embedding and first != 0:
-        raise ExportError("the token embedding belongs to a range that starts at layer 0")
+    if mtp_package:
+        if embedding or head or mtp:
+            raise ExportError("--mtp-package takes no --embedding/--head/--mtp")
+        first = last = MTP_PACKAGE_LAYER
+        layers = [MTP_PACKAGE_LAYER]
+    else:
+        first, last = (layers, layers) if isinstance(layers, int) else layers
+        layers = list(range(first, last + 1))
+        if not layers or first < 0:
+            raise ExportError("layer range must be nonempty and ascending")
+        if embedding and first != 0:
+            raise ExportError("the token embedding belongs to a range that starts at layer 0")
     output = Path(output_file)
     checkpoint = Checkpoint(checkpoint_dir)
     try:
@@ -932,7 +1157,14 @@ def export_package(
             raise ExportError("output must be outside the read-only checkpoint directory")
         text = checkpoint.config["text_config"]
         layer_types = text.get("layer_types")
-        if layer_types and any(
+        if mtp_package:
+            if not layer_types or len(layer_types) != MTP_PACKAGE_LAYER:
+                raise ExportError(
+                    f"--mtp-package needs exactly {MTP_PACKAGE_LAYER} target layers"
+                )
+            if not is_qsa_layer(text, MTP_PACKAGE_LAYER):
+                raise ExportError("the MTP layer must be full_attention (docs/mtp.md)")
+        elif layer_types and any(
             layer_types[layer] not in ("linear_attention", "full_attention") for layer in layers
         ):
             raise ExportError("every exported layer must be a GDN or QSA layer")
@@ -940,7 +1172,10 @@ def export_package(
         tensors = []
         host = []
         device = []
-        for layer in layers:
+        if mtp_package:
+            mtp_tensors, host = build_mtp_layer(checkpoint)
+            tensors.extend(mtp_tensors)
+        for layer in [] if mtp_package else layers:
             tensors.extend(build_tensors(checkpoint, layer))
             # vLLM attaches PLE to zero-based layer i when i + 1 is in ple_layer_ids (model.py:209-224).
             if layer + 1 in text.get("ple_layer_ids", []):
@@ -975,7 +1210,9 @@ def export_package(
             tensor.hash()
         hash_host_tensors(host)
         hash_device_tensors(device)
-        header = build_manifest(checkpoint, tensors, host, device, layers, project_root)
+        header = build_manifest(
+            checkpoint, tensors, host, device, layers, project_root, force_hybrid=mtp_package
+        )
         if tensors[0].offset != align(len(header)):
             raise ExportError("internal manifest alignment error")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -1026,10 +1263,19 @@ def main():
     parser.add_argument("--reference-weights", action="store_true", help="reference unchanged direct weights in the checkpoint")
     parser.add_argument("--head", action="store_true", help="append final HC mixer + lm_head (rank 1)")
     parser.add_argument("--mtp", action="store_true", help="append mtp.* tensors verbatim (unexecuted)")
+    parser.add_argument(
+        "--mtp-package",
+        action="store_true",
+        help="export the executable MTP drafter package (layer 48; no --layer/--layers)",
+    )
     args = parser.parse_args()
-    if (args.layer is None) == (args.layers is None):
+    if args.mtp_package:
+        if args.layer is not None or args.layers is not None:
+            parser.error("--mtp-package takes no --layer/--layers")
+        layers = MTP_PACKAGE_LAYER
+    elif (args.layer is None) == (args.layers is None):
         parser.error("use exactly one of --layer or --layers")
-    if args.layers is not None:
+    elif args.layers is not None:
         first, _, last = args.layers.partition("-")
         layers = (int(first), int(last or first))
     else:
@@ -1038,6 +1284,7 @@ def main():
         result = export_package(
             layers, args.checkpoint, args.output, embedding=args.embedding,
             reference_weights=args.reference_weights, head=args.head, mtp=args.mtp,
+            mtp_package=args.mtp_package,
         )
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")

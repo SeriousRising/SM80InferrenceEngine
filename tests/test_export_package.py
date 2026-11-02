@@ -9,7 +9,8 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from export_package import ExportError, export_package
+from export_package import ExportError, export_package, quantize_nvfp4
+from reference_layer0 import dequantize_nvfp4
 
 
 def encode(dtype, shape, value):
@@ -211,6 +212,71 @@ def add_layer(dense, routed, prefix, hidden, hc_count, lowrank, value_heads, val
                 (),
                 encode('F32', (), global_scale + expert),
             )
+
+
+def make_mtp_checkpoint(root):
+    """A 48-layer config with only the MTP tensors the drafter package reads."""
+    hidden, hc_count, lowrank = 16, 2, 3
+    intermediate, shared_intermediate, experts = 16, 8, 2
+    width = hc_count * hidden
+    config = {
+        'model_type': 'qwen4_exp',
+        'quantization_config': {'config_groups': {'group_0': {'weights': {'group_size': 16}}}},
+        'text_config': {
+            'hidden_size': hidden,
+            'hc_count': hc_count,
+            'hc_lowrank': lowrank,
+            'linear_num_key_heads': 1,
+            'linear_key_head_dim': 4,
+            'linear_num_value_heads': 2,
+            'linear_value_head_dim': 4,
+            'linear_conv_kernel_dim': 4,
+            'moe_intermediate_size': intermediate,
+            'shared_expert_intermediate_size': shared_intermediate,
+            'num_experts': experts,
+            'vocab_size': 32,
+            'num_attention_heads': 2,
+            'num_key_value_heads': 1,
+            'head_dim': 4,
+            'indexer_n_heads': 1,
+            'indexer_kv_heads': 1,
+            'indexer_head_dim': 4,
+            'layer_types': (['linear_attention'] * 3 + ['full_attention']) * 12,
+            'mtp': {'layer_types': ['full_attention']},
+        },
+    }
+    (root / 'config.json').write_text(json.dumps(config, sort_keys=True))
+    dense, routed = {}, {}
+    add_layer(dense, routed, 'mtp.layers.0', hidden, hc_count, lowrank, 2, 4, 16, 8,
+              intermediate, shared_intermediate, experts, qsa=True)
+    # The checkpoint carries BF16 stacked experts, not per-expert NVFP4.
+    routed.clear()
+    one = 0x3F80  # BF16 1.0
+    dense['mtp.layers.0.mlp.experts.gate_up_proj'] = (
+        'BF16', (experts, 2 * intermediate, hidden),
+        encode('BF16', (experts, 2 * intermediate, hidden), one),
+    )
+    dense['mtp.layers.0.mlp.experts.down_proj'] = (
+        'BF16', (experts, hidden, intermediate),
+        encode('BF16', (experts, hidden, intermediate), one),
+    )
+    mixer = 'mtp.hyper_connection_mixer'
+    dense[f'{mixer}.hc_norm.weight'] = ('BF16', (width,), encode('BF16', (width,), 0x3C00))
+    dense[f'{mixer}.input_mix_weight_down.weight'] = ('BF16', (lowrank, width), encode('BF16', (lowrank, width), 0x3C40))
+    dense[f'{mixer}.input_mix_weight_up.weight'] = ('BF16', (width, lowrank), encode('BF16', (width, lowrank), 0x3C80))
+    dense['lm_head.weight'] = ('BF16', (32, hidden), encode('BF16', (32, hidden), 0x3CC0))
+    dense['model.language_model.embed_tokens.weight'] = ('BF16', (32, hidden), encode('BF16', (32, hidden), 0x3D00))
+    dense['mtp.fc_embedding.weight'] = ('BF16', (hidden, hidden), encode('BF16', (hidden, hidden), 0x3D40))
+    dense['mtp.fc_hidden.weight'] = ('BF16', (hidden, hidden), encode('BF16', (hidden, hidden), 0x3D80))
+    dense['mtp.pre_fc_norm_embedding.weight'] = ('BF16', (hidden,), encode('BF16', (hidden,), 0x3DC0))
+    dense['mtp.pre_fc_norm_hidden.weight'] = ('BF16', (width,), encode('BF16', (width,), 0x3E00))
+    write_safetensors(root / 'dense.safetensors', dense)
+    write_safetensors(root / 'experts.safetensors', routed)
+    (root / 'model.safetensors.index.json').write_text(json.dumps({
+        'metadata': {'total_size': 0},
+        'weight_map': {name: 'dense.safetensors' for name in dense},
+    }, sort_keys=True))
+    return dense
 
 
 def parse_package(data, host=None, device=None):
@@ -571,6 +637,76 @@ class ExportPackageTests(unittest.TestCase):
             make_checkpoint(checkpoint, layers=(0, 1), head=True)
             with self.assertRaisesRegex(ExportError, 'last model layer'):
                 export_package(0, checkpoint, root / 'bad.qep', head=True)
+
+    def test_nvfp4_quantizer_round_trips_through_reference_dequant(self):
+        rng = np.random.default_rng(7)
+        weights = (rng.standard_normal((8, 64)) * np.array([3.0, 1.0, 0.1, 5.0, 2.0, 1.0, 1.0, 0.5])[:, None]).astype(np.float32)
+        packed, scales, global_scale = quantize_nvfp4(weights)
+        self.assertEqual(packed.shape, (8, 32))
+        self.assertEqual(scales.shape, (8, 4))
+        restored = dequantize_nvfp4(packed, scales, float(global_scale))
+        # FP4 has ~2 mantissa bits; per-group relative error stays bounded.
+        for row in range(8):
+            for group in range(4):
+                original = weights[row, group * 16:(group + 1) * 16]
+                error = np.abs(restored[row, group * 16:(group + 1) * 16] - original)
+                self.assertLessEqual(error.max(), 0.30 * np.abs(original).max() + 1e-6)
+        zeros = np.zeros((2, 16), dtype=np.float32)
+        packed, scales, global_scale = quantize_nvfp4(zeros)
+        self.assertTrue(np.all(dequantize_nvfp4(packed, scales, float(global_scale)) == 0))
+
+    def test_mtp_package_exports_layer_48_with_quantized_experts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            make_mtp_checkpoint(checkpoint)
+            output = root / 'mtp.qep'
+            export_package(48, checkpoint, output, mtp_package=True)
+            data = output.read_bytes()
+            host = {}
+            lines, tensors, provenance = parse_package(data, host=host)
+            self.assertIn('shape hybrid_decode 48 1 16 4', lines)
+            for name in (
+                'layers.48.self_attn.qkv_index_proj.weight',
+                'layers.48.mlp.experts.w13_weight',
+                'layers.48.mlp.experts.w2_weight_scale_2',
+                'hyper_connection_mixer.hc_norm.weight',
+            ):
+                self.assertIn(name, tensors)
+            # No lm_head: the drafter shares rank 1's buffer (docs/mtp.md).
+            self.assertNotIn('lm_head.weight', tensors)
+            self.assertEqual(
+                provenance['layers.48.mlp.experts.w13_weight'][0], 'bf16-to-nvfp4'
+            )
+            # FCs are device tensors (executor GEMMs); norms/embedding host.
+            for name in ('mtp.fc_embedding.weight', 'mtp.fc_hidden.weight'):
+                self.assertIn(name, tensors)
+            for name in (
+                'embed_tokens.weight',
+                'mtp.pre_fc_norm_embedding.weight',
+                'mtp.pre_fc_norm_hidden.weight',
+            ):
+                self.assertIn(name, host)
+            # Expert weights are constant 1.0 in the synthetic checkpoint;
+            # the quantized package must dequantize back to ~1.0.
+            descriptor = tensors['layers.48.mlp.experts.w13_weight']
+            packed = np.frombuffer(payload(data, descriptor), dtype=np.uint8).reshape(2, 32, 8)
+            scales = np.frombuffer(
+                payload(data, tensors['layers.48.mlp.experts.w13_weight_scale']), dtype=np.uint8
+            ).reshape(2, 32, 1)
+            globals_ = np.frombuffer(
+                payload(data, tensors['layers.48.mlp.experts.w13_weight_scale_2']), dtype='<f4'
+            ).reshape(2, 2)
+            for expert in range(2):
+                for half in range(2):
+                    rows = slice(half * 16, (half + 1) * 16)
+                    restored = dequantize_nvfp4(
+                        packed[expert, rows], scales[expert, rows], float(globals_[expert, half])
+                    )
+                    self.assertTrue(np.all(np.abs(restored - 1.0) < 0.05))
+            with self.assertRaisesRegex(ExportError, 'takes no'):
+                export_package(48, checkpoint, root / 'bad.qep', mtp_package=True, head=True)
 
     def test_output_cannot_be_written_into_checkpoint(self):
         with tempfile.TemporaryDirectory() as temporary:

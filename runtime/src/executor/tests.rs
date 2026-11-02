@@ -316,6 +316,7 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
         token_ids: (0..tokens as i64).map(|token| 100 + token).collect(),
         entry_pending: None,
         layer_inputs: Vec::new(),
+        mtp_glue: None,
     }
 }
 
@@ -4578,6 +4579,575 @@ fn rank1_range_24_47_with_final_head_runs_from_the_pp_payload() {
             .count(),
         6
     );
+}
+
+const MTP_GLUE_FILE: &str = "mtp-glue.bin";
+
+/// Embedding + glue host tensors for the MTP package, one zeroed file.
+fn mtp_glue_directory() -> (Directory, Vec<String>) {
+    let directory = Directory::new();
+    let parts: [(&str, String, usize); 3] = [
+        (
+            EMBEDDING,
+            format!("{TEST_VOCAB},{HIDDEN_SIZE}"),
+            TEST_VOCAB * HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.pre_fc_norm_embedding.weight",
+            format!("{HIDDEN_SIZE}"),
+            HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.pre_fc_norm_hidden.weight",
+            format!("{}", HC_STREAMS * HIDDEN_SIZE),
+            HC_STREAMS * HIDDEN_SIZE * 2,
+        ),
+    ];
+    let mut bytes = Vec::new();
+    let mut extra = Vec::new();
+    for (name, shape, len) in parts {
+        let offset = bytes.len();
+        bytes.resize(offset + len, 0);
+        extra.push(format!(
+            "host_tensor {name} bf16 {shape} row-major {MTP_GLUE_FILE} {offset} {len} {}",
+            digest_hex(sha256(&bytes[offset..]).as_bytes())
+        ));
+        extra.push(format!("provenance {name} host-copy synthetic"));
+    }
+    std::fs::write(directory.0.join(MTP_GLUE_FILE), bytes).unwrap();
+    (directory, extra)
+}
+
+/// The layer-48 MTP package: one QSA layer, the mixer (no lm_head — shared
+/// from rank 1 at load), glue hosts.
+fn mtp_package(glue_records: &[String]) -> Vec<u8> {
+    let mut tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .filter(|spec| !spec.name.starts_with("linear_attn."))
+        .chain(QSA_TENSOR_SPECS)
+        .map(|spec| {
+            (
+                format!("layers.{MTP_LAYER}.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS
+        .iter()
+        .filter(|spec| spec.name != "lm_head.weight")
+    {
+        tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"] {
+        tensors.push((name.to_owned(), DType::Bf16, vec![1], vec![0; 2]));
+    }
+    let mut extra = vec!["shape hybrid_decode 48 1 16 4".to_owned()];
+    extra.extend(glue_records.iter().cloned());
+    build_package(&tensors, &extra)
+}
+
+/// A donor executor's lm_head handle for the drafter tests (layer-47 head package).
+fn donor_lm_head<'ctx>(ctx: &'ctx Context, directory: &Directory) -> SharedLmHead<'ctx> {
+    let options = ExecutorOptions {
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let (donor, _) = Layer0Executor::load_timed_impl(
+        ctx,
+        ExecutionPackage::parse(&head_package()).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    donor.shared_lm_head().expect("donor head")
+}
+
+#[test]
+fn mtp_head_requires_the_layer_48_package() {
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let base = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        ..ple_options(&package, &glue)
+    };
+    let wrong_mode = ExecutorOptions {
+        final_head: true,
+        mtp_head: true,
+        ..base.clone()
+    };
+    assert!(matches!(
+        load_range(&ctx, &package, &directory, &wrong_mode),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
+    let range_package = rank1_package();
+    let wrong_layer = ExecutorOptions {
+        mtp_head: true,
+        ..base.clone()
+    };
+    assert!(matches!(
+        load_range(&ctx, &range_package, &directory, &wrong_layer),
+        Err(ExecutorError::InvalidPackage(message)) if message.contains("layer 48")
+    ));
+    // Without external_lm_head the headless package cannot load.
+    let no_external = ExecutorOptions {
+        mtp_head: true,
+        ..base.clone()
+    };
+    assert!(matches!(
+        load_range(&ctx, &package, &directory, &no_external),
+        Err(ExecutorError::MissingTensor(name)) if name == "lm_head.weight"
+    ));
+    let options = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        ..base
+    };
+    let shared = donor_lm_head(&ctx, &directory);
+    let allocated_before = mock::allocated_bytes();
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    assert!(executor.has_mtp_head());
+    assert_eq!(executor.layers(), [MTP_LAYER]);
+    assert_eq!(executor.footprint().gdn_state, 0);
+    // The footprint is exactly this executor's own allocations: the shared
+    // lm_head is the donor's allocation, counted there, not here.
+    // (mock::allocated_bytes is cumulative, so measure before more loads.)
+    assert_eq!(
+        executor.footprint().allocated(),
+        mock::allocated_bytes() - allocated_before
+    );
+    // A second install is a duplicate, never a silent swap.
+    assert!(matches!(
+        executor.install_shared_lm_head(donor_lm_head(&ctx, &directory)),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
+}
+
+/// The device-glue staging layout, byte-exact: normed hidden rows land in
+/// the inputs staging (uploaded to scratch.normed for fc_hidden), normed
+/// embed rows in pending_block staging (attn_input for fc_embedding),
+/// has_pending set, injection zero. The GEMMs themselves are the existing
+/// executor `gemm()` path; what this pins is the glue's row layout.
+#[test]
+fn mtp_glue_stages_normed_rows_byte_exact() {
+    use super::mtp::MtpGlue;
+
+    let ctx = context();
+    let (glue_dir, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx, &directory);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let glue = MtpGlue::from_host(host).unwrap();
+
+    // Distinct value per (row, stream) so any transposition shows.
+    let bf16 = |value: f32| e1::f32_to_bf16(value);
+    let mut multi = vec![0u16; 2 * HC_WIDTH];
+    for row in 0..2 {
+        for stream in 0..HC_STREAMS {
+            let value = bf16((row * HC_STREAMS + stream + 1) as f32);
+            multi[(row * HC_STREAMS + stream) * HIDDEN_SIZE
+                ..(row * HC_STREAMS + stream + 1) * HIDDEN_SIZE]
+                .fill(value);
+        }
+    }
+    let prepared = glue.prepare(&[1, 2], &multi).unwrap();
+    assert!(prepared.normed_hidden_bf16.iter().any(|bits| *bits != 0));
+
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let decode = DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: Vec::new(),
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: Some(prepared.clone()),
+    };
+    executor.step_generation_timed(&[decode]).unwrap();
+    assert_eq!(
+        &executor.staging.inputs.as_slice().unwrap()[..2 * HC_WIDTH],
+        &prepared.normed_hidden_bf16[..]
+    );
+    assert_eq!(
+        &executor.staging.pending_block.as_slice().unwrap()[..2 * HIDDEN_SIZE],
+        &prepared.normed_embed_bf16[..]
+    );
+    assert_eq!(
+        &executor.staging.has_pending.as_slice().unwrap()[..2],
+        [1, 1]
+    );
+    assert!(
+        executor
+            .staging
+            .pending_injection
+            .as_slice()
+            .unwrap()
+            .iter()
+            .all(|bits| *bits == 0)
+    );
+    executor.commit(request, 1).unwrap();
+}
+
+#[test]
+fn mtp_drafter_steps_rewind_and_commit_counts_on_the_mock() {
+    use super::mtp::MtpDrafter;
+
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx, &directory);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let mut drafter = MtpDrafter::new(executor, host).unwrap();
+    assert_eq!(drafter.base_position(), -1);
+
+    let multi = |rows: usize| vec![0u16; rows * HC_WIDTH];
+    // Prefill chunk: 3 target rows absorbed, no drafts yet.
+    mock::clear_launches();
+    let absorbed = drafter.absorb(&[1, 2, 3], &multi(3)).unwrap();
+    assert_eq!(absorbed.argmax.len(), 3);
+    assert_eq!(drafter.base_position(), 2);
+    assert_eq!(drafter.committed_position().unwrap(), 2);
+    let launches = mock::launches();
+    // Device glue first: fc_embedding then fc_hidden GEMMs, then the layer.
+    let head: Vec<&str> = launches[..3]
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        head,
+        ["bf16_gemm_kernel", "bf16_gemm_kernel", "hc_combine_kernel"]
+    );
+    let tail: Vec<&str> = launches[launches.len() - 8..]
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "hc_combine_kernel",
+            "hc_gemma_rms_norm_kernel",
+            "bf16_gemm_kernel",
+            "hc_lowrank_silu_kernel",
+            "bf16_gemm_kernel",
+            "hc_gated_mix_kernel",
+            "bf16_gemm_kernel",
+            "lm_argmax_kernel",
+        ]
+    );
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == "qsa_select_kernel")
+    );
+
+    // One round: 2 newly committed rows, then a 3-step decode chain for 3 drafts.
+    let round = drafter.draft_after_target(&[4, 5], &multi(2), 3).unwrap();
+    assert_eq!(round.drafts.len(), 3);
+    assert_eq!(round.steps.len(), 3);
+    assert_eq!(drafter.base_position(), 4);
+    assert_eq!(drafter.committed_position().unwrap(), 6);
+
+    // The next round rewinds the 2 speculative rows before absorbing.
+    let round = drafter.draft_after_target(&[6], &multi(1), 1).unwrap();
+    assert_eq!(round.drafts.len(), 1);
+    assert_eq!(drafter.base_position(), 5);
+    assert_eq!(drafter.committed_position().unwrap(), 5);
+    drafter.release().unwrap();
+}
+
+/// The mock PLE snapshot-restore copy a commit makes into the slot's
+/// `ple.state` row: (source offset within `ple.snapshots`, bytes). The
+/// offset encodes the accepted index, so it is an exact commit() witness.
+/// Filtered by exact destination: mock addresses of unrelated buffers can
+/// numerically fall inside the state buffer's span.
+fn ple_restore_offsets(generator: &generate::TwoRankGenerator<'_, '_>) -> Vec<(u64, usize)> {
+    let ple = generator
+        .rank0_executor()
+        .ple
+        .as_ref()
+        .expect("rank 0 has PLE");
+    let slot = generator.rank0_request().slot_index() as u64;
+    let destination = ple.state.address() + (slot + 1) * (PLE_STATE_ELEMENTS * 2) as u64;
+    let snapshots = ple.snapshots.address();
+    mock::device_copies()
+        .into_iter()
+        .filter(|copy| copy.destination == destination && copy.bytes == PLE_STATE_ELEMENTS * 2)
+        .map(|copy| (copy.source - snapshots, copy.bytes))
+        .collect()
+}
+
+/// A spec round (verify 5, commit k) must leave exactly the state a plain
+/// chunk of the accepted tokens leaves: committed positions on both ranks,
+/// rank 0's PLE n-gram context and snapshot restore, and drafter positions.
+/// Every assertion is exact, so a commit(count±1) mutation fails it.
+#[test]
+fn spec_round_commit_matches_a_plain_chunk_on_both_ranks() {
+    use super::mtp::{Accepted, MtpDrafter, draft_next_round};
+
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = ple_directory();
+    let (glue, records) = mtp_glue_directory();
+    let package0 = range_package(23, true);
+    let package1 = rank1_package();
+    let package_mtp = mtp_package(&records);
+    let prompt = [1, 2, 3, 4, 5]; // within TEST_VOCAB for the glue embedding
+    let drafts = [0, 0, 7, 0]; // mock argmax is 0: accepts exactly 2
+
+    macro_rules! build {
+        ($ctx0:expr, $ctx1:expr) => {{
+            let options0 = ExecutorOptions {
+                pipeline_payload: true,
+                ..ple_options(&package0, &ple_dir)
+            };
+            let options1 = ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                head_multi: true,
+                ..ExecutorOptions::default()
+            };
+            let executor0 = load_range($ctx0, &package0, &directory, &options0).unwrap();
+            let executor1 = load_range($ctx1, &package1, &directory, &options1).unwrap();
+            let shared = executor1.shared_lm_head().expect("rank 1 head");
+            let options_d = ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                mtp_head: true,
+                external_lm_head: true,
+                ..ple_options(&package_mtp, &glue)
+            };
+            let host = options_d.host_tensors.clone().expect("glue hosts");
+            let mut drafter_executor =
+                load_range($ctx1, &package_mtp, &directory, &options_d).unwrap();
+            drafter_executor.install_shared_lm_head(shared).unwrap();
+            let drafter = MtpDrafter::new(drafter_executor, host).unwrap();
+            let generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
+            (generator, drafter)
+        }};
+    }
+    // Prefill both setups identically and absorb the prompt into the drafter.
+    let prefill = |generator: &mut generate::TwoRankGenerator<'_, '_>,
+                   drafter: &mut MtpDrafter<'_>| {
+        let step = generator
+            .run_chunk(prompt.to_vec(), vec![0; prompt.len() * HC_WIDTH])
+            .unwrap();
+        let mut next_ids: Vec<i64> = prompt[1..].to_vec();
+        next_ids.push(i64::from(step.next_token));
+        drafter.absorb(&next_ids, &step.multi_bf16).unwrap();
+        step.next_token
+    };
+
+    // A: speculative round through the testable library functions.
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let (mut generator_a, mut drafter_a) = build!(&ctx0, &ctx1);
+    let current = prefill(&mut generator_a, &mut drafter_a);
+    mock::clear_device_copies();
+    let (accepted_a, step_a) = generator_a
+        .verify_round(i64::from(current), &drafts, vec![0; 5 * HC_WIDTH])
+        .unwrap();
+    let ple_a = ple_restore_offsets(&generator_a);
+    assert_eq!(accepted_a.count, 2);
+    assert_eq!(accepted_a.emitted, [0, 0, 0]);
+    draft_next_round(&mut drafter_a, &accepted_a, &drafts, &step_a.multi_bf16, 4).unwrap();
+    let observed_a = (
+        generator_a.committed_positions().unwrap(),
+        generator_a.rank0_ngram_context().unwrap(),
+        ple_a,
+        drafter_a.base_position(),
+        drafter_a.committed_position().unwrap(),
+    );
+    drop(drafter_a);
+    drop(generator_a);
+    drop(ctx1);
+    drop(ctx0);
+
+    // B: the plain path over exactly the accepted tokens [current, d1, d2].
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let (mut generator_b, mut drafter_b) = build!(&ctx0, &ctx1);
+    let current_b = prefill(&mut generator_b, &mut drafter_b);
+    assert_eq!(current_b, current);
+    mock::clear_device_copies();
+    let step_b = generator_b
+        .run_chunk(vec![i64::from(current), 0, 0], vec![0; 3 * HC_WIDTH])
+        .unwrap();
+    let ple_b = ple_restore_offsets(&generator_b);
+    let accepted_b = Accepted {
+        count: 2,
+        bonus: step_b.next_token,
+        emitted: vec![0, 0, step_b.next_token],
+    };
+    draft_next_round(&mut drafter_b, &accepted_b, &drafts, &step_b.multi_bf16, 4).unwrap();
+    let observed_b = (
+        generator_b.committed_positions().unwrap(),
+        generator_b.rank0_ngram_context().unwrap(),
+        ple_b,
+        drafter_b.base_position(),
+        drafter_b.committed_position().unwrap(),
+    );
+
+    // Exact positions, n-gram context and PLE restore offset below, so
+    // commit(count±1) fails (mutation-checked: count+1 gives positions
+    // (8,8), context [0, 7] from the rejected draft, a shifted offset).
+    assert_eq!(observed_a, observed_b);
+    // Exact values: prefill commits through position 4, the round through 7;
+    // the PLE restore reads snapshot row (slot*5 + accepted=2); the drafter
+    // absorbed 5 + 3 target rows and chained 3 speculative rows.
+    let slot = generator_b.rank0_request().slot_index() as u64;
+    assert_eq!(observed_b.0, (7, 7));
+    assert_eq!(
+        observed_b.2,
+        [(
+            (slot * MAX_TOKENS as u64 + 2) * (PLE_STATE_ELEMENTS * 2) as u64,
+            PLE_STATE_ELEMENTS * 2
+        )]
+    );
+    assert_eq!((observed_b.3, observed_b.4), (7, 10));
+}
+
+#[test]
+#[ignore = "set SM80_MTP_PACKAGE to an exported --mtp-package .qep and SM80_CHECKPOINT_DIR to its checkpoint"]
+fn real_mtp_package_validates_and_reports_its_device_footprint() {
+    let path = PathBuf::from(std::env::var_os("SM80_MTP_PACKAGE").unwrap());
+    let mapped = crate::host_tensors::MappedFile::open(&path).unwrap();
+    let ctx = context();
+    mock::set_memory_info(0, 64 << 30);
+    let options = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        host_dir: std::env::var_os("SM80_CHECKPOINT_DIR").map(PathBuf::from),
+        qsa_kernels: Some(PathBuf::from("/nonexistent")),
+        ..ExecutorOptions::default()
+    };
+    let (options, _) = open_host_tensors(mapped.bytes(), &options).unwrap();
+    // The glue must find its host tensors in the real package.
+    super::mtp::MtpGlue::from_host(options.host_tensors.clone().unwrap()).unwrap();
+    let error = Layer0Executor::load_with_options(
+        &ctx,
+        ExecutionPackage::parse(mapped.bytes()).unwrap(),
+        "/nonexistent",
+        &options,
+    )
+    .err()
+    .unwrap();
+    let ExecutorError::DeviceMemory { footprint, .. } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(footprint.gdn_state, 0);
+    assert!(footprint.qsa_cache > 0 && footprint.weights > 0);
+    println!("mtp package {footprint}");
+}
+
+#[test]
+fn head_margins_download_one_margin_per_generation_token() {
+    let ctx = context();
+    let package = head_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        final_head: true,
+        head_margins: true,
+        ..ExecutorOptions::default()
+    };
+    let (mut executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let (output, _) = executor
+        .step_generation_timed(&[decode(request, 3)])
+        .unwrap();
+    let margins = &output.requests[0].margins;
+    assert_eq!(margins.len(), 3);
+    // Mock logits are all zero: an exact tie at every row.
+    assert!(
+        margins
+            .iter()
+            .all(|margin| margin.top1_bf16 == 0 && margin.gap_steps == 0)
+    );
+    // The download is the full logits slab for the request's rows.
+    assert!(mock::downloads().contains(&(3 * VOCAB_SIZE * 2)));
+    executor.commit(request, 2).unwrap();
+}
+
+#[test]
+fn top2_margin_counts_bf16_steps_across_signs_ties_and_nan() {
+    // 2.0 (0x4000) vs the representable value just below it (0x3FFF): gap 1
+    // across an exponent boundary.
+    let margin = top2_margin(&[0x3F80, 0x4000, 0x3FFF]);
+    assert_eq!(
+        (margin.top1_bf16, margin.top2_bf16, margin.gap_steps),
+        (0x4000, 0x3FFF, 1)
+    );
+    // Exact tie at distinct indices: gap 0.
+    let margin = top2_margin(&[0x4000, 0x3F80, 0x4000]);
+    assert_eq!(margin.gap_steps, 0);
+    assert_eq!(margin.top2_bf16, 0x4000);
+    // Negatives order by value: -1.0 (0xBF80) over -2.0 (0xC000), 128 steps.
+    let margin = top2_margin(&[0xC000, 0xBF80]);
+    assert_eq!(
+        (margin.top1_bf16, margin.top2_bf16, margin.gap_steps),
+        (0xBF80, 0xC000, 128)
+    );
+    // -0.0 vs +0.0 are adjacent ordered keys but equal values: still gap by
+    // bits; -1.0 vs +1.0 spans the whole negative range plus one step.
+    let margin = top2_margin(&[0xBF80, 0x3F80]);
+    assert_eq!(margin.top1_bf16, 0x3F80);
+    assert!(margin.gap_steps > 16000);
+    // Runner-up id follows the second value's index.
+    let margin = top2_margin(&[0x3F80, 0x4000, 0x3FFF]);
+    assert_eq!(margin.top2_id, 2);
+    // A NaN row is never a near-tie: gap saturates so thresholds reject it.
+    let margin = top2_margin(&[0x4000, 0x7FC1]);
+    assert_eq!((margin.top1_bf16, margin.gap_steps), (0x7FC1, u32::MAX));
+}
+
+#[test]
+fn rewind_rejects_gdn_executors_and_forward_moves() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    assert!(matches!(
+        executor.rewind(request, -1),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
 }
 
 #[test]

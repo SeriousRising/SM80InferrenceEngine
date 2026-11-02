@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::generate::{TwoRankGenerator, TwoRankStep};
+use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round};
 use sm80_runtime::executor::{
     ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, open_host_tensors,
 };
@@ -14,6 +15,9 @@ use sm80_runtime::executor::{
 struct Arguments {
     rank0_package: PathBuf,
     rank1_package: PathBuf,
+    mtp_package: Option<PathBuf>,
+    mtp: usize,
+    record_margins: bool,
     kernels: PathBuf,
     device0: i32,
     device1: i32,
@@ -52,6 +56,9 @@ fn parse_ids(text: &str) -> Result<Vec<i64>, String> {
 fn arguments() -> Result<Option<Arguments>, String> {
     let mut rank0_package = None;
     let mut rank1_package = None;
+    let mut mtp_package = None;
+    let mut mtp = 0usize;
+    let mut record_margins = false;
     let mut kernels = None;
     let mut device0 = 0;
     let mut device1 = 1;
@@ -79,6 +86,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+                 --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
+                 --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
+                 --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
                  Prefill and decode both use chunks of at most 5 tokens. The PP payload uses pinned host staging."
             );
             return Ok(None);
@@ -87,12 +97,28 @@ fn arguments() -> Result<Option<Arguments>, String> {
             options.cuda_graph = true;
             continue;
         }
+        if argument == "--kernel-timing" {
+            options.kernel_timing = true;
+            continue;
+        }
+        if argument == "--record-margins" {
+            record_margins = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {argument}"))?;
         match argument.as_str() {
             "--rank0-package" => rank0_package = Some(PathBuf::from(value)),
             "--rank1-package" => rank1_package = Some(PathBuf::from(value)),
+            "--mtp-package" => mtp_package = Some(PathBuf::from(value)),
+            "--mtp" => {
+                mtp = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=MAX_DRAFTS).contains(count))
+                    .ok_or_else(|| format!("--mtp must be in 1..={MAX_DRAFTS}"))?
+            }
             "--kernels" => kernels = Some(PathBuf::from(value)),
             "--device0" => {
                 device0 = value
@@ -148,9 +174,23 @@ fn arguments() -> Result<Option<Arguments>, String> {
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());
     }
+    if mtp > 0 && mtp_package.is_none() {
+        return Err("--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned());
+    }
+    if mtp == 0 && mtp_package.is_some() {
+        return Err("--mtp-package without --mtp would never run".to_owned());
+    }
+    if options.kernel_timing && options.cuda_graph {
+        return Err(
+            "--kernel-timing needs eager steps; drop --cuda-graph for the timing run".to_owned(),
+        );
+    }
     Ok(Some(Arguments {
         rank0_package: rank0_package.ok_or_else(|| "--rank0-package is required".to_owned())?,
         rank1_package: rank1_package.ok_or_else(|| "--rank1-package is required".to_owned())?,
+        mtp_package,
+        mtp,
+        record_margins,
         kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,
         device0,
         device1,
@@ -290,6 +330,32 @@ fn milliseconds(seconds: f64) -> f64 {
     seconds * 1000.0
 }
 
+/// Per-kernel GPU milliseconds summed by kernel name (empty without
+/// `--kernel-timing`); separates MoE time from the rest of a 5-token verify.
+fn kernel_sums_ms(timing: &sm80_runtime::executor::StepTiming) -> Value {
+    let mut sums = serde_json::Map::new();
+    for kernel in &timing.kernels {
+        let entry = sums
+            .entry(kernel.name.clone())
+            .or_insert_with(|| json!(0.0));
+        *entry = json!(entry.as_f64().unwrap_or(0.0) + milliseconds(kernel.gpu_seconds));
+    }
+    Value::Object(sums)
+}
+
+/// One emitted token's margin record; `top1`/`top2` are exact f32 values
+/// widened from BF16, `gap_steps` counts representable BF16 steps between.
+fn margin_json(id: i32, margin: &sm80_runtime::executor::TokenMargin) -> Value {
+    let widen = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    json!({
+        "id": id,
+        "top1": widen(margin.top1_bf16),
+        "top2": widen(margin.top2_bf16),
+        "top2_id": margin.top2_id,
+        "gap_steps": margin.gap_steps,
+    })
+}
+
 fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRankStep) -> Value {
     json!({
         "phase": phase,
@@ -320,6 +386,8 @@ fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRank
             "replay": step.rank1.graph.replay,
             "nodes": step.rank1.graph.nodes,
         },
+        "rank0_kernels_ms": kernel_sums_ms(&step.rank0),
+        "rank1_kernels_ms": kernel_sums_ms(&step.rank1),
     })
 }
 
@@ -358,13 +426,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let prompt_ids = prompt_ids(&arguments)?;
     let eos = eos_ids(&arguments)?;
+    // MTP verify/draft steps also touch up to `mtp` speculative positions
+    // past the last emitted token, so reserve them in the context too.
     if let Some(max_context) = arguments.options.max_context
-        && prompt_ids.len() + arguments.max_tokens > max_context
+        && prompt_ids.len() + arguments.max_tokens + arguments.mtp > max_context
     {
         return Err(format!(
-            "prompt ({}) plus max tokens ({}) exceeds --max-context {max_context}",
+            "prompt ({}) plus max tokens ({}) plus drafts ({}) exceeds --max-context {max_context}",
             prompt_ids.len(),
-            arguments.max_tokens
+            arguments.max_tokens,
+            arguments.mtp
         )
         .into());
     }
@@ -391,6 +462,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     require_sm80(&context1)?;
     let options1 = ExecutorOptions {
         final_head: true,
+        head_multi: arguments.mtp > 0,
+        head_margins: arguments.record_margins,
         ..arguments.options.clone()
     };
     let rank1 = load_rank(
@@ -400,6 +473,17 @@ fn run() -> Result<(), Box<dyn Error>> {
         &options1,
     )?;
     eprintln!("loaded rank 1 on device {}", arguments.device1);
+    // The MTP drafter shares rank 1's device, context and lm_head buffer
+    // (docs/mtp.md); take the shared handle before rank 1 moves.
+    let shared_lm_head = if arguments.mtp > 0 {
+        Some(
+            rank1
+                .shared_lm_head()
+                .ok_or("rank 1 has no lm_head to share with the drafter")?,
+        )
+    } else {
+        None
+    };
     let mut generator = TwoRankGenerator::new(rank0, rank1)?;
     // PP peer probe (docs/perf-step.md): the payload still uses pinned host
     // staging; the probe records whether a peer bypass could work here.
@@ -423,21 +507,78 @@ fn run() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    let mut drafter = match &arguments.mtp_package {
+        Some(package) => {
+            let bytes = std::fs::read(package)?;
+            let options = ExecutorOptions {
+                mtp_head: true,
+                external_lm_head: true,
+                ..arguments.options.clone()
+            };
+            let (options, _) = open_host_tensors(&bytes, &options)?;
+            let host = options
+                .host_tensors
+                .clone()
+                .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
+            let (mut executor, _) = Layer0Executor::load_with_options(
+                &context1,
+                ExecutionPackage::parse(&bytes)?,
+                &arguments.kernels,
+                &options,
+            )?;
+            executor.install_shared_lm_head(
+                shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
+            )?;
+            eprintln!("loaded MTP drafter on device {}", arguments.device1);
+            Some(MtpDrafter::new(executor, host)?)
+        }
+        None => None,
+    };
 
     let mut generated_ids = Vec::with_capacity(arguments.max_tokens);
+    // Aligned with generated_ids when --record-margins (docs/mtp.md).
+    let mut token_margins: Vec<Value> = Vec::new();
     let mut steps = Vec::new();
     let mut prefill_seconds = 0.0;
     let mut stopped_on_eos = false;
-    let mut prefill_chunks = prompt_ids.chunks(MAX_TOKENS).peekable();
-    while let Some(chunk) = prefill_chunks.next() {
+    // MTP: drafts for the first decode round, produced by the last chunk.
+    let mut drafts: Vec<i32> = Vec::new();
+    let mut draft_seconds = 0.0f64;
+    let chunks: Vec<&[i64]> = prompt_ids.chunks(MAX_TOKENS).collect();
+    for (index, chunk) in chunks.iter().enumerate() {
         let started = Instant::now();
         let step = generator.run_chunk(chunk.to_vec(), Vec::new())?;
         let elapsed = started.elapsed().as_secs_f64();
         prefill_seconds += elapsed;
-        let is_last = prefill_chunks.peek().is_none();
+        let is_last = index + 1 == chunks.len();
         steps.push(step_json("prefill", chunk.len(), elapsed, &step));
+        if let Some(drafter) = drafter.as_mut() {
+            // Draft row at position P embeds the token at P+1 (docs/mtp.md):
+            // the following prompt tokens, then the next chunk's first token
+            // or, after the last chunk, the first generated token.
+            let mut next_ids: Vec<i64> = chunk[1..].to_vec();
+            next_ids.push(if is_last {
+                i64::from(step.next_token)
+            } else {
+                chunks[index + 1][0]
+            });
+            if is_last && arguments.max_tokens > 1 {
+                let round =
+                    drafter.draft_after_target(&next_ids, &step.multi_bf16, arguments.mtp)?;
+                draft_seconds += round.wall_seconds();
+                drafts = round.drafts;
+            } else {
+                draft_seconds += drafter.absorb(&next_ids, &step.multi_bf16)?.wall_seconds;
+            }
+        }
         if is_last {
             generated_ids.push(step.next_token);
+            if arguments.record_margins {
+                token_margins.push(margin_json(
+                    step.next_token,
+                    step.margins.last().ok_or("rank 1 returned no margins")?,
+                ));
+            }
             println!("token 0 id={} phase=prefill", step.next_token);
             stopped_on_eos = eos.contains(&(step.next_token as i64));
         }
@@ -449,6 +590,99 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut decode_transfer_seconds = Vec::new();
     let mut decode_warmup_seconds = Vec::new();
     let mut decode_steady_seconds = Vec::new();
+    // MTP speculative rounds (docs/mtp.md); the plain loop below runs when off.
+    let mut accepted_counts: Vec<usize> = Vec::new();
+    let mut emitted_counts: Vec<usize> = Vec::new();
+    let mut glue_seconds = 0.0f64;
+    if let Some(drafter) = drafter.as_mut() {
+        while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
+            let current = i64::from(*generated_ids.last().expect("prefill emits one token"));
+            let started = Instant::now();
+            let (accepted, step) = generator.verify_round(current, &drafts, Vec::new())?;
+            let verify_seconds = started.elapsed().as_secs_f64();
+            accepted_counts.push(accepted.count);
+            let remaining = arguments.max_tokens - generated_ids.len();
+            let mut emitted_now = 0usize;
+            for (offset, token) in accepted.emitted.iter().take(remaining).enumerate() {
+                generated_ids.push(*token);
+                if arguments.record_margins {
+                    // emitted[offset] was predicted by verify row `offset`.
+                    token_margins.push(margin_json(
+                        *token,
+                        step.margins
+                            .get(offset)
+                            .ok_or("rank 1 returned no margins")?,
+                    ));
+                }
+                emitted_now += 1;
+                println!(
+                    "token {} id={} phase=spec accepted={}/{}",
+                    generated_ids.len() - 1,
+                    token,
+                    accepted.count,
+                    arguments.mtp
+                );
+                if eos.contains(&(i64::from(*token))) {
+                    stopped_on_eos = true;
+                    break;
+                }
+            }
+            emitted_counts.push(emitted_now);
+            let mut entry = step_json("spec", 1 + arguments.mtp, verify_seconds, &step);
+            entry["drafts"] = json!(drafts);
+            entry["accepted"] = json!(accepted.count);
+            entry["emitted"] = json!(accepted.emitted);
+            entry["emitted_counted"] = json!(emitted_now);
+            let mut round_seconds = verify_seconds;
+            if !stopped_on_eos && generated_ids.len() < arguments.max_tokens {
+                let round =
+                    draft_next_round(drafter, &accepted, &drafts, &step.multi_bf16, arguments.mtp)?;
+                glue_seconds += round.glue_seconds();
+                draft_seconds += round.wall_seconds();
+                round_seconds += round.wall_seconds();
+                entry["draft_ms"] = json!(milliseconds(round.wall_seconds()));
+                entry["draft_glue_ms"] = json!(milliseconds(round.glue_seconds()));
+                entry["draft_gpu_ms"] = json!(milliseconds(round.gpu_seconds()));
+                entry["draft_host_enqueue_ms"] = json!(milliseconds(round.host_enqueue_seconds()));
+                entry["draft_stage_ms"] = json!(milliseconds(round.stage_seconds()));
+                entry["draft_steps"] = json!(
+                    round
+                        .steps
+                        .iter()
+                        .map(|step| json!({
+                            "tokens": step.argmax.len(),
+                            "wall_ms": milliseconds(step.wall_seconds),
+                            "glue_ms": milliseconds(step.glue_seconds),
+                            "gpu_ms": milliseconds(step.timing.gpu_seconds),
+                            "host_enqueue_ms": milliseconds(step.timing.host_enqueue_seconds),
+                            "stage_ms": milliseconds(step.timing.stage_inputs_seconds),
+                            "download_ms": milliseconds(step.timing.output_download_seconds),
+                            "graph_replay": step.timing.graph.replay,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                drafts = round.drafts;
+            }
+            decode_wall_seconds.push(round_seconds);
+            if step.has_graph_warmup() {
+                decode_warmup_seconds.push(round_seconds);
+            } else {
+                decode_steady_seconds.push(round_seconds);
+            }
+            decode_rank0_seconds.push(step.rank0_seconds());
+            decode_rank1_seconds.push(step.rank1_seconds());
+            decode_transfer_seconds.push(step.transfer_seconds());
+            println!(
+                "spec round {} accepted={} emitted={} verify_ms={:.3} round_ms={:.3}",
+                accepted_counts.len(),
+                accepted.count,
+                accepted.emitted.len(),
+                milliseconds(verify_seconds),
+                milliseconds(round_seconds),
+            );
+            steps.push(entry);
+        }
+    }
     while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
         let id = i64::from(*generated_ids.last().expect("prefill emits one token"));
         let started = Instant::now();
@@ -464,6 +698,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         decode_rank1_seconds.push(step.rank1_seconds());
         decode_transfer_seconds.push(step.transfer_seconds());
         generated_ids.push(step.next_token);
+        if arguments.record_margins {
+            token_margins.push(margin_json(
+                step.next_token,
+                step.margins.first().ok_or("rank 1 returned no margins")?,
+            ));
+        }
         stopped_on_eos = eos.contains(&(step.next_token as i64));
         println!(
             "token {} id={} wall_ms={:.3} rank0_ms={:.3} rank1_ms={:.3} transfer_ms={:.3}",
@@ -475,6 +715,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             milliseconds(step.transfer_seconds()),
         );
         steps.push(step_json("decode", 1, elapsed, &step));
+    }
+    if let Some(drafter) = drafter.take() {
+        drafter.release()?;
     }
     generator.release()?;
 
@@ -517,6 +760,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         "format": "sm80-generation/v1",
         "prompt_ids": prompt_ids,
         "generated_ids": generated_ids,
+        // Per emitted token when --record-margins: [{id, top1, top2,
+        // gap_steps}] aligned with generated_ids. Leave timing claims out
+        // of margins runs (the logits download perturbs them).
+        "margins": if arguments.record_margins { json!(token_margins) } else { Value::Null },
         "text": text,
         "eos_token_ids": eos,
         "stopped_on_eos": stopped_on_eos,
@@ -534,6 +781,27 @@ fn run() -> Result<(), Box<dyn Error>> {
             "rank0_to_rank1": access.rank0_to_rank1,
             "rank1_to_rank0": access.rank1_to_rank0,
         })),
+        "mtp": if arguments.mtp == 0 { Value::Null } else {
+            let rounds = accepted_counts.len();
+            // Tokens actually emitted (an EOS or --max-tokens truncated
+            // round emits fewer than accepted + 1).
+            let emitted: usize = emitted_counts.iter().sum();
+            let decode_seconds: f64 = decode_wall_seconds.iter().sum();
+            json!({
+                "drafts_per_round": arguments.mtp,
+                "rounds": rounds,
+                "accepted_counts": accepted_counts,
+                "emitted_counts": emitted_counts,
+                "mean_accepted_drafts": (rounds > 0).then(|| {
+                    accepted_counts.iter().sum::<usize>() as f64 / rounds as f64
+                }),
+                "mean_emitted_per_round": (rounds > 0).then(|| emitted as f64 / rounds as f64),
+                "decode_tokens_per_second": (decode_seconds > 0.0)
+                    .then(|| emitted as f64 / decode_seconds),
+                "draft_wall_ms_total_including_prefill_absorb": milliseconds(draft_seconds),
+                "draft_glue_ms_total_decode_rounds": milliseconds(glue_seconds),
+            })
+        },
         "steps": steps,
     });
     let mut bytes = serde_json::to_vec_pretty(&report)?;

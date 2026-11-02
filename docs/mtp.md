@@ -1,0 +1,282 @@
+# MTP speculative decoding: vLLM semantics and the native design
+
+What vLLM's MTP path computes for this checkpoint, and how the native
+`sm80-generate --mtp N` path reproduces it greedily. Citations are to the
+recovered retained source under
+`.local/recovered/final-reconstruction/vllm/` (not in git; provenance in
+[docs/source-provenance.md](source-provenance.md): upstream `a5a30471` plus
+the PP2/MTP overlay and the W4A16 draft-head patch). Paths below are
+relative to that `vllm/` root unless they start with `patches/` or
+`runtime/`.
+
+Served configuration: `--speculative-config {"method":"mtp",
+"num_speculative_tokens":4}` (`experiments/vllm/capture-rank1.json:6`,
+`profiles/vm131-observed.json:80`). One MTP layer drafts 4 tokens; the
+target verifies 5 positions per step.
+
+## The MTP layer
+
+`Qwen4ExpMultiTokenPredictor` (`models/qwen4_exp/nvidia/mtp.py:236`):
+
+- **One layer, full attention, with MoE.** `num_mtp_layers` comes from
+  `mtp_num_hidden_layers` (= 1 in this checkpoint's `text_config`), each
+  layer is a plain `Qwen4ExpDecoderLayer` with
+  `layer_type="full_attention"` (mtp.py:282), i.e. the same QSA
+  sparse-attention + HC + sparse-MoE block as target layers 3, 7, ..., 47
+  (model.py:173). Checkpoint `mtp.layer_types=["full_attention"]` agrees.
+  It is **not** GDN, and PLE is never constructed for it (module docstring,
+  mtp.py:5). Its routed experts are the checkpoint tensors
+  `mtp.layers.0.mlp.experts.{gate_up_proj,down_proj}` — BF16, because
+  `quantization_config.ignore` lists `mtp.*`, so vLLM runs them unquantized
+  (shapes `[512,1280,2560]` / `[512,2560,640]`).
+- **Inputs per draft step** (mtp.py:346): the embedding of the *next* token
+  and a multi-stream hidden state `[T, hc_count*H]=[T,10240]`.
+  - Embedding branch: `pre_fc_norm_embedding` (GemmaRMSNorm over 2560,
+    mtp.py:296) then `fc_embedding` `[2560,2560]` (mtp.py:264).
+  - Hidden branch: `pre_fc_norm_hidden` is one GemmaRMSNorm over the whole
+    flattened 10240 vector (mtp.py:299, applied at mtp.py:375), then the
+    shared `fc_hidden` `[2560,2560]` applied per HC stream (mtp.py:273,
+    378). This `residual_linear_shared` fusion replaces the
+    `Linear(2H,H)` of other MTP variants (mtp.py:8).
+  - The embedding branch enters the decoder layer as the *pending block*
+    with **no injection**: `prev_block_output = inputs_embeds`,
+    `prev_injection=None` (mtp.py:380, 384). In `combine_and_mix` a
+    missing injection applies the block to every stream with unit weight
+    (hyperconnection.py:153 docstring: "A missing injection applies the
+    block output to every stream with unit weight").
+- **Which target hidden state?** The pre-final-mixer multi-stream
+  `multi_hidden` `[T,10240]` — the `hc_combine_norm` output *before* the
+  gated mix collapses it to the `[T,2560]` sample ("scheme A", mtp.py:11).
+  The target copies it into `_mtp_hidden_buffer` in
+  `Qwen4ExpModel.forward` (model.py:581; buffer allocated model.py:451,
+  exposed by `get_mtp_target_hidden_states`, model.py:843). It is neither
+  the final-mixer sample nor the raw streams.
+- **Outputs per step** (mtp.py:397): its own final mixer
+  (`mtp.hyper_connection_mixer`, `use_combine=False`, mtp.py:311) returns
+  `(multi_hidden, sample)`; the sample goes to the LM head, the multi
+  stream feeds the next draft step unchanged.
+- **Head: the target's.** The drafter's placeholder `lm_head` is replaced
+  by the target's BF16 `lm_head` after loading
+  (`v1/worker/gpu/spec_decode/eagle/utils.py:125`), and the embedding
+  table is likewise shared with the target (eagle/utils.py:38).
+  Exception, off by default: with `VLLM_MTP_DRAFT_HEAD_PATH` set, the
+  drafter keeps its own W4A16 Marlin head (mtp.py:458; retained local
+  patch, see source-provenance.md). The served config does not set it.
+- **Own KV/state.** The layer is QSA full attention, so its only state is
+  its QSA K/V + indexer caches, addressed by position through the
+  speculator's block tables (below). There is no GDN recurrent state and
+  no PLE state to roll back.
+
+## How 4 drafts are produced (`propose`)
+
+`MTPSpeculator` is an `AutoRegressiveSpeculator`
+(`v1/worker/gpu/spec_decode/mtp/speculator.py:12`); the loop is
+`AutoRegressiveSpeculator.propose`
+(`v1/worker/gpu/spec_decode/autoregressive/speculator.py:203`), run after
+every target forward (prefill chunks included). Per round, for target
+query positions `P` (the tokens the target just processed):
+
+1. **Draft "prefill" over the whole target query** (speculator.py:320).
+   Inputs are prepared by `prepare_prefill_inputs` (speculator.py:697):
+   draft positions are copied from the target positions (line 753) and
+   draft input ids are the target ids **shifted by one**, with the newly
+   sampled token in the last row (lines 737-746). So draft row at position
+   `P` embeds token `P+1` and consumes target `multi_hidden` at `P`
+   (propose copies `last_hidden_states` in at speculator.py:281) — in the
+   code's words, "The output hidden state at position P and the token id
+   at P+1 are used to draft the token at P+2" (speculator.py:471). The
+   query length is reduced by `num_rejected` first (line 727), so rows
+   for already-rejected positions are not recomputed as draft history;
+   the batch itself stays target-shaped to avoid a CPU-GPU sync
+   (speculator.py:239). Only each request's last row is sampled
+   (speculator.py:490) → draft token 1; that row's `multi_hidden` is kept
+   as the next hidden input (speculator.py:503).
+2. **N-1 single-token decode steps** (speculator.py:507): input id =
+   previous draft, hidden = previous draft `multi_hidden`, position and
+   seq_len advance by 1 each step (`prepare_decode_inputs`,
+   speculator.py:819; `update_draft_inputs`, speculator.py:902;
+   `advance_draft_positions` is True for standard MTP,
+   speculator.py:75).
+3. **Draft sampling is argmax under greedy serving**: `sample_draft`
+   (speculator.py:400 in `v1/worker/gpu/spec_decode/speculator.py`) takes
+   `logits.argmax(-1)` when no draft-logits cache is kept; with
+   temperature the draw is Gumbel, which at temperature 0 is the same
+   argmax. Draft choice never affects the output distribution — only
+   acceptance (next section).
+
+QSA indexer sharing: when the draft config sets
+`index_share_for_mtp_iteration`, draft step 0 computes top-k selections
+and steps 1+ reuse them (`set_skip_topk`/`compact_topk_indices`,
+mtp.py:330; hooks in mtp/speculator.py:37). This checkpoint's `mtp`
+config does not set that flag, so every draft step runs its own indexer
+selection. (The target's `topk_indices_buffer` object is shared into the
+draft modules at load, eagle/utils.py:156, but without the flag each
+step overwrites it with its own selection.)
+
+## Verification and acceptance (greedy)
+
+The next target step processes `[last_sampled, d1, d2, d3, d4]` — 5
+positions. `RejectionSampler` (`v1/worker/gpu/spec_decode/rejection_sampler.py:287`)
+compares, per draft slot `i`, draft `d_{i+1}` against the target logits
+row produced by the token before it. For temperature 0
+(`v1/worker/gpu/spec_decode/rejection_sampler_utils.py:571`):
+
+- accept iff `draft == target argmax` at that row; verification stops at
+  the first mismatch (`verifying = accepted`, line 590);
+- on the first rejection the emitted token is the target argmax itself
+  (stored directly, line 594) — no resampling;
+- if all N drafts accept, one **bonus** token is sampled from the last
+  row (resample index == last logit row, `is_bonus`, line 949) — under
+  greedy, that row's argmax.
+
+Emitted per step: `accepted + 1` tokens (`_insert_resampled_kernel`
+stores `num_sampled + 1`, line 940). `num_rejected = num_logits -
+num_sampled` (`v1/worker/gpu/input_batch.py:532`) truncates the request:
+sequence lengths and the next draft prefill are computed from the
+accepted prefix only.
+
+**Rollback is truncation, not state restore.** For the target, GDN/PLE
+speculative state is handled by vLLM's per-step state indexing and the
+accepted count (the native executor's `commit(accepted)` mirrors this);
+QSA K/V rows are position-addressed, so rejected rows are simply
+overwritten by later writes at the same positions and never read while
+beyond the truncated seq_len. The MTP layer's own QSA rows follow the
+same rule: next round's draft prefill rewrites rows for the newly
+committed positions from target `multi_hidden` (its speculative
+decode-step rows at rejected positions are overwritten or left beyond
+the draft seq_len). No snapshot of draft state is ever restored.
+
+Consequence used by the native path, stated precisely: **every emitted
+token is the target's own argmax at its position as computed in that
+verify step** — either a draft equal to it or the argmax itself (bonus /
+first rejection). Draft-side numerics (quantized draft experts, a
+quantized draft head) can only change acceptance length, never which
+target argmax is emitted. The one caveat is the target's own
+batch-shape-dependent numerics: a 5-token verify step and a 1-token step
+run different kernel builds (MoE variant selected by M from the tuning
+table, different cuBLASLt algorithms), so their logits can differ by
+rounding noise and flip an argmax **only where the top-2 logit gap is
+within that noise** — the same is true of vLLM's own MTP vs non-MTP
+runs. So the guarantee is: greedy MTP output equals greedy non-MTP
+output token for token, except possibly at a position where the
+target's top-2 gap is a near-tie. That exception is measured, not
+assumed: `sm80-generate --record-margins` records every emitted token's
+top-2 values, runner-up id, and gap in representable BF16 steps, and
+`tools/compare_generation.py` in native-vs-native mode accepts a first
+divergence only as `PASS_NEAR_TIE` (with `matched_prefix_length`) when
+**both** runs show `gap_steps <= 2` there (`NEAR_TIE_STEPS`) **and** the
+runs swapped the same pair (each runner-up is the other's token). A
+wider gap, a different pair, or a NaN row (reported as
+`gap_steps = u32::MAX`, never a near-tie) at a divergence is a bug.
+(GPU evidence: capture prompt exact; the 256-token steam-turbine prompt
+diverges first at token 73 with top1 21.25 vs top2 21.125 — one BF16
+step — accepted as a genuine near-tie.)
+
+## Native design
+
+- **Package** (`tools/export_package.py --mtp-package`): a `hybrid_decode
+  48` package (layer index 48 = the MTP layer) in the executor's usual
+  per-layer format: `layers.48.*` QSA + HC + MoE tensors from
+  `mtp.layers.0.*`, the MTP final mixer under the executor's head names
+  (`hyper_connection_mixer.*`, from `mtp.hyper_connection_mixer.*`) —
+  mixer only, **no `lm_head.weight`**: at load the drafter installs
+  rank 1's uploaded BF16 lm_head buffer
+  (`ExecutorOptions::external_lm_head` + `install_shared_lm_head`), the
+  same sharing vLLM does (eagle/utils.py:125) — the glue FCs as device
+  tensors (`mtp.fc_embedding.weight`, `mtp.fc_hidden.weight`, uploaded
+  only for `mtp_head`), and host tensors for the embedding table and
+  glue norms (`embed_tokens.weight`,
+  `mtp.pre_fc_norm_embedding.weight`, `mtp.pre_fc_norm_hidden.weight`).
+  - **Deliberate deviation: NVFP4 draft experts.** vLLM runs the MTP
+    experts in BF16 — the checkpoint quantization config's `ignore` list
+    contains `mtp.*`, so they were never quantized. The native package
+    **quantizes them to NVFP4 at export** (modelopt layout, group 16) so
+    the existing NVFP4 MoE kernels run them. Per the acceptance argument
+    above this can only lower acceptance length (and with it tok/s),
+    never change greedy output; measured round-trip quality on the real
+    weights is cosine >= 0.9937 per expert half, but acceptance is
+    sensitive to exactly the tail errors FP4 makes. The quantizer is the
+    inverse of `dequantize_nvfp4` (tools/reference_layer0.py:325) and is
+    round-trip tested against it. `gate_up_proj[512,1280,2560]` is split
+    as gate rows `0:640`, up rows `640:1280` (the fused checkpoint order
+    the package's `stack0-gate-up` layout and the `silu_and_mul` kernel
+    assume). Everything else is BF16 verbatim (by-reference with
+    `--reference-weights`, like ranks 0/1).
+  - **If GPU acceptance lands clearly below vLLM's ~3.1**, the follow-up
+    is a BF16 MoE path for this one layer. What it takes: (a) a BF16
+    grouped-MoE kernel pair (gate_up+SiLU, down) over the stacked
+    `[512, ...]` experts — either new Triton builds reusing
+    `moe_align_block_size` grouping with plain BF16 tiles (the NVFP4
+    kernels' dequant step becomes a load), added to the layer-0 set via
+    `tools/build_kernels.py` and AOT-built for sm_80 like the rest;
+    (b) package support for BF16 expert tensors (by-reference, ~5.0 GB
+    of checkpoint ranges instead of ~1.3 GB embedded NVFP4) with a
+    per-layer expert-format marker the executor's `launch_moe`
+    dispatches on; (c) re-gating on the existing MoE kernel tests plus
+    an acceptance A/B. Nothing else in the round loop changes. Until
+    acceptance is measured on GPU this stays unbuilt: the NVFP4 path
+    may already be close enough that draft time, not acceptance, binds.
+- **Executor** (`runtime/src/executor/`):
+  - `ExecutorOptions::mtp_head`: like `final_head` (final mixer + BF16
+    lm_head + device `lm_argmax`) but for the single-layer 48 package;
+    mutually exclusive with `final_head`/`pipeline_payload`.
+  - `ExecutorOptions::head_multi`: generation/head outputs also download
+    the per-token `multi_hidden` rows (the `hc_combine` output in
+    `launch_final_head`, mod.rs) and every token's argmax. Rank 1 needs
+    it to feed the drafter; the drafter needs its own multi rows for the
+    next draft step. Off unless MTP runs, so the non-MTP path downloads
+    exactly what it did before.
+  - `Layer0Executor::rewind(request, position)`: moves a slot's
+    committed position back. Restricted to executors with no GDN pools
+    and no PLE (the drafter): QSA caches are position-indexed, so this
+    is exactly vLLM's seq_len truncation — speculative rows are
+    overwritten by the next draft prefill-equivalent step.
+  - `mtp.rs::MtpDrafter`: owns the layer-48 executor on rank 1's device
+    plus the host half of the glue: embedding gather and the two Gemma
+    RMSNorms (f32, BF16 rounding at vLLM's storage points; elementwise,
+    microseconds). The FCs run **on device**: `DecodeRequest::mtp_glue`
+    carries the normed rows, staging uploads them into existing scratch
+    (`normed` / `attn_input`, no new buffers), and `launch_step` opens
+    with two executor GEMMs — `fc_embedding` into `pending_block`
+    (zero staged injection = unit weight, vLLM's missing injection),
+    `fc_hidden` over stream-rows into `inputs` — so CUDA graphs capture
+    them (the graph key carries an `mtp_glue` flag). The first GPU run
+    priced the original host-GEMV glue at ~225-245 ms of a ~315 ms
+    round (desktop bench of the same loops: ~78 ms per 5-row absorb +
+    ~15 ms per 1-row step, ~123 ms/round before VM131's slower vCPUs);
+    the norms stayed on the host because a single-group 10240-wide
+    Gemma norm kernel does not exist in the layer-0 set and the manifest
+    is at its 20-kernel cap. Per-phase draft timing (host norms, stage,
+    enqueue, GPU, download) is in every `spec` step of the report.
+- **Round structure** (`generate.rs` + `mtp.rs::greedy_accept`), one
+  request, committed target position `c`, last emitted token `g`:
+  1. Verify: both ranks step `[g, d1..dN]` (1+N <= 5 tokens, the
+     executor's `MAX_TOKENS`). Rank 1 returns argmax per row and
+     `multi_hidden` per row.
+  2. Accept: longest `a` with `d_i == argmax[i-1]` for `i<=a`; bonus =
+     `argmax[a]`. Emitted: `d1..da, bonus`. Both ranks
+     `commit(accepted=a)` (commit index `a` covers input tokens
+     `g, d1..da`).
+  3. Draft prefill-equivalent: `rewind` the drafter to its last
+     target-hidden position, then one drafter step over the `a+1` newly
+     committed positions — row `P` embeds the final token at `P+1` and
+     consumes the verify step's `multi_hidden` at `P` — commit all.
+     Its last-row argmax is the next `d1`.
+  4. Draft decode: `N-1` one-token drafter steps (token = previous
+     draft, hidden = previous draft multi), each `commit(0)`; the
+     speculative position advance is undone by the next round's rewind.
+  Prefill chunks run step 3 per chunk instead (row `P` embeds prompt
+  token `P+1`, or the first generated token after the last chunk), so
+  draft KV covers the prompt exactly as vLLM's per-chunk `propose` does.
+- **Capture-based drafter check (not done)**: the rank-1 capture records
+  MTP *verify* steps (5 positions) but the overlay hooks decoder layers
+  and the final head only — vLLM's draft tokens and MTP-layer tensors
+  are not recorded. Recording them needs new hooks in the proposer's
+  `_prefill`/`_generate_draft` (draft_tokens buffer) and in
+  `Qwen4ExpMultiTokenPredictor.forward`; left as a follow-up. Until
+  then the drafter's numerics are gated only by the end-to-end
+  `--mtp 4` vs off comparison under the near-tie rule above
+  (`tools/compare_generation.py` native-vs-native with
+  `--record-margins` on both runs), which makes it a strict test of
+  the verify/commit logic but only a smoke test of draft quality
+  (acceptance length is reported per step).

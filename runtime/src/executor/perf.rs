@@ -286,6 +286,7 @@ pub(super) fn run_perf_with_executor(
         token_ids: vec![1; tokens],
         entry_pending: None,
         layer_inputs: Vec::new(),
+        mtp_glue: None,
     };
     for _ in 0..warmup_steps {
         executor.bench_step(std::slice::from_ref(&decode))?;

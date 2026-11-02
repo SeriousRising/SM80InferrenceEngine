@@ -446,6 +446,18 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
         self.len * std::mem::size_of::<T>()
     }
 
+    /// Another handle to the same allocation (reference-counted; the device
+    /// memory frees when the last handle drops). For weights one executor
+    /// loads and another on the same context reads, e.g. the shared lm_head.
+    pub fn share(&self) -> Self {
+        Self {
+            allocation: Rc::clone(&self.allocation),
+            len: self.len,
+            brand: PhantomData,
+            element: PhantomData,
+        }
+    }
+
     pub fn as_arg<'buffer>(&'buffer self) -> KernelArg<'ctx, 'buffer> {
         self.as_arg_at(0)
             .expect("a nonempty device buffer has element zero")

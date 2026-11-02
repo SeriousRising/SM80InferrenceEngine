@@ -6,6 +6,7 @@ pub mod e1;
 pub mod generate;
 mod grid;
 mod manifest;
+pub mod mtp;
 pub mod npz;
 pub mod perf;
 pub mod qsa;
@@ -52,6 +53,8 @@ pub const HIDDEN_SIZE: usize = 2560;
 pub const VOCAB_SIZE: usize = 248320;
 /// Last decoder layer of the 48-layer checkpoint; the final head only follows it.
 pub const LAST_LAYER: u32 = 47;
+/// Package index of the MTP draft layer (docs/mtp.md); its package is `hybrid_decode 48`.
+pub const MTP_LAYER: u32 = LAST_LAYER + 1;
 pub const CONV_DIM: usize = 10240;
 pub const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
 const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
@@ -130,6 +133,22 @@ pub struct ExecutorOptions {
     /// Run the final HC mixer + lm_head + device argmax after the last layer
     /// (docs/rank1.md). Requires the package's head tensors and the lm_argmax kernel.
     pub final_head: bool,
+    /// Run the same mixer + lm_head + argmax tail for the MTP draft layer
+    /// (package layer [`MTP_LAYER`], docs/mtp.md). Mutually exclusive with
+    /// `final_head` and `pipeline_payload`.
+    pub mtp_head: bool,
+    /// Also download the head's per-token pre-mixer multi-stream rows
+    /// (`multi_hidden`, docs/mtp.md) and every token's argmax in generation
+    /// outputs. Implied by `mtp_head`; on rank 1 it feeds the drafter.
+    pub head_multi: bool,
+    /// The package carries no `lm_head.weight`; another executor's buffer is
+    /// installed after load with `install_shared_lm_head` (vLLM shares the
+    /// target head with the drafter, docs/mtp.md). Requires a head mode.
+    pub external_lm_head: bool,
+    /// Also download the head logits in generation steps and record each
+    /// row's top-2 margin (near-tie analysis, docs/mtp.md). Diagnostic:
+    /// the download + host scan perturbs step timing. Requires a head mode.
+    pub head_margins: bool,
     /// Materialize the last layer's delayed tuple as the [T, 10240] PP boundary payload.
     pub pipeline_payload: bool,
     /// Diagnostic worst-element dump directory (`layer0-run --dump-worst DIR`): capture
@@ -141,6 +160,69 @@ pub struct ExecutorOptions {
     /// Worst elements kept per (mode, layer, output) in the dump; 0 means
     /// [`dump::DEFAULT_TOP`].
     pub dump_worst_top: usize,
+}
+
+/// One head row's top-2 margin: the largest and second-largest logits
+/// (distinct indices) as raw BF16 bits, the second's token id, and their
+/// gap counted in representable BF16 steps. Near-ties at small gaps are
+/// where batch-shape-dependent numerics may flip an argmax. A NaN in the
+/// row is never a near-tie: `gap_steps` is `u32::MAX` so every
+/// gap-threshold check rejects it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenMargin {
+    pub top1_bf16: u16,
+    pub top2_bf16: u16,
+    /// Vocabulary index of the runner-up logit.
+    pub top2_id: u32,
+    pub gap_steps: u32,
+}
+
+/// Total order key for BF16 bit patterns (monotonic in value, NaNs aside).
+fn bf16_ordered_key(bits: u16) -> u32 {
+    if bits & 0x8000 != 0 {
+        u32::from(!bits)
+    } else {
+        u32::from(bits | 0x8000)
+    }
+}
+
+/// Top-2 margin of one logits row, host-side over the downloaded BF16
+/// values. A NaN anywhere mirrors the argmax kernel's winner (first NaN)
+/// for top1, but reports `gap_steps = u32::MAX`: a NaN row is a defect,
+/// never a near-tie the comparer may accept.
+pub fn top2_margin(logits_bf16: &[u16]) -> TokenMargin {
+    let mut best = (f32::NEG_INFINITY, 0u16, 0u32);
+    let mut second = (f32::NEG_INFINITY, 0u16, 0u32);
+    for (index, &bits) in logits_bf16.iter().enumerate() {
+        let value = e1::bf16_to_f32(bits);
+        if value.is_nan() {
+            return TokenMargin {
+                top1_bf16: bits,
+                top2_bf16: best.1,
+                top2_id: best.2,
+                gap_steps: u32::MAX,
+            };
+        }
+        if value > best.0 {
+            second = best;
+            best = (value, bits, index as u32);
+        } else if value > second.0 {
+            second = (value, bits, index as u32);
+        }
+    }
+    TokenMargin {
+        top1_bf16: best.1,
+        top2_bf16: second.1,
+        top2_id: second.2,
+        gap_steps: bf16_ordered_key(best.1).saturating_sub(bf16_ordered_key(second.1)),
+    }
+}
+
+/// A shareable handle to an executor's uploaded BF16 `lm_head.weight`
+/// (reference-counted allocation; docs/mtp.md). vLLM replaces the drafter's
+/// head with the target's, so rank 1 loads it once and the drafter shares it.
+pub struct SharedLmHead<'ctx> {
+    buffer: DeviceBuffer<'ctx, u16>,
 }
 
 /// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
@@ -418,10 +500,25 @@ impl Request {
     }
 }
 
+/// Pending HC block/injection entering the range's first layer. Either one
+/// token row (`[2560]` / `[4]`, broadcast to every token of the request, the
+/// capture-replay form) or one row per token (the MTP drafter's per-token
+/// embedding branch, docs/mtp.md).
 #[derive(Clone, Debug)]
 pub struct PendingInput {
     pub block_bf16: Vec<u16>,
     pub injection_bf16: Vec<u16>,
+}
+
+impl PendingInput {
+    /// Token rows this pending carries, or None when the shapes disagree.
+    fn rows(&self) -> Option<usize> {
+        let block = self.block_bf16.len().checked_div(HIDDEN_SIZE)?;
+        (self.block_bf16.len() == block * HIDDEN_SIZE
+            && self.injection_bf16.len() == block * HC_STREAMS
+            && block > 0)
+            .then_some(block)
+    }
 }
 
 /// vLLM's own input of one layer for every token of a request, `[tokens, ...]` BF16.
@@ -445,10 +542,37 @@ pub struct DecodeRequest {
     /// layer takes these streams and per-token pending block/injection instead of the previous
     /// layer's outputs (needs [`ExecutorOptions::layer_inputs`]).
     pub layer_inputs: Vec<LayerInput>,
+    /// MTP drafter step inputs; mutually exclusive with `tokens_bf16` and
+    /// `entry_pending`, valid only on an `mtp_head` executor.
+    pub mtp_glue: Option<MtpGlueInput>,
+}
+
+/// Device-glue inputs for one MTP drafter step (docs/mtp.md): host-normed
+/// embedding rows and multi-stream hidden rows. The executor runs the two
+/// FC GEMMs on device into the usual pending-block / input-stream buffers.
+#[derive(Clone, Debug)]
+pub struct MtpGlueInput {
+    /// `pre_fc_norm_embedding` output `[tokens, 2560]`.
+    pub normed_embed_bf16: Vec<u16>,
+    /// `pre_fc_norm_hidden` output `[tokens, 10240]`.
+    pub normed_hidden_bf16: Vec<u16>,
+}
+
+impl MtpGlueInput {
+    fn rows(&self) -> Option<usize> {
+        let rows = self.normed_embed_bf16.len().checked_div(HIDDEN_SIZE)?;
+        (rows > 0
+            && self.normed_embed_bf16.len() == rows * HIDDEN_SIZE
+            && self.normed_hidden_bf16.len() == rows * HC_WIDTH)
+            .then_some(rows)
+    }
 }
 
 impl DecodeRequest {
     pub fn token_count(&self) -> usize {
+        if let Some(glue) = &self.mtp_glue {
+            return glue.rows().unwrap_or(0);
+        }
         if self.tokens_bf16.is_empty() {
             self.token_ids.len()
         } else {
@@ -638,6 +762,9 @@ pub struct RequestHeadOutput {
     pub logits_bf16: Vec<u16>,
     /// Greedy next-token id per token (device argmax, first index on ties).
     pub argmax: Vec<i32>,
+    /// Pre-mixer multi-stream rows `[tokens, 10240]` (docs/mtp.md); empty
+    /// unless the executor ran with `head_multi` or `mtp_head`.
+    pub multi_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -655,6 +782,13 @@ pub struct GenerationRequestOutput {
     pub payload_bf16: Vec<u16>,
     /// Greedy token after this request's last input token, present on rank 1.
     pub next_token: Option<i32>,
+    /// Greedy token after every input token; empty unless the executor ran
+    /// with `head_multi` or `mtp_head` (MTP verification, docs/mtp.md).
+    pub argmax: Vec<i32>,
+    /// Pre-mixer multi-stream rows `[tokens, 10240]`; empty like `argmax`.
+    pub multi_bf16: Vec<u16>,
+    /// Top-2 logit margin per input token; empty unless `head_margins`.
+    pub margins: Vec<TokenMargin>,
 }
 
 #[derive(Clone, Debug)]
@@ -938,6 +1072,7 @@ struct GraphKey {
     first_layer: u32,
     last_layer: u32,
     layer_inputs_used: bool,
+    mtp_glue: bool,
     qsa_splits: u32,
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
@@ -1058,16 +1193,23 @@ pub struct Layer0Executor<'ctx> {
     staging: Staging<'ctx>,
     generation_payload: Option<PinnedBuffer<'ctx, u16>>,
     generation_argmax: Option<PinnedBuffer<'ctx, i32>>,
+    generation_multi: Option<PinnedBuffer<'ctx, u16>>,
+    generation_logits: Option<PinnedBuffer<'ctx, u16>>,
     slots: [Slot; MAX_REQUESTS],
     generations: [u64; MAX_REQUESTS],
     tolerances: HashMap<String, Tolerance>,
     initialize_states: bool,
     kernel_timing: bool,
     final_head: bool,
+    mtp_head: bool,
+    head_multi: bool,
     pipeline_payload: bool,
     dump_worst: Option<PathBuf>,
     dump_worst_top: usize,
     record_kernel_timing: Cell<bool>,
+    /// The in-flight step carries MTP device-glue inputs (set per step like
+    /// `record_kernel_timing`); `launch_step` runs the FC GEMMs first.
+    mtp_step: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
     timing_stamp: Cell<TimingStamp>,
 }
@@ -1158,6 +1300,33 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "final_head and pipeline_payload are separate rank modes".to_owned(),
             ));
         }
+        if options.mtp_head && (options.final_head || options.pipeline_payload) {
+            return Err(ExecutorError::InvalidPackage(
+                "mtp_head is its own rank mode, separate from final_head and pipeline_payload"
+                    .to_owned(),
+            ));
+        }
+        if options.mtp_head && layers != [MTP_LAYER] {
+            return Err(ExecutorError::InvalidPackage(
+                "mtp_head requires the single MTP layer package (layer 48, docs/mtp.md)".to_owned(),
+            ));
+        }
+        if options.head_multi && !options.final_head && !options.mtp_head {
+            return Err(ExecutorError::InvalidPackage(
+                "head_multi needs a head (final_head or mtp_head)".to_owned(),
+            ));
+        }
+        let head = options.final_head || options.mtp_head;
+        if options.head_margins && !head {
+            return Err(ExecutorError::InvalidPackage(
+                "head_margins needs a head (final_head or mtp_head)".to_owned(),
+            ));
+        }
+        if options.external_lm_head && !head {
+            return Err(ExecutorError::InvalidPackage(
+                "external_lm_head needs a head (final_head or mtp_head)".to_owned(),
+            ));
+        }
         let ple_layers: Vec<usize> = layers
             .iter()
             .enumerate()
@@ -1223,19 +1392,38 @@ impl<'ctx> Layer0Executor<'ctx> {
             layers
                 .iter()
                 .any(|layer| name.starts_with(&format!("layers.{layer}.")))
-                || (options.final_head
+                || (head
                     && (name.starts_with("hyper_connection_mixer.") || name == "lm_head.weight"))
+                || (options.mtp_head
+                    && matches!(name, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight"))
         };
-        if options.final_head {
+        if head {
             for name in [
                 "hyper_connection_mixer.hc_norm.weight",
                 "hyper_connection_mixer.input_mix_weight_down.weight",
                 "hyper_connection_mixer.input_mix_weight_up.weight",
-                "lm_head.weight",
             ] {
                 package
                     .tensor_metadata_with_host(name, options.host_tensors.as_deref())
                     .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))?;
+            }
+            let packaged_lm_head = package
+                .tensor_metadata_with_host("lm_head.weight", options.host_tensors.as_deref());
+            if options.external_lm_head && packaged_lm_head.is_some() {
+                return Err(ExecutorError::InvalidPackage(
+                    "external_lm_head with a packaged lm_head.weight would upload it twice"
+                        .to_owned(),
+                ));
+            }
+            if !options.external_lm_head && packaged_lm_head.is_none() {
+                return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
+            }
+            if options.mtp_head {
+                for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"] {
+                    package
+                        .tensor_metadata_with_host(name, options.host_tensors.as_deref())
+                        .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))?;
+                }
             }
         }
         let embedding = match options.host_tensors.as_ref() {
@@ -1300,11 +1488,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(
-                layers.len(),
-                options.final_head,
-                options.dump_worst.is_some(),
-            ),
+            step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some()),
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
             } else {
@@ -1545,11 +1729,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             &[]
         };
-        let head_kernels: &[&str] = if options.final_head {
-            &HEAD_KERNEL_NAMES
-        } else {
-            &[]
-        };
+        let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
@@ -1625,12 +1805,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 functions,
                 kernels,
-                scratch: Scratch::new(
-                    ctx,
-                    layers.len(),
-                    options.final_head,
-                    options.dump_worst.is_some(),
-                )?,
+                scratch: Scratch::new(ctx, layers.len(), head, options.dump_worst.is_some())?,
                 layers,
                 states,
                 ple,
@@ -1648,8 +1823,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     None
                 },
-                generation_argmax: if options.final_head {
+                generation_argmax: if head {
                     Some(ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?)
+                } else {
+                    None
+                },
+                generation_multi: if head && (options.head_multi || options.mtp_head) {
+                    Some(ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS * HC_WIDTH)?)
+                } else {
+                    None
+                },
+                generation_logits: if head && options.head_margins {
+                    Some(ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS * VOCAB_SIZE)?)
                 } else {
                     None
                 },
@@ -1659,10 +1844,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 initialize_states: strict_shapes,
                 kernel_timing: options.kernel_timing,
                 final_head: options.final_head,
+                mtp_head: options.mtp_head,
+                head_multi: options.head_multi,
                 pipeline_payload: options.pipeline_payload,
                 dump_worst: options.dump_worst.clone(),
                 dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
+                mtp_step: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
             },
@@ -1687,6 +1875,69 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn has_final_head(&self) -> bool {
         self.final_head
+    }
+
+    pub fn has_mtp_head(&self) -> bool {
+        self.mtp_head
+    }
+
+    /// A shared handle to this executor's uploaded `lm_head.weight`, for an
+    /// executor on the same context loaded with `external_lm_head` (the MTP
+    /// drafter sharing rank 1's head, docs/mtp.md). None without one.
+    pub fn shared_lm_head(&self) -> Option<SharedLmHead<'ctx>> {
+        match self.tensors.get("lm_head.weight") {
+            Some(TensorBuffer::Bf16(buffer)) => Some(SharedLmHead {
+                buffer: buffer.share(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Installs a shared `lm_head.weight` from another executor on this
+    /// context. Only for a head executor whose package carried none
+    /// (`external_lm_head`); steps before installation fail with
+    /// `MissingTensor`, never a wrong buffer.
+    pub fn install_shared_lm_head(
+        &mut self,
+        shared: SharedLmHead<'ctx>,
+    ) -> Result<(), ExecutorError> {
+        if !self.head_active() {
+            return Err(ExecutorError::InvalidPackage(
+                "only a head executor takes a shared lm_head".to_owned(),
+            ));
+        }
+        // Strict loads (production) enforce the real head size; non-strict
+        // mock loads carry dummy 1-element tensors throughout.
+        if self.initialize_states && shared.buffer.len() != VOCAB_SIZE * HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidPackage(
+                "shared lm_head has the wrong element count".to_owned(),
+            ));
+        }
+        if self.tensors.contains_key("lm_head.weight") {
+            return Err(ExecutorError::InvalidPackage(
+                "this executor already has an lm_head.weight".to_owned(),
+            ));
+        }
+        self.tensors.insert(
+            "lm_head.weight".to_owned(),
+            TensorBuffer::Bf16(shared.buffer),
+        );
+        Ok(())
+    }
+
+    /// The slot's PLE n-gram context (the two tokens before its next step).
+    pub fn ngram_context(&self, request: Request) -> Result<[i64; 2], ExecutorError> {
+        Ok(self.slots[self.validate_request(request)?].ngram_context)
+    }
+
+    /// Whether steps run the mixer + lm_head + argmax tail (rank 1 or the MTP drafter).
+    fn head_active(&self) -> bool {
+        self.final_head || self.mtp_head
+    }
+
+    /// Whether head outputs include per-token multi rows and all argmax ids.
+    fn wants_multi(&self) -> bool {
+        self.head_multi || self.mtp_head
     }
 
     pub fn has_pipeline_payload(&self) -> bool {
@@ -2028,6 +2279,41 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(self.slots[self.validate_request(request)?].position)
     }
 
+    /// Moves a slot's committed position back to `position` (docs/mtp.md).
+    /// Only for executors whose state is position-indexed — no GDN pools, no
+    /// PLE (the MTP drafter): speculative QSA rows past the new position are
+    /// overwritten by later steps and never read, exactly vLLM's seq_len
+    /// truncation after rejection. Requires no step in flight.
+    pub fn rewind(&mut self, request: Request, position: i64) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
+        if self.states.iter().any(|pool| pool.gdn().is_some()) || self.ple.is_some() {
+            return Err(ExecutorError::InvalidPackage(
+                "rewind needs position-indexed state only (no GDN pools, no PLE)".to_owned(),
+            ));
+        }
+        let index = self.validate_request(request)?;
+        if self.slots[index].pending_step {
+            return Err(ExecutorError::StepPending);
+        }
+        if position < -1 || position > self.slots[index].position {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "rewind to {position} from committed position {}",
+                self.slots[index].position
+            )));
+        }
+        self.slots[index].position = position;
+        for (target, slot) in self
+            .staging
+            .position
+            .as_mut_slice()?
+            .iter_mut()
+            .zip(self.slots)
+        {
+            *target = slot.position;
+        }
+        Ok(())
+    }
+
     fn validate_request(&self, request: Request) -> Result<usize, ExecutorError> {
         let index = request.slot_index();
         let slot = self.slots.get(index).ok_or(ExecutorError::InvalidRequest)?;
@@ -2074,9 +2360,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        if !self.pipeline_payload && !self.final_head {
+        if !self.pipeline_payload && !self.head_active() {
             return Err(ExecutorError::InvalidBatch(
-                "generation steps need pipeline_payload or final_head".to_owned(),
+                "generation steps need pipeline_payload or a head".to_owned(),
             ));
         }
         let mut timing = self.run_timed(batch)?;
@@ -2105,10 +2391,54 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 None
             };
+            // MTP (docs/mtp.md): every row's argmax verifies drafts, and the
+            // pre-mixer multi rows in streams_a feed the drafter.
+            let mut argmax = Vec::new();
+            let mut multi_bf16 = Vec::new();
+            if let (Some(ids), Some(multi)) = (&self.generation_argmax, &self.generation_multi) {
+                let first = self.scratch.output_compact[slot][0];
+                self.stream.copy_to_host_range_len(
+                    &self.scratch.head_argmax,
+                    first,
+                    ids,
+                    token_count,
+                )?;
+                argmax.extend_from_slice(&ids.as_slice()?[..token_count]);
+                let len = token_count * HC_WIDTH;
+                self.stream.copy_to_host_range_len(
+                    &self.scratch.streams_a,
+                    first * HC_WIDTH,
+                    multi,
+                    len,
+                )?;
+                multi_bf16.extend_from_slice(&multi.as_slice()?[..len]);
+            }
+            // Near-tie margins (docs/mtp.md): full-logits download + host
+            // top-2 scan, only with head_margins (diagnostic mode).
+            let mut margins = Vec::new();
+            if let Some(logits) = &self.generation_logits {
+                let first = self.scratch.output_compact[slot][0];
+                let len = token_count * VOCAB_SIZE;
+                self.stream.copy_to_host_range_len(
+                    &self.scratch.head_logits,
+                    first * VOCAB_SIZE,
+                    logits,
+                    len,
+                )?;
+                margins = logits.as_slice()?[..len]
+                    .as_chunks::<VOCAB_SIZE>()
+                    .0
+                    .iter()
+                    .map(|row| top2_margin(row))
+                    .collect();
+            }
             requests.push(GenerationRequestOutput {
                 request: decode.request,
                 payload_bf16,
                 next_token,
+                argmax,
+                multi_bf16,
+                margins,
             });
         }
         timing.output_download_seconds = started.elapsed().as_secs_f64();
@@ -2153,6 +2483,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
         self.record_kernel_timing.set(self.kernel_timing);
+        self.mtp_step
+            .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
         let result = (|| {
             let host_started = Instant::now();
             let tokens = self.stage_inputs(batch)?;
@@ -2199,6 +2531,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             })
         })();
         self.record_kernel_timing.set(false);
+        self.mtp_step.set(false);
         if let Err(error) = result {
             self.timed_kernels.borrow_mut().clear();
             for decode in batch {
@@ -2235,7 +2568,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "request {index} must contain 1..=5 complete HC tokens"
                 )));
             }
-            if decode.tokens_bf16.is_empty() {
+            if let Some(glue) = &decode.mtp_glue {
+                // Device-glue steps are all-or-none per batch (one upload
+                // target pair and one pair of GEMMs in launch_step).
+                if !self.mtp_head
+                    || glue.rows() != Some(token_count)
+                    || !decode.tokens_bf16.is_empty()
+                    || decode.entry_pending.is_some()
+                    || batch.iter().any(|other| other.mtp_glue.is_none())
+                {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "request {index} has invalid MTP glue inputs (needs an mtp_head \
+                         executor, well-formed rows, no streams/pending, whole batch glued)"
+                    )));
+                }
+            }
+            if decode.mtp_glue.is_none() && decode.tokens_bf16.is_empty() {
                 let Some(host) = &self.embedding else {
                     return Err(ExecutorError::InvalidBatch(format!(
                         "request {index} has no streams and the range cannot embed token ids"
@@ -2281,8 +2629,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )));
             }
             if decode.entry_pending.as_ref().is_some_and(|pending| {
-                pending.block_bf16.len() != HIDDEN_SIZE
-                    || pending.injection_bf16.len() != HC_STREAMS
+                pending.rows() != Some(1) && pending.rows() != Some(token_count)
             }) {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} has an invalid entry pending block/injection"
@@ -2293,9 +2640,14 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn step_inner(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
-        let tokens = self.stage_inputs(batch)?;
-        self.launch_step_graphed(batch, tokens)?;
-        Ok(())
+        self.mtp_step
+            .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
+        let result = (|| {
+            let tokens = self.stage_inputs(batch)?;
+            self.launch_step_graphed(batch, tokens)
+        })();
+        self.mtp_step.set(false);
+        result
     }
 
     /// Number of captured step buckets (0 unless steps ran with `cuda_graph`).
@@ -2337,6 +2689,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             first_layer: self.layers[0],
             last_layer: *self.layers.last().expect("a nonempty range"),
             layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
+            mtp_glue: batch.iter().any(|decode| decode.mtp_glue.is_some()),
             qsa_splits,
             qsa_scores_tokens,
         })
@@ -2457,7 +2810,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             for token in 0..token_count {
                 let target = &mut self.staging.inputs.as_mut_slice()?
                     [compact * HC_WIDTH..(compact + 1) * HC_WIDTH];
-                if decode.tokens_bf16.is_empty() {
+                if let Some(glue) = &decode.mtp_glue {
+                    // Normed hidden rides the inputs staging (uploaded to
+                    // scratch.normed for the fc_hidden GEMM); normed embed
+                    // rides pending_block staging (uploaded to attn_input
+                    // for fc_embedding). Injection stays zero = unit weight.
+                    target.copy_from_slice(
+                        &glue.normed_hidden_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH],
+                    );
+                    self.staging.pending_block.as_mut_slice()?
+                        [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
+                        .copy_from_slice(
+                            &glue.normed_embed_bf16[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
+                        );
+                    self.staging.has_pending.as_mut_slice()?[compact] = 1;
+                } else if decode.tokens_bf16.is_empty() {
                     let (_, table) = self
                         .embedding
                         .as_ref()
@@ -2472,12 +2839,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.staging.token_request.as_mut_slice()?[compact] = request_index as i32;
                 self.scratch.output_compact[slot_index][token] = compact;
                 if let Some(pending) = &decode.entry_pending {
+                    // One pending row broadcasts; per-token rows index by token.
+                    let row = if pending.rows() == Some(decode.token_count()) {
+                        token
+                    } else {
+                        0
+                    };
                     self.staging.pending_block.as_mut_slice()?
                         [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
-                        .copy_from_slice(&pending.block_bf16);
+                        .copy_from_slice(
+                            &pending.block_bf16[row * HIDDEN_SIZE..(row + 1) * HIDDEN_SIZE],
+                        );
                     self.staging.pending_injection.as_mut_slice()?
                         [compact * HC_STREAMS..(compact + 1) * HC_STREAMS]
-                        .copy_from_slice(&pending.injection_bf16);
+                        .copy_from_slice(
+                            &pending.injection_bf16[row * HC_STREAMS..(row + 1) * HC_STREAMS],
+                        );
                     self.staging.has_pending.as_mut_slice()?[compact] = 1;
                 }
                 compact += 1;
@@ -2565,11 +2942,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let staging = &self.staging;
         let scratch = &self.scratch;
+        // MTP device-glue steps stage the normed glue rows instead: hidden
+        // into scratch.normed (fc_hidden source), embed into attn_input
+        // (fc_embedding source); launch_step's GEMMs fill inputs/pending.
+        let mtp = batch.iter().any(|decode| decode.mtp_glue.is_some());
+        let (inputs_target, pending_target) = if mtp {
+            (&scratch.normed, &scratch.attn_input)
+        } else {
+            (&scratch.inputs, &scratch.pending_block)
+        };
         let stream = &self.stream;
-        stream.copy_from_host_prefix_async(&staging.inputs, &scratch.inputs, lengths.inputs)?;
+        stream.copy_from_host_prefix_async(&staging.inputs, inputs_target, lengths.inputs)?;
         stream.copy_from_host_prefix_async(
             &staging.pending_block,
-            &scratch.pending_block,
+            pending_target,
             lengths.pending_block,
         )?;
         stream.copy_from_host_prefix_async(
@@ -2650,6 +3036,29 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// With `isolated`, layers after the first take the staged injections instead of
     /// the previous layer's streams/pending. The graph path only ever passes `false`.
     fn launch_step(&self, tokens: u32, batch: u32, isolated: bool) -> Result<(), ExecutorError> {
+        if self.mtp_step.get() {
+            // MTP input fusion on device (mtp.py:366-380): the normed
+            // embedding through fc_embedding becomes the entry pending
+            // block; the normed multi-stream hidden through the shared
+            // fc_hidden (streams as rows) becomes the input streams.
+            // Inside launch_step, so CUDA graphs capture both GEMMs.
+            self.gemm(
+                &self.scratch.attn_input,
+                "mtp.fc_embedding.weight",
+                &self.scratch.pending_block,
+                tokens,
+                HIDDEN_SIZE as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+            self.gemm(
+                &self.scratch.normed,
+                "mtp.fc_hidden.weight",
+                &self.scratch.inputs,
+                tokens * HC_STREAMS as u32,
+                HIDDEN_SIZE as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+        }
         for (position, &layer) in self.layers.iter().enumerate() {
             self.set_timing_layer(
                 layer,
@@ -2759,7 +3168,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         }
-        if self.final_head && !isolated {
+        if self.head_active() && !isolated {
             self.launch_final_head(tokens)?;
         }
         Ok(())
@@ -3977,13 +4386,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             layers.push(LayerStepOutput { layer, requests });
         }
         let mut head = Vec::new();
-        if self.final_head {
+        if self.head_active() {
             for decode in batch {
                 let slot_index = decode.request.slot_index();
-                let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+                let token_count = decode.token_count();
                 let mut sample_bf16 = Vec::with_capacity(token_count * HIDDEN_SIZE);
                 let mut logits_bf16 = Vec::with_capacity(token_count * VOCAB_SIZE);
                 let mut argmax = Vec::with_capacity(token_count);
+                let mut multi_bf16 = Vec::new();
                 for token in 0..token_count {
                     let compact = self.scratch.output_compact[slot_index][token];
                     sample_bf16.extend(read_range(
@@ -4004,12 +4414,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                         compact,
                         1,
                     )?);
+                    if self.wants_multi() {
+                        multi_bf16.extend(read_range(
+                            &self.stream,
+                            &self.scratch.streams_a,
+                            compact * HC_WIDTH,
+                            HC_WIDTH,
+                        )?);
+                    }
                 }
                 head.push(RequestHeadOutput {
                     request: decode.request,
                     sample_bf16,
                     logits_bf16,
                     argmax,
+                    multi_bf16,
                 });
             }
         }
@@ -4626,8 +5045,9 @@ impl<'ctx> Scratch<'ctx> {
             + 1
             + 1
             + outputs * 20;
-        let injections = layers.saturating_sub(1).max(1)
-            * flat
+        // Scratch::new allocates `max((layers-1) * flat, 1)` injection rows:
+        // a one-layer range keeps a single dummy row, not a full flat slab.
+        let injections = (layers.saturating_sub(1) * flat).max(1)
             * (2 * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS) + 4);
         // The three dummy head elements (2 + 2 + 4 bytes) when the head is unused,
         // and one dummy diagnostics element without --dump-worst.
@@ -5152,16 +5572,22 @@ fn validate_package(
             expected += 1;
         }
     }
-    // The final head is an all-or-none extra section (docs/rank1.md), embedded or
+    // The final head is an extra section (docs/rank1.md), embedded or
     // by-reference; MTP tensors (`mtp.*`) are carried unexecuted and only counted.
-    if package
-        .tensor_metadata_with_host("lm_head.weight", host)
-        .is_some()
+    // The mixer is all-or-none; `lm_head.weight` may be absent when the load
+    // installs a shared one instead (the MTP package, docs/mtp.md).
+    if HEAD_TENSOR_SPECS
+        .iter()
+        .any(|spec| package.tensor_metadata_with_host(spec.name, host).is_some())
     {
         for spec in HEAD_TENSOR_SPECS {
-            let (dtype, shape, layout) = package
-                .tensor_metadata_with_host(spec.name, host)
-                .ok_or_else(|| ExecutorError::MissingTensor(spec.name.to_owned()))?;
+            let Some((dtype, shape, layout)) = package.tensor_metadata_with_host(spec.name, host)
+            else {
+                if spec.name == "lm_head.weight" {
+                    continue;
+                }
+                return Err(ExecutorError::MissingTensor(spec.name.to_owned()));
+            };
             if dtype != spec.dtype || dimensions(shape) != spec.shape || layout != spec.layout {
                 return Err(ExecutorError::InvalidPackage(format!(
                     "wrong dtype/shape/layout for {}",
