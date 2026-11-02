@@ -416,6 +416,11 @@ def main(argv=None) -> int:
             router = layer_report.router
             print(f"{mode} layer {layer:2d}: max {line} router mismatched={router['mismatched']} "
                   f"tie={router['tie']} near_tie={router['near_tie']}", file=sys.stderr)
+    teacher_forced = sum(
+        layer_report.router["teacher_forced"]
+        for layers_ in reports.values() for layer_report in layers_.values()
+    )
+    print(f"teacher_forced tokens={teacher_forced}", file=sys.stderr)
     print(json.dumps({"status": report["status"], "rank_output": report["rank_output"]}, sort_keys=True))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

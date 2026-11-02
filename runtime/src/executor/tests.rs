@@ -3645,6 +3645,26 @@ fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requ
         assert_eq!(routers, (4 + 2) * 4);
     }
 
+    let mut tied = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    for (name, array) in &mut tied {
+        if name == "router_indices" {
+            *array = values_i32(&[7, 10], &vec![1; 70]);
+        }
+    }
+    write_npz(&capture.0.join("prefill_000000.npz"), tied);
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let report = replay::replay_with_executor(
+        executor,
+        &capture.0,
+        &replay::ReplayOptions {
+            envelope: Some(&envelope),
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert!(report.passed, "an upstream tie must not fail replay");
+
     let partial_options = ExecutorOptions {
         layers: Some((0, 2)),
         ..options.clone()

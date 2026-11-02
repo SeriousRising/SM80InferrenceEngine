@@ -761,7 +761,7 @@ fn layer_injections(layers: &[Vec<CaptureRequest>]) -> Result<Vec<LayerInjection
 }
 
 /// Per-token native router tie/near-tie exceptions of one request against the capture.
-fn native_exceptions(
+pub(super) fn native_exceptions(
     capture: &NpzFile,
     layer: &str,
     request: &CaptureRequest,

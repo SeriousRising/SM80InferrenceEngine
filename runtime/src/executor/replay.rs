@@ -28,9 +28,10 @@ use crate::execution_package::ExecutionPackage;
 use crate::host_tensors::MappedFile;
 
 use super::capture::{
-    CaptureComparison, CaptureReport, CaptureRequest, compare_request, layer_prefix, text_positions,
+    CaptureComparison, CaptureReport, CaptureRequest, compare_request, layer_prefix,
+    native_exceptions, text_positions,
 };
-use super::compare::{Envelope, verdict};
+use super::compare::{Envelope, UpstreamExceptions, upstream_exceptions, verdict};
 use super::e1::{PhaseTiming, benchmark_report, bf16_to_f32, f32_to_bf16};
 use super::npz::NpzFile;
 use super::{
@@ -447,7 +448,8 @@ pub(super) fn replay_with_executor(
         ExecutorError::InvalidPackage("missing layer_output tolerance".to_owned())
     })?;
     let mut last_decodes = Vec::new();
-    for chunk in &chunks {
+    let mut upstream: UpstreamExceptions = layers.iter().map(|_| vec![None]).collect();
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
         let capture = &captures[chunk.step];
         let ids: Vec<i64> = {
             let all = token_ids(capture)?;
@@ -514,11 +516,35 @@ pub(super) fn replay_with_executor(
         let (native, step_timing) = executor.step_timed(&decodes)?;
         timing.step = step_timing;
         let compared = Instant::now();
+        let next_upstream = prefixes
+            .iter()
+            .enumerate()
+            .map(|(position, prefix)| {
+                let request =
+                    CaptureRequest::boundary(chunk.tokens.clone(), chunk.positions[0] - 1);
+                Ok::<Vec<Vec<bool>>, ExecutorError>(vec![native_exceptions(
+                    capture,
+                    prefix,
+                    &request,
+                    &native.layers[position].requests[0],
+                )?])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_upstream = upstream_exceptions(&next_upstream, &layers);
         for (index, mode) in [ReplayMode::Chained, ReplayMode::Isolated]
             .into_iter()
             .enumerate()
         {
             for (position, prefix) in prefixes.iter().enumerate() {
+                if mode == ReplayMode::Chained && next_upstream[position][0].is_some() {
+                    if upstream[position][0].is_none() {
+                        let (layer, token) = next_upstream[position][0].unwrap();
+                        println!(
+                            "chained: skipped (upstream tie at chunk {chunk_index} layer {layer} token {token})"
+                        );
+                    }
+                    continue;
+                }
                 let request =
                     CaptureRequest::boundary(chunk.tokens.clone(), chunk.positions[0] - 1);
                 compare_request(
@@ -536,7 +562,8 @@ pub(super) fn replay_with_executor(
                 )?;
             }
         }
-        if layers.last() == Some(&capture_last_layer(capture)?)
+        if next_upstream[layers.len() - 1][0].is_none()
+            && layers.last() == Some(&capture_last_layer(capture)?)
             && let Some(captured) = capture.arrays.get("rank_output")
         {
             let captured = captured.f32()?;
@@ -562,6 +589,7 @@ pub(super) fn replay_with_executor(
                 }
             }
         }
+        upstream = next_upstream;
         timing.comparison_seconds += compared.elapsed().as_secs_f64();
         for decode in &decodes {
             executor.commit(decode.request, chunk.accepted)?;
