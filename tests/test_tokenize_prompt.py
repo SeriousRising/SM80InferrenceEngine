@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 
-SPEC = importlib.util.spec_from_file_location("tokenize", Path(__file__).resolve().parents[1] / "tools/tokenize.py")
+SPEC = importlib.util.spec_from_file_location("tokenize_prompt", Path(__file__).resolve().parents[1] / "tools/tokenize_prompt.py")
 tokenize = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(tokenize)
 
@@ -39,7 +39,7 @@ class TokenizeTests(unittest.TestCase):
         stdout = io.StringIO()
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(sys.modules, {"transformers": transformers}), \
-                patch.object(sys, "argv", ["tokenize.py", "--checkpoint-dir", directory, *arguments]), \
+                patch.object(sys, "argv", ["tokenize_prompt.py", "--checkpoint-dir", directory, *arguments]), \
                 contextlib.redirect_stdout(stdout):
             tokenize.main()
         return json.loads(stdout.getvalue()), tokenizer.calls

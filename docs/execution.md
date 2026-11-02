@@ -543,7 +543,7 @@ Pass: `capture-range PASS` on all 8 steps. Expect `chained: skipped` lines on st
 
 The executor supports at most five tokens per request per step, so both prefill and decode use `MAX_TOKENS=5`; prefill commits every chunk on both ranks. The last prefill chunk produces generated token 0, then each one-token decode step commits both ranks before the next. Generation stops at `--max-tokens` or the checkpoint EOS. The JSON records every step, prefill wall time, decode mean/median wall time, and rank0/rank1/transfer splits. The rank-1 argmax download avoids downloading full logits or any intermediate layer outputs.
 
-No Rust tokenizer dependency is present in `Cargo.lock`. `tools/tokenize.py` uses offline `transformers`, applies the capture request's user-message template with `add_generation_prompt=True` and `enable_thinking=False`, and decodes output text without special tokens. `--prompt-ids` accepts pre-templated ids instead. `tools/tokenize_image.sh` runs that helper with the serving image's Python and no network; tokenization/detokenization happens only outside the generation loop.
+No Rust tokenizer dependency is present in `Cargo.lock`. `tools/tokenize_prompt.py` uses offline `transformers`, applies the capture request's user-message template with `add_generation_prompt=True` and `enable_thinking=False`, and decodes output text without special tokens. `--prompt-ids` accepts pre-templated ids instead. `tools/tokenize_image.sh` runs that helper with the serving image's Python and no network; tokenization/detokenization happens only outside the generation loop.
 
 In an approved idle two-SM80 window, sync this branch and rebuild the layer-0 kernels (the final head needs `lm_argmax`). From `runtime/` on VM131:
 

@@ -61,7 +61,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut eos_id = None;
     let mut output = None;
     let mut python = PathBuf::from("python3");
-    let mut tokenizer_helper = PathBuf::from("../tools/tokenize.py");
+    let mut tokenizer_helper = PathBuf::from("../tools/tokenize_prompt.py");
     let mut tokenizer_command = None;
     let mut gemm = "triton".to_owned();
     let mut cublaslt = None;
