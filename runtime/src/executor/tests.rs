@@ -5874,6 +5874,42 @@ fn gemm_family_parse_and_selection_rules() {
         &[GemmFamily::Hc]
     ));
 
+    // hc projections are found by weight name in every section (QSA-plan
+    // mixes, final mixer); everything else follows the perf section.
+    assert_eq!(
+        gemm_family(
+            "layers.3.attn_hyper_connection.input_mix_weight_up.weight",
+            perf::TimingSection::QsaAttention
+        ),
+        Some(GemmFamily::Hc)
+    );
+    assert_eq!(
+        gemm_family(
+            "hyper_connection_mixer.input_mix_weight_down.weight",
+            perf::TimingSection::FinalHead
+        ),
+        Some(GemmFamily::Hc)
+    );
+    assert_eq!(
+        gemm_family("lm_head.weight", perf::TimingSection::FinalHead),
+        Some(GemmFamily::FinalHead)
+    );
+    assert_eq!(
+        gemm_family("layers.0.mlp.gate.weight", perf::TimingSection::Router),
+        Some(GemmFamily::Router)
+    );
+    assert_eq!(
+        gemm_family(
+            "layers.0.mlp.shared_expert.down_proj.weight",
+            perf::TimingSection::Moe
+        ),
+        Some(GemmFamily::SharedExpert)
+    );
+    assert_eq!(
+        gemm_family("mtp.fc_hidden.weight", perf::TimingSection::FinalHead),
+        None
+    );
+
     assert!(!MoeBackend::Triton.use_marlin_for(1));
     assert!(!MoeBackend::Triton.use_marlin_for(5));
     assert!(MoeBackend::Marlin.use_marlin_for(1));
@@ -5886,7 +5922,8 @@ fn gemm_family_parse_and_selection_rules() {
 fn gemm_triton_ops_moves_only_the_named_families() {
     // (override, Triton bf16 grids in step order, remaining cuBLAS GEMMs)
     // at 4 requests x 5 tokens = M 20, tiles = 2 (see `golden`).
-    let cases: &[(&[GemmFamily], &[[u32; 3]], usize)] = &[
+    type GemmCase = (&'static [GemmFamily], &'static [[u32; 3]], usize);
+    let cases: &[GemmCase] = &[
         (
             &[GemmFamily::Hc],
             &[[2, 11, 1], [2, 320, 1], [2, 11, 1], [2, 320, 1]],

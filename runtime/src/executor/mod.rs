@@ -103,8 +103,12 @@ pub enum GemmBackend {
 /// family of a `gemm` call is the launch section the executor stamped for
 /// perf reporting, so the names line up with `--perf-step` families: the
 /// `Moe` section's only BF16 GEMMs are the shared expert and its gate,
-/// hence `SharedExpert`. MTP glue GEMMs (`mtp.*` weights) belong to no
-/// family and always follow the global `--gemm` choice.
+/// hence `SharedExpert`. One refinement over the raw section: hc low-rank
+/// projections are recognized by their `hyper_connection` weight names,
+/// because QSA layers run their mixes inside the QSA plan (perf family
+/// `qsa_attention`) and the final mixer inside the head section — `hc`
+/// means those projections in every layer kind. MTP glue GEMMs (`mtp.*`
+/// weights) belong to no family and always follow `--gemm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GemmFamily {
     /// Hyper-connection low-rank projections (`hc`).
@@ -119,7 +123,7 @@ pub enum GemmFamily {
     Gdn,
     /// PLE kv projection (`ple`).
     Ple,
-    /// Final mixer projections and the lm_head GEMM (`final`).
+    /// The lm_head GEMM (`final`); the final mixer's projections are `Hc`.
     FinalHead,
 }
 
@@ -178,6 +182,17 @@ impl GemmFamily {
             perf::TimingSection::FinalHead => Self::FinalHead,
             perf::TimingSection::Other | perf::TimingSection::GdnConvRecurrent => return None,
         })
+    }
+}
+
+/// The selection family of one `gemm` call (see [`GemmFamily`]).
+fn gemm_family(weight: &str, section: perf::TimingSection) -> Option<GemmFamily> {
+    if weight.starts_with("mtp.") {
+        None
+    } else if weight.contains("hyper_connection") {
+        Some(GemmFamily::Hc)
+    } else {
+        GemmFamily::from_section(section)
     }
 }
 
@@ -1969,8 +1984,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map(|blas| Ok::<_, CudaError>((blas, ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)))
             .transpose()?;
         let marlin = if options.moe_backend.uses_marlin() {
-            if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some()
-            {
+            if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
                 return Err(ExecutorError::Tuning(
                     "--moe-tuning applies only to the Triton and marlin-hybrid MoE backends"
                         .to_owned(),
@@ -4261,15 +4275,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        // Per-family override (`--gemm-triton-ops`): the family is the
-        // perf section stamped for this launch; MTP glue GEMMs have no
-        // family and follow the global backend. Static per executor, so
-        // CUDA-graph buckets capture the same choice as eager steps.
-        let family = if weight.starts_with("mtp.") {
-            None
-        } else {
-            GemmFamily::from_section(self.timing_stamp.get().section)
-        };
+        // Per-family override (`--gemm-triton-ops`, see `gemm_family`).
+        // Static per executor, so CUDA-graph buckets capture the same
+        // choice as eager steps.
+        let family = gemm_family(weight, self.timing_stamp.get().section);
         if gemm_use_triton(self.blas.is_some(), family, &self.gemm_triton_families) {
             return self.launch(
                 "bf16_gemm",

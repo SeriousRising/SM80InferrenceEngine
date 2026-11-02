@@ -176,3 +176,118 @@ python3 ../tools/compare_generation.py \
 ```
 
 Accept exact ids or the comparator's `PASS_NEAR_TIE` only when both recorded margins and the swapped pair satisfy its rule. Also record greedy tok/s, MTP acceptance and steady-state round time alongside the per-rank perf JSONs. No speedup or output-equivalence claim is made before these gates run.
+
+## Unit RR: parallel align, per-op GEMM choice, per-M backend
+
+Status: implemented and mock-tested on CPU (`t3/align-gemm-select-rr`); **not yet built or run on a GPU** (the Marlin cubins build only in the serving image). Three changes, each default-off or output-identical:
+
+### Parallel `marlin_moe_align8`
+
+The serial kernel cost a measured 1.50 ms per 24-layer rank at `--perf-tokens 5` (62 µs/layer): thread 0 alone did the 512-expert prefix sum, filled all 4,384 sorted ids and 548 expert ids, and scattered. The new kernel (same ABI, one 256-thread CTA) histograms cooperatively, block-scans the block-padded counts (Hillis-Steele over 512 experts), fills only `sorted[0, total)` and `expert_ids[0, total/8)`, and scatters stably by per-pair rank. Every element the GEMMs read is bit-identical to the serial kernel — the template bounds all block work by `num_tokens_past_padded` (`parallel = num_tokens_past_padded / moe_block_size`), so the old full-buffer fill past `total` was never read; the tails are now left unwritten. Expected saving: at the ≤ 10 µs/layer target, alignment drops from 1.50 ms to ≤ 0.24 ms per rank, i.e. ≥ 1.26 ms/rank (≈ 2.5 ms per 5-token verify step over both ranks, similar per greedy token). `tools/test_marlin_moe.py` now runs `check_align` before the MoE checks: bit-exact comparison against a transcription of the serial kernel over spread/shared/single-expert/descending/invalid-id cases, poisoned tails, and a reported mean launch time.
+
+### Per-op BF16 GEMM choice (`--gemm-triton-ops`)
+
+`--gemm cublas` previously sent every BF16 GEMM to cuBLASLt. `--gemm-triton-ops LIST` (both runners; comma list of `hc`, `router`, `shared`, `qsa`, `gdn`, `ple`, `final`, or `all`) routes the named families to the existing Triton `bf16_gemm` kernel instead. The family is the perf launch section (`docs/perf-step.md`); the `Moe` section's BF16 GEMMs are exactly the shared expert, hc projections are recognized by their `hyper_connection` weight names so QSA-layer mixes (perf family `qsa_attention`) and the final mixer count as `hc` too, MTP glue GEMMs have no family and follow `--gemm`, and the W8A16 qkvz path is untouched. Default is an empty list, so nothing changes until a `--perf-step` A/B (commands in `docs/perf-step.md`) shows a family faster on Triton at M <= 5 — the candidates by measured cuBLAS time per rank are `hc` 1.51 ms, `gdn` BF16 1.03 ms and `shared` 0.90 ms, which are also the savings ceilings. Numerics change wherever a family moves (Triton vs cuBLAS accumulation), inside the same capture envelopes; notably `hc` on Triton is the configuration in which the chained `decode_000005` failure was observed to pass, so the layers 0-3 gate below runs it explicitly.
+
+### Per-M backend (`--moe-backend marlin-hybrid`)
+
+Marlin at M = 1 measured ~0.5 ms/rank slower than the tuned Triton LUT16 table (MoE 4.17 vs 3.61 ms/rank), and much faster from M = 2 up. `marlin-hybrid` loads both: the repack writes `.marlin`-suffixed tensors and keeps the ModelOpt originals, `--moe-tuning` applies to the Triton side, and each step dispatches Triton at M == 1 (greedy decode, MTP drafter) and Marlin at M >= 2 (verify, prefill chunks). CUDA-graph buckets already key on token count, so captured buckets freeze the correct branch. Expected saving where it fits: ~0.5 ms/rank at M = 1 versus pure Marlin, no change at M >= 2.
+
+**Memory bound (the load-bearing caveat):** both layouts resident costs one extra expert copy per layer, 1.318 GiB (`HYBRID_LAYER_EXTRA_BYTES`), accounted in `DeviceFootprint` so load fails cleanly instead of OOMing mid-repack. That is +5.27 GiB for layers 0-3 and +1.32 GiB for the 1-layer MTP package — both fine — but +31.64 GiB for a 24-layer rank, putting a full rank at ~72.8 GiB against the 64 GiB card (current pure-Marlin footprint 42.49 GiB at `--max-context 4096`). **The hybrid does not fit a 24-layer rank today**; full-rank use needs a follow-up that avoids the second copy (a Triton decode kernel reading the Marlin tile layout, or an inverse repack), which is out of this unit's scope. The GPU commands below therefore exercise the hybrid on layers 0-3 and keep pure Marlin for both-rank perf and generation.
+
+### GPU commands (approved window, VM131)
+
+Rebuild the Marlin set (align kernel changed) and run the device test, which now includes the align comparison:
+
+```sh
+docker run --rm --network none --env NVCC=/usr/local/cuda/bin/nvcc --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/build_kernels.py --set marlin_moe --out build/kernels/marlin_moe
+docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/test_marlin_moe.py --kernels build/kernels/marlin_moe --device 0
+```
+
+Require `PASS align ...` for every case and read the `INFO align timing` line against the ≤ 10 µs target (the same figure must show up in perf-step's `marlin_moe_align8` kernel times). Then per-rank perf for each new option (from `runtime/`, same `$COMMON` as the Unit OO block; $COMMON already selects `--moe-backend marlin`):
+
+```sh
+for t in 1 5; do
+  # (a) Pure Marlin with the parallel align (baseline for the align gain).
+  cargo run --release --bin layer0-run -- --package ../.local/packages/layers0-23.ref.qep $COMMON \
+    --layers 0-23 --perf-step --perf-tokens $t --bench 50 \
+    --timing-json ../.local/timing/rr-marlin-perf-rank0-t$t.json || exit
+  cargo run --release --bin layer0-run -- --package ../.local/packages/layers24-47.ref.qep $COMMON \
+    --layers 24-47 --final-head --device 1 --perf-step --perf-tokens $t --bench 50 \
+    --timing-json ../.local/timing/rr-marlin-perf-rank1-t$t.json || exit
+  # (b) Each candidate GEMM family on Triton instead of cuBLASLt.
+  for ops in hc router shared qsa gdn; do
+    cargo run --release --bin layer0-run -- --package ../.local/packages/layers0-23.ref.qep $COMMON \
+      --gemm-triton-ops $ops \
+      --layers 0-23 --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/rr-ops$ops-perf-rank0-t$t.json || exit
+    cargo run --release --bin layer0-run -- --package ../.local/packages/layers24-47.ref.qep $COMMON \
+      --gemm-triton-ops $ops \
+      --layers 24-47 --final-head --device 1 --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/rr-ops$ops-perf-rank1-t$t.json || exit
+  done
+  # (c) Hybrid on layers 0-3 (fits; a 24-layer rank does not, see above):
+  # t1 must show the Triton MoE kernels, t5 the Marlin ones.
+  cargo run --release --bin layer0-run -- --package ../.local/packages/layers0-3.ref.qep \
+    --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE \
+    --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+    --moe-backend marlin-hybrid --marlin-kernels ../build/kernels/marlin_moe \
+    --moe-tuning ../.local/timing/moe-tuning-lut16b.json \
+    --layers 0-3 --perf-step --perf-tokens $t --bench 50 \
+    --timing-json ../.local/timing/rr-hybrid-perf-layers0-3-t$t.json || exit
+done
+```
+
+Compare `benchmark.families` and the per-kernel `marlin_moe_align8` / `cublas_bf16_gemm` / `bf16_gemm` entries across the JSONs at the same `t`; keep the zero-input MoE caveat from `docs/perf-step.md`. A family graduates from experiment to recommendation only if it wins on **both** ranks at `t` 1 and 5.
+
+Layers 0-3 capture gates for every variant — expected isolated 8/8 everywhere; chained 7/8 with the known `decode_000005` layer-1 drift, **except** the `hc` variant, where `decode_000005` is the hypothesis under test (record the actual count; do not waive any different failure):
+
+```sh
+gate() { # $1 tag, rest: extra flags
+  tag=$1; shift
+  for step in decode_00000{0..7}; do
+    SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers0-3.ref.qep "$@" \
+      --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+      --bench 10 --kernel-timing --timing-json "../.local/timing/rr-$tag-gate-$step.json"
+  done
+}
+BASE03="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+gate marlin   $BASE03 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe
+gate hc       $BASE03 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe --gemm-triton-ops hc
+gate hc-triton $BASE03 --moe-tuning ../.local/timing/moe-tuning-lut16b.json --gemm-triton-ops hc
+gate hybrid   $BASE03 --moe-backend marlin-hybrid --marlin-kernels ../build/kernels/marlin_moe --moe-tuning ../.local/timing/moe-tuning-lut16b.json
+```
+
+(`hc-triton` is the all-Triton-MoE control for the `decode_000005` observation: plain `--gemm cublas --gemm-triton-ops hc` with the LUT16 table and no Marlin.) Inspect every `capture-range` verdict rather than the loop exit status.
+
+Long-prompt greedy + MTP4 with the parallel align, compared against the Unit OO Marlin outputs (`marlin-{greedy,mtp4}-long.json` above; rerun those two commands first if the files are absent). Identical ids are expected — the align change is bit-identical by construction — so anything beyond the comparator's near-tie rule is a defect:
+
+```sh
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep $COMMON \
+  --cuda-graph --max-context 4096 --device0 0 --device1 1 \
+  --tokenizer-command ../tools/tokenize_image.sh"
+$GEN --max-tokens 256 --record-margins \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/rr-greedy-long.json
+$GEN --max-tokens 256 --record-margins --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/rr-mtp4-long.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/marlin-greedy-long.json ../.local/generation/rr-greedy-long.json \
+  --output ../.local/generation/rr-vs-oo-greedy.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/rr-greedy-long.json ../.local/generation/rr-mtp4-long.json \
+  --output ../.local/generation/rr-long-comparison.json
+# If the hc family won its A/B, repeat greedy+MTP4 with --gemm-triton-ops hc
+# appended to $GEN (outputs rr-hc-*) and compare the same way; near-tie
+# rules apply there because the GEMM numerics changed.
+```
+
+Also record the pure-Marlin greedy ms/token and MTP4 tok/s against the Unit OO figures (23.3 ms/token, 58.1 tok/s) in timing-only runs without `--record-margins`: the align change alone should remove roughly 2 x 1.26 ms from each 5-token verify step and the same from each greedy token.

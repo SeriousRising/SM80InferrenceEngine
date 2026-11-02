@@ -83,7 +83,14 @@ kernels. Rank totals at 5 tokens should land near 20 ms per rank in replay
    the heuristic's top pick at M=1/5 may be a tile far larger than M. Perf
    mode gives a free A/B: run the same shape with `--gemm triton` and compare
    `gdn_projection`/`hc`/`router` medians (Triton `bf16_gemm` lands in the
-   same section-stamped families).
+   same section-stamped families). Unit RR adds the per-family version:
+   `--gemm cublas --gemm-triton-ops hc` (families `hc`, `router`, `shared`,
+   `qsa`, `gdn`, `ple`, `final`, or `all`) moves only those BF16 GEMMs to
+   Triton, so one perf run per family at t1/t5 on both ranks picks the
+   backend per op family instead of globally; the commands and the
+   graduation rule are in `docs/kernels-moe.md`, "Unit RR". Default is no
+   family moved. The `hc` run doubles as the `decode_000005` chained-gate
+   experiment (that step was observed to pass with hc on Triton).
 6. **Untimed D2D copies inside the step.** Per layer: 2 strided split copies
    per HC mix (x2 mixes), the GDN B/A split (2), and `save_snapshots`
    (5 copies) — ~11 copies/layer, ~260/rank step, none of them timed before
