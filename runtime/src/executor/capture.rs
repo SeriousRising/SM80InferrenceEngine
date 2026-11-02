@@ -1237,9 +1237,15 @@ fn compare_qsa(
                 attention,
             );
         }
+        // vLLM lists the selected positions in top-k order past 2,048 positions; compare them as sets.
+        let as_set = |positions: &[i32]| {
+            let mut valid: Vec<i32> = positions.iter().copied().filter(|&p| p >= 0).collect();
+            valid.sort_unstable();
+            valid
+        };
         comparison.native_gates.selection_mismatches += usize::from(
-            selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE]
-                != snapshot.qsa_selection[..],
+            as_set(&selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE])
+                != as_set(&snapshot.qsa_selection),
         );
         if mapping[flat] < 0 {
             continue;

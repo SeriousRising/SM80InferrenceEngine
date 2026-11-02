@@ -514,7 +514,11 @@ def compare_qsa_request(decoder, view, group, token_indices, history, step_name,
     written = np.flatnonzero(view["qsa_main_slot_mapping"][token_indices] >= 0)
     rows = actual.positions[written]
     selected = view["qsa_selected"][token_indices]
-    matched = int(np.sum(np.all(actual.selected == selected, axis=1)))
+    # vLLM lists selected positions in top-k order past 2,048 positions; compare them as sets.
+    matched = sum(
+        np.array_equal(np.sort(mine[mine >= 0]), np.sort(theirs[theirs >= 0]))
+        for mine, theirs in zip(actual.selected, selected)
+    )
     checks += [
         _numerical_check(f"{prefix}.attn_output", "layer_output", actual.attn_output, view["attn_output"][token_indices]),
         _numerical_check(
