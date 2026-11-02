@@ -33,4 +33,4 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 | Y | 6 | CUDA graph capture/replay of the range step per shape bucket (`--cuda-graph`), eager path default and bit-identical | replay bit-identical to eager; lower step time | started 2026-11-02 (Muse Wonder Full) |
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native layer 0 runs on SM80 and matches references on outputs (state gates pending K) |
 
-Rules: one change per unit, verify before the next; delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
+Rules: one change per unit, verify before the next; every delegate branch gets an independent Opus 5.5 review before merge (Cody, 2026-11-02); delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
