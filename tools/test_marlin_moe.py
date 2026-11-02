@@ -220,6 +220,13 @@ def check_align(driver, functions, stream, device):
                       [(pair * 37 + pair // 10 * 11) % E for pair in range(pairs)]))
         cases.append((f"M={tokens} shared", tokens,
                       [(pair * 37 + pair // 10 * 11) % 64 for pair in range(pairs)]))
+    # More pairs than the 256-thread block: exercises multi-round pair loops and ranks.
+    for tokens in (26, 80):
+        pairs = tokens * TOPK
+        cases.append((f"M={tokens} spread", tokens,
+                      [(pair * 37 + pair // 10 * 11) % E for pair in range(pairs)]))
+        cases.append((f"M={tokens} shared", tokens,
+                      [(pair * 37 + pair // 10 * 11) % 16 for pair in range(pairs)]))
     cases.append(("all one expert", 5, [511] * 50))
     cases.append(("descending experts", 3, [E - 1 - pair for pair in range(30)]))
     cases.append(("invalid ids skipped", 2,
