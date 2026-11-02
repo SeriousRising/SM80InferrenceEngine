@@ -40,6 +40,8 @@ The Rust executor runs decoder layer 0 natively (29 launches per step, package v
 
 - **Caveat (Opus review, 2026-11-02):** the layers 1-3 envelopes behind the 0-3 PASS are inflated by reference router ties carried down from earlier layers (e.g. layer-2 router-weight limit ~7x vLLM noise), so the 0-3 PASS does not yet show layers 2-3 match vLLM to its real noise level. Fix in Unit Z.
 
+- **CUDA graph replay (Unit Y, 2026-11-02, `--cuda-graph`, opt-in):** one graph per (batch, tokens/request, layer range, QSA split/scores) bucket, eager path unchanged; not captured past 2,048 positions. SM80, layers 0-3: capture 8/8 PASS with graphs; `--compare-eager` bit-identical on all 8 steps; capture steps GPU 6.3 -> 5.05 ms, host ~1.0 ms. E1 eager -> graph (GPU now excludes host staging): b1 2.66 -> 2.38 ms GPU, host 1.76 -> 0.93; b4 13.48 -> 13.25, host 1.89 -> 1.05; b16 29.94 -> 29.68, host 2.03 -> 1.18. Instantiate 0.8-2.7 ms per bucket, 187 nodes.
+
 ## Hillclimb on VM131 (2026-10-31 21:45Z to 2026-11-01 15:30Z, Maya paused with Cody's approval)
 
 **Recommended config: `experiments/vllm/rec-v2.json`** = retained command + W8A16 overlay (`patches/vllm/w8a16/`, `SM80_W8A16=1`) + `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `TRITON_CACHE_DIR=/root/.cache/triton`. It runs on either the retained image or `qwen38-pp2:rebuilt` (`build/`).
