@@ -536,3 +536,46 @@ done
 ```
 
 Pass: `capture-range PASS` on all 8 steps. Expect `chained: skipped` lines on steps where native routing takes a tie exception at layers 1-3 (7 of 8 steps at the TIES head; only `decode_000006` was exception-free chained). An isolated failure is a real per-layer regression: read that layer's `isolated` block first; a chained failure with no skip line upstream of it is drift beyond the chained envelope, not a tie artifact.
+
+## Worst-element dumps for the rank outliers (prepared, not run)
+
+`--dump-worst DIR` (capture-step and replay modes) writes `DIR/worst.json`: the 16 largest-error elements per (mode, layer, output) with chunk, step, token, position, row index, native/captured values, gate limit and error in BF16 steps, plus a router record for every token whose native expert set differs from vLLM's and every token with an over-limit MoE output. Router records carry the captured and native 512-logit rows (the executor downloads its router logits and MoE inputs only under `--dump-worst`), both expert sets and weights, the 10th/11th-logit cutoff and its gap in BF16 steps on each side, and the native MoE input row; current captures record no MoE input, so `captured_moe_input` is null. `tools/explain_replay_dump.py DUMP --checkpoint DIR` then classifies each router record (row-wide logit error vs cutoff rounding), recomputes the router GEMM from the native MoE input to separate an upstream hc/mix divergence from the GEMM, and splits MoE outliers per expert.
+
+Why: rank 1 isolated layer 36 had one real router mismatch (3 tie + 3 near-tie exceptions, `pending_block` max 0.02216 vs limit 0.00416, 1,254 failed elements), single-element outliers at isolated layer 45 `pending_block` and `final_sample`, and rank 0 has the known isolated `pending_block` outliers at layers 5 and 21. CPU check already done on the desktop: the NumPy reference, isolated on layer 36's captured inputs over all 67 tokens of `rank1-20261102/rank24`, matches vLLM's expert sets naturally on 61 tokens; the other 6 are exact ties (positions 20, 41, 60) or one-BF16-step near-ties (positions 52, 55, 63) at the cutoff, and its router logits are within 2 BF16 steps of vLLM's on every row (row median 0). The reference has no real layer-36 mismatch, so the native token is a native-path (kernel/GEMM) question; the dump names it.
+
+Sync this branch to both VM131 checkouts first (`bash tools/sync_vm131.sh` for `~/SM80InferrenceEngine`; rank 1 runs in `~/SM80dd`). From each repo root on VM131, in an approved window:
+
+```sh
+# Rank 0 (GPU 0), in ~/SM80InferrenceEngine: the layer 5 / 21 pending_block outliers.
+SM80_QKVZ_BF16=1 cargo run --release --manifest-path runtime/Cargo.toml --bin layer0-run -- \
+  --package .local/packages/layers0-23.ref.qep \
+  --checkpoint-dir /mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4 \
+  --kernels build/kernels/layer0 --qsa-kernels build/kernels/qsa \
+  --gemm cublas --cublaslt .local/cublas/libcublasLt.so.13 \
+  --moe-tuning .local/timing/moe-tuning.json \
+  --capture .local/captures/rank0-20261102 --replay .local/replay/rank0.envelope.json \
+  --dump-worst .local/dumps/rank0
+
+# Rank 1 (GPU 1), in ~/SM80dd: the layer 36 router mismatch, layer 45 and final_sample.
+SM80_QKVZ_BF16=1 cargo run --release --manifest-path runtime/Cargo.toml --bin layer0-run -- \
+  --device 1 --package .local/packages/layers24-47.ref.qep --final-head \
+  --checkpoint-dir /mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4 \
+  --kernels build/kernels/layer0 --qsa-kernels build/kernels/qsa \
+  --gemm cublas --cublaslt .local/cublas/libcublasLt.so.13 \
+  --moe-tuning .local/timing/moe-tuning.json \
+  --capture .local/captures/rank1-20261102/rank24 --replay .local/replay/rank1.envelope.json \
+  --dump-worst .local/dumps/rank1
+```
+
+Each run still prints the usual gates and `OVERALL FAIL` (the outliers are open, not waived), plus `dump-worst .local/dumps/<rank>/worst.json entries=N router=M`. Timings from a `--dump-worst` run include the extra per-layer history copies and router-logit/MoE-input downloads, so never use one for benchmarks. Copy the dumps back and explain them on the desktop (no GPU):
+
+```sh
+rsync -a vm131:SM80InferrenceEngine/.local/dumps/ .local/dumps/
+rsync -a vm131:SM80dd/.local/dumps/rank1 .local/dumps/
+python3 tools/explain_replay_dump.py .local/dumps/rank1 --checkpoint .local/model-full --layer 36 \
+  --json .local/dumps/rank1-layer36.json
+python3 tools/explain_replay_dump.py .local/dumps/rank1 --checkpoint .local/model-full
+python3 tools/explain_replay_dump.py .local/dumps/rank0 --checkpoint .local/model-layers0-23
+```
+
+Read first: the layer-36 router record with `kind=mismatch` — its `verdict` (row-wide vs cutoff-scale) and `upstream` line (router GEMM vs hc/mix input) decide where the native path loses the token; the `moe outlier` lines name the dominant expert(s) at each worst `pending_block` element.

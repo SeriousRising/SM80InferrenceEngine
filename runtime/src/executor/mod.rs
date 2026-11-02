@@ -1,6 +1,7 @@
 mod abi;
 pub mod capture;
 pub mod compare;
+pub mod dump;
 pub mod e1;
 mod grid;
 mod manifest;
@@ -127,6 +128,15 @@ pub struct ExecutorOptions {
     /// Run the final HC mixer + lm_head + device argmax after the last layer
     /// (docs/rank1.md). Requires the package's head tensors and the lm_argmax kernel.
     pub final_head: bool,
+    /// Diagnostic worst-element dump directory (`layer0-run --dump-worst DIR`): capture
+    /// and replay runs write `worst.json` there (see [`dump`]). Also makes every step
+    /// download the native router logits and MoE inputs the dump explains router
+    /// mismatches with; without it those histories are dummy buffers and step outputs
+    /// carry empty rows.
+    pub dump_worst: Option<PathBuf>,
+    /// Worst elements kept per (mode, layer, output) in the dump; 0 means
+    /// [`dump::DEFAULT_TOP`].
+    pub dump_worst_top: usize,
 }
 
 /// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
@@ -600,6 +610,12 @@ pub struct RequestOutput {
     pub snapshots: Vec<StateSnapshot>,
     pub router_indices: Vec<i32>,
     pub router_weights: Vec<f32>,
+    /// Native router logits `[tokens, 512]` widened from BF16; empty unless the
+    /// executor loaded with [`ExecutorOptions::dump_worst`].
+    pub router_logits: Vec<f32>,
+    /// Native MoE input rows (streams after hc) `[tokens, HIDDEN_SIZE]`; empty
+    /// unless the executor loaded with [`ExecutorOptions::dump_worst`].
+    pub moe_input_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -695,6 +711,22 @@ pub fn outputs_first_bit_difference(left: &StepOutput, right: &StepOutput) -> Op
                     "router_weights",
                     &left_request.router_weights,
                     &right_request.router_weights,
+                )
+            })
+            .or_else(|| {
+                field(
+                    &at,
+                    "router_logits",
+                    &left_request.router_logits,
+                    &right_request.router_logits,
+                )
+            })
+            .or_else(|| {
+                field(
+                    &at,
+                    "moe_input",
+                    &left_request.moe_input_bf16,
+                    &right_request.moe_input_bf16,
                 )
             }) {
                 return Some(found);
@@ -983,6 +1015,8 @@ pub struct Layer0Executor<'ctx> {
     initialize_states: bool,
     kernel_timing: bool,
     final_head: bool,
+    dump_worst: Option<PathBuf>,
+    dump_worst_top: usize,
     record_kernel_timing: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
 }
@@ -1209,7 +1243,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(layers.len(), options.final_head),
+            step_scratch: Scratch::device_bytes(
+                layers.len(),
+                options.final_head,
+                options.dump_worst.is_some(),
+            ),
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
             } else {
@@ -1529,7 +1567,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 functions,
                 kernels,
-                scratch: Scratch::new(ctx, layers.len(), options.final_head)?,
+                scratch: Scratch::new(
+                    ctx,
+                    layers.len(),
+                    options.final_head,
+                    options.dump_worst.is_some(),
+                )?,
                 layers,
                 states,
                 ple,
@@ -1548,6 +1591,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 initialize_states: strict_shapes,
                 kernel_timing: options.kernel_timing,
                 final_head: options.final_head,
+                dump_worst: options.dump_worst.clone(),
+                dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
             },
@@ -1572,6 +1617,13 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn has_final_head(&self) -> bool {
         self.final_head
+    }
+
+    /// The `--dump-worst` directory and per-output keep count, when diagnostics run.
+    pub fn dump_worst(&self) -> Option<(&Path, usize)> {
+        self.dump_worst
+            .as_deref()
+            .map(|directory| (directory, self.dump_worst_top))
     }
 
     /// Whether requests may omit streams and pass token ids for the executor to embed.
@@ -3566,6 +3618,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 let mut router_indices = Vec::with_capacity(token_count * 10);
                 let mut router_weights = Vec::with_capacity(token_count * 10);
+                let mut router_logits = Vec::new();
+                let mut moe_input_bf16 = Vec::new();
                 for token in 0..token_count {
                     let history = position * MAX_REQUESTS * MAX_TOKENS
                         + self.scratch.output_compact[slot_index][token];
@@ -3581,12 +3635,32 @@ impl<'ctx> Layer0Executor<'ctx> {
                         history * 10,
                         10,
                     )?);
+                    if self.scratch.diagnostics {
+                        router_logits.extend(
+                            read_range(
+                                &self.stream,
+                                &self.scratch.router_logits_history,
+                                history * 512,
+                                512,
+                            )?
+                            .into_iter()
+                            .map(e1::bf16_to_f32),
+                        );
+                        moe_input_bf16.extend(read_range(
+                            &self.stream,
+                            &self.scratch.moe_input_history,
+                            history * HIDDEN_SIZE,
+                            HIDDEN_SIZE,
+                        )?);
+                    }
                 }
                 requests.push(RequestOutput {
                     request: decode.request,
                     snapshots,
                     router_indices,
                     router_weights,
+                    router_logits,
+                    moe_input_bf16,
                 });
             }
             layers.push(LayerStepOutput { layer, requests });
@@ -4180,6 +4254,11 @@ struct Scratch<'ctx> {
     head_argmax: DeviceBuffer<'ctx, i32>,
     router_ids_history: DeviceBuffer<'ctx, i32>,
     router_weights_history: DeviceBuffer<'ctx, f32>,
+    /// `--dump-worst` only (one dummy element otherwise): per-output-row router
+    /// logits and MoE inputs, laid out like the router histories.
+    router_logits_history: DeviceBuffer<'ctx, u16>,
+    moe_input_history: DeviceBuffer<'ctx, u16>,
+    diagnostics: bool,
     output_streams: DeviceBuffer<'ctx, u16>,
     output_pending_block: DeviceBuffer<'ctx, u16>,
     output_pending_injection: DeviceBuffer<'ctx, u16>,
@@ -4188,12 +4267,18 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
-    fn device_bytes(layers: usize, final_head: bool) -> usize {
+    fn device_bytes(layers: usize, final_head: bool, diagnostics: bool) -> usize {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
         // Head scratch exists only with --final-head (rank 0 never allocates the logits row).
         let head_bf16 = if final_head {
             HIDDEN_SIZE + VOCAB_SIZE
+        } else {
+            0
+        };
+        // Router-logit and MoE-input histories exist only with --dump-worst.
+        let diagnostics_bf16 = if diagnostics {
+            outputs * (512 + HIDDEN_SIZE)
         } else {
             0
         };
@@ -4217,7 +4302,8 @@ impl<'ctx> Scratch<'ctx> {
                 + 640
                 + 1
                 + head_bf16)
-            + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS);
+            + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS)
+            + diagnostics_bf16;
         let four_byte = flat
             * (10 + 10 + 3 + 10 * 16 + 10 + head_i32 + MOE_SPLITS * 10 * HIDDEN_SIZE)
             + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2)
@@ -4227,15 +4313,26 @@ impl<'ctx> Scratch<'ctx> {
         let injections = layers.saturating_sub(1).max(1)
             * flat
             * (2 * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS) + 4);
-        // The three dummy head elements (2 + 2 + 4 bytes) when the head is unused.
-        2 * bf16 + 4 * four_byte + injections + if final_head { 0 } else { 8 }
+        // The three dummy head elements (2 + 2 + 4 bytes) when the head is unused,
+        // and the two dummy diagnostics elements (2 + 2 bytes) without --dump-worst.
+        2 * bf16
+            + 4 * four_byte
+            + injections
+            + if final_head { 0 } else { 8 }
+            + if diagnostics { 0 } else { 4 }
     }
 
     /// Step-output snapshots are kept for every executed layer.
-    fn new(ctx: &'ctx Context, layers: usize, final_head: bool) -> Result<Self, ExecutorError> {
+    fn new(
+        ctx: &'ctx Context,
+        layers: usize,
+        final_head: bool,
+        diagnostics: bool,
+    ) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
         let head_flat = if final_head { flat } else { 0 };
+        let diagnostics_rows = if diagnostics { outputs } else { 0 };
         let inject = (layers.saturating_sub(1) * flat).max(1);
         Ok(Self {
             inputs: ctx.allocate(flat * HC_WIDTH)?,
@@ -4292,6 +4389,9 @@ impl<'ctx> Scratch<'ctx> {
             head_argmax: ctx.allocate(head_flat.max(1))?,
             router_ids_history: ctx.allocate(outputs * 10)?,
             router_weights_history: ctx.allocate(outputs * 10)?,
+            router_logits_history: ctx.allocate((diagnostics_rows * 512).max(1))?,
+            moe_input_history: ctx.allocate((diagnostics_rows * HIDDEN_SIZE).max(1))?,
+            diagnostics,
             output_streams: ctx.allocate(outputs * HC_WIDTH)?,
             output_pending_block: ctx.allocate(outputs * HIDDEN_SIZE)?,
             output_pending_injection: ctx.allocate(outputs * HC_STREAMS)?,
@@ -4334,6 +4434,24 @@ impl<'ctx> Scratch<'ctx> {
             first * 10,
             tokens * 10,
         )?;
+        if self.diagnostics {
+            // save_snapshots runs right after launch_moe, so router_logits and
+            // mlp_input still hold this layer's rows.
+            stream.copy_device_range(
+                &self.router_logits,
+                0,
+                &self.router_logits_history,
+                first * 512,
+                tokens * 512,
+            )?;
+            stream.copy_device_range(
+                &self.mlp_input,
+                0,
+                &self.moe_input_history,
+                first * HIDDEN_SIZE,
+                tokens * HIDDEN_SIZE,
+            )?;
+        }
         Ok(())
     }
 }

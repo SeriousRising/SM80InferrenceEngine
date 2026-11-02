@@ -13,6 +13,7 @@ use super::compare::{
     compare_router_sets, envelope_for_mode, selection_tie, shared_router_weights,
     upstream_exceptions, verdict,
 };
+use super::dump::{DumpCollector, DumpContext, RouterEntry, cutoff as router_cutoff};
 use super::e1::{
     BenchmarkReport, PhaseTiming, benchmark_report, bf16_to_f32, expect_shape, f32_to_bf16,
 };
@@ -421,6 +422,9 @@ fn run_with_executor(
         )));
     }
     let capture = NpzFile::read(capture_dir.join(format!("{step}.npz")))?;
+    let mut dump = executor
+        .dump_worst()
+        .map(|(_, top)| DumpCollector::new(top));
     let layers = executor.layers().to_vec();
     let kinds: Vec<bool> = executor.layer_kinds().collect();
     if kinds[0] {
@@ -642,6 +646,8 @@ fn run_with_executor(
             EnvelopeMode::Isolated
         },
         None,
+        step,
+        dump.as_mut(),
     )?;
     commit_decodes(&mut executor, &decodes)?;
     if !single {
@@ -684,10 +690,21 @@ fn run_with_executor(
             reference_outputs.as_ref(),
             EnvelopeMode::Chained,
             Some(&upstream),
+            step,
+            dump.as_mut(),
         )?;
         commit_decodes(&mut executor, &decodes)?;
     }
     timing.comparison_seconds = started.elapsed().as_secs_f64();
+    if let (Some(collector), Some((directory, _))) = (&dump, executor.dump_worst()) {
+        let path = collector.write(directory)?;
+        println!(
+            "dump-worst {} entries={} router={}",
+            path.display(),
+            collector.entry_count(),
+            collector.router_count()
+        );
+    }
     if !single {
         println!("capture-range {}", verdict(passed));
     }
@@ -836,6 +853,8 @@ fn compare_step(
     reference_outputs: Option<&Vec<Vec<RequestOutput>>>,
     mode: EnvelopeMode,
     upstream: Option<&UpstreamExceptions>,
+    step_name: &str,
+    mut dump: Option<&mut DumpCollector>,
 ) -> Result<bool, ExecutorError> {
     let mut passed = true;
     let single = layers.len() == 1;
@@ -863,6 +882,15 @@ fn compare_step(
                 None,
                 &mut report,
                 true,
+                dump.as_deref_mut()
+                    .map(|collector| DumpContext {
+                        collector,
+                        chunk: None,
+                        step: step_name.to_owned(),
+                        mode: mode.label().to_owned(),
+                        layer: layers[position],
+                    })
+                    .as_mut(),
             )?;
         }
         if !single {
@@ -1693,6 +1721,12 @@ impl CaptureComparison {
         }
     }
 
+    /// The gate's max limit for one output (before the one-BF16-ulp allowance).
+    pub(super) fn limit(&self, name: &str) -> Option<f64> {
+        self.envelope(name)
+            .map(|envelope| ENVELOPE_SCALE * envelope.max)
+    }
+
     pub(super) fn record(
         &mut self,
         name: &str,
@@ -1841,6 +1875,7 @@ pub(super) fn compare_request(
     selection_ties: Option<&BTreeMap<i64, BTreeSet<usize>>>,
     comparison: &mut CaptureComparison,
     with_state: bool,
+    dump: Option<&mut DumpContext<'_>>,
 ) -> Result<(), ExecutorError> {
     let array = |name: &str| capture.get(&format!("{layer}{name}"));
     let output_streams = array("output_streams")?.f32()?;
@@ -2042,7 +2077,158 @@ pub(super) fn compare_request(
             }
         }
     }
+    if let Some(dump) = dump {
+        record_dump(
+            dump,
+            capture,
+            layer,
+            request,
+            native,
+            reference,
+            &output_streams,
+            &output_block,
+            &output_injection,
+            &captured_ids,
+            &captured_weights,
+            &captured_logits,
+            &positions,
+            &native_excluded,
+            comparison,
+        );
+    }
     Ok(())
+}
+
+/// `--dump-worst` recording for one compared request: worst elements of the
+/// gated rows plus router evidence for set-mismatch and over-limit tokens.
+#[allow(clippy::too_many_arguments)]
+fn record_dump(
+    dump: &mut DumpContext<'_>,
+    capture: &NpzFile,
+    layer: &str,
+    request: &CaptureRequest,
+    native: &NativeRequestOutput,
+    reference: Option<&RequestOutput>,
+    output_streams: &[f32],
+    output_block: &[f32],
+    output_injection: &[f32],
+    captured_ids: &[i32],
+    captured_weights: &[f32],
+    captured_logits: &[f32],
+    positions: &[i64],
+    native_excluded: &[bool],
+    comparison: &CaptureComparison,
+) {
+    let meta = dump.meta();
+    let widen = |values: &[u16]| values.iter().copied().map(bf16_to_f32).collect::<Vec<_>>();
+    let captured_moe_input = ["mlp_input", "moe_input"]
+        .iter()
+        .find_map(|name| capture.arrays.get(&format!("{layer}{name}")))
+        .and_then(|array| array.f32().ok());
+    let block_limit = comparison.limit("pending_block");
+    for (token, &flat) in request.token_indices.iter().enumerate() {
+        let position = positions.get(flat).copied();
+        let snapshot = &native.snapshots[token];
+        let native_streams = widen(&snapshot.streams_bf16);
+        dump.collector.record_row(
+            (&meta, "streams"),
+            flat,
+            position,
+            &native_streams,
+            reference.map(|output| {
+                &output.streams
+                    [token * HC_STREAMS * HIDDEN_SIZE..(token + 1) * HC_STREAMS * HIDDEN_SIZE]
+            }),
+            &output_streams[flat * HC_STREAMS * HIDDEN_SIZE..(flat + 1) * HC_STREAMS * HIDDEN_SIZE],
+            comparison.limit("streams"),
+        );
+        let native_block = widen(&snapshot.pending_block_bf16);
+        let captured_block = &output_block[flat * HIDDEN_SIZE..(flat + 1) * HIDDEN_SIZE];
+        if !native_excluded[token] {
+            dump.collector.record_row(
+                (&meta, "pending_block"),
+                flat,
+                position,
+                &native_block,
+                reference.map(|output| {
+                    &output.pending_block[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE]
+                }),
+                captured_block,
+                block_limit,
+            );
+        }
+        let native_injection = widen(&snapshot.pending_injection_bf16);
+        dump.collector.record_row(
+            (&meta, "pending_injection"),
+            flat,
+            position,
+            &native_injection,
+            reference.map(|output| {
+                &output.pending_injection[token * HC_STREAMS..(token + 1) * HC_STREAMS]
+            }),
+            &output_injection[flat * HC_STREAMS..(flat + 1) * HC_STREAMS],
+            comparison.limit("pending_injection"),
+        );
+        let native_ids = &native.router_indices[token * 10..(token + 1) * 10];
+        let token_captured_ids = &captured_ids[flat * 10..(flat + 1) * 10];
+        let sets_differ = native_ids.iter().any(|id| !token_captured_ids.contains(id))
+            || token_captured_ids.iter().any(|id| !native_ids.contains(id));
+        // Same failure rule as the gate (ErrorStats::over_limit): over the limit
+        // and beyond the one-BF16-ulp allowance pending_block gets as a
+        // BF16-stored output.
+        let over_limit = !native_excluded[token]
+            && block_limit.is_some_and(|limit| {
+                native_block
+                    .iter()
+                    .zip(captured_block)
+                    .any(|(&native, &captured)| {
+                        !native.is_finite()
+                            || !captured.is_finite()
+                            || (super::dump::bf16_steps(native, captured) > 1.0
+                                && f64::from((native - captured).abs()) > limit)
+                    })
+            });
+        if !sets_differ && !over_limit {
+            continue;
+        }
+        let captured_row = &captured_logits[flat * 512..(flat + 1) * 512];
+        let captured_cutoff = router_cutoff(captured_row, 10);
+        let kind = if !sets_differ {
+            "worst_token"
+        } else if !native_excluded[token] {
+            "mismatch"
+        } else if captured_cutoff.is_some_and(|cutoff| cutoff.kth == cutoff.next) {
+            "tie"
+        } else {
+            "near_tie"
+        };
+        let native_row = (native.router_logits.len() >= (token + 1) * 512)
+            .then(|| native.router_logits[token * 512..(token + 1) * 512].to_vec());
+        dump.collector.record_router(RouterEntry {
+            chunk: meta.chunk,
+            step: meta.step.clone(),
+            mode: meta.mode.clone(),
+            layer: meta.layer,
+            token: flat,
+            position,
+            kind: kind.to_owned(),
+            captured_logits: captured_row.to_vec(),
+            native_cutoff: native_row.as_deref().and_then(|row| router_cutoff(row, 10)),
+            native_logits: native_row,
+            captured_indices: token_captured_ids.to_vec(),
+            captured_weights: captured_weights[flat * 10..(flat + 1) * 10].to_vec(),
+            native_indices: native_ids.to_vec(),
+            native_weights: native.router_weights[token * 10..(token + 1) * 10].to_vec(),
+            captured_cutoff,
+            native_moe_input: (native.moe_input_bf16.len() >= (token + 1) * HIDDEN_SIZE).then(
+                || widen(&native.moe_input_bf16[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE]),
+            ),
+            captured_moe_input: captured_moe_input.as_ref().and_then(|rows| {
+                rows.get(flat * HIDDEN_SIZE..(flat + 1) * HIDDEN_SIZE)
+                    .map(<[f32]>::to_vec)
+            }),
+        });
+    }
 }
 
 #[cfg(test)]
