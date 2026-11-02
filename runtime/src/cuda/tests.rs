@@ -1,5 +1,7 @@
 use super::ffi::mock::{self, Operation};
-use super::{Context, CudaError, Driver, LaunchConfig, Result};
+use super::{
+    CaptureMode, CaptureStatus, Context, CudaError, Driver, GraphUpdateResult, LaunchConfig, Result,
+};
 
 fn context() -> Context {
     mock::reset();
@@ -27,6 +29,109 @@ fn position(operation: Operation) -> usize {
         .iter()
         .position(|candidate| *candidate == operation)
         .unwrap_or_else(|| panic!("missing {operation:?}"))
+}
+
+#[test]
+fn graph_capture_instantiate_launch_and_destroy() {
+    let context = context();
+    let stream = context.stream().unwrap();
+    let module = context.load_module(b"module").unwrap();
+    let function = module.get_function("kernel").unwrap();
+    let buffer = context.allocate::<f32>(16).unwrap();
+    let config = LaunchConfig::new([3, 2, 1], [32, 1, 1], 64);
+    mock::clear_calls();
+
+    assert_eq!(stream.capture_status().unwrap(), CaptureStatus::None);
+    stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
+    assert_eq!(stream.capture_status().unwrap(), CaptureStatus::Active);
+    stream
+        .launch(&function, config, &[buffer.as_arg()])
+        .unwrap();
+    let graph = stream.end_capture().unwrap();
+    assert_eq!(stream.capture_status().unwrap(), CaptureStatus::None);
+
+    assert_eq!(graph.node_count().unwrap(), 1);
+    let nodes = graph.kernel_nodes().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(graph.kernel_node_config(nodes[0]).unwrap(), config);
+
+    let exec = graph.instantiate().unwrap();
+    // The template can drop once instantiated; the exec launches on its own.
+    drop(graph);
+    stream.launch_graph(&exec).unwrap();
+    assert_eq!(mock::graph_launch_count(), 1);
+    drop(exec);
+
+    let calls = mock::calls();
+    for operation in [
+        Operation::StreamBeginCapture,
+        Operation::StreamEndCapture,
+        Operation::GraphGetNodes,
+        Operation::GraphNodeGetType,
+        Operation::GraphKernelNodeGetParams,
+        Operation::GraphInstantiate,
+        Operation::GraphDestroy,
+        Operation::GraphLaunch,
+        Operation::GraphExecDestroy,
+    ] {
+        assert!(
+            calls.contains(&operation),
+            "missing {operation:?} in {calls:?}"
+        );
+    }
+    assert!(
+        position(Operation::StreamBeginCapture) < position(Operation::LaunchKernel)
+            && position(Operation::LaunchKernel) < position(Operation::StreamEndCapture),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn graph_exec_kernel_params_and_update() {
+    let context = context();
+    let stream = context.stream().unwrap();
+    let module = context.load_module(b"module").unwrap();
+    let function = module.get_function("kernel").unwrap();
+    let buffer = context.allocate::<f32>(16).unwrap();
+
+    stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
+    stream
+        .launch(
+            &function,
+            LaunchConfig::one_dimensional(1, 32),
+            &[buffer.as_arg()],
+        )
+        .unwrap();
+    let graph = stream.end_capture().unwrap();
+    let nodes = graph.kernel_nodes().unwrap();
+    let exec = graph.instantiate().unwrap();
+
+    let updated = LaunchConfig::new([7, 1, 1], [64, 1, 1], 128);
+    exec.set_kernel_node_launch(nodes[0], &function, updated, &[buffer.as_arg()])
+        .unwrap();
+    // The mock stores exec params in its captured node list.
+    assert_eq!(
+        mock::captured_launches()[0].grid,
+        [7, 1, 1],
+        "set_kernel_node_launch did not reach the driver"
+    );
+    assert_eq!(exec.update(&graph).unwrap(), GraphUpdateResult::Success);
+    assert!(mock::calls().contains(&Operation::GraphExecKernelNodeSetParams));
+    assert!(mock::calls().contains(&Operation::GraphExecUpdate));
+}
+
+#[test]
+fn graph_capture_errors_propagate() {
+    let context = context();
+    let stream = context.stream().unwrap();
+    mock::fail_once(Operation::StreamBeginCapture);
+    expect_driver_error(
+        stream.begin_capture(CaptureMode::ThreadLocal),
+        "cuStreamBeginCapture",
+    );
+    stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
+    mock::fail_once(Operation::StreamEndCapture);
+    expect_driver_error(stream.end_capture().map(|_| ()), "cuStreamEndCapture");
 }
 
 #[test]

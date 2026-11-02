@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::execution_package::ExecutionPackage;
-use sm80_runtime::executor::capture::run_capture_comparison_with_bench;
+use sm80_runtime::executor::capture::{
+    run_capture_comparison_with_bench, run_capture_graph_parity,
+};
 use sm80_runtime::executor::e1::{
     BenchmarkReport, PhaseTiming, TimingSummary, run_e1_comparison_with_bench,
 };
@@ -26,6 +28,7 @@ struct Arguments {
     device: i32,
     bench: usize,
     timing_json: Option<PathBuf>,
+    compare_eager: bool,
     options: ExecutorOptions,
 }
 
@@ -42,17 +45,26 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut gemm = "triton".to_owned();
     let mut cublaslt = None;
     let mut tune = None;
+    let mut compare_eager = false;
     let mut options = ExecutorOptions::default();
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch (default off; cannot combine with --kernel-timing).\n  --compare-eager (capture mode) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
         if argument == "--kernel-timing" {
             options.kernel_timing = true;
+            continue;
+        }
+        if argument == "--cuda-graph" {
+            options.cuda_graph = true;
+            continue;
+        }
+        if argument == "--compare-eager" {
+            compare_eager = true;
             continue;
         }
         let value = args
@@ -98,6 +110,15 @@ fn arguments() -> Result<Option<Arguments>, String> {
         "cublas" => GemmBackend::Cublas { library: cublaslt },
         _ => return Err("--gemm must be triton or cublas".to_owned()),
     };
+    if options.cuda_graph && options.kernel_timing {
+        return Err(
+            "--cuda-graph cannot combine with --kernel-timing (per-kernel events are not captured)"
+                .to_owned(),
+        );
+    }
+    if compare_eager && capture.is_none() {
+        return Err("--compare-eager needs capture mode (--capture with --step)".to_owned());
+    }
     let mode = match (input, expected, capture, step, tune) {
         (Some(input), Some(expected), None, None, None) => Mode::E1 { input, expected },
         (None, None, Some(directory), Some(step), None) => Mode::Capture { directory, step },
@@ -116,6 +137,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
         device,
         bench,
         timing_json,
+        compare_eager,
         options,
     }))
 }
@@ -159,10 +181,19 @@ fn summary_json(summary: &TimingSummary) -> Value {
     })
 }
 
+fn graph_json(step: &StepTiming) -> Value {
+    json!({
+        "instantiate_ms": step.graph.instantiate_seconds.map(milliseconds),
+        "nodes": step.graph.nodes,
+        "replay": step.graph.replay,
+    })
+}
+
 fn step_json(step: &StepTiming) -> Value {
     json!({
         "host_enqueue_ms": milliseconds(step.host_enqueue_seconds),
         "gpu_ms": milliseconds(step.gpu_seconds),
+        "graph": graph_json(step),
         "output_download_ms": milliseconds(step.output_download_seconds),
         "kernels": step.kernels.iter().map(|kernel| json!({
             "name": kernel.name,
@@ -187,6 +218,8 @@ fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Val
                 (name.to_string(), summary_json(summary))
             }).collect::<serde_json::Map<_, _>>(),
             "gpu_ms": summary_json(&benchmark.gpu),
+            "graph_instantiate_ms": benchmark.graph_instantiate_seconds.map(milliseconds),
+            "graph_replay_steps": benchmark.graph_replay_steps,
             "kernels": benchmark.kernels.iter().map(|kernel| json!({
                 "name": kernel.name,
                 "gpu_ms": summary_json(&kernel.gpu),
@@ -212,6 +245,24 @@ fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
         milliseconds(timing.step.host_enqueue_seconds),
         milliseconds(timing.step.gpu_seconds)
     );
+    if timing.step.graph.nodes.is_some()
+        || timing.step.graph.instantiate_seconds.is_some()
+        || timing.step.graph.replay
+    {
+        eprintln!(
+            "timing step_graph_nodes={} step_graph_replay={} step_graph_instantiate_ms={}",
+            timing
+                .step
+                .graph
+                .nodes
+                .map_or_else(|| "-".to_owned(), |nodes| nodes.to_string()),
+            timing.step.graph.replay,
+            timing.step.graph.instantiate_seconds.map_or_else(
+                || "-".to_owned(),
+                |seconds| format!("{:.3}", milliseconds(seconds))
+            )
+        );
+    }
     for (index, kernel) in timing.step.kernels.iter().enumerate() {
         eprintln!(
             "timing step_kernel_index={index} name={} gpu_ms={:.3}",
@@ -236,6 +287,16 @@ fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
             milliseconds(benchmark.gpu.p10_seconds),
             milliseconds(benchmark.gpu.p90_seconds),
         );
+        if benchmark.graph_instantiate_seconds.is_some() || benchmark.graph_replay_steps > 0 {
+            eprintln!(
+                "timing bench_graph_replay_steps={} bench_graph_instantiate_ms={}",
+                benchmark.graph_replay_steps,
+                benchmark.graph_instantiate_seconds.map_or_else(
+                    || "-".to_owned(),
+                    |seconds| format!("{:.3}", milliseconds(seconds))
+                )
+            );
+        }
         for (name, summary) in &benchmark.host_split {
             eprintln!(
                 "timing bench_host_{name}_median_ms={:.3}",
@@ -307,6 +368,37 @@ fn run() -> Result<(), Box<dyn Error>> {
                 verdict(report.vllm_envelope_passed),
             );
             finish(passed, &report.failures);
+        }
+        Mode::Capture { directory, step } if arguments.compare_eager => {
+            let report = run_capture_graph_parity(
+                &context,
+                arguments.package,
+                arguments.kernels,
+                directory,
+                &step,
+                &arguments.options,
+            )?;
+            let passed = report.first_difference.is_none() && report.replay_steps >= 2;
+            println!(
+                "{{\"status\":\"{}\",\"step\":\"{}\",\"steps_compared\":{},\"replay_steps\":{},\"first_difference\":{}}}",
+                if passed { "passed" } else { "failed" },
+                step,
+                report.steps_compared,
+                report.replay_steps,
+                report
+                    .first_difference
+                    .as_ref()
+                    .map_or_else(|| "null".to_owned(), |found| format!("\"{found}\"")),
+            );
+            let failures: Vec<String> = match (&report.first_difference, report.replay_steps) {
+                (Some(found), _) => vec![format!("graph replay differs from eager at {found}")],
+                (None, replays) if replays < 2 => vec![format!(
+                    "only {replays} replayed steps in {} compared steps; replay unverified",
+                    report.steps_compared
+                )],
+                _ => Vec::new(),
+            };
+            finish(passed, &failures);
         }
         Mode::Capture { directory, step } => {
             let report = run_capture_comparison_with_bench(
