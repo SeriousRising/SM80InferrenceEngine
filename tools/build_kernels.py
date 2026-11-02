@@ -228,7 +228,7 @@ def moe_variants(
         variants.append((
             f"grouped_m16_n32_k{block_k}_w4",
             replace(default, function=grouped, constants=constants,
-                    grid=f"(M * 10 * 2 * {output_width // 32}, 1, 1)"),
+                    grid=f"(M * 10 * {output_width // 32}, 1, 1)"),
         ))
     return variants
 

@@ -96,22 +96,40 @@ def moe_align_block_size_kernel(
     ids = tl.load(topk_ids + offs, mask=in_range, other=-1)
     valid = ~in_range | ((ids >= 0) & (ids < E))
     tl.device_assert(tl.sum(valid.to(tl.int32), axis=0) == BLOCK_PAIRS)
-    cursor = 0
-    block = 0
-    for expert in range(0, E):
-        selected = ids == expert
-        count = tl.sum(selected.to(tl.int32), axis=0)
-        if count > 0:
-            rank = tl.cumsum(selected.to(tl.int32), axis=0) - 1
-            tl.store(sorted_pairs + cursor + rank, offs, mask=selected)
-            padded = ((count + BLOCK_M - 1) // BLOCK_M) * BLOCK_M
-            padding = (offs >= count) & (offs < padded)
-            tl.store(sorted_pairs + cursor + offs, -1, mask=padding)
-            blocks = padded // BLOCK_M
-            tl.store(block_expert_ids + block + offs, expert, mask=offs < blocks)
-            cursor += padded
-            block += blocks
-    tl.store(block_count, block)
+
+    experts = tl.arange(0, E)
+    counts = tl.histogram(ids, E, mask=in_range)
+    blocks = (counts + BLOCK_M - 1) // BLOCK_M
+    block_ends = tl.cumsum(blocks, axis=0)
+    block_starts = block_ends - blocks
+    pair_starts = tl.cumsum(counts, axis=0) - counts
+    total_blocks = tl.sum(blocks, axis=0)
+    total_padded = total_blocks * BLOCK_M
+    for base in range(0, BLOCK_PAIRS * 16, BLOCK_PAIRS):
+        positions = base + offs
+        tl.store(sorted_pairs + positions, -1, mask=positions < total_padded)
+
+    keys = tl.where(in_range, ids * BLOCK_PAIRS + offs, E * BLOCK_PAIRS + offs)
+    keys = tl.sort(keys, dim=0)
+    sorted_experts = keys // BLOCK_PAIRS
+    sorted_experts = tl.minimum(sorted_experts, E - 1)
+    sorted_pair_values = keys % BLOCK_PAIRS
+    expert_pair_starts = tl.gather(pair_starts, sorted_experts, axis=0)
+    expert_block_starts = tl.gather(block_starts, sorted_experts, axis=0)
+    ranks = offs - expert_pair_starts
+    positions = expert_block_starts * BLOCK_M + ranks
+    tl.store(sorted_pairs + positions, sorted_pair_values, mask=in_range)
+
+    block_experts = tl.sum(
+        tl.where(
+            (offs[:, None] >= block_starts[None, :]) & (offs[:, None] < block_ends[None, :]),
+            experts[None, :],
+            0,
+        ),
+        axis=1,
+    )
+    tl.store(block_expert_ids + offs, block_experts, mask=offs < total_blocks)
+    tl.store(block_count, total_blocks)
 
 
 @triton.jit

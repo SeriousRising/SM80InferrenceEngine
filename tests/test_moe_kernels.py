@@ -191,6 +191,39 @@ def run_checks(gpu=False):
             spec.function[grid](*tensors, m, **constants)
         copy_back(tensors, arrays)
 
+    def check_alignment(tokens, routing, label):
+        pair_total = tokens * topk
+        expected_sorted = []
+        expected_blocks = []
+        for expert in range(512):
+            selected = np.flatnonzero(routing == expert)
+            expected_sorted.extend(selected.tolist())
+            expected_sorted.extend([-1] * (-len(selected) % 16))
+            expected_blocks.extend([expert] * ((len(selected) + 15) // 16))
+        actual_sorted = np.full(pair_total * 16, -7, dtype=np.int32)
+        actual_blocks = np.full(pair_total, -7, dtype=np.int32)
+        actual_count = np.zeros(1, dtype=np.int32)
+        arrays = [routing, actual_sorted, actual_blocks, actual_count]
+        tensors = device_arrays(arrays)
+        constants = {"E": 512, "TOPK": topk, "BLOCK_M": 16, "BLOCK_PAIRS": 1024}
+        if gpu:
+            moe.moe_align_block_size_kernel[(1,)](*tensors, tokens, **constants, num_warps=4, num_stages=2)
+        else:
+            moe.moe_align_block_size_kernel[(1,)](*tensors, tokens, **constants)
+        copy_back(tensors, arrays)
+        np.testing.assert_array_equal(actual_count, [len(expected_blocks)], err_msg=label)
+        np.testing.assert_array_equal(actual_sorted[: len(expected_sorted)], expected_sorted, err_msg=label)
+        np.testing.assert_array_equal(actual_blocks[: len(expected_blocks)], expected_blocks, err_msg=label)
+        print(f"PASS alignment/{label}", flush=True)
+
+    check_alignment(1, (np.arange(10) * 57 % 512).astype(np.int32), "m1")
+    check_alignment(5, np.zeros(50, dtype=np.int32), "m5_all_expert0")
+    shared = np.arange(480, dtype=np.int32)
+    check_alignment(48, ((shared * 37 + shared // 10 * 11) % 512).astype(np.int32), "m48_shared")
+    check_alignment(80, np.tile(np.arange(512, dtype=np.int32), 2)[:800], "m80_distinct")
+    check_alignment(80, np.full(800, 511, dtype=np.int32), "m80_all_expert511")
+    check_alignment(80, (np.arange(800, dtype=np.int32) * 149 % 512).astype(np.int32), "m80_all512")
+
     align_constants = {"E": e, "TOPK": topk, "BLOCK_M": 16, "BLOCK_PAIRS": 1024}
     align_args = [ids, sorted_pairs, block_expert_ids, block_count]
     align_tensors = device_arrays(align_args)
@@ -199,7 +232,7 @@ def run_checks(gpu=False):
     else:
         moe.moe_align_block_size_kernel[(1,)](*align_tensors, m, **align_constants)
     copy_back(align_tensors, align_args)
-    assert 2 < block_count[0] < 2 * pairs
+    assert 2 < block_count[0] <= pairs
 
     specs = {spec.name: spec for spec in kernel_specs() if spec.name.startswith("nvfp4_")}
     for name, output_width in (("nvfp4_gate_up", n), ("nvfp4_down", k)):
@@ -216,7 +249,7 @@ def run_checks(gpu=False):
             tiles = output_width // constants["BLOCK_N"]
             if "E" in spec.constants:
                 constants.update(E=e, BLOCK_M=16)
-                grid = (padded_pairs * 2 * tiles,)
+                grid = (padded_pairs * tiles,)
             else:
                 grid = (padded_pairs * tiles,)
             metadata = [sorted_pairs, block_expert_ids, block_count]

@@ -116,7 +116,7 @@ class KernelManifestTest(unittest.TestCase):
                     self.assertEqual(variant["constexprs"]["E"], 512)
                     self.assertEqual(variant["constexprs"]["BLOCK_M"], 16)
                     self.assertEqual(variant["entry_symbol"], f"{name}_grouped_kernel")
-                    self.assertEqual(variant["grid"], f"(M * 10 * 2 * {tiles}, 1, 1)")
+                    self.assertEqual(variant["grid"], f"(M * 10 * {tiles}, 1, 1)")
                 else:
                     self.assertEqual(variant["grid"], f"(M * 10 * {tiles}, 1, 1)")
                 self.assertEqual(variant["cubin"], f"{name}.{variant['name']}.cubin")

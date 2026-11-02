@@ -286,7 +286,7 @@ Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps
 
 ## NVFP4 MoE variants and tuning (prepared, not run)
 
-`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, stable-sorting pairs into 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. It writes `sm80-moe-tuning/v1` with every median and one selected variant per projection/M bucket. `--moe-tuning TABLE.json` applies those choices; no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass.
+`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, and each median is the sum of alignment and projection time for that repetition. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured.
 
 Rebuild both kernel sets in the serving image without network access, then tune and run the gates from `runtime/` on VM131 in an approved window:
 
@@ -317,6 +317,62 @@ for step in decode_00000{0..7}; do
     --moe-tuning ../.local/timing/moe-tuning.json \
     --bench 50 --timing-json "../.local/timing/moe-range0-3-capture-$step.json" || exit
 done
+
+# Per-kernel breakdown, including moe_align_block_size when grouped is selected at M=48.
+cargo run --release --bin layer0-run -- $RANGE \
+  --input ../.local/e1-range0-3-s2-b16-s2.inputs.npz \
+  --expected ../.local/e1-range0-3-s2-b16-s2.npz \
+  --moe-tuning ../.local/timing/moe-tuning.json --kernel-timing \
+  --bench 10 --timing-json ../.local/timing/moe-align-kernel-timing.json || exit
+# Graph replay and graph-vs-eager bit comparison with the same tuned variants.
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --cuda-graph \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --moe-tuning ../.local/timing/moe-tuning.json \
+    --bench 50 --timing-json "../.local/timing/moe-graph-capture-$step.json" || exit
+done
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" --compare-eager \
+    --moe-tuning ../.local/timing/moe-tuning.json || exit
+done
 ```
 
-Pass: `OVERALL PASS` on all three E1 shapes and `capture-range PASS` on every decode step, with exact QSA selections. Compare per-kernel medians and whole-step GPU time with the untuned Unit V runs; retain the table only if correctness passes and the selected variants improve the target M buckets. SM80 variant speed and MMA numerics are unverified until these commands complete.
+Pass: `OVERALL PASS` on all three E1 shapes and `capture-range PASS` on every decode step, with exact QSA selections. Graph runs must also pass every capture, and every `--compare-eager` run must report `passed` with `first_difference: null` and at least two replayed steps. Compare per-kernel medians, including `moe_align_block_size` when grouped is selected, and whole-step GPU time with the untuned Unit V runs; retain the table only if correctness passes and the selected variants improve the target M buckets. SM80 variant speed and MMA numerics are unverified until these commands complete.
+
+## CUDA graphs for the range step (prepared, not run)
+
+`--cuda-graph` (off by default; `ExecutorOptions::cuda_graph`) captures one graph per step bucket and replays it with one `cuGraphLaunch` after the usual input uploads. A bucket is (batch, tokens per request, first..=last layer) plus, when the range has a QSA layer, the two host scalars `launch_qsa` derives from `max_position`: `default_splits` and the `qsa_index_scores` grid (0 below 2,049 positions). Everything else that varies per step — token inputs, metadata, positions, slot and page indices, accepted counts, PLE embeddings — already reaches the kernels through the executor's fixed device buffers, refilled by `stage_inputs` before each launch, so no kernel-node parameter updates are needed (the FFI wraps `cuGraphExecKernelNodeSetParams`/`cuGraphExecUpdate` anyway; checked against the CUDA 13.1 `cuda.h` bundled with Triton under `.local/triton-venv`). Requests with unequal token counts have no bucket and stay eager, as do new buckets once 32 are captured (past 2,048 positions the QSA part of the key changes every few steps, so those graphs would never replay).
+
+The first step of a bucket executes eagerly — warming the cuBLASLt heuristic plans and any other lazy library state capture forbids — then re-enqueues the identical step under `cuStreamBeginCapture` (captured work does not execute, so the step still runs once) and instantiates it. Capture-safe inside `launch_step`: only fixed executor allocations, the fixed 32 MiB cuBLASLt workspace with cached plans, no allocations, synchronizations, downloads or events (per-kernel timing events are suppressed for the capture enqueue, and `--cuda-graph` refuses `--kernel-timing`). Kept outside the graph: `stage_inputs` (host PLE gather/dequant, uploads, the metadata fence), `initialize`, `commit` and output downloads; step start/end events stay at step boundaries. Two timing notes for comparisons: the timed step's start event now records after the staging fence in both paths, so `gpu_ms` is launch work only (expect an apparent drop against pre-graph numbers, which included host staging); and the first step of a bucket additionally pays the capture enqueue plus instantiate inside its `host_enqueue`.
+
+`--bench` reporting: `step_graph_instantiate_ms`/`step_graph_nodes` on the capturing step, `bench_graph_replay_steps` and `bench_graph_instantiate_ms` (summed over bench steps that captured a fresh bucket — QSA `default_splits` changes as bench commits advance positions, so expect a few re-captures per 50-step run at small positions). Timing JSON carries the same fields per step (`graph.instantiate_ms`, `graph.nodes`, `graph.replay`). Correctness without a window: mock tests assert the captured launch/copy lists equal the eager ones, replay is exactly one graph launch after identical uploads, and capture adds no cuBLASLt heuristic calls; `--compare-eager` (capture mode) is the on-GPU bit-exactness check below.
+
+In an approved window, after the Unit T sync and kernel rebuild steps, from `runtime/` on VM131:
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+# E1 shapes, eager then graph.
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/graph-eager-range0-3-$shape.json || exit
+  cargo run --release --bin layer0-run -- $RANGE --cuda-graph \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/graph-range0-3-$shape.json || exit
+done
+# Capture steps, graph vs the vLLM envelope.
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --cuda-graph \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 50 --timing-json "../.local/timing/graph-range0-3-capture-$step.json" || exit
+done
+# Graph replay bit-for-bit against eager (lockstepped twin executors, >=2 replayed steps).
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" --compare-eager || exit
+done
+```
+
+Pass: `OVERALL PASS` on all three shapes with and without `--cuda-graph`; `capture-range PASS` on all 8 steps with `--cuda-graph`; every `--compare-eager` run `passed` with `first_difference: null` and `replay_steps >= 2`. Timing: compare `host_enqueue_median_ms` eager vs graph per shape (graph should collapse the launch part toward the staging floor; the first-step instantiate appears once) and check `gpu_median_ms` does not regress. Failure triage: `cuStreamBeginCapture`/`cuStreamEndCapture`/`cuGraphInstantiateWithFlags` errors point at a non-capturable call inside `launch_step` (candidates: a fresh cuBLASLt plan during capture if a GEMM shape bypassed the warmup, or a library-internal allocation); a `first_difference` at a QSA field with clean GDN fields points at a bucket that replayed across a position-derived shape change (the QSA sub-bucket in `GraphKey`).
