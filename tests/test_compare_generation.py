@@ -66,11 +66,12 @@ class CompareGenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least"):
             compare_generation.compare(self.native(), self.response(), 4, set())
 
-    def with_margins(self, ids, gaps):
+    def with_margins(self, ids, gaps, top2_ids=None):
         report = self.native(ids)
+        top2_ids = top2_ids or [0] * len(ids)
         report["margins"] = [
-            {"id": token, "top1": 2.0, "top2": 1.0, "gap_steps": gap}
-            for token, gap in zip(ids, gaps)
+            {"id": token, "top1": 2.0, "top2": 1.0, "top2_id": top2, "gap_steps": gap}
+            for token, gap, top2 in zip(ids, gaps, top2_ids)
         ]
         return report
 
@@ -80,28 +81,37 @@ class CompareGenerationTests(unittest.TestCase):
         self.assertTrue(report["exact_match"])
 
     def test_native_divergence_accepted_only_as_proven_near_tie(self):
-        # Token 73-style flip: both sides within 2 BF16 steps passes...
-        first = self.with_margins((1, 198, 3), (40, 1, 9))
-        second = self.with_margins((1, 318, 3), (40, 2, 9))
+        # Token 73-style flip: swapped pair, both gaps within 2 BF16 steps.
+        first = self.with_margins((1, 198, 3), (40, 1, 9), (0, 318, 0))
+        second = self.with_margins((1, 318, 3), (40, 2, 9), (0, 198, 0))
         report = compare_generation.compare_native(first, second, None)
-        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["status"], "PASS_NEAR_TIE")
         self.assertTrue(report["near_tie_accepted"])
         self.assertEqual(report["first_divergence"]["index"], 1)
-        # ...either side wider than 2 steps fails.
-        first = self.with_margins((1, 198, 3), (40, 3, 9))
+        self.assertEqual(report["matched_prefix_length"], 1)
+        # Either side wider than 2 steps fails (a NaN row reports u32::MAX).
+        first = self.with_margins((1, 198, 3), (40, 3, 9), (0, 318, 0))
         report = compare_generation.compare_native(first, second, None)
         self.assertEqual(report["status"], "FAIL")
-        second = self.with_margins((1, 318, 3), (40, 57, 9))
-        first = self.with_margins((1, 198, 3), (40, 1, 9))
-        report = compare_generation.compare_native(first, second, None)
+        second_nan = self.with_margins((1, 318, 3), (40, 4294967295, 9), (0, 198, 0))
+        first = self.with_margins((1, 198, 3), (40, 1, 9), (0, 318, 0))
+        report = compare_generation.compare_native(first, second_nan, None)
+        self.assertEqual(report["status"], "FAIL")
+        # Tiny gaps but not the same swapped pair: not a rounding flip.
+        wrong_pair = self.with_margins((1, 318, 3), (40, 1, 9), (0, 999, 0))
+        report = compare_generation.compare_native(first, wrong_pair, None)
         self.assertEqual(report["status"], "FAIL")
         # Missing or misaligned margins cannot prove a near-tie.
         with self.assertRaisesRegex(ValueError, "--record-margins"):
             compare_generation.compare_native(self.native((1, 2)), second, None)
-        bad = self.with_margins((1, 198, 3), (40, 1, 9))
+        bad = self.with_margins((1, 198, 3), (40, 1, 9), (0, 318, 0))
         bad["margins"][1]["id"] = 999
         with self.assertRaisesRegex(ValueError, "does not match"):
             compare_generation.compare_native(bad, second, None)
+        legacy = self.with_margins((1, 198, 3), (40, 1, 9), (0, 318, 0))
+        del legacy["margins"][1]["top2_id"]
+        with self.assertRaisesRegex(ValueError, "top2_id"):
+            compare_generation.compare_native(legacy, second, None)
 
     def test_native_prompt_and_length_divergences_fail(self):
         other = self.native()

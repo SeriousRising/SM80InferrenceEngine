@@ -161,14 +161,16 @@ runs. So the guarantee is: greedy MTP output equals greedy non-MTP
 output token for token, except possibly at a position where the
 target's top-2 gap is a near-tie. That exception is measured, not
 assumed: `sm80-generate --record-margins` records every emitted token's
-top-2 values and their gap in representable BF16 steps, and
+top-2 values, runner-up id, and gap in representable BF16 steps, and
 `tools/compare_generation.py` in native-vs-native mode accepts a first
-divergence only when **both** runs show `gap_steps <= 2` there
-(`NEAR_TIE_STEPS`). A wider gap at a divergence is a bug. (First GPU
-evidence, 0d8dcaa: capture prompt exact, 4/4 acceptance; the 256-token
-steam-turbine prompt diverges first at token 73, 198 vs 318 — the
-margins A/B in docs/execution.md exists to prove that position is a
-near-tie in both runs.)
+divergence only as `PASS_NEAR_TIE` (with `matched_prefix_length`) when
+**both** runs show `gap_steps <= 2` there (`NEAR_TIE_STEPS`) **and** the
+runs swapped the same pair (each runner-up is the other's token). A
+wider gap, a different pair, or a NaN row (reported as
+`gap_steps = u32::MAX`, never a near-tie) at a divergence is a bug.
+(GPU evidence: capture prompt exact; the 256-token steam-turbine prompt
+diverges first at token 73 with top1 21.25 vs top2 21.125 — one BF16
+step — accepted as a genuine near-tie.)
 
 ## Native design
 

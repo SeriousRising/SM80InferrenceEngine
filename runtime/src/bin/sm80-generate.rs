@@ -351,6 +351,7 @@ fn margin_json(id: i32, margin: &sm80_runtime::executor::TokenMargin) -> Value {
         "id": id,
         "top1": widen(margin.top1_bf16),
         "top2": widen(margin.top2_bf16),
+        "top2_id": margin.top2_id,
         "gap_steps": margin.gap_steps,
     })
 }

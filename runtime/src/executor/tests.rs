@@ -4732,6 +4732,80 @@ fn mtp_head_requires_the_layer_48_package() {
     ));
 }
 
+/// The device-glue staging layout, byte-exact: normed hidden rows land in
+/// the inputs staging (uploaded to scratch.normed for fc_hidden), normed
+/// embed rows in pending_block staging (attn_input for fc_embedding),
+/// has_pending set, injection zero. The GEMMs themselves are the existing
+/// executor `gemm()` path; what this pins is the glue's row layout.
+#[test]
+fn mtp_glue_stages_normed_rows_byte_exact() {
+    use super::mtp::MtpGlue;
+
+    let ctx = context();
+    let (glue_dir, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx, &directory);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let glue = MtpGlue::from_host(host).unwrap();
+
+    // Distinct value per (row, stream) so any transposition shows.
+    let bf16 = |value: f32| e1::f32_to_bf16(value);
+    let mut multi = vec![0u16; 2 * HC_WIDTH];
+    for row in 0..2 {
+        for stream in 0..HC_STREAMS {
+            let value = bf16((row * HC_STREAMS + stream + 1) as f32);
+            multi[(row * HC_STREAMS + stream) * HIDDEN_SIZE
+                ..(row * HC_STREAMS + stream + 1) * HIDDEN_SIZE]
+                .fill(value);
+        }
+    }
+    let prepared = glue.prepare(&[1, 2], &multi).unwrap();
+    assert!(prepared.normed_hidden_bf16.iter().any(|bits| *bits != 0));
+
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let decode = DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: Vec::new(),
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: Some(prepared.clone()),
+    };
+    executor.step_generation_timed(&[decode]).unwrap();
+    assert_eq!(
+        &executor.staging.inputs.as_slice().unwrap()[..2 * HC_WIDTH],
+        &prepared.normed_hidden_bf16[..]
+    );
+    assert_eq!(
+        &executor.staging.pending_block.as_slice().unwrap()[..2 * HIDDEN_SIZE],
+        &prepared.normed_embed_bf16[..]
+    );
+    assert_eq!(
+        &executor.staging.has_pending.as_slice().unwrap()[..2],
+        [1, 1]
+    );
+    assert!(
+        executor
+            .staging
+            .pending_injection
+            .as_slice()
+            .unwrap()
+            .iter()
+            .all(|bits| *bits == 0)
+    );
+    executor.commit(request, 1).unwrap();
+}
+
 #[test]
 fn mtp_drafter_steps_rewind_and_commit_counts_on_the_mock() {
     use super::mtp::MtpDrafter;
@@ -5053,9 +5127,12 @@ fn top2_margin_counts_bf16_steps_across_signs_ties_and_nan() {
     let margin = top2_margin(&[0xBF80, 0x3F80]);
     assert_eq!(margin.top1_bf16, 0x3F80);
     assert!(margin.gap_steps > 16000);
-    // NaN wins like the argmax kernel, gap reported 0.
+    // Runner-up id follows the second value's index.
+    let margin = top2_margin(&[0x3F80, 0x4000, 0x3FFF]);
+    assert_eq!(margin.top2_id, 2);
+    // A NaN row is never a near-tie: gap saturates so thresholds reject it.
     let margin = top2_margin(&[0x4000, 0x7FC1]);
-    assert_eq!((margin.top1_bf16, margin.gap_steps), (0x7FC1, 0));
+    assert_eq!((margin.top1_bf16, margin.gap_steps), (0x7FC1, u32::MAX));
 }
 
 #[test]

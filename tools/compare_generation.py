@@ -3,9 +3,11 @@
 
 When the second file is another sm80-generate report (`generated_ids`
 key), compare native-vs-native instead (the MTP vs plain-greedy A/B): a
-divergence is accepted only as a proven near-tie — both runs must record
-`--record-margins` top-2 gaps of at most NEAR_TIE_STEPS BF16 steps at the
-first differing position (docs/mtp.md). Anything wider is a bug.
+divergence is accepted only as a proven near-tie — at the first differing
+position both `--record-margins` gaps must be at most NEAR_TIE_STEPS BF16
+steps AND the runs must have swapped the same pair (each runner-up is the
+other's token). Accepted runs report PASS_NEAR_TIE with
+matched_prefix_length, never a plain PASS (docs/mtp.md).
 """
 
 NEAR_TIE_STEPS = 2
@@ -117,6 +119,11 @@ def _margin_at(report, index, side):
     gap = margin.get("gap_steps")
     if type(gap) is not int or gap < 0:
         raise ValueError(f"{side} margin at {index} has no valid gap_steps")
+    if type(margin.get("top2_id")) is not int or margin["top2_id"] < 0:
+        raise ValueError(
+            f"{side} margin at {index} has no top2_id; rerun with the current "
+            "sm80-generate (--record-margins records the runner-up id)"
+        )
     return margin
 
 
@@ -152,6 +159,7 @@ def compare_native(first, second, limit):
             "status": "PASS",
             "exact_match": True,
             "compared_tokens": limit,
+            "matched_prefix_length": limit,
             "first_divergence": None,
             "near_tie_accepted": False,
         }
@@ -161,6 +169,9 @@ def compare_native(first, second, limit):
         "second_id": second_ids[first_diff] if first_diff < len(second_ids) else None,
     }
     # A length-only divergence has no margin pair to judge: never accepted.
+    # Otherwise acceptance needs the same swapped pair on both sides: each
+    # run's runner-up is the other run's emitted token, both gaps tiny.
+    # (A NaN row reports gap_steps u32::MAX, so it always fails here.)
     accepted = False
     if first_diff < len(first_ids) and first_diff < len(second_ids):
         first_margin = _margin_at(first, first_diff, "first")
@@ -170,13 +181,16 @@ def compare_native(first, second, limit):
         accepted = (
             first_margin["gap_steps"] <= NEAR_TIE_STEPS
             and second_margin["gap_steps"] <= NEAR_TIE_STEPS
+            and first_margin["top2_id"] == second_ids[first_diff]
+            and second_margin["top2_id"] == first_ids[first_diff]
         )
     return {
         "format": "sm80-generation-comparison/v1",
         "mode": "native-vs-native",
-        "status": "PASS" if accepted else "FAIL",
+        "status": "PASS_NEAR_TIE" if accepted else "FAIL",
         "exact_match": False,
         "compared_tokens": limit,
+        "matched_prefix_length": first_diff,
         "near_tie_steps": NEAR_TIE_STEPS,
         "first_divergence": divergence,
         "near_tie_accepted": accepted,
@@ -216,7 +230,7 @@ def main():
     if args.output:
         args.output.write_text(encoded)
     print(encoded, end="")
-    raise SystemExit(0 if report["status"] == "PASS" else 1)
+    raise SystemExit(0 if report["status"] in ("PASS", "PASS_NEAR_TIE") else 1)
 
 
 if __name__ == "__main__":

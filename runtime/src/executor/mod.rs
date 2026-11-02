@@ -162,13 +162,17 @@ pub struct ExecutorOptions {
 }
 
 /// One head row's top-2 margin: the largest and second-largest logits
-/// (distinct indices) as raw BF16 bits, and their gap counted in
-/// representable BF16 steps between the two values. Near-ties at small
-/// gaps are where batch-shape-dependent numerics may flip an argmax.
+/// (distinct indices) as raw BF16 bits, the second's token id, and their
+/// gap counted in representable BF16 steps. Near-ties at small gaps are
+/// where batch-shape-dependent numerics may flip an argmax. A NaN in the
+/// row is never a near-tie: `gap_steps` is `u32::MAX` so every
+/// gap-threshold check rejects it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenMargin {
     pub top1_bf16: u16,
     pub top2_bf16: u16,
+    /// Vocabulary index of the runner-up logit.
+    pub top2_id: u32,
     pub gap_steps: u32,
 }
 
@@ -182,30 +186,33 @@ fn bf16_ordered_key(bits: u16) -> u32 {
 }
 
 /// Top-2 margin of one logits row, host-side over the downloaded BF16
-/// values. A NaN anywhere mirrors the argmax kernel (first NaN wins):
-/// top1 is that NaN and the gap is 0.
+/// values. A NaN anywhere mirrors the argmax kernel's winner (first NaN)
+/// for top1, but reports `gap_steps = u32::MAX`: a NaN row is a defect,
+/// never a near-tie the comparer may accept.
 pub fn top2_margin(logits_bf16: &[u16]) -> TokenMargin {
-    let mut best = (f32::NEG_INFINITY, 0u16);
-    let mut second = (f32::NEG_INFINITY, 0u16);
-    for &bits in logits_bf16 {
+    let mut best = (f32::NEG_INFINITY, 0u16, 0u32);
+    let mut second = (f32::NEG_INFINITY, 0u16, 0u32);
+    for (index, &bits) in logits_bf16.iter().enumerate() {
         let value = e1::bf16_to_f32(bits);
         if value.is_nan() {
             return TokenMargin {
                 top1_bf16: bits,
                 top2_bf16: best.1,
-                gap_steps: 0,
+                top2_id: best.2,
+                gap_steps: u32::MAX,
             };
         }
         if value > best.0 {
             second = best;
-            best = (value, bits);
+            best = (value, bits, index as u32);
         } else if value > second.0 {
-            second = (value, bits);
+            second = (value, bits, index as u32);
         }
     }
     TokenMargin {
         top1_bf16: best.1,
         top2_bf16: second.1,
+        top2_id: second.2,
         gap_steps: bf16_ordered_key(best.1).saturating_sub(bf16_ordered_key(second.1)),
     }
 }
