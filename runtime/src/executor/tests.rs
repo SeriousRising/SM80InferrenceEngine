@@ -3784,14 +3784,41 @@ fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requ
 
 #[test]
 fn replay_with_dump_worst_writes_the_dump_and_downloads_diagnostics() {
+    // Layer 0's captured router picks experts 1..=10 with a cutoff gap far
+    // beyond one BF16 step; the mock's native ids read back all-zero, so every
+    // layer-0 token is a real router mismatch with downloaded diagnostics.
+    let step_arrays = |positions: &[i64]| {
+        let tokens = positions.len();
+        let mut arrays = light_step_arrays(positions);
+        for (name, array) in &mut arrays {
+            if name == "router_indices" {
+                *array = values_i32(
+                    &[tokens, 10],
+                    &(0..tokens).flat_map(|_| 1..=10).collect::<Vec<_>>(),
+                );
+            }
+            if name == "router_logits" {
+                let mut row = vec![0_f32; 512];
+                row[1..=10].fill(4.0);
+                *array = test_npy(
+                    "<f4",
+                    &[tokens, 512],
+                    (0..tokens)
+                        .flat_map(|_| row.iter().flat_map(|value| value.to_le_bytes()))
+                        .collect(),
+                );
+            }
+        }
+        arrays
+    };
     let capture = Directory::new();
     write_npz(
         &capture.0.join("prefill_000000.npz"),
-        light_step_arrays(&(0..5).collect::<Vec<_>>()),
+        step_arrays(&(0..5).collect::<Vec<_>>()),
     );
     write_npz(
         &capture.0.join("decode_000000.npz"),
-        light_step_arrays(&(5..10).collect::<Vec<_>>()),
+        step_arrays(&(5..10).collect::<Vec<_>>()),
     );
     let dump_directory = Directory::new();
     let ctx = context();
@@ -3831,6 +3858,31 @@ fn replay_with_dump_worst_writes_the_dump_and_downloads_diagnostics() {
             .iter()
             .any(|entry| entry["mode"] == "isolated" && entry["output"] == "pending_block")
     );
+    let router = document["router"].as_array().unwrap();
+    let mismatch = router
+        .iter()
+        .find(|record| record["layer"] == 0 && record["kind"] == "mismatch")
+        .expect("a layer-0 router mismatch record");
+    assert_eq!(
+        mismatch["captured_indices"],
+        serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    );
+    assert!(
+        mismatch["native_indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|id| id == 0)
+    );
+    // The diagnostics histories were downloaded: full native rows are present.
+    assert_eq!(mismatch["native_logits"].as_array().unwrap().len(), 512);
+    assert_eq!(mismatch["captured_logits"].as_array().unwrap().len(), 512);
+    assert_eq!(
+        mismatch["native_moe_input"].as_array().unwrap().len(),
+        HIDDEN_SIZE
+    );
+    assert_eq!(mismatch["captured_cutoff"]["kth"], 4.0);
+    assert!(mismatch["native_cutoff"].is_object());
 }
 
 #[test]

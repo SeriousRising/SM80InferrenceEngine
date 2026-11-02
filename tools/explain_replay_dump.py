@@ -26,13 +26,24 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from reference_layer0 import bf16_ulp  # noqa: E402
+from reference_layer0 import bf16_round, bf16_ulp  # noqa: E402
 
 DUMP_FORMAT = "sm80-worst-dump/v1"
-# Native-vs-captured logit errors beyond this many BF16 steps (or on many
-# experts at once) cannot be top-k rounding noise.
-ROW_WIDE_STEPS = 4.0
+# Logit distances are counted in representable BF16 steps (the number of BF16
+# values between the two logits), not min-ulp units: with the min-ulp
+# yardstick a single representable step across a power of two counts as 2,
+# which over a 512-logit row misattributes rounding flips. A row is row-wide
+# when any logit is off by more than ROW_WIDE_STEPS or more than
+# ROW_WIDE_EXPERTS logits are off by more than one step.
+ROW_WIDE_STEPS = 4
 ROW_WIDE_EXPERTS = 32
+# Recomputing the router GEMM from the same BF16 MoE input and weight can
+# only differ by accumulation order, so a faithful native GEMM reproduces
+# within one representable step on essentially every logit. The GEMM is
+# blamed only when more than GEMM_OFF_EXPERTS logits are off by more than
+# one step, or any logit is off by more than GEMM_OFF_STEPS.
+GEMM_OFF_EXPERTS = 16
+GEMM_OFF_STEPS = 2
 
 
 def as_floats(values) -> np.ndarray:
@@ -43,9 +54,18 @@ def as_floats(values) -> np.ndarray:
     )
 
 
-def steps_between(native: np.ndarray, captured: np.ndarray) -> np.ndarray:
-    ulp = np.minimum(bf16_ulp(native), bf16_ulp(captured))
-    return np.abs(native - captured) / np.where(ulp > 0, ulp, np.inf)
+def _bf16_ordinal(values: np.ndarray) -> np.ndarray:
+    """Monotonic integer key per BF16 value: key distance = representable steps."""
+    bits = (bf16_round(np.asarray(values, dtype=np.float32)).view(np.uint32) >> 16).astype(np.int64)
+    return np.where(bits & 0x8000, -(bits & 0x7FFF), bits)
+
+
+def repr_steps_between(native: np.ndarray, captured: np.ndarray) -> np.ndarray:
+    """Representable BF16 steps between two rows (inf where either is non-finite)."""
+    native = np.asarray(native, dtype=np.float64)
+    captured = np.asarray(captured, dtype=np.float64)
+    distance = np.abs(_bf16_ordinal(native) - _bf16_ordinal(captured)).astype(np.float64)
+    return np.where(np.isfinite(native) & np.isfinite(captured), distance, np.inf)
 
 
 def cutoff(logits: np.ndarray, top_k: int = 10) -> dict | None:
@@ -60,9 +80,9 @@ def cutoff(logits: np.ndarray, top_k: int = 10) -> dict | None:
 def classify_row(steps: np.ndarray) -> str:
     if steps.size == 0 or not np.isfinite(steps).any():
         return "unknown (no finite native logits)"
-    if float(np.max(steps)) > ROW_WIDE_STEPS or int(np.sum(steps > 1.0)) > ROW_WIDE_EXPERTS:
+    if float(np.max(steps)) > ROW_WIDE_STEPS or int(np.sum(steps > 1)) > ROW_WIDE_EXPERTS:
         return "row-wide: native logits differ from vLLM's well beyond the cutoff (MoE input or router GEMM)"
-    return "cutoff-scale: native logits within a few BF16 steps of vLLM's (rounding at the top-10 boundary)"
+    return "cutoff-scale: native logits within a few representable BF16 steps of vLLM's (rounding at the top-10 boundary)"
 
 
 def load_dump(path: Path) -> dict:
@@ -75,10 +95,15 @@ def load_dump(path: Path) -> dict:
 
 
 def _layer_reference(checkpoint: Path, layer: int, cache: dict):
+    """(reference, error): a layer the reference cannot build (e.g. a
+    full-attention layer with PLE) degrades that record, not the report."""
     if layer not in cache:
         from reference_layer0 import DecoderLayer
 
-        cache[layer] = DecoderLayer.from_checkpoint(checkpoint, layer).layer
+        try:
+            cache[layer] = (DecoderLayer.from_checkpoint(checkpoint, layer).layer, None)
+        except (ValueError, KeyError, OSError) as error:
+            cache[layer] = (None, f"{type(error).__name__}: {error}")
     return cache[layer]
 
 
@@ -114,11 +139,11 @@ def analyze_router(record: dict, checkpoint: Path | None, cache: dict) -> dict:
     if native is None:
         result["verdict"] = "unknown: the dump has no native router logits (run with --dump-worst on this build)"
         return result
-    steps = steps_between(native, captured)
+    steps = repr_steps_between(native, captured)
     differing = sorted(native_set ^ captured_set)
-    result["logit_error_bf16_steps"] = {
+    result["logit_error_repr_steps"] = {
         "max": float(np.max(steps)), "median": float(np.median(steps)),
-        "experts_over_1_step": int(np.sum(steps > 1.0)),
+        "experts_over_1_step": int(np.sum(steps > 1)),
         "at_differing_experts": {int(e): float(steps[e]) for e in differing if 0 <= e < len(steps)},
     }
     result["verdict"] = classify_row(steps)
@@ -128,23 +153,28 @@ def analyze_router(record: dict, checkpoint: Path | None, cache: dict) -> dict:
     if record.get("native_moe_input") is None:
         result["upstream"] = "not separated: the dump has no native MoE input row for this token"
         return result
-    from reference_layer0 import _linear, bf16_round
+    from reference_layer0 import _linear
 
-    reference = _layer_reference(checkpoint, int(record["layer"]), cache)
+    reference, error = _layer_reference(checkpoint, int(record["layer"]), cache)
+    if reference is None:
+        result["upstream"] = f"not separated: reference unavailable for layer {record['layer']} ({error})"
+        return result
     x = as_floats(record["native_moe_input"]).astype(np.float32)
     recomputed = bf16_round(_linear(x, reference.tensors["router"])).astype(np.float64)
-    gemm_steps = steps_between(recomputed, native)
-    input_steps = steps_between(recomputed, captured)
-    result["gemm_recompute_bf16_steps"] = {
+    gemm_steps = repr_steps_between(recomputed, native)
+    input_steps = repr_steps_between(recomputed, captured)
+    result["gemm_recompute_repr_steps"] = {
         "vs_native_max": float(np.max(gemm_steps)),
+        "vs_native_over_1_step": int(np.sum(gemm_steps > 1)),
         "vs_captured_max": float(np.max(input_steps)),
+        "vs_captured_over_1_step": int(np.sum(input_steps > 1)),
     }
-    if float(np.max(gemm_steps)) > 1.0:
+    if float(np.max(gemm_steps)) > GEMM_OFF_STEPS or int(np.sum(gemm_steps > 1)) > GEMM_OFF_EXPERTS:
         result["upstream"] = "router GEMM: recomputing gate.weight @ native MoE input does not reproduce the native logits"
-    elif float(np.max(input_steps)) > ROW_WIDE_STEPS:
+    elif float(np.max(input_steps)) > ROW_WIDE_STEPS or int(np.sum(input_steps > 1)) > ROW_WIDE_EXPERTS:
         result["upstream"] = "upstream of the router GEMM: the native MoE input (hc combine/mix output) already diverges from vLLM's"
     else:
-        result["upstream"] = "neither: native MoE input and GEMM both track vLLM within a few BF16 steps; the set difference is cutoff rounding"
+        result["upstream"] = "neither: native MoE input and GEMM both track vLLM within a few representable steps; the set difference is cutoff rounding"
     return result
 
 
@@ -171,7 +201,11 @@ def analyze_moe_outliers(document: dict, checkpoint: Path | None, cache: dict) -
             item["only_native"] = sorted(set(record["native_indices"]) - set(record["captured_indices"]))
             item["only_captured"] = sorted(set(record["captured_indices"]) - set(record["native_indices"]))
         if checkpoint is not None and record is not None and record.get("native_moe_input") is not None:
-            reference = _layer_reference(checkpoint, int(entry["layer"]), cache)
+            reference, error = _layer_reference(checkpoint, int(entry["layer"]), cache)
+            if reference is None:
+                item["expert_split"] = f"unavailable: reference for layer {entry['layer']} ({error})"
+                outliers.append(item)
+                continue
             x = as_floats(record["native_moe_input"]).astype(np.float32)
             native_parts = _expert_contributions(
                 reference, x, record["native_indices"], as_floats(record["native_weights"]))
@@ -249,13 +283,13 @@ def main(argv=None) -> int:
             f"kind={record['kind']} only_native={record['only_native']} only_captured={record['only_captured']}"
         )
         print(f"  captured cutoff={record['captured_cutoff']} native cutoff={record['native_cutoff']}")
-        if "logit_error_bf16_steps" in record:
-            print(f"  logit error (BF16 steps)={record['logit_error_bf16_steps']}")
+        if "logit_error_repr_steps" in record:
+            print(f"  logit error (representable BF16 steps)={record['logit_error_repr_steps']}")
         print(f"  verdict: {record['verdict']}")
         if "upstream" in record:
             print(f"  upstream: {record['upstream']}")
-        if "gemm_recompute_bf16_steps" in record:
-            print(f"  gemm recompute={record['gemm_recompute_bf16_steps']}")
+        if "gemm_recompute_repr_steps" in record:
+            print(f"  gemm recompute={record['gemm_recompute_repr_steps']}")
     for item in report["moe_outliers"]:
         print(
             f"moe outlier {item['mode']} layer {item['layer']} token={item['token']} "

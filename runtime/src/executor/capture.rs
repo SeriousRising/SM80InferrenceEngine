@@ -2173,13 +2173,21 @@ fn record_dump(
         let token_captured_ids = &captured_ids[flat * 10..(flat + 1) * 10];
         let sets_differ = native_ids.iter().any(|id| !token_captured_ids.contains(id))
             || token_captured_ids.iter().any(|id| !native_ids.contains(id));
-        let block_max = native_block
-            .iter()
-            .zip(captured_block)
-            .map(|(native, captured)| f64::from((native - captured).abs()))
-            .fold(0.0_f64, f64::max);
-        let over_limit =
-            !native_excluded[token] && block_limit.is_some_and(|limit| block_max > limit);
+        // Same failure rule as the gate (ErrorStats::over_limit): over the limit
+        // and beyond the one-BF16-ulp allowance pending_block gets as a
+        // BF16-stored output.
+        let over_limit = !native_excluded[token]
+            && block_limit.is_some_and(|limit| {
+                native_block
+                    .iter()
+                    .zip(captured_block)
+                    .any(|(&native, &captured)| {
+                        !native.is_finite()
+                            || !captured.is_finite()
+                            || (super::dump::bf16_steps(native, captured) > 1.0
+                                && f64::from((native - captured).abs()) > limit)
+                    })
+            });
         if !sets_differ && !over_limit {
             continue;
         }

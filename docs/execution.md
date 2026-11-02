@@ -567,7 +567,7 @@ SM80_QKVZ_BF16=1 cargo run --release --manifest-path runtime/Cargo.toml --bin la
   --dump-worst .local/dumps/rank1
 ```
 
-Each run still prints the usual gates and `OVERALL FAIL` (the outliers are open, not waived), plus `dump-worst .local/dumps/<rank>/worst.json entries=N router=M`. Copy the dumps back and explain them on the desktop (no GPU):
+Each run still prints the usual gates and `OVERALL FAIL` (the outliers are open, not waived), plus `dump-worst .local/dumps/<rank>/worst.json entries=N router=M`. Timings from a `--dump-worst` run include the extra per-layer history copies and router-logit/MoE-input downloads, so never use one for benchmarks. Copy the dumps back and explain them on the desktop (no GPU):
 
 ```sh
 rsync -a vm131:SM80InferrenceEngine/.local/dumps/ .local/dumps/

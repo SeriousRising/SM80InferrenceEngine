@@ -22,8 +22,10 @@ use super::compare::bf16_ulp;
 
 pub const DUMP_FORMAT: &str = "sm80-worst-dump/v1";
 pub const DEFAULT_TOP: usize = 16;
-/// Router records kept per (mode, layer), so a pathological run stays bounded.
-const MAX_ROUTER_PER_LAYER: usize = 64;
+/// `worst_token` router records kept per (mode, layer), so a pathological run
+/// stays bounded. Set-mismatch records (mismatch/tie/near_tie) are the dump's
+/// primary evidence and are never capped.
+const MAX_WORST_TOKEN_PER_LAYER: usize = 64;
 
 /// Absolute error in BF16 steps: `|native - captured|` over the smaller ulp,
 /// the same yardstick the gates' one-ulp allowance uses.
@@ -177,12 +179,24 @@ impl DumpCollector {
         limit: Option<f64>,
     ) {
         let (meta, output) = context;
+        // Built once per row: elements that cannot enter the top-N are rejected
+        // against the smallest kept error before any entry is allocated (a
+        // replay records ~1e8 elements here).
+        let key = (meta.mode.clone(), meta.layer, output.to_owned());
         for (index, (&native, &captured)) in native.iter().zip(captured).enumerate() {
             let abs_error = if native.is_finite() && captured.is_finite() {
                 f64::from((native - captured).abs())
             } else {
                 f64::INFINITY
             };
+            if self.entries.get(&key).is_some_and(|kept| {
+                kept.len() >= self.top
+                    && kept
+                        .last()
+                        .is_some_and(|smallest| abs_error <= smallest.abs_error)
+            }) {
+                continue;
+            }
             self.record(WorstEntry {
                 chunk: meta.chunk,
                 step: meta.step.clone(),
@@ -210,11 +224,20 @@ impl DumpCollector {
             entry.layer,
             entry.token,
         );
-        let layer_count = self
-            .router
-            .keys()
-            .filter(|key| key.2 == entry.mode && key.3 == entry.layer)
-            .count();
+        // Only worst_token records (sets agree; kept for an over-limit output)
+        // are capped, so they cannot crowd out a later mismatch/tie record
+        // for the same (mode, layer).
+        let worst_token_capped = entry.kind == "worst_token"
+            && self
+                .router
+                .values()
+                .filter(|kept| {
+                    kept.kind == "worst_token"
+                        && kept.mode == entry.mode
+                        && kept.layer == entry.layer
+                })
+                .count()
+                >= MAX_WORST_TOKEN_PER_LAYER;
         match self.router.entry(key) {
             std::collections::btree_map::Entry::Occupied(mut occupied) => {
                 let kept = occupied.get_mut();
@@ -233,7 +256,7 @@ impl DumpCollector {
                 }
             }
             std::collections::btree_map::Entry::Vacant(vacant) => {
-                if layer_count < MAX_ROUTER_PER_LAYER {
+                if !worst_token_capped {
                     vacant.insert(entry);
                 }
             }
@@ -409,6 +432,43 @@ mod tests {
         assert_eq!(collector.entry_count(), 3);
         // Zero means the default.
         assert_eq!(DumpCollector::new(0).top, DEFAULT_TOP);
+    }
+
+    #[test]
+    fn worst_token_records_are_capped_but_mismatches_never_are() {
+        let router = |kind: &str, token: usize| RouterEntry {
+            chunk: Some(0),
+            step: "prefill_000000".to_owned(),
+            mode: "isolated".to_owned(),
+            layer: 36,
+            token,
+            position: None,
+            kind: kind.to_owned(),
+            captured_logits: Vec::new(),
+            native_logits: None,
+            captured_indices: Vec::new(),
+            captured_weights: Vec::new(),
+            native_indices: Vec::new(),
+            native_weights: Vec::new(),
+            captured_cutoff: None,
+            native_cutoff: None,
+            native_moe_input: None,
+            captured_moe_input: None,
+        };
+        let mut collector = DumpCollector::new(2);
+        for token in 0..MAX_WORST_TOKEN_PER_LAYER + 6 {
+            collector.record_router(router("worst_token", token));
+        }
+        assert_eq!(collector.router_count(), MAX_WORST_TOKEN_PER_LAYER);
+        // Mismatches arriving after the worst_token cap fills are still kept.
+        for token in 0..MAX_WORST_TOKEN_PER_LAYER + 6 {
+            collector.record_router(router("mismatch", 1_000 + token));
+            collector.record_router(router("tie", 2_000 + token));
+        }
+        assert_eq!(
+            collector.router_count(),
+            MAX_WORST_TOKEN_PER_LAYER + 2 * (MAX_WORST_TOKEN_PER_LAYER + 6)
+        );
     }
 
     #[test]
