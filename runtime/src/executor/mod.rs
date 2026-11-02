@@ -6,6 +6,7 @@ pub mod e1;
 pub mod generate;
 mod grid;
 mod manifest;
+pub mod mtp;
 pub mod npz;
 pub mod qsa;
 pub mod replay;
@@ -51,6 +52,8 @@ pub const HIDDEN_SIZE: usize = 2560;
 pub const VOCAB_SIZE: usize = 248320;
 /// Last decoder layer of the 48-layer checkpoint; the final head only follows it.
 pub const LAST_LAYER: u32 = 47;
+/// Package index of the MTP draft layer (docs/mtp.md); its package is `hybrid_decode 48`.
+pub const MTP_LAYER: u32 = LAST_LAYER + 1;
 pub const CONV_DIM: usize = 10240;
 pub const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
 const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
@@ -129,6 +132,14 @@ pub struct ExecutorOptions {
     /// Run the final HC mixer + lm_head + device argmax after the last layer
     /// (docs/rank1.md). Requires the package's head tensors and the lm_argmax kernel.
     pub final_head: bool,
+    /// Run the same mixer + lm_head + argmax tail for the MTP draft layer
+    /// (package layer [`MTP_LAYER`], docs/mtp.md). Mutually exclusive with
+    /// `final_head` and `pipeline_payload`.
+    pub mtp_head: bool,
+    /// Also download the head's per-token pre-mixer multi-stream rows
+    /// (`multi_hidden`, docs/mtp.md) and every token's argmax in generation
+    /// outputs. Implied by `mtp_head`; on rank 1 it feeds the drafter.
+    pub head_multi: bool,
     /// Materialize the last layer's delayed tuple as the [T, 10240] PP boundary payload.
     pub pipeline_payload: bool,
     /// Diagnostic worst-element dump directory (`layer0-run --dump-worst DIR`): capture
@@ -417,10 +428,25 @@ impl Request {
     }
 }
 
+/// Pending HC block/injection entering the range's first layer. Either one
+/// token row (`[2560]` / `[4]`, broadcast to every token of the request, the
+/// capture-replay form) or one row per token (the MTP drafter's per-token
+/// embedding branch, docs/mtp.md).
 #[derive(Clone, Debug)]
 pub struct PendingInput {
     pub block_bf16: Vec<u16>,
     pub injection_bf16: Vec<u16>,
+}
+
+impl PendingInput {
+    /// Token rows this pending carries, or None when the shapes disagree.
+    fn rows(&self) -> Option<usize> {
+        let block = self.block_bf16.len().checked_div(HIDDEN_SIZE)?;
+        (self.block_bf16.len() == block * HIDDEN_SIZE
+            && self.injection_bf16.len() == block * HC_STREAMS
+            && block > 0)
+            .then_some(block)
+    }
 }
 
 /// vLLM's own input of one layer for every token of a request, `[tokens, ...]` BF16.
@@ -637,6 +663,9 @@ pub struct RequestHeadOutput {
     pub logits_bf16: Vec<u16>,
     /// Greedy next-token id per token (device argmax, first index on ties).
     pub argmax: Vec<i32>,
+    /// Pre-mixer multi-stream rows `[tokens, 10240]` (docs/mtp.md); empty
+    /// unless the executor ran with `head_multi` or `mtp_head`.
+    pub multi_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -654,6 +683,11 @@ pub struct GenerationRequestOutput {
     pub payload_bf16: Vec<u16>,
     /// Greedy token after this request's last input token, present on rank 1.
     pub next_token: Option<i32>,
+    /// Greedy token after every input token; empty unless the executor ran
+    /// with `head_multi` or `mtp_head` (MTP verification, docs/mtp.md).
+    pub argmax: Vec<i32>,
+    /// Pre-mixer multi-stream rows `[tokens, 10240]`; empty like `argmax`.
+    pub multi_bf16: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -1029,12 +1063,15 @@ pub struct Layer0Executor<'ctx> {
     staging: Staging<'ctx>,
     generation_payload: Option<PinnedBuffer<'ctx, u16>>,
     generation_argmax: Option<PinnedBuffer<'ctx, i32>>,
+    generation_multi: Option<PinnedBuffer<'ctx, u16>>,
     slots: [Slot; MAX_REQUESTS],
     generations: [u64; MAX_REQUESTS],
     tolerances: HashMap<String, Tolerance>,
     initialize_states: bool,
     kernel_timing: bool,
     final_head: bool,
+    mtp_head: bool,
+    head_multi: bool,
     pipeline_payload: bool,
     dump_worst: Option<PathBuf>,
     dump_worst_top: usize,
@@ -1128,6 +1165,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "final_head and pipeline_payload are separate rank modes".to_owned(),
             ));
         }
+        if options.mtp_head && (options.final_head || options.pipeline_payload) {
+            return Err(ExecutorError::InvalidPackage(
+                "mtp_head is its own rank mode, separate from final_head and pipeline_payload"
+                    .to_owned(),
+            ));
+        }
+        if options.mtp_head && layers != [MTP_LAYER] {
+            return Err(ExecutorError::InvalidPackage(
+                "mtp_head requires the single MTP layer package (layer 48, docs/mtp.md)".to_owned(),
+            ));
+        }
+        if options.head_multi && !options.final_head && !options.mtp_head {
+            return Err(ExecutorError::InvalidPackage(
+                "head_multi needs a head (final_head or mtp_head)".to_owned(),
+            ));
+        }
+        let head = options.final_head || options.mtp_head;
         let ple_layers: Vec<usize> = layers
             .iter()
             .enumerate()
@@ -1193,10 +1247,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             layers
                 .iter()
                 .any(|layer| name.starts_with(&format!("layers.{layer}.")))
-                || (options.final_head
+                || (head
                     && (name.starts_with("hyper_connection_mixer.") || name == "lm_head.weight"))
         };
-        if options.final_head {
+        if head {
             for name in [
                 "hyper_connection_mixer.hc_norm.weight",
                 "hyper_connection_mixer.input_mix_weight_down.weight",
@@ -1270,11 +1324,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(
-                layers.len(),
-                options.final_head,
-                options.dump_worst.is_some(),
-            ),
+            step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some()),
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
             } else {
@@ -1515,11 +1565,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             &[]
         };
-        let head_kernels: &[&str] = if options.final_head {
-            &HEAD_KERNEL_NAMES
-        } else {
-            &[]
-        };
+        let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
@@ -1595,12 +1641,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 functions,
                 kernels,
-                scratch: Scratch::new(
-                    ctx,
-                    layers.len(),
-                    options.final_head,
-                    options.dump_worst.is_some(),
-                )?,
+                scratch: Scratch::new(ctx, layers.len(), head, options.dump_worst.is_some())?,
                 layers,
                 states,
                 ple,
@@ -1618,8 +1659,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     None
                 },
-                generation_argmax: if options.final_head {
+                generation_argmax: if head {
                     Some(ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?)
+                } else {
+                    None
+                },
+                generation_multi: if head && (options.head_multi || options.mtp_head) {
+                    Some(ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS * HC_WIDTH)?)
                 } else {
                     None
                 },
@@ -1629,6 +1675,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 initialize_states: strict_shapes,
                 kernel_timing: options.kernel_timing,
                 final_head: options.final_head,
+                mtp_head: options.mtp_head,
+                head_multi: options.head_multi,
                 pipeline_payload: options.pipeline_payload,
                 dump_worst: options.dump_worst.clone(),
                 dump_worst_top: options.dump_worst_top,
@@ -1656,6 +1704,20 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn has_final_head(&self) -> bool {
         self.final_head
+    }
+
+    pub fn has_mtp_head(&self) -> bool {
+        self.mtp_head
+    }
+
+    /// Whether steps run the mixer + lm_head + argmax tail (rank 1 or the MTP drafter).
+    fn head_active(&self) -> bool {
+        self.final_head || self.mtp_head
+    }
+
+    /// Whether head outputs include per-token multi rows and all argmax ids.
+    fn wants_multi(&self) -> bool {
+        self.head_multi || self.mtp_head
     }
 
     pub fn has_pipeline_payload(&self) -> bool {
@@ -1997,6 +2059,41 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(self.slots[self.validate_request(request)?].position)
     }
 
+    /// Moves a slot's committed position back to `position` (docs/mtp.md).
+    /// Only for executors whose state is position-indexed — no GDN pools, no
+    /// PLE (the MTP drafter): speculative QSA rows past the new position are
+    /// overwritten by later steps and never read, exactly vLLM's seq_len
+    /// truncation after rejection. Requires no step in flight.
+    pub fn rewind(&mut self, request: Request, position: i64) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
+        if self.states.iter().any(|pool| pool.gdn().is_some()) || self.ple.is_some() {
+            return Err(ExecutorError::InvalidPackage(
+                "rewind needs position-indexed state only (no GDN pools, no PLE)".to_owned(),
+            ));
+        }
+        let index = self.validate_request(request)?;
+        if self.slots[index].pending_step {
+            return Err(ExecutorError::StepPending);
+        }
+        if position < -1 || position > self.slots[index].position {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "rewind to {position} from committed position {}",
+                self.slots[index].position
+            )));
+        }
+        self.slots[index].position = position;
+        for (target, slot) in self
+            .staging
+            .position
+            .as_mut_slice()?
+            .iter_mut()
+            .zip(self.slots)
+        {
+            *target = slot.position;
+        }
+        Ok(())
+    }
+
     fn validate_request(&self, request: Request) -> Result<usize, ExecutorError> {
         let index = request.slot_index();
         let slot = self.slots.get(index).ok_or(ExecutorError::InvalidRequest)?;
@@ -2043,9 +2140,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        if !self.pipeline_payload && !self.final_head {
+        if !self.pipeline_payload && !self.head_active() {
             return Err(ExecutorError::InvalidBatch(
-                "generation steps need pipeline_payload or final_head".to_owned(),
+                "generation steps need pipeline_payload or a head".to_owned(),
             ));
         }
         let mut timing = self.run_timed(batch)?;
@@ -2074,10 +2171,34 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 None
             };
+            // MTP (docs/mtp.md): every row's argmax verifies drafts, and the
+            // pre-mixer multi rows in streams_a feed the drafter.
+            let mut argmax = Vec::new();
+            let mut multi_bf16 = Vec::new();
+            if let (Some(ids), Some(multi)) = (&self.generation_argmax, &self.generation_multi) {
+                let first = self.scratch.output_compact[slot][0];
+                self.stream.copy_to_host_range_len(
+                    &self.scratch.head_argmax,
+                    first,
+                    ids,
+                    token_count,
+                )?;
+                argmax.extend_from_slice(&ids.as_slice()?[..token_count]);
+                let len = token_count * HC_WIDTH;
+                self.stream.copy_to_host_range_len(
+                    &self.scratch.streams_a,
+                    first * HC_WIDTH,
+                    multi,
+                    len,
+                )?;
+                multi_bf16.extend_from_slice(&multi.as_slice()?[..len]);
+            }
             requests.push(GenerationRequestOutput {
                 request: decode.request,
                 payload_bf16,
                 next_token,
+                argmax,
+                multi_bf16,
             });
         }
         timing.output_download_seconds = started.elapsed().as_secs_f64();
@@ -2246,8 +2367,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )));
             }
             if decode.entry_pending.as_ref().is_some_and(|pending| {
-                pending.block_bf16.len() != HIDDEN_SIZE
-                    || pending.injection_bf16.len() != HC_STREAMS
+                pending.rows() != Some(1) && pending.rows() != Some(token_count)
             }) {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} has an invalid entry pending block/injection"
@@ -2432,12 +2552,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.staging.token_request.as_mut_slice()?[compact] = request_index as i32;
                 self.scratch.output_compact[slot_index][token] = compact;
                 if let Some(pending) = &decode.entry_pending {
+                    // One pending row broadcasts; per-token rows index by token.
+                    let row = if pending.rows() == Some(decode.token_count()) {
+                        token
+                    } else {
+                        0
+                    };
                     self.staging.pending_block.as_mut_slice()?
                         [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
-                        .copy_from_slice(&pending.block_bf16);
+                        .copy_from_slice(
+                            &pending.block_bf16[row * HIDDEN_SIZE..(row + 1) * HIDDEN_SIZE],
+                        );
                     self.staging.pending_injection.as_mut_slice()?
                         [compact * HC_STREAMS..(compact + 1) * HC_STREAMS]
-                        .copy_from_slice(&pending.injection_bf16);
+                        .copy_from_slice(
+                            &pending.injection_bf16[row * HC_STREAMS..(row + 1) * HC_STREAMS],
+                        );
                     self.staging.has_pending.as_mut_slice()?[compact] = 1;
                 }
                 compact += 1;
@@ -2668,7 +2798,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         }
-        if self.final_head && !isolated {
+        if self.head_active() && !isolated {
             self.launch_final_head(tokens)?;
         }
         Ok(())
@@ -3849,13 +3979,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             layers.push(LayerStepOutput { layer, requests });
         }
         let mut head = Vec::new();
-        if self.final_head {
+        if self.head_active() {
             for decode in batch {
                 let slot_index = decode.request.slot_index();
-                let token_count = decode.tokens_bf16.len() / HC_WIDTH;
+                let token_count = decode.token_count();
                 let mut sample_bf16 = Vec::with_capacity(token_count * HIDDEN_SIZE);
                 let mut logits_bf16 = Vec::with_capacity(token_count * VOCAB_SIZE);
                 let mut argmax = Vec::with_capacity(token_count);
+                let mut multi_bf16 = Vec::new();
                 for token in 0..token_count {
                     let compact = self.scratch.output_compact[slot_index][token];
                     sample_bf16.extend(read_range(
@@ -3876,12 +4007,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                         compact,
                         1,
                     )?);
+                    if self.wants_multi() {
+                        multi_bf16.extend(read_range(
+                            &self.stream,
+                            &self.scratch.streams_a,
+                            compact * HC_WIDTH,
+                            HC_WIDTH,
+                        )?);
+                    }
                 }
                 head.push(RequestHeadOutput {
                     request: decode.request,
                     sample_bf16,
                     logits_bf16,
                     argmax,
+                    multi_bf16,
                 });
             }
         }
@@ -4498,8 +4638,9 @@ impl<'ctx> Scratch<'ctx> {
             + 1
             + 1
             + outputs * 20;
-        let injections = layers.saturating_sub(1).max(1)
-            * flat
+        // Scratch::new allocates `max((layers-1) * flat, 1)` injection rows:
+        // a one-layer range keeps a single dummy row, not a full flat slab.
+        let injections = (layers.saturating_sub(1) * flat).max(1)
             * (2 * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS) + 4);
         // The three dummy head elements (2 + 2 + 4 bytes) when the head is unused,
         // and one dummy diagnostics element without --dump-worst.

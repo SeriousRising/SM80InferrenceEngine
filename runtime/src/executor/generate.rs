@@ -5,6 +5,11 @@ use super::{DecodeRequest, ExecutorError, Layer0Executor, Request, StepTiming};
 #[derive(Clone, Debug)]
 pub struct TwoRankStep {
     pub next_token: i32,
+    /// Rank-1 argmax after every input token; empty unless rank 1 ran with
+    /// `head_multi` (MTP verification, docs/mtp.md).
+    pub argmax: Vec<i32>,
+    /// Rank-1 pre-mixer multi rows `[tokens, 10240]`; empty like `argmax`.
+    pub multi_bf16: Vec<u16>,
     pub rank0: StepTiming,
     pub rank1: StepTiming,
     pub rank0_wall_seconds: f64,
@@ -65,9 +70,25 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         })
     }
 
-    /// Runs one prefill or decode chunk. Empty `rank0_streams` selects token embedding;
-    /// otherwise it must contain `[tokens, 10240]` BF16 values (used by mock tests).
+    /// Runs one prefill or decode chunk and commits every token. Empty
+    /// `rank0_streams` selects token embedding; otherwise it must contain
+    /// `[tokens, 10240]` BF16 values (used by mock tests).
     pub fn run_chunk(
+        &mut self,
+        token_ids: Vec<i64>,
+        rank0_streams: Vec<u16>,
+    ) -> Result<TwoRankStep, ExecutorError> {
+        let accepted = token_ids.len().saturating_sub(1);
+        let step = self.run_verify(token_ids, rank0_streams)?;
+        self.commit(accepted)?;
+        Ok(step)
+    }
+
+    /// Steps both ranks without committing: the caller verifies drafts
+    /// against `step.argmax` and then calls [`Self::commit`] with the
+    /// accepted count (docs/mtp.md). On error the caller must still commit
+    /// or release, as both ranks hold a pending step.
+    pub fn run_verify(
         &mut self,
         token_ids: Vec<i64>,
         rank0_streams: Vec<u16>,
@@ -77,7 +98,6 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                 "a generation chunk needs at least one token".to_owned(),
             ));
         }
-        let accepted = token_ids.len() - 1;
         let input0 = DecodeRequest {
             request: self.request0,
             tokens_bf16: rank0_streams,
@@ -102,15 +122,22 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         let next_token = output1.requests[0].next_token.ok_or_else(|| {
             ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
         })?;
-        self.rank0.commit(self.request0, accepted)?;
-        self.rank1.commit(self.request1, accepted)?;
         Ok(TwoRankStep {
             next_token,
+            argmax: output1.requests[0].argmax.clone(),
+            multi_bf16: output1.requests[0].multi_bf16.clone(),
             rank0: timing0,
             rank1: timing1,
             rank0_wall_seconds,
             rank1_wall_seconds,
         })
+    }
+
+    /// Commits the pending step on both ranks through input-token index
+    /// `accepted` (the executor's commit contract).
+    pub fn commit(&mut self, accepted: usize) -> Result<(), ExecutorError> {
+        self.rank0.commit(self.request0, accepted)?;
+        self.rank1.commit(self.request1, accepted)
     }
 
     pub fn committed_positions(&self) -> Result<(i64, i64), ExecutorError> {

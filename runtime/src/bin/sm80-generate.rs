@@ -7,13 +7,17 @@ use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::generate::{TwoRankGenerator, TwoRankStep};
+use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, greedy_accept};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, open_host_tensors,
+    ExecutorOptions, GemmBackend, HC_STREAMS, HIDDEN_SIZE, Layer0Executor, MAX_TOKENS,
+    open_host_tensors,
 };
 
 struct Arguments {
     rank0_package: PathBuf,
     rank1_package: PathBuf,
+    mtp_package: Option<PathBuf>,
+    mtp: usize,
     kernels: PathBuf,
     device0: i32,
     device1: i32,
@@ -52,6 +56,8 @@ fn parse_ids(text: &str) -> Result<Vec<i64>, String> {
 fn arguments() -> Result<Option<Arguments>, String> {
     let mut rank0_package = None;
     let mut rank1_package = None;
+    let mut mtp_package = None;
+    let mut mtp = 0usize;
     let mut kernels = None;
     let mut device0 = 0;
     let mut device1 = 1;
@@ -79,6 +85,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+                 --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
                  Prefill and decode both use chunks of at most 5 tokens. The PP payload uses pinned host staging."
             );
             return Ok(None);
@@ -93,6 +100,14 @@ fn arguments() -> Result<Option<Arguments>, String> {
         match argument.as_str() {
             "--rank0-package" => rank0_package = Some(PathBuf::from(value)),
             "--rank1-package" => rank1_package = Some(PathBuf::from(value)),
+            "--mtp-package" => mtp_package = Some(PathBuf::from(value)),
+            "--mtp" => {
+                mtp = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=MAX_DRAFTS).contains(count))
+                    .ok_or_else(|| format!("--mtp must be in 1..={MAX_DRAFTS}"))?
+            }
             "--kernels" => kernels = Some(PathBuf::from(value)),
             "--device0" => {
                 device0 = value
@@ -148,9 +163,17 @@ fn arguments() -> Result<Option<Arguments>, String> {
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());
     }
+    if mtp > 0 && mtp_package.is_none() {
+        return Err("--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned());
+    }
+    if mtp == 0 && mtp_package.is_some() {
+        return Err("--mtp-package without --mtp would never run".to_owned());
+    }
     Ok(Some(Arguments {
         rank0_package: rank0_package.ok_or_else(|| "--rank0-package is required".to_owned())?,
         rank1_package: rank1_package.ok_or_else(|| "--rank1-package is required".to_owned())?,
+        mtp_package,
+        mtp,
         kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,
         device0,
         device1,
@@ -358,13 +381,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let prompt_ids = prompt_ids(&arguments)?;
     let eos = eos_ids(&arguments)?;
+    // MTP verify/draft steps also touch up to `mtp` speculative positions
+    // past the last emitted token, so reserve them in the context too.
     if let Some(max_context) = arguments.options.max_context
-        && prompt_ids.len() + arguments.max_tokens > max_context
+        && prompt_ids.len() + arguments.max_tokens + arguments.mtp > max_context
     {
         return Err(format!(
-            "prompt ({}) plus max tokens ({}) exceeds --max-context {max_context}",
+            "prompt ({}) plus max tokens ({}) plus drafts ({}) exceeds --max-context {max_context}",
             prompt_ids.len(),
-            arguments.max_tokens
+            arguments.max_tokens,
+            arguments.mtp
         )
         .into());
     }
@@ -391,6 +417,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     require_sm80(&context1)?;
     let options1 = ExecutorOptions {
         final_head: true,
+        head_multi: arguments.mtp > 0,
         ..arguments.options.clone()
     };
     let rank1 = load_rank(
@@ -401,19 +428,65 @@ fn run() -> Result<(), Box<dyn Error>> {
     )?;
     eprintln!("loaded rank 1 on device {}", arguments.device1);
     let mut generator = TwoRankGenerator::new(rank0, rank1)?;
+    // The MTP drafter shares rank 1's device and context (docs/mtp.md).
+    let mut drafter = match &arguments.mtp_package {
+        Some(package) => {
+            let bytes = std::fs::read(package)?;
+            let options = ExecutorOptions {
+                mtp_head: true,
+                ..arguments.options.clone()
+            };
+            let (options, _) = open_host_tensors(&bytes, &options)?;
+            let host = options
+                .host_tensors
+                .clone()
+                .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
+            let (executor, _) = Layer0Executor::load_with_options(
+                &context1,
+                ExecutionPackage::parse(&bytes)?,
+                &arguments.kernels,
+                &options,
+            )?;
+            eprintln!("loaded MTP drafter on device {}", arguments.device1);
+            Some(MtpDrafter::new(executor, host)?)
+        }
+        None => None,
+    };
 
     let mut generated_ids = Vec::with_capacity(arguments.max_tokens);
     let mut steps = Vec::new();
     let mut prefill_seconds = 0.0;
     let mut stopped_on_eos = false;
-    let mut prefill_chunks = prompt_ids.chunks(MAX_TOKENS).peekable();
-    while let Some(chunk) = prefill_chunks.next() {
+    // MTP: drafts for the first decode round, produced by the last chunk.
+    let mut drafts: Vec<i32> = Vec::new();
+    let mut draft_seconds = 0.0f64;
+    let chunks: Vec<&[i64]> = prompt_ids.chunks(MAX_TOKENS).collect();
+    for (index, chunk) in chunks.iter().enumerate() {
         let started = Instant::now();
         let step = generator.run_chunk(chunk.to_vec(), Vec::new())?;
         let elapsed = started.elapsed().as_secs_f64();
         prefill_seconds += elapsed;
-        let is_last = prefill_chunks.peek().is_none();
+        let is_last = index + 1 == chunks.len();
         steps.push(step_json("prefill", chunk.len(), elapsed, &step));
+        if let Some(drafter) = drafter.as_mut() {
+            // Draft row at position P embeds the token at P+1 (docs/mtp.md):
+            // the following prompt tokens, then the next chunk's first token
+            // or, after the last chunk, the first generated token.
+            let mut next_ids: Vec<i64> = chunk[1..].to_vec();
+            next_ids.push(if is_last {
+                i64::from(step.next_token)
+            } else {
+                chunks[index + 1][0]
+            });
+            if is_last && arguments.max_tokens > 1 {
+                let round =
+                    drafter.draft_after_target(&next_ids, &step.multi_bf16, arguments.mtp)?;
+                draft_seconds += round.wall_seconds();
+                drafts = round.drafts;
+            } else {
+                draft_seconds += drafter.absorb(&next_ids, &step.multi_bf16)?.wall_seconds;
+            }
+        }
         if is_last {
             generated_ids.push(step.next_token);
             println!("token 0 id={} phase=prefill", step.next_token);
@@ -427,6 +500,80 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut decode_transfer_seconds = Vec::new();
     let mut decode_warmup_seconds = Vec::new();
     let mut decode_steady_seconds = Vec::new();
+    // MTP speculative rounds (docs/mtp.md); the plain loop below runs when off.
+    let mut accepted_counts: Vec<usize> = Vec::new();
+    let mut glue_seconds = 0.0f64;
+    if let Some(drafter) = drafter.as_mut() {
+        while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
+            let current = i64::from(*generated_ids.last().expect("prefill emits one token"));
+            let mut input = vec![current];
+            input.extend(drafts.iter().map(|id| i64::from(*id)));
+            let started = Instant::now();
+            let step = generator.run_verify(input, Vec::new())?;
+            let verify_seconds = started.elapsed().as_secs_f64();
+            let accepted = greedy_accept(&drafts, &step.argmax)?;
+            generator.commit(accepted.count)?;
+            accepted_counts.push(accepted.count);
+            let remaining = arguments.max_tokens - generated_ids.len();
+            for token in accepted.emitted.iter().take(remaining) {
+                generated_ids.push(*token);
+                println!(
+                    "token {} id={} phase=spec accepted={}/{}",
+                    generated_ids.len() - 1,
+                    token,
+                    accepted.count,
+                    arguments.mtp
+                );
+                if eos.contains(&(i64::from(*token))) {
+                    stopped_on_eos = true;
+                    break;
+                }
+            }
+            let mut entry = step_json("spec", 1 + arguments.mtp, verify_seconds, &step);
+            entry["drafts"] = json!(drafts);
+            entry["accepted"] = json!(accepted.count);
+            entry["emitted"] = json!(accepted.emitted);
+            let mut round_seconds = verify_seconds;
+            if !stopped_on_eos && generated_ids.len() < arguments.max_tokens {
+                let rows = accepted.count + 1;
+                let width = HC_STREAMS * HIDDEN_SIZE;
+                let mut next_ids: Vec<i64> = drafts[..accepted.count]
+                    .iter()
+                    .map(|id| i64::from(*id))
+                    .collect();
+                next_ids.push(i64::from(accepted.bonus));
+                let round = drafter.draft_after_target(
+                    &next_ids,
+                    &step.multi_bf16[..rows * width],
+                    arguments.mtp,
+                )?;
+                glue_seconds += round.glue_seconds();
+                draft_seconds += round.wall_seconds();
+                round_seconds += round.wall_seconds();
+                entry["draft_ms"] = json!(milliseconds(round.wall_seconds()));
+                entry["draft_glue_ms"] = json!(milliseconds(round.glue_seconds()));
+                drafts = round.drafts;
+            }
+            decode_wall_seconds.push(round_seconds);
+            if step.has_graph_warmup() {
+                decode_warmup_seconds.push(round_seconds);
+            } else {
+                decode_steady_seconds.push(round_seconds);
+            }
+            decode_rank0_seconds.push(step.rank0_seconds());
+            decode_rank1_seconds.push(step.rank1_seconds());
+            decode_transfer_seconds.push(step.transfer_seconds());
+            println!(
+                "spec round {} accepted={} emitted={} verify_ms={:.3} round_ms={:.3}",
+                accepted_counts.len(),
+                accepted.count,
+                accepted.emitted.len(),
+                milliseconds(verify_seconds),
+                milliseconds(round_seconds),
+            );
+            steps.push(entry);
+        }
+    }
     while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
         let id = i64::from(*generated_ids.last().expect("prefill emits one token"));
         let started = Instant::now();
@@ -453,6 +600,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             milliseconds(step.transfer_seconds()),
         );
         steps.push(step_json("decode", 1, elapsed, &step));
+    }
+    if let Some(drafter) = drafter.take() {
+        drafter.release()?;
     }
     generator.release()?;
 
@@ -508,6 +658,24 @@ fn run() -> Result<(), Box<dyn Error>> {
         "decode_transfer": latency_summary(&decode_transfer_seconds),
         "prefill_chunk_tokens": MAX_TOKENS,
         "payload_transfer": "pinned-host-staging",
+        "mtp": if arguments.mtp == 0 { Value::Null } else {
+            let rounds = accepted_counts.len();
+            let emitted: usize = accepted_counts.iter().map(|count| count + 1).sum();
+            let decode_seconds: f64 = decode_wall_seconds.iter().sum();
+            json!({
+                "drafts_per_round": arguments.mtp,
+                "rounds": rounds,
+                "accepted_counts": accepted_counts,
+                "mean_accepted_drafts": (rounds > 0).then(|| {
+                    accepted_counts.iter().sum::<usize>() as f64 / rounds as f64
+                }),
+                "mean_emitted_per_round": (rounds > 0).then(|| emitted as f64 / rounds as f64),
+                "decode_tokens_per_second": (decode_seconds > 0.0)
+                    .then(|| emitted as f64 / decode_seconds),
+                "draft_wall_ms_total_including_prefill_absorb": milliseconds(draft_seconds),
+                "draft_glue_ms_total_decode_rounds": milliseconds(glue_seconds),
+            })
+        },
         "steps": steps,
     });
     let mut bytes = serde_json::to_vec_pretty(&report)?;

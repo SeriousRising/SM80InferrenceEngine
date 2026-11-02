@@ -4579,6 +4579,230 @@ fn rank1_range_24_47_with_final_head_runs_from_the_pp_payload() {
     );
 }
 
+const MTP_GLUE_FILE: &str = "mtp-glue.bin";
+
+/// Embedding + glue host tensors for the MTP package, one zeroed file.
+fn mtp_glue_directory() -> (Directory, Vec<String>) {
+    let directory = Directory::new();
+    let parts: [(&str, String, usize); 5] = [
+        (
+            EMBEDDING,
+            format!("{TEST_VOCAB},{HIDDEN_SIZE}"),
+            TEST_VOCAB * HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.fc_embedding.weight",
+            format!("{HIDDEN_SIZE},{HIDDEN_SIZE}"),
+            HIDDEN_SIZE * HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.fc_hidden.weight",
+            format!("{HIDDEN_SIZE},{HIDDEN_SIZE}"),
+            HIDDEN_SIZE * HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.pre_fc_norm_embedding.weight",
+            format!("{HIDDEN_SIZE}"),
+            HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.pre_fc_norm_hidden.weight",
+            format!("{}", HC_STREAMS * HIDDEN_SIZE),
+            HC_STREAMS * HIDDEN_SIZE * 2,
+        ),
+    ];
+    let mut bytes = Vec::new();
+    let mut extra = Vec::new();
+    for (name, shape, len) in parts {
+        let offset = bytes.len();
+        bytes.resize(offset + len, 0);
+        extra.push(format!(
+            "host_tensor {name} bf16 {shape} row-major {MTP_GLUE_FILE} {offset} {len} {}",
+            digest_hex(sha256(&bytes[offset..]).as_bytes())
+        ));
+        extra.push(format!("provenance {name} host-copy synthetic"));
+    }
+    std::fs::write(directory.0.join(MTP_GLUE_FILE), bytes).unwrap();
+    (directory, extra)
+}
+
+/// The layer-48 MTP package: one QSA layer, the head section, glue hosts.
+fn mtp_package(glue_records: &[String]) -> Vec<u8> {
+    let mut tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .filter(|spec| !spec.name.starts_with("linear_attn."))
+        .chain(QSA_TENSOR_SPECS)
+        .map(|spec| {
+            (
+                format!("layers.{MTP_LAYER}.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS {
+        tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    let mut extra = vec!["shape hybrid_decode 48 1 16 4".to_owned()];
+    extra.extend(glue_records.iter().cloned());
+    build_package(&tensors, &extra)
+}
+
+#[test]
+fn mtp_head_requires_the_layer_48_package() {
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let base = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        ..ple_options(&package, &glue)
+    };
+    let wrong_mode = ExecutorOptions {
+        final_head: true,
+        mtp_head: true,
+        ..base.clone()
+    };
+    assert!(matches!(
+        load_range(&ctx, &package, &directory, &wrong_mode),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
+    let range_package = rank1_package();
+    let wrong_layer = ExecutorOptions {
+        mtp_head: true,
+        ..base.clone()
+    };
+    assert!(matches!(
+        load_range(&ctx, &range_package, &directory, &wrong_layer),
+        Err(ExecutorError::InvalidPackage(message)) if message.contains("layer 48")
+    ));
+    let options = ExecutorOptions {
+        mtp_head: true,
+        ..base
+    };
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert!(executor.has_mtp_head());
+    assert_eq!(executor.layers(), [MTP_LAYER]);
+    assert_eq!(executor.footprint().gdn_state, 0);
+    assert_eq!(executor.footprint().allocated(), mock::allocated_bytes());
+}
+
+#[test]
+fn mtp_drafter_steps_rewind_and_commit_counts_on_the_mock() {
+    use super::mtp::MtpDrafter;
+
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let mut drafter = MtpDrafter::new(executor, host).unwrap();
+    assert_eq!(drafter.base_position(), -1);
+
+    let multi = |rows: usize| vec![0u16; rows * HC_WIDTH];
+    // Prefill chunk: 3 target rows absorbed, no drafts yet.
+    mock::clear_launches();
+    let absorbed = drafter.absorb(&[1, 2, 3], &multi(3)).unwrap();
+    assert_eq!(absorbed.argmax.len(), 3);
+    assert_eq!(drafter.base_position(), 2);
+    assert_eq!(drafter.committed_position().unwrap(), 2);
+    let launches = mock::launches();
+    let tail: Vec<&str> = launches[launches.len() - 8..]
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "hc_combine_kernel",
+            "hc_gemma_rms_norm_kernel",
+            "bf16_gemm_kernel",
+            "hc_lowrank_silu_kernel",
+            "bf16_gemm_kernel",
+            "hc_gated_mix_kernel",
+            "bf16_gemm_kernel",
+            "lm_argmax_kernel",
+        ]
+    );
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == "qsa_select_kernel")
+    );
+
+    // One round: 2 newly committed rows, then a 3-step decode chain for 3 drafts.
+    let round = drafter.draft_after_target(&[4, 5], &multi(2), 3).unwrap();
+    assert_eq!(round.drafts.len(), 3);
+    assert_eq!(round.steps.len(), 3);
+    assert_eq!(drafter.base_position(), 4);
+    assert_eq!(drafter.committed_position().unwrap(), 6);
+
+    // The next round rewinds the 2 speculative rows before absorbing.
+    let round = drafter.draft_after_target(&[6], &multi(1), 1).unwrap();
+    assert_eq!(round.drafts.len(), 1);
+    assert_eq!(drafter.base_position(), 5);
+    assert_eq!(drafter.committed_position().unwrap(), 5);
+    drafter.release().unwrap();
+}
+
+#[test]
+#[ignore = "set SM80_MTP_PACKAGE to an exported --mtp-package .qep and SM80_CHECKPOINT_DIR to its checkpoint"]
+fn real_mtp_package_validates_and_reports_its_device_footprint() {
+    let path = PathBuf::from(std::env::var_os("SM80_MTP_PACKAGE").unwrap());
+    let mapped = crate::host_tensors::MappedFile::open(&path).unwrap();
+    let ctx = context();
+    mock::set_memory_info(0, 64 << 30);
+    let options = ExecutorOptions {
+        mtp_head: true,
+        host_dir: std::env::var_os("SM80_CHECKPOINT_DIR").map(PathBuf::from),
+        qsa_kernels: Some(PathBuf::from("/nonexistent")),
+        ..ExecutorOptions::default()
+    };
+    let (options, _) = open_host_tensors(mapped.bytes(), &options).unwrap();
+    // The glue must find its host tensors in the real package.
+    super::mtp::MtpGlue::from_host(options.host_tensors.clone().unwrap()).unwrap();
+    let error = Layer0Executor::load_with_options(
+        &ctx,
+        ExecutionPackage::parse(mapped.bytes()).unwrap(),
+        "/nonexistent",
+        &options,
+    )
+    .err()
+    .unwrap();
+    let ExecutorError::DeviceMemory { footprint, .. } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(footprint.gdn_state, 0);
+    assert!(footprint.qsa_cache > 0 && footprint.weights > 0);
+    println!("mtp package {footprint}");
+}
+
+#[test]
+fn rewind_rejects_gdn_executors_and_forward_moves() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    assert!(matches!(
+        executor.rewind(request, -1),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
+}
+
 #[test]
 #[ignore = "set SM80_E1_RANK1_DIR to the directory holding e1-range24-47-* references"]
 fn real_e1_rank1_references_parse_through_the_mock_executor() {

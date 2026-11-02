@@ -539,7 +539,7 @@ Pass: `capture-range PASS` on all 8 steps. Expect `chained: skipped` lines on st
 
 ## Native two-rank greedy generation (prepared, not run)
 
-`sm80-generate` loads one CUDA context per device in rank order, embeds and runs layers 0-23 on `--device0`, materializes the `[T,10240]` BF16 boundary with `hc_combine`, and runs layers 24-47 plus the final head on `--device1`. Every public executor entry point that touches the driver, and every CUDA object operation (including BLAS, graphs and drops), makes its owning context current with `cuCtxSetCurrent`, so alternating ranks never implicitly uses device 1 for rank-0 work. This first transfer path always uses synchronized pinned-host staging, not P2P: rank 0 downloads only the boundary rows and rank 1 uploads them with its input metadata. The reported `transfer_ms` is exactly rank-0 payload D2H plus rank-1 input/payload H2D staging, not a peer-copy measurement. There is no MTP or peer-copy claim.
+`sm80-generate` loads one CUDA context per device in rank order, embeds and runs layers 0-23 on `--device0`, materializes the `[T,10240]` BF16 boundary with `hc_combine`, and runs layers 24-47 plus the final head on `--device1`. Every public executor entry point that touches the driver, and every CUDA object operation (including BLAS, graphs and drops), makes its owning context current with `cuCtxSetCurrent`, so alternating ranks never implicitly uses device 1 for rank-0 work. This first transfer path always uses synchronized pinned-host staging, not P2P: rank 0 downloads only the boundary rows and rank 1 uploads them with its input metadata. The reported `transfer_ms` is exactly rank-0 payload D2H plus rank-1 input/payload H2D staging, not a peer-copy measurement. MTP is the next section; there is still no peer-copy claim.
 
 The executor supports at most five tokens per request per step, so both prefill and decode use `MAX_TOKENS=5`; prefill commits every chunk on both ranks. The last prefill chunk produces generated token 0, then each one-token decode step commits both ranks before the next. Generation stops at `--max-tokens` or the union of `generation_config.json` and `config.json` EOS ids (integer or list). Persistent pinned buffers hold the boundary and argmax downloads; there is no per-step pinned allocation/free. The JSON records every step, prefill wall time, decode mean/median wall time, and rank0/rank1/transfer wall-phase splits without adding overlapping host-enqueue and GPU intervals. `decode_warmup` isolates first-use graph instantiation buckets from `decode_steady_state`, and each step carries per-rank graph metadata. The rank-1 argmax download avoids downloading full logits or any intermediate layer outputs.
 
@@ -586,6 +586,55 @@ python3 tools/compare_generation.py \
 ```
 
 Exact prompt ids, generated ids and lengths are the default gate; prompt mismatches cannot be waived. A generated-token near-tie is not an automatic pass: inspect vLLM's top-two values and the native reference's one-BF16-ulp near-tie flag, then waive only that zero-based position with `--allow-mismatch INDEX` (repeatable). The report keeps prompt, waived and unexpected generated mismatches separate. CUDA numerics, two-context execution, graph capture with the head, tokenizer-template ids on the actual checkpoint, and end-to-end token parity remain unverified until this window runs.
+
+## Native MTP speculative decoding (prepared, not run)
+
+`docs/mtp.md` has the vLLM semantics and the native design. `--mtp N` (1..=4) runs the layer-48 drafter on rank 1's device: each round verifies `1+N` tokens on both ranks, commits the accepted prefix plus bonus on both ranks and the drafter, then drafts the next N. Greedy MTP output must equal greedy non-MTP output token for token; that equality, not acceptance length, is the correctness gate. The drafter package is exported on the desktop (CPU only, ~70 s; BF16 experts quantized to NVFP4 at export, everything else by reference):
+
+```sh
+python3 tools/export_package.py --mtp-package --reference-weights \
+  --checkpoint .local/model-full --output .local/packages/mtp.ref.qep
+(cd runtime && SM80_MTP_PACKAGE=$PWD/../.local/packages/mtp.ref.qep \
+  SM80_CHECKPOINT_DIR=$PWD/../.local/model-full \
+  cargo test --release --lib real_mtp_package -- --ignored --nocapture)
+rsync -a .local/packages/mtp.ref.qep vm131:SM80InferrenceEngine/.local/packages/
+```
+
+Desktop artifact: `.local/packages/mtp.ref.qep`, 1,415,597,056 bytes, sha256 `b3d43effbedb14e7dab747a5bf20d489be7abf04792ad3f753b84f41fb88e8ba`; mock-validated footprint 3.911 GiB total (weights 2.647) on top of rank 1's ~43.6 GiB. No new kernels: the drafter reuses the layer-0 + QSA sets (host glue, device layer/mixer/head/argmax).
+
+In an approved window, from `runtime/` on VM131 after the sync above. The A/B is the same binary and packages, `--mtp` off vs 4, on the capture prompt and on a longer prompt; the non-MTP outputs are the reference for both comparisons:
+
+```sh
+CHECKPOINT=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep \
+  --checkpoint-dir $CHECKPOINT \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --moe-tuning ../.local/timing/moe-tuning-ff.json --cuda-graph --max-context 4096 \
+  --device0 0 --device1 1 --tokenizer-command ../tools/tokenize_image.sh"
+# Capture prompt, MTP off (reference) then on.
+$GEN --max-tokens 64 \
+  --prompt 'List the integers from 1 through 20, separated by spaces.' \
+  --output ../.local/generation/native-greedy.json
+$GEN --max-tokens 64 --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --prompt 'List the integers from 1 through 20, separated by spaces.' \
+  --output ../.local/generation/native-mtp4.json
+# Longer prompt/output, same A/B.
+$GEN --max-tokens 256 \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/native-greedy-long.json
+$GEN --max-tokens 256 --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/native-mtp4-long.json
+# Also compare the MTP run against vLLM greedy ids where available.
+python3 ../tools/compare_generation.py \
+  ../.local/generation/native-mtp4.json ../.local/generation/vllm-greedy-response.json \
+  --output ../.local/generation/comparison-mtp4.json
+```
+
+Pass: `native-mtp4.json` and `native-greedy.json` carry identical `prompt_ids`, `generated_ids` and `text` (same for the long pair) — check with `python3 -c` on the two JSONs or `diff` of the `generated ids:` lines; any difference is a verify/commit bug, never a draft-quality issue (docs/mtp.md). Performance readout per run: `mtp.mean_accepted_drafts`, `mtp.mean_emitted_per_round`, `mtp.decode_tokens_per_second`, per-step `draft_ms`/`draft_glue_ms` vs the verify `wall_ms`, and `decode_steady_state` against the non-MTP run's per-token time. Expected from the vLLM hillclimb: mean acceptance ~3.1 drafts of 4 on this workload family; a much lower native number with correct tokens points at draft numerics (NVFP4-quantized experts, host glue rounding, or the gate/up split flagged in docs/mtp.md), in that order. Draft-token capture comparison is not available yet (the overlay does not record vLLM drafts; docs/mtp.md).
 
 ## Worst-element dumps for the rank outliers (prepared, not run)
 
