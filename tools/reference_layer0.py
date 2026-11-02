@@ -788,6 +788,48 @@ def run_decode_step(
     return outputs
 
 
+def run_prefill_chunks(
+    layer: Layer0Reference,
+    chunks: Sequence[np.ndarray],
+    state: RequestState,
+) -> list[RequestOutput]:
+    """One request's chunked prefill: run each chunk in order with the previous
+    chunk's final GDN conv/recurrent state as its initial state, as vLLM's
+    chunked-prefill kernel does (later chunks carry has_initial_state). The
+    request's entry pending HC block/injection applies to every token, matching
+    the sequential token walk. Chunks longer than one decode step are split
+    into 5-token sub-steps without changing the result."""
+    outputs = []
+    current = state
+    for chunk in chunks:
+        tokens = np.asarray(chunk, dtype=np.float32)
+        if tokens.ndim != 3 or tokens.shape[0] < 1:
+            raise ValueError("each prefill chunk must have shape [T>=1, HC, H]")
+        parts = []
+        for start in range(0, tokens.shape[0], 5):
+            output = run_decode_step(layer, [tokens[start : start + 5]], [current])[0]
+            parts.append(output)
+            final = output.final_state()
+            current = RequestState(
+                final.conv_history,
+                final.recurrent,
+                final.position,
+                state.pending_block,
+                state.pending_injection,
+            )
+        outputs.append(
+            parts[0]
+            if len(parts) == 1
+            else RequestOutput(
+                **{
+                    name: np.concatenate([getattr(part, name) for part in parts])
+                    for name in vars(parts[0])
+                }
+            )
+        )
+    return outputs
+
+
 def _run_layer(
     decoder: DecoderLayer,
     streams: np.ndarray,

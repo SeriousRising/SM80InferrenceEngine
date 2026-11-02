@@ -38,18 +38,81 @@ def _layer_arrays(layer, state, tokens, output, rng):
         ).astype(np.float32),
         "router_indices": output.router_indices,
         "router_weights": output.router_weights,
-        "query_start_loc": np.array([0, token_count], dtype=np.int32),
+        # Real captures pad query_start_loc to max_num_seqs+1 entries.
+        "query_start_loc": np.concatenate(
+            [[0, token_count], np.full(15, token_count)]
+        ).astype(np.int32),
     }
 
 
-def _write_sidecar(directory, stem, kind, batch):
+def _write_sidecar(directory, stem, kind, batch, index=0):
     sidecar = {
         "format": "sm80-layer0-capture/v1",
-        "step": {"kind": kind, "index": 0},
+        "step": {"kind": kind, "index": index},
         "batch": batch,
         "arrays": {},
     }
+    if kind == "prefill":
+        sidecar["prefill_chunk"] = {"index": index}
     (directory / f"{stem}.json").write_text(json.dumps(sidecar))
+
+
+def _run_tokens(layer, state, tokens):
+    token_outputs = []
+    current = state
+    for token in tokens:
+        token_output = run_decode_step(layer, [token[None]], [current])[0]
+        token_outputs.append(token_output)
+        final = token_output.final_state()
+        current = RequestState(
+            final.conv_history, final.recurrent, final.position,
+            state.pending_block, state.pending_injection,
+        )
+    output = RequestOutput(
+        **{name: np.concatenate([getattr(item, name) for item in token_outputs])
+           for name in vars(token_outputs[0])}
+    )
+    return output, current
+
+
+def _write_non_spec_step(directory, stem, kind, index, layer, state, tokens, rng):
+    output, following = _run_tokens(layer, state, tokens)
+    token_count = tokens.shape[0]
+    arrays = _layer_arrays(layer, state, tokens, output, rng)
+    before_conv = rng.standard_normal((1, layer.config.conv_dim, 7), dtype=np.float32)
+    before_conv[0, :, :3] = state.conv_history
+    after_conv = rng.standard_normal((1, layer.config.conv_dim, 7), dtype=np.float32)
+    after_conv[0, :, :3] = output.conv_states[-1]
+    arrays.update(
+        non_spec_query_start_loc=np.array([0, token_count], dtype=np.int32),
+        non_spec_state_indices=np.array([1], dtype=np.int32),
+        has_initial_state=np.array([True]),
+        prefill_has_initial_state=np.array([True]),
+        prefill_state_indices=np.array([1], dtype=np.int32),
+        prefill_chunk_index=np.array(index if kind == "prefill" else -1, dtype=np.int64),
+        num_tokens_per_request=np.array([token_count], dtype=np.int32),
+        non_spec_gdn_conv_before=before_conv,
+        non_spec_gdn_recurrent_before=state.recurrent[None].astype(np.float32),
+        non_spec_gdn_conv_after=after_conv,
+        non_spec_gdn_recurrent_after=output.recurrent_states[-1][None].astype(np.float32),
+    )
+    np.savez(directory / f"{stem}.npz", **arrays)
+    _write_sidecar(directory, stem, kind, {"num_prefills": int(kind == "prefill")}, index)
+    return following
+
+
+def write_fake_two_chunk_capture(directory, layer, gap=0):
+    """prefill_000000 (4 tokens) + prefill_000001 (3 tokens, state threaded)."""
+    rng = np.random.default_rng(93)
+    state = make_state(layer, rng)
+    shape = (layer.config.hc_count, layer.config.hidden_size)
+    first = (rng.standard_normal((4, *shape)) * 0.3).astype(np.float32)
+    second = (rng.standard_normal((3, *shape)) * 0.3).astype(np.float32)
+    state = _write_non_spec_step(directory, "prefill_000000", "prefill", 0, layer, state, first, rng)
+    if gap:
+        state = RequestState(state.conv_history, state.recurrent, state.position + gap,
+                             state.pending_block, state.pending_injection)
+    _write_non_spec_step(directory, "prefill_000001", "prefill", 1, layer, state, second, rng)
 
 
 def write_fake_capture(directory, layer):
@@ -182,6 +245,24 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn('"failed_checks": 0', output)
 
+    def test_two_prefill_chunks_pass_in_execution_order(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            write_fake_two_chunk_capture(Path(temporary), layer)
+            status, output = self.run_cli(temporary, layer)
+        self.assertEqual(status, 0)
+        report = json.loads(output)
+        self.assertEqual([step["step"] for step in report["steps"]],
+                         ["prefill_000000", "prefill_000001"])
+        self.assertEqual(report["summary"]["prefill_chunks"], 2)
+
+    def test_prefill_chunk_position_gap_is_rejected(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            write_fake_two_chunk_capture(Path(temporary), layer, gap=2)
+            with self.assertRaisesRegex(ValueError, "not contiguous|missing prefill chunk"):
+                compare_layer0.compare_capture(Path(temporary), layer)
+
     def test_non_spec_layout_passes(self):
         layer = make_tiny_layer()
         with tempfile.TemporaryDirectory() as temporary:
@@ -225,6 +306,8 @@ class CompareLayer0Tests(unittest.TestCase):
             write_fake_capture(root, layer)
             arrays = write_fake_non_spec_capture(root, layer)
             arrays["output_pending_block"][0, 0] += 0.5
+            # The prefill must end where decode_000000 starts (position 8) to pass the chunk check.
+            arrays["input_positions"] = arrays["input_positions"] - (arrays["input_positions"].max() - 7)
             np.savez(root / "prefill_000000.npz", **arrays)
             status, output = self.run_cli(temporary, layer)
         report = json.loads(output)
@@ -394,6 +477,47 @@ class ModeSummaryTests(unittest.TestCase):
         envelopes = compare_layer0.layer_envelopes(checks, [object(), Decoder()])
         self.assertEqual(envelopes["layer01"]["isolated"]["streams"]["max"], 0.2)
         self.assertEqual(envelopes["layer01"]["chained"]["streams"]["max"], 0.9)
+LONG_CAPTURE = Path(
+    "/home/charrison/Projects/SM80InferrenceEngine/.local/captures/layers0-3-long-20261102"
+)
+
+
+@unittest.skipUnless(LONG_CAPTURE.is_dir(), "long-context capture missing")
+class LongCaptureChunkTests(unittest.TestCase):
+    """The real long capture lost its second prefill chunk (prefill ends at
+    position 1616, decode_000000 starts at 2418); both Python tools must
+    reject it by name instead of comparing against incomplete history."""
+
+    def trimmed(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keys = (
+            "input_positions", "query_start_loc", "has_initial_state",
+            "layer03_qsa_positions", "layer03_input_positions",
+            "layer03_qsa_main_query_start_loc",
+        )
+        for stem in ("prefill_000000", "decode_000000"):
+            with np.load(LONG_CAPTURE / f"{stem}.npz") as capture:
+                arrays = {key: capture[key] for key in keys if key in capture.files}
+            np.savez(directory / f"{stem}.npz", **arrays)
+            (directory / f"{stem}.json").write_text(
+                (LONG_CAPTURE / f"{stem}.json").read_text()
+            )
+        return directory
+
+    def test_compare_layer0_chunk_check_names_missing_chunk(self):
+        directory = self.trimmed()
+        checker = compare_layer0._PrefillChunks()
+        with self.assertRaisesRegex(ValueError, "missing prefill chunk prefill_000001"):
+            for path, sidecar in compare_layer0.ordered_step_paths(directory):
+                with np.load(path) as capture:
+                    arrays = {name: capture[name] for name in capture.files}
+                checker.check(path, sidecar, arrays)
+
+    def test_compare_qsa_load_steps_names_missing_chunk(self):
+        import compare_qsa
+
+        with self.assertRaisesRegex(ValueError, "missing prefill chunk prefill_000001"):
+            compare_qsa.load_steps(self.trimmed(), 3)
 
 
 class Bf16UlpTests(unittest.TestCase):

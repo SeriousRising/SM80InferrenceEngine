@@ -31,6 +31,102 @@ pub struct W8a16Tuning {
     pub measurements: Vec<TuningMeasurement>,
 }
 
+pub const MOE_TUNING_FORMAT: &str = "sm80-moe-tuning/v1";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeTuningEntry {
+    pub kernel: String,
+    pub m_max: u32,
+    pub variant: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeTuningMeasurement {
+    pub kernel: String,
+    pub m: u32,
+    pub variant: String,
+    pub median_seconds: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MoeTuning {
+    pub entries: Vec<MoeTuningEntry>,
+    pub measurements: Vec<MoeTuningMeasurement>,
+}
+
+impl MoeTuning {
+    pub fn parse(text: &str) -> Result<Self, ExecutorError> {
+        let error = |message: &str| ExecutorError::Tuning(message.to_owned());
+        let root: Value = serde_json::from_str(text)
+            .map_err(|source| ExecutorError::Tuning(source.to_string()))?;
+        if root.get("format").and_then(Value::as_str) != Some(MOE_TUNING_FORMAT) {
+            return Err(error("unsupported MoE tuning table format"));
+        }
+        let mut entries = Vec::new();
+        for entry in root
+            .get("entries")
+            .and_then(Value::as_array)
+            .ok_or_else(|| error("entries must be an array"))?
+        {
+            let string = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ExecutorError::Tuning(format!("entry {key} must be a nonempty string"))
+                    })
+            };
+            let parsed = MoeTuningEntry {
+                kernel: string("kernel")?.to_owned(),
+                m_max: entry
+                    .get("m_max")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| error("entry m_max must be a positive u32"))?,
+                variant: string("variant")?.to_owned(),
+            };
+            if entries.iter().any(|other: &MoeTuningEntry| {
+                (other.kernel.as_str(), other.m_max) == (parsed.kernel.as_str(), parsed.m_max)
+            }) {
+                return Err(error("duplicate (kernel, m_max) entry"));
+            }
+            entries.push(parsed);
+        }
+        Ok(Self {
+            entries,
+            measurements: Vec::new(),
+        })
+    }
+
+    pub fn to_json(&self) -> String {
+        let value = json!({
+            "format": MOE_TUNING_FORMAT,
+            "entries": self.entries.iter().map(|entry| json!({
+                "kernel": entry.kernel,
+                "m_max": entry.m_max,
+                "variant": entry.variant,
+            })).collect::<Vec<_>>(),
+            "measurements": self.measurements.iter().map(|measurement| json!({
+                "kernel": measurement.kernel,
+                "m": measurement.m,
+                "variant": measurement.variant,
+                "median_ms": measurement.median_seconds * 1000.0,
+            })).collect::<Vec<_>>(),
+        });
+        serde_json::to_string_pretty(&value).expect("JSON values serialize") + "\n"
+    }
+
+    pub fn select(&self, kernel: &str, m: u32) -> Option<&str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kernel == kernel && entry.m_max >= m)
+            .min_by_key(|entry| entry.m_max)
+            .map(|entry| entry.variant.as_str())
+    }
+}
+
 impl W8a16Tuning {
     pub fn parse(text: &str) -> Result<Self, ExecutorError> {
         let error = |message: &str| ExecutorError::Tuning(message.to_owned());

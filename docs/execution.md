@@ -46,6 +46,8 @@ Needs a window Cody approves. Run on the desktop, not on VM131: `bash tools/capt
 
 The variant sets `SM80_CAPTURE_LAYERS=4`, so each step's `.npz` holds decoder layers 0-3 (`1` restores the layer-0-only capture). Layer 0 keeps its original unprefixed array names, so `compare_layer0.py` and `layer0-run --capture` read new captures unchanged; layer N's arrays are `layerNN_<name>`, and the sidecar's `layers` maps each captured index to its layer type. Every layer records `input_*`, `output_*`, `router_*` and `attn_output` (token-mixer output after its output projection). GDN layers 1-2 add the same state indices and `*_gdn_{conv,recurrent}_{before,after}` arrays as layer 0. Layer 1 (vLLM applies PLE for `ple_layer_ids` entry 2 at layer index 1, before the attention HC mix) adds `ple_*`: input streams, token IDs, n-gram context and IDs, raw FP8 table rows (exact in float32), the global scale, dequantized rows, kv_proj key/value, gate outputs, short-conv cache rows before/after with their slots, short-conv metadata (`ple_meta_*`) and output streams. QSA layer 3 adds `qsa_*`: BF16 indexer input `qsa_projected_qk`, positions, q/k/v after norm/RoPE, output gate, packed top-k selection, gated attention output before o_proj, main/raw/compressed metadata, and the K/V, raw-key and compressed-key cache rows written this step with their slots. The indexer's internal normalized q and compressed keys are computed inside a fused kernel and are recorded only through the side-cache rows. `python3 tools/inspect_capture.py <dir> [--step decode_000003]` lists arrays and shapes per layer. Each decode step grows from 35 MB to an estimated 110 MB (not yet measured).
 
+vLLM runs with chunked prefill (`enable_chunked_prefill=True`, `max_num_batched_tokens=2048`), so a prompt past one chunk is recorded as several prefill steps: `prefill_000000`, `prefill_000001`, ... in order, until the first decode step, then the usual 8 decode steps. Each chunk's sidecar carries `prefill_chunk` (index, first/last position, token count) and its arrays carry `prefill_chunk_index` beside the usual `query_start_loc`, positions, initial-state mask and state slots; later chunks have `has_initial_state`/`prefill_has_initial_state` set and their GDN `*_before` state is the previous chunk's `*_after` state. Native capture mode, `compare_layer0.py`/`compare_qsa.py` and `inspect_capture.py` consume every chunk in order and fail by name when a chunk is missing or its positions do not continue the previous chunk; `compare_layer0.py` reports steps in that execution order (prefill chunks before decode steps, not filename order). A long-prompt capture that pushes decode past 2,048 positions is taken with `CAPTURE_PROMPT_FILE=.local/prompts/long-9k.txt bash tools/capture_layer0.sh <dir>`; the script requires at least one prefill chunk, exactly 8 decode steps and a `.json` sidecar per `.npz`, and prints the chunk count.
+
 The capture variant runs vLLM's BF16 path. The native executor uses the W8A16 copy for `in_proj_qkvz`, so native-vs-capture differences include that int8 rounding; it is expected to sit inside the 0.02 layer-output tolerance but has not been measured.
 
 ## Unit H CUDA driver smoke (prepared, not run)
@@ -283,6 +285,62 @@ done
 ```
 
 Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps; compare `host_enqueue_median_ms` and `gpu_median_ms` against the Unit T numbers. Add `--kernel-timing` to one run for the per-kernel breakdown.
+
+## NVFP4 MoE variants and tuning (prepared, not run)
+
+`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, and each median is the sum of alignment and projection time for that repetition. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured.
+
+Rebuild both kernel sets in the serving image without network access, then tune and run the gates from `runtime/` on VM131 in an approved window:
+
+```sh
+# VM131, before GPU timing: rebuild the AOT cubins and manifests.
+ssh vm131 'cd SM80InferrenceEngine && for set in layer0 qsa; do
+  docker run --rm --network none --entrypoint /opt/v/bin/python -v "$PWD:/repo" -w /repo \
+    qwen38-pp2:rebuilt tools/build_kernels.py --set $set --out build/kernels/$set || exit
+done'
+
+# From runtime/ on VM131.
+mkdir -p ../.local/timing
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+cargo run --release --bin layer0-run -- $RANGE \
+  --tune-moe ../.local/timing/moe-tuning.json \
+  --capture ../.local/captures/layers0-3-20261101 --step decode_000003 --bench 50 || exit
+
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --moe-tuning ../.local/timing/moe-tuning.json \
+    --bench 50 --timing-json ../.local/timing/moe-range0-3-$shape.json || exit
+done
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --moe-tuning ../.local/timing/moe-tuning.json \
+    --bench 50 --timing-json "../.local/timing/moe-range0-3-capture-$step.json" || exit
+done
+
+# Per-kernel breakdown, including moe_align_block_size when grouped is selected at M=48.
+cargo run --release --bin layer0-run -- $RANGE \
+  --input ../.local/e1-range0-3-s2-b16-s2.inputs.npz \
+  --expected ../.local/e1-range0-3-s2-b16-s2.npz \
+  --moe-tuning ../.local/timing/moe-tuning.json --kernel-timing \
+  --bench 10 --timing-json ../.local/timing/moe-align-kernel-timing.json || exit
+# Graph replay and graph-vs-eager bit comparison with the same tuned variants.
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --cuda-graph \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --moe-tuning ../.local/timing/moe-tuning.json \
+    --bench 50 --timing-json "../.local/timing/moe-graph-capture-$step.json" || exit
+done
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" --compare-eager \
+    --moe-tuning ../.local/timing/moe-tuning.json || exit
+done
+```
+
+Pass: `OVERALL PASS` on all three E1 shapes and `capture-range PASS` on every decode step, with exact QSA selections. Graph runs must also pass every capture, and every `--compare-eager` run must report `passed` with `first_difference: null` and at least two replayed steps. Compare per-kernel medians, including `moe_align_block_size` when grouped is selected, and whole-step GPU time with the untuned Unit V runs; retain the table only if correctness passes and the selected variants improve the target M buckets. SM80 variant speed and MMA numerics are unverified until these commands complete.
 
 ## CUDA graphs for the range step (prepared, not run)
 

@@ -138,14 +138,19 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"N": 640, "BLOCK_N": 1024}, 4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
+            "moe_align_block_size", moe.moe_align_block_size_kernel,
+            {"topk_ids": "*i32", "sorted_pairs": "*i32", "block_expert_ids": "*i32", "block_count": "*i32", "M": "i32"},
+            {"E": 512, "TOPK": 10, "BLOCK_M": 16, "BLOCK_PAIRS": 1024}, 4, 2, "(1, 1, 1)",
+        ),
+        KernelSpec(
             "nvfp4_gate_up", moe.nvfp4_gate_up_kernel,
-            {"x": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_ids": "*i32", "act": "*bf16"},
+            {"x": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_ids": "*i32", "act": "*bf16", "sorted_pairs": "*i32", "block_expert_ids": "*i32", "block_count": "*i32", "M": "i32"},
             {"K": 2560, "N": 640, "TOPK": 10, "GSTRIDE": 2, "BLOCK_N": 32, "BLOCK_K": 128},
             4, 3, "(M * 10 * 20, 1, 1)",
         ),
         KernelSpec(
             "nvfp4_down", moe.nvfp4_down_kernel,
-            {"act": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_weights": "*fp32", "topk_ids": "*i32", "out": "*bf16"},
+            {"act": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_weights": "*fp32", "topk_ids": "*i32", "out": "*bf16", "sorted_pairs": "*i32", "block_expert_ids": "*i32", "block_count": "*i32", "M": "i32"},
             {"K": 2560, "N": 640, "TOPK": 10, "BLOCK_N": 32, "BLOCK_K": 128},
             4, 3, "(M * 10 * 80, 1, 1)",
         ),
@@ -200,6 +205,30 @@ def w8a16_variants(default: KernelSpec) -> list[tuple[str, KernelSpec]]:
             f"n{block_n}_k{block_k}_w{warps}",
             replace(default, constants=constants, num_warps=warps,
                     grid=f"(cdiv(M, 16), cdiv(N, {block_n}), 1)"),
+        ))
+    return variants
+
+
+def moe_variants(
+    default: KernelSpec, grouped: Callable[..., Any], output_width: int,
+) -> list[tuple[str, KernelSpec]]:
+    variants = []
+    for block_n, block_k in ((16, 128),):
+        constants = {**default.constants, "BLOCK_N": block_n, "BLOCK_K": block_k}
+        variants.append((
+            f"n{block_n}_k{block_k}_w4",
+            replace(default, constants=constants,
+                    grid=f"(M * 10 * {output_width // block_n}, 1, 1)"),
+        ))
+    for block_k in (128,):
+        constants = {
+            **default.constants, "E": 512, "BLOCK_M": 16,
+            "BLOCK_N": 32, "BLOCK_K": block_k,
+        }
+        variants.append((
+            f"grouped_m16_n32_k{block_k}_w4",
+            replace(default, function=grouped, constants=constants,
+                    grid=f"(M * 10 * {output_width // 32}, 1, 1)"),
         ))
     return variants
 
@@ -328,9 +357,18 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
     kernels = []
     for spec in KERNEL_SETS[kernel_set]():
         entry = compile_kernel(spec, out)
+        variants = []
         if spec.name == "w8a16_gemm":
+            variants = w8a16_variants(spec)
+        elif spec.name in ("nvfp4_gate_up", "nvfp4_down"):
+            from kernels.layer0 import moe
+
+            grouped = (moe.nvfp4_gate_up_grouped_kernel if spec.name == "nvfp4_gate_up"
+                       else moe.nvfp4_down_grouped_kernel)
+            variants = moe_variants(spec, grouped, 640 if spec.name == "nvfp4_gate_up" else 2560)
+        if variants:
             entry["variants"] = []
-            for label, variant in w8a16_variants(spec):
+            for label, variant in variants:
                 compiled = compile_kernel(variant, out, f"{spec.name}.{label}")
                 del compiled["arguments"]
                 compiled["name"] = label
