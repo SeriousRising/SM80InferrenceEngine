@@ -120,15 +120,8 @@ def moe_align_block_size_kernel(
     positions = expert_block_starts * BLOCK_M + ranks
     tl.store(sorted_pairs + positions, sorted_pair_values, mask=in_range)
 
-    block_experts = tl.sum(
-        tl.where(
-            (offs[:, None] >= block_starts[None, :]) & (offs[:, None] < block_ends[None, :]),
-            experts[None, :],
-            0,
-        ),
-        axis=1,
-    )
-    tl.store(block_expert_ids + offs, block_experts, mask=offs < total_blocks)
+    # Every block holds at least one real pair, so these writes cover all blocks; same-block pairs write the same id.
+    tl.store(block_expert_ids + expert_block_starts + ranks // BLOCK_M, sorted_experts, mask=in_range)
     tl.store(block_count, total_blocks)
 
 
