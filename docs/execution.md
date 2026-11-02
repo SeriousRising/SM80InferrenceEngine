@@ -327,7 +327,7 @@ ssh vm131 'cd SM80InferrenceEngine && sha256sum .local/packages/layers0-23.ref.q
 
 ## NVFP4 MoE variants and tuning (prepared, not run)
 
-`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, and each median is the sum of alignment and projection time for that repetition. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. `--moe-tuning` also works with the full 0-23 range and `--replay`. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured. Alignment buffers are fixed scratch allocations shared by layer launches, so they remain valid during graph capture and replay.
+`docs/kernels-moe.md` has the bottleneck analysis and the decode-variant design. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4`, a fat-tile build, `grouped_m16_n32_k128_w4`, two GEMV builds and the split-K pair `splitk5_n32_k128_w4`/`_fin`; every cubin is hash-checked at load, and load rejects a split-K build without its finalize partner. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync; split-K execution adds one finalize launch per projection and uses a fixed 39.06 MiB FP32 partials scratch. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times every candidate build of both projections at M = 1, 2, 3, 4, 5, 8, 16, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, every split-K repetition includes its finalize, and each median is the sum of that repetition's kernel times. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. `--moe-tuning` also works with the full 0-23 range and `--replay`. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured. Alignment buffers are fixed scratch allocations shared by layer launches, so they remain valid during graph capture and replay.
 
 Rebuild both kernel sets in the serving image without network access, then tune and run the gates from `runtime/` on VM131 in an approved window:
 
@@ -384,7 +384,7 @@ E1 (loop 2) has measured envelopes only for layers 0-3, so its `OVERALL` is FAIL
 # From runtime/ on VM131.
 mkdir -p ../.local/timing
 PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
-RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+RANGE="--package ../.local/packages/layers0-3.ref.qep --checkpoint-dir $PLE --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
 cargo run --release --bin layer0-run -- $RANGE \
   --tune-moe ../.local/timing/moe-tuning.json \
   --capture ../.local/captures/layers0-3-20261101 --step decode_000003 --bench 50 || exit
@@ -402,7 +402,16 @@ for step in decode_00000{0..7}; do
     --bench 50 --timing-json "../.local/timing/moe-range0-3-capture-$step.json" || exit
 done
 
-# Per-kernel breakdown, including moe_align_block_size when grouped is selected at M=48.
+# Per-kernel breakdown: tuned vs default on a 5-token capture step (the decode
+# target), and at M=48 including moe_align_block_size when grouped is selected.
+for table in tuned default; do
+  extra="--moe-tuning ../.local/timing/moe-tuning.json"
+  [ "$table" = default ] && extra=""
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step decode_000003 \
+    $extra --kernel-timing \
+    --bench 50 --timing-json "../.local/timing/moe-kernel-timing-$table.json" || exit
+done
 cargo run --release --bin layer0-run -- $RANGE \
   --input ../.local/e1-range0-3-s2-b16-s2.inputs.npz \
   --expected ../.local/e1-range0-3-s2-b16-s2.npz \

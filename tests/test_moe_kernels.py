@@ -181,14 +181,15 @@ def run_checks(gpu=False):
             for tensor, array in zip(tensors, arrays, strict=True):
                 array[:] = tensor.cpu().numpy().view(array.dtype)
 
-    def launch(spec, grid, arrays, constants):
+    def launch(spec, grid, arrays, constants, tokens=None):
+        tokens = m if tokens is None else tokens
         tensors = device_arrays(arrays)
         if gpu:
             spec.function[grid](
-                *tensors, m, **constants, num_warps=spec.num_warps, num_stages=spec.num_stages
+                *tensors, tokens, **constants, num_warps=spec.num_warps, num_stages=spec.num_stages
             )
         else:
-            spec.function[grid](*tensors, m, **constants)
+            spec.function[grid](*tensors, tokens, **constants)
         copy_back(tensors, arrays)
 
     def check_alignment(tokens, routing, label):
@@ -234,42 +235,82 @@ def run_checks(gpu=False):
     copy_back(align_tensors, align_args)
     assert 2 < block_count[0] <= pairs
 
-    specs = {spec.name: spec for spec in kernel_specs() if spec.name.startswith("nvfp4_")}
-    for name, output_width in (("nvfp4_gate_up", n), ("nvfp4_down", k)):
+    def run_projection(name, tokens, pair_total, padded, routing, act_in, expected, only=None):
         default = specs[name]
         grouped = moe.nvfp4_gate_up_grouped_kernel if name == "nvfp4_gate_up" else moe.nvfp4_down_grouped_kernel
+        output_width = n if name == "nvfp4_gate_up" else k
         variants = [("default", default), *moe_variants(default, grouped, output_width)]
+        by_label = dict(variants)
         default_bits = None
         for label, spec in variants:
+            if label.endswith("_fin"):
+                continue
+            if only is not None and label not in only:
+                continue
             constants = {
                 key: value for key, value in spec.constants.items()
                 if key not in ("E", "BLOCK_M")
             }
             constants.update(K=k, N=n, TOPK=topk)
-            tiles = output_width // constants["BLOCK_N"]
             if "E" in spec.constants:
                 constants.update(E=e, BLOCK_M=16)
-                grid = (padded_pairs * tiles,)
-            else:
-                grid = (padded_pairs * tiles,)
+            tiles = output_width // constants["BLOCK_N"]
             metadata = [sorted_pairs, block_expert_ids, block_count]
+            phases = [(spec, (padded * tiles,), constants)]
+            if label.startswith("splitk"):
+                splits = constants["MOE_SPLITS"]
+                width = 2 * n if name == "nvfp4_gate_up" else k
+                partials = np.full(splits * pair_total * width, np.nan, dtype=np.float32)
+                metadata = [partials, block_expert_ids, block_count]
+                phases[0] = (spec, (padded * tiles * splits,), constants)
+                fin = by_label[f"{label}_fin"]
+                fin_constants = {
+                    key: value for key, value in fin.constants.items()
+                    if key not in ("E", "BLOCK_M")
+                }
+                fin_constants.update(K=k, N=n, TOPK=topk)
+                phases.append((fin, (padded,), fin_constants))
             if name == "nvfp4_gate_up":
-                out = np.full((padded_pairs, n), 0x7E7E, dtype=np.uint16)
-                launch(spec, grid, [x, w13, s13, g13, ids, out, *metadata], constants)
-                expected = expected_act
+                out = np.full((padded, n), 0x7E7E, dtype=np.uint16)
+                arrays = [act_in, w13, s13, g13, routing, out, *metadata]
             else:
-                out = np.full((padded_pairs, k), 0x7E7E, dtype=np.uint16)
-                act = to_bf16(expected_act)
-                launch(spec, grid, [act, w2, s2, g2, weights, ids, out, *metadata], constants)
-                expected = expected_out
-            got = from_bf16(out[:pairs])
-            np.testing.assert_allclose(got, expected, rtol=2e-2, atol=2e-2, err_msg=f"{name}/{label}")
-            np.testing.assert_array_equal(out[pairs:], 0x7E7E, err_msg=f"{name}/{label} padding")
+                out = np.full((padded, k), 0x7E7E, dtype=np.uint16)
+                arrays = [act_in, w2, s2, g2, weights[:pair_total], routing, out, *metadata]
+            for phase_spec, grid, phase_constants in phases:
+                launch(phase_spec, grid, arrays, phase_constants, tokens=tokens)
+            got = from_bf16(out[:pair_total])
+            tag = f"{name}/{label} m={tokens}"
+            np.testing.assert_allclose(got, expected, rtol=2e-2, atol=2e-2, err_msg=tag)
+            np.testing.assert_array_equal(out[pair_total:], 0x7E7E, err_msg=f"{tag} padding")
             if default_bits is None:
                 default_bits = out.copy()
+            elif label.startswith(("n16_", "grouped_")):
+                # Same BLOCK_K tiling and reduction order as the default build.
+                np.testing.assert_array_equal(out, default_bits, err_msg=f"{tag} vs default")
             else:
-                np.testing.assert_array_equal(out, default_bits, err_msg=f"{name}/{label} vs default")
-            print(f"PASS {name}/{label}", flush=True)
+                # Documented reduction-order change (fat K tiles, GEMV lanes,
+                # split-K partial sums): values must still track the default.
+                np.testing.assert_allclose(
+                    got, from_bf16(default_bits[:pair_total]),
+                    rtol=2e-2, atol=2e-2, err_msg=f"{tag} vs default",
+                )
+            print(f"PASS {tag}", flush=True)
+
+    specs = {spec.name: spec for spec in kernel_specs() if spec.name.startswith("nvfp4_")}
+    run_projection("nvfp4_gate_up", m, pairs, padded_pairs, ids, x, expected_act)
+    run_projection("nvfp4_down", m, pairs, padded_pairs, ids, to_bf16(expected_act), expected_out)
+    decode_variants = {
+        "default", "gemv_n32_k256_w4", "gemv_n16_k128_w2",
+        "gemv_n32_k128_w4", "splitk5_n32_k128_w4",
+    }
+    run_projection(
+        "nvfp4_gate_up", 1, topk, topk, ids[:topk], x[:1], expected_act[:topk],
+        only=decode_variants,
+    )
+    run_projection(
+        "nvfp4_down", 1, topk, topk, ids[:topk], to_bf16(expected_act[:topk]),
+        expected_out[:topk], only=decode_variants,
+    )
 
 
 if __name__ == "__main__":

@@ -67,7 +67,10 @@ const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
 /// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
 pub const W8A16_TUNE_M: [u32; 9] = [1, 2, 4, 8, 16, 32, 48, 64, 80];
 /// M values `--tune-moe` measures on both real NVFP4 expert projections.
-pub const MOE_TUNE_M: [u32; 5] = [1, 5, 20, 48, 80];
+pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
+/// K slices of the `splitk*` MoE builds; the FP32 partials scratch is sized for it and
+/// kernel builds are checked against it at load (`MOE_SPLITS` in `KERNEL_CONSTANTS`).
+pub(crate) const MOE_SPLITS: usize = 5;
 /// Captured step buckets kept per executor. Past 2,048 QSA positions the bucket key
 /// changes every few steps, so without a cap a long decode would accumulate graphs
 /// that never replay; at the cap new buckets simply stay eager.
@@ -1381,6 +1384,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::Manifest(
                 "kernel set does not match the executor ABI".to_owned(),
             ));
+        }
+        for name in ["nvfp4_gate_up", "nvfp4_down"] {
+            let spec = &kernels[name];
+            for variant in &spec.variants {
+                if variant.name.starts_with("splitk") && !variant.name.ends_with("_fin") {
+                    let finalize = format!("{}_fin", variant.name);
+                    if !spec.variants.iter().any(|build| build.name == finalize) {
+                        return Err(ExecutorError::Manifest(format!(
+                            "{name} variant {} has no {finalize} build",
+                            variant.name
+                        )));
+                    }
+                }
+            }
         }
         if qsa.is_some() {
             let directory = options.qsa_kernels.as_deref().ok_or_else(|| {
@@ -2781,7 +2798,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         }
-        self.launch_spec(
+        let gate_meta = if gate_up_build.name.starts_with("splitk") {
+            self.scratch.moe_splitk_partials.as_arg()
+        } else {
+            self.scratch.sorted_expert_pairs.as_arg()
+        };
+        self.launch_moe_projection(
             "nvfp4_gate_up",
             gate_up_build,
             batch,
@@ -2794,13 +2816,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.tensor(&name("experts.w13_weight_scale_2"))?.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_act.as_arg(),
-                self.scratch.sorted_expert_pairs.as_arg(),
+                gate_meta,
                 self.scratch.expert_block_ids.as_arg(),
                 self.scratch.expert_block_count.as_arg(),
                 (batch as i32).into(),
             ],
         )?;
-        self.launch_spec(
+        let down_meta = if down_build.name.starts_with("splitk") {
+            self.scratch.moe_splitk_partials.as_arg()
+        } else {
+            self.scratch.sorted_expert_pairs.as_arg()
+        };
+        self.launch_moe_projection(
             "nvfp4_down",
             down_build,
             batch,
@@ -2814,7 +2841,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.router_weights.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_partial.as_arg(),
-                self.scratch.sorted_expert_pairs.as_arg(),
+                down_meta,
                 self.scratch.expert_block_ids.as_arg(),
                 self.scratch.expert_block_count.as_arg(),
                 (batch as i32).into(),
@@ -2922,6 +2949,38 @@ impl<'ctx> Layer0Executor<'ctx> {
             .and_then(|tuning| tuning.select(name, m))
             .and_then(|variant| spec.variants.iter().find(|build| build.name == variant))
             .unwrap_or(spec)
+    }
+
+    /// The finalize build paired with a `splitk*` partial build, if `build` is one.
+    /// Load rejects a partial build without its `{label}_fin` partner.
+    fn moe_finalize_build(&self, name: &str, build: &KernelSpec) -> Option<&KernelSpec> {
+        if !build.name.starts_with("splitk") || build.name.ends_with("_fin") {
+            return None;
+        }
+        let finalize = format!("{}_fin", build.name);
+        self.kernels[name]
+            .variants
+            .iter()
+            .find(|variant| variant.name == finalize)
+    }
+
+    /// Launches one expert projection. Split-K builds take their FP32 partials in the
+    /// sorted-pairs argument slot (the caller picks that argument) and are followed by
+    /// their finalize build with the same arguments.
+    fn launch_moe_projection(
+        &self,
+        name: &str,
+        build: &KernelSpec,
+        m: u32,
+        b: u32,
+        n: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        self.launch_spec(name, build, m, b, n, arguments)?;
+        if let Some(finalize) = self.moe_finalize_build(name, build) {
+            self.launch_spec(name, finalize, m, b, n, arguments)?;
+        }
+        Ok(())
     }
 
     /// Times every W8A16 build at each M on the real in_proj_qkvz shape and picks the fastest
@@ -3041,7 +3100,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let spec = &self.kernels[name];
                 let mut best: Option<(f64, &str)> = None;
                 for build in std::iter::once(spec).chain(&spec.variants) {
+                    if build.name.ends_with("_fin") {
+                        continue;
+                    }
                     let grouped = build.name.starts_with("grouped_");
+                    let splitk = build.name.starts_with("splitk");
                     let launch = || {
                         let prefix = format!("layers.{}.mlp.experts.", self.layers[0]);
                         if grouped {
@@ -3059,8 +3122,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 ],
                             )?;
                         }
+                        let meta = if splitk {
+                            self.scratch.moe_splitk_partials.as_arg()
+                        } else {
+                            self.scratch.sorted_expert_pairs.as_arg()
+                        };
                         if name == "nvfp4_gate_up" {
-                            self.launch_spec(
+                            self.launch_moe_projection(
                                 name,
                                 build,
                                 m,
@@ -3075,14 +3143,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                                         .as_arg(),
                                     self.scratch.router_ids.as_arg(),
                                     self.scratch.expert_act.as_arg(),
-                                    self.scratch.sorted_expert_pairs.as_arg(),
+                                    meta,
                                     self.scratch.expert_block_ids.as_arg(),
                                     self.scratch.expert_block_count.as_arg(),
                                     (m as i32).into(),
                                 ],
                             )
                         } else {
-                            self.launch_spec(
+                            self.launch_moe_projection(
                                 name,
                                 build,
                                 m,
@@ -3097,7 +3165,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                                     self.scratch.router_weights.as_arg(),
                                     self.scratch.router_ids.as_arg(),
                                     self.scratch.expert_partial.as_arg(),
-                                    self.scratch.sorted_expert_pairs.as_arg(),
+                                    meta,
                                     self.scratch.expert_block_ids.as_arg(),
                                     self.scratch.expert_block_count.as_arg(),
                                     (m as i32).into(),
@@ -3115,7 +3183,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let timed = std::mem::take(&mut *self.timed_kernels.borrow_mut());
                     launched?;
                     self.stream.synchronize()?;
-                    let launches_per_repetition = if grouped { 2 } else { 1 };
+                    let launches_per_repetition = if grouped || splitk { 2 } else { 1 };
                     let mut samples = timed
                         .chunks(launches_per_repetition)
                         .map(|launches| {
@@ -3420,6 +3488,7 @@ const KERNEL_CONSTANTS: &[(&str, usize)] = &[
     ("MAX_TOKENS", MAX_TOKENS),
     ("STATE_LEN", PLE_STATE_LEN),
     ("TOPK", 10),
+    ("MOE_SPLITS", MOE_SPLITS),
     ("PAGE", PAGE),
     ("RING", RING),
     ("RATIO", COMPRESS_RATIO),
@@ -3536,6 +3605,12 @@ fn load_moe_tuning(
                 )));
             }
         };
+        if entry.variant.ends_with("_fin") {
+            return Err(ExecutorError::Tuning(format!(
+                "{} variant {} is a split-K finalize build, not a tuning choice",
+                entry.kernel, entry.variant
+            )));
+        }
         if entry.variant != DEFAULT_VARIANT
             && !spec
                 .variants
@@ -3867,6 +3942,9 @@ struct Scratch<'ctx> {
     router_ids: DeviceBuffer<'ctx, i32>,
     router_weights: DeviceBuffer<'ctx, f32>,
     sorted_expert_pairs: DeviceBuffer<'ctx, i32>,
+    /// FP32 `[MOE_SPLITS, pairs, width]` partials of the split-K MoE builds, passed in
+    /// the sorted-pairs argument slot; sized for the wider down projection.
+    moe_splitk_partials: DeviceBuffer<'ctx, f32>,
     expert_block_ids: DeviceBuffer<'ctx, i32>,
     expert_block_count: DeviceBuffer<'ctx, i32>,
     expert_act: DeviceBuffer<'ctx, u16>,
@@ -3921,7 +3999,7 @@ impl<'ctx> Scratch<'ctx> {
                 + 640
                 + 1)
             + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS);
-        let four_byte = flat * (10 + 10 + 3 + 10 * 16 + 10)
+        let four_byte = flat * (10 + 10 + 3 + 10 * 16 + 10 + MOE_SPLITS * 10 * HIDDEN_SIZE)
             + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2)
             + 1
             + 1
@@ -3964,6 +4042,7 @@ impl<'ctx> Scratch<'ctx> {
             router_ids: ctx.allocate(flat * 10)?,
             router_weights: ctx.allocate(flat * 10)?,
             sorted_expert_pairs: ctx.allocate(flat * 10 * 16)?,
+            moe_splitk_partials: ctx.allocate(MOE_SPLITS * flat * 10 * HIDDEN_SIZE)?,
             expert_block_ids: ctx.allocate(flat * 10)?,
             expert_block_count: ctx.allocate(1)?,
             expert_act: ctx.allocate(flat * 10 * 640)?,

@@ -1799,6 +1799,54 @@ fn moe_tuning_selects_pair_and_grouped_variants_per_kernel() {
 }
 
 #[test]
+fn moe_tuning_splitk_and_gemv_builds_launch_their_phases() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = write_moe_tuning(
+        &directory,
+        &[
+            ("nvfp4_gate_up", 5, "splitk5_n32_k128_w4"),
+            ("nvfp4_down", 5, "gemv_n32_k128_w4"),
+            ("nvfp4_gate_up", 80, "default"),
+            ("nvfp4_down", 80, "default"),
+        ],
+    );
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(request, 5)]).unwrap();
+    let launches = mock::launches();
+    let names: Vec<_> = launches.iter().map(|launch| launch.name.as_str()).collect();
+    let partial = names
+        .iter()
+        .position(|name| *name == "nvfp4_gate_up_splitk_kernel")
+        .unwrap();
+    assert_eq!(launches[partial].grid, [5 * 10 * 20 * 5, 1, 1]);
+    assert_eq!(names[partial + 1], "nvfp4_gate_up_splitk_finalize_kernel");
+    assert_eq!(launches[partial + 1].grid, [5 * 10, 1, 1]);
+    let down = launches
+        .iter()
+        .find(|launch| launch.name == "nvfp4_down_gemv_kernel")
+        .unwrap();
+    assert_eq!(down.grid, [5 * 800, 1, 1]);
+    assert!(!names.contains(&"moe_align_block_size_kernel"));
+    // The default step has 29 launches; the gate-up finalize adds one.
+    assert_eq!(launches.len(), 30);
+    executor.commit(request, 0).unwrap();
+    executor.release(request).unwrap();
+
+    let bad = write_moe_tuning(
+        &directory,
+        &[("nvfp4_gate_up", 5, "splitk5_n32_k128_w4_fin")],
+    );
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &bad),
+        Err(ExecutorError::Tuning(message)) if message.contains("finalize")
+    ));
+}
+
+#[test]
 fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
     let ctx = context();
     let package = tiny_package();
@@ -1809,8 +1857,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 19 kernels (16 + two PLE kernels + MoE alignment), 17 W8A16 and 2 x 2 MoE variants.
-    assert_eq!(resolved, 19 + 17 + 4);
+    // 19 kernels (16 + two PLE kernels + MoE alignment), 17 W8A16 and 2 x 7 MoE variants.
+    assert_eq!(resolved, 19 + 17 + 14);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -1900,12 +1948,14 @@ fn tune_moe_times_both_projections_and_every_variant() {
     let routing = tuning_routing();
     let tuning = executor.tune_moe(&[1, 48], 2, &routing).unwrap();
     let launches = mock::launches();
-    assert_eq!(launches.len(), 80);
+    // Per (M, projection): 5 launches of each of 7 candidates, with grouped builds
+    // adding alignment and split-K builds adding their finalize (9 kernels per set).
+    assert_eq!(launches.len(), 2 * 2 * 5 * 9);
     assert_eq!(launches[0].name, "nvfp4_gate_up_kernel");
     assert_eq!(launches[0].grid, [200, 1, 1]);
-    assert_eq!(launches[20].name, "nvfp4_down_kernel");
-    assert_eq!(launches[20].grid, [800, 1, 1]);
-    assert_eq!(launches[40].grid, [48 * 200, 1, 1]);
+    assert_eq!(launches[45].name, "nvfp4_down_kernel");
+    assert_eq!(launches[45].grid, [800, 1, 1]);
+    assert_eq!(launches[90].grid, [48 * 200, 1, 1]);
     assert_eq!(
         launches
             .iter()
@@ -1913,10 +1963,19 @@ fn tune_moe_times_both_projections_and_every_variant() {
             .count(),
         20
     );
-    assert_eq!(tuning.measurements.len(), 12);
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name.ends_with("_splitk_finalize_kernel"))
+            .count(),
+        20
+    );
+    assert_eq!(tuning.measurements.len(), 28);
     assert_eq!(tuning.entries.len(), 4);
     assert!(tuning.measurements.iter().all(|measurement| {
-        let expected = if measurement.variant.starts_with("grouped_") {
+        let expected = if measurement.variant.starts_with("grouped_")
+            || measurement.variant.starts_with("splitk")
+        {
             0.0025
         } else {
             0.00125

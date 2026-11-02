@@ -105,21 +105,47 @@ class KernelManifestTest(unittest.TestCase):
             self.assertEqual(variant["cubin"], f"w8a16_gemm.{variant['name']}.cubin")
 
     def test_moe_variants_have_pair_and_grouped_builds(self):
-        for name, width in (("nvfp4_gate_up", 640), ("nvfp4_down", 2560)):
+        gate_labels = [
+            "n16_k128_w4", "n64_k256_w4", "grouped_m16_n32_k128_w4",
+            "gemv_n32_k256_w4", "gemv_n16_k128_w2",
+            "splitk5_n32_k128_w4", "splitk5_n32_k128_w4_fin",
+        ]
+        down_labels = [
+            "n16_k128_w4", "n64_k128_w4", "grouped_m16_n32_k128_w4",
+            "gemv_n32_k128_w4", "gemv_n16_k128_w2",
+            "splitk5_n32_k128_w4", "splitk5_n32_k128_w4_fin",
+        ]
+        for name, width, labels in (
+            ("nvfp4_gate_up", 640, gate_labels), ("nvfp4_down", 2560, down_labels),
+        ):
             kernel = next(k for k in self.manifest["kernels"] if k["name"] == name)
             self.assertEqual(kernel["arguments"][-1], {"name": "M", "type": "i32"})
-            self.assertEqual(len(kernel["variants"]), 2)
+            self.assertEqual([variant["name"] for variant in kernel["variants"]], labels)
             for variant in kernel["variants"]:
+                label = variant["name"]
                 block_n = variant["constexprs"]["BLOCK_N"]
-                tiles = width // block_n
-                if variant["name"].startswith("grouped_"):
+                if label.endswith("_fin"):
+                    self.assertEqual(variant["entry_symbol"], f"{name}_splitk_finalize_kernel")
+                    self.assertEqual(variant["constexprs"]["MOE_SPLITS"], 5)
+                    self.assertEqual(variant["grid"], "(M * 10, 1, 1)")
+                elif label.startswith("splitk"):
+                    self.assertEqual(variant["entry_symbol"], f"{name}_splitk_kernel")
+                    self.assertEqual(variant["constexprs"]["MOE_SPLITS"], 5)
+                    self.assertEqual(
+                        variant["grid"], f"(M * 10 * {width // block_n * 5}, 1, 1)"
+                    )
+                elif label.startswith("grouped_"):
                     self.assertEqual(variant["constexprs"]["E"], 512)
                     self.assertEqual(variant["constexprs"]["BLOCK_M"], 16)
                     self.assertEqual(variant["entry_symbol"], f"{name}_grouped_kernel")
-                    self.assertEqual(variant["grid"], f"(M * 10 * {tiles}, 1, 1)")
+                    self.assertEqual(variant["grid"], f"(M * 10 * {width // block_n}, 1, 1)")
+                elif label.startswith("gemv_"):
+                    self.assertEqual(variant["entry_symbol"], f"{name}_gemv_kernel")
+                    self.assertEqual(variant["grid"], f"(M * 10 * {width // block_n}, 1, 1)")
                 else:
-                    self.assertEqual(variant["grid"], f"(M * 10 * {tiles}, 1, 1)")
-                self.assertEqual(variant["cubin"], f"{name}.{variant['name']}.cubin")
+                    self.assertEqual(variant["entry_symbol"], f"{name}_kernel")
+                    self.assertEqual(variant["grid"], f"(M * 10 * {width // block_n}, 1, 1)")
+                self.assertEqual(variant["cubin"], f"{name}.{label}.cubin")
 
     def test_reference_steps_have_kernels(self):
         names = {kernel["name"] for kernel in self.manifest["kernels"]}
