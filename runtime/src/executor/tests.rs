@@ -5841,3 +5841,183 @@ fn marlin_backend_repacks_then_launches_all_decode_shapes() {
         );
     }
 }
+
+#[test]
+fn gemm_family_parse_and_selection_rules() {
+    assert_eq!(
+        GemmFamily::parse_list("hc,router").unwrap(),
+        [GemmFamily::Hc, GemmFamily::Router]
+    );
+    assert_eq!(
+        GemmFamily::parse_list(" hc ,hc, shared ").unwrap(),
+        [GemmFamily::Hc, GemmFamily::SharedExpert]
+    );
+    assert_eq!(GemmFamily::parse_list("all").unwrap(), GemmFamily::ALL);
+    assert!(GemmFamily::parse_list("").is_err());
+    assert!(GemmFamily::parse_list("hc,bogus").is_err());
+
+    // No cuBLAS handle: everything is Triton, family or not.
+    assert!(gemm_use_triton(false, None, &[]));
+    assert!(gemm_use_triton(false, Some(GemmFamily::Hc), &[]));
+    // cuBLAS loaded: default (empty override) is unchanged, family-less
+    // GEMMs stay on cuBLAS, only named families move.
+    assert!(!gemm_use_triton(true, Some(GemmFamily::Hc), &[]));
+    assert!(!gemm_use_triton(true, None, &[GemmFamily::Hc]));
+    assert!(gemm_use_triton(
+        true,
+        Some(GemmFamily::Hc),
+        &[GemmFamily::Hc]
+    ));
+    assert!(!gemm_use_triton(
+        true,
+        Some(GemmFamily::Router),
+        &[GemmFamily::Hc]
+    ));
+
+    assert!(!MoeBackend::Triton.use_marlin_for(1));
+    assert!(!MoeBackend::Triton.use_marlin_for(5));
+    assert!(MoeBackend::Marlin.use_marlin_for(1));
+    assert!(!MoeBackend::MarlinHybrid.use_marlin_for(1));
+    assert!(MoeBackend::MarlinHybrid.use_marlin_for(2));
+    assert!(MoeBackend::MarlinHybrid.use_marlin_for(80));
+}
+
+#[test]
+fn gemm_triton_ops_moves_only_the_named_families() {
+    // (override, Triton bf16 grids in step order, remaining cuBLAS GEMMs)
+    // at 4 requests x 5 tokens = M 20, tiles = 2 (see `golden`).
+    let cases: &[(&[GemmFamily], &[[u32; 3]], usize)] = &[
+        (
+            &[GemmFamily::Hc],
+            &[[2, 11, 1], [2, 320, 1], [2, 11, 1], [2, 320, 1]],
+            6,
+        ),
+        (
+            &[GemmFamily::Router, GemmFamily::SharedExpert],
+            &[[2, 16, 1], [2, 40, 1], [2, 80, 1], [2, 1, 1]],
+            6,
+        ),
+    ];
+    for (families, expected_grids, expected_cublas) in cases {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            gemm_triton_families: families.to_vec(),
+            kernel_timing: true,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+        let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 5)).collect();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        let (_, timing) = executor.step_timed(&decodes).unwrap();
+
+        let triton_grids: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name == "bf16_gemm_kernel")
+            .map(|launch| launch.grid)
+            .collect();
+        assert_eq!(&triton_grids, expected_grids, "families {families:?}");
+        let names: Vec<_> = timing
+            .kernels
+            .iter()
+            .map(|kernel| kernel.name.as_str())
+            .collect();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| **name == "cublas_bf16_gemm")
+                .count(),
+            *expected_cublas,
+            "families {families:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|name| **name == "bf16_gemm").count(),
+            expected_grids.len(),
+            "families {families:?}"
+        );
+    }
+}
+
+#[test]
+fn marlin_hybrid_keeps_both_layouts_and_splits_at_m1() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let options = ExecutorOptions {
+        moe_backend: MoeBackend::MarlinHybrid,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    assert!(executor.footprint.weights >= marlin::HYBRID_LAYER_EXTRA_BYTES);
+
+    let tensor_address = |name: &str| match executor.tensors.get(name) {
+        Some(TensorBuffer::U8(buffer)) => buffer.address(),
+        _ => panic!("missing U8 tensor {name}"),
+    };
+    let original = tensor_address("layers.0.mlp.experts.w13_weight");
+    let repacked = tensor_address("layers.0.mlp.experts.w13_weight.marlin");
+    assert_ne!(original, repacked);
+
+    // M == 1: the Triton experts read the original ModelOpt tensors and
+    // no Marlin kernel launches.
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(request, 1)]).unwrap();
+    let launches = mock::launches();
+    let gate_up = launches
+        .iter()
+        .find(|launch| launch.name == "nvfp4_gate_up_kernel")
+        .expect("Triton gate_up at M=1");
+    assert_eq!(gate_up.arguments[1], original);
+    assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name.starts_with("marlin_"))
+    );
+
+    // M >= 2: Marlin reads the `.marlin` copies; no Triton expert kernel.
+    for tokens in 2..=5 {
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        executor.step(&[decode(request, tokens)]).unwrap();
+        let launches = mock::launches();
+        assert!(
+            !launches
+                .iter()
+                .any(|launch| launch.name.starts_with("nvfp4_")),
+            "tokens {tokens}"
+        );
+        let gemms: Vec<_> = launches
+            .iter()
+            .filter(|launch| launch.name == "marlin_nvfp4_m8_k64_n128_t128")
+            .collect();
+        assert_eq!(gemms.len(), 2, "tokens {tokens}");
+        assert_eq!(gemms[0].arguments[1], repacked, "tokens {tokens}");
+    }
+}
+
+#[test]
+fn moe_tuning_is_rejected_for_pure_marlin_but_loaded_for_hybrid() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let mut options = write_moe_tuning(&directory, &[("nvfp4_gate_up", 1, "default")]);
+    options.marlin_kernels = Some(marlin_directory.0.clone());
+
+    options.moe_backend = MoeBackend::Marlin;
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &options),
+        Err(ExecutorError::Tuning(_))
+    ));
+
+    options.moe_backend = MoeBackend::MarlinHybrid;
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    assert!(executor.moe_tuning.is_some());
+}

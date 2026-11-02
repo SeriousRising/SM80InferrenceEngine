@@ -11,7 +11,8 @@ use sm80_runtime::executor::generate::{
 };
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, MoeBackend, open_host_tensors,
+    ExecutorOptions, GemmBackend, GemmFamily, Layer0Executor, MAX_TOKENS, MoeBackend,
+    open_host_tensors,
 };
 
 struct Arguments {
@@ -91,8 +92,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --prompt-ids IDS             pre-templated comma/space-separated ids\n\
                  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
+                 --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
-                 --moe-backend triton|marlin --marlin-kernels DIR  routed experts (default triton)\n\
+                 --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
                  --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
                  --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
@@ -172,6 +174,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--tokenizer-helper" => tokenizer_helper = PathBuf::from(value),
             "--tokenizer-command" => tokenizer_command = Some(PathBuf::from(value)),
             "--gemm" => gemm = value,
+            "--gemm-triton-ops" => options.gemm_triton_families = GemmFamily::parse_list(&value)?,
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
             "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
@@ -179,7 +182,12 @@ fn arguments() -> Result<Option<Arguments>, String> {
                 options.moe_backend = match value.as_str() {
                     "triton" => MoeBackend::Triton,
                     "marlin" => MoeBackend::Marlin,
-                    _ => return Err("--moe-backend must be triton or marlin".to_owned()),
+                    "marlin-hybrid" => MoeBackend::MarlinHybrid,
+                    _ => {
+                        return Err(
+                            "--moe-backend must be triton, marlin or marlin-hybrid".to_owned()
+                        );
+                    }
                 }
             }
             "--marlin-kernels" => options.marlin_kernels = Some(PathBuf::from(value)),
@@ -201,7 +209,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
         _ => return Err("--gemm must be triton or cublas".to_owned()),
     };
     if matches!(options.moe_backend, MoeBackend::Triton) && options.marlin_kernels.is_some() {
-        return Err("--marlin-kernels requires --moe-backend marlin".to_owned());
+        return Err("--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned());
     }
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());

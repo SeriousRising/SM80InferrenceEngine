@@ -98,16 +98,139 @@ pub enum GemmBackend {
     MockCublas,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One BF16 GEMM call-site family for per-op backend selection
+/// (`ExecutorOptions::gemm_triton_families`, `--gemm-triton-ops`). The
+/// family of a `gemm` call is the launch section the executor stamped for
+/// perf reporting, so the names line up with `--perf-step` families: the
+/// `Moe` section's only BF16 GEMMs are the shared expert and its gate,
+/// hence `SharedExpert`. MTP glue GEMMs (`mtp.*` weights) belong to no
+/// family and always follow the global `--gemm` choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GemmFamily {
+    /// Hyper-connection low-rank projections (`hc`).
+    Hc,
+    /// Router projection to 512 expert logits (`router`).
+    Router,
+    /// Shared-expert gate/up, down and gate projections (`shared`).
+    SharedExpert,
+    /// QSA qkv/indexer and output projections (`qsa`).
+    Qsa,
+    /// GDN qkvz (BF16 mode), ba and out projections (`gdn`).
+    Gdn,
+    /// PLE kv projection (`ple`).
+    Ple,
+    /// Final mixer projections and the lm_head GEMM (`final`).
+    FinalHead,
+}
+
+impl GemmFamily {
+    pub const ALL: [Self; 7] = [
+        Self::Hc,
+        Self::Router,
+        Self::SharedExpert,
+        Self::Qsa,
+        Self::Gdn,
+        Self::Ple,
+        Self::FinalHead,
+    ];
+
+    /// Parses a comma-separated `--gemm-triton-ops` list (`hc`, `router`,
+    /// `shared`, `qsa`, `gdn`, `ple`, `final`, or `all`); duplicates are
+    /// dropped, an empty or unknown name is an error.
+    pub fn parse_list(text: &str) -> Result<Vec<Self>, String> {
+        let mut families: Vec<Self> = Vec::new();
+        for name in text.split(',') {
+            let parsed: &[Self] = match name.trim() {
+                "hc" => &[Self::Hc],
+                "router" => &[Self::Router],
+                "shared" => &[Self::SharedExpert],
+                "qsa" => &[Self::Qsa],
+                "gdn" => &[Self::Gdn],
+                "ple" => &[Self::Ple],
+                "final" => &[Self::FinalHead],
+                "all" => &Self::ALL,
+                other => {
+                    return Err(format!(
+                        "unknown GEMM family {other:?} (use hc, router, shared, qsa, gdn, ple, final or all)"
+                    ));
+                }
+            };
+            for family in parsed {
+                if !families.contains(family) {
+                    families.push(*family);
+                }
+            }
+        }
+        if families.is_empty() {
+            return Err("the GEMM family list is empty".to_owned());
+        }
+        Ok(families)
+    }
+
+    fn from_section(section: perf::TimingSection) -> Option<Self> {
+        Some(match section {
+            perf::TimingSection::Hc => Self::Hc,
+            perf::TimingSection::Router => Self::Router,
+            perf::TimingSection::Moe => Self::SharedExpert,
+            perf::TimingSection::QsaAttention => Self::Qsa,
+            perf::TimingSection::GdnProjection => Self::Gdn,
+            perf::TimingSection::Ple => Self::Ple,
+            perf::TimingSection::FinalHead => Self::FinalHead,
+            perf::TimingSection::Other | perf::TimingSection::GdnConvRecurrent => return None,
+        })
+    }
+}
+
+/// Whether one BF16 GEMM runs on the Triton `bf16_gemm` kernel: always
+/// when no cuBLAS handle is loaded (`--gemm triton`), otherwise only for
+/// families named in `--gemm-triton-ops`. Family-less GEMMs (MTP glue,
+/// tuners' sections) follow the global choice.
+fn gemm_use_triton(
+    has_blas: bool,
+    family: Option<GemmFamily>,
+    triton_families: &[GemmFamily],
+) -> bool {
+    !has_blas || family.is_some_and(|family| triton_families.contains(&family))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MoeBackend {
     #[default]
     Triton,
     Marlin,
+    /// Marlin for M >= 2, the Triton kernels (with `--moe-tuning`) for
+    /// M == 1. Both expert weight layouts stay resident, so the footprint
+    /// grows by one full expert copy per layer
+    /// (`marlin::HYBRID_LAYER_EXTRA_BYTES`); see docs/kernels-moe.md.
+    MarlinHybrid,
+}
+
+impl MoeBackend {
+    fn uses_marlin(self) -> bool {
+        matches!(self, Self::Marlin | Self::MarlinHybrid)
+    }
+
+    /// The routed-expert backend for a step of `tokens` total tokens (M).
+    /// Marlin measured ~0.5 ms/rank slower than the tuned Triton LUT16
+    /// path at M == 1 and much faster from M == 2 up, hence the hybrid
+    /// split; greedy decode and the MTP drafter run M == 1.
+    fn use_marlin_for(self, tokens: u32) -> bool {
+        match self {
+            Self::Triton => false,
+            Self::Marlin => true,
+            Self::MarlinHybrid => tokens >= 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ExecutorOptions {
     pub gemm: GemmBackend,
+    /// BF16 GEMM families routed to the Triton `bf16_gemm` kernel even
+    /// under `--gemm cublas` (`--gemm-triton-ops`); empty by default, so
+    /// the global backend choice is unchanged until a GPU A/B says a
+    /// family is faster on Triton at decode shapes (docs/perf-step.md).
+    pub gemm_triton_families: Vec<GemmFamily>,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
@@ -1208,8 +1331,10 @@ pub struct Layer0Executor<'ctx> {
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
+    gemm_triton_families: Vec<GemmFamily>,
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
+    moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
@@ -1486,12 +1611,19 @@ impl<'ctx> Layer0Executor<'ctx> {
             _ => None,
         };
         let qsa_count = layers.iter().filter(|&&layer| is_qsa(layer)).count();
-        let marlin_sms = if matches!(options.moe_backend, MoeBackend::Marlin) {
+        let marlin_sms = if options.moe_backend.uses_marlin() {
             Some(ctx.multi_processor_count()?)
         } else {
             None
         };
-        let marlin_repack = marlin_sms.map(|_| marlin::REPACK_PEAK_BYTES).unwrap_or(0);
+        // Pure Marlin reserves the transient one-projection repack bound;
+        // the hybrid keeps a second full expert copy per layer resident,
+        // so its final (and peak) footprint grows by that copy per layer.
+        let marlin_repack = match options.moe_backend {
+            MoeBackend::Marlin => marlin::REPACK_PEAK_BYTES,
+            MoeBackend::MarlinHybrid => layers.len() * marlin::HYBRID_LAYER_EXTRA_BYTES,
+            MoeBackend::Triton => 0,
+        };
         let marlin_scratch = marlin_sms
             .map(marlin::MarlinBackend::device_bytes)
             .unwrap_or(0);
@@ -1836,10 +1968,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         let blas = blas
             .map(|blas| Ok::<_, CudaError>((blas, ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)))
             .transpose()?;
-        let marlin = if matches!(options.moe_backend, MoeBackend::Marlin) {
-            if options.moe_tuning.is_some() {
+        let marlin = if options.moe_backend.uses_marlin() {
+            if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some()
+            {
                 return Err(ExecutorError::Tuning(
-                    "--moe-tuning applies only to the Triton MoE backend".to_owned(),
+                    "--moe-tuning applies only to the Triton and marlin-hybrid MoE backends"
+                        .to_owned(),
                 ));
             }
             let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
@@ -1849,8 +1983,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .join("marlin_moe")
             });
             let backend = marlin::MarlinBackend::load(ctx, &stream, &directory)?;
+            let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
             for &layer in &layers {
-                backend.preprocess_layer(&stream, &mut tensors, layer)?;
+                backend.preprocess_layer(&stream, &mut tensors, layer, keep_original)?;
             }
             Some(backend)
         } else {
@@ -1872,8 +2007,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
                 last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
+                gemm_triton_families: options.gemm_triton_families.clone(),
                 w8a16_tuning,
                 moe_tuning,
+                moe_backend: options.moe_backend,
                 marlin,
                 tensors,
                 functions,
@@ -3865,7 +4002,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             ],
         )?;
         self.set_timing_section(perf::TimingSection::Moe);
-        if let Some(marlin) = &self.marlin {
+        // `batch` is the step's total token count M. The hybrid backend
+        // picks per M here; CUDA-graph buckets already key on the token
+        // count, so each captured bucket freezes the right branch.
+        if self.moe_backend.use_marlin_for(batch) {
+            let marlin = self.marlin.as_ref().expect("Marlin backend loaded");
             self.launch_marlin_experts(marlin, layer, batch, input)?;
         } else {
             let gate_up_build = self.moe_build("nvfp4_gate_up", batch);
@@ -3992,7 +4133,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        let name = |suffix: &str| format!("layers.{layer}.mlp.experts.{suffix}");
+        // Pure Marlin replaced the package tensors in place; the hybrid
+        // keeps the ModelOpt originals for its Triton M == 1 path and
+        // stores the repacked copies under a `.marlin` suffix.
+        let suffix = if matches!(self.moe_backend, MoeBackend::MarlinHybrid) {
+            marlin::HYBRID_SUFFIX
+        } else {
+            ""
+        };
+        let name = |tensor: &str| format!("layers.{layer}.mlp.experts.{tensor}{suffix}");
         self.timed(
             || "marlin_moe_align8".to_owned(),
             || {
@@ -4112,7 +4261,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        let Some((blas, workspace)) = &self.blas else {
+        // Per-family override (`--gemm-triton-ops`): the family is the
+        // perf section stamped for this launch; MTP glue GEMMs have no
+        // family and follow the global backend. Static per executor, so
+        // CUDA-graph buckets capture the same choice as eager steps.
+        let family = if weight.starts_with("mtp.") {
+            None
+        } else {
+            GemmFamily::from_section(self.timing_stamp.get().section)
+        };
+        if gemm_use_triton(self.blas.is_some(), family, &self.gemm_triton_families) {
             return self.launch(
                 "bf16_gemm",
                 m,
@@ -4127,7 +4285,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (k as i32).into(),
                 ],
             );
-        };
+        }
+        let (blas, workspace) = self.blas.as_ref().expect("cuBLAS loaded");
         let TensorBuffer::Bf16(weight) = self.tensor(weight)? else {
             return Err(ExecutorError::InvalidPackage(format!(
                 "{weight} is not a BF16 tensor"
