@@ -991,7 +991,7 @@ pub(crate) mod mock {
         pub grid: [u32; 3],
         pub block: [u32; 3],
         pub shared_memory_bytes: u32,
-        /// Raw pointer values and zero-extended i32 arguments for the Marlin test ABI.
+        /// Raw pointer values and zero-extended i32 arguments for selected test ABIs.
         pub arguments: Vec<u64>,
     }
 
@@ -1717,6 +1717,7 @@ pub(crate) mod mock {
                         (5, &[3, 4])
                     }
                     "marlin_moe_align8" => (7, &[4, 5, 6]),
+                    "hc_fused_down_kernel" => (10, &[]),
                     _ => (0, &[]),
                 };
                 let mut arguments = Vec::with_capacity(count);

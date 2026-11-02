@@ -551,6 +551,18 @@ fn fused_hc_matches_golden_launches_and_removes_split_copies() {
             .collect();
         assert_eq!(actual, fused_golden(tokens as u32, 1), "tokens={tokens}");
         assert_eq!(actual.len(), 21);
+        let down: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name == "hc_fused_down_kernel")
+            .collect();
+        assert_eq!(down.len(), 2);
+        for launch in &down {
+            assert_ne!(
+                launch.arguments[2], launch.arguments[9],
+                "aliased injection input/output"
+            );
+        }
+        assert_eq!(down[0].arguments[9], down[1].arguments[2]);
         assert_eq!(
             mock::calls()
                 .iter()
@@ -2112,8 +2124,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 20 kernels (16 + two PLE kernels + MoE alignment + lm_argmax), 17 W8A16 and 2 x 11 MoE variants.
-    assert_eq!(resolved, 20 + 17 + 22);
+    // 22 kernels, 17 W8A16 variants and 2 x 11 MoE variants.
+    assert_eq!(resolved, 22 + 17 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(

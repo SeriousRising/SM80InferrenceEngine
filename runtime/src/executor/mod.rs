@@ -3294,6 +3294,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.launch_ple(ple, layer, tokens, batch)?;
             }
             if fuse_hc {
+                // The attention injection goes through `gates` so no down program overwrites the
+                // combine input another program is still reading; MLP restores `pending_injection`.
                 let (streams, combine) = if ple.is_some() {
                     (self.scratch.streams_a.as_arg(), false)
                 } else {
@@ -3309,6 +3311,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     has_pending,
                     &self.scratch.streams_a,
                     &self.scratch.attn_input,
+                    &self.scratch.gates,
                     combine,
                 )?;
             } else {
@@ -3333,10 +3336,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     tokens,
                     self.scratch.streams_a.as_arg(),
                     self.scratch.gdn_output.as_arg(),
-                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.gates.as_arg(),
                     self.scratch.ones.as_arg(),
                     &self.scratch.streams_b,
                     &self.scratch.mlp_input,
+                    &self.scratch.pending_injection,
                     true,
                 )?;
             } else {
@@ -3592,6 +3596,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         has_pending: KernelArg<'ctx, '_>,
         combined: &DeviceBuffer<'ctx, u16>,
         output: &DeviceBuffer<'ctx, u16>,
+        injection_output: &DeviceBuffer<'ctx, u16>,
         combine: bool,
     ) -> Result<(), ExecutorError> {
         self.set_timing_section(perf::TimingSection::Hc);
@@ -3612,7 +3617,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 combined.as_arg(),
                 self.scratch.normed.as_arg(),
                 self.scratch.lowrank.as_arg(),
-                self.scratch.pending_injection.as_arg(),
+                injection_output.as_arg(),
                 336_i32.into(),
                 i32::from(combine).into(),
                 RMS_EPS.into(),
