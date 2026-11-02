@@ -282,5 +282,40 @@ class TopkBoundaryTest(unittest.TestCase):
         self.assertFalse(compare_range.replay_health(reports, rank))
 
 
+class CompareHeadMappingTest(unittest.TestCase):
+    def test_logits_last_uses_the_chunk_local_row(self):
+        # Prefill chunk [25, 26]: the single sampled row is step token 26, but the
+        # head result has chunk-local rows only (regression: IndexError on rank1-20261102).
+        from types import SimpleNamespace
+
+        class FakeHead:
+            def forward(self, streams, block, injection):
+                tokens = len(streams)
+                logits = np.zeros((tokens, 8), np.float32)
+                logits[:, 3] = 5.0
+                return SimpleNamespace(
+                    sample=np.zeros((tokens, 2), np.float32), logits=logits,
+                    argmax=np.full(tokens, 3), near_tie=np.zeros(tokens, bool),
+                )
+
+        arrays = {
+            "input_positions": np.arange(27),
+            "final_sample": np.zeros((27, 2), np.float32),
+            "logits_topk_ids": np.array([[3, 0, 1]]),
+            "logits_topk_values": np.array([[5.0, 0.0, 0.0]], np.float32),
+            "logits_last": np.zeros(8, np.float32),
+            "logits_argmax": np.array([3]),
+        }
+        output = SimpleNamespace(
+            streams=np.zeros((2, 1, 1), np.float32),
+            pending_block=np.zeros((2, 1), np.float32),
+            pending_injection=np.zeros((2, 1), np.float32),
+        )
+        report = compare_range.LayerReport()
+        compare_range.compare_head(report, FakeHead(), output, arrays, np.array([25, 26]))
+        self.assertEqual(report.head, {"rows": 1, "matched": 1, "tie": 0, "mismatched": 0})
+        self.assertEqual(report.pool("logits").summary()["n"], 8)
+
+
 if __name__ == "__main__":
     unittest.main()

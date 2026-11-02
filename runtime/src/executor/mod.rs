@@ -4333,7 +4333,7 @@ impl<'ctx> Scratch<'ctx> {
                 + head_bf16)
             + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS);
         let four_byte = flat
-            * (10 + 10 + 3 + 10 * 16 + 10 + MOE_SPLITS * 10 * HIDDEN_SIZE + head_i32)
+            * (10 + 10 + 3 + 10 * 16 + 10 + head_i32 + MOE_SPLITS * 10 * HIDDEN_SIZE)
             + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2)
             + 1
             + 1
