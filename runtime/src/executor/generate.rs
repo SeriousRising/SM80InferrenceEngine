@@ -123,7 +123,7 @@ impl TwoRankStep {
     /// sequential rank-0 payload D2H plus rank-1 input/payload staging.
     /// Peer: the copy's GPU time when phase timing recorded it, else its
     /// host enqueue time (the copy itself then waits inside rank 1's
-    /// staging fence, counted in rank-1 stage time).
+    /// rank-1 staging uploads, counted in rank-1 stage time).
     pub fn transfer_seconds(&self) -> f64 {
         match self.payload_mode {
             PpPayloadMode::Host => {

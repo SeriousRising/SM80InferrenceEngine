@@ -1125,7 +1125,7 @@ pub struct StepTiming {
     /// Breakdown of `stage_inputs_seconds` (Unit PP).
     pub stage: StageTiming,
     /// GPU time between the step's start and end events. The start event is recorded
-    /// after input staging and its metadata fence, so this is launch work only.
+    /// after input staging, so this is launch work only.
     pub gpu_seconds: f64,
     pub output_download_seconds: f64,
     pub kernels: Vec<KernelTiming>,
@@ -2631,7 +2631,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// next step here must stage this payload's request first (the
     /// two-rank generator always steps a single request). Stage that step
     /// with `DecodeRequest::device_inputs`; its other uploads and the
-    /// staging fence stay on this stream after the copy, so no extra
+    /// staging uploads stay on this stream after the copy, so no extra
     /// cross-stream wait is needed once the source step has completed
     /// (generation steps synchronize before returning). Peer access must
     /// already be enabled between the contexts.
@@ -2715,7 +2715,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.stage_injections(batch, injections)?;
             }
             let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
-            // Recorded after the staging fence, so gpu_seconds is launch work only and
+            // Recorded after staging, so gpu_seconds is launch work only and
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
             if injections.is_some() {
@@ -2942,7 +2942,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// the eager warmup, and nothing in `launch_step` allocates, synchronizes, downloads
     /// or records events (per-kernel timing events are suppressed for the capture
     /// enqueue; step boundary events stay outside). Not capture-safe, and kept outside:
-    /// `stage_inputs` (host PLE gather, uploads, metadata fence), `initialize`,
+    /// `stage_inputs` (host PLE gather, uploads), `initialize`,
     /// `commit` and output downloads.
     fn launch_step_graphed(
         &mut self,

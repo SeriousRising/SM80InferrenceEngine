@@ -289,7 +289,7 @@ impl DraftRound {
             .map(|step| step.timing.output_download_seconds)
             .sum()
     }
-    /// Input staging (uploads + fence) time of the draft steps.
+    /// Input staging time of the draft steps.
     pub fn stage_seconds(&self) -> f64 {
         self.steps
             .iter()
