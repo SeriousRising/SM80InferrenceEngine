@@ -125,12 +125,16 @@ class FinalHeadReference:
             weights = 2.0 * _sigmoid(injection / c.hc_count)  # [T, HC]
             multi += weights[:, :, None] * block[:, None, :]
         multi = bf16_round(multi)
-        normed = _rms_norm(
+        # vLLM stores every final-mixer intermediate in BF16 (docs/rank1.md):
+        # normed xn, down output, hc_silu output and the up gate are each
+        # rounded where the corresponding op writes its BF16 output tensor.
+        normed = bf16_round(_rms_norm(
             multi, self.norm.reshape(c.hc_count, c.hidden_size), c.rms_norm_eps, True
-        )
+        ))
         flat = normed.reshape(tokens, -1)
-        lowrank = _silu(_linear(flat, self.down) / c.hc_count)
-        gate = _linear(lowrank, self.up).reshape(tokens, c.hc_count, c.hidden_size)
+        lowrank = bf16_round(_linear(flat, self.down))
+        lowrank = bf16_round(_silu(lowrank / c.hc_count))
+        gate = bf16_round(_linear(lowrank, self.up)).reshape(tokens, c.hc_count, c.hidden_size)
         sample = np.mean(_sigmoid(gate) * normed, axis=1, dtype=np.float32)
         return multi.reshape(tokens, -1), np.asarray(sample, dtype=np.float32)
 

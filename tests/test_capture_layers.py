@@ -448,6 +448,21 @@ class CaptureLayersTest(unittest.TestCase):
         self.assertIn("prefill_000000: prefill layers [0]", stdout.getvalue())
         self.assertIn("input_streams", stdout.getvalue())
 
+    def test_inspect_lists_rank_subdirectory(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rank = directory / "rank24"
+        rank.mkdir()
+        np.savez(rank / "decode_000000.npz",
+                 layer24_input_streams=np.zeros((3, HC, HIDDEN), np.float32),
+                 final_sample=np.zeros((3, HIDDEN), np.float32))
+        (rank / "decode_000000.json").write_text(json.dumps(
+            {"format": "sm80-layer0-capture/v1", "step": {"kind": "decode", "index": 0},
+             "layers": {"24": "linear_attention"}}))
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(inspect_capture.main([str(directory)]), 0)
+        self.assertIn("rank24/decode_000000: decode layers [24]", stdout.getvalue())
+        self.assertIn("final_sample", stdout.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

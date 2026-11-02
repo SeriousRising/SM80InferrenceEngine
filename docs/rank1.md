@@ -146,10 +146,16 @@ parity is ever gated on.
   request plus speculative rows), which map to the native rows at each
   request's cumulative token end (and its speculative positions). The
   argmax kernel matches `torch.argmax`: first index on ties, and a NaN
-  logit's index wins over any finite value. Both CPU references round the
-  combine, sample and logits to BF16 exactly where vLLM stores BF16, and
-  flag rows whose top-1/top-2 gap is within 1 BF16 ulp (`near_tie`), where
-  a different correct implementation may pick the runner-up. Sequential combine+norm replaces vLLM's
+  logit's index wins over any finite value. Both CPU references round to
+  BF16 at every point vLLM stores a BF16 tensor in the final mixer: the
+  combine output and normed `xn` (`out`/`y = residual.new_empty(...)`,
+  recovered `ops/hc.py:370-371`), the `input_mix_weight_down` output and
+  the `input_mix_weight_up` gate (BF16 `ReplicatedLinear`,
+  `hyperconnection.py:109-122`), the `hc_silu` output
+  (`ops/hc.py:112`), the `hc_gate_mix` sample (`ops/hc.py:171`), and the
+  logits. They flag rows whose top-1/top-2 gap is within 1 BF16 ulp
+  (`near_tie`), where a different correct implementation may pick the
+  runner-up. Sequential combine+norm replaces vLLM's
   fused `hc_combine_norm`; the math is identical, rounding may differ by
   the usual BF16 intermediate (both store BF16 between ops in the native
   path — flagged for the GPU gate).

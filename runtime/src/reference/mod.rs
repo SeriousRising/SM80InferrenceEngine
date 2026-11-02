@@ -1767,12 +1767,23 @@ impl FinalHeadReference {
                 &mut normed[offset..offset + self.hidden_size],
             );
         }
-        let lowrank = linear(&normed, &self.down, self.hc_lowrank, flat);
+        // vLLM stores every final-mixer intermediate in BF16 (docs/rank1.md):
+        // normed xn, down output, hc_silu output and the up gate.
+        for value in &mut normed {
+            *value = round_bf16(*value);
+        }
+        let lowrank: Vec<f32> = linear(&normed, &self.down, self.hc_lowrank, flat)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
         let activated: Vec<f32> = lowrank
             .iter()
-            .map(|&value| silu(value / self.hc_count as f32))
+            .map(|&value| round_bf16(silu(value / self.hc_count as f32)))
             .collect();
-        let gate = linear(&activated, &self.up, flat, self.hc_lowrank);
+        let gate: Vec<f32> = linear(&activated, &self.up, flat, self.hc_lowrank)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
         let mut sample = vec![0.0; self.hidden_size];
         for (hidden, output) in sample.iter_mut().enumerate() {
             let mut sum = 0.0;
