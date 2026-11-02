@@ -7,10 +7,9 @@ use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::generate::{TwoRankGenerator, TwoRankStep};
-use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, greedy_accept};
+use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, HC_STREAMS, HIDDEN_SIZE, Layer0Executor, MAX_TOKENS,
-    open_host_tensors,
+    ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, open_host_tensors,
 };
 
 struct Arguments {
@@ -427,13 +426,24 @@ fn run() -> Result<(), Box<dyn Error>> {
         &options1,
     )?;
     eprintln!("loaded rank 1 on device {}", arguments.device1);
+    // The MTP drafter shares rank 1's device, context and lm_head buffer
+    // (docs/mtp.md); take the shared handle before rank 1 moves.
+    let shared_lm_head = if arguments.mtp > 0 {
+        Some(
+            rank1
+                .shared_lm_head()
+                .ok_or("rank 1 has no lm_head to share with the drafter")?,
+        )
+    } else {
+        None
+    };
     let mut generator = TwoRankGenerator::new(rank0, rank1)?;
-    // The MTP drafter shares rank 1's device and context (docs/mtp.md).
     let mut drafter = match &arguments.mtp_package {
         Some(package) => {
             let bytes = std::fs::read(package)?;
             let options = ExecutorOptions {
                 mtp_head: true,
+                external_lm_head: true,
                 ..arguments.options.clone()
             };
             let (options, _) = open_host_tensors(&bytes, &options)?;
@@ -441,11 +451,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .host_tensors
                 .clone()
                 .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
-            let (executor, _) = Layer0Executor::load_with_options(
+            let (mut executor, _) = Layer0Executor::load_with_options(
                 &context1,
                 ExecutionPackage::parse(&bytes)?,
                 &arguments.kernels,
                 &options,
+            )?;
+            executor.install_shared_lm_head(
+                shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
             )?;
             eprintln!("loaded MTP drafter on device {}", arguments.device1);
             Some(MtpDrafter::new(executor, host)?)
@@ -502,21 +515,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut decode_steady_seconds = Vec::new();
     // MTP speculative rounds (docs/mtp.md); the plain loop below runs when off.
     let mut accepted_counts: Vec<usize> = Vec::new();
+    let mut emitted_counts: Vec<usize> = Vec::new();
     let mut glue_seconds = 0.0f64;
     if let Some(drafter) = drafter.as_mut() {
         while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
             let current = i64::from(*generated_ids.last().expect("prefill emits one token"));
-            let mut input = vec![current];
-            input.extend(drafts.iter().map(|id| i64::from(*id)));
             let started = Instant::now();
-            let step = generator.run_verify(input, Vec::new())?;
+            let (accepted, step) = generator.verify_round(current, &drafts, Vec::new())?;
             let verify_seconds = started.elapsed().as_secs_f64();
-            let accepted = greedy_accept(&drafts, &step.argmax)?;
-            generator.commit(accepted.count)?;
             accepted_counts.push(accepted.count);
             let remaining = arguments.max_tokens - generated_ids.len();
+            let mut emitted_now = 0usize;
             for token in accepted.emitted.iter().take(remaining) {
                 generated_ids.push(*token);
+                emitted_now += 1;
                 println!(
                     "token {} id={} phase=spec accepted={}/{}",
                     generated_ids.len() - 1,
@@ -529,24 +541,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                     break;
                 }
             }
+            emitted_counts.push(emitted_now);
             let mut entry = step_json("spec", 1 + arguments.mtp, verify_seconds, &step);
             entry["drafts"] = json!(drafts);
             entry["accepted"] = json!(accepted.count);
             entry["emitted"] = json!(accepted.emitted);
+            entry["emitted_counted"] = json!(emitted_now);
             let mut round_seconds = verify_seconds;
             if !stopped_on_eos && generated_ids.len() < arguments.max_tokens {
-                let rows = accepted.count + 1;
-                let width = HC_STREAMS * HIDDEN_SIZE;
-                let mut next_ids: Vec<i64> = drafts[..accepted.count]
-                    .iter()
-                    .map(|id| i64::from(*id))
-                    .collect();
-                next_ids.push(i64::from(accepted.bonus));
-                let round = drafter.draft_after_target(
-                    &next_ids,
-                    &step.multi_bf16[..rows * width],
-                    arguments.mtp,
-                )?;
+                let round =
+                    draft_next_round(drafter, &accepted, &drafts, &step.multi_bf16, arguments.mtp)?;
                 glue_seconds += round.glue_seconds();
                 draft_seconds += round.wall_seconds();
                 round_seconds += round.wall_seconds();
@@ -660,12 +664,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         "payload_transfer": "pinned-host-staging",
         "mtp": if arguments.mtp == 0 { Value::Null } else {
             let rounds = accepted_counts.len();
-            let emitted: usize = accepted_counts.iter().map(|count| count + 1).sum();
+            // Tokens actually emitted (an EOS or --max-tokens truncated
+            // round emits fewer than accepted + 1).
+            let emitted: usize = emitted_counts.iter().sum();
             let decode_seconds: f64 = decode_wall_seconds.iter().sum();
             json!({
                 "drafts_per_round": arguments.mtp,
                 "rounds": rounds,
                 "accepted_counts": accepted_counts,
+                "emitted_counts": emitted_counts,
                 "mean_accepted_drafts": (rounds > 0).then(|| {
                     accepted_counts.iter().sum::<usize>() as f64 / rounds as f64
                 }),

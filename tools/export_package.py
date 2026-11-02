@@ -879,11 +879,15 @@ def build_ple(checkpoint, layer):
     return tensors, host
 
 
-def build_head(checkpoint, mixer_prefix="model.language_model.hyper_connection_mixer"):
+def build_head(
+    checkpoint, mixer_prefix="model.language_model.hyper_connection_mixer", include_lm_head=True
+):
     """Final HC mixer + untied lm_head (docs/rank1.md; vLLM model.py:462-475,712-717).
 
     `mixer_prefix` selects the checkpoint mixer: the target's for rank 1,
-    `mtp.hyper_connection_mixer` for the MTP package (docs/mtp.md)."""
+    `mtp.hyper_connection_mixer` for the MTP package (docs/mtp.md). The MTP
+    package omits `lm_head.weight`: the drafter shares rank 1's uploaded
+    buffer, exactly as vLLM shares the target head (eagle/utils.py:125)."""
     text = checkpoint.config["text_config"]
     hidden = text["hidden_size"]
     width = text["hc_count"] * hidden
@@ -902,11 +906,14 @@ def build_head(checkpoint, mixer_prefix="model.language_model.hyper_connection_m
             "hyper_connection_mixer.input_mix_weight_up.weight",
             expect(checkpoint.tensor(f"{prefix}.input_mix_weight_up.weight"), "bf16", (width, lowrank)),
         ),
-        direct_tensor(
-            "lm_head.weight",
-            expect(checkpoint.tensor("lm_head.weight"), "bf16", (text["vocab_size"], hidden)),
-        ),
     ]
+    if include_lm_head:
+        tensors.append(
+            direct_tensor(
+                "lm_head.weight",
+                expect(checkpoint.tensor("lm_head.weight"), "bf16", (text["vocab_size"], hidden)),
+            )
+        )
     return tensors
 
 
@@ -949,7 +956,9 @@ def build_mtp_layer(checkpoint):
         force_qsa=True,
         bf16_experts=(gate_up, down),
     )
-    tensors.extend(build_head(checkpoint, mixer_prefix="mtp.hyper_connection_mixer"))
+    tensors.extend(
+        build_head(checkpoint, mixer_prefix="mtp.hyper_connection_mixer", include_lm_head=False)
+    )
     host = [
         HostTensor(
             "embed_tokens.weight",

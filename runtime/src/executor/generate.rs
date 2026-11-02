@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use super::mtp::{Accepted, greedy_accept};
 use super::{DecodeRequest, ExecutorError, Layer0Executor, Request, StepTiming};
 
 #[derive(Clone, Debug)]
@@ -138,6 +139,41 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     pub fn commit(&mut self, accepted: usize) -> Result<(), ExecutorError> {
         self.rank0.commit(self.request0, accepted)?;
         self.rank1.commit(self.request1, accepted)
+    }
+
+    /// One MTP verify round (docs/mtp.md): steps `[current, drafts...]` on
+    /// both ranks, greedily accepts against rank 1's per-row argmax, and
+    /// commits both ranks through the accepted prefix (commit index =
+    /// accepted count, covering `current` plus the accepted drafts — the
+    /// exact state a plain `run_chunk` of those tokens would leave).
+    /// Requires rank 1 loaded with `head_multi` so `step.argmax` is filled.
+    pub fn verify_round(
+        &mut self,
+        current: i64,
+        drafts: &[i32],
+        rank0_streams: Vec<u16>,
+    ) -> Result<(Accepted, TwoRankStep), ExecutorError> {
+        let mut input = vec![current];
+        input.extend(drafts.iter().map(|id| i64::from(*id)));
+        let step = self.run_verify(input, rank0_streams)?;
+        let accepted = greedy_accept(drafts, &step.argmax)?;
+        self.commit(accepted.count)?;
+        Ok((accepted, step))
+    }
+
+    /// Rank 0's PLE n-gram context (the two tokens before its next step).
+    pub fn rank0_ngram_context(&self) -> Result<[i64; 2], ExecutorError> {
+        self.rank0.ngram_context(self.request0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rank0_executor(&self) -> &Layer0Executor<'ctx0> {
+        &self.rank0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rank0_request(&self) -> Request {
+        self.request0
     }
 
     pub fn committed_positions(&self) -> Result<(i64, i64), ExecutorError> {

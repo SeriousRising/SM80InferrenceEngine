@@ -600,7 +600,7 @@ python3 tools/export_package.py --mtp-package --reference-weights \
 rsync -a .local/packages/mtp.ref.qep vm131:SM80InferrenceEngine/.local/packages/
 ```
 
-Desktop artifact: `.local/packages/mtp.ref.qep`, 1,415,597,056 bytes, sha256 `b3d43effbedb14e7dab747a5bf20d489be7abf04792ad3f753b84f41fb88e8ba`; mock-validated footprint 3.911 GiB total (weights 2.647) on top of rank 1's ~43.6 GiB. No new kernels: the drafter reuses the layer-0 + QSA sets (host glue, device layer/mixer/head/argmax).
+Desktop artifact: `.local/packages/mtp.ref.qep`, 1,415,596,800 bytes, sha256 `2c019fadcba9454286f003772fd4e68ee97d8712b54729ebf94cad0c464701e6`; mock-validated footprint 2.726 GiB total (weights 1.463 — no lm_head copy; the drafter installs rank 1's uploaded buffer, like vLLM) on top of rank 1's ~43.6 GiB. No new kernels: the drafter reuses the layer-0 + QSA sets (host glue, device layer/mixer/head/argmax).
 
 In an approved window, from `runtime/` on VM131 after the sync above. The A/B is the same binary and packages, `--mtp` off vs 4, on the capture prompt and on a longer prompt; the non-MTP outputs are the reference for both comparisons:
 

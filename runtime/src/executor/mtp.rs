@@ -213,6 +213,36 @@ impl MtpGlue {
     }
 }
 
+/// Drafts the next round after a verify round accepted `accepted` of
+/// `drafts`: the drafter absorbs the `accepted.count + 1` newly committed
+/// positions — final token after each is `drafts[..count]` then the bonus,
+/// hidden rows are the verify step's first `count + 1` multi rows — then
+/// chains to `draft_count` drafts (docs/mtp.md).
+pub fn draft_next_round(
+    drafter: &mut MtpDrafter<'_>,
+    accepted: &Accepted,
+    drafts: &[i32],
+    verify_multi_bf16: &[u16],
+    draft_count: usize,
+) -> Result<DraftRound, ExecutorError> {
+    let rows = accepted.count + 1;
+    if verify_multi_bf16.len() < rows * HC_WIDTH {
+        return Err(ExecutorError::InvalidBatch(
+            "verify step returned too few multi rows to draft from".to_owned(),
+        ));
+    }
+    let mut next_ids: Vec<i64> = drafts[..accepted.count]
+        .iter()
+        .map(|id| i64::from(*id))
+        .collect();
+    next_ids.push(i64::from(accepted.bonus));
+    drafter.draft_after_target(
+        &next_ids,
+        &verify_multi_bf16[..rows * HC_WIDTH],
+        draft_count,
+    )
+}
+
 /// One drafter step's outputs and timings.
 #[derive(Clone, Debug)]
 pub struct DraftStep {

@@ -672,9 +672,10 @@ class ExportPackageTests(unittest.TestCase):
                 'layers.48.mlp.experts.w13_weight',
                 'layers.48.mlp.experts.w2_weight_scale_2',
                 'hyper_connection_mixer.hc_norm.weight',
-                'lm_head.weight',
             ):
                 self.assertIn(name, tensors)
+            # No lm_head: the drafter shares rank 1's buffer (docs/mtp.md).
+            self.assertNotIn('lm_head.weight', tensors)
             self.assertEqual(
                 provenance['layers.48.mlp.experts.w13_weight'][0], 'bf16-to-nvfp4'
             )

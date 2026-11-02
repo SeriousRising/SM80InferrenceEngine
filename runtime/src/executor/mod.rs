@@ -140,6 +140,10 @@ pub struct ExecutorOptions {
     /// (`multi_hidden`, docs/mtp.md) and every token's argmax in generation
     /// outputs. Implied by `mtp_head`; on rank 1 it feeds the drafter.
     pub head_multi: bool,
+    /// The package carries no `lm_head.weight`; another executor's buffer is
+    /// installed after load with `install_shared_lm_head` (vLLM shares the
+    /// target head with the drafter, docs/mtp.md). Requires a head mode.
+    pub external_lm_head: bool,
     /// Materialize the last layer's delayed tuple as the [T, 10240] PP boundary payload.
     pub pipeline_payload: bool,
     /// Diagnostic worst-element dump directory (`layer0-run --dump-worst DIR`): capture
@@ -151,6 +155,13 @@ pub struct ExecutorOptions {
     /// Worst elements kept per (mode, layer, output) in the dump; 0 means
     /// [`dump::DEFAULT_TOP`].
     pub dump_worst_top: usize,
+}
+
+/// A shareable handle to an executor's uploaded BF16 `lm_head.weight`
+/// (reference-counted allocation; docs/mtp.md). vLLM replaces the drafter's
+/// head with the target's, so rank 1 loads it once and the drafter shares it.
+pub struct SharedLmHead<'ctx> {
+    buffer: DeviceBuffer<'ctx, u16>,
 }
 
 /// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
@@ -1182,6 +1193,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         let head = options.final_head || options.mtp_head;
+        if options.external_lm_head && !head {
+            return Err(ExecutorError::InvalidPackage(
+                "external_lm_head needs a head (final_head or mtp_head)".to_owned(),
+            ));
+        }
         let ple_layers: Vec<usize> = layers
             .iter()
             .enumerate()
@@ -1255,11 +1271,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "hyper_connection_mixer.hc_norm.weight",
                 "hyper_connection_mixer.input_mix_weight_down.weight",
                 "hyper_connection_mixer.input_mix_weight_up.weight",
-                "lm_head.weight",
             ] {
                 package
                     .tensor_metadata_with_host(name, options.host_tensors.as_deref())
                     .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))?;
+            }
+            let packaged_lm_head = package
+                .tensor_metadata_with_host("lm_head.weight", options.host_tensors.as_deref());
+            if options.external_lm_head && packaged_lm_head.is_some() {
+                return Err(ExecutorError::InvalidPackage(
+                    "external_lm_head with a packaged lm_head.weight would upload it twice"
+                        .to_owned(),
+                ));
+            }
+            if !options.external_lm_head && packaged_lm_head.is_none() {
+                return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
             }
         }
         let embedding = match options.host_tensors.as_ref() {
@@ -1708,6 +1734,55 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn has_mtp_head(&self) -> bool {
         self.mtp_head
+    }
+
+    /// A shared handle to this executor's uploaded `lm_head.weight`, for an
+    /// executor on the same context loaded with `external_lm_head` (the MTP
+    /// drafter sharing rank 1's head, docs/mtp.md). None without one.
+    pub fn shared_lm_head(&self) -> Option<SharedLmHead<'ctx>> {
+        match self.tensors.get("lm_head.weight") {
+            Some(TensorBuffer::Bf16(buffer)) => Some(SharedLmHead {
+                buffer: buffer.share(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Installs a shared `lm_head.weight` from another executor on this
+    /// context. Only for a head executor whose package carried none
+    /// (`external_lm_head`); steps before installation fail with
+    /// `MissingTensor`, never a wrong buffer.
+    pub fn install_shared_lm_head(
+        &mut self,
+        shared: SharedLmHead<'ctx>,
+    ) -> Result<(), ExecutorError> {
+        if !self.head_active() {
+            return Err(ExecutorError::InvalidPackage(
+                "only a head executor takes a shared lm_head".to_owned(),
+            ));
+        }
+        // Strict loads (production) enforce the real head size; non-strict
+        // mock loads carry dummy 1-element tensors throughout.
+        if self.initialize_states && shared.buffer.len() != VOCAB_SIZE * HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidPackage(
+                "shared lm_head has the wrong element count".to_owned(),
+            ));
+        }
+        if self.tensors.contains_key("lm_head.weight") {
+            return Err(ExecutorError::InvalidPackage(
+                "this executor already has an lm_head.weight".to_owned(),
+            ));
+        }
+        self.tensors.insert(
+            "lm_head.weight".to_owned(),
+            TensorBuffer::Bf16(shared.buffer),
+        );
+        Ok(())
+    }
+
+    /// The slot's PLE n-gram context (the two tokens before its next step).
+    pub fn ngram_context(&self, request: Request) -> Result<[i64; 2], ExecutorError> {
+        Ok(self.slots[self.validate_request(request)?].ngram_context)
     }
 
     /// Whether steps run the mixer + lm_head + argmax tail (rank 1 or the MTP drafter).
@@ -5137,16 +5212,22 @@ fn validate_package(
             expected += 1;
         }
     }
-    // The final head is an all-or-none extra section (docs/rank1.md), embedded or
+    // The final head is an extra section (docs/rank1.md), embedded or
     // by-reference; MTP tensors (`mtp.*`) are carried unexecuted and only counted.
-    if package
-        .tensor_metadata_with_host("lm_head.weight", host)
-        .is_some()
+    // The mixer is all-or-none; `lm_head.weight` may be absent when the load
+    // installs a shared one instead (the MTP package, docs/mtp.md).
+    if HEAD_TENSOR_SPECS
+        .iter()
+        .any(|spec| package.tensor_metadata_with_host(spec.name, host).is_some())
     {
         for spec in HEAD_TENSOR_SPECS {
-            let (dtype, shape, layout) = package
-                .tensor_metadata_with_host(spec.name, host)
-                .ok_or_else(|| ExecutorError::MissingTensor(spec.name.to_owned()))?;
+            let Some((dtype, shape, layout)) = package.tensor_metadata_with_host(spec.name, host)
+            else {
+                if spec.name == "lm_head.weight" {
+                    continue;
+                }
+                return Err(ExecutorError::MissingTensor(spec.name.to_owned()));
+            };
             if dtype != spec.dtype || dimensions(shape) != spec.shape || layout != spec.layout {
                 return Err(ExecutorError::InvalidPackage(format!(
                     "wrong dtype/shape/layout for {}",

@@ -159,22 +159,43 @@ never the emitted sequence.
   48` package (layer index 48 = the MTP layer) in the executor's usual
   per-layer format: `layers.48.*` QSA + HC + MoE tensors from
   `mtp.layers.0.*`, the MTP final mixer under the executor's head names
-  (`hyper_connection_mixer.*`, from `mtp.hyper_connection_mixer.*`), the
-  shared `lm_head.weight`, and host tensors for the glue
+  (`hyper_connection_mixer.*`, from `mtp.hyper_connection_mixer.*`) —
+  mixer only, **no `lm_head.weight`**: at load the drafter installs
+  rank 1's uploaded BF16 lm_head buffer
+  (`ExecutorOptions::external_lm_head` + `install_shared_lm_head`), the
+  same sharing vLLM does (eagle/utils.py:125) — and host tensors for the glue
   (`embed_tokens.weight`, `mtp.fc_embedding.weight`,
   `mtp.fc_hidden.weight`, `mtp.pre_fc_norm_embedding.weight`,
   `mtp.pre_fc_norm_hidden.weight`).
-  - The checkpoint's BF16 routed experts are **quantized to NVFP4 at
-    export** (modelopt layout, group 16) so the existing NVFP4 MoE
-    kernels run them. vLLM runs these experts in BF16; per the argument
-    above this can only cost acceptance, never change greedy output.
-    The quantizer is the inverse of `dequantize_nvfp4`
-    (tools/reference_layer0.py:325) and is round-trip tested against it.
-    `gate_up_proj[512,1280,2560]` is split as gate rows `0:640`, up rows
-    `640:1280` (the fused checkpoint order the package's
-    `stack0-gate-up` layout and the `silu_and_mul` kernel assume).
-    Everything else is BF16 verbatim (by-reference with
+  - **Deliberate deviation: NVFP4 draft experts.** vLLM runs the MTP
+    experts in BF16 — the checkpoint quantization config's `ignore` list
+    contains `mtp.*`, so they were never quantized. The native package
+    **quantizes them to NVFP4 at export** (modelopt layout, group 16) so
+    the existing NVFP4 MoE kernels run them. Per the acceptance argument
+    above this can only lower acceptance length (and with it tok/s),
+    never change greedy output; measured round-trip quality on the real
+    weights is cosine >= 0.9937 per expert half, but acceptance is
+    sensitive to exactly the tail errors FP4 makes. The quantizer is the
+    inverse of `dequantize_nvfp4` (tools/reference_layer0.py:325) and is
+    round-trip tested against it. `gate_up_proj[512,1280,2560]` is split
+    as gate rows `0:640`, up rows `640:1280` (the fused checkpoint order
+    the package's `stack0-gate-up` layout and the `silu_and_mul` kernel
+    assume). Everything else is BF16 verbatim (by-reference with
     `--reference-weights`, like ranks 0/1).
+  - **If GPU acceptance lands clearly below vLLM's ~3.1**, the follow-up
+    is a BF16 MoE path for this one layer. What it takes: (a) a BF16
+    grouped-MoE kernel pair (gate_up+SiLU, down) over the stacked
+    `[512, ...]` experts — either new Triton builds reusing
+    `moe_align_block_size` grouping with plain BF16 tiles (the NVFP4
+    kernels' dequant step becomes a load), added to the layer-0 set via
+    `tools/build_kernels.py` and AOT-built for sm_80 like the rest;
+    (b) package support for BF16 expert tensors (by-reference, ~5.0 GB
+    of checkpoint ranges instead of ~1.3 GB embedded NVFP4) with a
+    per-layer expert-format marker the executor's `launch_moe`
+    dispatches on; (c) re-gating on the existing MoE kernel tests plus
+    an acceptance A/B. Nothing else in the round loop changes. Until
+    acceptance is measured on GPU this stays unbuilt: the NVFP4 path
+    may already be close enough that draft time, not acceptance, binds.
 - **Executor** (`runtime/src/executor/`):
   - `ExecutorOptions::mtp_head`: like `final_head` (final mixer + BF16
     lm_head + device `lm_argmax`) but for the single-layer 48 package;
