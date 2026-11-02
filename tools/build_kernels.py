@@ -15,9 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import triton
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
+def triton_compiler():
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    return triton, GPUTarget, ASTSource
 
 
 @dataclass(frozen=True)
@@ -367,10 +370,11 @@ def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
     )
 
 
-KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs}
+KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs, "marlin_moe": None}
 
 
 def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict[str, Any]:
+    triton, GPUTarget, ASTSource = triton_compiler()
     stem = stem or spec.name
     params = {param.name: param for param in spec.function.params}
     if set(params) != set(spec.types) | set(spec.constants):
@@ -419,6 +423,11 @@ def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict
 
 
 def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
+    if kernel_set == "marlin_moe":
+        from tools.marlin_moe import build_marlin
+
+        return build_marlin(out)
+    triton, _, _ = triton_compiler()
     out.mkdir(parents=True, exist_ok=True)
     kernels = []
     for spec in KERNEL_SETS[kernel_set]():

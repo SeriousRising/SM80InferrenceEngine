@@ -187,5 +187,43 @@ class QsaKernelManifestTest(unittest.TestCase):
             self.assertEqual(strip(committed), strip(manifest))
 
 
+class MarlinKernelBuildTest(unittest.TestCase):
+    def test_marlin_set_has_raw_cuda_abi_and_hashed_cubins(self):
+        from tools.marlin_moe import GEMM_CONFIGS, PREPROCESS_CONFIGS, build_marlin
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = root / "nvcc"
+            compiler.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                "source = pathlib.Path(sys.argv[-1])\n"
+                "out.write_bytes(b'mock cubin: ' + source.name.encode())\n"
+            )
+            compiler.chmod(0o755)
+            manifest = build_marlin(root / "out", str(compiler))
+            self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
+            self.assertEqual(
+                len(manifest["kernels"]), len(GEMM_CONFIGS) + len(PREPROCESS_CONFIGS)
+            )
+            for kernel in manifest["kernels"]:
+                self.assertEqual(kernel["entry_symbol"], kernel["name"])
+                self.assertEqual(kernel["hidden_arguments"], [])
+                cubin = (root / "out" / kernel["cubin"]).read_bytes()
+                self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+                self.assertTrue(all("torch" not in argument["type"] for argument in kernel["arguments"]))
+            marlin = next(kernel for kernel in manifest["kernels"] if kernel["name"].startswith("marlin_nvfp4_m8"))
+            self.assertEqual(len(marlin["arguments"]), 22)
+            self.assertEqual(
+                [argument["type"] for argument in marlin["arguments"][-3:]],
+                ["i32", "i32", "i32"],
+            )
+            self.assertEqual(marlin["constexprs"]["MOE_BLOCK_SIZE"], 8)
+            for source in (Path(__file__).resolve().parents[1] / "kernels" / "marlin_moe").glob("*"):
+                if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
+                    self.assertNotIn("#include <torch", source.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
