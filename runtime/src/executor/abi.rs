@@ -1,5 +1,5 @@
 /// Kernels every package needs; PLE_KERNEL_NAMES are required only when a layer has PLE.
-pub(crate) const KERNEL_NAMES: [&str; 16] = [
+pub(crate) const KERNEL_NAMES: [&str; 17] = [
     "hc_combine",
     "hc_gemma_rms_norm",
     "bf16_gemm",
@@ -13,6 +13,7 @@ pub(crate) const KERNEL_NAMES: [&str; 16] = [
     "gdn_gated_rms_norm",
     "router_top10",
     "silu_and_mul",
+    "moe_align_block_size",
     "nvfp4_gate_up",
     "nvfp4_down",
     "moe_reduce_shared_gate",
@@ -119,6 +120,13 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("ids_ptr", "*i32"),
         ("weights_ptr", "*fp32"),
     ];
+    const MOE_ALIGN: &[(&str, &str)] = &[
+        ("topk_ids", "*i32"),
+        ("sorted_pairs", "*i32"),
+        ("block_expert_ids", "*i32"),
+        ("block_count", "*i32"),
+        ("M", "i32"),
+    ];
     const NVFP4_GATE_UP: &[(&str, &str)] = &[
         ("x", "*bf16"),
         ("w", "*u8"),
@@ -126,6 +134,10 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("global_scales", "*fp32"),
         ("topk_ids", "*i32"),
         ("act", "*bf16"),
+        ("sorted_pairs", "*i32"),
+        ("block_expert_ids", "*i32"),
+        ("block_count", "*i32"),
+        ("M", "i32"),
     ];
     const NVFP4_DOWN: &[(&str, &str)] = &[
         ("act", "*bf16"),
@@ -135,6 +147,10 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("topk_weights", "*fp32"),
         ("topk_ids", "*i32"),
         ("out", "*bf16"),
+        ("sorted_pairs", "*i32"),
+        ("block_expert_ids", "*i32"),
+        ("block_count", "*i32"),
+        ("M", "i32"),
     ];
     const REDUCE: &[(&str, &str)] = &[
         ("partial_ptr", "*bf16"),
@@ -183,6 +199,7 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "gdn_gated_rms_norm" => Some(GDN_NORM),
         "router_top10" => Some(ROUTER),
         "silu_and_mul" => Some(LOWRANK),
+        "moe_align_block_size" => Some(MOE_ALIGN),
         "nvfp4_gate_up" => Some(NVFP4_GATE_UP),
         "nvfp4_down" => Some(NVFP4_DOWN),
         "moe_reduce_shared_gate" => Some(REDUCE),

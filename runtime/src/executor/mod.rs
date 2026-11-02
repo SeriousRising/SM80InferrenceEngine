@@ -34,7 +34,10 @@ use qsa::{
     BLOCK_TOPK, COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QSA_KERNEL_NAMES, QsaStep, RING,
     SELECTION_STRIDE, qsa_expected_arguments,
 };
-pub use tuning::{TUNING_FORMAT, TuningEntry, TuningMeasurement, W8a16Tuning};
+pub use tuning::{
+    MOE_TUNING_FORMAT, MoeTuning, MoeTuningEntry, MoeTuningMeasurement, TUNING_FORMAT, TuningEntry,
+    TuningMeasurement, W8a16Tuning,
+};
 
 pub const MAX_REQUESTS: usize = 16;
 pub const MAX_TOKENS: usize = 5;
@@ -58,6 +61,8 @@ pub const DEFAULT_MAX_CONTEXT: usize = 4096;
 const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
 /// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
 pub const W8A16_TUNE_M: [u32; 9] = [1, 2, 4, 8, 16, 32, 48, 64, 80];
+/// M values `--tune-moe` measures on both real NVFP4 expert projections.
+pub const MOE_TUNE_M: [u32; 5] = [1, 5, 20, 48, 80];
 /// Captured step buckets kept per executor. Past 2,048 QSA positions the bucket key
 /// changes every few steps, so without a cap a long decode would accumulate graphs
 /// that never replay; at the cap new buckets simply stay eager.
@@ -78,6 +83,8 @@ pub struct ExecutorOptions {
     pub gemm: GemmBackend,
     /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
     pub w8a16_tuning: Option<PathBuf>,
+    /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
+    pub moe_tuning: Option<PathBuf>,
     /// Inclusive sub-range of the package's layers to execute; None runs all of them.
     pub layers: Option<(u32, u32)>,
     /// Directory holding the package's host-tensor files (the checkpoint's PLE table shards).
@@ -101,6 +108,65 @@ pub struct ExecutorOptions {
     /// separates kernel errors from int8 rounding). None reads the `SM80_QKVZ_BF16`
     /// environment variable once, at executor load.
     pub qkvz_bf16: Option<bool>,
+}
+
+/// Real router selections used by `--tune-moe`: layer-0 decode rows for small M and a
+/// round-robin sample of all four layers' prefill rows for larger M.
+#[derive(Clone, Debug)]
+pub struct MoeTuningRouting {
+    decode: Vec<i32>,
+    prefill: [Vec<i32>; 4],
+}
+
+impl MoeTuningRouting {
+    pub fn from_capture(directory: &Path, step: &str) -> Result<Self, ExecutorError> {
+        let decode = npz::NpzFile::read(directory.join(format!("{step}.npz")))?;
+        let decode = decode.get("router_indices")?.i32()?;
+        let prefill = npz::NpzFile::read(directory.join("prefill_000000.npz"))?;
+        let prefixes = ["", "layer01_", "layer02_", "layer03_"];
+        let prefill = prefixes.map(|prefix| {
+            prefill
+                .get(&format!("{prefix}router_indices"))
+                .and_then(|array| array.i32())
+        });
+        let [zero, one, two, three] = prefill;
+        let routing = Self {
+            decode,
+            prefill: [zero?, one?, two?, three?],
+        };
+        if routing.decode.len() < 50
+            || !routing.decode.len().is_multiple_of(10)
+            || routing
+                .prefill
+                .iter()
+                .any(|ids| ids.is_empty() || !ids.len().is_multiple_of(10))
+            || routing
+                .decode
+                .iter()
+                .chain(routing.prefill.iter().flatten())
+                .any(|id| !(0..512).contains(id))
+        {
+            return Err(ExecutorError::Npz(
+                "MoE tuning capture needs valid top-10 router indices for four layers".to_owned(),
+            ));
+        }
+        Ok(routing)
+    }
+
+    fn ids_for_m(&self, m: u32) -> Vec<i32> {
+        let tokens = m as usize;
+        if tokens <= 5 {
+            return self.decode[..tokens * 10].to_vec();
+        }
+        let mut ids = Vec::with_capacity(tokens * 10);
+        for token in 0..tokens {
+            let layer = token % 4;
+            let source = &self.prefill[layer];
+            let row = (token / 4) % (source.len() / 10);
+            ids.extend_from_slice(&source[row * 10..(row + 1) * 10]);
+        }
+        ids
+    }
 }
 
 /// Maps and hash-checks the package's host tensors from `options.host_dir` once, so the
@@ -541,7 +607,8 @@ pub struct StepTiming {
 /// Everything host-side that shapes a step's launches. Per-step values (metadata,
 /// positions, slot and page indices, accepted counts, token inputs) are read by the
 /// kernels from fixed device buffers and so do not belong here; QSA split-K and the
-/// indexer-scores launch are the two host scalars derived from `max_position`.
+/// indexer-scores launch are the two host scalars derived from `max_position`. Batch and
+/// tokens per request also fix total M, hence each MoE variant and whether alignment launches.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct GraphKey {
     batch: u32,
@@ -638,6 +705,7 @@ pub struct Layer0Executor<'ctx> {
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
     w8a16_tuning: Option<W8a16Tuning>,
+    moe_tuning: Option<MoeTuning>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
     functions: HashMap<String, Function<'ctx>>,
@@ -916,6 +984,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             .as_deref()
             .map(|path| load_tuning(path, &kernels["w8a16_gemm"]))
             .transpose()?;
+        let moe_tuning = options
+            .moe_tuning
+            .as_deref()
+            .map(|path| load_moe_tuning(path, &kernels["nvfp4_gate_up"], &kernels["nvfp4_down"]))
+            .transpose()?;
         let blas = match &options.gemm {
             GemmBackend::Triton => None,
             GemmBackend::Cublas { library } => Some(Blas::new(ctx, library.as_deref())?),
@@ -943,6 +1016,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
                 w8a16_tuning,
+                moe_tuning,
                 tensors,
                 functions,
                 kernels,
@@ -2084,8 +2158,26 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.router_weights.as_arg(),
             ],
         )?;
-        self.launch(
+        let gate_up_build = self.moe_build("nvfp4_gate_up", batch);
+        let down_build = self.moe_build("nvfp4_down", batch);
+        if gate_up_build.name.starts_with("grouped_") || down_build.name.starts_with("grouped_") {
+            self.launch(
+                "moe_align_block_size",
+                batch,
+                batch,
+                1,
+                &[
+                    self.scratch.router_ids.as_arg(),
+                    self.scratch.sorted_expert_pairs.as_arg(),
+                    self.scratch.expert_block_ids.as_arg(),
+                    self.scratch.expert_block_count.as_arg(),
+                    (batch as i32).into(),
+                ],
+            )?;
+        }
+        self.launch_spec(
             "nvfp4_gate_up",
+            gate_up_build,
             batch,
             batch,
             1,
@@ -2096,10 +2188,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.tensor(&name("experts.w13_weight_scale_2"))?.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_act.as_arg(),
+                self.scratch.sorted_expert_pairs.as_arg(),
+                self.scratch.expert_block_ids.as_arg(),
+                self.scratch.expert_block_count.as_arg(),
+                (batch as i32).into(),
             ],
         )?;
-        self.launch(
+        self.launch_spec(
             "nvfp4_down",
+            down_build,
             batch,
             batch,
             1,
@@ -2111,6 +2208,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.router_weights.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.expert_partial.as_arg(),
+                self.scratch.sorted_expert_pairs.as_arg(),
+                self.scratch.expert_block_ids.as_arg(),
+                self.scratch.expert_block_count.as_arg(),
+                (batch as i32).into(),
             ],
         )?;
         self.gemm(
@@ -2208,6 +2309,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             .unwrap_or(spec)
     }
 
+    fn moe_build(&self, name: &str, m: u32) -> &KernelSpec {
+        let spec = &self.kernels[name];
+        self.moe_tuning
+            .as_ref()
+            .and_then(|tuning| tuning.select(name, m))
+            .and_then(|variant| spec.variants.iter().find(|build| build.name == variant))
+            .unwrap_or(spec)
+    }
+
     /// Times every W8A16 build at each M on the real in_proj_qkvz shape and picks the fastest
     /// per M. Inputs are whatever the scratch buffers hold; only timing is measured.
     pub fn tune_w8a16(
@@ -2291,6 +2401,151 @@ impl<'ctx> Layer0Executor<'ctx> {
                 m_max: m,
                 variant: variant.to_owned(),
             });
+        }
+        Ok(tuning)
+    }
+
+    /// Times both expert projections with capture-derived routing on the first layer's real
+    /// weights. Only kernel time is measured; correctness is checked by the E1 and capture gates.
+    pub fn tune_moe(
+        &self,
+        m_values: &[u32],
+        repetitions: usize,
+        routing: &MoeTuningRouting,
+    ) -> Result<MoeTuning, ExecutorError> {
+        if repetitions == 0 || m_values.iter().any(|m| !(1..=80).contains(m)) {
+            return Err(ExecutorError::InvalidBatch(
+                "MoE tuning needs repetitions and M values in 1..=80".to_owned(),
+            ));
+        }
+        let mut tuning = MoeTuning::default();
+        for &m in m_values {
+            let pairs = m as usize * 10;
+            let sampled = routing.ids_for_m(m);
+            let mut ids = self.stream.allocate_pinned::<i32>(pairs)?;
+            let mut weights = self.stream.allocate_pinned::<f32>(pairs)?;
+            ids.as_mut_slice()?.copy_from_slice(&sampled);
+            weights.as_mut_slice()?.fill(0.1);
+            self.stream
+                .copy_from_host_range(&ids, &self.scratch.router_ids, 0)?;
+            self.stream
+                .copy_from_host_range(&weights, &self.scratch.router_weights, 0)?;
+            self.stream.record_event()?.synchronize()?;
+            for name in ["nvfp4_gate_up", "nvfp4_down"] {
+                let spec = &self.kernels[name];
+                let mut best: Option<(f64, &str)> = None;
+                for build in std::iter::once(spec).chain(&spec.variants) {
+                    let grouped = build.name.starts_with("grouped_");
+                    let launch = || {
+                        let prefix = format!("layers.{}.mlp.experts.", self.layers[0]);
+                        if grouped {
+                            self.launch(
+                                "moe_align_block_size",
+                                m,
+                                1,
+                                1,
+                                &[
+                                    self.scratch.router_ids.as_arg(),
+                                    self.scratch.sorted_expert_pairs.as_arg(),
+                                    self.scratch.expert_block_ids.as_arg(),
+                                    self.scratch.expert_block_count.as_arg(),
+                                    (m as i32).into(),
+                                ],
+                            )?;
+                        }
+                        if name == "nvfp4_gate_up" {
+                            self.launch_spec(
+                                name,
+                                build,
+                                m,
+                                1,
+                                1,
+                                &[
+                                    self.scratch.mlp_input.as_arg(),
+                                    self.tensor(&(prefix.clone() + "w13_weight"))?.as_arg(),
+                                    self.tensor(&(prefix.clone() + "w13_weight_scale"))?
+                                        .as_arg(),
+                                    self.tensor(&(prefix.clone() + "w13_weight_scale_2"))?
+                                        .as_arg(),
+                                    self.scratch.router_ids.as_arg(),
+                                    self.scratch.expert_act.as_arg(),
+                                    self.scratch.sorted_expert_pairs.as_arg(),
+                                    self.scratch.expert_block_ids.as_arg(),
+                                    self.scratch.expert_block_count.as_arg(),
+                                    (m as i32).into(),
+                                ],
+                            )
+                        } else {
+                            self.launch_spec(
+                                name,
+                                build,
+                                m,
+                                1,
+                                1,
+                                &[
+                                    self.scratch.expert_act.as_arg(),
+                                    self.tensor(&(prefix.clone() + "w2_weight"))?.as_arg(),
+                                    self.tensor(&(prefix.clone() + "w2_weight_scale"))?.as_arg(),
+                                    self.tensor(&(prefix.clone() + "w2_weight_scale_2"))?
+                                        .as_arg(),
+                                    self.scratch.router_weights.as_arg(),
+                                    self.scratch.router_ids.as_arg(),
+                                    self.scratch.expert_partial.as_arg(),
+                                    self.scratch.sorted_expert_pairs.as_arg(),
+                                    self.scratch.expert_block_ids.as_arg(),
+                                    self.scratch.expert_block_count.as_arg(),
+                                    (m as i32).into(),
+                                ],
+                            )
+                        }
+                    };
+                    for _ in 0..3 {
+                        launch()?;
+                    }
+                    self.timed_kernels.borrow_mut().clear();
+                    self.record_kernel_timing.set(true);
+                    let launched = (0..repetitions).try_for_each(|_| launch());
+                    self.record_kernel_timing.set(false);
+                    let timed = std::mem::take(&mut *self.timed_kernels.borrow_mut());
+                    launched?;
+                    self.stream.synchronize()?;
+                    let launches_per_repetition = if grouped { 2 } else { 1 };
+                    let mut samples = timed
+                        .chunks(launches_per_repetition)
+                        .map(|launches| {
+                            launches.iter().try_fold(0.0, |seconds, kernel| {
+                                Ok::<_, CudaError>(
+                                    seconds
+                                        + f64::from(kernel.start.elapsed_time(&kernel.end)?)
+                                            / 1000.0,
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>, CudaError>>()?;
+                    samples.sort_by(f64::total_cmp);
+                    let median = samples[samples.len() / 2];
+                    let variant = if std::ptr::eq(build, spec) {
+                        DEFAULT_VARIANT
+                    } else {
+                        build.name.as_str()
+                    };
+                    tuning.measurements.push(MoeTuningMeasurement {
+                        kernel: name.to_owned(),
+                        m,
+                        variant: variant.to_owned(),
+                        median_seconds: median,
+                    });
+                    if best.is_none_or(|(fastest, _)| median < fastest) {
+                        best = Some((median, variant));
+                    }
+                }
+                let (_, variant) = best.expect("the default build is always measured");
+                tuning.entries.push(MoeTuningEntry {
+                    kernel: name.to_owned(),
+                    m_max: m,
+                    variant: variant.to_owned(),
+                });
+            }
         }
         Ok(tuning)
     }
@@ -2609,6 +2864,42 @@ fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorEr
     Ok(tuning)
 }
 
+fn load_moe_tuning(
+    path: &Path,
+    gate_up: &KernelSpec,
+    down: &KernelSpec,
+) -> Result<MoeTuning, ExecutorError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let tuning = MoeTuning::parse(&text)?;
+    for entry in &tuning.entries {
+        let spec = match entry.kernel.as_str() {
+            "nvfp4_gate_up" => gate_up,
+            "nvfp4_down" => down,
+            _ => {
+                return Err(ExecutorError::Tuning(format!(
+                    "unknown MoE kernel {}",
+                    entry.kernel
+                )));
+            }
+        };
+        if entry.variant != DEFAULT_VARIANT
+            && !spec
+                .variants
+                .iter()
+                .any(|variant| variant.name == entry.variant)
+        {
+            return Err(ExecutorError::Tuning(format!(
+                "unknown {} variant {}",
+                entry.kernel, entry.variant
+            )));
+        }
+    }
+    Ok(tuning)
+}
+
 fn read_range<'ctx, T: crate::cuda::Element>(
     stream: &Stream<'ctx>,
     source: &DeviceBuffer<'ctx, T>,
@@ -2893,6 +3184,9 @@ struct Scratch<'ctx> {
     router_logits: DeviceBuffer<'ctx, u16>,
     router_ids: DeviceBuffer<'ctx, i32>,
     router_weights: DeviceBuffer<'ctx, f32>,
+    sorted_expert_pairs: DeviceBuffer<'ctx, i32>,
+    expert_block_ids: DeviceBuffer<'ctx, i32>,
+    expert_block_count: DeviceBuffer<'ctx, i32>,
     expert_act: DeviceBuffer<'ctx, u16>,
     expert_partial: DeviceBuffer<'ctx, u16>,
     shared_gate_up: DeviceBuffer<'ctx, u16>,
@@ -2948,6 +3242,9 @@ impl<'ctx> Scratch<'ctx> {
             router_logits: ctx.allocate(flat * 512)?,
             router_ids: ctx.allocate(flat * 10)?,
             router_weights: ctx.allocate(flat * 10)?,
+            sorted_expert_pairs: ctx.allocate(flat * 10 * 16)?,
+            expert_block_ids: ctx.allocate(flat * 10)?,
+            expert_block_count: ctx.allocate(1)?,
             expert_act: ctx.allocate(flat * 10 * 640)?,
             expert_partial: ctx.allocate(flat * 10 * HIDDEN_SIZE)?,
             shared_gate_up: ctx.allocate(flat * 1280)?,

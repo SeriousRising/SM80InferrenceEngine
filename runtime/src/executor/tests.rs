@@ -835,6 +835,55 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
 }
 
 #[test]
+fn cuda_graph_captures_tuned_grouped_moe_and_alignment() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..write_moe_tuning(
+            &directory,
+            &[
+                ("nvfp4_gate_up", 1, "grouped_m16_n32_k128_w4"),
+                ("nvfp4_down", 1, "grouped_m16_n32_k128_w4"),
+            ],
+        )
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    let decode = decode(request, 1);
+    let (_, timing) = executor.step_timed(std::slice::from_ref(&decode)).unwrap();
+    assert!(timing.graph.instantiate_seconds.is_some());
+    let captured = mock::captured_launches();
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|launch| launch.name == "moe_align_block_size_kernel")
+            .count(),
+        1
+    );
+    let gate = captured
+        .iter()
+        .find(|launch| launch.name == "nvfp4_gate_up_grouped_kernel")
+        .unwrap();
+    let down = captured
+        .iter()
+        .find(|launch| launch.name == "nvfp4_down_grouped_kernel")
+        .unwrap();
+    assert_eq!(gate.grid, [200, 1, 1]);
+    assert_eq!(down.grid, [800, 1, 1]);
+    executor.commit(request, 0).unwrap();
+
+    mock::clear_launches();
+    mock::clear_graph_launches();
+    let (_, timing) = executor.step_timed(std::slice::from_ref(&decode)).unwrap();
+    assert!(timing.graph.replay);
+    assert!(mock::launches().is_empty());
+    assert_eq!(mock::graph_launch_count(), 1);
+    assert_eq!(executor.graph_bucket_count(), 1);
+}
+
+#[test]
 fn cuda_graph_non_uniform_batch_stays_eager() {
     let ctx = context();
     let package = tiny_package();
@@ -1190,6 +1239,34 @@ fn write_tuning(directory: &Directory, entries: &[(u32, &str)]) -> ExecutorOptio
     }
 }
 
+fn write_moe_tuning(directory: &Directory, entries: &[(&str, u32, &str)]) -> ExecutorOptions {
+    let tuning = MoeTuning {
+        entries: entries
+            .iter()
+            .map(|(kernel, m_max, variant)| MoeTuningEntry {
+                kernel: (*kernel).to_owned(),
+                m_max: *m_max,
+                variant: (*variant).to_owned(),
+            })
+            .collect(),
+        measurements: Vec::new(),
+    };
+    let path = directory.0.join("moe-tuning.json");
+    std::fs::write(&path, tuning.to_json()).unwrap();
+    ExecutorOptions {
+        moe_tuning: Some(path),
+        ..ExecutorOptions::default()
+    }
+}
+
+fn tuning_routing() -> MoeTuningRouting {
+    let ids: Vec<i32> = (0..800).map(|index| index % 512).collect();
+    MoeTuningRouting {
+        decode: ids[..50].to_vec(),
+        prefill: [ids.clone(), ids.clone(), ids.clone(), ids],
+    }
+}
+
 fn w8a16_launch(executor: &mut Layer0Executor<'_>, tokens: usize) -> mock::LaunchRecord {
     let request = executor.acquire().unwrap();
     mock::clear_launches();
@@ -1459,7 +1536,121 @@ fn tuning_table_parsing_and_validation() {
 }
 
 #[test]
-fn every_w8a16_variant_is_hash_checked_and_resolved_at_load() {
+fn moe_tuning_selects_pair_and_grouped_variants_per_kernel() {
+    let table = MoeTuning {
+        entries: vec![
+            MoeTuningEntry {
+                kernel: "nvfp4_gate_up".to_owned(),
+                m_max: 1,
+                variant: "n16_k128_w4".to_owned(),
+            },
+            MoeTuningEntry {
+                kernel: "nvfp4_gate_up".to_owned(),
+                m_max: 48,
+                variant: "grouped_m16_n32_k128_w4".to_owned(),
+            },
+        ],
+        measurements: Vec::new(),
+    };
+    let text = table.to_json();
+    let parsed = MoeTuning::parse(&text).unwrap();
+    assert_eq!(parsed.entries, table.entries);
+    assert_eq!(parsed.select("nvfp4_gate_up", 1), Some("n16_k128_w4"));
+    assert_eq!(
+        parsed.select("nvfp4_gate_up", 20),
+        Some("grouped_m16_n32_k128_w4")
+    );
+    assert_eq!(parsed.select("nvfp4_gate_up", 49), None);
+    assert_eq!(parsed.select("nvfp4_down", 1), None);
+    for bad in [
+        text.replace(MOE_TUNING_FORMAT, "sm80-moe-tuning/v0"),
+        text.replace("\"m_max\": 1,", "\"m_max\": 0,"),
+        text.replace("\"kernel\": \"nvfp4_gate_up\"", "\"kernel\": 3"),
+        "{".to_owned(),
+    ] {
+        assert!(matches!(
+            MoeTuning::parse(&bad),
+            Err(ExecutorError::Tuning(_))
+        ));
+    }
+
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        kernel_timing: true,
+        ..write_moe_tuning(
+            &directory,
+            &[
+                ("nvfp4_gate_up", 1, "n16_k128_w4"),
+                ("nvfp4_gate_up", 48, "grouped_m16_n32_k128_w4"),
+                ("nvfp4_down", 1, "n16_k128_w4"),
+                ("nvfp4_down", 80, "grouped_m16_n32_k128_w4"),
+            ],
+        )
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let launches = |executor: &mut Layer0Executor<'_>, tokens: usize| {
+        let requests: Vec<_> = (0..tokens.div_ceil(5))
+            .map(|_| executor.acquire().unwrap())
+            .collect();
+        let decodes: Vec<_> = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| decode(*request, (tokens - index * 5).min(5)))
+            .collect();
+        mock::clear_launches();
+        executor.step(&decodes).unwrap();
+        for request in requests {
+            executor.commit(request, 0).unwrap();
+            executor.release(request).unwrap();
+        }
+        mock::launches()
+    };
+    let first = launches(&mut executor, 1);
+    let gate = first
+        .iter()
+        .find(|launch| launch.name == "nvfp4_gate_up_kernel")
+        .unwrap();
+    let down = first
+        .iter()
+        .find(|launch| launch.name == "nvfp4_down_kernel")
+        .unwrap();
+    assert_eq!(gate.grid, [400, 1, 1]);
+    assert_eq!(down.grid, [1600, 1, 1]);
+    assert!(
+        !first
+            .iter()
+            .any(|launch| launch.name == "moe_align_block_size_kernel")
+    );
+    let large = launches(&mut executor, 20);
+    let gate = large
+        .iter()
+        .find(|launch| launch.name == "nvfp4_gate_up_grouped_kernel")
+        .unwrap();
+    let down = large
+        .iter()
+        .find(|launch| launch.name == "nvfp4_down_grouped_kernel")
+        .unwrap();
+    assert_eq!(gate.grid, [20 * 200, 1, 1]);
+    assert_eq!(down.grid, [20 * 800, 1, 1]);
+    assert_eq!(
+        large
+            .iter()
+            .filter(|launch| launch.name == "moe_align_block_size_kernel")
+            .count(),
+        1
+    );
+
+    let bad = write_moe_tuning(&directory, &[("nvfp4_down", 1, "missing")]);
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &bad),
+        Err(ExecutorError::Tuning(message)) if message.contains("missing")
+    ));
+}
+
+#[test]
+fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
@@ -1469,8 +1660,8 @@ fn every_w8a16_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 18 kernels (16 + the two PLE kernels) plus 17 W8A16 variants.
-    assert_eq!(resolved, 18 + 17);
+    // 19 kernels (16 + two PLE kernels + MoE alignment), 17 W8A16 and 2 x 2 MoE variants.
+    assert_eq!(resolved, 19 + 17 + 4);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -1548,6 +1739,89 @@ fn tune_times_every_w8a16_build_at_each_m() {
     );
     assert!(executor.tune_w8a16(&[81], 1).is_err());
     assert!(executor.tune_w8a16(&[1], 0).is_err());
+}
+
+#[test]
+fn tune_moe_times_both_projections_and_every_variant() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let executor = load(&ctx, &package, &directory);
+    mock::clear_launches();
+    let routing = tuning_routing();
+    let tuning = executor.tune_moe(&[1, 48], 2, &routing).unwrap();
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 80);
+    assert_eq!(launches[0].name, "nvfp4_gate_up_kernel");
+    assert_eq!(launches[0].grid, [200, 1, 1]);
+    assert_eq!(launches[20].name, "nvfp4_down_kernel");
+    assert_eq!(launches[20].grid, [800, 1, 1]);
+    assert_eq!(launches[40].grid, [48 * 200, 1, 1]);
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name == "moe_align_block_size_kernel")
+            .count(),
+        20
+    );
+    assert_eq!(tuning.measurements.len(), 12);
+    assert_eq!(tuning.entries.len(), 4);
+    assert!(tuning.measurements.iter().all(|measurement| {
+        let expected = if measurement.variant.starts_with("grouped_") {
+            0.0025
+        } else {
+            0.00125
+        };
+        (measurement.median_seconds - expected).abs() < 1e-9
+    }));
+    assert!(
+        tuning
+            .entries
+            .iter()
+            .all(|entry| entry.variant == "default")
+    );
+    assert!(executor.tune_moe(&[81], 1, &routing).is_err());
+    assert!(executor.tune_moe(&[1], 0, &routing).is_err());
+}
+
+#[test]
+fn moe_tuning_routing_reads_decode_and_samples_all_prefill_layers() {
+    let directory = Directory::new();
+    let decode: Vec<i32> = (0..50).map(|index| (index * 3) % 512).collect();
+    write_npz(
+        &directory.0.join("decode_000003.npz"),
+        vec![("router_indices", values_i32(&[5, 10], &decode))],
+    );
+    let mut arrays = Vec::new();
+    for (layer, prefix) in ["", "layer01_", "layer02_", "layer03_"].iter().enumerate() {
+        let ids: Vec<i32> = (0..80)
+            .map(|index| (index * 7 + layer as i32 * 11) % 512)
+            .collect();
+        arrays.push((
+            format!("{prefix}router_indices"),
+            values_i32(&[8, 10], &ids),
+        ));
+    }
+    write_npz(&directory.0.join("prefill_000000.npz"), arrays);
+    let routing = MoeTuningRouting::from_capture(&directory.0, "decode_000003").unwrap();
+    assert_eq!(routing.ids_for_m(1), decode[..10]);
+    assert_eq!(routing.ids_for_m(5), decode);
+    let large = routing.ids_for_m(20);
+    assert_eq!(large.len(), 200);
+    assert_eq!(
+        &large[..10],
+        &(0..10).map(|index| index * 7).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        &large[10..20],
+        &(0..10)
+            .map(|index| (index * 7 + 11) % 512)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        &large[40..50],
+        &(10..20).map(|index| index * 7).collect::<Vec<_>>()
+    );
 }
 
 fn load_range<'ctx>(
