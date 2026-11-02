@@ -283,3 +283,39 @@ done
 ```
 
 Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps; compare `host_enqueue_median_ms` and `gpu_median_ms` against the Unit T numbers. Add `--kernel-timing` to one run for the per-kernel breakdown.
+
+## NVFP4 MoE variants and tuning (prepared, not run)
+
+`docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. `layer0-run --tune-moe` stages valid deterministic router IDs and weights, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. It writes `sm80-moe-tuning/v1` with every median and one selected variant per projection/M bucket. `--moe-tuning TABLE.json` applies those choices; no table keeps the defaults. Timing is not a numerical gate.
+
+Rebuild both kernel sets in the serving image without network access, then tune and run the gates from `runtime/` on VM131 in an approved window:
+
+```sh
+# VM131, before GPU timing: rebuild the AOT cubins and manifests.
+ssh vm131 'cd SM80InferrenceEngine && for set in layer0 qsa; do
+  docker run --rm --network none --entrypoint /opt/v/bin/python -v "$PWD:/repo" -w /repo \
+    qwen38-pp2:rebuilt tools/build_kernels.py --set $set --out build/kernels/$set || exit
+done'
+
+# From runtime/ on VM131.
+mkdir -p ../.local/timing
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+cargo run --release --bin layer0-run -- $RANGE \
+  --tune-moe ../.local/timing/moe-tuning.json --bench 50 || exit
+
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --moe-tuning ../.local/timing/moe-tuning.json \
+    --bench 50 --timing-json ../.local/timing/moe-range0-3-$shape.json || exit
+done
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --moe-tuning ../.local/timing/moe-tuning.json \
+    --bench 50 --timing-json "../.local/timing/moe-range0-3-capture-$step.json" || exit
+done
+```
+
+Pass: `OVERALL PASS` on all three E1 shapes and `capture-range PASS` on every decode step, with exact QSA selections. Compare per-kernel medians and whole-step GPU time with the untuned Unit V runs; retain the table only if correctness passes and the selected variants improve the target M buckets. SM80 variant speed and MMA numerics are unverified until these commands complete.

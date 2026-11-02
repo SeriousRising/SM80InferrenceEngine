@@ -9,14 +9,15 @@ use sm80_runtime::executor::e1::{
     BenchmarkReport, PhaseTiming, TimingSummary, run_e1_comparison_with_bench,
 };
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, Layer0Executor, StepTiming, W8A16_TUNE_M, compare::verdict,
-    open_host_tensors,
+    ExecutorOptions, GemmBackend, Layer0Executor, MOE_TUNE_M, StepTiming, W8A16_TUNE_M,
+    compare::verdict, open_host_tensors,
 };
 
 enum Mode {
     E1 { input: PathBuf, expected: PathBuf },
     Capture { directory: PathBuf, step: String },
     Tune { output: PathBuf },
+    TuneMoe { output: PathBuf },
 }
 
 struct Arguments {
@@ -42,12 +43,13 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut gemm = "triton".to_owned();
     let mut cublaslt = None;
     let mut tune = None;
+    let mut tune_moe = None;
     let mut options = ExecutorOptions::default();
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\nRANGE: [--layers 0..4|0..=3|0-3|N] [--ple-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --ple-dir holds the checkpoint's PLE table shards, required when a run includes the PLE layer;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -79,7 +81,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--gemm" => gemm = value,
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
+            "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
             "--tune" => tune = Some(PathBuf::from(value)),
+            "--tune-moe" => tune_moe = Some(PathBuf::from(value)),
             "--layers" => options.layers = Some(parse_layers(&value)?),
             "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
@@ -98,13 +102,14 @@ fn arguments() -> Result<Option<Arguments>, String> {
         "cublas" => GemmBackend::Cublas { library: cublaslt },
         _ => return Err("--gemm must be triton or cublas".to_owned()),
     };
-    let mode = match (input, expected, capture, step, tune) {
-        (Some(input), Some(expected), None, None, None) => Mode::E1 { input, expected },
-        (None, None, Some(directory), Some(step), None) => Mode::Capture { directory, step },
-        (None, None, None, None, Some(output)) => Mode::Tune { output },
+    let mode = match (input, expected, capture, step, tune, tune_moe) {
+        (Some(input), Some(expected), None, None, None, None) => Mode::E1 { input, expected },
+        (None, None, Some(directory), Some(step), None, None) => Mode::Capture { directory, step },
+        (None, None, None, None, Some(output), None) => Mode::Tune { output },
+        (None, None, None, None, None, Some(output)) => Mode::TuneMoe { output },
         _ => {
             return Err(
-                "use exactly one of --input with --expected, --capture with --step, or --tune"
+                "use exactly one of --input with --expected, --capture with --step, --tune, or --tune-moe"
                     .to_owned(),
             );
         }
@@ -355,6 +360,35 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             for entry in &tuning.entries {
                 println!("m<={} {}", entry.m_max, entry.variant);
+            }
+            std::fs::write(output, tuning.to_json())?;
+        }
+        Mode::TuneMoe { output } => {
+            let bytes = std::fs::read(&arguments.package)?;
+            let (options, _) = open_host_tensors(&bytes, &arguments.options)?;
+            let (executor, _) = Layer0Executor::load_with_options(
+                &context,
+                ExecutionPackage::parse(&bytes)?,
+                &arguments.kernels,
+                &options,
+            )?;
+            let repetitions = if arguments.bench == 0 {
+                50
+            } else {
+                arguments.bench
+            };
+            let tuning = executor.tune_moe(&MOE_TUNE_M, repetitions)?;
+            for measurement in &tuning.measurements {
+                eprintln!(
+                    "tune-moe kernel={} m={} variant={} median_ms={:.4}",
+                    measurement.kernel,
+                    measurement.m,
+                    measurement.variant,
+                    measurement.median_seconds * 1000.0
+                );
+            }
+            for entry in &tuning.entries {
+                println!("{} m<={} {}", entry.kernel, entry.m_max, entry.variant);
             }
             std::fs::write(output, tuning.to_json())?;
         }

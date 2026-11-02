@@ -87,6 +87,7 @@ def nvfp4_gate_up_kernel(
     global_scales,
     topk_ids,
     act,
+    M,
     K: tl.constexpr,
     N: tl.constexpr,
     TOPK: tl.constexpr,
@@ -98,7 +99,8 @@ def nvfp4_gate_up_kernel(
     pair = pid // (N // BLOCK_N)
     offs_n = (pid % (N // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
     token = pair // TOPK
-    expert = tl.load(topk_ids + pair)
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
     offs_m = tl.arange(0, 16)
     offs_kp = tl.arange(0, BLOCK_K // 2)
     acc_gate = tl.zeros((16, BLOCK_N), dtype=tl.float32)
@@ -106,23 +108,76 @@ def nvfp4_gate_up_kernel(
     for k0 in range(0, K, BLOCK_K):
         a = tl.load(
             x + token * K + offs_m[:, None] * 0 + k0 + tl.arange(0, BLOCK_K)[None, :],
-            mask=offs_m[:, None] == 0,
+            mask=(offs_m[:, None] == 0) & valid,
             other=0.0,
         )
         kp = k0 // 2 + offs_kp
-        qbase = w + expert * (2 * N * (K // 2)) + kp[None, :]
-        sbase = scales + expert * (2 * N * (K // 16)) + (kp[None, :] // 8)
+        qbase = w + expert * tl.full((), 2 * N * (K // 2), tl.int32) + kp[None, :]
+        sbase = scales + expert * tl.full((), 2 * N * (K // 16), tl.int32) + (kp[None, :] // 8)
         qg = tl.load(qbase + offs_n[:, None] * (K // 2))
         qu = tl.load(qbase + (N + offs_n[:, None]) * (K // 2))
         sg = _e4m3(tl.load(sbase + offs_n[:, None] * (K // 16)))
         su = _e4m3(tl.load(sbase + (N + offs_n[:, None]) * (K // 16)))
         acc_gate = tl.dot(a, _dequant_tile(qg, sg), acc=acc_gate)
         acc_up = tl.dot(a, _dequant_tile(qu, su), acc=acc_up)
-    global_scale = tl.load(global_scales + expert * GSTRIDE)
+    global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
     gate = acc_gate * global_scale
     up = acc_up * global_scale
     result = tl.sum(gate * tl.sigmoid(gate) * up, axis=0)
-    tl.store(act + pair * N + offs_n, result.to(tl.bfloat16))
+    tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
+
+
+@triton.jit
+def nvfp4_gate_up_grouped_kernel(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    M,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    expert = pid // (N // BLOCK_N)
+    offs_n = (pid % (N // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_kp = tl.arange(0, BLOCK_K // 2)
+    qbase = w + expert * (2 * N * (K // 2))
+    sbase = scales + expert * (2 * N * (K // 16))
+    global_scale = tl.load(global_scales + expert * GSTRIDE)
+    for pair0 in range(0, M * TOPK, BLOCK_M):
+        pairs = pair0 + offs_m
+        in_range = pairs < M * TOPK
+        selected = tl.load(topk_ids + pairs, mask=in_range, other=E) == expert
+        if tl.sum(selected.to(tl.int32), axis=0) > 0:
+            tokens = pairs // TOPK
+            acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for k0 in range(0, K, BLOCK_K):
+                a = tl.load(
+                    x + tokens[:, None] * K + k0 + tl.arange(0, BLOCK_K)[None, :],
+                    mask=selected[:, None],
+                    other=0.0,
+                )
+                kp = k0 // 2 + offs_kp
+                qg = tl.load(qbase + offs_n[:, None] * (K // 2) + kp[None, :])
+                qu = tl.load(qbase + (N + offs_n[:, None]) * (K // 2) + kp[None, :])
+                sg = _e4m3(tl.load(sbase + offs_n[:, None] * (K // 16) + kp[None, :] // 8))
+                su = _e4m3(tl.load(sbase + (N + offs_n[:, None]) * (K // 16) + kp[None, :] // 8))
+                acc_gate = tl.dot(a, _dequant_tile(qg, sg), acc=acc_gate)
+                acc_up = tl.dot(a, _dequant_tile(qu, su), acc=acc_up)
+            gate = acc_gate * global_scale
+            up = acc_up * global_scale
+            result = gate * tl.sigmoid(gate) * up
+            tl.store(act + pairs[:, None] * N + offs_n[None, :], result.to(tl.bfloat16), mask=selected[:, None])
 
 
 @triton.jit
@@ -134,6 +189,7 @@ def nvfp4_down_kernel(
     topk_weights,
     topk_ids,
     out,
+    M,
     K: tl.constexpr,
     N: tl.constexpr,
     TOPK: tl.constexpr,
@@ -143,24 +199,72 @@ def nvfp4_down_kernel(
     pid = tl.program_id(0)
     pair = pid // (K // BLOCK_N)
     offs_k = (pid % (K // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
-    expert = tl.load(topk_ids + pair)
+    valid = pair < M * TOPK
+    expert = tl.load(topk_ids + pair, mask=valid, other=0)
     offs_m = tl.arange(0, 16)
     offs_np = tl.arange(0, BLOCK_K // 2)
     acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
     for n0 in range(0, N, BLOCK_K):
         a = tl.load(
             act + pair * N + offs_m[:, None] * 0 + n0 + tl.arange(0, BLOCK_K)[None, :],
-            mask=offs_m[:, None] == 0,
+            mask=(offs_m[:, None] == 0) & valid,
             other=0.0,
-        )
+        ).to(tl.bfloat16)
         np = n0 // 2 + offs_np
-        q = tl.load(w + expert * (K * (N // 2)) + offs_k[:, None] * (N // 2) + np[None, :])
-        s = tl.load(scales + expert * (K * (N // 16)) + offs_k[:, None] * (N // 16) + np[None, :] // 8)
+        q = tl.load(w + expert * tl.full((), K * (N // 2), tl.int32) + offs_k[:, None] * (N // 2) + np[None, :])
+        s = tl.load(scales + expert * tl.full((), K * (N // 16), tl.int32) + offs_k[:, None] * (N // 16) + np[None, :] // 8)
         acc = tl.dot(a, _dequant_tile(q, _e4m3(s)), acc=acc)
-    weight = tl.load(topk_weights + pair)
-    global_scale = tl.load(global_scales + expert)
+    weight = tl.load(topk_weights + pair, mask=valid, other=0.0)
+    global_scale = tl.load(global_scales + expert, mask=valid, other=0.0)
     result = tl.sum(acc, axis=0) * weight * global_scale
-    tl.store(out + pair * K + offs_k, result.to(tl.bfloat16))
+    tl.store(out + pair * K + offs_k, result.to(tl.bfloat16), mask=valid)
+
+
+@triton.jit
+def nvfp4_down_grouped_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    M,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    expert = pid // (K // BLOCK_N)
+    offs_k = (pid % (K // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_np = tl.arange(0, BLOCK_K // 2)
+    qbase = w + expert * (K * (N // 2))
+    sbase = scales + expert * (K * (N // 16))
+    global_scale = tl.load(global_scales + expert)
+    for pair0 in range(0, M * TOPK, BLOCK_M):
+        pairs = pair0 + offs_m
+        in_range = pairs < M * TOPK
+        selected = tl.load(topk_ids + pairs, mask=in_range, other=E) == expert
+        if tl.sum(selected.to(tl.int32), axis=0) > 0:
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for n0 in range(0, N, BLOCK_K):
+                a = tl.load(
+                    act + pairs[:, None] * N + n0 + tl.arange(0, BLOCK_K)[None, :],
+                    mask=selected[:, None],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                np = n0 // 2 + offs_np
+                q = tl.load(qbase + offs_k[:, None] * (N // 2) + np[None, :])
+                s = tl.load(sbase + offs_k[:, None] * (N // 16) + np[None, :] // 8)
+                acc = tl.dot(a, _dequant_tile(q, _e4m3(s)), acc=acc)
+            weights = tl.load(topk_weights + pairs, mask=selected, other=0.0)
+            result = acc * weights[:, None] * global_scale
+            tl.store(out + pairs[:, None] * K + offs_k[None, :], result.to(tl.bfloat16), mask=selected[:, None])
 
 
 @triton.jit

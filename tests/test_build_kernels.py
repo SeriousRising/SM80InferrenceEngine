@@ -57,7 +57,9 @@ class KernelManifestTest(unittest.TestCase):
             "num_stages", "shared_memory_bytes", "grid", "cubin", "ptx", "sha256",
         }
         for kernel in self.manifest["kernels"]:
-            extra = {"variants"} if kernel["name"] == "w8a16_gemm" else set()
+            extra = {"variants"} if kernel["name"] in {
+                "w8a16_gemm", "nvfp4_gate_up", "nvfp4_down",
+            } else set()
             self.assertEqual(set(kernel), build | {"arguments"} | extra)
             for argument in kernel["arguments"]:
                 self.assertEqual(set(argument), {"name", "type"})
@@ -100,6 +102,23 @@ class KernelManifestTest(unittest.TestCase):
             )
             self.assertEqual(variant["grid"], f"(cdiv(M, 16), cdiv(N, {block_n}), 1)")
             self.assertEqual(variant["cubin"], f"w8a16_gemm.{variant['name']}.cubin")
+
+    def test_moe_variants_have_pair_and_grouped_builds(self):
+        for name, width in (("nvfp4_gate_up", 640), ("nvfp4_down", 2560)):
+            kernel = next(k for k in self.manifest["kernels"] if k["name"] == name)
+            self.assertEqual(kernel["arguments"][-1], {"name": "M", "type": "i32"})
+            self.assertEqual(len(kernel["variants"]), 2)
+            for variant in kernel["variants"]:
+                block_n = variant["constexprs"]["BLOCK_N"]
+                tiles = width // block_n
+                if variant["name"].startswith("grouped_"):
+                    self.assertEqual(variant["constexprs"]["E"], 512)
+                    self.assertEqual(variant["constexprs"]["BLOCK_M"], 16)
+                    self.assertEqual(variant["entry_symbol"], f"{name}_grouped_kernel")
+                    self.assertEqual(variant["grid"], f"(512 * {tiles}, 1, 1)")
+                else:
+                    self.assertEqual(variant["grid"], f"(M * 10 * {tiles}, 1, 1)")
+                self.assertEqual(variant["cubin"], f"{name}.{variant['name']}.cubin")
 
     def test_reference_steps_have_kernels(self):
         names = {kernel["name"] for kernel in self.manifest["kernels"]}

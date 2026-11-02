@@ -126,6 +126,7 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("global_scales", "*fp32"),
         ("topk_ids", "*i32"),
         ("act", "*bf16"),
+        ("M", "i32"),
     ];
     const NVFP4_DOWN: &[(&str, &str)] = &[
         ("act", "*bf16"),
@@ -135,6 +136,7 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("topk_weights", "*fp32"),
         ("topk_ids", "*i32"),
         ("out", "*bf16"),
+        ("M", "i32"),
     ];
     const REDUCE: &[(&str, &str)] = &[
         ("partial_ptr", "*bf16"),
