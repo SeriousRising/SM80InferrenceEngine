@@ -391,10 +391,6 @@ fn margin_json(id: i32, margin: &sm80_runtime::executor::TokenMargin) -> Value {
     })
 }
 
-/// Wall-clock phase breakdown of one two-rank step (`--phase-timing`).
-/// GPU times are the step events; host times are `Instant`s around work
-/// that already synchronizes, so enabling this adds no sync. Fields the
-/// active payload mode does not produce are null, not zero.
 /// Breakdown of one rank's `stage_inputs_seconds` (Unit PP): PLE
 /// ids/gather/dequant/upload, the non-blocking prefetch issue, token
 /// embedding, QSA tables, upload enqueue, the staging fence wait and
@@ -409,11 +405,16 @@ fn stage_detail_json(timing: &StepTiming) -> Value {
         "ple_upload_ms": milliseconds(timing.ple.upload_seconds),
         "qsa_ms": milliseconds(timing.stage.qsa_seconds),
         "uploads_ms": milliseconds(timing.stage.uploads_seconds),
-        "fence_ms": milliseconds(timing.stage.fence_seconds),
+        // No staging fence since Unit PP; null rather than a measured 0.
+        "fence_ms": Value::Null,
         "other_ms": milliseconds(timing.stage.other_seconds),
     })
 }
 
+/// Wall-clock phase breakdown of one two-rank step (`--phase-timing`).
+/// GPU times are the step events; host times are `Instant`s around work
+/// that already synchronizes, so enabling this adds no sync. Fields the
+/// active payload mode does not produce are null, not zero.
 fn phases_json(step: &TwoRankStep) -> Value {
     if !step.phases_timed {
         return Value::Null;
@@ -944,7 +945,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!(
                     "spec round_stage round={} rank0_embed_ms={:.3} ple_ids_ms={:.3} \
                      ple_prefetch_ms={:.3} ple_gather_ms={:.3} ple_dequant_ms={:.3} \
-                     ple_upload_ms={:.3} qsa_ms={:.3} uploads_ms={:.3} fence_ms={:.3} \
+                     ple_upload_ms={:.3} qsa_ms={:.3} uploads_ms={:.3} \
                      other_ms={:.3}",
                     accepted_counts.len(),
                     milliseconds(detail.embed_seconds),
@@ -955,7 +956,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                     milliseconds(step.rank0.ple.upload_seconds),
                     milliseconds(detail.qsa_seconds),
                     milliseconds(detail.uploads_seconds),
-                    milliseconds(detail.fence_seconds),
                     milliseconds(detail.other_seconds),
                 );
             }
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(detail["ple_ids_ms"], 0.1);
         assert_eq!(detail["ple_gather_ms"], 0.3);
         assert_eq!(detail["ple_dequant_ms"], 0.05);
-        assert_eq!(detail["fence_ms"], 0.0);
+        assert!(detail["fence_ms"].is_null());
         assert_eq!(detail["other_ms"], 0.05);
         assert!(phases["rank1_stage_detail"]["qsa_ms"].is_number());
         // Peer transfer reports the copy's GPU time when phase-timed.

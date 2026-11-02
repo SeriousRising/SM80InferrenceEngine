@@ -489,7 +489,7 @@ generated ids must stay bit-identical for the same flags:
   releases them, and nothing host-side reads or rewrites them in
   between. The old fence made the host wait out the uploads — and
   anything else still queued on the stream — before enqueueing any
-  kernel. `fence_ms` stays in the breakdown at 0. Mock evidence: an
+  kernel. `fence_ms` is reported as null (no fence). Mock evidence: an
   untimed step now records 2 events (start/end) and 179 driver calls
   for layers 0-3 (was 3 and 181); `stage_breakdown_*` asserts no
   `EventSynchronize` between the first upload and the first kernel
@@ -565,7 +565,7 @@ python3 ../tools/compare_generation.py \
 Pass: step 2 prints `pp == pre-pp: True` (any id difference is a
 staging bug, not numerics — kernels and staged bytes are unchanged);
 step 4 matches the known verdicts (exact, or the token-73
-`PASS_NEAR_TIE`); step 3 shows `fence_ms` 0 and the detail parts
+`PASS_NEAR_TIE`); step 3 shows `fence_ms` null and the detail parts
 summing to `rank0_stage_ms`. Readout vs the 49.7 ms round /
 16.9 ms rank0_stage baseline: report `round_ms`, `rank0_stage_ms`
 and every `rank0_stage_detail` median, then pick the next lever from
