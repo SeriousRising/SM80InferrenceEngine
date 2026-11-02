@@ -47,6 +47,24 @@ class ScheduleTest(unittest.TestCase):
             compare_range.token_ids({})
 
 
+class SelectionTieTest(unittest.TestCase):
+    @staticmethod
+    def row(blocks, tail, width=20):
+        tokens = [block * 4 + offset for block in blocks for offset in range(4)] + list(tail)
+        return np.array(tokens + [-1] * (width - 1 - len(tokens)) + [len(tokens)], np.int32)
+
+    def test_same_cases_as_the_rust_rule(self):
+        scores = np.array([5.0, 0.0, 4.0, 0.0, -0.0], np.float32)
+        expected = self.row([0, 1, 2], [20, 21])
+        tie = compare_range.selection_tie
+        self.assertTrue(tie(self.row([0, 2, 3], [20, 21]), expected, scores))
+        self.assertFalse(tie(self.row([0, 2, 4], [20, 21]), expected, scores))
+        self.assertFalse(tie(self.row([1, 2, 3], [20, 21]), expected, scores))
+        self.assertFalse(tie(self.row([0, 2, 3], [20]), expected, scores))
+        self.assertFalse(tie(expected, expected, scores))
+        self.assertFalse(tie(self.row([0, 2], [20, 21]), expected, scores))
+
+
 class PoolTest(unittest.TestCase):
     def test_excluded_tokens_only_need_to_be_finite(self):
         pool = compare_range.Pool("pending_block")

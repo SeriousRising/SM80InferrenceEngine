@@ -450,7 +450,19 @@ fn compare_request(
             .chunks(qsa::SELECTION_STRIDE)
             .zip(&actual.snapshots)
         {
-            comparison.selection_mismatches += usize::from(expected != snapshot.qsa_selection);
+            if expected != snapshot.qsa_selection {
+                // The reference's scores are not exported; ties are judged on the native scores.
+                if super::compare::selection_tie(
+                    &snapshot.qsa_selection,
+                    expected,
+                    &snapshot.qsa_scores,
+                    qsa::COMPRESS_RATIO,
+                ) {
+                    comparison.selection_tie_exceptions += 1;
+                } else {
+                    comparison.selection_mismatches += 1;
+                }
+            }
         }
     } else {
         let conv = expected.get(&(prefix.clone() + "conv_states"))?;

@@ -39,10 +39,11 @@ def gdn_conv_history_kernel(
     state_indices_ptr,
     token_request_ptr,
     query_start_ptr,
-    out_ptr,
+    snapshot_ptr,
     CONV_DIM: tl.constexpr,
     CONV_STATE_STRIDE: tl.constexpr,
     QKVZ_STRIDE: tl.constexpr,
+    SNAPSHOT_TOKENS: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
     token = tl.program_id(0)
@@ -68,8 +69,10 @@ def gdn_conv_history_kernel(
             mask=mask & (local >= 0),
             other=0.0,
         )
+        # Snapshot rows are per (slot, token) like the recurrent state, so commit can restore any
+        # request's accepted row after other requests have stepped; slot = state index - 1.
         tl.store(
-            out_ptr + token * CONV_DIM * 3 + channel * 3 + column,
+            snapshot_ptr + ((state - 1) * SNAPSHOT_TOKENS + token - bos) * CONV_DIM * 3 + channel * 3 + column,
             tl.where(local < 0, initial, projected),
             mask=mask,
         )

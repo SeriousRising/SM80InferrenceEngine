@@ -10,7 +10,7 @@ use crate::reference::{
 
 use super::compare::{
     ENVELOPE_SCALE, Envelope, ErrorStats, OutputComparisons, compare_router_sets, envelope_for,
-    verdict,
+    selection_tie, verdict,
 };
 use super::e1::{
     BenchmarkReport, PhaseTiming, benchmark_report, bf16_to_f32, expect_shape, f32_to_bf16,
@@ -968,10 +968,20 @@ fn compare_qsa(
                 attention,
             );
         }
-        comparison.native_gates.selection_mismatches += usize::from(
-            selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE]
-                != snapshot.qsa_selection[..],
-        );
+        // vLLM's indexer scores are not captured; ties are judged on the native scores.
+        let expected = &selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE];
+        if expected != snapshot.qsa_selection.as_slice() {
+            if selection_tie(
+                &snapshot.qsa_selection,
+                expected,
+                &snapshot.qsa_scores,
+                COMPRESS_RATIO,
+            ) {
+                comparison.native_gates.selection_tie_exceptions += 1;
+            } else {
+                comparison.native_gates.selection_mismatches += 1;
+            }
+        }
         if mapping[flat] < 0 {
             continue;
         }
@@ -1175,8 +1185,9 @@ impl CaptureComparison {
         );
         if self.qsa {
             println!(
-                "native qsa_selection mismatches={} {}",
+                "native qsa_selection mismatches={} tie_exceptions={} {}",
                 self.native_gates.selection_mismatches,
+                self.native_gates.selection_tie_exceptions,
                 verdict(self.native_gates.selection_mismatches == 0)
             );
         }

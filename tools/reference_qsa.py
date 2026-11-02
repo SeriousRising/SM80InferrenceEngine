@@ -178,6 +178,8 @@ class QSATokenOutput:
     selected: np.ndarray
     attn_output: np.ndarray
     output: np.ndarray
+    # Indexer score per complete block, what the top-k chose from.
+    scores: np.ndarray | None = None
 
 
 class QSAAttention:
@@ -238,6 +240,7 @@ class QSAAttention:
             selected=selected,
             attn_output=gated.reshape(c.num_heads, d),
             output=np.empty(0, np.float32),
+            scores=scores,
         )
 
     def attend(self, q: np.ndarray, gate: np.ndarray, tokens: np.ndarray, cache: QSACache) -> np.ndarray:

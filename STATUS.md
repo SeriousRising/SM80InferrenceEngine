@@ -36,6 +36,10 @@ The Rust executor runs decoder layer 0 natively (29 launches per step, package v
 
 - **Layers 0-3 in one step (Unit T, 2026-11-01):** three GDN layers + PLE + the first QSA full-attention layer, 117-118 launches, `--gemm cublas`, AOT cubins for both kernel sets. Capture mode against `layers0-3-20261101`: **all 8 decode steps PASS** (after revision 2026-11-01-P99N: p99 limits apply from 1,000 values; step 0's layer-3 router weights had n=40); QSA selections exact on every step; layer 0 router weights 4.5e-8 from vLLM. GPU step 8.6 ms on the 5-token capture steps; E1 b1 4.65 ms (host 2.37), b4 20.1 ms (host 11.0), b16 43.4 ms (host 33.7). Host enqueue at b16 is ~5,800 driver calls per step (per-token snapshot copies + one event per op); that is the next host-overhead fix.
 
+- **Host enqueue fix (Unit V, 2026-11-01):** event pool + step-boundary events, opt-in `--kernel-timing`, one snapshot copy per array per layer: 181 driver calls per layers 0-3 step at every shape (was 1,306 / 4,726 / 9,766). SM80, layers 0-3, `--gemm cublas`: host enqueue 1.79 / 1.89 / 2.08 ms at b1 / b4 / b16 (was 2.37 / 11.0 / 33.7); GPU 3.57 / 14.5 / 31.1 ms (was 4.65 / 20.1 / 43.4 — the per-op events cost GPU time too); capture steps 6.3 ms GPU (was 8.6), **8/8 PASS**, QSA selections exact.
+
+- **Caveat (Opus review, 2026-11-02):** the layers 1-3 envelopes behind the 0-3 PASS are inflated by reference router ties carried down from earlier layers (e.g. layer-2 router-weight limit ~7x vLLM noise), so the 0-3 PASS does not yet show layers 2-3 match vLLM to its real noise level. Fix in Unit Z.
+
 ## Hillclimb on VM131 (2026-10-31 21:45Z to 2026-11-01 15:30Z, Maya paused with Cody's approval)
 
 **Recommended config: `experiments/vllm/rec-v2.json`** = retained command + W8A16 overlay (`patches/vllm/w8a16/`, `SM80_W8A16=1`) + `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `TRITON_CACHE_DIR=/root/.cache/triton`. It runs on either the retained image or `qwen38-pp2:rebuilt` (`build/`).

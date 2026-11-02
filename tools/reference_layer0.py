@@ -104,6 +104,8 @@ class LayerOutput(RequestOutput):
     attn_output: np.ndarray | None = None
     selected: np.ndarray | None = None
     qsa_cache: "QSACache | None" = None
+    # Per token: the indexer score of each complete block (QSA layers).
+    qsa_scores: list | None = None
 
 
 @dataclass(frozen=True)
@@ -731,6 +733,7 @@ def _run_layer(
             attn_output=np.stack([token.output for token in step.attention]),
             selected=np.stack([token.selected for token in step.attention]),
             qsa_cache=cache,
+            qsa_scores=[token.scores for token in step.attention],
         )
     combined = np.stack([
         layer._combine(token, *((pending[0][index], pending[1][index]) if pending else (None, None)))

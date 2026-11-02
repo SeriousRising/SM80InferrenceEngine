@@ -186,7 +186,7 @@ class LayerReport:
     def __init__(self):
         self.pools: dict[str, Pool] = {}
         self.router = {"tokens": 0, "matched": 0, "tie": 0, "near_tie": 0, "mismatched": 0}
-        self.selection = {"tokens": 0, "matched": 0}
+        self.selection = {"tokens": 0, "matched": 0, "tie": 0}
         self.mismatches: list[dict] = []
 
     def pool(self, name: str) -> Pool:
@@ -199,6 +199,24 @@ class LayerReport:
             "qsa_selection": self.selection,
             "router_mismatches": self.mismatches[:20],
         }
+
+
+def selection_tie(actual: np.ndarray, expected: np.ndarray, scores: np.ndarray, ratio: int = 4) -> bool:
+    """runtime/src/executor/compare.rs `selection_tie`: the rows differ only by blocks whose
+    scores (from the side that ran the top-k) all equal the lowest selected score exactly."""
+
+    def split(row):
+        tokens = row[: row[-1]]
+        blocks = tokens // ratio
+        scored = blocks < len(scores)
+        return set(blocks[scored].tolist()), sorted(tokens[~scored].tolist())
+
+    (ours, our_tail), (theirs, their_tail) = split(actual), split(expected)
+    gained, lost = ours - theirs, theirs - ours
+    if not ours or not gained or len(gained) != len(lost) or our_tail != their_tail:
+        return False
+    cutoff = np.float32(min(scores[block] for block in ours))
+    return all(np.float32(scores[block]).tobytes() == cutoff.tobytes() for block in gained | lost)
 
 
 def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens: np.ndarray, where: str):
@@ -230,7 +248,11 @@ def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens:
         return
     count = len(tokens)
     report.selection["tokens"] += count
-    report.selection["matched"] += int(np.sum(np.all(output.selected == selected[tokens], axis=1)))
+    for row, token in enumerate(tokens):
+        if np.array_equal(output.selected[row], selected[token]):
+            report.selection["matched"] += 1
+        elif selection_tie(output.selected[row], selected[token], output.qsa_scores[row]):
+            report.selection["tie"] += 1
     report.pool("qsa_attention").add(output.attn_gated, capture("qsa_attn_output")[tokens].reshape(count, -1))
     mapping = capture("qsa_main_slot_mapping")
     for row, token in enumerate(tokens):
@@ -338,7 +360,7 @@ def main(argv=None) -> int:
     nonfinite = sum(
         pool.nonfinite for layers_ in reports.values() for report in layers_.values() for pool in report.pools.values()
     )
-    passed = real == 0 and nonfinite == 0 and all(s["matched"] == s["tokens"] for s in selections)
+    passed = real == 0 and nonfinite == 0 and all(s["matched"] + s["tie"] == s["tokens"] for s in selections)
     report = {
         "status": "PASS" if passed else "FAIL",
         "capture_dir": str(args.capture_dir),

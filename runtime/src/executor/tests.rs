@@ -609,11 +609,15 @@ fn variable_length_batches_keep_output_request_order() {
 }
 
 #[test]
-fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
+fn timed_step_records_events_around_each_kernel_only_when_asked() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
-    let mut executor = load(&ctx, &package, &directory);
+    let options = ExecutorOptions {
+        kernel_timing: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let request = executor.acquire().unwrap();
     let decode = decode(request, 1);
     mock::clear_calls();
@@ -628,7 +632,11 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
             .iter()
             .all(|kernel| (kernel.gpu_seconds - 0.00125).abs() < 1e-9)
     );
-    let calls = mock::calls();
+    // The first timed step fills the event pool; creation order is not the point here.
+    let calls: Vec<_> = mock::calls()
+        .into_iter()
+        .filter(|operation| *operation != Operation::EventCreate)
+        .collect();
     let launches: Vec<_> = calls
         .iter()
         .enumerate()
@@ -637,8 +645,7 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
         .collect();
     assert_eq!(launches.len(), 29);
     for launch in launches {
-        assert_eq!(calls[launch - 2], Operation::EventRecord);
-        assert_eq!(calls[launch - 1], Operation::EventCreate);
+        assert_eq!(calls[launch - 1], Operation::EventRecord);
         assert_eq!(calls[launch + 1], Operation::EventRecord);
     }
     let first_download = calls
@@ -653,10 +660,28 @@ fn timed_step_records_events_around_each_kernel_and_the_whole_step() {
 
     executor.commit(request, 0).unwrap();
     mock::clear_calls();
-    let benchmark = executor.bench_step(&[decode]).unwrap();
+    let benchmark = executor.bench_step(std::slice::from_ref(&decode)).unwrap();
     assert_eq!(benchmark.kernels.len(), 29);
     assert_eq!(benchmark.output_download_seconds, 0.0);
     assert!(!mock::calls().contains(&Operation::CopyDeviceToHost));
+    // Events come from the stream's pool once the first steps have created them.
+    assert!(!mock::calls().contains(&Operation::EventCreate));
+
+    // Without kernel timing a step records only its start, the metadata fence and its end.
+    let mut untimed = load(&ctx, &package, &directory);
+    let request = untimed.acquire().unwrap();
+    let decode = super::tests::decode(request, 1);
+    untimed.bench_step(std::slice::from_ref(&decode)).unwrap();
+    untimed.commit(request, 0).unwrap();
+    mock::clear_calls();
+    let benchmark = untimed.bench_step(std::slice::from_ref(&decode)).unwrap();
+    assert!(benchmark.kernels.is_empty());
+    assert!(benchmark.gpu_seconds > 0.0);
+    let records = mock::calls()
+        .iter()
+        .filter(|operation| **operation == Operation::EventRecord)
+        .count();
+    assert_eq!(records, 3);
 }
 
 struct TestNpy {
@@ -870,7 +895,10 @@ fn capture_mode_uses_spec_layout_and_one_token_parallel_step() {
         &captures.0,
         "decode_000003",
         2,
-        &ExecutorOptions::default(),
+        &ExecutorOptions {
+            kernel_timing: true,
+            ..ExecutorOptions::default()
+        },
     )
     .unwrap();
     assert!(report.passed);
@@ -981,6 +1009,7 @@ fn cublas_backend_replaces_exactly_the_ten_triton_gemms_in_order() {
     let directory = kernels();
     let options = ExecutorOptions {
         gemm: GemmBackend::MockCublas,
+        kernel_timing: true,
         ..ExecutorOptions::default()
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
@@ -1083,10 +1112,13 @@ fn tuning_table_selects_the_w8a16_variant_per_m_bucket() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
-    let options = write_tuning(
-        &directory,
-        &[(1, "n16_k512_w2"), (16, "default"), (48, "n32_k256_w4")],
-    );
+    let options = ExecutorOptions {
+        kernel_timing: true,
+        ..write_tuning(
+            &directory,
+            &[(1, "n16_k512_w2"), (16, "default"), (48, "n32_k256_w4")],
+        )
+    };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let launch = w8a16_launch(&mut executor, 1);
     assert_eq!((launch.grid, launch.block), ([1, 1024, 1], [64, 1, 1]));
@@ -1580,7 +1612,10 @@ fn capture_range_reads_layer_prefixed_arrays_and_checks_the_ple_lookup() {
         &captures.0,
         "decode_000003",
         0,
-        &options,
+        &ExecutorOptions {
+            kernel_timing: true,
+            ..options
+        },
     )
     .unwrap();
     assert!(report.passed);
@@ -1988,7 +2023,8 @@ fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
     far.layers[3].qsa = Some(QsaHistory {
         key_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
         value_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
-        ring_bf16: Vec::new(),
+        // Position MAX-3 leaves an open compression group (MAX-2 positions), so the ring is due.
+        ring_bf16: vec![0; RING * INDEX_DIM],
         compressed_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) / 4 * INDEX_DIM],
     });
     executor.initialize(request, &far).unwrap();
@@ -2235,9 +2271,14 @@ fn ranges_hold_several_qsa_layers_each_with_its_own_caches_and_outputs() {
     ] {
         assert_ne!(address(3, buffer), address(7, buffer), "{buffer:?}");
     }
-    assert_eq!(
+    // Scores are per layer too: the selection tie rule reads them after the whole range ran.
+    assert_ne!(
         address(3, qsa::Buffer::Scores),
         address(7, qsa::Buffer::Scores)
+    );
+    assert_eq!(
+        address(3, qsa::Buffer::QueryStart),
+        address(7, qsa::Buffer::QueryStart)
     );
     executor.commit(request, 1).unwrap();
 }
@@ -2617,4 +2658,180 @@ fn real_capture_replays_through_the_mock_hybrid_executor() {
         .count()
         / 4;
     println!("replayed {steps} chunks");
+}
+
+/// Driver calls of one steady-state benchmark step of the layers 0-3 range (Triton GEMMs; with
+/// cuBLAS each GEMM launch is one cublasLtMatmul instead) and its mock host enqueue time.
+fn range0_3_step_calls(batch: usize, tokens: usize) -> (Vec<Operation>, f64) {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor.initialize(request, &fresh_state()).unwrap();
+    }
+    let decodes: Vec<_> = requests
+        .iter()
+        .map(|request| decode(*request, tokens))
+        .collect();
+    let mut calls = Vec::new();
+    let mut host = f64::MAX;
+    // The first step fills the stream's event pool.
+    for _ in 0..4 {
+        mock::clear_calls();
+        let timing = executor.bench_step(&decodes).unwrap();
+        host = host.min(timing.host_enqueue_seconds);
+        calls = mock::calls();
+        for &request in &requests {
+            executor.commit(request, tokens - 1).unwrap();
+        }
+    }
+    (calls, host)
+}
+
+#[test]
+fn step_driver_calls_do_not_grow_with_batch_or_tokens() {
+    let mut counts = Vec::new();
+    for (batch, tokens) in [(1, 1), (4, 5), (16, 3)] {
+        let (calls, host) = range0_3_step_calls(batch, tokens);
+        println!(
+            "layers 0-3, b{batch} x {tokens} tokens: {} driver calls per step, mock host enqueue {:.3} ms",
+            calls.len(),
+            host * 1e3
+        );
+        assert!(!calls.contains(&Operation::EventCreate));
+        let launches = calls
+            .iter()
+            .filter(|operation| **operation == Operation::LaunchKernel)
+            .count();
+        assert_eq!(launches, 3 * 29 + 3 + 27);
+        counts.push(calls.len());
+    }
+    // 117 launches, 16 uploads, 42 device copies (2 strided splits per HC mix, 2 for GDN's BA,
+    // 5 snapshot arrays per layer), and 3 event records, 2 waits and 1 elapsed-time read.
+    assert_eq!(counts, [181, 181, 181]);
+}
+
+#[test]
+fn reused_slots_never_read_the_previous_requests_qsa_ring() {
+    let ctx = context();
+    let package = hybrid_package_through(7, false);
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let mut executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    // acquire clears the slot's ring rows in each of the two QSA layers.
+    mock::clear_calls();
+    let request = executor.acquire().unwrap();
+    let uploads = mock::calls()
+        .iter()
+        .filter(|call| **call == Operation::CopyHostToDevice)
+        .count();
+    assert_eq!(uploads, 2);
+    // Position 5: positions 4..=5 form an open group whose ring rows must be supplied.
+    let history = |ring: usize| QsaHistory {
+        key_bf16: vec![0; 6 * QSA_ROW],
+        value_bf16: vec![0; 6 * QSA_ROW],
+        ring_bf16: vec![0; ring],
+        compressed_bf16: vec![0; INDEX_DIM],
+    };
+    let mut state = fresh_state_for(&kinds);
+    state.position = 5;
+    for layer in [3, 7] {
+        state.layers[layer].qsa = Some(history(0));
+    }
+    assert!(matches!(
+        executor.initialize(request, &state),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    for layer in [3, 7] {
+        state.layers[layer].qsa = Some(history(RING * INDEX_DIM));
+    }
+    executor.initialize(request, &state).unwrap();
+    // Position 7 closes the group: an empty ring is accepted and uploaded as zeros (ring,
+    // key, value and compressed rows per QSA layer).
+    state.position = 7;
+    for layer in [3, 7] {
+        state.layers[layer].qsa = Some(QsaHistory {
+            key_bf16: vec![0; 8 * QSA_ROW],
+            value_bf16: vec![0; 8 * QSA_ROW],
+            ring_bf16: Vec::new(),
+            compressed_bf16: vec![0; 2 * INDEX_DIM],
+        });
+    }
+    mock::clear_calls();
+    executor.initialize(request, &state).unwrap();
+    let uploads = mock::calls()
+        .iter()
+        .filter(|call| **call == Operation::CopyHostToDevice)
+        .count();
+    assert!(uploads >= 2 * 4, "{uploads}");
+}
+
+#[test]
+fn kernel_constexprs_must_match_the_executor_constants() {
+    let ctx = context();
+    let package = hybrid_package();
+    let table = ple_directory();
+    // Layer-0 set: the GDN conv-history kernel's snapshot depth.
+    let directory = kernels();
+    let manifest = directory.0.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"SNAPSHOT_TOKENS\": 5"));
+    std::fs::write(
+        &manifest,
+        text.replace("\"SNAPSHOT_TOKENS\": 5", "\"SNAPSHOT_TOKENS\": 6"),
+    )
+    .unwrap();
+    let qsa = qsa_kernels();
+    let error = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("SNAPSHOT_TOKENS=6"), "{error}");
+    // QSA set: the ring size.
+    let directory = kernels();
+    let manifest = qsa.0.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"RING\": 8"));
+    std::fs::write(&manifest, text.replace("\"RING\": 8", "\"RING\": 16")).unwrap();
+    let error = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("RING=16"), "{error}");
+}
+
+#[test]
+fn max_context_must_be_a_page_multiple_before_anything_is_allocated() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    for max_context in [0, 100] {
+        let options = ExecutorOptions {
+            max_context: Some(max_context),
+            ..hybrid_options(&package, &table, &qsa)
+        };
+        let allocated = mock::allocated_bytes();
+        assert!(matches!(
+            load_range(&ctx, &package, &directory, &options),
+            Err(ExecutorError::InvalidPackage(_))
+        ));
+        assert_eq!(mock::allocated_bytes(), allocated);
+    }
 }

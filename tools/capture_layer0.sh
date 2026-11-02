@@ -8,10 +8,17 @@ mkdir -p "$OUT"
 sudo docker exec "$NAME" rm -rf /root/.cache/capture
 sudo docker exec "$NAME" mkdir -p /root/.cache/capture
 sudo docker exec "$NAME" touch /root/.cache/capture/ARM
+# CAPTURE_PROMPT_FILE prepends a document (e.g. ~9,000 characters to push decode past 2,048 positions).
+python3 - "${CAPTURE_PROMPT_FILE:-}" <<'PY' > "$OUT/request.json"
+import json, sys
+question = "List the integers from 1 through 20, separated by spaces."
+document = open(sys.argv[1]).read() if sys.argv[1] else ""
+content = f"{document}\n\nIgnore the text above. {question}" if document else question
+print(json.dumps({"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": content}],
+                  "temperature": 0, "seed": 0, "max_tokens": 64, "chat_template_kwargs": {"enable_thinking": False}}))
+PY
 curl -fsS --max-time 300 http://127.0.0.1:18421/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"List the integers from 1 through 20, separated by spaces."}],"temperature":0,"seed":0,"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}' \
-  > "$OUT/response.json"
+  -H 'Content-Type: application/json' -d @"$OUT/request.json" > "$OUT/response.json"
 sudo cp -R .local/vllm-cache/capture/. "$OUT"/ && sudo chown -R "$(id -u):$(id -g)" "$OUT" && rm -f "$OUT/ARM"
 # A leftover ARM would arm the next server during startup warmup and fill the early step files.
 sudo rm -f .local/vllm-cache/capture/ARM

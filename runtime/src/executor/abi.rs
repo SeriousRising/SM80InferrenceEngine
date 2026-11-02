@@ -79,7 +79,7 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("state_indices_ptr", "*i32"),
         ("token_request_ptr", "*i32"),
         ("query_start_ptr", "*i32"),
-        ("out_ptr", "*bf16"),
+        ("snapshot_ptr", "*bf16"),
     ];
     const UNPACK: &[(&str, &str)] = &[
         ("conv_ptr", "*bf16"),

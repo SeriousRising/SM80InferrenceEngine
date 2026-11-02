@@ -111,7 +111,7 @@ done
 
 All paths require compute capability 8.0. E1 prints per-output p50/p99/max and verdicts for both `fixed-tolerance` and `vllm-envelope`; `OVERALL PASS/FAIL` uses the envelope and exact router/position gates. Capture mode compares against the capture-wide vLLM envelope, excluding router tie/near-tie tokens from pending block and router weights (`docs/execution-package.md` revision 2026-11-01-ENV). Benchmarks run before the numerical verdict is returned, including on failure. Package hash validation remains mandatory.
 
-The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step and each of the 29 kernels. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.
+The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step; `--kernel-timing` adds an event pair around each kernel for the per-kernel breakdown, which inflates host enqueue, so leave it off when measuring host time. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.
 
 ## cuBLAS GEMMs and W8A16 tile tuning (prepared, not run)
 
@@ -247,6 +247,43 @@ done
 
 Each run prints one block per layer and `capture-range PASS/FAIL` (capture) or `layer N` blocks with `OVERALL PASS/FAIL` (E1); layer 3 adds `qsa_selection mismatches=`. `--bench` keeps committing the step's last token, so layer 3's context grows by the step's token count per benchmark step (5 x 50 = 250 positions on the capture), well inside 4096. Failure triage: a selection mismatch or `kv_key`/`kv_value` failure points at `qsa_qk_norm_rope_cache`/`qsa_index_prep` (compare against `tests/test_qsa_kernels.py --gpu`); streams failing with clean attention points at the HC/MoE half.
 
+## Unit V: step enqueue without per-token copies or per-op events (prepared, not run)
+
+Unit U's driver-call count, redone on the mock for one steady-state `--bench` step of layers 0-3 (Triton GEMMs; with `--gemm cublas` each GEMM launch is one `cublasLtMatmul` instead):
+
+| shape | before | after | after, by call |
+|---|---|---|---|
+| b1, 1 token | 1,306 | 181 | 117 launches, 16 H2D, 42 D2D, 3 event records, 2 waits, 1 elapsed |
+| b4 x 5 tokens | 4,726 | 181 | same |
+| b16 x 3 tokens | 9,766 | 181 | same |
+
+Before, each launch and copy created, recorded and later destroyed its own CUDA event (3 calls), each launch also re-resolved its function (`cuModuleGetFunction`), and 12 device copies ran per token per layer. Now:
+
+- `Stream` submissions record no event; their buffers stay alive until the next `record_event()` or stream sync, which covers them. Events come from a per-stream pool, so steady-state steps create none.
+- Per-kernel event pairs only with `--kernel-timing` (`ExecutorOptions::kernel_timing`); otherwise a step records start, the metadata fence and end.
+- Entry functions are resolved once at load.
+- Step outputs (streams, pending block/injection, router ids/weights) are stored in compact token order: one copy per array per layer. The HC mix split (336 -> 320 + 16) and GDN's B/A split are one `cuMemcpy2DAsync` each.
+- `gdn_conv_history` writes each post-token snapshot straight into its `(slot, token)` row of the conv snapshot pool, the layout `ple_short_conv` and the recurrent kernel already use, so the conv snapshot copy is gone. Its last argument is now `snapshot_ptr` with constexpr `SNAPSHOT_TOKENS=5`; an old build fails the load's ABI check rather than writing compact rows. The kernel must be rebuilt in the serving image.
+
+Mock host enqueue (Rust work only, desktop): 0.085 / 0.164 / 0.270 ms before, 0.050 / 0.074 / 0.107 ms after. Estimate for the real driver at Unit U's ~2-4.6 µs per call: about 0.5-1 ms per step at every shape on VM131 (was 2.37 / 11.0 / 33.7 ms), against 4.65 / 20.1 / 43.4 ms GPU. Unmeasured until a window. Snapshot contents are the same values as before, now in different rows; the E1 and capture gates (which read conv history, streams, pending and router outputs) check them.
+
+In an approved window, after the Unit T sync and kernel rebuild steps, from `runtime/` on VM131 with `$RANGE` as in Unit T:
+
+```sh
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/enqueue-range0-3-$shape.json || exit
+done
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 50 --timing-json "../.local/timing/enqueue-range0-3-capture-$step.json" || exit
+done
+```
+
+Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps; compare `host_enqueue_median_ms` and `gpu_median_ms` against the Unit T numbers. Add `--kernel-timing` to one run for the per-kernel breakdown.
+
 ## PP rank 0 natively: embedding + layers 0-23 (prepared, not run)
 
 Everything vLLM's PP rank 0 runs per decode step, in one executor step: the BF16 token embedding (repeated once per HC stream, `model.py:539-540`), 18 GDN layers with PLE at layer 1, and 6 QSA layers (3, 7, ..., 23). The executor gives each QSA layer its own K/V, compressed-key and ring caches plus its own gated-attention/selection outputs; the step scratch and per-step metadata are shared. The rank's output is layer 23's streams combined with its pending block, which the replay compares with vLLM's `rank_output`.
@@ -254,8 +291,8 @@ Everything vLLM's PP rank 0 runs per decode step, in one executor step: the BF16
 CPU-side artifacts on the desktop:
 
 - Package `.local/packages/layers0-23.qep`: 38,452,230,144 bytes, sha256 `bd97cde1e020651d902e22be42f0bbe3579ba4f9b6c490f9411c1e5faa820d28`, 592 tensors plus 129 host tensors (the 128 PLE table shards and `embed_tokens.weight`, which points into `model-bf16-00012.safetensors`; neither is copied). Exported in 3 min 31 s with `python3 tools/export_package.py --layers 0-23 --embedding --checkpoint .local/model-layers0-23 --output .local/packages/layers0-23.qep`. The package is mapped, not read into memory; validation hashes tensors in parallel (14 s on the desktop, warm cache), and upload keeps at most 1 GiB of pinned staging in flight.
-- Device footprint (computed at load from the package and options, checked against `cuMemGetInfo` before anything is allocated; `layer0-run --replay` prints it as `device_footprint`): weights 35.80 GiB, GDN state 4.66 GiB (18 layers x 16 slots, mostly the five recurrent snapshots per slot), QSA caches 0.78 GiB at `--max-context 4096` (6.20 GiB at 32768), QSA scratch 0.03, PLE state 0.02, step scratch 0.07, cuBLASLt workspace 0.03, plus a 1 GiB reserve for the context, modules and cuBLASLt: 42.41 GiB in total (47.83 GiB at 32768). vLLM's rank 0 held 38.6 GiB of weights on the same card. A range that does not fit fails at load with the per-component list.
-- E1 references `.local/e1-range0-23-{s0-b1-s0,s1-b4-s4,s2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-23 --checkpoint .local/model-layers0-23`, 17 s / 115 s / 254 s; 0.06 / 1.1 / 2.7 GB).
+- Device footprint (computed at load from the package and options, checked against `cuMemGetInfo` before anything is allocated; `layer0-run --replay` prints it as `device_footprint`): weights 35.80 GiB, GDN state 4.66 GiB (18 layers x 16 slots, mostly the five recurrent snapshots per slot), QSA caches 0.785 GiB at `--max-context 4096` (6.21 GiB at 32768; each QSA layer also keeps its own gated attention, selection and indexer scores), QSA scratch 0.03, PLE state 0.02, step scratch 0.07, cuBLASLt workspace 0.03, plus a 1 GiB reserve for the context, modules and cuBLASLt: 42.40 GiB in total (47.83 GiB at 32768). vLLM's rank 0 held 38.6 GiB of weights on the same card. A range that does not fit fails at load with the per-component list.
+- E1 references `.local/e1-range0-23-{s0-b1-s0,s1-b4-s4,s2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-23 --checkpoint .local/model-layers0-23`, 17 s / 115 s / 254 s). The b4 and b16 files were re-saved uncompressed (`np.savez`, 1.2 / 2.9 GB): the runtime's own inflate needed 22 minutes for the compressed 2.7 GB b16 file and reads the stored one in 2.4 s. Entries past 2 GiB carry ZIP64 offsets, which the NPZ reader now follows. All three parse through the mock executor (`SM80_E1_DIR=$PWD/../.local SM80_E1_LAST=23 cargo test --release --lib real_e1_range -- --ignored`, 106 s).
 
 ### Capture mode for 0-23: replay against per-layer envelopes
 
@@ -266,11 +303,11 @@ Without layer state the gate replays the request from position 0 (`runtime/src/e
 - chained: the executor embeds the token ids itself (`native embedding mismatches=` must be 0 against vLLM's layer-0 input) and every later layer consumes the previous native layer;
 - isolated: every layer takes vLLM's captured input and pending block/injection, so its error is its own.
 
-`tools/compare_range.py` runs the NumPy reference through the same schedule and writes the pooled p99/max per (layer, mode, output) and for `rank_output`. On `layers0-3-20261101` it passes (no real router mismatches, all 67 QSA selections exact) in 80 s, and its chained layer-3 envelope equals the step-mode one in `docs/execution-package.md`. Expect about 8 minutes for 0-23 on the desktop. `layer0-run --capture DIR --replay ENVELOPE.json` gates every native (layer, mode) output at 1.5x that envelope with the usual BF16-ulp, router tie/near-tie and p99 (at least 1,000 values) rules; outputs the file does not cover fail. QSA layers captured in full add exact selections and the gated attention/K/V rows. It prints `capture-replay PASS/FAIL` and `OVERALL PASS/FAIL`; `--replay none` prints the statistics with every gate failing. Before the GPU run, `SM80_CAPTURE_DIR=$PWD/../.local/captures/<dir> cargo test --release --lib real_capture_replays -- --ignored --nocapture` (from `runtime/`) checks parsing and the schedule through the mock driver (14 chunks, positions 0..66 on `layers0-3-20261101`).
+`tools/compare_range.py` runs the NumPy reference through the same schedule and writes the pooled p99/max per (layer, mode, output) and for `rank_output`. On `layers0-3-20261101` it passes (no real router mismatches, all 67 QSA selections exact) in 80 s, and its chained layer-3 envelope equals the step-mode one in `docs/execution-package.md`. Expect about 8 minutes for 0-23 on the desktop. `layer0-run --capture DIR --replay ENVELOPE.json` gates every native (layer, mode) output at 1.5x that envelope with the usual BF16-ulp, router tie/near-tie and p99 (at least 1,000 values) rules; outputs the file does not cover fail. QSA layers captured in full add the selections and the gated attention/K/V rows. A selection may differ from vLLM's only by blocks tied at the top-k cutoff (`compare::selection_tie`: as many blocks gained as lost, the same open-group tail, and every differing block's score bitwise equal to the lowest selected score); vLLM does not record its indexer scores, so the native scores decide, and such tokens count as `tie_exceptions`. Exact ties become likely past 2,048 positions, where more than 512 blocks compete and scores are sums of ReLU'd terms (often 0.0). It prints `capture-replay PASS/FAIL` and `OVERALL PASS/FAIL`; `--replay none` prints the statistics with every gate failing. Before the GPU run, `SM80_CAPTURE_DIR=$PWD/../.local/captures/<dir> cargo test --release --lib real_capture_replays -- --ignored --nocapture` (from `runtime/`) checks parsing and the schedule through the mock driver (14 chunks, positions 0..66 on `layers0-3-20261101`).
 
 ### Window steps
 
-Before the window (desktop and VM131, no GPU). Check VM131's free disk first: the package is 36 GiB, the E1 references 3.9 GB.
+Before the window (desktop and VM131, no GPU). Check VM131's free disk first: the package is 36 GiB, the E1 references 4.2 GB.
 
 ```sh
 ssh vm131 'df -h ~'

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::ffi::CString;
@@ -231,7 +231,9 @@ impl Context {
             inner: Rc::new(StreamInner {
                 context: Rc::clone(&self.inner),
                 handle: Cell::new(handle),
-                in_flight: std::cell::RefCell::new(VecDeque::new()),
+                in_flight: RefCell::new(VecDeque::new()),
+                pending: RefCell::new(Vec::new()),
+                spare_events: RefCell::new(Vec::new()),
                 next_event: Cell::new(1),
             }),
             brand: PhantomData,
@@ -478,7 +480,7 @@ pub struct Module<'ctx> {
 }
 
 impl<'ctx> Module<'ctx> {
-    pub fn get_function<'module>(&'module self, name: &str) -> Result<Function<'module, 'ctx>> {
+    pub fn get_function(&self, name: &str) -> Result<Function<'ctx>> {
         let name = CString::new(name).map_err(|_| CudaError::InteriorNul("function name"))?;
         let handle = self.driver.module_get_function(self.handle, &name)?;
         Ok(Function {
@@ -488,9 +490,11 @@ impl<'ctx> Module<'ctx> {
     }
 }
 
-pub struct Function<'module, 'ctx> {
+/// Modules are never unloaded, so a function stays valid for its context's lifetime and can be
+/// resolved once and kept.
+pub struct Function<'ctx> {
     handle: ffi::FunctionHandle,
-    brand: PhantomData<&'module Module<'ctx>>,
+    brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
 
 #[derive(Clone)]
@@ -533,6 +537,9 @@ scalar_args!(u32 => U32, i32 => I32, u64 => U64, i64 => I64, f32 => F32, f64 => 
 struct EventInner {
     driver: Rc<Driver>,
     handle: Cell<ffi::EventHandle>,
+    /// The recording stream: it reclaims work up to this event, and a dropped event's handle
+    /// goes back to its pool while it is open.
+    stream: Weak<StreamInner>,
 }
 
 impl EventInner {
@@ -547,13 +554,22 @@ impl EventInner {
 
 impl Drop for EventInner {
     fn drop(&mut self) {
+        if let Some(stream) = self.stream.upgrade()
+            && !stream.handle.get().is_null()
+            && !self.handle.get().is_null()
+        {
+            stream
+                .spare_events
+                .borrow_mut()
+                .push(self.handle.replace(std::ptr::null_mut()));
+            return;
+        }
         let _ = self.close();
     }
 }
 
 pub struct Event<'ctx> {
     inner: Rc<EventInner>,
-    stream: Weak<StreamInner>,
     id: u64,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
@@ -563,7 +579,7 @@ impl<'ctx> Event<'ctx> {
         self.inner
             .driver
             .event_synchronize(self.inner.handle.get())?;
-        if let Some(stream) = self.stream.upgrade() {
+        if let Some(stream) = self.inner.stream.upgrade() {
             stream.reclaim_through(self.id)?;
         }
         Ok(())
@@ -594,13 +610,21 @@ struct InFlight {
 struct StreamInner {
     context: Rc<ContextInner>,
     handle: Cell<ffi::StreamHandle>,
-    in_flight: std::cell::RefCell<VecDeque<InFlight>>,
+    in_flight: RefCell<VecDeque<InFlight>>,
+    /// Resources of work enqueued since the last recorded event, which covers them. Submissions
+    /// record no event of their own: event create + record per copy or launch dominated enqueue.
+    pending: RefCell<Vec<Resource>>,
+    spare_events: RefCell<Vec<ffi::EventHandle>>,
     next_event: Cell<u64>,
 }
 
 impl StreamInner {
     fn event<'ctx>(self: &Rc<Self>) -> Result<Event<'ctx>> {
-        let handle = self.context.driver.event_create()?;
+        let spare = self.spare_events.borrow_mut().pop();
+        let handle = match spare {
+            Some(handle) => handle,
+            None => self.context.driver.event_create()?,
+        };
         let id = self.next_event.get();
         self.next_event.set(
             id.checked_add(1)
@@ -610,39 +634,29 @@ impl StreamInner {
             inner: Rc::new(EventInner {
                 driver: Rc::clone(&self.context.driver),
                 handle: Cell::new(handle),
+                stream: Rc::downgrade(self),
             }),
-            stream: Rc::downgrade(self),
             id,
             brand: PhantomData,
         })
     }
 
-    fn track(&self, event: &Event<'_>, resources: Vec<Resource>) {
-        self.in_flight.borrow_mut().push_back(InFlight {
-            id: event.id,
-            event: Rc::clone(&event.inner),
-            resources,
-        });
+    /// Keeps a submitted operation's buffers alive until the next recorded event completes.
+    fn submit(&self, resources: impl IntoIterator<Item = Resource>) {
+        self.pending.borrow_mut().extend(resources);
     }
 
-    fn record<'ctx>(self: &Rc<Self>, resources: Vec<Resource>) -> Result<Event<'ctx>> {
+    fn record<'ctx>(self: &Rc<Self>) -> Result<Event<'ctx>> {
         let event = self.event()?;
         self.context
             .driver
             .event_record(event.inner.handle.get(), self.handle.get())?;
-        self.track(&event, resources);
+        self.in_flight.borrow_mut().push_back(InFlight {
+            id: event.id,
+            event: Rc::clone(&event.inner),
+            resources: std::mem::take(&mut *self.pending.borrow_mut()),
+        });
         Ok(event)
-    }
-
-    fn finish_submission(
-        self: &Rc<Self>,
-        event: &Event<'_>,
-        resources: Vec<Resource>,
-    ) -> Result<()> {
-        self.track(event, resources);
-        self.context
-            .driver
-            .event_record(event.inner.handle.get(), self.handle.get())
     }
 
     fn reclaim_through(&self, id: u64) -> Result<()> {
@@ -661,12 +675,10 @@ impl StreamInner {
                 .borrow_mut()
                 .pop_front()
                 .expect("front exists");
-            for resource in work.resources {
-                if let Err(error) = reclaim_resource(resource)
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
+            if let Err(error) = reclaim_resources(work.resources)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
             drop(work.event);
         }
@@ -675,7 +687,9 @@ impl StreamInner {
 
     fn synchronize(&self) -> Result<()> {
         self.context.driver.stream_synchronize(self.handle.get())?;
-        self.reclaim_through(u64::MAX)
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        let recorded = self.reclaim_through(u64::MAX);
+        reclaim_resources(pending).and(recorded)
     }
 
     fn close(&self) -> Result<()> {
@@ -687,9 +701,13 @@ impl StreamInner {
             for work in self.in_flight.borrow_mut().drain(..) {
                 std::mem::forget(work);
             }
+            std::mem::forget(std::mem::take(&mut *self.pending.borrow_mut()));
             // A failed synchronization may leave work running; retain the context indefinitely.
             std::mem::forget(Rc::clone(&self.context));
             return Err(error);
+        }
+        for event in self.spare_events.borrow_mut().drain(..) {
+            self.context.driver.event_destroy(event)?;
         }
         let handle = self.handle.replace(std::ptr::null_mut());
         self.context.driver.stream_destroy(handle)
@@ -700,6 +718,19 @@ impl Drop for StreamInner {
     fn drop(&mut self) {
         let _ = self.close();
     }
+}
+
+/// Reclaims every resource and reports the first failure.
+fn reclaim_resources(resources: Vec<Resource>) -> Result<()> {
+    let mut first_error = None;
+    for resource in resources {
+        if let Err(error) = reclaim_resource(resource)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn reclaim_resource(resource: Resource) -> Result<()> {
@@ -743,18 +774,19 @@ impl<'ctx> Stream<'ctx> {
         })
     }
 
+    /// Records an event after all work enqueued so far; synchronizing on it also releases that
+    /// work's buffers. Launches and copies record no events of their own.
     pub fn record_event(&self) -> Result<Event<'ctx>> {
-        self.inner.record(Vec::new())
+        self.inner.record()
     }
 
     pub fn launch(
         &self,
-        function: &Function<'_, 'ctx>,
+        function: &Function<'ctx>,
         config: LaunchConfig,
         args: &[KernelArg<'ctx, '_>],
-    ) -> Result<Event<'ctx>> {
+    ) -> Result<()> {
         config.validate()?;
-        let event = self.inner.event()?;
         let mut values = args
             .iter()
             .map(|argument| match &argument.value {
@@ -771,23 +803,20 @@ impl<'ctx> Stream<'ctx> {
             .iter_mut()
             .map(|value| value.as_mut_pointer())
             .collect::<Vec<_>>();
-        let resources = args
-            .iter()
-            .filter_map(|argument| match &argument.value {
-                KernelArgValue::Device { allocation, .. } => {
-                    Some(Resource::Device(Rc::clone(allocation)))
-                }
-                _ => None,
-            })
-            .collect();
         self.inner.context.driver.launch_kernel(
             function.handle,
             config,
             self.inner.handle.get(),
             &mut pointers,
         )?;
-        self.inner.finish_submission(&event, resources)?;
-        Ok(event)
+        self.inner
+            .submit(args.iter().filter_map(|argument| match &argument.value {
+                KernelArgValue::Device { allocation, .. } => {
+                    Some(Resource::Device(Rc::clone(allocation)))
+                }
+                _ => None,
+            }));
+        Ok(())
     }
 
     pub fn copy_from_host<T: Element>(
@@ -795,15 +824,15 @@ impl<'ctx> Stream<'ctx> {
         source: &PinnedBuffer<'ctx, T>,
         destination: &DeviceBuffer<'ctx, T>,
     ) -> Result<()> {
-        self.copy_from_host_async(source, destination)?
-            .synchronize()
+        self.copy_from_host_async(source, destination)?;
+        self.record_event()?.synchronize()
     }
 
     pub fn copy_from_host_async<T: Element>(
         &self,
         source: &PinnedBuffer<'ctx, T>,
         destination: &DeviceBuffer<'ctx, T>,
-    ) -> Result<Event<'ctx>> {
+    ) -> Result<()> {
         self.copy(source, destination, true)
     }
 
@@ -824,7 +853,6 @@ impl<'ctx> Stream<'ctx> {
         if source.allocation.in_flight.get() {
             return Err(CudaError::HostInFlight);
         }
-        let event = self.inner.event()?;
         let destination_pointer = destination
             .allocation
             .pointer
@@ -838,14 +866,11 @@ impl<'ctx> Stream<'ctx> {
             self.inner.handle.get(),
         )?;
         source.allocation.in_flight.set(true);
-        self.inner.finish_submission(
-            &event,
-            vec![
-                Resource::Device(Rc::clone(&destination.allocation)),
-                Resource::Host(Rc::clone(&source.allocation)),
-            ],
-        )?;
-        event.synchronize()
+        self.inner.submit([
+            Resource::Device(Rc::clone(&destination.allocation)),
+            Resource::Host(Rc::clone(&source.allocation)),
+        ]);
+        self.record_event()?.synchronize()
     }
 
     pub fn copy_to_host<T: Element>(
@@ -853,14 +878,15 @@ impl<'ctx> Stream<'ctx> {
         source: &DeviceBuffer<'ctx, T>,
         destination: &PinnedBuffer<'ctx, T>,
     ) -> Result<()> {
-        self.copy_to_host_async(source, destination)?.synchronize()
+        self.copy_to_host_async(source, destination)?;
+        self.record_event()?.synchronize()
     }
 
     pub fn copy_to_host_async<T: Element>(
         &self,
         source: &DeviceBuffer<'ctx, T>,
         destination: &PinnedBuffer<'ctx, T>,
-    ) -> Result<Event<'ctx>> {
+    ) -> Result<()> {
         self.copy(destination, source, false)
     }
 
@@ -881,7 +907,6 @@ impl<'ctx> Stream<'ctx> {
         if destination.allocation.in_flight.get() {
             return Err(CudaError::HostInFlight);
         }
-        let event = self.inner.event()?;
         let source_pointer = source
             .allocation
             .pointer
@@ -895,14 +920,11 @@ impl<'ctx> Stream<'ctx> {
             self.inner.handle.get(),
         )?;
         destination.allocation.in_flight.set(true);
-        self.inner.finish_submission(
-            &event,
-            vec![
-                Resource::Device(Rc::clone(&source.allocation)),
-                Resource::Host(Rc::clone(&destination.allocation)),
-            ],
-        )?;
-        event.synchronize()
+        self.inner.submit([
+            Resource::Device(Rc::clone(&source.allocation)),
+            Resource::Host(Rc::clone(&destination.allocation)),
+        ]);
+        self.record_event()?.synchronize()
     }
 
     fn copy<T: Element>(
@@ -910,7 +932,7 @@ impl<'ctx> Stream<'ctx> {
         host: &PinnedBuffer<'ctx, T>,
         device: &DeviceBuffer<'ctx, T>,
         to_device: bool,
-    ) -> Result<Event<'ctx>> {
+    ) -> Result<()> {
         if host.len != device.len {
             return Err(CudaError::InvalidLength {
                 what: "copy",
@@ -921,7 +943,6 @@ impl<'ctx> Stream<'ctx> {
         if host.allocation.in_flight.get() {
             return Err(CudaError::HostInFlight);
         }
-        let event = self.inner.event()?;
         let host_pointer = host.allocation.allocation.pointer.get() as *mut std::ffi::c_void;
         let device_pointer = device.allocation.pointer.get();
         if to_device {
@@ -940,12 +961,11 @@ impl<'ctx> Stream<'ctx> {
             )?;
         }
         host.allocation.in_flight.set(true);
-        let resources = vec![
+        self.inner.submit([
             Resource::Device(Rc::clone(&device.allocation)),
             Resource::Host(Rc::clone(&host.allocation)),
-        ];
-        self.inner.finish_submission(&event, resources)?;
-        Ok(event)
+        ]);
+        Ok(())
     }
 
     pub fn copy_device_range<T: Element>(
@@ -955,7 +975,7 @@ impl<'ctx> Stream<'ctx> {
         destination: &DeviceBuffer<'ctx, T>,
         destination_offset: usize,
         len: usize,
-    ) -> Result<Event<'ctx>> {
+    ) -> Result<()> {
         let source_end = source_offset.checked_add(len);
         let destination_end = destination_offset.checked_add(len);
         if len == 0 || source_end.is_none_or(|end| end > source.len) {
@@ -987,21 +1007,17 @@ impl<'ctx> Stream<'ctx> {
             .get()
             .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
-        let event = self.inner.event()?;
         self.inner.context.driver.copy_device_to_device(
             destination_pointer,
             source_pointer,
             bytes,
             self.inner.handle.get(),
         )?;
-        self.inner.finish_submission(
-            &event,
-            vec![
-                Resource::Device(Rc::clone(&source.allocation)),
-                Resource::Device(Rc::clone(&destination.allocation)),
-            ],
-        )?;
-        Ok(event)
+        self.inner.submit([
+            Resource::Device(Rc::clone(&source.allocation)),
+            Resource::Device(Rc::clone(&destination.allocation)),
+        ]);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1015,7 +1031,7 @@ impl<'ctx> Stream<'ctx> {
         destination_pitch: usize,
         row_len: usize,
         rows: usize,
-    ) -> Result<Event<'ctx>> {
+    ) -> Result<()> {
         let end = |offset: usize, pitch: usize| {
             if rows == 0 || row_len == 0 || pitch < row_len {
                 return None;
@@ -1054,7 +1070,6 @@ impl<'ctx> Stream<'ctx> {
             .get()
             .checked_add((destination_offset * width) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
-        let event = self.inner.event()?;
         self.inner.context.driver.copy_device_to_device_2d(
             destination_pointer,
             destination_pitch * width,
@@ -1064,14 +1079,11 @@ impl<'ctx> Stream<'ctx> {
             rows,
             self.inner.handle.get(),
         )?;
-        self.inner.finish_submission(
-            &event,
-            vec![
-                Resource::Device(Rc::clone(&source.allocation)),
-                Resource::Device(Rc::clone(&destination.allocation)),
-            ],
-        )?;
-        Ok(event)
+        self.inner.submit([
+            Resource::Device(Rc::clone(&source.allocation)),
+            Resource::Device(Rc::clone(&destination.allocation)),
+        ]);
+        Ok(())
     }
 
     pub fn synchronize(&self) -> Result<()> {

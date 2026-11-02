@@ -48,13 +48,14 @@ fn dropped_buffer_is_freed_only_after_post_launch_fence() {
     let buffer = context.allocate::<f32>(16).unwrap();
     mock::clear_calls();
 
-    let completion = stream
+    stream
         .launch(
             &function,
             LaunchConfig::one_dimensional(1, 32),
             &[buffer.as_arg()],
         )
         .unwrap();
+    let completion = stream.record_event().unwrap();
     drop(buffer);
     assert!(!mock::calls().contains(&Operation::MemoryFree));
 
@@ -73,13 +74,14 @@ fn explicit_free_of_in_flight_buffer_is_deferred() {
     let module = context.load_module(b"module").unwrap();
     let function = module.get_function("kernel").unwrap();
     let buffer = context.allocate::<u8>(8).unwrap();
-    let completion = stream
+    stream
         .launch(
             &function,
             LaunchConfig::one_dimensional(1, 1),
             &[buffer.as_arg()],
         )
         .unwrap();
+    let completion = stream.record_event().unwrap();
     mock::clear_calls();
 
     buffer.free().unwrap();
@@ -95,20 +97,53 @@ fn failed_event_record_still_retains_launch_buffers() {
     let module = context.load_module(b"module").unwrap();
     let function = module.get_function("kernel").unwrap();
     let buffer = context.allocate::<u32>(4).unwrap();
-    mock::fail_once(Operation::EventRecord);
-    expect_driver_error(
-        stream.launch(
+    stream
+        .launch(
             &function,
             LaunchConfig::one_dimensional(1, 1),
             &[buffer.as_arg()],
-        ),
-        "cuEventRecord",
-    );
+        )
+        .unwrap();
+    mock::fail_once(Operation::EventRecord);
+    expect_driver_error(stream.record_event(), "cuEventRecord");
     drop(buffer);
+    assert!(!mock::calls().contains(&Operation::MemoryFree));
     mock::clear_calls();
 
     stream.synchronize().unwrap();
     assert!(mock::calls().contains(&Operation::MemoryFree));
+}
+
+#[test]
+fn submissions_record_no_events_and_events_are_reused() {
+    let context = context();
+    let stream = context.stream().unwrap();
+    let module = context.load_module(b"module").unwrap();
+    let function = module.get_function("kernel").unwrap();
+    let buffer = context.allocate::<u16>(8).unwrap();
+    mock::clear_calls();
+    for _ in 0..3 {
+        stream
+            .launch(
+                &function,
+                LaunchConfig::one_dimensional(1, 1),
+                &[buffer.as_arg()],
+            )
+            .unwrap();
+        stream.copy_device_range(&buffer, 0, &buffer, 4, 4).unwrap();
+        stream.record_event().unwrap().synchronize().unwrap();
+    }
+    let count = |operation| {
+        mock::calls()
+            .iter()
+            .filter(|call| **call == operation)
+            .count()
+    };
+    assert_eq!(count(Operation::EventCreate), 1);
+    assert_eq!(count(Operation::EventRecord), 3);
+    assert_eq!(count(Operation::EventDestroy), 0);
+    stream.close().unwrap();
+    assert_eq!(count(Operation::EventDestroy), 1);
 }
 
 #[test]
@@ -433,10 +468,7 @@ mod blas {
             stream: stream.inner.handle.get() as usize,
         });
         assert_eq!(blas_mock::calls(), expected);
-        assert_eq!(
-            mock::calls(),
-            [Operation::EventCreate, Operation::EventRecord]
-        );
+        assert_eq!(mock::calls(), []);
 
         blas_mock::clear_calls();
         gemm(&blas, &stream, &buffers, [5, 336, 10240]).unwrap();
