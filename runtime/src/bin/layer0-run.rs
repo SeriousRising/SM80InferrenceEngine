@@ -72,7 +72,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\nRANGE: [--layers 0..4|0..=3|0-3|N] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json]\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -118,6 +118,12 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
             "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
+            "--dump-worst" => options.dump_worst = Some(PathBuf::from(value)),
+            "--dump-worst-top" => {
+                options.dump_worst_top = value
+                    .parse()
+                    .map_err(|_| "--dump-worst-top must be a nonnegative integer".to_owned())?
+            }
             "--tune" => tune = Some(PathBuf::from(value)),
             "--tune-moe" => tune_moe = Some(PathBuf::from(value)),
             "--layers" => options.layers = Some(parse_layers(&value)?),
@@ -147,6 +153,12 @@ fn arguments() -> Result<Option<Arguments>, String> {
     if compare_eager && (capture.is_none() || step.is_none()) {
         return Err("--compare-eager needs capture-step mode (--capture with --step)".to_owned());
     }
+    if options.dump_worst.is_some() && capture.is_none() {
+        return Err("--dump-worst needs capture-step or replay mode (--capture)".to_owned());
+    }
+    if options.dump_worst.is_some() && compare_eager {
+        return Err("--dump-worst cannot combine with --compare-eager".to_owned());
+    }
     let mode = match (input, expected, capture, step, replay, tune, tune_moe) {
         (Some(input), Some(expected), None, None, None, None, None) => Mode::E1 { input, expected },
         (None, None, Some(directory), Some(step), None, None, None) => {
@@ -169,6 +181,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
             );
         }
     };
+    if options.dump_worst.is_some() && !matches!(mode, Mode::Capture { .. } | Mode::Replay { .. }) {
+        return Err("--dump-worst needs capture-step or replay mode".to_owned());
+    }
     Ok(Some(Arguments {
         package: package.ok_or_else(|| "--package is required".to_owned())?,
         kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,

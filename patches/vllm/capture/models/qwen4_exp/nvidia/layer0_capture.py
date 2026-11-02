@@ -289,6 +289,12 @@ def capture_layer_start(
         query_start_loc = _metadata_query_start_loc()
     if query_start_loc is None:
         raise RuntimeError("Layer capture requires query_start_loc on the first captured PP rank")
+    tokens = int(_integer(query_start_loc)[-1])
+    if tokens != int(hidden_states.shape[0]):
+        raise RuntimeError(
+            f"query_start_loc ends at {tokens} but the step has {int(hidden_states.shape[0])} tokens; "
+            "a wrong metadata pick must fail here, not silently mis-split requests"
+        )
     Path(_CAPTURE_DIR).mkdir(parents=True, exist_ok=True)
     query_start = _integer(query_start_loc)
     # The capture is one armed request; a second client's request in the same

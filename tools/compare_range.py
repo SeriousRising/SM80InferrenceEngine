@@ -219,11 +219,19 @@ class LayerReport:
         }
         self.selection = {"tokens": 0, "matched": 0, "tie": 0}
         self.head = {"rows": 0, "matched": 0, "tie": 0, "mismatched": 0}
+        self.head_mismatch_rows: list[dict] = []
+        # Cumulative pool summaries after each chunk (chained prefix envelopes).
+        self.prefix_snapshots: list[dict] = []
         self.reference_ties: list[dict] = []
         self.mismatches: list[dict] = []
 
     def pool(self, name: str) -> Pool:
         return self.pools.setdefault(name, Pool(name))
+
+    def snapshot_prefix(self) -> None:
+        self.prefix_snapshots.append(
+            {name: pool.summary() for name, pool in self.pools.items() if pool.summary()["n"]}
+        )
 
     def summary(self) -> dict:
         return {
@@ -366,7 +374,22 @@ def topk_boundary_exempt(logits: np.ndarray, wanted_ids: np.ndarray, wanted_valu
     )
 
 
-def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.ndarray) -> None:
+
+def argmax_tie_excused(native_argmax: int, captured_ids, captured_values) -> bool:
+    """An argmax disagreement is a tie only when the native pick is one of the captured
+    top-k ids within one BF16 step of the captured top value. Without captured values
+    there is no tie evidence (a native-side gap must not excuse itself).
+    Mirrors runtime/src/executor/replay.rs."""
+    if captured_ids is None or captured_values is None or len(captured_values) == 0:
+        return False
+    top = float(captured_values[0])
+    return any(
+        int(i) == int(native_argmax) and abs(float(v) - top) <= bf16_ulp(top)
+        for i, v in zip(captured_ids, captured_values, strict=True)
+    )
+
+
+def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.ndarray, chunk: int | None = None) -> None:
     """Final mixer + lm_head against the capture (docs/rank1.md), tie-aware argmax."""
     result = head.forward(
         output.streams.reshape(len(tokens), -1), output.pending_block, output.pending_injection
@@ -384,7 +407,11 @@ def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.nda
     for token, row in rows.items():
         local = int(np.flatnonzero(tokens == token)[0])
         report.head["rows"] += 1
-        near_tie = bool(result.near_tie[local])
+        near_tie = argmax_tie_excused(
+            int(result.argmax[local]),
+            None if topk_ids is None else topk_ids[row],
+            None if topk_values is None else topk_values[row],
+        )
         # Top-k set differences at the rank-k BF16 boundary are tie-order noise, not
         # errors; without captured values the set check is not decidable and skipped.
         topk_mismatch = boundary_exempt = False
@@ -397,12 +424,13 @@ def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.nda
         argmax_mismatch = (
             captured_argmax is not None and int(result.argmax[local]) != int(captured_argmax[row])
         )
-        if argmax_mismatch or topk_mismatch:
-            if near_tie:
-                report.head["tie"] += 1
-            else:
-                report.head["mismatched"] += 1
-        elif boundary_exempt:
+        if (argmax_mismatch and not near_tie) or topk_mismatch:
+            report.head["mismatched"] += 1
+            report.head_mismatch_rows.append({
+                "chunk": chunk, "row": int(row),
+                "kind": "argmax" if argmax_mismatch and not near_tie else "topk",
+            })
+        elif argmax_mismatch or boundary_exempt:
             report.head["tie"] += 1
         elif captured_argmax is not None:
             report.head["matched"] += 1
@@ -419,6 +447,7 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
     chunks = schedule(steps)
     reports = {mode: {decoder.index: LayerReport() for decoder in decoders} for mode in modes}
     rank_output = Pool("rank_output")
+    rank_output_snapshots: list[dict] = []
     chained_reference_cut = None
     chained = fresh_state(decoders, eos)
     isolated = [fresh_state([decoder], eos) for decoder in decoders]
@@ -463,7 +492,7 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                 ])
                 rank_output.add(combined, captured[tokens])
             if head is not None and chained_position_measured(chained_reference_cut, number, decoders[-1].index):
-                compare_head(reports["chained"][decoders[-1].index], head, outputs[-1], arrays, tokens)
+                compare_head(reports["chained"][decoders[-1].index], head, outputs[-1], arrays, tokens, chunk=number)
             chained = commit_range_state(decoders, outputs, ids, chained, chunk["accepted"])
         if "isolated" in modes:
             for position, decoder in enumerate(decoders):
@@ -480,11 +509,14 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                 )
                 compare_layer(reports["isolated"][decoder.index], output, arrays, decoder.index, tokens, where)
                 if head is not None and decoder.index == decoders[-1].index:
-                    compare_head(reports["isolated"][decoder.index], head, output, arrays, tokens)
+                    compare_head(reports["isolated"][decoder.index], head, output, arrays, tokens, chunk=number)
                 isolated[position] = commit_range_state([decoder], [output], ids, state, chunk["accepted"])
+        for report in reports.get("chained", {}).values():
+            report.snapshot_prefix()
+        rank_output_snapshots.append(rank_output.summary())
         if log:
             print(f"chunk {number + 1}/{len(chunks)} {where} {time.perf_counter() - started:.1f}s", file=log, flush=True)
-    return chunks, reports, rank_output, chained_reference_cut
+    return chunks, reports, rank_output, chained_reference_cut, rank_output_snapshots
 
 
 def replay_health(reports: dict, rank_output: Pool) -> bool:
@@ -509,7 +541,7 @@ def replay_health(reports: dict, rank_output: Pool) -> bool:
 
 def envelope_document(
     directory, decoders, reports, rank_output, status="PASS", chained_reference_cut=None,
-    chunk_count=None,
+    chunk_count=None, rank_output_snapshots=(),
 ) -> dict:
     envelope = {}
     selection_ties = {}
@@ -521,7 +553,31 @@ def envelope_document(
                 target[name] = {"p99": summary["p99"], "max": summary["max"], "n": summary["n"]}
             if report.reference_ties:
                 selection_ties.setdefault(str(layer), {})[mode] = report.reference_ties
+    chained_head_mismatches = [
+        row
+        for report in reports.get("chained", {}).values()
+        for row in report.head_mismatch_rows
+        if row["chunk"] is not None
+    ]
+    # Per-chunk-prefix chained envelopes: the native chained gate is sticky-skipped
+    # after its first tie/mismatch, so it must be gated against the reference envelope
+    # of the same chunk prefix it was measured on, not the full-run pool.
+    chained_prefix: dict[str, dict] = {}
+    for layer, report in reports.get("chained", {}).items():
+        for chunk, snapshot in enumerate(report.prefix_snapshots):
+            if snapshot:
+                chained_prefix.setdefault(str(chunk), {})[str(layer)] = {
+                    name: {"p99": v["p99"], "max": v["max"], "n": v["n"]}
+                    for name, v in snapshot.items()
+                }
     document = {
+        "chained_prefix": chained_prefix,
+        "chained_prefix_rank_output": {
+            str(chunk): {"p99": v["p99"], "max": v["max"], "n": v["n"]}
+            for chunk, v in enumerate(rank_output_snapshots)
+            if v["n"]
+        },
+        "chained_head_mismatches": chained_head_mismatches,
         "format": ENVELOPE_FORMAT,
         "status": status,
         "capture_dir": str(directory),
@@ -559,7 +615,7 @@ def main(argv=None) -> int:
             from reference_rank1 import FinalHeadReference
 
             head = FinalHeadReference.from_checkpoint(args.checkpoint)
-        chunks, reports, rank_output, chained_reference_cut = replay(
+        chunks, reports, rank_output, chained_reference_cut, rank_snapshots = replay(
             args.capture_dir, decoders, eos, modes, log=sys.stderr, head=head,
         )
     except (OSError, ValueError, KeyError) as error:
@@ -576,6 +632,9 @@ def main(argv=None) -> int:
         "chained_reference_cut": chained_reference_cut,
         "layers": {mode: {str(layer): r.summary() for layer, r in layers_.items()} for mode, layers_ in reports.items()},
         "rank_output": rank_output.summary(),
+        "chained_head_mismatches": [
+            row for r in reports.get("chained", {}).values() for row in r.head_mismatch_rows
+        ],
     }
     for mode, layers_ in reports.items():
         for layer, layer_report in layers_.items():
@@ -607,7 +666,7 @@ def main(argv=None) -> int:
         args.envelope_output.parent.mkdir(parents=True, exist_ok=True)
         document = envelope_document(
             args.capture_dir, decoders, reports, rank_output, report["status"], chained_reference_cut,
-            chunk_count=len(chunks),
+            chunk_count=len(chunks), rank_output_snapshots=rank_snapshots,
         )
         args.envelope_output.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     return 0 if passed else 1

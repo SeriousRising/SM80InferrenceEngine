@@ -32,6 +32,7 @@ use super::capture::{
     native_exceptions, text_positions,
 };
 use super::compare::{Envelope, bf16_ulp, verdict};
+use super::dump::{DumpCollector, DumpContext, DumpContextMeta};
 use super::e1::{PhaseTiming, benchmark_report, bf16_to_f32, f32_to_bf16};
 use super::npz::NpzFile;
 use super::{
@@ -89,9 +90,61 @@ pub struct ReplayEnvelope {
     /// First real chained router or QSA-selection mismatch as (chunk, layer, token within chunk).
     pub chained_reference_cut: Option<(usize, u32, usize)>,
     pub rank_output: Option<Envelope>,
+    /// Reference chained envelopes pooled over chunk prefixes: (chunk, layer) -> outputs.
+    /// The native chained gate is sticky-skipped after its first exception, so it is gated
+    /// against the prefix it was actually measured on, not the full-run pool.
+    pub chained_prefix: BTreeMap<(usize, u32), BTreeMap<String, Envelope>>,
+    pub chained_prefix_rank_output: BTreeMap<usize, Envelope>,
+    /// Reference chained-head mismatch sampled rows as (chunk, sampled row): the native
+    /// chained head is exempt on exactly these rows, for exactly the recorded kind
+    /// (reference drift, not a native error).
+    pub chained_head_mismatches: BTreeMap<(usize, usize), HeadMismatchKind>,
+}
+
+/// Which head check the reference itself failed on a chained sampled row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeadMismatchKind {
+    Argmax,
+    Topk,
 }
 
 impl ReplayEnvelope {
+    /// The prefix table for a measured chained comparison: `Ok(None)` only when the
+    /// envelope carries no prefix tables at all (full-run gating); a missing key in a
+    /// prefix-carrying envelope is an error, never a silent full-run fallback.
+    pub fn chained_prefix_for(
+        &self,
+        chunk: usize,
+        layer: u32,
+    ) -> Result<Option<&BTreeMap<String, Envelope>>, ExecutorError> {
+        if self.chained_prefix.is_empty() {
+            return Ok(None);
+        }
+        self.chained_prefix
+            .get(&(chunk, layer))
+            .map(Some)
+            .ok_or_else(|| {
+                ExecutorError::Npz(format!(
+                    "replay envelope: no chained prefix for chunk {chunk} layer {layer}"
+                ))
+            })
+    }
+
+    pub fn chained_prefix_rank_for(&self, chunk: usize) -> Result<Option<Envelope>, ExecutorError> {
+        if self.chained_prefix_rank_output.is_empty() {
+            return Ok(None);
+        }
+        self.chained_prefix_rank_output
+            .get(&chunk)
+            .copied()
+            .map(Some)
+            .ok_or_else(|| {
+                ExecutorError::Npz(format!(
+                    "replay envelope: no chained rank-output prefix for chunk {chunk}"
+                ))
+            })
+    }
+
     pub fn parse(text: &str) -> Result<Self, ExecutorError> {
         let invalid = |message: &str| ExecutorError::Npz(format!("replay envelope: {message}"));
         let root: Value =
@@ -225,6 +278,86 @@ impl ReplayEnvelope {
         if !root["rank_output"].is_null() {
             result.rank_output = Some(envelope(&root["rank_output"])?);
         }
+        if !root["chained_prefix"].is_null() {
+            let prefixes = root["chained_prefix"]
+                .as_object()
+                .ok_or_else(|| invalid("chained_prefix must be an object"))?;
+            for (chunk, layers) in prefixes {
+                let chunk: usize = chunk
+                    .parse()
+                    .map_err(|_| invalid("prefix chunk keys are integers"))?;
+                if result.chunk_count.is_some_and(|count| chunk >= count) {
+                    return Err(invalid(
+                        "prefix chunk is outside the envelope's chunk count",
+                    ));
+                }
+                for (layer, outputs) in
+                    layers.as_object().ok_or_else(|| invalid("prefix layers"))?
+                {
+                    let layer: u32 = layer
+                        .parse()
+                        .map_err(|_| invalid("prefix layer keys are integers"))?;
+                    let table = outputs
+                        .as_object()
+                        .ok_or_else(|| invalid("prefix outputs"))?
+                        .iter()
+                        .map(|(name, value)| Ok((name.clone(), envelope(value)?)))
+                        .collect::<Result<_, ExecutorError>>()?;
+                    result.chained_prefix.insert((chunk, layer), table);
+                }
+            }
+        }
+        if !root["chained_prefix_rank_output"].is_null() {
+            for (chunk, value) in root["chained_prefix_rank_output"]
+                .as_object()
+                .ok_or_else(|| invalid("chained_prefix_rank_output must be an object"))?
+            {
+                let chunk: usize = chunk
+                    .parse()
+                    .map_err(|_| invalid("prefix rank chunk keys are integers"))?;
+                if result.chunk_count.is_some_and(|count| chunk >= count) {
+                    return Err(invalid(
+                        "prefix rank chunk is outside the envelope's chunk count",
+                    ));
+                }
+                result
+                    .chained_prefix_rank_output
+                    .insert(chunk, envelope(value)?);
+            }
+        }
+        if !root["chained_head_mismatches"].is_null() {
+            for entry in root["chained_head_mismatches"]
+                .as_array()
+                .ok_or_else(|| invalid("chained_head_mismatches must be an array"))?
+            {
+                let field = |name: &str| {
+                    entry[name]
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| {
+                            invalid("head mismatch chunk/row must be nonnegative integers")
+                        })
+                };
+                let (chunk, row) = (field("chunk")?, field("row")?);
+                if result.chunk_count.is_some_and(|count| chunk >= count) {
+                    return Err(invalid(
+                        "head mismatch chunk is outside the envelope's chunk count",
+                    ));
+                }
+                let kind = match entry["kind"].as_str() {
+                    Some("argmax") => HeadMismatchKind::Argmax,
+                    Some("topk") => HeadMismatchKind::Topk,
+                    _ => return Err(invalid("head mismatch kind must be argmax or topk")),
+                };
+                if result
+                    .chained_head_mismatches
+                    .insert((chunk, row), kind)
+                    .is_some()
+                {
+                    return Err(invalid("duplicate head mismatch row"));
+                }
+            }
+        }
         Ok(result)
     }
 
@@ -274,6 +407,53 @@ fn sampled_rows(capture: &NpzFile, step_tokens: usize, tokens: &[usize]) -> BTre
 /// BF16 logits make exact/one-step ties at rank 32 routine, and the capture's
 /// argpartition tie order is arbitrary, so the raw set comparison must not gate.
 /// Mirrors tools/compare_range.py `topk_boundary_exempt`.
+/// An argmax disagreement is a tie only when the native pick is one of the captured
+/// top-k ids within one BF16 step of the captured top value. Without captured values
+/// there is no tie evidence (a native-side gap must not excuse itself).
+/// Mirrors tools/compare_range.py `argmax_tie_excused`.
+/// Per-sampled-row head verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeadRowVerdict {
+    Matched,
+    /// Excused disagreement: argmax tie evidence, a rank-k boundary difference, or the
+    /// recorded reference mismatch kind for this row.
+    Tie,
+    Mismatched,
+}
+
+/// The reference exemption skips only the recorded kind's check: an argmax-kind row
+/// still gates its top-k set and vice versa.
+fn head_row_verdict(
+    argmax_mismatch: bool,
+    argmax_tie: bool,
+    topk_mismatch: bool,
+    boundary_exempt: bool,
+    reference_kind: Option<HeadMismatchKind>,
+) -> HeadRowVerdict {
+    let argmax_fails =
+        argmax_mismatch && !argmax_tie && reference_kind != Some(HeadMismatchKind::Argmax);
+    let topk_fails = topk_mismatch && reference_kind != Some(HeadMismatchKind::Topk);
+    if argmax_fails || topk_fails {
+        HeadRowVerdict::Mismatched
+    } else if argmax_mismatch || topk_mismatch || boundary_exempt {
+        HeadRowVerdict::Tie
+    } else {
+        HeadRowVerdict::Matched
+    }
+}
+
+fn argmax_tie_excused(native_argmax: i32, captured_ids: &[i64], captured_values: &[f32]) -> bool {
+    let Some(&top) = captured_values.first() else {
+        return false;
+    };
+    captured_ids
+        .iter()
+        .zip(captured_values)
+        .any(|(&id, &value)| {
+            id == i64::from(native_argmax) && f64::from((value - top).abs()) <= bf16_ulp(top)
+        })
+}
+
 fn topk_boundary_exempt(logits: &[f32], wanted_ids: &[i64], wanted_values: &[f32]) -> bool {
     let k = wanted_ids.len();
     if k == 0 || wanted_values.len() != k || logits.len() < k {
@@ -316,9 +496,11 @@ fn compare_head(
     step_tokens: usize,
     chunk_index: usize,
     chained_exception: Option<(usize, u32, usize)>,
+    reference_head_rows: &BTreeMap<(usize, usize), HeadMismatchKind>,
     sample_tolerance: Tolerance,
     logits_tolerance: Option<Tolerance>,
     comparisons: &mut BTreeMap<ReplayMode, CaptureComparison>,
+    mut dump: Option<(&mut DumpCollector, usize, &str)>,
 ) -> Result<(usize, usize), ExecutorError> {
     let widen = |values: &[u16]| values.iter().copied().map(bf16_to_f32).collect::<Vec<_>>();
     let captured_sample = capture
@@ -379,6 +561,23 @@ fn compare_head(
                     sample_tolerance,
                     [false, false],
                 );
+                if let Some((collector, chunk, step)) = &mut dump {
+                    let meta = DumpContextMeta {
+                        chunk: Some(*chunk),
+                        step: (*step).to_owned(),
+                        mode: mode.name().to_owned(),
+                        layer: LAST_LAYER,
+                    };
+                    collector.record_row(
+                        (&meta, "final_sample"),
+                        token,
+                        None,
+                        &actual_values[local * HIDDEN_SIZE..(local + 1) * HIDDEN_SIZE],
+                        None,
+                        &expected[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
+                        comparison.limit("final_sample"),
+                    );
+                }
             }
         }
         let actual_logits = widen(&actual.logits_bf16);
@@ -397,6 +596,23 @@ fn compare_head(
                     tolerance,
                     [false, false],
                 );
+                if let Some((collector, chunk, step)) = &mut dump {
+                    let meta = DumpContextMeta {
+                        chunk: Some(*chunk),
+                        step: (*step).to_owned(),
+                        mode: mode.name().to_owned(),
+                        layer: LAST_LAYER,
+                    };
+                    collector.record_row(
+                        (&meta, "logits"),
+                        last_token,
+                        None,
+                        &actual_logits[local * VOCAB_SIZE..(local + 1) * VOCAB_SIZE],
+                        None,
+                        expected_last,
+                        comparison.limit("logits"),
+                    );
+                }
             }
         }
         for (&token, &row) in &rows {
@@ -405,18 +621,18 @@ fn compare_head(
                 .position(|&t| t == token)
                 .expect("mapped token");
             let logits = &actual_logits[local * VOCAB_SIZE..(local + 1) * VOCAB_SIZE];
-            // Tie evidence comes from the captured (vLLM) top-2 gap when available, like
-            // the router rule: a native row that is flat or wrong must not excuse itself.
-            let near_tie = match &captured_topk_values {
-                Some(values) if topk > 1 => {
-                    let top = values[row * topk];
-                    f64::from(top - values[row * topk + 1]) <= bf16_ulp(top)
-                }
-                _ => {
-                    let mut ranked: Vec<f32> = logits.to_vec();
-                    ranked.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                    ranked.len() > 1 && f64::from(ranked[0] - ranked[1]) <= bf16_ulp(ranked[0])
-                }
+            // Reference chained-head mismatch rows exempt only their recorded kind in
+            // chained mode: the reference itself disagrees with vLLM there (drift).
+            let reference_kind = (mode == ReplayMode::Chained)
+                .then(|| reference_head_rows.get(&(chunk_index, row)).copied())
+                .flatten();
+            let near_tie = match (&captured_topk, &captured_topk_values) {
+                (Some(ids), Some(values)) => argmax_tie_excused(
+                    actual.argmax[local],
+                    &ids[row * topk..(row + 1) * topk],
+                    &values[row * topk..(row + 1) * topk],
+                ),
+                _ => false,
             };
             let argmax_mismatch = captured_argmax
                 .as_ref()
@@ -442,15 +658,16 @@ fn compare_head(
                 }
                 _ => (false, false),
             };
-            if boundary_exempt && !argmax_mismatch {
-                ties += 1;
-            }
-            if argmax_mismatch || topk_mismatch {
-                if near_tie {
-                    ties += 1;
-                } else {
-                    mismatches += 1;
-                }
+            match head_row_verdict(
+                argmax_mismatch,
+                near_tie,
+                topk_mismatch,
+                boundary_exempt,
+                reference_kind,
+            ) {
+                HeadRowVerdict::Matched => {}
+                HeadRowVerdict::Tie => ties += 1,
+                HeadRowVerdict::Mismatched => mismatches += 1,
             }
         }
     }
@@ -675,6 +892,9 @@ pub(super) fn replay_with_executor(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let chunks = schedule(&names, &positions)?;
+    let mut dump = executor
+        .dump_worst()
+        .map(|(_, top)| DumpCollector::new(top));
     let layers = executor.layers().to_vec();
     let kinds: Vec<bool> = executor.layer_kinds().collect();
     let prefixes: Vec<String> = layers.iter().map(|&layer| layer_prefix(layer)).collect();
@@ -768,12 +988,20 @@ pub(super) fn replay_with_executor(
                 )
             })
             .collect();
+    let reference_head_rows: BTreeMap<(usize, usize), HeadMismatchKind> = replay
+        .envelope
+        .map(|envelope| envelope.chained_head_mismatches.clone())
+        .unwrap_or_default();
     let (mut head_argmax_mismatches, mut head_argmax_ties) = (0usize, 0usize);
     let logits_tolerance = executor.tolerance("logits");
     let mut embedding_mismatches = 0;
     let tolerance = executor.tolerance("layer_output").ok_or_else(|| {
         ExecutorError::InvalidPackage("missing layer_output tolerance".to_owned())
     })?;
+    // Last chunk each chained comparison was measured on (prefix-envelope selection).
+    let mut chained_last_chunk: Vec<Option<usize>> = vec![None; layers.len()];
+    let mut head_last_chunk: Option<usize> = None;
+    let mut rank_last_chunk: Option<usize> = None;
     let mut last_decodes = Vec::new();
     let mut first_native_exception: Option<(usize, u32, usize)> = None;
     let reference_cut = replay
@@ -916,8 +1144,18 @@ pub(super) fn replay_with_executor(
                 {
                     continue;
                 }
+                if mode == ReplayMode::Chained {
+                    chained_last_chunk[position] = Some(chunk_index);
+                }
                 let request =
                     CaptureRequest::boundary(chunk.tokens.clone(), chunk.positions[0] - 1);
+                let mut context = dump.as_mut().map(|collector| DumpContext {
+                    collector,
+                    chunk: Some(chunk_index),
+                    step: names[chunk.step].clone(),
+                    mode: mode.name().to_owned(),
+                    layer: layers[position],
+                });
                 compare_request(
                     &executor,
                     capture,
@@ -930,6 +1168,7 @@ pub(super) fn replay_with_executor(
                     }),
                     comparisons.get_mut(&(mode, position)).expect("every layer"),
                     false,
+                    context.as_mut(),
                 )?;
             }
         }
@@ -937,6 +1176,7 @@ pub(super) fn replay_with_executor(
             && layers.last() == Some(&capture_last_layer(capture)?)
             && let Some(captured) = capture.arrays.get("rank_output")
         {
+            rank_last_chunk = Some(chunk_index);
             let captured = captured.f32()?;
             let last = &native.layers[layers.len() - 1].requests[0];
             for (snapshot, &token) in last.snapshots.iter().zip(&chunk.tokens) {
@@ -948,19 +1188,45 @@ pub(super) fn replay_with_executor(
                     Some(&widen(&snapshot.pending_injection_bf16)),
                     HC_STREAMS,
                 );
-                for (index, value) in combined.into_iter().enumerate() {
-                    // vLLM's combine writes BF16.
+                // vLLM's combine writes BF16.
+                let combined: Vec<f32> = combined
+                    .into_iter()
+                    .map(|value| bf16_to_f32(f32_to_bf16(value)))
+                    .collect();
+                for (index, &value) in combined.iter().enumerate() {
                     rank_output.record(
                         "rank_output",
-                        bf16_to_f32(f32_to_bf16(value)),
+                        value,
                         None,
                         captured[token * WIDTH + index],
                         tolerance,
                     );
                 }
+                if let Some(collector) = &mut dump {
+                    let meta = DumpContextMeta {
+                        chunk: Some(chunk_index),
+                        step: names[chunk.step].clone(),
+                        mode: ReplayMode::Chained.name().to_owned(),
+                        layer: *layers.last().expect("a nonempty range"),
+                    };
+                    collector.record_row(
+                        (&meta, "rank_output"),
+                        token,
+                        None,
+                        &combined,
+                        None,
+                        &captured[token * WIDTH..(token + 1) * WIDTH],
+                        rank_output.limit("rank_output"),
+                    );
+                }
             }
         }
         if head_active && !native.head.is_empty() {
+            if !current_exception
+                .is_some_and(|(chunk, layer, _)| chunk_index > chunk || LAST_LAYER > layer)
+            {
+                head_last_chunk = Some(chunk_index);
+            }
             let (mismatches, ties) = compare_head(
                 capture,
                 &native,
@@ -968,9 +1234,12 @@ pub(super) fn replay_with_executor(
                 positions[chunk.step].len(),
                 chunk_index,
                 current_exception,
+                &reference_head_rows,
                 tolerance,
                 logits_tolerance,
                 &mut head_comparisons,
+                dump.as_mut()
+                    .map(|collector| (collector, chunk_index, names[chunk.step].as_str())),
             )?;
             head_argmax_mismatches += mismatches;
             head_argmax_ties += ties;
@@ -983,6 +1252,30 @@ pub(super) fn replay_with_executor(
         last_decodes = vec![decodes[0].clone()];
     }
 
+    // Gate chained comparisons against the reference envelope of the chunk prefix they
+    // were measured on (sticky skip makes the full-run pool unlike-for-like). Envelopes
+    // without prefix tables keep the full-run envelope.
+    if let Some(envelope) = replay.envelope {
+        for (position, &layer) in layers.iter().enumerate() {
+            if let Some(chunk) = chained_last_chunk[position]
+                && let Some(table) = envelope.chained_prefix_for(chunk, layer)?
+                && let Some(comparison) = comparisons.get_mut(&(ReplayMode::Chained, position))
+            {
+                comparison.set_envelope(table.clone());
+            }
+        }
+        if let Some(chunk) = head_last_chunk
+            && let Some(table) = envelope.chained_prefix_for(chunk, LAST_LAYER)?
+            && let Some(comparison) = head_comparisons.get_mut(&ReplayMode::Chained)
+        {
+            comparison.set_envelope(table.clone());
+        }
+        if let Some(chunk) = rank_last_chunk
+            && let Some(prefix) = envelope.chained_prefix_rank_for(chunk)?
+        {
+            rank_output.set_envelope(BTreeMap::from([("rank_output".to_owned(), prefix)]));
+        }
+    }
     let mut passed = embedding_mismatches == 0;
     println!(
         "replay chunks={} positions={}..={} layers={}..={}",
@@ -1027,6 +1320,15 @@ pub(super) fn replay_with_executor(
         println!("rank_output not captured");
     }
     println!("capture-replay {}", verdict(passed));
+    if let (Some(collector), Some((directory, _))) = (&dump, executor.dump_worst()) {
+        let path = collector.write(directory)?;
+        println!(
+            "dump-worst {} entries={} router={}",
+            path.display(),
+            collector.entry_count(),
+            collector.router_count()
+        );
+    }
 
     let mut benchmark = None;
     if replay.benchmark_steps > 0 {
@@ -1159,6 +1461,96 @@ mod tests {
     }
 
     #[test]
+    fn envelope_prefix_and_head_mismatch_fields_parse_and_bound() {
+        let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [47],
+            "chunk_count": 14,
+            "envelope": {"47": {"chained": {"streams": {"p99": 0.001, "max": 0.01}}, "isolated": {}}},
+            "chained_prefix": {"0": {"47": {"streams": {"p99": 0.002, "max": 0.02},
+                                            "final_sample": {"p99": 0.003, "max": 0.03}}}},
+            "chained_prefix_rank_output": {"0": {"p99": 0.004, "max": 0.04}},
+            "chained_head_mismatches": [{"chunk": 10, "row": 2, "kind": "topk"},
+                                        {"chunk": 3, "row": 0, "kind": "argmax"}],
+            "rank_output": {"p99": 0.002, "max": 0.03}}"#;
+        let envelope = ReplayEnvelope::parse(text).unwrap();
+        assert_eq!(
+            envelope.chained_head_mismatches[&(10, 2)],
+            HeadMismatchKind::Topk
+        );
+        assert_eq!(
+            envelope.chained_head_mismatches[&(3, 0)],
+            HeadMismatchKind::Argmax
+        );
+        // Prefix selection: present key for layers/head, strict on a missing key.
+        assert_eq!(
+            envelope.chained_prefix_for(0, 47).unwrap().unwrap()["final_sample"].max,
+            0.03
+        );
+        assert!(envelope.chained_prefix_for(1, 47).is_err());
+        assert!(envelope.chained_prefix_for(0, 46).is_err());
+        assert_eq!(
+            envelope.chained_prefix_rank_for(0).unwrap().unwrap().max,
+            0.04
+        );
+        assert!(envelope.chained_prefix_rank_for(1).is_err());
+        // No prefix tables at all keeps full-run gating (Ok(None)).
+        let bare = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [47],
+            "envelope": {"47": {"chained": {}, "isolated": {}}}}"#;
+        let bare = ReplayEnvelope::parse(bare).unwrap();
+        assert!(bare.chained_prefix_for(0, 47).unwrap().is_none());
+        assert!(bare.chained_prefix_rank_for(0).unwrap().is_none());
+        // Bounds: chunk keys must fit chunk_count; kind must be argmax/topk; no duplicates.
+        assert!(ReplayEnvelope::parse(&text.replace("\"chunk\": 10", "\"chunk\": 14")).is_err());
+        assert!(
+            ReplayEnvelope::parse(&text.replace(
+                "\"chained_prefix_rank_output\": {\"0\"",
+                "\"chained_prefix_rank_output\": {\"14\""
+            ))
+            .is_err()
+        );
+        assert!(
+            ReplayEnvelope::parse(&text.replace("\"kind\": \"topk\"", "\"kind\": \"other\""))
+                .is_err()
+        );
+        assert!(
+            ReplayEnvelope::parse(&text.replace(
+                "{\"chunk\": 3, \"row\": 0, \"kind\": \"argmax\"}",
+                "{\"chunk\": 10, \"row\": 2, \"kind\": \"argmax\"}"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn head_row_exemption_skips_only_the_recorded_kind() {
+        use HeadMismatchKind::*;
+        use HeadRowVerdict::*;
+        // The real rank1-20261102 row is topk-kind: a native argmax error there must FAIL.
+        assert_eq!(
+            head_row_verdict(true, false, false, false, Some(Topk)),
+            Mismatched
+        );
+        // ...while its top-k set difference is exempt, and vice versa for argmax-kind rows.
+        assert_eq!(head_row_verdict(false, false, true, false, Some(Topk)), Tie);
+        assert_eq!(
+            head_row_verdict(true, false, false, false, Some(Argmax)),
+            Tie
+        );
+        assert_eq!(
+            head_row_verdict(false, false, true, false, Some(Argmax)),
+            Mismatched
+        );
+        // Unexempt paths: captured tie evidence excuses argmax only; boundary excuses top-k only.
+        assert_eq!(head_row_verdict(true, true, false, false, None), Tie);
+        assert_eq!(
+            head_row_verdict(true, false, false, false, None),
+            Mismatched
+        );
+        assert_eq!(head_row_verdict(false, false, true, true, None), Mismatched);
+        assert_eq!(head_row_verdict(false, false, false, true, None), Tie);
+        assert_eq!(head_row_verdict(false, false, false, false, None), Matched);
+    }
+
+    #[test]
     fn chunk_zero_cut_accepts_empty_chained_tables_above_it() {
         let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [0, 1],
             "chunk_count": 1,
@@ -1196,6 +1588,16 @@ mod tests {
         let mut unmeasured = CaptureComparison::measured(9, false, BTreeMap::new());
         unmeasured.record("streams", 0.0, None, 0.0, tolerance);
         assert!(!unmeasured.passed());
+    }
+
+    #[test]
+    fn argmax_tie_excusal_requires_a_captured_tied_id() {
+        let ids = [10, 20, 30];
+        let values = [8.0, 8.0, 1.0]; // 10 and 20 exactly tied at the top
+        assert!(argmax_tie_excused(20, &ids, &values));
+        assert!(!argmax_tie_excused(30, &ids, &values)); // captured, but far below the top
+        assert!(!argmax_tie_excused(99, &ids, &values)); // not a captured id
+        assert!(!argmax_tie_excused(20, &ids, &[])); // no captured evidence
     }
 
     #[test]

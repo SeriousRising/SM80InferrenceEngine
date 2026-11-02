@@ -3783,6 +3783,109 @@ fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requ
 }
 
 #[test]
+fn replay_with_dump_worst_writes_the_dump_and_downloads_diagnostics() {
+    // Layer 0's captured router picks experts 1..=10 with a cutoff gap far
+    // beyond one BF16 step; the mock's native ids read back all-zero, so every
+    // layer-0 token is a real router mismatch with downloaded diagnostics.
+    let step_arrays = |positions: &[i64]| {
+        let tokens = positions.len();
+        let mut arrays = light_step_arrays(positions);
+        for (name, array) in &mut arrays {
+            if name == "router_indices" {
+                *array = values_i32(
+                    &[tokens, 10],
+                    &(0..tokens).flat_map(|_| 1..=10).collect::<Vec<_>>(),
+                );
+            }
+            if name == "router_logits" {
+                let mut row = vec![0_f32; 512];
+                row[1..=10].fill(4.0);
+                *array = test_npy(
+                    "<f4",
+                    &[tokens, 512],
+                    (0..tokens)
+                        .flat_map(|_| row.iter().flat_map(|value| value.to_le_bytes()))
+                        .collect(),
+                );
+            }
+        }
+        arrays
+    };
+    let capture = Directory::new();
+    write_npz(
+        &capture.0.join("prefill_000000.npz"),
+        step_arrays(&(0..5).collect::<Vec<_>>()),
+    );
+    write_npz(
+        &capture.0.join("decode_000000.npz"),
+        step_arrays(&(5..10).collect::<Vec<_>>()),
+    );
+    let dump_directory = Directory::new();
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        dump_worst: Some(dump_directory.0.clone()),
+        dump_worst_top: 4,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    // The diagnostics histories are real allocations the footprint must cover.
+    assert_eq!(executor.footprint().allocated(), mock::allocated_bytes());
+    let report = replay::replay_with_executor(
+        executor,
+        &capture.0,
+        &replay::ReplayOptions {
+            envelope: None,
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert!(!report.passed, "statistics-only replay fails every gate");
+    let document: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dump_directory.0.join("worst.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(document["format"], crate::executor::dump::DUMP_FORMAT);
+    assert_eq!(document["top"], 4);
+    let entries = document["entries"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|entry| entry["chunk"].is_number()));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["mode"] == "isolated" && entry["output"] == "pending_block")
+    );
+    let router = document["router"].as_array().unwrap();
+    let mismatch = router
+        .iter()
+        .find(|record| record["layer"] == 0 && record["kind"] == "mismatch")
+        .expect("a layer-0 router mismatch record");
+    assert_eq!(
+        mismatch["captured_indices"],
+        serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    );
+    assert!(
+        mismatch["native_indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|id| id == 0)
+    );
+    // The diagnostics histories were downloaded: full native rows are present.
+    assert_eq!(mismatch["native_logits"].as_array().unwrap().len(), 512);
+    assert_eq!(mismatch["captured_logits"].as_array().unwrap().len(), 512);
+    assert_eq!(
+        mismatch["native_moe_input"].as_array().unwrap().len(),
+        HIDDEN_SIZE
+    );
+    assert_eq!(mismatch["captured_cutoff"]["kth"], 4.0);
+    assert!(mismatch["native_cutoff"].is_object());
+}
+
+#[test]
 fn replay_chained_exceptions_are_sticky_and_rank_output_skips_last_layer_ties() {
     let capture = Directory::new();
     let ctx = context();
@@ -4006,6 +4109,8 @@ fn native_exceptions_include_reference_allowed_qsa_selection_ties() {
         }],
         router_indices: vec![0; 10],
         router_weights: vec![0.0; 10],
+        router_logits: Vec::new(),
+        moe_input_bf16: Vec::new(),
     };
     let ties = std::collections::BTreeMap::from([(15, std::collections::BTreeSet::from([1, 2]))]);
     assert_eq!(
