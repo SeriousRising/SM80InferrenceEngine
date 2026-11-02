@@ -19,6 +19,10 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## MTP round overhead (Unit NN, merged 2026-11-02)
+
+`sm80-generate` now copies the PP payload GPU0 -> GPU1 with `cuMemcpyPeerAsync` when peer access is available (`--pp-peer auto`, the default; `off` keeps the pinned-host path), skips per-layer snapshot copies generation never reads, fans commit positions out on the device (38 -> 2 host syncs per round), and reports a per-round phase breakdown with `--phase-timing`. On SM80 every run produced token ids identical to the host path and to the pre-NN outputs. Long prompt, MTP4, timing-only runs: 59.0 ms/round with peer copy vs 63.3 ms through host memory (47.0 vs 43.9 tok/s); greedy peer vs host differ by about 1 ms either way between runs. Phase medians per round: verify argmax download 4.4 ms (includes waiting for the GPU), drafter GPU 5.1 ms, commits 0.3 ms per rank.
+
 ## Verify-step profile and staging cut (Unit LL, merged 2026-11-02)
 
 `layer0-run --perf-step --perf-tokens N` times synthetic steps per kernel family (docs/perf-step.md). Per rank, 1 -> 5 tokens (GPU ms, per-kernel timing adds a little overhead):
