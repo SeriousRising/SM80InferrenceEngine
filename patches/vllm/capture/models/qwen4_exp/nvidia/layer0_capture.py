@@ -93,10 +93,10 @@ _ARRAY_MEANINGS = {
     "qsa_compressed_key_written": "Indexer compressed-key cache rows at those slots after the write.",
     "final_multi": "Materialized multi-stream state after the final HC combine; [token, HC, hidden].",
     "final_sample": "Single-stream output of the final HC mixer feeding lm_head; [token, hidden].",
-    "logits_topk_ids": "Largest-logit token ids per token; [token, k].",
-    "logits_topk_values": "Largest logits per token; [token, k].",
-    "logits_last": "Full logits row of the armed request's last token; [vocab].",
-    "logits_argmax": "Greedy next-token id per token; [token].",
+    "logits_topk_ids": "Largest-logit token ids per sampled row (vLLM logits_indices: one per request plus speculative rows, not per token); [row, k].",
+    "logits_topk_values": "Largest logits per sampled row; [row, k].",
+    "logits_last": "Full logits of the last sampled row (the armed request's sampled row in a one-request capture); [vocab].",
+    "logits_argmax": "Greedy next-token id per sampled row; [row].",
 }
 _LAYER_PREFIX = re.compile(r"^layer(\d\d)_")
 
@@ -249,16 +249,20 @@ def capture_layer_start(
         "query_start_loc": query_start,
         "num_tokens_per_request": np.diff(query_start),
     }
+    last_layer = min(_FIRST_LAYER + _CAPTURE_LAYERS, layer.config.num_hidden_layers) - 1
+    if _CAPTURE_FINAL and last_layer != layer.config.num_hidden_layers - 1:
+        raise RuntimeError(
+            "SM80_CAPTURE_FINAL=1 defers the record write to the final mixer, "
+            f"but this record ends at layer {last_layer}, not the last model layer "
+            f"{layer.config.num_hidden_layers - 1}; it would never be written"
+        )
     _CURRENT = {
         "arrays": arrays,
         "batch": {},
         "state_groups": [],
         "prefix": prefix,
         "layers": {layer.layer_idx: layer.layer_type},
-        "last_layer": min(
-            _FIRST_LAYER + _CAPTURE_LAYERS, layer.config.num_hidden_layers
-        )
-        - 1,
+        "last_layer": last_layer,
     }
 
 
@@ -589,9 +593,16 @@ def _describe(name):
     return f"Layer {int(match[1])}: {meaning}" if match else meaning
 
 
+
+def _record_dir():
+    """Per-rank output directory: rank-1 records go under rank<first_layer>/ so
+    the two PP workers sharing SM80_CAPTURE_DIR never write the same file names."""
+    base = Path(_CAPTURE_DIR)
+    return base / f"rank{_FIRST_LAYER}" if _FIRST_LAYER else base
+
 def capture_layer_finish(layer, hidden_states, block_output, injection):
     record = _CURRENT
-    if record is None:
+    if record is None or layer.layer_idx > record["last_layer"]:
         return
     _put(record, "output_streams", _streams(layer.config, hidden_states))
     _put(record, "output_pending_block", _float(block_output))
@@ -611,7 +622,7 @@ def capture_final(config, multi_hidden, sample_hidden):
 
 
 def capture_logits(logits):
-    """Top-k logits for every token plus the armed request's full last row; writes the record."""
+    """Top-k logits per sampled row plus the full last sampled row; writes the record."""
     record = _CURRENT
     if record is None or logits is None:
         return
@@ -631,7 +642,8 @@ def _write_record(record):
     kind = record["kind"]
     index = _PREFILL_COUNT if kind == "prefill" else _DECODE_COUNT
     stem = f"{kind}_{index:06d}"
-    directory = Path(_CAPTURE_DIR)
+    directory = _record_dir()
+    directory.mkdir(parents=True, exist_ok=True)
     arrays = record["arrays"]
     with (directory / f"{stem}.npz").open("wb") as output:
         np.savez(output, **arrays)

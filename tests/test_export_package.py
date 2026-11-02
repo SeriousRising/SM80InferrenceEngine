@@ -108,6 +108,7 @@ def make_checkpoint(root, layers=(0,), ple_layer=None, head=False, mtp=False):
                   qsa=layer == 3)
     if head:
         config['text_config']['vocab_size'] = 32
+        config['text_config']['num_hidden_layers'] = max(layers) + 1
         width = hc_count * hidden
         mixer = 'model.language_model.hyper_connection_mixer'
         dense[f'{mixer}.hc_norm.weight'] = ('BF16', (width,), encode('BF16', (width,), 0x3C00))
@@ -470,6 +471,15 @@ class ExportPackageTests(unittest.TestCase):
             _, plain_tensors, _ = parse_package(plain.read_bytes())
             self.assertNotIn('lm_head.weight', plain_tensors)
             self.assertFalse(any(name.startswith('mtp.') for name in plain_tensors))
+
+    def test_head_requires_last_model_layer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            make_checkpoint(checkpoint, layers=(0, 1), head=True)
+            with self.assertRaisesRegex(ExportError, 'last model layer'):
+                export_package(0, checkpoint, root / 'bad.qep', head=True)
 
     def test_output_cannot_be_written_into_checkpoint(self):
         with tempfile.TemporaryDirectory() as temporary:

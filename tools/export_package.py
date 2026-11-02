@@ -864,6 +864,12 @@ def export_package(layers, checkpoint_dir, output_file, head=False, mtp=False):
                 tensors.extend(ple_tensors)
                 host.extend(ple_host)
         if head:
+            num_layers = text.get("num_hidden_layers") or len(text.get("layer_types") or [])
+            if not num_layers or last != num_layers - 1:
+                raise ExportError(
+                    "--head requires the range to end at the last model layer "
+                    f"({num_layers - 1 if num_layers else 'unknown'}), got {last}"
+                )
             tensors.extend(build_head(checkpoint))
         if mtp:
             tensors.extend(build_mtp(checkpoint))

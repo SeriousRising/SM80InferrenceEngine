@@ -23,8 +23,17 @@ class FinalHeadTest(unittest.TestCase):
     def test_mix_and_argmax(self):
         out = tiny_head().forward(np.array([[3, 4, 3, 4]], dtype=np.float32))
         inv = 1.0 / np.sqrt(12.5 + 1e-6)
-        np.testing.assert_allclose(out.sample, [[0.5 * 3 * inv, 0.5 * 4 * inv]], rtol=1e-6)
+        np.testing.assert_allclose(out.sample, [[0.5 * 3 * inv, 0.5 * 4 * inv]], atol=0.01)  # BF16-rounded
         self.assertEqual(out.argmax.tolist(), [2])
+        self.assertEqual(out.near_tie.tolist(), [False])
+
+    def test_bf16_tie_argmax_first_index_and_flagged(self):
+        # lm_head rows 0 and 1 identical: an exact BF16 tie; first index wins.
+        head = tiny_head()
+        head.lm_head = np.array([[1, 0], [1, 0], [0, 0]], dtype=np.float32)
+        out = head.forward(np.array([[3, 4, 3, 4]], dtype=np.float32))
+        self.assertEqual(out.argmax.tolist(), [0])
+        self.assertEqual(out.near_tie.tolist(), [True])
 
     def test_pending_combine(self):
         out = tiny_head().forward(

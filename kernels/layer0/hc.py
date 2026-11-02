@@ -72,17 +72,23 @@ def lm_argmax_kernel(
     token = tl.program_id(0)
     best = -float("inf")
     best_index = 0
+    nan_index = -1
     for start in tl.range(0, V, BLOCK_V):
         offs = start + tl.arange(0, BLOCK_V)
         mask = offs < V
         x = tl.load(logits_ptr + token * V + offs, mask=mask, other=-float("inf")).to(tl.float32)
+        # torch.argmax returns a NaN index when any NaN is present; keep the first.
+        block_nan = tl.min(tl.where(x != x, offs, V), axis=0)
+        if nan_index < 0 and block_nan < V:
+            nan_index = block_nan
         block_best = tl.max(x, axis=0)
         if block_best > best:
             # First index attaining the block maximum; strict > keeps earlier blocks on ties.
             block_index = tl.min(tl.where(x == block_best, offs, V), axis=0)
             best = block_best
             best_index = block_index
-    tl.store(out_ptr + token, best_index.to(tl.int32))
+    result = nan_index if nan_index >= 0 else best_index
+    tl.store(out_ptr + token, result.to(tl.int32))
 
 
 @triton.jit

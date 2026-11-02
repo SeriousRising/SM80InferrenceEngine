@@ -1629,8 +1629,11 @@ pub struct FinalHeadReference {
 pub struct HeadOutput {
     pub multi: Vec<f32>,
     pub sample: Vec<f32>,
+    /// BF16-rounded logits, as vLLM's BF16 lm_head emits them.
     pub logits: Vec<f32>,
     pub argmax: usize,
+    /// Top-1/top-2 gap within 1 BF16 ulp: another correct implementation may pick either.
+    pub near_tie: bool,
 }
 
 impl FinalHeadReference {
@@ -1748,7 +1751,11 @@ impl FinalHeadReference {
                 "pending block/injection shape mismatch".to_owned(),
             ));
         }
-        let multi = combine(streams, pending_block, pending_injection, self.hc_count);
+        // vLLM's hc_combine_norm stores the combined streams in BF16 before the norm.
+        let multi: Vec<f32> = combine(streams, pending_block, pending_injection, self.hc_count)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
         let mut normed = vec![0.0; flat];
         for stream in 0..self.hc_count {
             let offset = stream * self.hidden_size;
@@ -1775,19 +1782,32 @@ impl FinalHeadReference {
             }
             *output = sum / self.hc_count as f32;
         }
-        let logits = linear(&sample, &self.lm_head, self.vocab_size, self.hidden_size);
+        for value in &mut sample {
+            *value = round_bf16(*value);
+        }
+        let logits: Vec<f32> = linear(&sample, &self.lm_head, self.vocab_size, self.hidden_size)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
         // First maximal index wins, matching greedy sampling tie behavior.
         let mut argmax = 0;
+        let mut runner_up = f32::NEG_INFINITY;
         for (index, &value) in logits.iter().enumerate() {
             if value > logits[argmax] {
+                runner_up = runner_up.max(logits[argmax]);
                 argmax = index;
+            } else if index != argmax {
+                runner_up = runner_up.max(value);
             }
         }
+        let near_tie = self.vocab_size > 1
+            && f64::from(logits[argmax] - runner_up) <= reference_bf16_ulp(logits[argmax]);
         Ok(HeadOutput {
             multi,
             sample,
             logits,
             argmax,
+            near_tie,
         })
     }
 }

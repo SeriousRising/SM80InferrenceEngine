@@ -85,7 +85,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "lm_argmax.ptx",
-      "sha256": "8162f0806b61361242fa47768a167162e2a60df3999659c56abed5de33b24515",
+      "sha256": "60e155a8614e10faee3cb9721a458e5ec8d1d6eb9261cc15837fa9333ed369a0",
       "shared_memory_bytes": 16
     },
     {
@@ -265,7 +265,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "hc_gated_mix.ptx",
-      "sha256": "752f4680428b850193e8f4845388c2f2892ee7435048345294c8b4aaca34f65f",
+      "sha256": "5f55a50a4bfb29d9948b4df49b2f16a6a150947d72a9f93d92da23d7c838e6f1",
       "shared_memory_bytes": 0
     },
     {

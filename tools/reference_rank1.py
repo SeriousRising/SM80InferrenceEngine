@@ -19,7 +19,15 @@ from pathlib import Path
 
 import numpy as np
 
-from reference_layer0 import CheckpointTensors, _linear, _rms_norm, _sigmoid, _silu
+from reference_layer0 import (
+    CheckpointTensors,
+    _linear,
+    _rms_norm,
+    _sigmoid,
+    _silu,
+    bf16_round,
+    bf16_ulp,
+)
 
 
 @dataclass(frozen=True)
@@ -39,8 +47,9 @@ class HeadConfig:
 class HeadOutput:
     multi: np.ndarray  # [T, HC*H] materialized streams (MTP hidden input)
     sample: np.ndarray  # [T, H] final single stream feeding lm_head
-    logits: np.ndarray  # [T, V]
-    argmax: np.ndarray  # [T] int64 greedy next-token ids
+    logits: np.ndarray  # [T, V] BF16-rounded, as vLLM's BF16 lm_head emits
+    argmax: np.ndarray  # [T] int64 greedy next-token ids (first index on ties)
+    near_tie: np.ndarray  # [T] bool: top-1/top-2 gap within 1 BF16 ulp (argmax may legitimately differ)
 
 
 class FinalHeadReference:
@@ -115,6 +124,7 @@ class FinalHeadReference:
                 raise ValueError("pending block [T,H] and injection [T,HC] shapes required")
             weights = 2.0 * _sigmoid(injection / c.hc_count)  # [T, HC]
             multi += weights[:, :, None] * block[:, None, :]
+        multi = bf16_round(multi)
         normed = _rms_norm(
             multi, self.norm.reshape(c.hc_count, c.hidden_size), c.rms_norm_eps, True
         )
@@ -131,9 +141,13 @@ class FinalHeadReference:
         pending_injection: np.ndarray | None = None,
     ) -> HeadOutput:
         multi, sample = self.combine_and_mix(streams, pending_block, pending_injection)
-        logits = _linear(sample, self.lm_head)
+        sample = bf16_round(sample)
+        logits = bf16_round(_linear(sample, self.lm_head))
         # np.argmax returns the first maximal index, matching vLLM greedy sampling ties.
-        return HeadOutput(multi, sample, logits, np.argmax(logits, axis=1).astype(np.int64))
+        argmax = np.argmax(logits, axis=1).astype(np.int64)
+        top2 = np.partition(logits, -2, axis=1)[:, -2:]
+        near_tie = (top2[:, 1] - top2[:, 0]) <= bf16_ulp(top2[:, 1])
+        return HeadOutput(multi, sample, logits, argmax, near_tie)
 
 
 def main() -> None:
@@ -155,8 +169,10 @@ def main() -> None:
         sample=result.sample,
         logits=result.logits,
         argmax=result.argmax,
+        near_tie=result.near_tie,
     )
-    print(json.dumps({"argmax": result.argmax.tolist(), "output": args.output}))
+    print(json.dumps({"argmax": result.argmax.tolist(), "near_tie": result.near_tie.tolist(),
+                      "output": args.output}))
 
 
 if __name__ == "__main__":

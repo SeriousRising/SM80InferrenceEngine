@@ -291,16 +291,18 @@ class CaptureLayersTest(unittest.TestCase):
             for index in (24, 25):
                 layer = FakeLayer(capture, index, "linear_attention")
                 layer.prefix = f"model.layers.{index}.linear_attn"
+                # The fake model ends at layer 25, so FINAL can legally defer the write.
+                layer.config = ns(hc_count=HC, hidden_size=HIDDEN, num_hidden_layers=26)
                 streams, pending = layer.forward(streams, pending)
             # The record stays open until the final mixer + logits hooks run.
             self.assertTrue(capture.capture_active())
             config = ns(hc_count=HC, hidden_size=HIDDEN, num_hidden_layers=48)
             capture.capture_final(config, streams, T(np.ones((TOKENS, HIDDEN), np.float32)))
-            logits = np.zeros((TOKENS, 10), np.float32)
+            logits = np.zeros((TOKENS, 10), np.float32)  # one sampled row per fake token
             logits[0, 7] = logits[1, 3] = 5.0
             capture.capture_logits(T(logits))
             self.assertFalse(capture.capture_active())
-        with np.load(directory / "decode_000000.npz") as data:
+        with np.load(directory / "rank24" / "decode_000000.npz") as data:
             arrays = {name: data[name] for name in data.files}
         self.assertIn("layer24_input_streams", arrays)
         self.assertIn("layer25_output_pending_block", arrays)
@@ -311,6 +313,19 @@ class CaptureLayersTest(unittest.TestCase):
         self.assertEqual(arrays["logits_topk_ids"][0, 0], 7)
         self.assertEqual(arrays["logits_last"].shape, (10,))
         np.testing.assert_array_equal(arrays["logits_argmax"], [7, 3])
+
+
+    def test_capture_final_requires_the_last_model_layer(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        metadata = {"model.layers.24.linear_attn": gdn_metadata()}
+        env = {"SM80_CAPTURE_FIRST_LAYER": "24", "SM80_CAPTURE_FINAL": "1"}
+        capture, stack = load_capture(directory, 2, metadata=metadata, extra_env=env)
+        with stack:
+            layer = FakeLayer(capture, 24, "linear_attention")
+            streams = T(np.zeros((TOKENS, HC * HIDDEN), np.float32))
+            with self.assertRaisesRegex(RuntimeError, "SM80_CAPTURE_FINAL"):
+                layer.forward(streams, None)
 
     def test_single_layer_default_keeps_layer0_names(self):
         arrays, sidecar, _ = self.capture(1)

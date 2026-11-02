@@ -116,6 +116,16 @@ logits are `[T, 248320]`. Greedy next token = argmax over that row (vLLM
 sampling happens after `compute_logits`; the native head returns logits
 plus device argmax and does no other sampling).
 
+**Served-config caveat:** the recommended serving config
+(`experiments/vllm/rec-v2.json`) sets `SM80_W8A16=1`, which replaces the
+lm_head projection with an int8 per-row-scaled copy at decode batch <= 16
+(`patches/vllm/w8a16/low_latency_gemm.py:270,305,323-335`). The native BF16
+head therefore matches the capture overlay (which runs without that
+overlay swap on the head path), not necessarily the greedy tokens the
+served rec-v2 config emits. An optional W8A16 lm_head (int8 copy computed
+at export, like the existing W8A16 qkvz) is a follow-up if served-token
+parity is ever gated on.
+
 ## Native design
 
 - **Range**: the existing range executor runs `--layers 24-47` from a
@@ -129,9 +139,17 @@ plus device argmax and does no other sampling).
   mixer norm, BF16 GEMM down `[10240->320]`, `hc_lowrank_silu`, BF16 GEMM
   up `[320->10240]`, `hc_gated_mix` → sample, BF16 GEMM lm_head
   `[2560->248320]` (cuBLASLt under `--gemm cublas`, the Triton `bf16_gemm`
-  otherwise), then `lm_argmax` (new kernel, `kernels/head/`) → one i32
+  otherwise), then `lm_argmax` (new kernel in the layer-0 set) → one i32
   token id per token row. Outputs land in `StepOutput.head` (sample,
-  logits, argmax per request). Sequential combine+norm replaces vLLM's
+  logits, argmax per request). The native head computes all T token rows;
+  vLLM's captured logits rows are sampled rows (`logits_indices`: one per
+  request plus speculative rows), which map to the native rows at each
+  request's cumulative token end (and its speculative positions). The
+  argmax kernel matches `torch.argmax`: first index on ties, and a NaN
+  logit's index wins over any finite value. Both CPU references round the
+  combine, sample and logits to BF16 exactly where vLLM stores BF16, and
+  flag rows whose top-1/top-2 gap is within 1 BF16 ulp (`near_tie`), where
+  a different correct implementation may pick the runner-up. Sequential combine+norm replaces vLLM's
   fused `hc_combine_norm`; the math is identical, rounding may differ by
   the usual BF16 intermediate (both store BF16 between ops in the native
   path — flagged for the GPU gate).
@@ -147,7 +165,7 @@ plus device argmax and does no other sampling).
   combine+mix+lm_head+argmax directly from checkpoint/package tensors.
   Layers 24-47 reuse the existing per-layer references
   (`run_decode_step_range` / `RangeReference` are layer-index generic).
-- **Package**: `tools/export_package.py --layers 24-47 --head [--mtp]`
+- **Package**: `tools/export_package.py --layers 24-47 --head [--mtp]` (`--head` and the executor's `--final-head` both require the range to end at layer 47)
   appends `hyper_connection_mixer.{hc_norm,input_mix_weight_down,input_mix_weight_up}.weight`
   and `lm_head.weight` as ordinary embedded tensors (detected by presence,
   like the QSA marker — no manifest format change). `--mtp` adds the 31
@@ -155,13 +173,23 @@ plus device argmax and does no other sampling).
   device tensors exist only on Unit BB's branch, not on main, so this
   branch embeds (see sizes below); when BB merges, the head tensors should
   move to its checkpoint-range records like the layer tensors.
-- **Capture**: the overlay gains `SM80_CAPTURE_FIRST_LAYER` (default 0).
-  With `SM80_CAPTURE_FIRST_LAYER=24 SM80_CAPTURE_LAYERS=24` the record
-  starts at layer 24 in the PP-rank-1 worker (same container filesystem,
-  same `ARM` file; rank-0's worker sees no layer 24 and stays idle), and
-  `capture_final`/`capture_logits` hooks in the overlay `model.py` add
-  `final_multi`, `final_sample`, `logits_topk` (ids+values, k=32) and, for
-  the armed request's last token, the full `logits` row.
+- **Capture**: the overlay gains `SM80_CAPTURE_FIRST_LAYER` (default 0)
+  and `SM80_CAPTURE_FINAL`. With `SM80_CAPTURE_FIRST_LAYER=24
+  SM80_CAPTURE_LAYERS=24 SM80_CAPTURE_FINAL=1` the record starts at layer
+  24 in the PP-rank-1 worker (same container filesystem, same `ARM` file;
+  rank-0's worker sees no layer 24 and stays idle). `SM80_CAPTURE_FINAL=1`
+  defers the record write from the last layer's finish to
+  `capture_logits`, so `capture_final`/`capture_logits` hooks in the
+  overlay `model.py` can add `final_multi`, `final_sample`, `logits_topk`
+  (ids+values per sampled row, k=32), the full last sampled row
+  (`logits_last`) and `logits_argmax`. Without it the record is written at
+  layer 47 and both hooks are no-ops. With it, the captured range must end
+  at the last model layer or the overlay raises (the deferred write would
+  never happen). Each rank writes its own directory: rank 1 records go to
+  `$SM80_CAPTURE_DIR/rank24/` (rank 0 keeps the historical top-level
+  names), so the two workers never collide on step file names. Use one
+  `SM80_CAPTURE_DIR` per capture session still, since `ARM` and the step
+  counters are per-process.
 
 ## Memory budget (rank 1, one SM80 64 GiB card)
 
@@ -178,9 +206,9 @@ recorded in `STATUS.md`, before KV cache sizing.
 ## Verification on this branch (CPU only)
 
 - Rust and NumPy final-head references agree on the real checkpoint
-  weights for a fixed pseudo-random input: identical argmax (34192),
-  sample[0] -2.568969 (Rust) vs -2.568971 (NumPy), max logit 4.957397 vs
-  4.957398.
+  weights for a fixed pseudo-random input, BF16-rounded like vLLM:
+  identical argmax (34192), sample[0] -2.5625 and max logit 4.96875 in
+  both; the row is flagged `near_tie` (top-2 within 1 BF16 ulp).
 - The exported 24-47 package parses and validates in Rust
   (`ExecutionPackage::validate`, `FinalHeadReference::from_package`).
 - Mock-driver executor test: the head appends exactly

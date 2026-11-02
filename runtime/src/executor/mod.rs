@@ -45,6 +45,8 @@ pub const HC_STREAMS: usize = 4;
 pub const HIDDEN_SIZE: usize = 2560;
 /// Checkpoint vocab size (docs/rank1.md); the lm_head tensor shape is checked against it.
 pub const VOCAB_SIZE: usize = 248320;
+/// Last decoder layer of the 48-layer checkpoint; the final head only follows it.
+pub const LAST_LAYER: u32 = 47;
 pub const CONV_DIM: usize = 10240;
 pub const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
 const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
@@ -917,6 +919,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             None => package_layers.clone(),
         };
+        if options.final_head && layers.last() != Some(&LAST_LAYER) {
+            return Err(ExecutorError::InvalidPackage(
+                "the final head requires the executed range to end at the last model layer (47)"
+                    .to_owned(),
+            ));
+        }
         let ple_layers: Vec<usize> = layers
             .iter()
             .enumerate()

@@ -956,9 +956,10 @@ fn final_head_combine_mix_and_argmax() {
     // Gemma RMSNorm of [3,4] with zero affine: [3,4]/sqrt(12.5+eps); sample is
     // mean over streams of 0.5*normed (identical streams) = 0.5*normed.
     let inv = 1.0 / (12.5f32 + 1e-6).sqrt();
-    assert!((out.sample[0] - 0.5 * 3.0 * inv).abs() < 1e-6);
-    assert!((out.sample[1] - 0.5 * 4.0 * inv).abs() < 1e-6);
+    assert!((out.sample[0] - 0.5 * 3.0 * inv).abs() < 0.01); // BF16-rounded
+    assert!((out.sample[1] - 0.5 * 4.0 * inv).abs() < 0.01);
     assert_eq!(out.argmax, 2); // logits [s0, s1, s0+s1]
+    assert!(!out.near_tie);
 
     // Pending combine: weight 2*sigmoid(0/2)=1 adds the block to every stream.
     let combined = head
@@ -967,4 +968,21 @@ fn final_head_combine_mix_and_argmax() {
     assert_eq!(combined.multi, [4.0, 3.0, 4.0, 3.0]);
     assert!(head.forward(&streams, Some(&[1.0, 2.0]), None).is_err());
     assert!(head.forward(&[1.0], None, None).is_err());
+}
+
+#[test]
+fn final_head_bf16_tie_first_index_and_flagged() {
+    let head = super::FinalHeadReference::from_parts(
+        2,
+        2,
+        1,
+        3,
+        vec![0.0; 4],
+        vec![0.0; 4],
+        vec![0.0; 4],
+        vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+    );
+    let out = head.forward(&[3.0, 4.0, 3.0, 4.0], None, None).unwrap();
+    assert_eq!(out.argmax, 0);
+    assert!(out.near_tie);
 }

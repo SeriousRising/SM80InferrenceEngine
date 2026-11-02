@@ -2983,7 +2983,7 @@ fn head_package() -> Vec<u8> {
         .iter()
         .map(|spec| {
             (
-                format!("layers.0.{}", spec.name),
+                format!("layers.47.{}", spec.name),
                 spec.dtype,
                 vec![1],
                 vec![0; spec.dtype.byte_width() as usize],
@@ -2998,7 +2998,7 @@ fn head_package() -> Vec<u8> {
             vec![0; spec.dtype.byte_width() as usize],
         ));
     }
-    build_package(&tensors, &["shape gdn_decode 0 1 16 4".to_owned()])
+    build_package(&tensors, &["shape gdn_decode 47 1 16 4".to_owned()])
 }
 
 #[test]
@@ -3048,7 +3048,19 @@ fn final_head_launch_tail_and_outputs() {
 #[test]
 fn final_head_requires_head_tensors() {
     let ctx = context();
-    let package = tiny_package();
+    // Layer 47 without the head section: the range check passes, the tensor check fails.
+    let tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            (
+                format!("layers.47.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    let package = build_package(&tensors, &["shape gdn_decode 47 1 16 4".to_owned()]);
     let directory = kernels();
     let options = ExecutorOptions {
         final_head: true,
@@ -3062,4 +3074,26 @@ fn final_head_requires_head_tensors() {
         &options,
     );
     assert!(matches!(result, Err(ExecutorError::MissingTensor(_))));
+}
+
+#[test]
+fn final_head_requires_last_layer() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let result = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    );
+    assert!(matches!(
+        result,
+        Err(ExecutorError::InvalidPackage(message)) if message.contains("last model layer")
+    ));
 }
