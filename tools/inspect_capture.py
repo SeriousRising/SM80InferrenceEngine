@@ -22,6 +22,15 @@ def layer_of(name):
     return (int(match[1]), name[match.end():]) if match else (0, name)
 
 
+def step_order(path):
+    """Execution order: prefill chunks by index, then decode steps by index."""
+    kind, _, index = path.stem.rpartition("_")
+    try:
+        return (kind != "prefill", int(index), path.stem)
+    except ValueError:
+        return (True, 0, path.stem)
+
+
 def inspect_step(path):
     with np.load(path, allow_pickle=False) as capture:
         arrays = {name: (capture[name].shape, capture[name].dtype) for name in capture.files}
@@ -37,10 +46,13 @@ def main(argv=None):
     parser.add_argument("capture_dir", type=Path)
     parser.add_argument("--step", help="step stem to list in full, e.g. decode_000003")
     args = parser.parse_args(argv)
-    paths = sorted(args.capture_dir.glob("*.npz"))
+    paths = sorted(args.capture_dir.glob("*.npz"), key=step_order)
     if not paths:
         print(f"no .npz captures in {args.capture_dir}", file=sys.stderr)
         return 1
+    prefills = sum(path.stem.startswith("prefill_") for path in paths)
+    decodes = sum(path.stem.startswith("decode_") for path in paths)
+    print(f"{len(paths)} steps: {prefills} prefill chunk(s), {decodes} decode step(s)")
     ok = True
     detail = None
     for path in paths:
@@ -58,7 +70,13 @@ def main(argv=None):
         megabytes = path.stat().st_size / 1e6
         counts = ", ".join(f"L{layer}:{len(names)}" for layer, names in sorted(layers.items()))
         status = f" MISSING layers {missing}" if missing else ""
-        print(f"{path.stem}: {sidecar['step']['kind']} layers {expected} arrays [{counts}] {megabytes:.1f} MB{status}")
+        chunk = sidecar.get("prefill_chunk")
+        chunk_text = (
+            f" chunk {chunk['index']} positions {chunk['first_position']}..{chunk['last_position']}"
+            if chunk
+            else ""
+        )
+        print(f"{path.stem}: {sidecar['step']['kind']}{chunk_text} layers {expected} arrays [{counts}] {megabytes:.1f} MB{status}")
         if path.stem == (args.step or paths[0].stem):
             detail = (path.stem, sidecar.get("layers", {}), layers)
     if detail is None:

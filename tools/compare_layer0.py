@@ -597,24 +597,98 @@ def layer_envelopes(checks, decoders):
     return result
 
 
-def compare_capture(directory, layer, decoders=None):
-    directory = Path(directory)
-    step_paths = sorted(directory.glob("*.npz"))
-    if not step_paths:
-        raise ValueError(f"no .npz captures found in {directory}")
+def ordered_step_paths(directory):
+    """(path, sidecar) in execution order: prefill chunks by index, then decodes."""
     steps = []
-    checks = []
-    ties = []
-    histories = {d.index: qsa_histories(directory, d) for d in decoders or [] if d.is_qsa}
-    for path in step_paths:
+    for path in Path(directory).glob("*.npz"):
         sidecar_path = path.with_suffix(".json")
         if not sidecar_path.is_file():
             raise ValueError(f"missing JSON sidecar for {path.name}")
         sidecar = json.loads(sidecar_path.read_text())
         if sidecar.get("format") != "sm80-layer0-capture/v1":
             raise ValueError(f"unsupported capture format in {sidecar_path}")
+        step = sidecar["step"]
+        steps.append(((step["kind"] != "prefill", int(step["index"])), path, sidecar))
+    return [(path, sidecar) for _, path, sidecar in sorted(steps, key=lambda item: item[0])]
+
+
+class _PrefillChunks:
+    """Validates chunked-prefill order for one capture, in execution order.
+
+    Chunks must be indexed 0, 1, ... with no gap, partition the prompt
+    positions contiguously (single-request captures), carry initial state
+    after the first chunk, and end where the first decode step starts.
+    """
+
+    def __init__(self):
+        self.count = 0
+        self.next_position = None
+        self.saw_decode = False
+
+    def check(self, path, sidecar, arrays):
+        kind, index = sidecar["step"]["kind"], int(sidecar["step"]["index"])
+        # Position contiguity is only well-defined for the armed single request.
+        query = arrays.get("query_start_loc")
+        positions = _text_positions(arrays) if query is not None and len(query) == 2 else None
+        if kind == "prefill":
+            if self.saw_decode:
+                raise ValueError(f"{path.stem}: prefill chunk after decode steps")
+            if index != self.count:
+                raise ValueError(
+                    f"missing prefill chunk prefill_{self.count:06d} before {path.stem}: "
+                    "prefill chunks are not contiguous"
+                )
+            chunk_index = arrays.get("prefill_chunk_index")
+            if chunk_index is not None and int(chunk_index) != index:
+                raise ValueError(
+                    f"{path.stem}: prefill_chunk_index {int(chunk_index)} != step index {index}"
+                )
+            if index > 0:
+                mask = arrays.get("has_initial_state", arrays.get("prefill_has_initial_state"))
+                if mask is not None and not np.all(mask):
+                    raise ValueError(
+                        f"{path.stem}: prefill chunk {index} must carry initial state "
+                        "from the previous chunk"
+                    )
+            if positions is not None and len(positions):
+                if not np.array_equal(positions, np.arange(positions[0], positions[0] + len(positions))):
+                    raise ValueError(f"{path.stem}: prefill positions are not contiguous within the chunk")
+                if self.next_position is not None and int(positions[0]) != self.next_position:
+                    raise ValueError(
+                        f"{path.stem}: prefill positions are not contiguous with the previous "
+                        f"chunk (expected first position {self.next_position}, found {int(positions[0])})"
+                    )
+                self.next_position = int(positions[-1]) + 1
+            self.count += 1
+        elif not self.saw_decode:
+            self.saw_decode = True
+            if (
+                positions is not None
+                and len(positions)
+                and self.next_position is not None
+                and int(positions[0]) != self.next_position
+            ):
+                raise ValueError(
+                    f"missing prefill chunk prefill_{self.count:06d} before {path.stem}: "
+                    f"prefill positions end at {self.next_position} but decode starts "
+                    f"at {int(positions[0])}"
+                )
+
+
+def compare_capture(directory, layer, decoders=None):
+    directory = Path(directory)
+    ordered = ordered_step_paths(directory)
+    if not ordered:
+        raise ValueError(f"no .npz captures found in {directory}")
+    steps = []
+    checks = []
+    ties = []
+    prefill_chunks = _PrefillChunks()
+    histories = {d.index: qsa_histories(directory, d) for d in decoders or [] if d.is_qsa}
+    for path, sidecar in ordered:
         with np.load(path, allow_pickle=False) as capture:
             arrays = {name: capture[name] for name in capture.files}
+        prefill_chunks.check(path, sidecar, arrays)
         step_checks = []
         step_ties = []
         for group in _groups(arrays):
@@ -646,6 +720,7 @@ def compare_capture(directory, layer, decoders=None):
         "steps": steps,
         "summary": {
             "steps": len(steps),
+            "prefill_chunks": prefill_chunks.count,
             "checks": len(checks),
             "failed_checks": sum(not check["pass"] for check in checks),
             "router_ties": len(ties),

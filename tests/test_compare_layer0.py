@@ -42,14 +42,74 @@ def _layer_arrays(layer, state, tokens, output, rng):
     }
 
 
-def _write_sidecar(directory, stem, kind, batch):
+def _write_sidecar(directory, stem, kind, batch, index=0):
     sidecar = {
         "format": "sm80-layer0-capture/v1",
-        "step": {"kind": kind, "index": 0},
+        "step": {"kind": kind, "index": index},
         "batch": batch,
         "arrays": {},
     }
+    if kind == "prefill":
+        sidecar["prefill_chunk"] = {"index": index}
     (directory / f"{stem}.json").write_text(json.dumps(sidecar))
+
+
+def _run_tokens(layer, state, tokens):
+    token_outputs = []
+    current = state
+    for token in tokens:
+        token_output = run_decode_step(layer, [token[None]], [current])[0]
+        token_outputs.append(token_output)
+        final = token_output.final_state()
+        current = RequestState(
+            final.conv_history, final.recurrent, final.position,
+            state.pending_block, state.pending_injection,
+        )
+    output = RequestOutput(
+        **{name: np.concatenate([getattr(item, name) for item in token_outputs])
+           for name in vars(token_outputs[0])}
+    )
+    return output, current
+
+
+def _write_non_spec_step(directory, stem, kind, index, layer, state, tokens, rng):
+    output, following = _run_tokens(layer, state, tokens)
+    token_count = tokens.shape[0]
+    arrays = _layer_arrays(layer, state, tokens, output, rng)
+    before_conv = rng.standard_normal((1, layer.config.conv_dim, 7), dtype=np.float32)
+    before_conv[0, :, :3] = state.conv_history
+    after_conv = rng.standard_normal((1, layer.config.conv_dim, 7), dtype=np.float32)
+    after_conv[0, :, :3] = output.conv_states[-1]
+    arrays.update(
+        non_spec_query_start_loc=np.array([0, token_count], dtype=np.int32),
+        non_spec_state_indices=np.array([1], dtype=np.int32),
+        has_initial_state=np.array([True]),
+        prefill_has_initial_state=np.array([True]),
+        prefill_state_indices=np.array([1], dtype=np.int32),
+        prefill_chunk_index=np.array(index if kind == "prefill" else -1, dtype=np.int64),
+        num_tokens_per_request=np.array([token_count], dtype=np.int32),
+        non_spec_gdn_conv_before=before_conv,
+        non_spec_gdn_recurrent_before=state.recurrent[None].astype(np.float32),
+        non_spec_gdn_conv_after=after_conv,
+        non_spec_gdn_recurrent_after=output.recurrent_states[-1][None].astype(np.float32),
+    )
+    np.savez(directory / f"{stem}.npz", **arrays)
+    _write_sidecar(directory, stem, kind, {"num_prefills": int(kind == "prefill")}, index)
+    return following
+
+
+def write_fake_two_chunk_capture(directory, layer, gap=0):
+    """prefill_000000 (4 tokens) + prefill_000001 (3 tokens, state threaded)."""
+    rng = np.random.default_rng(93)
+    state = make_state(layer, rng)
+    shape = (layer.config.hc_count, layer.config.hidden_size)
+    first = (rng.standard_normal((4, *shape)) * 0.3).astype(np.float32)
+    second = (rng.standard_normal((3, *shape)) * 0.3).astype(np.float32)
+    state = _write_non_spec_step(directory, "prefill_000000", "prefill", 0, layer, state, first, rng)
+    if gap:
+        state = RequestState(state.conv_history, state.recurrent, state.position + gap,
+                             state.pending_block, state.pending_injection)
+    _write_non_spec_step(directory, "prefill_000001", "prefill", 1, layer, state, second, rng)
 
 
 def write_fake_capture(directory, layer):
@@ -181,6 +241,24 @@ class CompareLayer0Tests(unittest.TestCase):
             status, output = self.run_cli(temporary, layer)
         self.assertEqual(status, 0)
         self.assertIn('"failed_checks": 0', output)
+
+    def test_two_prefill_chunks_pass_in_execution_order(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            write_fake_two_chunk_capture(Path(temporary), layer)
+            status, output = self.run_cli(temporary, layer)
+        self.assertEqual(status, 0)
+        report = json.loads(output)
+        self.assertEqual([step["step"] for step in report["steps"]],
+                         ["prefill_000000", "prefill_000001"])
+        self.assertEqual(report["summary"]["prefill_chunks"], 2)
+
+    def test_prefill_chunk_position_gap_is_rejected(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            write_fake_two_chunk_capture(Path(temporary), layer, gap=2)
+            with self.assertRaisesRegex(ValueError, "not contiguous|missing prefill chunk"):
+                compare_layer0.compare_capture(Path(temporary), layer)
 
     def test_non_spec_layout_passes(self):
         layer = make_tiny_layer()

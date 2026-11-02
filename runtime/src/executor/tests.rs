@@ -2112,6 +2112,58 @@ fn qsa_capture_history_is_rebuilt_from_earlier_steps_written_rows() {
 }
 
 #[test]
+fn qsa_capture_history_consumes_every_prefill_chunk_in_order() {
+    let directory = Directory::new();
+    // Two chunked-prefill passes partition positions 0..7; one decode follows.
+    write_npz(
+        &directory.0.join("prefill_000000.npz"),
+        qsa_step_arrays(&[0, 1, 2, 3]),
+    );
+    write_npz(
+        &directory.0.join("prefill_000001.npz"),
+        qsa_step_arrays(&[4, 5, 6]),
+    );
+    write_npz(
+        &directory.0.join("decode_000000.npz"),
+        qsa_step_arrays(&[7, 8]),
+    );
+    write_npz(
+        &directory.0.join("decode_000001.npz"),
+        qsa_step_arrays(&[9]),
+    );
+    let history = capture::read_qsa_history(&directory.0, "decode_000001", "layer03_", 8).unwrap();
+    assert_eq!(history.key_bf16.len(), 9 * QSA_ROW);
+    for position in 0..9 {
+        assert_eq!(
+            history.key_bf16[position * QSA_ROW],
+            e1::f32_to_bf16(position as f32),
+            "position {position}"
+        );
+    }
+    // Dropping the second chunk is a named, specific error (not a bare coverage failure).
+    std::fs::remove_file(directory.0.join("prefill_000001.npz")).unwrap();
+    let Err(error) = capture::read_qsa_history(&directory.0, "decode_000001", "layer03_", 8) else {
+        panic!("missing prefill chunk must fail");
+    };
+    assert!(
+        error.to_string().contains("prefill_000001"),
+        "error should name the missing chunk: {error}"
+    );
+    // A chunk whose positions do not continue the previous chunk also fails clearly.
+    write_npz(
+        &directory.0.join("prefill_000001.npz"),
+        qsa_step_arrays(&[5, 6, 7]),
+    );
+    let Err(error) = capture::read_qsa_history(&directory.0, "decode_000001", "layer03_", 8) else {
+        panic!("non-contiguous prefill chunk must fail");
+    };
+    assert!(
+        error.to_string().contains("not contiguous"),
+        "error should say positions are not contiguous: {error}"
+    );
+}
+
+#[test]
 #[ignore = "set SM80_CAPTURE_DIR to a layers 0-3 capture"]
 fn real_capture_qsa_history_is_complete_for_every_decode_step() {
     let directory = PathBuf::from(std::env::var_os("SM80_CAPTURE_DIR").unwrap());

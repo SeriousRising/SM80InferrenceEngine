@@ -27,7 +27,10 @@ from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 steps = sorted(root.glob("*.npz"))
-assert len(steps) == 9, f"expected prefill plus 8 decode captures, found {len(steps)}"
-assert all(path.with_suffix(".json").is_file() for path in steps)
-print(f"Captured {len(steps)} steps under {root}")
+prefills = [path for path in steps if path.name.startswith("prefill_")]
+decodes = [path for path in steps if path.name.startswith("decode_")]
+assert len(prefills) >= 1, f"expected at least 1 prefill chunk, found {len(prefills)}"
+assert len(decodes) == 8, f"expected exactly 8 decode captures, found {len(decodes)}"
+assert all(path.with_suffix(".json").is_file() for path in steps), "every .npz needs its .json sidecar"
+print(f"Captured {len(steps)} steps ({len(prefills)} prefill chunk(s), {len(decodes)} decode) under {root}")
 PY

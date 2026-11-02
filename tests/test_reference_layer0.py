@@ -18,6 +18,7 @@ from reference_layer0 import (
     dequantize_nvfp4,
     run_decode_step,
     run_decode_step_range,
+    run_prefill_chunks,
 )
 
 
@@ -381,6 +382,28 @@ class ReferenceLayer0Tests(unittest.TestCase):
                 final = prefix.final_state()
                 for name in vars(rollback):
                     self.assert_array_equal(getattr(rollback, name), getattr(final, name))
+
+    def test_prefill_chunks_thread_state_like_sequential_decode(self):
+        layer = make_tiny_layer()
+        rng = np.random.default_rng(14)
+        initial = make_state(layer, rng)
+        tokens = rng.standard_normal((9, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32) * 0.3
+        chunks = run_prefill_chunks(layer, [tokens[:4], tokens[4:]], initial)
+        self.assertEqual([len(chunk.positions) for chunk in chunks], [4, 5])
+        self.assertEqual(int(chunks[1].positions[0]), int(chunks[0].positions[-1]) + 1)
+        state, separate = initial, []
+        for token in tokens:
+            output = run_decode_step(layer, [token[None]], [state])[0]
+            separate.append(output)
+            final = output.final_state()
+            state = RequestState(final.conv_history, final.recurrent, final.position,
+                                 initial.pending_block, initial.pending_injection)
+        joined = [chunks[0]] + [chunks[1]]
+        for name in vars(separate[0]):
+            self.assert_array_equal(
+                np.concatenate([getattr(chunk, name) for chunk in joined]),
+                np.concatenate([getattr(item, name) for item in separate]),
+            )
 
     def test_batch_independence(self):
         layer = make_tiny_layer()

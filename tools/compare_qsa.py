@@ -38,7 +38,17 @@ def load_steps(directory: Path, layer: int):
         steps.append((order, path.stem, arrays))
     if not steps:
         raise ValueError(f"no captures in {directory}")
-    return [(name, arrays) for _, name, arrays in sorted(steps)]
+    ordered = sorted(steps, key=lambda item: item[0])
+    # Chunked prefill: chunk indices must run 0, 1, ... with no gap; a missing
+    # chunk would otherwise surface only as unexplained missing history rows.
+    prefills = [order[1] for order, _, _ in ordered if not order[0]]
+    for expected, index in enumerate(prefills):
+        if index != expected:
+            raise ValueError(
+                f"missing prefill chunk prefill_{expected:06d}: "
+                "prefill chunks are not contiguous"
+            )
+    return [(name, arrays) for _, name, arrays in ordered]
 
 
 def _short(name: str) -> str:

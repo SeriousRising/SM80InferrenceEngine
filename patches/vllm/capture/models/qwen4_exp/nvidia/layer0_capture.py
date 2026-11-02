@@ -20,7 +20,8 @@ _CAPTURE_LAYERS = int(os.environ.get("SM80_CAPTURE_LAYERS", "1"))
 _ARMED = False
 _CURRENT = None
 _DECODE_COUNT = 0
-_PREFILL_CAPTURED = False
+_DECODE_STARTED = False
+_PREFILL_COUNT = 0
 
 _ARRAY_MEANINGS = {
     "input_streams": "Layer input before pending HC combine; [token, HC, hidden].",
@@ -42,6 +43,7 @@ _ARRAY_MEANINGS = {
     "spec_sequence_masks": "Original-request mask selecting speculative decoding.",
     "accepted_counts": "vLLM accepted-token counts in speculative-request order.",
     "has_initial_state": "Non-speculative request initial-state mask.",
+    "prefill_chunk_index": "Chunked-prefill chunk index of this step (0-based), or -1 for decode steps.",
     "prefill_state_indices": "State slots used by the chunked prefill kernel.",
     "prefill_has_initial_state": "Chunked prefill initial-state mask.",
     "spec_state_indices": "GDN cache slots per speculative request and accepted prefix; [request, slot].",
@@ -167,7 +169,7 @@ def _save_state_group(record, module, group, indices, phase):
 def capture_layer_start(
     layer, hidden_states, prev_block_output, prev_injection, positions, query_start_loc
 ):
-    global _CURRENT, _ARMED, _PREFILL_CAPTURED, _DECODE_COUNT
+    global _CURRENT, _ARMED, _PREFILL_COUNT, _DECODE_COUNT, _DECODE_STARTED
     if _CAPTURE_DIR is None:
         return
     if layer.layer_idx != 0:
@@ -188,8 +190,8 @@ def capture_layer_start(
     if not _ARMED:
         if not (Path(_CAPTURE_DIR) / "ARM").exists():
             return
-        _ARMED, _PREFILL_CAPTURED, _DECODE_COUNT = True, False, 0
-    if _PREFILL_CAPTURED and _DECODE_COUNT >= _CAPTURE_STEPS:
+        _ARMED, _PREFILL_COUNT, _DECODE_COUNT, _DECODE_STARTED = True, 0, 0, False
+    if _DECODE_COUNT >= _CAPTURE_STEPS:
         return
     if query_start_loc is None:
         raise RuntimeError("Layer-0 capture requires query_start_loc on PP rank 0")
@@ -228,12 +230,20 @@ def capture_gdn_before(module):
         return
     if not record["prefix"]:
         kind = "prefill" if metadata.num_prefills > 0 else "decode"
-        if (kind == "prefill" and _PREFILL_CAPTURED) or (
+        # Chunked prefill: record every prefill pass until the first decode; a prefill
+        # after that belongs to a later request and is not part of this capture.
+        if (kind == "prefill" and _DECODE_STARTED) or (
             kind == "decode" and _DECODE_COUNT >= _CAPTURE_STEPS
         ):
             _CURRENT = None
             return
         record["kind"] = kind
+        record["prefill_chunk_index"] = _PREFILL_COUNT if kind == "prefill" else -1
+        _put(
+            record,
+            "prefill_chunk_index",
+            np.asarray(record["prefill_chunk_index"], dtype=np.int64),
+        )
         for name in (
             "num_prefills",
             "num_prefill_tokens",
@@ -529,7 +539,7 @@ def _describe(name):
 
 
 def capture_layer_finish(layer, hidden_states, block_output, injection):
-    global _CURRENT, _DECODE_COUNT, _PREFILL_CAPTURED
+    global _CURRENT, _DECODE_COUNT, _DECODE_STARTED, _PREFILL_COUNT
     record = _CURRENT
     if record is None:
         return
@@ -539,7 +549,7 @@ def capture_layer_finish(layer, hidden_states, block_output, injection):
     if layer.layer_idx < record["last_layer"]:
         return
     kind = record["kind"]
-    index = 0 if kind == "prefill" else _DECODE_COUNT
+    index = _PREFILL_COUNT if kind == "prefill" else _DECODE_COUNT
     stem = f"{kind}_{index:06d}"
     directory = Path(_CAPTURE_DIR)
     arrays = record["arrays"]
@@ -549,6 +559,18 @@ def capture_layer_finish(layer, hidden_states, block_output, injection):
         "format": "sm80-layer0-capture/v1",
         "step": {"kind": kind, "index": index},
         "batch": record["batch"],
+        **(
+            {
+                "prefill_chunk": {
+                    "index": index,
+                    "first_position": int(arrays["input_positions"].min(initial=0)),
+                    "last_position": int(arrays["input_positions"].max(initial=-1)),
+                    "num_tokens": int(arrays["query_start_loc"][-1]),
+                }
+            }
+            if kind == "prefill"
+            else {}
+        ),
         "layers": {str(idx): layer_type for idx, layer_type in record["layers"].items()},
         "arrays": {
             name: {
@@ -561,7 +583,8 @@ def capture_layer_finish(layer, hidden_states, block_output, injection):
     }
     (directory / f"{stem}.json").write_text(json.dumps(sidecar, indent=2, sort_keys=True) + "\n")
     if kind == "prefill":
-        _PREFILL_CAPTURED = True
+        _PREFILL_COUNT += 1
     else:
         _DECODE_COUNT += 1
+        _DECODE_STARTED = True
     _CURRENT = None
