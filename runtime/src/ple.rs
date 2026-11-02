@@ -210,6 +210,19 @@ impl PleHost {
         Ok(&bytes[row * self.row_bytes..(row + 1) * self.row_bytes])
     }
 
+    /// Starts paging in the table rows of `ids` without blocking, so a
+    /// later [`Self::gather`] of the same ids overlaps the I/O instead of
+    /// faulting on each scattered row serially. Pure hint: rows outside
+    /// the table are skipped (the gather still reports them), and no
+    /// bytes are read here.
+    pub fn prefetch(&self, ids: &[i64]) {
+        for &id in ids {
+            if let Ok(row) = self.row(id) {
+                crate::host_tensors::prefetch_mapped(row);
+            }
+        }
+    }
+
     /// Copies the FP8 table rows of `ids` into `out`, `row_bytes()` each.
     pub fn gather(&self, ids: &[i64], out: &mut [u8]) -> Result<(), String> {
         if out.len() != ids.len() * self.row_bytes {

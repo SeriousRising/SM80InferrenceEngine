@@ -57,6 +57,26 @@ const PROT_READ: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 const MADV_RANDOM: i32 = 1;
 const MADV_SEQUENTIAL: i32 = 2;
+const MADV_WILLNEED: i32 = 3;
+
+/// Asks the kernel to page `bytes` in without blocking (`MADV_WILLNEED`).
+/// Best-effort: a hint for a mapped range about to be read, so the later
+/// read overlaps the I/O instead of faulting serially. The address is
+/// aligned down to a page boundary as `madvise` requires; failures only
+/// lose the hint.
+pub fn prefetch_mapped(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let start = bytes.as_ptr() as usize & !(PAGE - 1);
+    let length = bytes.as_ptr() as usize - start + bytes.len();
+    // SAFETY: the aligned range covers only the caller's live mapped bytes
+    // (plus the partial first page that contains them).
+    unsafe {
+        madvise(start as *mut c_void, length, MADV_WILLNEED);
+    }
+}
 
 unsafe extern "C" {
     fn mmap(
@@ -266,12 +286,22 @@ impl HostTensors {
         if let Some(name) = mismatch {
             return Err(HostTensorError::Package(PackageError::HashMismatch(name)));
         }
-        for mapping in &mappings {
-            mapping.advise(if device_descriptors.is_empty() {
-                MADV_RANDOM
-            } else {
-                MADV_SEQUENTIAL
-            });
+        // After the sequential hash pass, files holding host tensors (the
+        // PLE shards, the embedding shard) are read by scattered row
+        // lookups: MADV_RANDOM stops readahead from amplifying each row
+        // fault into a large speculative read that also evicts other
+        // rows. Device-range files are read with `pread`, not through
+        // these mappings, so their advice only matters during the hash.
+        let host_files: std::collections::HashSet<usize> =
+            tensors.values().map(|(_, index)| *index).collect();
+        for (index, mapping) in mappings.iter().enumerate() {
+            mapping.advise(
+                if host_files.contains(&index) || device_descriptors.is_empty() {
+                    MADV_RANDOM
+                } else {
+                    MADV_SEQUENTIAL
+                },
+            );
         }
         Ok(Self {
             mappings,
@@ -343,6 +373,10 @@ mod tests {
             descriptor("third", "b.bin", 0, &data[..100]),
         ];
         let tensors = HostTensors::open(&descriptors, &directory).unwrap();
+        // Prefetch is a non-blocking hint over mapped bytes (incl. an
+        // unaligned interior slice); it must not change what reads return.
+        prefetch_mapped(&[]);
+        prefetch_mapped(&tensors.get("second").unwrap().1[7..123]);
         assert_eq!(tensors.get("second").unwrap().1, &data[1008..5000]);
         assert_eq!(tensors.get("third").unwrap().1, &data[..100]);
         assert!(tensors.get("missing").is_none());
