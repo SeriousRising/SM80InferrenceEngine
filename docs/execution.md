@@ -587,9 +587,9 @@ python3 tools/compare_generation.py \
 
 Exact prompt ids, generated ids and lengths are the default gate; prompt mismatches cannot be waived. A generated-token near-tie is not an automatic pass: inspect vLLM's top-two values and the native reference's one-BF16-ulp near-tie flag, then waive only that zero-based position with `--allow-mismatch INDEX` (repeatable). The report keeps prompt, waived and unexpected generated mismatches separate. CUDA numerics, two-context execution, graph capture with the head, tokenizer-template ids on the actual checkpoint, and end-to-end token parity remain unverified until this window runs.
 
-## Native MTP speculative decoding (prepared, not run)
+## Native MTP speculative decoding (first run done at 0d8dcaa; device-glue + margins rerun pending)
 
-`docs/mtp.md` has the vLLM semantics and the native design. `--mtp N` (1..=4) runs the layer-48 drafter on rank 1's device: each round verifies `1+N` tokens on both ranks, commits the accepted prefix plus bonus on both ranks and the drafter, then drafts the next N. Greedy MTP output must equal greedy non-MTP output token for token; that equality, not acceptance length, is the correctness gate. The drafter package is exported on the desktop (CPU only, ~70 s; BF16 experts quantized to NVFP4 at export, everything else by reference):
+`docs/mtp.md` has the vLLM semantics and the native design. `--mtp N` (1..=4) runs the layer-48 drafter on rank 1's device: each round verifies `1+N` tokens on both ranks, commits the accepted prefix plus bonus on both ranks and the drafter, then drafts the next N. Correctness gate: greedy MTP output equals greedy non-MTP output token for token, with the single measured exception of a proven near-tie (both runs' top-2 gap <= 2 BF16 steps at the first divergence; `--record-margins` + `compare_generation.py` native-vs-native, docs/mtp.md). First GPU evidence (0d8dcaa, host-GEMV glue): capture prompt exact at 4/4 acceptance but slow (~315 ms/round: verify 69-91 ms, drafting ~225-245 ms — the host glue, since moved to device GEMMs); long prompt diverges first at token 73 (198 vs 318), to be proven a near-tie by the margins A/B below. The drafter package is exported on the desktop (CPU only, ~70 s; BF16 experts quantized to NVFP4 at export, FCs/weights by reference):
 
 ```sh
 python3 tools/export_package.py --mtp-package --reference-weights \
@@ -600,7 +600,7 @@ python3 tools/export_package.py --mtp-package --reference-weights \
 rsync -a .local/packages/mtp.ref.qep vm131:SM80InferrenceEngine/.local/packages/
 ```
 
-Desktop artifact: `.local/packages/mtp.ref.qep`, 1,415,596,800 bytes, sha256 `2c019fadcba9454286f003772fd4e68ee97d8712b54729ebf94cad0c464701e6`; mock-validated footprint 2.726 GiB total (weights 1.463 — no lm_head copy; the drafter installs rank 1's uploaded buffer, like vLLM) on top of rank 1's ~43.6 GiB. No new kernels: the drafter reuses the layer-0 + QSA sets (host glue, device layer/mixer/head/argmax).
+Desktop artifact: `.local/packages/mtp.ref.qep`, 1,415,596,800 bytes, sha256 `eb736f944192ad39e80a29deeb319421cf5f2a3d3b1679ccd4100995622086e6` (glue FCs are device tensors since the device-glue change; re-sync after every re-export — binary and package move together); mock-validated footprint 2.751 GiB total (weights 1.487 — no lm_head copy; the drafter installs rank 1's uploaded buffer, like vLLM) on top of rank 1's ~43.6 GiB. No new kernels: the drafter reuses the layer-0 + QSA sets (host norms, device FC GEMMs/layer/mixer/head/argmax).
 
 In an approved window, from `runtime/` on VM131 after the sync above. The A/B is the same binary and packages, `--mtp` off vs 4, on the capture prompt and on a longer prompt; the non-MTP outputs are the reference for both comparisons:
 
@@ -632,9 +632,24 @@ $GEN --max-tokens 256 --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
 python3 ../tools/compare_generation.py \
   ../.local/generation/native-mtp4.json ../.local/generation/vllm-greedy-response.json \
   --output ../.local/generation/comparison-mtp4.json
+# Near-tie proof for the long-prompt token-73 divergence: margins on BOTH
+# runs (diagnostic; ignore these runs' timings), then native-vs-native.
+$GEN --max-tokens 256 --record-margins \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/native-greedy-long-margins.json
+$GEN --max-tokens 256 --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --record-margins \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/native-mtp4-long-margins.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/native-greedy-long-margins.json \
+  ../.local/generation/native-mtp4-long-margins.json \
+  --output ../.local/generation/comparison-long-margins.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/native-greedy.json ../.local/generation/native-mtp4.json \
+  --output ../.local/generation/comparison-capture-native.json
 ```
 
-Pass: `native-mtp4.json` and `native-greedy.json` carry identical `prompt_ids`, `generated_ids` and `text` (same for the long pair) — check with `python3 -c` on the two JSONs or `diff` of the `generated ids:` lines; any difference is a verify/commit bug, never a draft-quality issue (docs/mtp.md). Performance readout per run: `mtp.mean_accepted_drafts`, `mtp.mean_emitted_per_round`, `mtp.decode_tokens_per_second`, per-step `draft_ms`/`draft_glue_ms` vs the verify `wall_ms`, and `decode_steady_state` against the non-MTP run's per-token time. Expected from the vLLM hillclimb: mean acceptance ~3.1 drafts of 4 on this workload family; a much lower native number with correct tokens points at draft numerics (NVFP4-quantized experts, host glue rounding, or the gate/up split flagged in docs/mtp.md), in that order. Draft-token capture comparison is not available yet (the overlay does not record vLLM drafts; docs/mtp.md).
+Pass: capture pair exact (`comparison-capture-native.json` PASS, `exact_match` true); long pair either exact or `near_tie_accepted` with both margins at `first_divergence.index` (expected 73) showing `gap_steps <= 2` — anything wider is a verify/commit bug, never a draft-quality issue (docs/mtp.md). Performance readout per non-margins run: `mtp.mean_accepted_drafts`, `mtp.mean_emitted_per_round`, `mtp.decode_tokens_per_second`, per-step `draft_ms` split (`draft_glue_ms` host norms, `draft_gpu_ms`, `draft_stage_ms`, `draft_host_enqueue_ms`, per-step `draft_steps[]`) vs the verify `wall_ms`, and `decode_steady_state` against the non-MTP run's per-token time. Expected after the device-glue change: drafting drops from ~225-245 ms to roughly four single-layer steps (order 10 ms/round; glue_ms ~0), leaving the 5-token verify dominant. To split the verify's MoE time from the rest (Unit KK owns M=5 MoE speed), run once eager with per-kernel timing — from `runtime/`, same flags as `$GEN` minus `--cuda-graph`, plus `--kernel-timing`, `--mtp 4`, capture prompt, output `../.local/generation/native-mtp4-kerneltiming.json`; read `steps[].rank0_kernels_ms` / `rank1_kernels_ms` on `phase=spec` entries (`nvfp4_gate_up`+`nvfp4_down`+`moe_align_block_size`+`moe_reduce_shared_gate` = MoE; `cublas_bf16_gemm` includes the glue/head/dense GEMMs). Expected from the vLLM hillclimb: mean acceptance ~3.1 drafts of 4 on this workload family; a much lower native number with correct tokens points at draft numerics (NVFP4-quantized experts, glue rounding, or the gate/up split flagged in docs/mtp.md), in that order. Draft-token capture comparison is not available yet (the overlay does not record vLLM drafts; docs/mtp.md).
 
 ## Worst-element dumps for the rank outliers (prepared, not run)
 

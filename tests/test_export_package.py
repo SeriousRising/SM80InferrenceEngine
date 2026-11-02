@@ -679,10 +679,11 @@ class ExportPackageTests(unittest.TestCase):
             self.assertEqual(
                 provenance['layers.48.mlp.experts.w13_weight'][0], 'bf16-to-nvfp4'
             )
+            # FCs are device tensors (executor GEMMs); norms/embedding host.
+            for name in ('mtp.fc_embedding.weight', 'mtp.fc_hidden.weight'):
+                self.assertIn(name, tensors)
             for name in (
                 'embed_tokens.weight',
-                'mtp.fc_embedding.weight',
-                'mtp.fc_hidden.weight',
                 'mtp.pre_fc_norm_embedding.weight',
                 'mtp.pre_fc_norm_hidden.weight',
             ):

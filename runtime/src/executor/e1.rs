@@ -210,6 +210,7 @@ fn run_e1_with_executor_and_bench(
             token_ids,
             entry_pending: None,
             layer_inputs: Vec::new(),
+            mtp_glue: None,
         });
     }
     let (output, step_timing) = executor.step_timed(&decodes)?;

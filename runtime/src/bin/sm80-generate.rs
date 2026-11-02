@@ -17,6 +17,7 @@ struct Arguments {
     rank1_package: PathBuf,
     mtp_package: Option<PathBuf>,
     mtp: usize,
+    record_margins: bool,
     kernels: PathBuf,
     device0: i32,
     device1: i32,
@@ -57,6 +58,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut rank1_package = None;
     let mut mtp_package = None;
     let mut mtp = 0usize;
+    let mut record_margins = false;
     let mut kernels = None;
     let mut device0 = 0;
     let mut device1 = 1;
@@ -85,12 +87,22 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
+                 --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
+                 --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
                  Prefill and decode both use chunks of at most 5 tokens. The PP payload uses pinned host staging."
             );
             return Ok(None);
         }
         if argument == "--cuda-graph" {
             options.cuda_graph = true;
+            continue;
+        }
+        if argument == "--kernel-timing" {
+            options.kernel_timing = true;
+            continue;
+        }
+        if argument == "--record-margins" {
+            record_margins = true;
             continue;
         }
         let value = args
@@ -168,11 +180,17 @@ fn arguments() -> Result<Option<Arguments>, String> {
     if mtp == 0 && mtp_package.is_some() {
         return Err("--mtp-package without --mtp would never run".to_owned());
     }
+    if options.kernel_timing && options.cuda_graph {
+        return Err(
+            "--kernel-timing needs eager steps; drop --cuda-graph for the timing run".to_owned(),
+        );
+    }
     Ok(Some(Arguments {
         rank0_package: rank0_package.ok_or_else(|| "--rank0-package is required".to_owned())?,
         rank1_package: rank1_package.ok_or_else(|| "--rank1-package is required".to_owned())?,
         mtp_package,
         mtp,
+        record_margins,
         kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,
         device0,
         device1,
@@ -312,6 +330,31 @@ fn milliseconds(seconds: f64) -> f64 {
     seconds * 1000.0
 }
 
+/// Per-kernel GPU milliseconds summed by kernel name (empty without
+/// `--kernel-timing`); separates MoE time from the rest of a 5-token verify.
+fn kernel_sums_ms(timing: &sm80_runtime::executor::StepTiming) -> Value {
+    let mut sums = serde_json::Map::new();
+    for kernel in &timing.kernels {
+        let entry = sums
+            .entry(kernel.name.clone())
+            .or_insert_with(|| json!(0.0));
+        *entry = json!(entry.as_f64().unwrap_or(0.0) + milliseconds(kernel.gpu_seconds));
+    }
+    Value::Object(sums)
+}
+
+/// One emitted token's margin record; `top1`/`top2` are exact f32 values
+/// widened from BF16, `gap_steps` counts representable BF16 steps between.
+fn margin_json(id: i32, margin: &sm80_runtime::executor::TokenMargin) -> Value {
+    let widen = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    json!({
+        "id": id,
+        "top1": widen(margin.top1_bf16),
+        "top2": widen(margin.top2_bf16),
+        "gap_steps": margin.gap_steps,
+    })
+}
+
 fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRankStep) -> Value {
     json!({
         "phase": phase,
@@ -342,6 +385,8 @@ fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRank
             "replay": step.rank1.graph.replay,
             "nodes": step.rank1.graph.nodes,
         },
+        "rank0_kernels_ms": kernel_sums_ms(&step.rank0),
+        "rank1_kernels_ms": kernel_sums_ms(&step.rank1),
     })
 }
 
@@ -417,6 +462,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let options1 = ExecutorOptions {
         final_head: true,
         head_multi: arguments.mtp > 0,
+        head_margins: arguments.record_margins,
         ..arguments.options.clone()
     };
     let rank1 = load_rank(
@@ -467,6 +513,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
 
     let mut generated_ids = Vec::with_capacity(arguments.max_tokens);
+    // Aligned with generated_ids when --record-margins (docs/mtp.md).
+    let mut token_margins: Vec<Value> = Vec::new();
     let mut steps = Vec::new();
     let mut prefill_seconds = 0.0;
     let mut stopped_on_eos = false;
@@ -502,6 +550,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         if is_last {
             generated_ids.push(step.next_token);
+            if arguments.record_margins {
+                token_margins.push(margin_json(
+                    step.next_token,
+                    step.margins.last().ok_or("rank 1 returned no margins")?,
+                ));
+            }
             println!("token 0 id={} phase=prefill", step.next_token);
             stopped_on_eos = eos.contains(&(step.next_token as i64));
         }
@@ -526,8 +580,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             accepted_counts.push(accepted.count);
             let remaining = arguments.max_tokens - generated_ids.len();
             let mut emitted_now = 0usize;
-            for token in accepted.emitted.iter().take(remaining) {
+            for (offset, token) in accepted.emitted.iter().take(remaining).enumerate() {
                 generated_ids.push(*token);
+                if arguments.record_margins {
+                    // emitted[offset] was predicted by verify row `offset`.
+                    token_margins.push(margin_json(
+                        *token,
+                        step.margins
+                            .get(offset)
+                            .ok_or("rank 1 returned no margins")?,
+                    ));
+                }
                 emitted_now += 1;
                 println!(
                     "token {} id={} phase=spec accepted={}/{}",
@@ -556,6 +619,25 @@ fn run() -> Result<(), Box<dyn Error>> {
                 round_seconds += round.wall_seconds();
                 entry["draft_ms"] = json!(milliseconds(round.wall_seconds()));
                 entry["draft_glue_ms"] = json!(milliseconds(round.glue_seconds()));
+                entry["draft_gpu_ms"] = json!(milliseconds(round.gpu_seconds()));
+                entry["draft_host_enqueue_ms"] = json!(milliseconds(round.host_enqueue_seconds()));
+                entry["draft_stage_ms"] = json!(milliseconds(round.stage_seconds()));
+                entry["draft_steps"] = json!(
+                    round
+                        .steps
+                        .iter()
+                        .map(|step| json!({
+                            "tokens": step.argmax.len(),
+                            "wall_ms": milliseconds(step.wall_seconds),
+                            "glue_ms": milliseconds(step.glue_seconds),
+                            "gpu_ms": milliseconds(step.timing.gpu_seconds),
+                            "host_enqueue_ms": milliseconds(step.timing.host_enqueue_seconds),
+                            "stage_ms": milliseconds(step.timing.stage_inputs_seconds),
+                            "download_ms": milliseconds(step.timing.output_download_seconds),
+                            "graph_replay": step.timing.graph.replay,
+                        }))
+                        .collect::<Vec<_>>()
+                );
                 drafts = round.drafts;
             }
             decode_wall_seconds.push(round_seconds);
@@ -593,6 +675,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         decode_rank1_seconds.push(step.rank1_seconds());
         decode_transfer_seconds.push(step.transfer_seconds());
         generated_ids.push(step.next_token);
+        if arguments.record_margins {
+            token_margins.push(margin_json(
+                step.next_token,
+                step.margins.first().ok_or("rank 1 returned no margins")?,
+            ));
+        }
         stopped_on_eos = eos.contains(&(step.next_token as i64));
         println!(
             "token {} id={} wall_ms={:.3} rank0_ms={:.3} rank1_ms={:.3} transfer_ms={:.3}",
@@ -649,6 +737,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         "format": "sm80-generation/v1",
         "prompt_ids": prompt_ids,
         "generated_ids": generated_ids,
+        // Per emitted token when --record-margins: [{id, top1, top2,
+        // gap_steps}] aligned with generated_ids. Leave timing claims out
+        // of margins runs (the logits download perturbs them).
+        "margins": if arguments.record_margins { json!(token_margins) } else { Value::Null },
         "text": text,
         "eos_token_ids": eos,
         "stopped_on_eos": stopped_on_eos,

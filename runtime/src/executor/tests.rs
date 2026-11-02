@@ -315,6 +315,7 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
         token_ids: (0..tokens as i64).map(|token| 100 + token).collect(),
         entry_pending: None,
         layer_inputs: Vec::new(),
+        mtp_glue: None,
     }
 }
 
@@ -4584,21 +4585,11 @@ const MTP_GLUE_FILE: &str = "mtp-glue.bin";
 /// Embedding + glue host tensors for the MTP package, one zeroed file.
 fn mtp_glue_directory() -> (Directory, Vec<String>) {
     let directory = Directory::new();
-    let parts: [(&str, String, usize); 5] = [
+    let parts: [(&str, String, usize); 3] = [
         (
             EMBEDDING,
             format!("{TEST_VOCAB},{HIDDEN_SIZE}"),
             TEST_VOCAB * HIDDEN_SIZE * 2,
-        ),
-        (
-            "mtp.fc_embedding.weight",
-            format!("{HIDDEN_SIZE},{HIDDEN_SIZE}"),
-            HIDDEN_SIZE * HIDDEN_SIZE * 2,
-        ),
-        (
-            "mtp.fc_hidden.weight",
-            format!("{HIDDEN_SIZE},{HIDDEN_SIZE}"),
-            HIDDEN_SIZE * HIDDEN_SIZE * 2,
         ),
         (
             "mtp.pre_fc_norm_embedding.weight",
@@ -4652,6 +4643,9 @@ fn mtp_package(glue_records: &[String]) -> Vec<u8> {
             vec![1],
             vec![0; spec.dtype.byte_width() as usize],
         ));
+    }
+    for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"] {
+        tensors.push((name.to_owned(), DType::Bf16, vec![1], vec![0; 2]));
     }
     let mut extra = vec!["shape hybrid_decode 48 1 16 4".to_owned()];
     extra.extend(glue_records.iter().cloned());
@@ -4767,6 +4761,15 @@ fn mtp_drafter_steps_rewind_and_commit_counts_on_the_mock() {
     assert_eq!(drafter.base_position(), 2);
     assert_eq!(drafter.committed_position().unwrap(), 2);
     let launches = mock::launches();
+    // Device glue first: fc_embedding then fc_hidden GEMMs, then the layer.
+    let head: Vec<&str> = launches[..3]
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        head,
+        ["bf16_gemm_kernel", "bf16_gemm_kernel", "hc_combine_kernel"]
+    );
     let tail: Vec<&str> = launches[launches.len() - 8..]
         .iter()
         .map(|launch| launch.name.as_str())
@@ -4988,6 +4991,71 @@ fn real_mtp_package_validates_and_reports_its_device_footprint() {
     assert_eq!(footprint.gdn_state, 0);
     assert!(footprint.qsa_cache > 0 && footprint.weights > 0);
     println!("mtp package {footprint}");
+}
+
+#[test]
+fn head_margins_download_one_margin_per_generation_token() {
+    let ctx = context();
+    let package = head_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        final_head: true,
+        head_margins: true,
+        ..ExecutorOptions::default()
+    };
+    let (mut executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let (output, _) = executor
+        .step_generation_timed(&[decode(request, 3)])
+        .unwrap();
+    let margins = &output.requests[0].margins;
+    assert_eq!(margins.len(), 3);
+    // Mock logits are all zero: an exact tie at every row.
+    assert!(
+        margins
+            .iter()
+            .all(|margin| margin.top1_bf16 == 0 && margin.gap_steps == 0)
+    );
+    // The download is the full logits slab for the request's rows.
+    assert!(mock::downloads().contains(&(3 * VOCAB_SIZE * 2)));
+    executor.commit(request, 2).unwrap();
+}
+
+#[test]
+fn top2_margin_counts_bf16_steps_across_signs_ties_and_nan() {
+    // 2.0 (0x4000) vs the representable value just below it (0x3FFF): gap 1
+    // across an exponent boundary.
+    let margin = top2_margin(&[0x3F80, 0x4000, 0x3FFF]);
+    assert_eq!(
+        (margin.top1_bf16, margin.top2_bf16, margin.gap_steps),
+        (0x4000, 0x3FFF, 1)
+    );
+    // Exact tie at distinct indices: gap 0.
+    let margin = top2_margin(&[0x4000, 0x3F80, 0x4000]);
+    assert_eq!(margin.gap_steps, 0);
+    assert_eq!(margin.top2_bf16, 0x4000);
+    // Negatives order by value: -1.0 (0xBF80) over -2.0 (0xC000), 128 steps.
+    let margin = top2_margin(&[0xC000, 0xBF80]);
+    assert_eq!(
+        (margin.top1_bf16, margin.top2_bf16, margin.gap_steps),
+        (0xBF80, 0xC000, 128)
+    );
+    // -0.0 vs +0.0 are adjacent ordered keys but equal values: still gap by
+    // bits; -1.0 vs +1.0 spans the whole negative range plus one step.
+    let margin = top2_margin(&[0xBF80, 0x3F80]);
+    assert_eq!(margin.top1_bf16, 0x3F80);
+    assert!(margin.gap_steps > 16000);
+    // NaN wins like the argmax kernel, gap reported 0.
+    let margin = top2_margin(&[0x4000, 0x7FC1]);
+    assert_eq!((margin.top1_bf16, margin.gap_steps), (0x7FC1, 0));
 }
 
 #[test]

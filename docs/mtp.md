@@ -146,12 +146,29 @@ committed positions from target `multi_hidden` (its speculative
 decode-step rows at rejected positions are overwritten or left beyond
 the draft seq_len). No snapshot of draft state is ever restored.
 
-Consequence used by the native path: **greedy MTP output is exactly the
-greedy non-MTP output**, token for token, whatever the drafts are — every
-emitted token is either a draft that equals the target argmax at its
-position or that argmax itself. Draft-side numerics (quantized draft
-experts, a quantized draft head) can only change acceptance length,
-never the emitted sequence.
+Consequence used by the native path, stated precisely: **every emitted
+token is the target's own argmax at its position as computed in that
+verify step** — either a draft equal to it or the argmax itself (bonus /
+first rejection). Draft-side numerics (quantized draft experts, a
+quantized draft head) can only change acceptance length, never which
+target argmax is emitted. The one caveat is the target's own
+batch-shape-dependent numerics: a 5-token verify step and a 1-token step
+run different kernel builds (MoE variant selected by M from the tuning
+table, different cuBLASLt algorithms), so their logits can differ by
+rounding noise and flip an argmax **only where the top-2 logit gap is
+within that noise** — the same is true of vLLM's own MTP vs non-MTP
+runs. So the guarantee is: greedy MTP output equals greedy non-MTP
+output token for token, except possibly at a position where the
+target's top-2 gap is a near-tie. That exception is measured, not
+assumed: `sm80-generate --record-margins` records every emitted token's
+top-2 values and their gap in representable BF16 steps, and
+`tools/compare_generation.py` in native-vs-native mode accepts a first
+divergence only when **both** runs show `gap_steps <= 2` there
+(`NEAR_TIE_STEPS`). A wider gap at a divergence is a bug. (First GPU
+evidence, 0d8dcaa: capture prompt exact, 4/4 acceptance; the 256-token
+steam-turbine prompt diverges first at token 73, 198 vs 318 — the
+margins A/B in docs/execution.md exists to prove that position is a
+near-tie in both runs.)
 
 ## Native design
 
@@ -163,10 +180,11 @@ never the emitted sequence.
   mixer only, **no `lm_head.weight`**: at load the drafter installs
   rank 1's uploaded BF16 lm_head buffer
   (`ExecutorOptions::external_lm_head` + `install_shared_lm_head`), the
-  same sharing vLLM does (eagle/utils.py:125) — and host tensors for the glue
-  (`embed_tokens.weight`, `mtp.fc_embedding.weight`,
-  `mtp.fc_hidden.weight`, `mtp.pre_fc_norm_embedding.weight`,
-  `mtp.pre_fc_norm_hidden.weight`).
+  same sharing vLLM does (eagle/utils.py:125) — the glue FCs as device
+  tensors (`mtp.fc_embedding.weight`, `mtp.fc_hidden.weight`, uploaded
+  only for `mtp_head`), and host tensors for the embedding table and
+  glue norms (`embed_tokens.weight`,
+  `mtp.pre_fc_norm_embedding.weight`, `mtp.pre_fc_norm_hidden.weight`).
   - **Deliberate deviation: NVFP4 draft experts.** vLLM runs the MTP
     experts in BF16 — the checkpoint quantization config's `ignore` list
     contains `mtp.*`, so they were never quantized. The native package
@@ -212,16 +230,22 @@ never the emitted sequence.
     is exactly vLLM's seq_len truncation — speculative rows are
     overwritten by the next draft prefill-equivalent step.
   - `mtp.rs::MtpDrafter`: owns the layer-48 executor on rank 1's device
-    plus the host glue. The glue (embedding gather, the two Gemma
-    RMSNorms, `fc_embedding`, per-stream `fc_hidden`) runs on the host
-    in f32 with BF16 rounding at vLLM's storage points, producing the
-    step's input streams (fc_hidden output) and `entry_pending`
-    (fc_embedding output as block, **zero injection** — `2*sigmoid(0/4)
-    = 1`, vLLM's unit-weight missing injection). The layer itself, its
-    mixer, lm_head and argmax are the existing device kernels. Host
-    glue is two 2560x2560 GEMVs per stream set per token; moving it to
-    device kernels is a follow-up (it needs a single-group 10240-wide
-    Gemma norm kernel the layer-0 set does not have).
+    plus the host half of the glue: embedding gather and the two Gemma
+    RMSNorms (f32, BF16 rounding at vLLM's storage points; elementwise,
+    microseconds). The FCs run **on device**: `DecodeRequest::mtp_glue`
+    carries the normed rows, staging uploads them into existing scratch
+    (`normed` / `attn_input`, no new buffers), and `launch_step` opens
+    with two executor GEMMs — `fc_embedding` into `pending_block`
+    (zero staged injection = unit weight, vLLM's missing injection),
+    `fc_hidden` over stream-rows into `inputs` — so CUDA graphs capture
+    them (the graph key carries an `mtp_glue` flag). The first GPU run
+    priced the original host-GEMV glue at ~225-245 ms of a ~315 ms
+    round (desktop bench of the same loops: ~78 ms per 5-row absorb +
+    ~15 ms per 1-row step, ~123 ms/round before VM131's slower vCPUs);
+    the norms stayed on the host because a single-group 10240-wide
+    Gemma norm kernel does not exist in the layer-0 set and the manifest
+    is at its 20-kernel cap. Per-phase draft timing (host norms, stage,
+    enqueue, GPU, download) is in every `spec` step of the report.
 - **Round structure** (`generate.rs` + `mtp.rs::greedy_accept`), one
   request, committed target position `c`, last emitted token `g`:
   1. Verify: both ranks step `[g, d1..dN]` (1+N <= 5 tokens, the
@@ -248,8 +272,9 @@ never the emitted sequence.
   are not recorded. Recording them needs new hooks in the proposer's
   `_prefill`/`_generate_draft` (draft_tokens buffer) and in
   `Qwen4ExpMultiTokenPredictor.forward`; left as a follow-up. Until
-  then the drafter's numerics are gated only by end-to-end greedy
-  equality (`tools/compare_generation.py` on `--mtp 4` vs off), which
-  the acceptance argument makes a strict test of the verify/commit
-  logic but only a smoke test of draft quality (acceptance length is
-  reported per step).
+  then the drafter's numerics are gated only by the end-to-end
+  `--mtp 4` vs off comparison under the near-tie rule above
+  (`tools/compare_generation.py` native-vs-native with
+  `--record-margins` on both runs), which makes it a strict test of
+  the verify/commit logic but only a smoke test of draft quality
+  (acceptance length is reported per step).

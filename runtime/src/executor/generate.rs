@@ -11,6 +11,8 @@ pub struct TwoRankStep {
     pub argmax: Vec<i32>,
     /// Rank-1 pre-mixer multi rows `[tokens, 10240]`; empty like `argmax`.
     pub multi_bf16: Vec<u16>,
+    /// Rank-1 top-2 margin per input token; empty unless `head_margins`.
+    pub margins: Vec<super::TokenMargin>,
     pub rank0: StepTiming,
     pub rank1: StepTiming,
     pub rank0_wall_seconds: f64,
@@ -105,6 +107,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             token_ids: token_ids.clone(),
             entry_pending: None,
             layer_inputs: Vec::new(),
+            mtp_glue: None,
         };
         let rank0_started = Instant::now();
         let (output0, timing0) = self.rank0.step_generation_timed(&[input0])?;
@@ -116,6 +119,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             token_ids,
             entry_pending: None,
             layer_inputs: Vec::new(),
+            mtp_glue: None,
         };
         let rank1_started = Instant::now();
         let (output1, timing1) = self.rank1.step_generation_timed(&[input1])?;
@@ -127,6 +131,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             next_token,
             argmax: output1.requests[0].argmax.clone(),
             multi_bf16: output1.requests[0].multi_bf16.clone(),
+            margins: output1.requests[0].margins.clone(),
             rank0: timing0,
             rank1: timing1,
             rank0_wall_seconds,

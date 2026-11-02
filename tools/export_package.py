@@ -920,11 +920,15 @@ def build_head(
 MTP_PACKAGE_LAYER = 48
 
 # Host-side MTP glue tensors (docs/mtp.md): read by the drafter's host norms/FCs.
-MTP_GLUE_TENSORS = (
-    "mtp.fc_embedding.weight",
-    "mtp.fc_hidden.weight",
+# Norms stay on the host (elementwise); the FCs are device tensors the
+# executor GEMMs against in the step (host GEMVs measured ~78 ms/absorb).
+MTP_GLUE_HOST_TENSORS = (
     "mtp.pre_fc_norm_embedding.weight",
     "mtp.pre_fc_norm_hidden.weight",
+)
+MTP_GLUE_DEVICE_TENSORS = (
+    "mtp.fc_embedding.weight",
+    "mtp.fc_hidden.weight",
 )
 
 
@@ -975,7 +979,11 @@ def build_mtp_layer(checkpoint):
         "mtp.pre_fc_norm_embedding.weight": (hidden,),
         "mtp.pre_fc_norm_hidden.weight": (width,),
     }
-    for name in MTP_GLUE_TENSORS:
+    for name in MTP_GLUE_DEVICE_TENSORS:
+        tensors.append(
+            direct_tensor(name, expect(checkpoint.tensor(name), "bf16", glue_shapes[name]))
+        )
+    for name in MTP_GLUE_HOST_TENSORS:
         host.append(HostTensor(name, expect(checkpoint.tensor(name), "bf16", glue_shapes[name])))
     return tensors, host
 

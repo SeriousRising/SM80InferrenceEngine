@@ -1,6 +1,7 @@
 //! Native MTP speculative decoding (docs/mtp.md): greedy acceptance, the
-//! host-side `residual_linear_shared` glue, and the layer-48 drafter that
-//! wraps a single-QSA-layer executor with rewind/rollback by position.
+//! `residual_linear_shared` glue (host norms, device FC GEMMs in the
+//! executor), and the layer-48 drafter that wraps a single-QSA-layer
+//! executor with rewind/rollback by position.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,16 +10,15 @@ use crate::host_tensors::HostTensors;
 
 use super::e1::{bf16_to_f32, f32_to_bf16};
 use super::{
-    DecodeRequest, EMBEDDING, ExecutorError, HC_STREAMS, HC_WIDTH, HIDDEN_SIZE, Layer0Executor,
-    MAX_TOKENS, MTP_LAYER, PendingInput, RMS_EPS, Request, StepTiming,
+    DecodeRequest, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE, Layer0Executor, MAX_TOKENS,
+    MTP_LAYER, MtpGlueInput, RMS_EPS, Request, StepTiming,
 };
 
 /// Draft tokens per round at most: a verify step holds `MAX_TOKENS` rows.
 pub const MAX_DRAFTS: usize = MAX_TOKENS - 1;
 
-/// Host tensor names of the MTP glue FCs/norms in the drafter package.
-const FC_EMBEDDING: &str = "mtp.fc_embedding.weight";
-const FC_HIDDEN: &str = "mtp.fc_hidden.weight";
+/// Host tensor names of the MTP glue norms in the drafter package (the FCs
+/// are device tensors the executor GEMMs against).
 const NORM_EMBEDDING: &str = "mtp.pre_fc_norm_embedding.weight";
 const NORM_HIDDEN: &str = "mtp.pre_fc_norm_hidden.weight";
 
@@ -73,21 +73,6 @@ fn gemma_rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Row-major `y = W x` for `W[rows, x.len()]`, f32.
-fn gemv(weight: &[f32], x: &[f32], rows: usize) -> Vec<f32> {
-    let cols = x.len();
-    debug_assert_eq!(weight.len(), rows * cols);
-    let mut out = vec![0.0f32; rows];
-    for (row, target) in out.iter_mut().enumerate() {
-        *target = weight[row * cols..(row + 1) * cols]
-            .iter()
-            .zip(x)
-            .map(|(w, v)| w * v)
-            .sum();
-    }
-    out
-}
-
 fn bf16_round(values: &[f32]) -> Vec<u16> {
     values.iter().map(|v| f32_to_bf16(*v)).collect()
 }
@@ -113,15 +98,14 @@ fn host_bf16(host: &HostTensors, name: &str, elements: usize) -> Result<Vec<f32>
         .collect())
 }
 
-/// The MTP input fusion on the host (mtp.py:366-380): per token, the normed
-/// token embedding through `fc_embedding` (the pending block) and the normed
-/// multi-stream hidden through the shared `fc_hidden` (the input streams).
+/// The host half of the MTP input fusion (mtp.py:366-380): embedding gather
+/// plus the two Gemma RMSNorms (elementwise, microseconds). The FC GEMMs run
+/// on device in the executor — host f32 GEMVs measured ~78 ms per 5-row
+/// absorb on the desktop, essentially the whole draft cost on VM131.
 /// Math is f32 with BF16 rounding at every point vLLM stores a BF16 tensor.
 pub struct MtpGlue {
     host: Arc<HostTensors>,
     vocab: i64,
-    fc_embedding: Vec<f32>,
-    fc_hidden: Vec<f32>,
     norm_embedding: Vec<f32>,
     norm_hidden: Vec<f32>,
 }
@@ -139,8 +123,6 @@ impl MtpGlue {
         }
         Ok(Self {
             vocab: shape[0] as i64,
-            fc_embedding: host_bf16(&host, FC_EMBEDDING, HIDDEN_SIZE * HIDDEN_SIZE)?,
-            fc_hidden: host_bf16(&host, FC_HIDDEN, HIDDEN_SIZE * HIDDEN_SIZE)?,
             norm_embedding: host_bf16(&host, NORM_EMBEDDING, HIDDEN_SIZE)?,
             norm_hidden: host_bf16(&host, NORM_HIDDEN, HC_WIDTH)?,
             host,
@@ -166,50 +148,38 @@ impl MtpGlue {
             .collect())
     }
 
-    /// Step inputs for rows `token_ids` with multi-stream hidden rows
-    /// `multi_bf16` (`[tokens, 10240]`): input streams and the per-token
-    /// entry pending (fc_embedding output, zero injection = unit weight).
+    /// Normed glue rows for `token_ids` with multi-stream hidden rows
+    /// `multi_bf16` (`[tokens, 10240]`), ready for the executor's device
+    /// FC GEMMs (`DecodeRequest::mtp_glue`).
     pub fn prepare(
         &self,
         token_ids: &[i64],
         multi_bf16: &[u16],
-    ) -> Result<(Vec<u16>, PendingInput), ExecutorError> {
+    ) -> Result<MtpGlueInput, ExecutorError> {
         if multi_bf16.len() != token_ids.len() * HC_WIDTH {
             return Err(ExecutorError::InvalidBatch(
                 "MTP glue needs one multi-stream row per token".to_owned(),
             ));
         }
-        let mut streams = Vec::with_capacity(multi_bf16.len());
-        let mut block = Vec::with_capacity(token_ids.len() * HIDDEN_SIZE);
+        let mut normed_embed_bf16 = Vec::with_capacity(token_ids.len() * HIDDEN_SIZE);
+        let mut normed_hidden_bf16 = Vec::with_capacity(multi_bf16.len());
         for (index, &id) in token_ids.iter().enumerate() {
-            let embedding = widen(&bf16_round(&gemma_rms_norm(
+            normed_embed_bf16.extend(bf16_round(&gemma_rms_norm(
                 &self.embed(id)?,
                 &self.norm_embedding,
                 RMS_EPS,
             )));
-            block.extend(bf16_round(&gemv(
-                &self.fc_embedding,
-                &embedding,
-                HIDDEN_SIZE,
-            )));
             let hidden = widen(&multi_bf16[index * HC_WIDTH..(index + 1) * HC_WIDTH]);
-            let normed = widen(&bf16_round(&gemma_rms_norm(
+            normed_hidden_bf16.extend(bf16_round(&gemma_rms_norm(
                 &hidden,
                 &self.norm_hidden,
                 RMS_EPS,
             )));
-            for stream in 0..HC_STREAMS {
-                let part = &normed[stream * HIDDEN_SIZE..(stream + 1) * HIDDEN_SIZE];
-                streams.extend(bf16_round(&gemv(&self.fc_hidden, part, HIDDEN_SIZE)));
-            }
         }
-        Ok((
-            streams,
-            PendingInput {
-                block_bf16: block,
-                injection_bf16: vec![0; token_ids.len() * HC_STREAMS],
-            },
-        ))
+        Ok(MtpGlueInput {
+            normed_embed_bf16,
+            normed_hidden_bf16,
+        })
     }
 }
 
@@ -251,6 +221,8 @@ pub struct DraftStep {
     /// Pre-mixer multi rows `[tokens, 10240]` for the next draft step.
     pub multi_bf16: Vec<u16>,
     pub timing: StepTiming,
+    /// Host time for embedding gather + the two norms (FCs are device GEMMs
+    /// inside `timing`).
     pub glue_seconds: f64,
     pub wall_seconds: f64,
 }
@@ -268,6 +240,24 @@ impl DraftRound {
     }
     pub fn wall_seconds(&self) -> f64 {
         self.steps.iter().map(|step| step.wall_seconds).sum()
+    }
+    /// Device time of the draft steps (glue GEMMs + layer + head).
+    pub fn gpu_seconds(&self) -> f64 {
+        self.steps.iter().map(|step| step.timing.gpu_seconds).sum()
+    }
+    /// Host enqueue time of the draft steps.
+    pub fn host_enqueue_seconds(&self) -> f64 {
+        self.steps
+            .iter()
+            .map(|step| step.timing.host_enqueue_seconds)
+            .sum()
+    }
+    /// Input staging (uploads + fence) time of the draft steps.
+    pub fn stage_seconds(&self) -> f64 {
+        self.steps
+            .iter()
+            .map(|step| step.timing.stage_inputs_seconds)
+            .sum()
     }
 }
 
@@ -324,14 +314,15 @@ impl<'ctx> MtpDrafter<'ctx> {
         }
         let started = Instant::now();
         let glue_started = Instant::now();
-        let (streams, pending) = self.glue.prepare(token_ids, multi_bf16)?;
+        let glue = self.glue.prepare(token_ids, multi_bf16)?;
         let glue_seconds = glue_started.elapsed().as_secs_f64();
         let decode = DecodeRequest {
             request: self.request,
-            tokens_bf16: streams,
+            tokens_bf16: Vec::new(),
             token_ids: Vec::new(),
-            entry_pending: Some(pending),
+            entry_pending: None,
             layer_inputs: Vec::new(),
+            mtp_glue: Some(glue),
         };
         let (output, timing) = self.executor.step_generation_timed(&[decode])?;
         let result = &output.requests[0];
@@ -465,18 +456,17 @@ mod tests {
     }
 
     #[test]
-    fn gemma_norm_and_gemv_match_hand_math() {
+    fn gemma_norm_matches_hand_math() {
         // x=[3,4], mean square 12.5, weight [0,1] -> scale 1/sqrt(12.5+eps).
         let out = gemma_rms_norm(&[3.0, 4.0], &[0.0, 1.0], 0.0);
         let scale = (12.5f32).sqrt().recip();
         assert!((out[0] - 3.0 * scale).abs() < 1e-6);
         assert!((out[1] - 4.0 * scale * 2.0).abs() < 1e-6);
-        // W = [[1,2],[3,4]], x=[5,6] -> [17, 39].
-        assert_eq!(gemv(&[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0], 2), [17.0, 39.0]);
     }
 
     #[test]
     fn pending_rows_accept_one_or_per_token() {
+        use super::super::{HC_STREAMS, PendingInput};
         let one = PendingInput {
             block_bf16: vec![0; HIDDEN_SIZE],
             injection_bf16: vec![0; HC_STREAMS],

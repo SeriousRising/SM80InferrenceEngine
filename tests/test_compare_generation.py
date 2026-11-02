@@ -66,6 +66,56 @@ class CompareGenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least"):
             compare_generation.compare(self.native(), self.response(), 4, set())
 
+    def with_margins(self, ids, gaps):
+        report = self.native(ids)
+        report["margins"] = [
+            {"id": token, "top1": 2.0, "top2": 1.0, "gap_steps": gap}
+            for token, gap in zip(ids, gaps)
+        ]
+        return report
+
+    def test_native_exact_match_needs_no_margins(self):
+        report = compare_generation.compare_native(self.native(), self.native(), None)
+        self.assertEqual(report["status"], "PASS")
+        self.assertTrue(report["exact_match"])
+
+    def test_native_divergence_accepted_only_as_proven_near_tie(self):
+        # Token 73-style flip: both sides within 2 BF16 steps passes...
+        first = self.with_margins((1, 198, 3), (40, 1, 9))
+        second = self.with_margins((1, 318, 3), (40, 2, 9))
+        report = compare_generation.compare_native(first, second, None)
+        self.assertEqual(report["status"], "PASS")
+        self.assertTrue(report["near_tie_accepted"])
+        self.assertEqual(report["first_divergence"]["index"], 1)
+        # ...either side wider than 2 steps fails.
+        first = self.with_margins((1, 198, 3), (40, 3, 9))
+        report = compare_generation.compare_native(first, second, None)
+        self.assertEqual(report["status"], "FAIL")
+        second = self.with_margins((1, 318, 3), (40, 57, 9))
+        first = self.with_margins((1, 198, 3), (40, 1, 9))
+        report = compare_generation.compare_native(first, second, None)
+        self.assertEqual(report["status"], "FAIL")
+        # Missing or misaligned margins cannot prove a near-tie.
+        with self.assertRaisesRegex(ValueError, "--record-margins"):
+            compare_generation.compare_native(self.native((1, 2)), second, None)
+        bad = self.with_margins((1, 198, 3), (40, 1, 9))
+        bad["margins"][1]["id"] = 999
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            compare_generation.compare_native(bad, second, None)
+
+    def test_native_prompt_and_length_divergences_fail(self):
+        other = self.native()
+        other["prompt_ids"] = [11, 99]
+        report = compare_generation.compare_native(self.native(), other, None)
+        self.assertEqual(report["status"], "FAIL")
+        longer = self.native((1, 2, 3, 4))
+        report = compare_generation.compare_native(self.native(), longer, None)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["first_divergence"]["index"], 3)
+        # A deliberate prefix bound makes the same pair exact.
+        report = compare_generation.compare_native(self.native(), longer, 3)
+        self.assertEqual(report["status"], "PASS")
+
     def test_real_capture_has_documented_missing_id_behavior(self):
         capture = Path(__file__).resolve().parents[1] / ".local/captures/rank1-20261102/response.json"
         if not capture.is_file():
