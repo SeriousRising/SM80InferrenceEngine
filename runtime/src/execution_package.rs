@@ -859,6 +859,15 @@ impl<'a> ExecutionPackage<'a> {
                     actual: tensor.ranges.len() as u64,
                 });
             }
+            let width = tensor.dtype.byte_width();
+            if !tensor.zero_tail_bytes.is_multiple_of(width)
+                || tensor
+                    .ranges
+                    .iter()
+                    .any(|range| !range.byte_length.is_multiple_of(width))
+            {
+                return Err(PackageError::MisalignedDeviceRange(tensor.name.clone()));
+            }
             let mut actual = tensor.zero_tail_bytes;
             for range in &tensor.ranges {
                 if range.byte_length == 0 || range.offset.checked_add(range.byte_length).is_none() {
@@ -1170,6 +1179,7 @@ pub enum PackageError {
         tensor: String,
         offset: u64,
     },
+    MisalignedDeviceRange(String),
     TensorInHeader(String),
     TensorOutOfBounds(String),
     OverlappingTensors {
@@ -1235,6 +1245,12 @@ impl fmt::Display for PackageError {
             ),
             Self::MisalignedOffset { tensor, offset } => {
                 write!(formatter, "misaligned offset {offset} for {tensor}")
+            }
+            Self::MisalignedDeviceRange(tensor) => {
+                write!(
+                    formatter,
+                    "device range length is not dtype-aligned for {tensor}"
+                )
             }
             Self::TensorInHeader(tensor) => {
                 write!(formatter, "tensor starts in manifest: {tensor}")

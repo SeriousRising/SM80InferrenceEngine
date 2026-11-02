@@ -158,12 +158,27 @@ def qsa_metadata():
               token_to_req=T([0, 0]))
 
 
-def load_capture(directory, layers, full=None):
+def prefill_metadata(has_initial):
+    return ns(
+        num_prefills=1, num_prefill_tokens=TOKENS, num_decodes=0, num_decode_tokens=0,
+        num_spec_decodes=0, num_spec_decode_tokens=0, num_actual_tokens=TOKENS,
+        has_initial_state=T([has_initial]), spec_query_start_loc=None,
+        non_spec_query_start_loc=T([0, TOKENS]), spec_state_indices_tensor=None,
+        non_spec_state_indices_tensor=T([1]), spec_sequence_masks=None,
+        spec_token_indx=None, non_spec_token_indx=T([0, 1]),
+        num_accepted_tokens=None, prefill_state_indices=T([1]),
+        prefill_has_initial_state=T([has_initial]),
+    )
+
+
+def load_capture(directory, layers, full=None, metadata=None):
+    if metadata is None and isinstance(full, dict):
+        metadata, full = full, None
     vllm = types.ModuleType("vllm")
     forward_context = types.ModuleType("vllm.forward_context")
     mamba_utils = types.ModuleType("vllm.model_executor.layers.mamba.mamba_utils")
     mamba_utils.is_conv_state_dim_first = lambda: True
-    metadata = {
+    metadata = metadata if metadata is not None else {
         "model.layers.0.linear_attn": gdn_metadata(),
         "model.layers.1.linear_attn": gdn_metadata(),
         "model.layers.2.linear_attn": gdn_metadata(),
@@ -212,8 +227,10 @@ class FakeLayer:
 
     def forward(self, streams, pending):
         c = self.capture
-        positions = T(np.arange(TOKENS, dtype=np.int64))
-        qsl = T(np.array([0, TOKENS], np.int32))
+        positions = T(np.arange(TOKENS, dtype=np.int64) + getattr(self, "position_offset", 0))
+        # Real captures pad query_start_loc to max_num_seqs+1 entries.
+        padded = np.concatenate([[0, TOKENS], np.full(15, TOKENS)]).astype(np.int32)
+        qsl = T(np.asarray(getattr(self, "qsl", None) if getattr(self, "qsl", None) is not None else padded, np.int32))
         c.capture_layer_start(self, streams, pending, None if pending is None else T(np.ones((TOKENS, HC))),
                               positions, qsl, T(np.array([5, 6], np.int64)))
         if self.ple is not None:
@@ -236,9 +253,12 @@ class FakeLayer:
         return out, block
 
 
-def run_model(capture):
+def run_model(capture, position_offset=0, qsl=None):
     layers = [FakeLayer(capture, index, kind) for index, kind in enumerate(
         ["linear_attention"] * 3 + ["full_attention", "linear_attention"])]
+    for layer in layers:
+        layer.position_offset = position_offset
+        layer.qsl = qsl
     streams = T(np.zeros((TOKENS, HC * HIDDEN), np.float32))
     pending = None
     for layer in layers:
@@ -355,6 +375,46 @@ class CaptureLayersTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     capture.parse_layers(bad)
             self.assertEqual(capture._FULL_LAYERS, set(range(24)))
+
+    def test_every_prefill_chunk_is_recorded_until_first_decode(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        metadata = {"model.layers.0.linear_attn": prefill_metadata(False)}
+        capture, stack = load_capture(directory, 1, metadata)
+        with stack:
+            run_model(capture)
+            metadata["model.layers.0.linear_attn"] = prefill_metadata(True)
+            run_model(capture)
+            metadata["model.layers.0.linear_attn"] = gdn_metadata()
+            run_model(capture)
+            # A prefill after decoding started belongs to another request: not recorded.
+            metadata["model.layers.0.linear_attn"] = prefill_metadata(True)
+            run_model(capture)
+        stems = sorted(path.stem for path in directory.glob("*.npz"))
+        self.assertEqual(stems, ["decode_000000", "prefill_000000", "prefill_000001"])
+        for index, has_initial in ((0, False), (1, True)):
+            stem = f"prefill_{index:06d}"
+            sidecar = json.loads((directory / f"{stem}.json").read_text())
+            self.assertEqual(sidecar["step"], {"kind": "prefill", "index": index})
+            self.assertEqual(sidecar["prefill_chunk"]["index"], index)
+            with np.load(directory / f"{stem}.npz") as data:
+                self.assertEqual(int(data["prefill_chunk_index"]), index)
+                np.testing.assert_array_equal(data["prefill_has_initial_state"], [has_initial])
+                np.testing.assert_array_equal(data["prefill_state_indices"], [1])
+                np.testing.assert_array_equal(data["non_spec_state_indices"], [1])
+                self.assertIn("query_start_loc", data.files)
+                self.assertIn("input_positions", data.files)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(inspect_capture.main([str(directory)]), 0)
+        self.assertIn("2 prefill chunk(s), 1 decode step(s)", stdout.getvalue())
+
+    def test_multi_request_step_is_rejected(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        capture, stack = load_capture(directory, 1)
+        with stack, self.assertRaisesRegex(RuntimeError, "one armed request per step, found 2"):
+            run_model(capture, qsl=[0, 1, TOKENS])
 
     def test_inspect_reports_missing_layer(self):
         _, _, directory = self.capture(4)

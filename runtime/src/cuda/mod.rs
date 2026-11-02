@@ -465,6 +465,17 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
         ))
     }
 
+    pub fn as_mut_bytes(&mut self) -> Result<&mut [u8]> {
+        if self.allocation.in_flight.get() {
+            return Err(CudaError::HostInFlight);
+        }
+        let len = self.byte_len();
+        Ok(ffi::host_slice_mut(
+            self.allocation.allocation.pointer.get() as *mut u8,
+            len,
+        ))
+    }
+
     pub fn free(self) -> Result<()> {
         if !self.allocation.in_flight.get() && Rc::strong_count(&self.allocation) == 1 {
             self.allocation.release()?;

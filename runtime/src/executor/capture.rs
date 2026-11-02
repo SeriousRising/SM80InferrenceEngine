@@ -1064,6 +1064,21 @@ pub(super) fn read_qsa_history(
         }
     }
     earlier.sort();
+    // Chunked prefill writes one file per pass; a gap in their indices means a whole
+    // chunk of history is absent, which no later step can repair.
+    for (expected, index) in earlier
+        .iter()
+        .filter(|((decode, _), _)| !decode)
+        .map(|((_, index), _)| *index)
+        .enumerate()
+    {
+        if index != expected as u64 {
+            return Err(invalid(format!(
+                "missing prefill chunk prefill_{expected:06} before {step}: \
+                 prefill chunks are not contiguous (found prefill_{index:06})"
+            )));
+        }
+    }
     let mut key = vec![0; before * QSA_ROW];
     let mut value = vec![0; before * QSA_ROW];
     let mut compressed = vec![0; before / COMPRESS_RATIO * INDEX_DIM];
@@ -1071,8 +1086,13 @@ pub(super) fn read_qsa_history(
     let mut kv_known = vec![false; before];
     let mut block_known = vec![false; before / COMPRESS_RATIO];
     let mut ring_position = [-1_i64; RING];
-    for (_, path) in earlier {
-        let file = NpzFile::read(&path)?;
+    // Prefill chunks must partition the prompt positions in order; the first decode
+    // step starts where the last chunk ended.
+    let mut prefill_chunks = 0_u64;
+    let mut next_prefill_position: Option<i64> = None;
+    let mut saw_decode = false;
+    for ((decode, _), path) in &earlier {
+        let file = NpzFile::read(path)?;
         let array = |name: &str| file.get(&format!("{layer}qsa_{name}"));
         if array("main_query_start_loc")?.len() != 2 {
             return Err(invalid(format!(
@@ -1081,6 +1101,42 @@ pub(super) fn read_qsa_history(
             )));
         }
         let positions = text_positions(&file, layer)?;
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default();
+        if positions.is_empty() || positions.iter().any(|&position| position < 0) {
+            return Err(invalid(format!("{stem}: invalid QSA history positions")));
+        }
+        if !decode {
+            if positions.windows(2).any(|pair| pair[1] != pair[0] + 1) {
+                return Err(invalid(format!(
+                    "{stem}: prefill positions are not contiguous within the chunk"
+                )));
+            }
+            if let Some(expected) = next_prefill_position
+                && positions[0] != expected
+            {
+                return Err(invalid(format!(
+                    "{stem}: prefill positions are not contiguous with the previous chunk \
+                     (expected first position {expected}, found {})",
+                    positions[0]
+                )));
+            }
+            next_prefill_position = Some(positions[positions.len() - 1] + 1);
+            prefill_chunks += 1;
+        } else if !saw_decode {
+            saw_decode = true;
+            if let Some(expected) = next_prefill_position
+                && positions[0] != expected
+            {
+                return Err(invalid(format!(
+                    "missing prefill chunk prefill_{prefill_chunks:06} before {step}: \
+                     prefill positions end at {expected} but {stem} starts at {}",
+                    positions[0]
+                )));
+            }
+        }
         let rows = |mapping: &str, rows: &str, width: usize| {
             written_rows(&file, layer, mapping, rows, width, &positions)
         };
@@ -1110,15 +1166,37 @@ pub(super) fn read_qsa_history(
             }
         }
     }
-    let open = before - before % COMPRESS_RATIO..before;
-    if kv_known.iter().any(|known| !known)
-        || block_known.iter().any(|known| !known)
-        || open
-            .clone()
-            .any(|position| ring_position[position % RING] != position as i64)
+    // The current step is the first decode: its first position must continue the
+    // last prefill chunk, or a trailing chunk was never recorded.
+    if !saw_decode
+        && let Some(expected) = next_prefill_position
+        && expected != before as i64
     {
         return Err(invalid(format!(
-            "earlier capture steps do not cover the QSA history before {step}"
+            "missing prefill chunk prefill_{prefill_chunks:06} before {step}: \
+             prefill positions end at {expected} but {step} starts at {before}"
+        )));
+    }
+    let open = before - before % COMPRESS_RATIO..before;
+    if let Some(missing) = kv_known.iter().position(|known| !known) {
+        return Err(invalid(format!(
+            "earlier capture steps do not cover the QSA history before {step}: \
+             missing KV position {missing}"
+        )));
+    }
+    if let Some(missing) = block_known.iter().position(|known| !known) {
+        return Err(invalid(format!(
+            "earlier capture steps do not cover the QSA history before {step}: \
+             missing compressed block {missing}"
+        )));
+    }
+    if let Some(missing) = open
+        .clone()
+        .find(|&position| ring_position[position % RING] != position as i64)
+    {
+        return Err(invalid(format!(
+            "earlier capture steps do not cover the QSA history before {step}: \
+             missing raw-key ring position {missing}"
         )));
     }
     Ok(QsaHistory {
@@ -1191,8 +1269,16 @@ fn compare_qsa(
                 attention,
             );
         }
+        // vLLM lists selected positions in top-k order past 2,048; compare sets, with
+        // exceptions only inside the NumPy reference's exact cutoff-tie set.
+        let as_set = |positions: &[i32]| {
+            let mut valid: Vec<i32> = positions.iter().copied().filter(|&p| p >= 0).collect();
+            valid.sort_unstable();
+            valid.dedup();
+            valid
+        };
         let expected = &selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE];
-        if expected != snapshot.qsa_selection.as_slice() {
+        if as_set(expected) != as_set(&snapshot.qsa_selection) {
             let complete_blocks =
                 usize::try_from(snapshot.position + 1).unwrap_or(0) / COMPRESS_RATIO;
             if selection_tie(

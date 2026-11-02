@@ -156,8 +156,8 @@ impl HostTensors {
         Self::open_with_device(descriptors, &[], directory)
     }
 
-    /// Maps each referenced file once, checks every range's bounds and SHA-256 in parallel,
-    /// and retains ordered ranges for device upload. Validation is not optional.
+    /// Maps each referenced file once, checks bounds, validates host tensors in parallel,
+    /// and retains ordered ranges for hash-checked device upload. Validation is not optional.
     pub fn open_with_device(
         descriptors: &[HostTensorDescriptor],
         device_descriptors: &[DeviceTensorDescriptor],
@@ -223,17 +223,6 @@ impl HostTensors {
                 &descriptor.sha256,
             ));
         }
-        for (descriptor, indices) in device_tensors.values() {
-            for (range, &index) in descriptor.ranges.iter().zip(indices) {
-                let start = range.offset as usize;
-                let end = start + range.byte_length as usize;
-                work.push((
-                    descriptor.name.as_str(),
-                    &mappings[index].bytes()[start..end],
-                    &range.sha256,
-                ));
-            }
-        }
         let next = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
@@ -263,7 +252,11 @@ impl HostTensors {
             return Err(HostTensorError::Package(PackageError::HashMismatch(name)));
         }
         for mapping in &mappings {
-            mapping.advise(MADV_RANDOM);
+            mapping.advise(if device_descriptors.is_empty() {
+                MADV_RANDOM
+            } else {
+                MADV_SEQUENTIAL
+            });
         }
         Ok(Self {
             mappings,
