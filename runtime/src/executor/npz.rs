@@ -145,12 +145,34 @@ fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, ExecutorError> {
         }
         let flags = le_u16(bytes, central + 8)?;
         let method = le_u16(bytes, central + 10)?;
-        let compressed_size = le_u32(bytes, central + 20)? as usize;
-        let uncompressed_size = le_u32(bytes, central + 24)? as usize;
+        let mut compressed_size = le_u32(bytes, central + 20)? as u64;
+        let mut uncompressed_size = le_u32(bytes, central + 24)? as u64;
         let name_len = le_u16(bytes, central + 28)? as usize;
         let extra_len = le_u16(bytes, central + 30)? as usize;
         let comment_len = le_u16(bytes, central + 32)? as usize;
-        let local = le_u32(bytes, central + 42)? as usize;
+        let mut local = le_u32(bytes, central + 42)? as u64;
+        // ZIP64: saturated fields live in the 0x0001 extra field, in this order (APPNOTE 4.5.3).
+        // numpy (Python zipfile) writes it for entries past 2 GiB of the archive.
+        let mut extra = central + 46 + name_len;
+        let extra_end = extra + extra_len;
+        while extra + 4 <= extra_end {
+            let (id, size) = (le_u16(bytes, extra)?, le_u16(bytes, extra + 2)? as usize);
+            if id == 1 {
+                let mut field = extra + 4;
+                for value in [&mut uncompressed_size, &mut compressed_size, &mut local] {
+                    if *value == u64::from(u32::MAX) {
+                        *value = le_u64(bytes, field)?;
+                        field += 8;
+                    }
+                }
+            }
+            extra += 4 + size;
+        }
+        let (compressed_size, uncompressed_size, local) = (
+            compressed_size as usize,
+            uncompressed_size as usize,
+            local as usize,
+        );
         let name = bytes
             .get(central + 46..central + 46 + name_len)
             .ok_or_else(|| ExecutorError::Npz("truncated ZIP name".to_owned()))?;
@@ -299,6 +321,13 @@ fn le_u16(bytes: &[u8], offset: usize) -> Result<u16, ExecutorError> {
         .get(offset..offset + 2)
         .ok_or_else(|| ExecutorError::Npz("truncated integer".to_owned()))?;
     Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn le_u64(bytes: &[u8], offset: usize) -> Result<u64, ExecutorError> {
+    let bytes = bytes
+        .get(offset..offset + 8)
+        .ok_or_else(|| ExecutorError::Npz("truncated integer".to_owned()))?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 fn le_u32(bytes: &[u8], offset: usize) -> Result<u32, ExecutorError> {
@@ -560,6 +589,35 @@ mod tests {
         let array = npz.get("values").unwrap();
         assert_eq!(array.shape, [2, 3]);
         assert_eq!(array.f32().unwrap(), [1.0, -2.5, 3.25, 4.0, 5.5, -6.0]);
+    }
+
+    #[test]
+    fn reads_zip64_local_offsets() {
+        // The fixture with its one central entry rewritten as Python writes entries past 2 GiB:
+        // local offset 0xFFFFFFFF and the real offset in a ZIP64 extra field.
+        let mut bytes = include_bytes!("fixtures/reference-tiny.npz").to_vec();
+        let central = bytes
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .unwrap();
+        let name_len = u16::from_le_bytes([bytes[central + 28], bytes[central + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[central + 30], bytes[central + 31]]);
+        let local = bytes[central + 42..central + 46].to_vec();
+        bytes[central + 42..central + 46].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[central + 30..central + 32].copy_from_slice(&(extra_len + 12).to_le_bytes());
+        let mut field = vec![1, 0, 8, 0];
+        field.extend(u64::from(u32::from_le_bytes(local.try_into().unwrap())).to_le_bytes());
+        let at = central + 46 + name_len;
+        bytes.splice(at..at, field);
+        let npz = NpzFile::parse(&bytes).unwrap();
+        assert_eq!(npz.get("values").unwrap().shape, [2, 3]);
+    }
+
+    #[test]
+    #[ignore = "set SM80_NPZ to a real .npz (e.g. a ZIP64 E1 reference past 2 GiB)"]
+    fn reads_a_real_npz() {
+        let npz = NpzFile::read(std::env::var_os("SM80_NPZ").unwrap()).unwrap();
+        println!("arrays={}", npz.arrays.len());
     }
 
     #[test]
