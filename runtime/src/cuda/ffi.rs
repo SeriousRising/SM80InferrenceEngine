@@ -10,6 +10,9 @@ pub(crate) type StreamHandle = *mut c_void;
 pub(crate) type EventHandle = *mut c_void;
 pub(crate) type ModuleHandle = *mut c_void;
 pub(crate) type FunctionHandle = *mut c_void;
+pub(crate) type GraphHandle = *mut c_void;
+pub(crate) type GraphExecHandle = *mut c_void;
+pub(crate) type GraphNodeHandle = *mut c_void;
 type DeviceHandle = c_int;
 type DriverResult = c_int;
 
@@ -59,6 +62,64 @@ type LaunchKernel = unsafe extern "C" fn(
 ) -> DriverResult;
 type GetErrorName = unsafe extern "C" fn(DriverResult, *mut *const c_char) -> DriverResult;
 type GetErrorString = unsafe extern "C" fn(DriverResult, *mut *const c_char) -> DriverResult;
+// Graph entry points, checked against the CUDA 13.1 driver header (`cuda.h`, CUDA_VERSION
+// 13010) bundled with Triton 3.7.1 under `.local/triton-venv`. Capture modes
+// (CUstreamCaptureMode): GLOBAL=0, THREAD_LOCAL=1, RELAXED=2. Capture statuses
+// (CUstreamCaptureStatus): NONE=0, ACTIVE=1, INVALIDATED=2. Node types (CUgraphNodeType):
+// KERNEL=0, MEMCPY=1, MEMSET=2, HOST=3. Instantiate flags (CUgraphInstantiate_flags):
+// AUTO_FREE_ON_LAUNCH=1, UPLOAD=2, DEVICE_LAUNCH=4, USE_NODE_PRIORITY=8; we pass 0.
+type StreamBeginCapture = unsafe extern "C" fn(StreamHandle, c_int) -> DriverResult;
+type StreamEndCapture = unsafe extern "C" fn(StreamHandle, *mut GraphHandle) -> DriverResult;
+type StreamIsCapturing = unsafe extern "C" fn(StreamHandle, *mut c_int) -> DriverResult;
+type GraphInstantiate =
+    unsafe extern "C" fn(*mut GraphExecHandle, GraphHandle, u64) -> DriverResult;
+type GraphLaunch = unsafe extern "C" fn(GraphExecHandle, StreamHandle) -> DriverResult;
+type GraphExecDestroy = unsafe extern "C" fn(GraphExecHandle) -> DriverResult;
+type GraphDestroy = unsafe extern "C" fn(GraphHandle) -> DriverResult;
+type GraphGetNodes =
+    unsafe extern "C" fn(GraphHandle, *mut GraphNodeHandle, *mut usize) -> DriverResult;
+type GraphNodeGetType = unsafe extern "C" fn(GraphNodeHandle, *mut c_int) -> DriverResult;
+type GraphKernelNodeGetParams =
+    unsafe extern "C" fn(GraphNodeHandle, *mut KernelNodeParams) -> DriverResult;
+type GraphExecKernelNodeSetParams =
+    unsafe extern "C" fn(GraphExecHandle, GraphNodeHandle, *const KernelNodeParams) -> DriverResult;
+type GraphExecUpdate = unsafe extern "C" fn(
+    GraphExecHandle,
+    GraphHandle,
+    *mut GraphExecUpdateResultInfo,
+) -> DriverResult;
+
+/// `CUDA_KERNEL_NODE_PARAMS_v2` (the type `CUDA_KERNEL_NODE_PARAMS` aliases in CUDA 13.1):
+/// pointer, seven u32, two pointer arrays, then the v2 `kern`/`ctx` pair.
+#[repr(C)]
+pub(crate) struct KernelNodeParams {
+    pub func: FunctionHandle,
+    pub grid_dim_x: c_uint,
+    pub grid_dim_y: c_uint,
+    pub grid_dim_z: c_uint,
+    pub block_dim_x: c_uint,
+    pub block_dim_y: c_uint,
+    pub block_dim_z: c_uint,
+    pub shared_mem_bytes: c_uint,
+    pub kernel_params: *mut *mut c_void,
+    pub extra: *mut *mut c_void,
+    pub kern: *mut c_void,
+    pub ctx: ContextHandle,
+}
+
+const _: () = assert!(std::mem::size_of::<KernelNodeParams>() == 72);
+
+/// `CUgraphExecUpdateResultInfo`: a `CUgraphExecUpdateResult` (SUCCESS=0, ERROR=1,
+/// TOPOLOGY_CHANGED=2, NODE_TYPE_CHANGED=3, FUNCTION_CHANGED=4, PARAMETERS_CHANGED=5,
+/// NOT_SUPPORTED=6, UNSUPPORTED_FUNCTION_CHANGE=7, ATTRIBUTES_CHANGED=8) and two nodes.
+#[repr(C)]
+pub(crate) struct GraphExecUpdateResultInfo {
+    pub result: c_int,
+    pub error_node: GraphNodeHandle,
+    pub error_from_node: GraphNodeHandle,
+}
+
+const _: () = assert!(std::mem::size_of::<GraphExecUpdateResultInfo>() == 24);
 
 #[repr(C)]
 struct Memory2D {
@@ -109,6 +170,18 @@ pub(crate) struct DriverApi {
     launch_kernel: LaunchKernel,
     get_error_name: GetErrorName,
     get_error_string: GetErrorString,
+    stream_begin_capture: StreamBeginCapture,
+    stream_end_capture: StreamEndCapture,
+    stream_is_capturing: StreamIsCapturing,
+    graph_instantiate: GraphInstantiate,
+    graph_launch: GraphLaunch,
+    graph_exec_destroy: GraphExecDestroy,
+    graph_destroy: GraphDestroy,
+    graph_get_nodes: GraphGetNodes,
+    graph_node_get_type: GraphNodeGetType,
+    graph_kernel_node_get_params: GraphKernelNodeGetParams,
+    graph_exec_kernel_node_set_params: GraphExecKernelNodeSetParams,
+    graph_exec_update: GraphExecUpdate,
 }
 
 pub(crate) struct Driver {
@@ -157,6 +230,18 @@ impl Driver {
             launch_kernel: LaunchKernel = "cuLaunchKernel" / "cuLaunchKernel",
             get_error_name: GetErrorName = "cuGetErrorName" / "cuGetErrorName",
             get_error_string: GetErrorString = "cuGetErrorString" / "cuGetErrorString",
+            stream_begin_capture: StreamBeginCapture = "cuStreamBeginCapture_v2" / "cuStreamBeginCapture_v2",
+            stream_end_capture: StreamEndCapture = "cuStreamEndCapture" / "cuStreamEndCapture",
+            stream_is_capturing: StreamIsCapturing = "cuStreamIsCapturing" / "cuStreamIsCapturing",
+            graph_instantiate: GraphInstantiate = "cuGraphInstantiateWithFlags" / "cuGraphInstantiateWithFlags",
+            graph_launch: GraphLaunch = "cuGraphLaunch" / "cuGraphLaunch",
+            graph_exec_destroy: GraphExecDestroy = "cuGraphExecDestroy" / "cuGraphExecDestroy",
+            graph_destroy: GraphDestroy = "cuGraphDestroy" / "cuGraphDestroy",
+            graph_get_nodes: GraphGetNodes = "cuGraphGetNodes" / "cuGraphGetNodes",
+            graph_node_get_type: GraphNodeGetType = "cuGraphNodeGetType" / "cuGraphNodeGetType",
+            graph_kernel_node_get_params: GraphKernelNodeGetParams = "cuGraphKernelNodeGetParams_v2" / "cuGraphKernelNodeGetParams_v2",
+            graph_exec_kernel_node_set_params: GraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams_v2" / "cuGraphExecKernelNodeSetParams_v2",
+            graph_exec_update: GraphExecUpdate = "cuGraphExecUpdate_v2" / "cuGraphExecUpdate_v2",
         };
         Ok(Rc::new(Self { api }))
     }
@@ -468,6 +553,172 @@ impl Driver {
             "cuLaunchKernel",
         )
     }
+
+    pub(crate) fn stream_begin_capture(&self, stream: StreamHandle, mode: c_int) -> Result<()> {
+        // SAFETY: stream remains alive; mode is a CUstreamCaptureMode value from the safe layer.
+        self.check(
+            unsafe { (self.api.stream_begin_capture)(stream, mode) },
+            "cuStreamBeginCapture",
+        )
+    }
+
+    pub(crate) fn stream_end_capture(&self, stream: StreamHandle) -> Result<GraphHandle> {
+        let mut graph = ptr::null_mut();
+        // SAFETY: graph is a valid output pointer and the stream is capturing.
+        self.check(
+            unsafe { (self.api.stream_end_capture)(stream, &mut graph) },
+            "cuStreamEndCapture",
+        )?;
+        Ok(graph)
+    }
+
+    pub(crate) fn stream_is_capturing(&self, stream: StreamHandle) -> Result<c_int> {
+        let mut status = 0;
+        // SAFETY: status is a valid output pointer and the stream remains alive.
+        self.check(
+            unsafe { (self.api.stream_is_capturing)(stream, &mut status) },
+            "cuStreamIsCapturing",
+        )?;
+        Ok(status)
+    }
+
+    pub(crate) fn graph_instantiate(&self, graph: GraphHandle) -> Result<GraphExecHandle> {
+        let mut exec = ptr::null_mut();
+        // SAFETY: exec is a valid output pointer; flags 0 selects no instantiate flags.
+        self.check(
+            unsafe { (self.api.graph_instantiate)(&mut exec, graph, 0) },
+            "cuGraphInstantiateWithFlags",
+        )?;
+        Ok(exec)
+    }
+
+    pub(crate) fn graph_launch(&self, exec: GraphExecHandle, stream: StreamHandle) -> Result<()> {
+        // SAFETY: the safe layer keeps the exec and its referenced buffers alive until a fence.
+        self.check(
+            unsafe { (self.api.graph_launch)(exec, stream) },
+            "cuGraphLaunch",
+        )
+    }
+
+    pub(crate) fn graph_exec_destroy(&self, exec: GraphExecHandle) -> Result<()> {
+        // SAFETY: the exec is uniquely destroyed once by its owner.
+        self.check(
+            unsafe { (self.api.graph_exec_destroy)(exec) },
+            "cuGraphExecDestroy",
+        )
+    }
+
+    pub(crate) fn graph_destroy(&self, graph: GraphHandle) -> Result<()> {
+        // SAFETY: the graph is uniquely destroyed once by its owner.
+        self.check(unsafe { (self.api.graph_destroy)(graph) }, "cuGraphDestroy")
+    }
+
+    pub(crate) fn graph_nodes(&self, graph: GraphHandle) -> Result<Vec<GraphNodeHandle>> {
+        let mut count = 0;
+        // SAFETY: a null node array asks only for the node count.
+        self.check(
+            unsafe { (self.api.graph_get_nodes)(graph, ptr::null_mut(), &mut count) },
+            "cuGraphGetNodes",
+        )?;
+        let mut nodes = vec![ptr::null_mut(); count];
+        if count > 0 {
+            let mut written = count;
+            // SAFETY: nodes has room for the count just queried from this unchanging graph.
+            self.check(
+                unsafe { (self.api.graph_get_nodes)(graph, nodes.as_mut_ptr(), &mut written) },
+                "cuGraphGetNodes",
+            )?;
+            nodes.truncate(written);
+        }
+        Ok(nodes)
+    }
+
+    pub(crate) fn graph_node_type(&self, node: GraphNodeHandle) -> Result<c_int> {
+        let mut node_type = 0;
+        // SAFETY: node_type is a valid output pointer and the node belongs to a live graph.
+        self.check(
+            unsafe { (self.api.graph_node_get_type)(node, &mut node_type) },
+            "cuGraphNodeGetType",
+        )?;
+        Ok(node_type)
+    }
+
+    pub(crate) fn graph_kernel_node_config(&self, node: GraphNodeHandle) -> Result<LaunchConfig> {
+        let mut params = KernelNodeParams {
+            func: ptr::null_mut(),
+            grid_dim_x: 0,
+            grid_dim_y: 0,
+            grid_dim_z: 0,
+            block_dim_x: 0,
+            block_dim_y: 0,
+            block_dim_z: 0,
+            shared_mem_bytes: 0,
+            kernel_params: ptr::null_mut(),
+            extra: ptr::null_mut(),
+            kern: ptr::null_mut(),
+            ctx: ptr::null_mut(),
+        };
+        // SAFETY: params follows CUDA_KERNEL_NODE_PARAMS_v2 layout; only the launch
+        // dimensions are read back, never the driver-owned argument pointers.
+        self.check(
+            unsafe { (self.api.graph_kernel_node_get_params)(node, &mut params) },
+            "cuGraphKernelNodeGetParams",
+        )?;
+        Ok(LaunchConfig::new(
+            [params.grid_dim_x, params.grid_dim_y, params.grid_dim_z],
+            [params.block_dim_x, params.block_dim_y, params.block_dim_z],
+            params.shared_mem_bytes,
+        ))
+    }
+
+    pub(crate) fn graph_exec_kernel_node_set_params(
+        &self,
+        exec: GraphExecHandle,
+        node: GraphNodeHandle,
+        function: FunctionHandle,
+        config: LaunchConfig,
+        arguments: &mut [*mut c_void],
+    ) -> Result<()> {
+        let params = KernelNodeParams {
+            func: function,
+            grid_dim_x: config.grid[0],
+            grid_dim_y: config.grid[1],
+            grid_dim_z: config.grid[2],
+            block_dim_x: config.block[0],
+            block_dim_y: config.block[1],
+            block_dim_z: config.block[2],
+            shared_mem_bytes: config.shared_memory_bytes,
+            kernel_params: arguments.as_mut_ptr(),
+            extra: ptr::null_mut(),
+            kern: ptr::null_mut(),
+            ctx: ptr::null_mut(),
+        };
+        // SAFETY: params and every argument value stay alive for this synchronous call, whose
+        // values the driver copies into the exec.
+        self.check(
+            unsafe { (self.api.graph_exec_kernel_node_set_params)(exec, node, &params) },
+            "cuGraphExecKernelNodeSetParams",
+        )
+    }
+
+    /// Returns the `CUgraphExecUpdateResult` code; the call itself may also fail.
+    pub(crate) fn graph_exec_update(
+        &self,
+        exec: GraphExecHandle,
+        graph: GraphHandle,
+    ) -> Result<c_int> {
+        let mut info = GraphExecUpdateResultInfo {
+            result: 0,
+            error_node: ptr::null_mut(),
+            error_from_node: ptr::null_mut(),
+        };
+        // SAFETY: info follows CUgraphExecUpdateResultInfo layout for this synchronous call.
+        self.check(
+            unsafe { (self.api.graph_exec_update)(exec, graph, &mut info) },
+            "cuGraphExecUpdate",
+        )?;
+        Ok(info.result)
+    }
 }
 
 #[cfg(test)]
@@ -583,6 +834,18 @@ pub(crate) mod mock {
         ModuleLoadData,
         ModuleGetFunction,
         LaunchKernel,
+        StreamBeginCapture,
+        StreamEndCapture,
+        StreamIsCapturing,
+        GraphInstantiate,
+        GraphLaunch,
+        GraphExecDestroy,
+        GraphDestroy,
+        GraphGetNodes,
+        GraphNodeGetType,
+        GraphKernelNodeGetParams,
+        GraphExecKernelNodeSetParams,
+        GraphExecUpdate,
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -600,6 +863,21 @@ pub(crate) mod mock {
         pub bytes: usize,
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct Upload {
+        pub destination: DevicePointer,
+        pub bytes: usize,
+    }
+
+    #[derive(Clone, Debug)]
+    enum CapturedNode {
+        Kernel {
+            function: usize,
+            record: LaunchRecord,
+        },
+        Copy(DeviceCopy),
+    }
+
     #[derive(Default)]
     struct State {
         calls: Vec<Operation>,
@@ -609,6 +887,23 @@ pub(crate) mod mock {
         functions: HashMap<usize, String>,
         launches: Vec<LaunchRecord>,
         device_copies: Vec<DeviceCopy>,
+        uploads: Vec<Upload>,
+        capturing: bool,
+        captured: Vec<CapturedNode>,
+        graphs: HashMap<usize, Vec<CapturedNode>>,
+        last_graph: usize,
+        exec_graphs: HashMap<usize, usize>,
+        node_graphs: HashMap<usize, usize>,
+        node_indices: HashMap<usize, usize>,
+        graph_launches: Vec<usize>,
+    }
+
+    impl State {
+        fn capture_node(&mut self, node: CapturedNode) {
+            if self.capturing {
+                self.captured.push(node);
+            }
+        }
     }
 
     thread_local! {
@@ -641,6 +936,56 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_device_copies() {
         STATE.with(|state| state.borrow_mut().device_copies.clear());
+    }
+
+    pub(crate) fn uploads() -> Vec<Upload> {
+        STATE.with(|state| state.borrow().uploads.clone())
+    }
+
+    pub(crate) fn clear_uploads() {
+        STATE.with(|state| state.borrow_mut().uploads.clear());
+    }
+
+    /// Kernel launches of the most recently ended capture, in capture order.
+    pub(crate) fn captured_launches() -> Vec<LaunchRecord> {
+        STATE.with(|state| {
+            let state = state.borrow();
+            state
+                .graphs
+                .get(&state.last_graph)
+                .into_iter()
+                .flatten()
+                .filter_map(|node| match node {
+                    CapturedNode::Kernel { record, .. } => Some(record.clone()),
+                    CapturedNode::Copy(_) => None,
+                })
+                .collect()
+        })
+    }
+
+    /// Device-to-device copies of the most recently ended capture, in capture order.
+    pub(crate) fn captured_copies() -> Vec<DeviceCopy> {
+        STATE.with(|state| {
+            let state = state.borrow();
+            state
+                .graphs
+                .get(&state.last_graph)
+                .into_iter()
+                .flatten()
+                .filter_map(|node| match node {
+                    CapturedNode::Kernel { .. } => None,
+                    CapturedNode::Copy(copy) => Some(*copy),
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn graph_launch_count() -> usize {
+        STATE.with(|state| state.borrow().graph_launches.len())
+    }
+
+    pub(crate) fn clear_graph_launches() {
+        STATE.with(|state| state.borrow_mut().graph_launches.clear());
     }
 
     pub(crate) fn fail_once(operation: Operation) {
@@ -809,12 +1154,21 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn copy_host_to_device(
-        _: DevicePointer,
+        destination: DevicePointer,
         _: *const c_void,
-        _: usize,
+        bytes: usize,
         _: StreamHandle,
     ) -> DriverResult {
-        record(Operation::CopyHostToDevice)
+        let result = record(Operation::CopyHostToDevice);
+        if result == 0 {
+            STATE.with(|state| {
+                state
+                    .borrow_mut()
+                    .uploads
+                    .push(Upload { destination, bytes });
+            });
+        }
+        result
     }
 
     unsafe extern "C" fn copy_device_to_host(
@@ -835,11 +1189,14 @@ pub(crate) mod mock {
         let result = record(Operation::CopyDeviceToDevice);
         if result == 0 {
             STATE.with(|state| {
-                state.borrow_mut().device_copies.push(DeviceCopy {
+                let mut state = state.borrow_mut();
+                let copy = DeviceCopy {
                     source,
                     destination,
                     bytes,
-                });
+                };
+                state.device_copies.push(copy);
+                state.capture_node(CapturedNode::Copy(copy));
             });
         }
         result
@@ -854,11 +1211,14 @@ pub(crate) mod mock {
             // SAFETY: the safe wrapper supplies a live descriptor for this call.
             let copy = unsafe { &*copy };
             STATE.with(|state| {
-                state.borrow_mut().device_copies.push(DeviceCopy {
+                let mut state = state.borrow_mut();
+                let copy = DeviceCopy {
                     source: copy.source_device,
                     destination: copy.destination_device,
                     bytes: copy.width_bytes * copy.height,
-                });
+                };
+                state.device_copies.push(copy);
+                state.capture_node(CapturedNode::Copy(copy));
             });
         }
         result
@@ -920,11 +1280,16 @@ pub(crate) mod mock {
                     .get(&(function as usize))
                     .cloned()
                     .unwrap_or_default();
-                state.launches.push(LaunchRecord {
+                let record = LaunchRecord {
                     name,
                     grid: [grid_x, grid_y, grid_z],
                     block: [block_x, block_y, block_z],
                     shared_memory_bytes,
+                };
+                state.launches.push(record.clone());
+                state.capture_node(CapturedNode::Kernel {
+                    function: function as usize,
+                    record,
                 });
             });
         }
@@ -944,6 +1309,218 @@ pub(crate) mod mock {
         // SAFETY: static NUL-terminated text and valid output pointer.
         unsafe { *text = c"mock failure".as_ptr() };
         0
+    }
+
+    unsafe extern "C" fn stream_begin_capture(_: StreamHandle, _: c_int) -> DriverResult {
+        let result = record(Operation::StreamBeginCapture);
+        if result == 0 {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.capturing = true;
+                state.captured.clear();
+            });
+        }
+        result
+    }
+
+    unsafe extern "C" fn stream_end_capture(
+        _: StreamHandle,
+        graph: *mut GraphHandle,
+    ) -> DriverResult {
+        let result = record(Operation::StreamEndCapture);
+        if result == 0 {
+            let handle = handle();
+            // SAFETY: mock receives the same valid output pointer as the real driver.
+            unsafe { *graph = handle as GraphHandle };
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.capturing = false;
+                let captured = std::mem::take(&mut state.captured);
+                state.graphs.insert(handle, captured);
+                state.last_graph = handle;
+            });
+        }
+        result
+    }
+
+    unsafe extern "C" fn stream_is_capturing(_: StreamHandle, status: *mut c_int) -> DriverResult {
+        let result = record(Operation::StreamIsCapturing);
+        if result == 0 {
+            // SAFETY: mock receives the same valid output pointer as the real driver.
+            unsafe { *status = i32::from(STATE.with(|state| state.borrow().capturing)) };
+        }
+        result
+    }
+
+    unsafe extern "C" fn graph_instantiate(
+        exec: *mut GraphExecHandle,
+        graph: GraphHandle,
+        _: u64,
+    ) -> DriverResult {
+        let result = record(Operation::GraphInstantiate);
+        if result == 0 {
+            let handle = handle();
+            // SAFETY: mock receives the same valid output pointer as the real driver.
+            unsafe { *exec = handle as GraphExecHandle };
+            STATE.with(|state| {
+                state
+                    .borrow_mut()
+                    .exec_graphs
+                    .insert(handle, graph as usize);
+            });
+        }
+        result
+    }
+
+    unsafe extern "C" fn graph_launch(exec: GraphExecHandle, _: StreamHandle) -> DriverResult {
+        let result = record(Operation::GraphLaunch);
+        if result == 0 {
+            STATE.with(|state| {
+                state.borrow_mut().graph_launches.push(exec as usize);
+            });
+        }
+        result
+    }
+
+    unsafe extern "C" fn graph_exec_destroy(_: GraphExecHandle) -> DriverResult {
+        record(Operation::GraphExecDestroy)
+    }
+
+    unsafe extern "C" fn graph_destroy(_: GraphHandle) -> DriverResult {
+        record(Operation::GraphDestroy)
+    }
+
+    unsafe extern "C" fn graph_get_nodes(
+        graph: GraphHandle,
+        nodes: *mut GraphNodeHandle,
+        count: *mut usize,
+    ) -> DriverResult {
+        let result = record(Operation::GraphGetNodes);
+        if result == 0 {
+            let total = STATE.with(|state| {
+                state
+                    .borrow()
+                    .graphs
+                    .get(&(graph as usize))
+                    .map_or(0, Vec::len)
+            });
+            // Like the driver: with an array, *count is its capacity on input and the number written on output.
+            // SAFETY: mock receives the same valid in/out pointer as the real driver.
+            let filled = if nodes.is_null() {
+                total
+            } else {
+                total.min(unsafe { *count })
+            };
+            // SAFETY: as above.
+            unsafe { *count = filled };
+            if !nodes.is_null() {
+                for index in 0..filled {
+                    let node = handle();
+                    STATE.with(|state| {
+                        let mut state = state.borrow_mut();
+                        state.node_graphs.insert(node, graph as usize);
+                        state.node_indices.insert(node, index);
+                    });
+                    // SAFETY: the wrapper sized the array from the count just reported.
+                    unsafe { *nodes.add(index) = node as GraphNodeHandle };
+                }
+            }
+        }
+        result
+    }
+
+    fn captured_node(node: GraphNodeHandle) -> Option<CapturedNode> {
+        STATE.with(|state| {
+            let state = state.borrow();
+            let graph = state.node_graphs.get(&(node as usize))?;
+            let index = state.node_indices.get(&(node as usize))?;
+            state.graphs.get(graph)?.get(*index).cloned()
+        })
+    }
+
+    unsafe extern "C" fn graph_node_get_type(
+        node: GraphNodeHandle,
+        node_type: *mut c_int,
+    ) -> DriverResult {
+        let result = record(Operation::GraphNodeGetType);
+        if result == 0 {
+            // SAFETY: mock receives the same valid output pointer as the real driver.
+            unsafe {
+                *node_type = match captured_node(node) {
+                    Some(CapturedNode::Kernel { .. }) => 0,
+                    _ => 1,
+                }
+            };
+        }
+        result
+    }
+
+    unsafe extern "C" fn graph_kernel_node_get_params(
+        node: GraphNodeHandle,
+        params: *mut KernelNodeParams,
+    ) -> DriverResult {
+        let result = record(Operation::GraphKernelNodeGetParams);
+        if result == 0
+            && let Some(CapturedNode::Kernel { function, record }) = captured_node(node)
+        {
+            // SAFETY: the wrapper supplies a live params struct for this call.
+            unsafe {
+                let params = &mut *params;
+                params.func = function as FunctionHandle;
+                params.grid_dim_x = record.grid[0];
+                params.grid_dim_y = record.grid[1];
+                params.grid_dim_z = record.grid[2];
+                params.block_dim_x = record.block[0];
+                params.block_dim_y = record.block[1];
+                params.block_dim_z = record.block[2];
+                params.shared_mem_bytes = record.shared_memory_bytes;
+            }
+        }
+        result
+    }
+
+    unsafe extern "C" fn graph_exec_kernel_node_set_params(
+        exec: GraphExecHandle,
+        node: GraphNodeHandle,
+        params: *const KernelNodeParams,
+    ) -> DriverResult {
+        let result = record(Operation::GraphExecKernelNodeSetParams);
+        if result == 0 {
+            // SAFETY: the wrapper supplies a live params struct for this call.
+            let params = unsafe { &*params };
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let Some(graph) = state.exec_graphs.get(&(exec as usize)).copied() else {
+                    return;
+                };
+                let Some(index) = state.node_indices.get(&(node as usize)).copied() else {
+                    return;
+                };
+                if let Some(CapturedNode::Kernel { record, .. }) = state
+                    .graphs
+                    .get_mut(&graph)
+                    .and_then(|nodes| nodes.get_mut(index))
+                {
+                    record.grid = [params.grid_dim_x, params.grid_dim_y, params.grid_dim_z];
+                    record.block = [params.block_dim_x, params.block_dim_y, params.block_dim_z];
+                    record.shared_memory_bytes = params.shared_mem_bytes;
+                }
+            });
+        }
+        result
+    }
+
+    unsafe extern "C" fn graph_exec_update(
+        _: GraphExecHandle,
+        _: GraphHandle,
+        info: *mut GraphExecUpdateResultInfo,
+    ) -> DriverResult {
+        let result = record(Operation::GraphExecUpdate);
+        if result == 0 {
+            // SAFETY: the wrapper supplies a live result struct for this call.
+            unsafe { (*info).result = 0 };
+        }
+        result
     }
 
     pub(crate) fn driver() -> Rc<Driver> {
@@ -975,6 +1552,18 @@ pub(crate) mod mock {
             launch_kernel,
             get_error_name,
             get_error_string,
+            stream_begin_capture,
+            stream_end_capture,
+            stream_is_capturing,
+            graph_instantiate,
+            graph_launch,
+            graph_exec_destroy,
+            graph_destroy,
+            graph_get_nodes,
+            graph_node_get_type,
+            graph_kernel_node_get_params,
+            graph_exec_kernel_node_set_params,
+            graph_exec_update,
         })
     }
 }

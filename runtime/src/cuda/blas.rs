@@ -33,6 +33,9 @@ impl<'ctx> Blas<'ctx> {
 
     /// Enqueues row-major `y[m,n] = x[m,k] * w[n,k]^T` on `stream`. Descriptors and the heuristic's
     /// algorithm are cached per shape, so only the first call for a shape queries the heuristic.
+    /// Capture safety: that first call (descriptor creation plus heuristic query) is illegal
+    /// during stream capture, so a shape must run eagerly once before it is captured; with a
+    /// cached plan and the caller's fixed workspace the matmul enqueue itself is capturable.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_bf16(
         &self,

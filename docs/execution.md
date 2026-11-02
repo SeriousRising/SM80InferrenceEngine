@@ -283,3 +283,40 @@ done
 ```
 
 Pass: `OVERALL PASS` on all three shapes and `capture-range PASS` on all 8 steps; compare `host_enqueue_median_ms` and `gpu_median_ms` against the Unit T numbers. Add `--kernel-timing` to one run for the per-kernel breakdown.
+
+## CUDA graphs for the range step (prepared, not run)
+
+`--cuda-graph` (off by default; `ExecutorOptions::cuda_graph`) captures one graph per step bucket and replays it with one `cuGraphLaunch` after the usual input uploads. A bucket is (batch, tokens per request, first..=last layer) plus, when the range has a QSA layer, the two host scalars `launch_qsa` derives from `max_position`: `default_splits` and the `qsa_index_scores` grid (0 below 2,049 positions). Everything else that varies per step — token inputs, metadata, positions, slot and page indices, accepted counts, PLE embeddings — already reaches the kernels through the executor's fixed device buffers, refilled by `stage_inputs` before each launch, so no kernel-node parameter updates are needed (the FFI wraps `cuGraphExecKernelNodeSetParams`/`cuGraphExecUpdate` anyway; checked against the CUDA 13.1 `cuda.h` bundled with Triton under `.local/triton-venv`). Requests with unequal token counts have no bucket and stay eager, as do new buckets once 32 are captured (past 2,048 positions the QSA part of the key changes every few steps, so those graphs would never replay).
+
+The first step of a bucket executes eagerly — warming the cuBLASLt heuristic plans and any other lazy library state capture forbids — then re-enqueues the identical step under `cuStreamBeginCapture` (captured work does not execute, so the step still runs once) and instantiates it. Capture-safe inside `launch_step`: only fixed executor allocations, the fixed 32 MiB cuBLASLt workspace with cached plans, no allocations, synchronizations, downloads or events (per-kernel timing events are suppressed for the capture enqueue, and `--cuda-graph` refuses `--kernel-timing`). Kept outside the graph: `stage_inputs` (host PLE gather/dequant, uploads, the metadata fence), `initialize`, `commit` and output downloads; step start/end events stay at step boundaries. Two timing notes for comparisons: the timed step's start event now records after the staging fence in both paths, so `gpu_ms` is launch work only (expect an apparent drop against pre-graph numbers, which included host staging); and the first step of a bucket additionally pays the capture enqueue plus instantiate inside its `host_enqueue`.
+
+`--bench` reporting: `step_graph_instantiate_ms`/`step_graph_nodes` on the capturing step, `bench_graph_replay_steps` and `bench_graph_instantiate_ms` (summed over bench steps that captured a fresh bucket — QSA `default_splits` changes as bench commits advance positions, so expect a few re-captures per 50-step run at small positions). Timing JSON carries the same fields per step (`graph.instantiate_ms`, `graph.nodes`, `graph.replay`). Correctness without a window: mock tests assert the captured launch/copy lists equal the eager ones, replay is exactly one graph launch after identical uploads, and capture adds no cuBLASLt heuristic calls; `--compare-eager` (capture mode) is the on-GPU bit-exactness check below.
+
+In an approved window, after the Unit T sync and kernel rebuild steps, from `runtime/` on VM131:
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers0-3.qep --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --ple-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+# E1 shapes, eager then graph.
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/graph-eager-range0-3-$shape.json || exit
+  cargo run --release --bin layer0-run -- $RANGE --cuda-graph \
+    --input ../.local/e1-range0-3-$shape.inputs.npz --expected ../.local/e1-range0-3-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/graph-range0-3-$shape.json || exit
+done
+# Capture steps, graph vs the vLLM envelope.
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE --cuda-graph \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 50 --timing-json "../.local/timing/graph-range0-3-capture-$step.json" || exit
+done
+# Graph replay bit-for-bit against eager (lockstepped twin executors, >=2 replayed steps).
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" --compare-eager || exit
+done
+```
+
+Pass: `OVERALL PASS` on all three shapes with and without `--cuda-graph`; `capture-range PASS` on all 8 steps with `--cuda-graph`; every `--compare-eager` run `passed` with `first_difference: null` and `replay_steps >= 2`. Timing: compare `host_enqueue_median_ms` eager vs graph per shape (graph should collapse the launch part toward the staging floor; the first-step instantiate appears once) and check `gpu_median_ms` does not regress. Failure triage: `cuStreamBeginCapture`/`cuStreamEndCapture`/`cuGraphInstantiateWithFlags` errors point at a non-capturable call inside `launch_step` (candidates: a fresh cuBLASLt plan during capture if a GEMM shape bypassed the warmup, or a library-internal allocation); a `first_difference` at a QSA field with clean GDN fields points at a bucket that replayed across a position-derived shape change (the QSA sub-bucket in `GraphKey`).
