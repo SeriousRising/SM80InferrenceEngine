@@ -191,6 +191,17 @@ def _metadata(module):
     return raw.get(module.prefix) if isinstance(raw, dict) else None
 
 
+def _metadata_query_start_loc():
+    from vllm.forward_context import get_forward_context
+
+    raw = get_forward_context().attn_metadata
+    for metadata in raw.values() if isinstance(raw, dict) else ():
+        found = getattr(metadata, "query_start_loc", None)
+        if found is not None and hasattr(found, "shape"):
+            return found
+    return None
+
+
 def _state_tensors(module):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
@@ -273,6 +284,9 @@ def capture_layer_start(
         _PROMPT_LEN = None
     if _DECODE_COUNT >= _CAPTURE_STEPS:
         return
+    if query_start_loc is None:
+        # PP rank 1 has no PLE layer, so the runner doesn't pass query_start_loc; attention metadata carries it.
+        query_start_loc = _metadata_query_start_loc()
     if query_start_loc is None:
         raise RuntimeError("Layer capture requires query_start_loc on the first captured PP rank")
     Path(_CAPTURE_DIR).mkdir(parents=True, exist_ok=True)
