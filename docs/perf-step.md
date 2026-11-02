@@ -182,3 +182,10 @@ MTP4 long prompt, `--record-margins`, bit-identity peer-vs-host, then
 `tools/compare_generation.py` against the pre-NN outputs) are in
 docs/mtp.md, "Unit NN GPU gate". Nothing here changes numerics: peer and
 host modes of the same binary must produce identical `generated_ids`.
+
+## Unit QQ follow-up (CPU-verified, GPU pending)
+
+`--hc-fusion` selects two fused Triton kernels per HC mix at flattened `M<=5`.
+The legacy path remains the default. Launch counts, numerics, the expected
+saving, and the exact device, perf, capture, and generation commands are in
+`docs/hc-fusion.md`.

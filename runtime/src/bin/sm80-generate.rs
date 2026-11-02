@@ -92,6 +92,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+                 --hc-fusion                   two fused Triton launches per HC mix at flattened M<=5 (default off)\n\
                  --moe-backend triton|marlin --marlin-kernels DIR  routed experts (default triton)\n\
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
                  --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
