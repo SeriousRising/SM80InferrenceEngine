@@ -111,6 +111,7 @@ class KernelManifestTest(unittest.TestCase):
             "lut16_n32_k256_w4", "lut16_n16_k128_w2",
             "splitk5_n32_k128_w4", "splitk5_lut16_n32_k128_w4",
             "splitk5_n32_k128_w4_fin", "splitk5_lut16_n32_k128_w4_fin",
+            "grouped_lut16_m16_n32_k128_w4",
         ]
         down_labels = [
             "n16_k128_w4", "n64_k128_w4", "grouped_m16_n32_k128_w4",
@@ -118,6 +119,8 @@ class KernelManifestTest(unittest.TestCase):
             "lut16_n32_k128_w4", "lut16_n16_k128_w2",
             "splitk5_n32_k128_w4", "splitk5_lut16_n32_k128_w4",
             "splitk5_n32_k128_w4_fin", "splitk5_lut16_n32_k128_w4_fin",
+            "grouped_lut16_m16_n32_k128_w4", "combine_lut16_n32_k128_w4",
+            "combine_lut16_n16_k128_w2",
         ]
         for name, width, labels in (
             ("nvfp4_gate_up", 640, gate_labels), ("nvfp4_down", 2560, down_labels),
@@ -139,10 +142,14 @@ class KernelManifestTest(unittest.TestCase):
                     self.assertEqual(
                         variant["grid"], f"(M * 10 * {width // block_n * 5}, 1, 1)"
                     )
+                elif label.startswith("combine_"):
+                    self.assertEqual(variant["entry_symbol"], "nvfp4_down_lut16_combine_kernel")
+                    self.assertEqual(variant["grid"], f"(M * {width // block_n}, 1, 1)")
                 elif label.startswith("grouped_"):
                     self.assertEqual(variant["constexprs"]["E"], 512)
                     self.assertEqual(variant["constexprs"]["BLOCK_M"], 16)
-                    self.assertEqual(variant["entry_symbol"], f"{name}_grouped_kernel")
+                    symbol = "grouped_lut16" if "lut16" in label else "grouped"
+                    self.assertEqual(variant["entry_symbol"], f"{name}_{symbol}_kernel")
                     self.assertEqual(variant["grid"], f"(M * 10 * {width // block_n}, 1, 1)")
                 elif label.startswith(("gemv_", "lut16_")):
                     symbol = "lut16" if label.startswith("lut16_") else "gemv"
@@ -154,7 +161,10 @@ class KernelManifestTest(unittest.TestCase):
                 if "lut16" in label and not label.endswith("_fin"):
                     ptx = (self.out / variant["ptx"]).read_text()
                     self.assertIn("prmt.b32", ptx)
-                    self.assertNotIn("mma.sync", ptx)
+                    if label.startswith("grouped_"):
+                        self.assertIn("mma.sync", ptx)
+                    else:
+                        self.assertNotIn("mma.sync", ptx)
                 self.assertEqual(variant["cubin"], f"{name}.{label}.cubin")
 
     def test_reference_steps_have_kernels(self):

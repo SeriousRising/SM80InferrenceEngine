@@ -296,6 +296,34 @@ def moe_variants(
             replace(default, function=finalize, types=splitk_types,
                     constants=finalize_constants, grid="(M * 10, 1, 1)"),
         ))
+    grouped_lut16 = (
+        moe.nvfp4_gate_up_grouped_lut16_kernel if gate_up
+        else moe.nvfp4_down_grouped_lut16_kernel
+    )
+    grouped_constants = {
+        **default.constants, "E": 512, "BLOCK_M": 16,
+        "BLOCK_N": 32, "BLOCK_K": 128,
+    }
+    variants.append((
+        "grouped_lut16_m16_n32_k128_w4",
+        replace(default, function=grouped_lut16, constants=grouped_constants,
+                grid=f"(M * 10 * {output_width // 32}, 1, 1)"),
+    ))
+    if not gate_up:
+        combine_types = {
+            ("shared" if key == "sorted_pairs" else
+             "shared_gate" if key == "block_expert_ids" else key):
+            ("*bf16" if key in ("sorted_pairs", "block_expert_ids") else value)
+            for key, value in default.types.items()
+        }
+        for block_n, warps in ((32, 4), (16, 2)):
+            variants.append((
+                f"combine_lut16_n{block_n}_k128_w{warps}",
+                replace(default, function=moe.nvfp4_down_lut16_combine_kernel,
+                        types=combine_types, num_warps=warps,
+                        constants={**default.constants, "BLOCK_N": block_n, "BLOCK_K": 128},
+                        grid=f"(M * {output_width // block_n}, 1, 1)"),
+            ))
     return variants
 
 

@@ -1730,6 +1730,39 @@
           "ptx": "nvfp4_gate_up.splitk5_lut16_n32_k128_w4_fin.ptx",
           "sha256": "590341ffd9676d85910ff7074ee10dcdfd85cefcb89b7cfcfbd2dc66f28020e8",
           "shared_memory_bytes": 0
+        },
+        {
+          "constexprs": {
+            "BLOCK_K": 128,
+            "BLOCK_M": 16,
+            "BLOCK_N": 32,
+            "E": 512,
+            "GSTRIDE": 2,
+            "K": 2560,
+            "N": 640,
+            "TOPK": 10
+          },
+          "cubin": "nvfp4_gate_up.grouped_lut16_m16_n32_k128_w4.cubin",
+          "entry_symbol": "nvfp4_gate_up_grouped_lut16_kernel",
+          "grid": "(M * 10 * 20, 1, 1)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "grouped_lut16_m16_n32_k128_w4",
+          "num_stages": 3,
+          "num_warps": 4,
+          "ptx": "nvfp4_gate_up.grouped_lut16_m16_n32_k128_w4.ptx",
+          "sha256": "0716e1a9d1a0aa8738b8fe094c1bdf5abc3bea428ebd68c02b1e0c6000fe3eee",
+          "shared_memory_bytes": 1024
         }
       ]
     },
@@ -2144,6 +2177,98 @@
           "ptx": "nvfp4_down.splitk5_lut16_n32_k128_w4_fin.ptx",
           "sha256": "a9d53319ad99ec81940ea9877b4bc56eab1586c094d432e0a46d86c8a9ad5349",
           "shared_memory_bytes": 0
+        },
+        {
+          "constexprs": {
+            "BLOCK_K": 128,
+            "BLOCK_M": 16,
+            "BLOCK_N": 32,
+            "E": 512,
+            "K": 2560,
+            "N": 640,
+            "TOPK": 10
+          },
+          "cubin": "nvfp4_down.grouped_lut16_m16_n32_k128_w4.cubin",
+          "entry_symbol": "nvfp4_down_grouped_lut16_kernel",
+          "grid": "(M * 10 * 80, 1, 1)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "grouped_lut16_m16_n32_k128_w4",
+          "num_stages": 3,
+          "num_warps": 4,
+          "ptx": "nvfp4_down.grouped_lut16_m16_n32_k128_w4.ptx",
+          "sha256": "ef7fd77fb87e8d908a42dfb9a546b1b8a76a1007e0ab3d781d38b22a189297bb",
+          "shared_memory_bytes": 1024
+        },
+        {
+          "constexprs": {
+            "BLOCK_K": 128,
+            "BLOCK_N": 32,
+            "K": 2560,
+            "N": 640,
+            "TOPK": 10
+          },
+          "cubin": "nvfp4_down.combine_lut16_n32_k128_w4.cubin",
+          "entry_symbol": "nvfp4_down_lut16_combine_kernel",
+          "grid": "(M * 80, 1, 1)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "combine_lut16_n32_k128_w4",
+          "num_stages": 3,
+          "num_warps": 4,
+          "ptx": "nvfp4_down.combine_lut16_n32_k128_w4.ptx",
+          "sha256": "cc36959fb0799c9f785807c06bd0adf6280c9e67891a868c412cf799f5cb993b",
+          "shared_memory_bytes": 1024
+        },
+        {
+          "constexprs": {
+            "BLOCK_K": 128,
+            "BLOCK_N": 16,
+            "K": 2560,
+            "N": 640,
+            "TOPK": 10
+          },
+          "cubin": "nvfp4_down.combine_lut16_n16_k128_w2.cubin",
+          "entry_symbol": "nvfp4_down_lut16_combine_kernel",
+          "grid": "(M * 160, 1, 1)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "combine_lut16_n16_k128_w2",
+          "num_stages": 3,
+          "num_warps": 2,
+          "ptx": "nvfp4_down.combine_lut16_n16_k128_w2.ptx",
+          "sha256": "739ff4ba627fccf1498877b234ec5d7bee4a86968dd4e51e4eebc42d76c3f914",
+          "shared_memory_bytes": 512
         }
       ]
     },

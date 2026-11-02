@@ -58,20 +58,99 @@ At decode sizes the tuner kept the pair-major default: with `10*M` pairs mostly 
 
 **Fat tiles** (`n64_*`) halve program count but double each program's output tile and, for gate/up, its K tile: the input row is re-read half as often and loop overhead halves, at 16 KiB shared memory and 64 MMA instructions per loop body in PTX (default: 16). They are the tensor-core counterpoint to the GEMV builds; which side wins at M <= 5 is exactly what the tuner measures.
 
-The original GEMV, fat-tile and split-K builds decode E2M1 with one select instead of two: magnitudes 0 and 1 are exactly `magnitude * 0.5`, so only magnitudes 2-7 need the exponent bit trick. That saves one compare and one select of the roughly 12 instructions per value estimated above, about 0.49 billion instructions per four-layer step at M=5. The default and grouped builds keep the original decoder and their bit-exact behavior; the interpreter test asserts bit equality only for builds that preserve the default's tiling and reduction order (`n16_*`, `grouped_*`) and tolerance equality for the rest.
+The original GEMV, fat-tile and split-K builds decode E2M1 with one select instead of two: magnitudes 0 and 1 are exactly `magnitude * 0.5`, so only magnitudes 2-7 need the exponent bit trick. That saves one compare and one select of the roughly 12 instructions per value estimated above, about 0.49 billion instructions per four-layer step at M=5. The default and `grouped_m16_*` builds keep the original decoder and their bit-exact behavior; the interpreter test asserts bit equality only for builds that preserve the default's tiling and reduction order (`n16_*`, `grouped_m16_*`) and tolerance equality for the rest.
 
 Expected gains of those first decode builds, unverified until SM80 timing: GEMV removes 15/16 of MMA issue slots and the shared-memory operand staging, which should matter most if the dot path is issue-bound rather than dequant-bound; split-K cuts the dependent K chain fivefold and multiplies gate/up programs fivefold at M=1, which should matter most if latency and occupancy bound the small-M steps. Neither reduces weight bytes, so neither can beat the 0.087 ms per-layer bandwidth ideal at M=5; a realistic target is closing a large part of the 10x gap, not reaching it.
 
 ## LUT and scale-block decode variants
 
-The `lut16_*` builds attack the remaining per-value work in the GEMV path. Every E2M1 magnitude is exactly representable as FP16 with a zero low byte. The eight positive FP16 high bytes (`00 38 3c 3e 40 42 44 46`) fit in two 32-bit source registers. `tl.inline_asm_elementwise` uses one `prmt.b32` to select the high byte, adds the sign, and executes `cvt.f32.f16`. This replaces exponent construction, special-case selects and a BF16 round-trip. The executor load checks that each LUT partial has its finalize partner; the AOT manifest records both hidden scratch arguments and stays below 48 KiB static shared memory, while the manifest tests require `prmt.b32` and forbid `mma.sync` in LUT PTX.
+The `lut16_*` builds attack the remaining per-value work in the GEMV path. Every E2M1 magnitude is exactly representable as FP16 with a zero low byte. The eight positive FP16 high bytes (`00 38 3c 3e 40 42 44 46`) fit in two 32-bit source registers. `tl.inline_asm_elementwise` uses one `prmt.b32` to select the high byte, adds the sign, and executes `cvt.f32.f16`. This replaces exponent construction, special-case selects and a BF16 round-trip. The executor load checks that each LUT partial has its finalize partner; the AOT manifest records both hidden scratch arguments and stays below 48 KiB static shared memory, while the manifest tests require `prmt.b32` and forbid `mma.sync` in LUT GEMV PTX.
 
 The reduction is reshaped as `[output, scale-block, two uint32 words]`. Eight nibble lanes first accumulate an unscaled FP32 partial for each independent 16-value block. Only then is the FP8 E4M3 scale decoded and applied once to that partial, followed by accumulation across blocks. The previous GEMV multiplies every decoded value by its scale and rounds every product through BF16. At M=5, one layer decodes 245,760,000 values. The new schedule removes the scale multiply and BF16 round-trip at every value, substituting 15.36 million block-scale multiplies (230.40 million fewer scale multiplies) and one PRMT per value. These are operation counts, not an instruction-cycle profile.
 
-This changes numerics: `scale * sum16(fp4 * activation)` is not identical to `sum16(bf16(scale * fp4) * activation)`, and split-K changes the outer accumulation order as before. The interpreter tests therefore compare against the NumPy reference and default within tolerance, not bit equality. They cover M=1, 3, 5 and 8 with ten distinct experts per token and cross-token sharing, poison output padding, fill every split partial with NaNs before launch, and require every partial to become finite at a shape where all five splits contain work. The interpreter's inline-assembly shim implements the same FP16 byte table; compiled PTX is checked separately because the interpreter cannot execute PTX.
+This changes numerics: `scale * sum16(fp4 * activation)` is not identical to `sum16(bf16(scale * fp4) * activation)`, and split-K changes the outer accumulation order as before. The interpreter tests therefore compare against the NumPy reference and default within tolerance, not bit equality. They cover M=1..5 and 8 with ten distinct experts per token and cross-token sharing, poison output padding, fill every split partial with NaNs before launch, and require every partial to become finite at a shape where all five splits contain work. The interpreter's inline-assembly shim implements the same FP16 byte table; compiled PTX is checked separately because the interpreter cannot execute PTX.
 
 The expected but unmeasured target is 1.4-1.8x lower MoE projection time at M=1..8 if decode ALU remains the limiter. That would reduce the measured four-layer M=5 projection total from 2.56 ms to roughly 1.42-1.83 ms before alignment, not to the 0.35 ms bandwidth ideal. Split-K may help M=1 latency but its extra launches and partial traffic can lose at M=5; the tuner must decide every bucket independently using real captured router IDs. No speedup is claimed from the CPU build or interpreter results.
 
 A one-launch gate/up+SiLU+down kernel per pair was analyzed but not added. A single CTA per pair gives only 50 CTAs at M=5 and 10 at M=1 on 74 SMs, and Triton has no dynamically indexable 640-element register/shared array that would let that CTA retain the intermediate without either a global-scratch round trip or recomputing gate/up for every down tile. Both alternatives trade away occupancy or bytes to save one launch, while the current M=5 grids already have enough CTAs. The LUT and split schedules keep the useful parallelism and are the stronger implementation candidate.
 
 A Marlin-style weight repack was also deferred. W13 plus scales is 943,718,400 bytes per layer and W2 plus scales is 471,859,200 bytes: 1,415,577,600 bytes (1.318 GiB) per layer, 31.64 GiB across 24 layers. Rank 0 already budgets 42.5 GiB of 64 GiB, leaving about 21.5 GiB, so a full second copy does not fit. Transforming and releasing originals layer by layer would peak at about 1.32 GiB extra and fits, but the word-load GEMV already reads the modelopt bytes contiguously with no transformation cost. Repack is useful only if later PTX/timing evidence shows fragment ordering, rather than decode ALU or dependency latency, is the limiter.
+
+## Grouped LUT16 and fused down/combine
+
+`grouped_lut16_m16_n32_k128_w4` combines the Unit X expert blocks with the Unit KK PRMT decode. Each 16-value scale block performs a BF16 tensor-core dot before the FP8 scale multiplies the FP32 partial. One weight tile serves every real pair in its 16-row block. The grouped grid retains the pair-count upper bound and retires unused blocks. The variant changes accumulation order, so its correctness gate is the existing 0.02 absolute and relative tolerance rather than bit equality with the default.
+
+`combine_lut16_n32_k128_w4` and `combine_lut16_n16_k128_w2` replace down plus `moe_reduce_shared_gate`. A program owns one token and 32 or 16 output columns, visits ranks in router order, rounds every routed result to BF16, and accumulates those values in FP32 before adding the sigmoid-gated shared output. This is the same rounding and rank order as the separate down and reduce kernels. The test requires bit equality with that existing sequence. The fused path uses no atomics, output zeroing, or `expert_partial` traffic.
+
+The fused builds use the down output slot for `pending_block`, the sorted-pairs slot for BF16 shared output, and the block-expert-ID slot for the BF16 shared gate. The runtime launches the shared expert before fused down and skips the separate reduction. Other variants retain their original order and buffers. Down tuning times down plus reduction for every non-fused candidate, so each fused candidate competes against the same work. Grouped candidates still include alignment. Every variant remains an independent `--moe-tuning` choice, and no table keeps the capture-proven defaults.
+
+At M=5, grouped gate/up has at most 1,000 programs instead of 5,000 split-K programs plus a finalize launch. Fused down has 400 N32 programs or 800 N16 programs instead of 4,000 plus a reduction launch. Grouping also removes repeated weight reads when tokens share experts. `cuobjdump --dump-resource-usage` reports 128 registers for grouped gate/up, 70 for grouped down, and 72 for both fused builds, with zero local-memory bytes. These are structural changes, not measured speedups. GPU timing must decide which build wins each M bucket.
+
+### GPU validation commands
+
+Run these commands from the repository root on VM131 in an approved window. The device test covers M=1..5, repeated experts, grouped LUT16, and fused down/combine. The fused check compares bit-for-bit with LUT16 down plus `moe_reduce_shared_gate`; each projection also passes the existing NumPy reference tolerance.
+
+```sh
+export IMAGE=qwen38-pp2:rebuilt
+docker run --rm --network none --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo "$IMAGE" \
+  tools/build_kernels.py --set layer0 --out build/kernels/layer0
+docker run --rm --network none --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo "$IMAGE" \
+  tools/build_kernels.py --set qsa --out build/kernels/qsa
+docker run --rm --gpus '"device=0"' --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo "$IMAGE" tests/test_moe_kernels.py --gpu
+
+cd runtime
+mkdir -p ../.local/timing
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+COMMON="--checkpoint-dir $PLE --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13"
+RANGE="--package ../.local/packages/layers0-3.ref.qep --layers 0-3 $COMMON"
+cargo run --release --bin layer0-run -- $RANGE \
+  --tune-moe ../.local/timing/moe-tuning-mm.json \
+  --capture ../.local/captures/layers0-3-20261101 --step decode_000003 --bench 50
+
+# Compare Unit KK's table with Unit MM at M=1 and M=5 on both ranks.
+for t in 1 5; do
+  for table in lut16b mm; do
+    TUNING="--moe-tuning ../.local/timing/moe-tuning-$table.json"
+    cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers0-23.ref.qep --layers 0-23 $COMMON $TUNING \
+      --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/mm-rank0-$table-t$t.json || exit
+    cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers24-47.ref.qep --layers 24-47 --final-head \
+      --device 1 $COMMON $TUNING --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/mm-rank1-$table-t$t.json || exit
+  done
+done
+
+# Verify the real MTP4 path and compare token IDs with Unit KK's table.
+mkdir -p ../.local/generation
+for table in lut16b mm; do
+  GEN="cargo run --release --bin sm80-generate -- \
+    --rank0-package ../.local/packages/layers0-23.ref.qep \
+    --rank1-package ../.local/packages/layers24-47.ref.qep $COMMON \
+    --moe-tuning ../.local/timing/moe-tuning-$table.json --cuda-graph --max-context 4096 \
+    --device0 0 --device1 1 --tokenizer-command ../tools/tokenize_image.sh"
+  $GEN --max-tokens 64 --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+    --prompt 'List the integers from 1 through 20, separated by spaces.' --record-margins \
+    --output ../.local/generation/mm-mtp4-$table.json || exit
+done
+python3 ../tools/compare_generation.py \
+  ../.local/generation/mm-mtp4-lut16b.json ../.local/generation/mm-mtp4-mm.json \
+  --output ../.local/generation/mm-mtp4-comparison.json
+
+# Acceptance remains isolated 8/8 PASS and chained 7/8 with decode_000005 failing.
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --moe-tuning ../.local/timing/moe-tuning-mm.json --bench 10 \
+    --timing-json ../.local/timing/mm-capture-$step.json || exit
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- $RANGE \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" --compare-eager \
+    --moe-tuning ../.local/timing/moe-tuning-mm.json || exit
+done
+```
+
+Compare `benchmark.families.moe` at M=5 and M=1. The target is at most 0.25 ms per layer at M=5 with no M=1 regression. Reject a table that wins by skipping alignment, finalize, or reduction work. The short MTP4 comparison must be an exact token-ID match. Graph comparison must report `passed` with `first_difference: null`. Do not accept a changed capture failure set.

@@ -3739,8 +3739,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (batch as i32).into(),
             ],
         )?;
+        let fused_down = down_build.name.starts_with("combine_");
+        if fused_down {
+            self.launch_moe_shared(layer, batch, input)?;
+        }
         let down_meta = if down_build.name.starts_with("splitk") {
             self.scratch.moe_splitk_partials.as_arg()
+        } else if fused_down {
+            self.scratch.shared_output.as_arg()
         } else {
             self.scratch.sorted_expert_pairs.as_arg()
         };
@@ -3757,13 +3763,47 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.tensor(&name("experts.w2_weight_scale_2"))?.as_arg(),
                 self.scratch.router_weights.as_arg(),
                 self.scratch.router_ids.as_arg(),
-                self.scratch.expert_partial.as_arg(),
+                if fused_down {
+                    self.scratch.pending_block.as_arg()
+                } else {
+                    self.scratch.expert_partial.as_arg()
+                },
                 down_meta,
-                self.scratch.expert_block_ids.as_arg(),
+                if fused_down {
+                    self.scratch.shared_gate.as_arg()
+                } else {
+                    self.scratch.expert_block_ids.as_arg()
+                },
                 self.scratch.expert_block_count.as_arg(),
                 (batch as i32).into(),
             ],
         )?;
+        if fused_down {
+            return Ok(());
+        }
+        self.launch_moe_shared(layer, batch, input)?;
+        self.launch(
+            "moe_reduce_shared_gate",
+            batch,
+            batch,
+            1,
+            &[
+                self.scratch.expert_partial.as_arg(),
+                self.scratch.shared_output.as_arg(),
+                self.scratch.shared_gate.as_arg(),
+                self.scratch.pending_block.as_arg(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn launch_moe_shared(
+        &self,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         self.gemm(
             input,
             &name("shared_expert.gate_up_proj.weight"),
@@ -3797,20 +3837,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             batch,
             1,
             2560,
-        )?;
-        self.launch(
-            "moe_reduce_shared_gate",
-            batch,
-            batch,
-            1,
-            &[
-                self.scratch.expert_partial.as_arg(),
-                self.scratch.shared_output.as_arg(),
-                self.scratch.shared_gate.as_arg(),
-                self.scratch.pending_block.as_arg(),
-            ],
-        )?;
-        Ok(())
+        )
     }
 
     fn gemm(
@@ -4024,6 +4051,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     }
                     let grouped = build.name.starts_with("grouped_");
                     let splitk = build.name.starts_with("splitk");
+                    let combined = name == "nvfp4_down" && build.name.starts_with("combine_");
                     let launch = || {
                         let prefix = format!("layers.{}.mlp.experts.", self.layers[0]);
                         if grouped {
@@ -4043,6 +4071,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         }
                         let meta = if splitk {
                             self.scratch.moe_splitk_partials.as_arg()
+                        } else if combined {
+                            self.scratch.shared_output.as_arg()
                         } else {
                             self.scratch.sorted_expert_pairs.as_arg()
                         };
@@ -4083,13 +4113,36 @@ impl<'ctx> Layer0Executor<'ctx> {
                                         .as_arg(),
                                     self.scratch.router_weights.as_arg(),
                                     self.scratch.router_ids.as_arg(),
-                                    self.scratch.expert_partial.as_arg(),
+                                    if combined {
+                                        self.scratch.pending_block.as_arg()
+                                    } else {
+                                        self.scratch.expert_partial.as_arg()
+                                    },
                                     meta,
-                                    self.scratch.expert_block_ids.as_arg(),
+                                    if combined {
+                                        self.scratch.shared_gate.as_arg()
+                                    } else {
+                                        self.scratch.expert_block_ids.as_arg()
+                                    },
                                     self.scratch.expert_block_count.as_arg(),
                                     (m as i32).into(),
                                 ],
-                            )
+                            )?;
+                            if !combined {
+                                self.launch(
+                                    "moe_reduce_shared_gate",
+                                    m,
+                                    1,
+                                    1,
+                                    &[
+                                        self.scratch.expert_partial.as_arg(),
+                                        self.scratch.shared_output.as_arg(),
+                                        self.scratch.shared_gate.as_arg(),
+                                        self.scratch.pending_block.as_arg(),
+                                    ],
+                                )?;
+                            }
+                            Ok(())
                         }
                     };
                     for _ in 0..3 {
@@ -4102,7 +4155,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let timed = std::mem::take(&mut *self.timed_kernels.borrow_mut());
                     launched?;
                     self.stream.synchronize()?;
-                    let launches_per_repetition = if grouped || splitk { 2 } else { 1 };
+                    let launches_per_repetition = 1
+                        + usize::from(grouped)
+                        + usize::from(splitk)
+                        + usize::from(name == "nvfp4_down" && !combined);
                     let mut samples = timed
                         .chunks(launches_per_repetition)
                         .map(|launches| {

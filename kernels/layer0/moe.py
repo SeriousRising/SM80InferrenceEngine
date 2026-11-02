@@ -902,3 +902,167 @@ def nvfp4_down_lut16_splitk_kernel(
         act, w, scales, global_scales, topk_weights, topk_ids, out, sorted_pairs,
         block_expert_ids, block_count, M, K, N, TOPK, BLOCK_N, BLOCK_K, MOE_SPLITS,
     )
+
+
+@triton.jit
+def _dequant_lut_tile(packed):
+    low = _e2m1_lut(packed & 15)
+    high = _e2m1_lut((packed >> 4) & 15)
+    return tl.trans(tl.interleave(low, high)).to(tl.bfloat16)
+
+
+@triton.jit
+def nvfp4_gate_up_grouped_lut16_kernel(
+    x,
+    w,
+    scales,
+    global_scales,
+    topk_ids,
+    act,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    GSTRIDE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pair_block = pid // (N // BLOCK_N)
+    if pair_block < tl.load(block_count):
+        expert = tl.load(block_expert_ids + pair_block).to(tl.int32)
+        tl.device_assert((expert >= 0) & (expert < E))
+        pairs = tl.load(sorted_pairs + pair_block * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int32)
+        selected = pairs >= 0
+        pairs = tl.maximum(pairs, 0)
+        tokens = pairs // TOPK
+        offs_n = (pid % (N // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, 16)
+        offs_kp = tl.arange(0, 8)
+        qbase = w + expert * (2 * N * (K // 2))
+        sbase = scales + expert * (2 * N * (K // 16))
+        global_scale = tl.load(global_scales + expert * GSTRIDE)
+        acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            for block in tl.static_range(BLOCK_K // 16):
+                a = tl.load(x + tokens[:, None] * K + k0 + block * 16 + offs_k[None, :])
+                kp = k0 // 2 + block * 8 + offs_kp
+                qg = tl.load(qbase + offs_n[:, None] * (K // 2) + kp[None, :])
+                qu = tl.load(qbase + (N + offs_n[:, None]) * (K // 2) + kp[None, :])
+                sg = _e4m3(tl.load(sbase + offs_n * (K // 16) + k0 // 16 + block))
+                su = _e4m3(tl.load(sbase + (N + offs_n) * (K // 16) + k0 // 16 + block))
+                acc_gate += tl.dot(a, _dequant_lut_tile(qg)) * sg[None, :]
+                acc_up += tl.dot(a, _dequant_lut_tile(qu)) * su[None, :]
+        gate = acc_gate * global_scale
+        up = acc_up * global_scale
+        result = gate * tl.sigmoid(gate) * up
+        tl.store(act + pairs[:, None] * N + offs_n[None, :], result.to(tl.bfloat16), mask=selected[:, None])
+
+
+@triton.jit
+def nvfp4_down_grouped_lut16_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    sorted_pairs,
+    block_expert_ids,
+    block_count,
+    M,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pair_block = pid // (K // BLOCK_N)
+    if pair_block < tl.load(block_count):
+        expert = tl.load(block_expert_ids + pair_block).to(tl.int32)
+        tl.device_assert((expert >= 0) & (expert < E))
+        pairs = tl.load(sorted_pairs + pair_block * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int32)
+        selected = pairs >= 0
+        pairs = tl.maximum(pairs, 0)
+        offs_k = (pid % (K // BLOCK_N)) * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_n = tl.arange(0, 16)
+        offs_np = tl.arange(0, 8)
+        qbase = w + expert * (K * (N // 2))
+        sbase = scales + expert * (K * (N // 16))
+        global_scale = tl.load(global_scales + expert)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for n0 in range(0, N, BLOCK_K):
+            for block in tl.static_range(BLOCK_K // 16):
+                a = tl.load(act + pairs[:, None] * N + n0 + block * 16 + offs_n[None, :])
+                np = n0 // 2 + block * 8 + offs_np
+                q = tl.load(qbase + offs_k[:, None] * (N // 2) + np[None, :])
+                s = _e4m3(tl.load(sbase + offs_k * (N // 16) + n0 // 16 + block))
+                acc += tl.dot(a, _dequant_lut_tile(q)) * s[None, :]
+        weights = tl.load(topk_weights + pairs, mask=selected, other=0.0)
+        result = acc * weights[:, None] * global_scale
+        tl.store(out + pairs[:, None] * K + offs_k[None, :], result.to(tl.bfloat16), mask=selected[:, None])
+
+
+@triton.jit
+def nvfp4_down_lut16_combine_kernel(
+    act,
+    w,
+    scales,
+    global_scales,
+    topk_weights,
+    topk_ids,
+    out,
+    shared,
+    shared_gate,
+    block_count,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    tiles: tl.constexpr = K // BLOCK_N
+    token = pid // tiles
+    offs_k = (pid % tiles) * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid = token < M
+    offs_w = tl.arange(0, BLOCK_K // 8)
+    offs_s = tl.arange(0, BLOCK_K // 16)
+    combined = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for rank in tl.static_range(TOPK):
+        pair = token * TOPK + rank
+        expert = tl.load(topk_ids + pair, mask=valid, other=0)
+        w32 = (w + expert * tl.full((), K * (N // 2), tl.int32)).to(tl.pointer_type(tl.uint32))
+        sbase = scales + expert * tl.full((), K * (N // 16), tl.int32)
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for n0 in range(0, N, BLOCK_K):
+            words = tl.load(w32 + offs_k[:, None] * (N // 8) + (n0 // 8 + offs_w)[None, :])
+            scales16 = _e4m3(tl.load(sbase + offs_k[:, None] * (N // 16) + (n0 // 16 + offs_s)[None, :]))
+            words = tl.reshape(words, (BLOCK_N, BLOCK_K // 16, 2))
+            partial = tl.zeros((BLOCK_N, BLOCK_K // 16), dtype=tl.float32)
+            for lane in tl.static_range(8):
+                a = tl.load(
+                    act + pair * N + n0 + lane + 8 * offs_w, mask=valid, other=0.0
+                ).to(tl.float32)
+                a = tl.reshape(a, (BLOCK_K // 16, 2))
+                values = _e2m1_lut((words >> (4 * lane)) & 15)
+                partial += tl.sum(values * a[None, :, :], axis=2)
+            acc += tl.sum(partial * scales16, axis=1)
+        weight = tl.load(topk_weights + pair, mask=valid, other=0.0)
+        global_scale = tl.load(global_scales + expert, mask=valid, other=0.0)
+        result = acc * weight * global_scale
+        combined += result.to(tl.bfloat16).to(tl.float32)
+    shared_value = tl.load(shared + token * K + offs_k, mask=valid, other=0.0).to(tl.float32)
+    gate = tl.sigmoid(tl.load(shared_gate + token, mask=valid, other=0.0).to(tl.float32))
+    tl.store(out + token * K + offs_k, (combined + shared_value * gate).to(tl.bfloat16), mask=valid)

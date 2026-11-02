@@ -1871,6 +1871,37 @@ fn moe_tuning_lut16_splitk_and_gemv_builds_launch_their_phases() {
 }
 
 #[test]
+fn moe_tuning_combine_build_skips_the_separate_reduction() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = write_moe_tuning(
+        &directory,
+        &[
+            ("nvfp4_gate_up", 5, "lut16_n32_k256_w4"),
+            ("nvfp4_down", 5, "combine_lut16_n32_k128_w4"),
+            ("nvfp4_gate_up", 80, "default"),
+            ("nvfp4_down", 80, "default"),
+        ],
+    );
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(request, 5)]).unwrap();
+    let launches = mock::launches();
+    let names: Vec<_> = launches.iter().map(|launch| launch.name.as_str()).collect();
+    let combined = names
+        .iter()
+        .position(|name| *name == "nvfp4_down_lut16_combine_kernel")
+        .unwrap();
+    assert_eq!(launches[combined].grid, [5 * 80, 1, 1]);
+    assert!(!names.contains(&"moe_reduce_shared_gate_kernel"));
+    assert_eq!(launches.len(), 28);
+    executor.commit(request, 0).unwrap();
+    executor.release(request).unwrap();
+}
+
+#[test]
 fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
     let ctx = context();
     let package = tiny_package();
@@ -1881,8 +1912,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 20 kernels (16 + two PLE kernels + MoE alignment + lm_argmax), 17 W8A16 and 2 x 11 MoE variants.
-    assert_eq!(resolved, 20 + 17 + 22);
+    // 20 kernels, 17 W8A16 variants, 12 gate/up variants and 14 down variants.
+    assert_eq!(resolved, 20 + 17 + 26);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -1982,20 +2013,20 @@ fn tune_moe_times_both_projections_and_every_variant() {
     let routing = tuning_routing();
     let tuning = executor.tune_moe(&[1, 48], 2, &routing).unwrap();
     let launches = mock::launches();
-    // Per (M, projection): 5 launches of each of 10 candidates, with grouped builds
-    // adding alignment and two split-K builds adding their finalize (13 kernels per set).
-    assert_eq!(launches.len(), 2 * 2 * 5 * 13);
+    // Each candidate runs 3 warmups + 2 timed repetitions. Gate/up has 11
+    // candidates; down has 13 and times its reduction except for the fused builds.
+    assert_eq!(launches.len(), 2 * 5 * (15 + 28));
     assert_eq!(launches[0].name, "nvfp4_gate_up_kernel");
     assert_eq!(launches[0].grid, [200, 1, 1]);
-    assert_eq!(launches[65].name, "nvfp4_down_kernel");
-    assert_eq!(launches[65].grid, [800, 1, 1]);
-    assert_eq!(launches[130].grid, [48 * 200, 1, 1]);
+    assert_eq!(launches[75].name, "nvfp4_down_kernel");
+    assert_eq!(launches[75].grid, [800, 1, 1]);
+    assert_eq!(launches[215].grid, [48 * 200, 1, 1]);
     assert_eq!(
         launches
             .iter()
             .filter(|launch| launch.name == "moe_align_block_size_kernel")
             .count(),
-        20
+        40
     );
     assert_eq!(
         launches
@@ -2004,24 +2035,33 @@ fn tune_moe_times_both_projections_and_every_variant() {
             .count(),
         40
     );
-    assert_eq!(tuning.measurements.len(), 40);
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name == "moe_reduce_shared_gate_kernel")
+            .count(),
+        110
+    );
+    assert_eq!(tuning.measurements.len(), 48);
     assert_eq!(tuning.entries.len(), 4);
     assert!(tuning.measurements.iter().all(|measurement| {
-        let expected = if measurement.variant.starts_with("grouped_")
-            || measurement.variant.starts_with("splitk")
-        {
-            0.0025
-        } else {
-            0.00125
-        };
+        let extra = usize::from(
+            measurement.variant.starts_with("grouped_")
+                || measurement.variant.starts_with("splitk"),
+        ) + usize::from(
+            measurement.kernel == "nvfp4_down" && !measurement.variant.starts_with("combine_"),
+        );
+        let expected = 0.00125 * (1 + extra) as f64;
         (measurement.median_seconds - expected).abs() < 1e-9
     }));
-    assert!(
-        tuning
-            .entries
-            .iter()
-            .all(|entry| entry.variant == "default")
-    );
+    assert!(tuning.entries.iter().all(|entry| {
+        entry.variant
+            == if entry.kernel == "nvfp4_down" {
+                "combine_lut16_n32_k128_w4"
+            } else {
+                "default"
+            }
+    }));
     assert!(executor.tune_moe(&[81], 1, &routing).is_err());
     assert!(executor.tune_moe(&[1], 0, &routing).is_err());
 }

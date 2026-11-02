@@ -18,7 +18,8 @@ pub(crate) struct KernelSpec {
     pub sha256: [u8; 32],
     pub num_warps: u32,
     pub shared_memory_bytes: u32,
-    /// Alternative tile builds with the same arguments; `name` holds the variant label.
+    /// Alternative builds with the same positional launch ABI; metadata slots may be reused.
+    /// `name` holds the variant label.
     pub variants: Vec<KernelSpec>,
     /// Integer compile-time constants the cubin was built with (booleans omitted).
     pub constexprs: BTreeMap<String, u32>,

@@ -359,7 +359,7 @@ def run_checks(gpu=False, splitk_only=False):
         by_label = dict(variants)
         default_bits = None
         for label, spec in variants:
-            if label.endswith("_fin"):
+            if label.endswith("_fin") or label.startswith("combine_"):
                 continue
             if only is not None and label not in only:
                 continue
@@ -400,7 +400,7 @@ def run_checks(gpu=False, splitk_only=False):
             np.testing.assert_array_equal(out[pair_total:], 0x7E7E, err_msg=f"{tag} padding")
             if default_bits is None:
                 default_bits = out.copy()
-            elif label.startswith(("n16_", "grouped_")) or label == "n64_k128_w4":
+            elif label.startswith("n16_") or label in ("grouped_m16_n32_k128_w4", "n64_k128_w4"):
                 # Same BLOCK_K tiling and reduction order as the default build.
                 np.testing.assert_array_equal(out, default_bits, err_msg=f"{tag} vs default")
             else:
@@ -418,24 +418,75 @@ def run_checks(gpu=False, splitk_only=False):
         "default", "gemv_n32_k256_w4", "gemv_n16_k128_w2",
         "gemv_n32_k128_w4", "splitk5_n32_k128_w4",
         "lut16_n32_k256_w4", "lut16_n32_k128_w4", "lut16_n16_k128_w2",
-        "splitk5_lut16_n32_k128_w4",
+        "splitk5_lut16_n32_k128_w4", "grouped_lut16_m16_n32_k128_w4",
     }
     decode_ids = {
         1: np.array([0, 3, 5, 7, 9, 11, 13, 15, 2, 4], dtype=np.int32),
         3: np.array(
             list(range(10)) + list(range(5, 15)) + [15, 0, 5, 10, 1, 6, 11, 2, 7, 12],
-            dtype=np.int32,
-        ),
+            dtype=np.int32),
     }
-    for tokens in (5, 8):
+    for tokens in (2, 4, 5, 8):
         decode_ids[tokens] = np.concatenate([
             (np.arange(topk) * 7 + token * 3) % e for token in range(tokens)
         ]).astype(np.int32)
+
+    def run_combine(tokens, routing, expected_act):
+        default = specs["nvfp4_down"]
+        variants = dict(moe_variants(default, moe.nvfp4_down_grouped_kernel, k))
+        pair_total = tokens * topk
+        act_in = to_bf16(expected_act)
+        pair_out = np.full((pair_total, k), 0x7E7E, dtype=np.uint16)
+        arrays = [
+            act_in, w2, s2, g2, weights[:pair_total], routing, pair_out,
+            sorted_pairs, block_expert_ids, block_count,
+        ]
+        spec = variants["lut16_n32_k128_w4"]
+        constants = {**spec.constants, "K": k, "N": n, "TOPK": topk}
+        launch(spec, (pair_total * (k // 32),), arrays, constants, tokens=tokens)
+
+        shared = to_bf16(rng.normal(0, 0.25, (tokens, k)).astype(np.float32))
+        shared_gate = to_bf16(rng.normal(0, 0.5, tokens).astype(np.float32))
+        reference_out = np.full((tokens + 2, k), 0x7E7E, dtype=np.uint16)
+        reduce_arrays = [pair_out, shared, shared_gate, reference_out]
+        reduce_tensors = device_arrays(reduce_arrays)
+        reduce_constants = {"H": k, "TOPK": topk, "BLOCK_H": 256}
+        if gpu:
+            moe.moe_reduce_shared_gate_kernel[(tokens,)](
+                *reduce_tensors, **reduce_constants, num_warps=4, num_stages=2,
+            )
+        else:
+            moe.moe_reduce_shared_gate_kernel[(tokens,)](*reduce_tensors, **reduce_constants)
+        copy_back(reduce_tensors, reduce_arrays)
+
+        for label, block_n in (("combine_lut16_n32_k128_w4", 32), ("combine_lut16_n16_k128_w2", 16)):
+            fused_out = np.full((tokens + 2, k), 0x7E7E, dtype=np.uint16)
+            fused_arrays = [
+                act_in, w2, s2, g2, weights[:pair_total], routing, fused_out,
+                shared, shared_gate, block_count,
+            ]
+            fused = variants[label]
+            fused_constants = {**fused.constants, "K": k, "N": n, "TOPK": topk}
+            launch(fused, (tokens * (k // block_n),), fused_arrays, fused_constants, tokens=tokens)
+            tag = f"nvfp4_down/{label} m={tokens}"
+            np.testing.assert_array_equal(fused_out, reference_out, err_msg=f"{tag} vs down+reduce")
+            print(f"PASS {tag}", flush=True)
+
     for tokens, routing in decode_ids.items():
         expected_decode_act, expected_decode_out = compute_expected(routing, weights[: tokens * topk])
         selected = decode_variants if tokens <= 3 else {
             label for label in decode_variants if label == "default" or "lut16" in label
         }
+        if any(label.startswith("grouped_") for label in selected):
+            align_args = [routing, sorted_pairs, block_expert_ids, block_count]
+            align_tensors = device_arrays(align_args)
+            if gpu:
+                moe.moe_align_block_size_kernel[(1,)](
+                    *align_tensors, tokens, **align_constants, num_warps=4, num_stages=2,
+                )
+            else:
+                moe.moe_align_block_size_kernel[(1,)](*align_tensors, tokens, **align_constants)
+            copy_back(align_tensors, align_args)
         run_projection(
             "nvfp4_gate_up", tokens, tokens * topk, tokens * topk, routing,
             x[:tokens], expected_decode_act, only=selected,
@@ -444,6 +495,8 @@ def run_checks(gpu=False, splitk_only=False):
             "nvfp4_down", tokens, tokens * topk, tokens * topk, routing,
             to_bf16(expected_decode_act), expected_decode_out, only=selected,
         )
+        if tokens <= 5:
+            run_combine(tokens, routing, expected_decode_act)
     run_splitk_case()
 
 
