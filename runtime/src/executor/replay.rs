@@ -95,11 +95,55 @@ pub struct ReplayEnvelope {
     pub chained_prefix: BTreeMap<(usize, u32), BTreeMap<String, Envelope>>,
     pub chained_prefix_rank_output: BTreeMap<usize, Envelope>,
     /// Reference chained-head mismatch sampled rows as (chunk, sampled row): the native
-    /// chained head is exempt on exactly these rows (reference drift, not a native error).
-    pub chained_head_mismatches: BTreeSet<(usize, usize)>,
+    /// chained head is exempt on exactly these rows, for exactly the recorded kind
+    /// (reference drift, not a native error).
+    pub chained_head_mismatches: BTreeMap<(usize, usize), HeadMismatchKind>,
+}
+
+/// Which head check the reference itself failed on a chained sampled row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeadMismatchKind {
+    Argmax,
+    Topk,
 }
 
 impl ReplayEnvelope {
+    /// The prefix table for a measured chained comparison: `Ok(None)` only when the
+    /// envelope carries no prefix tables at all (full-run gating); a missing key in a
+    /// prefix-carrying envelope is an error, never a silent full-run fallback.
+    pub fn chained_prefix_for(
+        &self,
+        chunk: usize,
+        layer: u32,
+    ) -> Result<Option<&BTreeMap<String, Envelope>>, ExecutorError> {
+        if self.chained_prefix.is_empty() {
+            return Ok(None);
+        }
+        self.chained_prefix
+            .get(&(chunk, layer))
+            .map(Some)
+            .ok_or_else(|| {
+                ExecutorError::Npz(format!(
+                    "replay envelope: no chained prefix for chunk {chunk} layer {layer}"
+                ))
+            })
+    }
+
+    pub fn chained_prefix_rank_for(&self, chunk: usize) -> Result<Option<Envelope>, ExecutorError> {
+        if self.chained_prefix_rank_output.is_empty() {
+            return Ok(None);
+        }
+        self.chained_prefix_rank_output
+            .get(&chunk)
+            .copied()
+            .map(Some)
+            .ok_or_else(|| {
+                ExecutorError::Npz(format!(
+                    "replay envelope: no chained rank-output prefix for chunk {chunk}"
+                ))
+            })
+    }
+
     pub fn parse(text: &str) -> Result<Self, ExecutorError> {
         let invalid = |message: &str| ExecutorError::Npz(format!("replay envelope: {message}"));
         let root: Value =
@@ -270,6 +314,11 @@ impl ReplayEnvelope {
                 let chunk: usize = chunk
                     .parse()
                     .map_err(|_| invalid("prefix rank chunk keys are integers"))?;
+                if result.chunk_count.is_some_and(|count| chunk >= count) {
+                    return Err(invalid(
+                        "prefix rank chunk is outside the envelope's chunk count",
+                    ));
+                }
                 result
                     .chained_prefix_rank_output
                     .insert(chunk, envelope(value)?);
@@ -288,9 +337,24 @@ impl ReplayEnvelope {
                             invalid("head mismatch chunk/row must be nonnegative integers")
                         })
                 };
-                result
+                let (chunk, row) = (field("chunk")?, field("row")?);
+                if result.chunk_count.is_some_and(|count| chunk >= count) {
+                    return Err(invalid(
+                        "head mismatch chunk is outside the envelope's chunk count",
+                    ));
+                }
+                let kind = match entry["kind"].as_str() {
+                    Some("argmax") => HeadMismatchKind::Argmax,
+                    Some("topk") => HeadMismatchKind::Topk,
+                    _ => return Err(invalid("head mismatch kind must be argmax or topk")),
+                };
+                if result
                     .chained_head_mismatches
-                    .insert((field("chunk")?, field("row")?));
+                    .insert((chunk, row), kind)
+                    .is_some()
+                {
+                    return Err(invalid("duplicate head mismatch row"));
+                }
             }
         }
         Ok(result)
@@ -346,6 +410,37 @@ fn sampled_rows(capture: &NpzFile, step_tokens: usize, tokens: &[usize]) -> BTre
 /// top-k ids within one BF16 step of the captured top value. Without captured values
 /// there is no tie evidence (a native-side gap must not excuse itself).
 /// Mirrors tools/compare_range.py `argmax_tie_excused`.
+/// Per-sampled-row head verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeadRowVerdict {
+    Matched,
+    /// Excused disagreement: argmax tie evidence, a rank-k boundary difference, or the
+    /// recorded reference mismatch kind for this row.
+    Tie,
+    Mismatched,
+}
+
+/// The reference exemption skips only the recorded kind's check: an argmax-kind row
+/// still gates its top-k set and vice versa.
+fn head_row_verdict(
+    argmax_mismatch: bool,
+    argmax_tie: bool,
+    topk_mismatch: bool,
+    boundary_exempt: bool,
+    reference_kind: Option<HeadMismatchKind>,
+) -> HeadRowVerdict {
+    let argmax_fails =
+        argmax_mismatch && !argmax_tie && reference_kind != Some(HeadMismatchKind::Argmax);
+    let topk_fails = topk_mismatch && reference_kind != Some(HeadMismatchKind::Topk);
+    if argmax_fails || topk_fails {
+        HeadRowVerdict::Mismatched
+    } else if argmax_mismatch || topk_mismatch || boundary_exempt {
+        HeadRowVerdict::Tie
+    } else {
+        HeadRowVerdict::Matched
+    }
+}
+
 fn argmax_tie_excused(native_argmax: i32, captured_ids: &[i64], captured_values: &[f32]) -> bool {
     let Some(&top) = captured_values.first() else {
         return false;
@@ -400,7 +495,7 @@ fn compare_head(
     step_tokens: usize,
     chunk_index: usize,
     chained_exception: Option<(usize, u32, usize)>,
-    reference_head_rows: &BTreeSet<(usize, usize)>,
+    reference_head_rows: &BTreeMap<(usize, usize), HeadMismatchKind>,
     sample_tolerance: Tolerance,
     logits_tolerance: Option<Tolerance>,
     comparisons: &mut BTreeMap<ReplayMode, CaptureComparison>,
@@ -490,12 +585,11 @@ fn compare_head(
                 .position(|&t| t == token)
                 .expect("mapped token");
             let logits = &actual_logits[local * VOCAB_SIZE..(local + 1) * VOCAB_SIZE];
-            // Reference chained-head mismatch rows are exempt in chained mode: the
-            // reference itself disagrees with vLLM there (drift), recorded in the envelope.
-            if mode == ReplayMode::Chained && reference_head_rows.contains(&(chunk_index, row)) {
-                ties += 1;
-                continue;
-            }
+            // Reference chained-head mismatch rows exempt only their recorded kind in
+            // chained mode: the reference itself disagrees with vLLM there (drift).
+            let reference_kind = (mode == ReplayMode::Chained)
+                .then(|| reference_head_rows.get(&(chunk_index, row)).copied())
+                .flatten();
             let near_tie = match (&captured_topk, &captured_topk_values) {
                 (Some(ids), Some(values)) => argmax_tie_excused(
                     actual.argmax[local],
@@ -528,10 +622,16 @@ fn compare_head(
                 }
                 _ => (false, false),
             };
-            if (argmax_mismatch && !near_tie) || topk_mismatch {
-                mismatches += 1;
-            } else if argmax_mismatch || boundary_exempt {
-                ties += 1;
+            match head_row_verdict(
+                argmax_mismatch,
+                near_tie,
+                topk_mismatch,
+                boundary_exempt,
+                reference_kind,
+            ) {
+                HeadRowVerdict::Matched => {}
+                HeadRowVerdict::Tie => ties += 1,
+                HeadRowVerdict::Mismatched => mismatches += 1,
             }
         }
     }
@@ -849,7 +949,7 @@ pub(super) fn replay_with_executor(
                 )
             })
             .collect();
-    let reference_head_rows: BTreeSet<(usize, usize)> = replay
+    let reference_head_rows: BTreeMap<(usize, usize), HeadMismatchKind> = replay
         .envelope
         .map(|envelope| envelope.chained_head_mismatches.clone())
         .unwrap_or_default();
@@ -1086,26 +1186,24 @@ pub(super) fn replay_with_executor(
     // were measured on (sticky skip makes the full-run pool unlike-for-like). Envelopes
     // without prefix tables keep the full-run envelope.
     if let Some(envelope) = replay.envelope {
-        if !envelope.chained_prefix.is_empty() {
-            for (position, &layer) in layers.iter().enumerate() {
-                if let Some(chunk) = chained_last_chunk[position]
-                    && let Some(table) = envelope.chained_prefix.get(&(chunk, layer))
-                    && let Some(comparison) = comparisons.get_mut(&(ReplayMode::Chained, position))
-                {
-                    comparison.set_envelope(table.clone());
-                }
-            }
-            if let Some(chunk) = head_last_chunk
-                && let Some(table) = envelope.chained_prefix.get(&(chunk, LAST_LAYER))
-                && let Some(comparison) = head_comparisons.get_mut(&ReplayMode::Chained)
+        for (position, &layer) in layers.iter().enumerate() {
+            if let Some(chunk) = chained_last_chunk[position]
+                && let Some(table) = envelope.chained_prefix_for(chunk, layer)?
+                && let Some(comparison) = comparisons.get_mut(&(ReplayMode::Chained, position))
             {
                 comparison.set_envelope(table.clone());
             }
         }
-        if let Some(chunk) = rank_last_chunk
-            && let Some(prefix) = envelope.chained_prefix_rank_output.get(&chunk)
+        if let Some(chunk) = head_last_chunk
+            && let Some(table) = envelope.chained_prefix_for(chunk, LAST_LAYER)?
+            && let Some(comparison) = head_comparisons.get_mut(&ReplayMode::Chained)
         {
-            rank_output.set_envelope(BTreeMap::from([("rank_output".to_owned(), *prefix)]));
+            comparison.set_envelope(table.clone());
+        }
+        if let Some(chunk) = rank_last_chunk
+            && let Some(prefix) = envelope.chained_prefix_rank_for(chunk)?
+        {
+            rank_output.set_envelope(BTreeMap::from([("rank_output".to_owned(), prefix)]));
         }
     }
     let mut passed = embedding_mismatches == 0;
@@ -1281,6 +1379,96 @@ mod tests {
         assert!(ReplayEnvelope::parse(&text.replace("PASS", "FAIL")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("\"max\": 0.01", "\"max\": -1")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("isolated", "other")).is_err());
+    }
+
+    #[test]
+    fn envelope_prefix_and_head_mismatch_fields_parse_and_bound() {
+        let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [47],
+            "chunk_count": 14,
+            "envelope": {"47": {"chained": {"streams": {"p99": 0.001, "max": 0.01}}, "isolated": {}}},
+            "chained_prefix": {"0": {"47": {"streams": {"p99": 0.002, "max": 0.02},
+                                            "final_sample": {"p99": 0.003, "max": 0.03}}}},
+            "chained_prefix_rank_output": {"0": {"p99": 0.004, "max": 0.04}},
+            "chained_head_mismatches": [{"chunk": 10, "row": 2, "kind": "topk"},
+                                        {"chunk": 3, "row": 0, "kind": "argmax"}],
+            "rank_output": {"p99": 0.002, "max": 0.03}}"#;
+        let envelope = ReplayEnvelope::parse(text).unwrap();
+        assert_eq!(
+            envelope.chained_head_mismatches[&(10, 2)],
+            HeadMismatchKind::Topk
+        );
+        assert_eq!(
+            envelope.chained_head_mismatches[&(3, 0)],
+            HeadMismatchKind::Argmax
+        );
+        // Prefix selection: present key for layers/head, strict on a missing key.
+        assert_eq!(
+            envelope.chained_prefix_for(0, 47).unwrap().unwrap()["final_sample"].max,
+            0.03
+        );
+        assert!(envelope.chained_prefix_for(1, 47).is_err());
+        assert!(envelope.chained_prefix_for(0, 46).is_err());
+        assert_eq!(
+            envelope.chained_prefix_rank_for(0).unwrap().unwrap().max,
+            0.04
+        );
+        assert!(envelope.chained_prefix_rank_for(1).is_err());
+        // No prefix tables at all keeps full-run gating (Ok(None)).
+        let bare = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [47],
+            "envelope": {"47": {"chained": {}, "isolated": {}}}}"#;
+        let bare = ReplayEnvelope::parse(bare).unwrap();
+        assert!(bare.chained_prefix_for(0, 47).unwrap().is_none());
+        assert!(bare.chained_prefix_rank_for(0).unwrap().is_none());
+        // Bounds: chunk keys must fit chunk_count; kind must be argmax/topk; no duplicates.
+        assert!(ReplayEnvelope::parse(&text.replace("\"chunk\": 10", "\"chunk\": 14")).is_err());
+        assert!(
+            ReplayEnvelope::parse(&text.replace(
+                "\"chained_prefix_rank_output\": {\"0\"",
+                "\"chained_prefix_rank_output\": {\"14\""
+            ))
+            .is_err()
+        );
+        assert!(
+            ReplayEnvelope::parse(&text.replace("\"kind\": \"topk\"", "\"kind\": \"other\""))
+                .is_err()
+        );
+        assert!(
+            ReplayEnvelope::parse(&text.replace(
+                "{\"chunk\": 3, \"row\": 0, \"kind\": \"argmax\"}",
+                "{\"chunk\": 10, \"row\": 2, \"kind\": \"argmax\"}"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn head_row_exemption_skips_only_the_recorded_kind() {
+        use HeadMismatchKind::*;
+        use HeadRowVerdict::*;
+        // The real rank1-20261102 row is topk-kind: a native argmax error there must FAIL.
+        assert_eq!(
+            head_row_verdict(true, false, false, false, Some(Topk)),
+            Mismatched
+        );
+        // ...while its top-k set difference is exempt, and vice versa for argmax-kind rows.
+        assert_eq!(head_row_verdict(false, false, true, false, Some(Topk)), Tie);
+        assert_eq!(
+            head_row_verdict(true, false, false, false, Some(Argmax)),
+            Tie
+        );
+        assert_eq!(
+            head_row_verdict(false, false, true, false, Some(Argmax)),
+            Mismatched
+        );
+        // Unexempt paths: captured tie evidence excuses argmax only; boundary excuses top-k only.
+        assert_eq!(head_row_verdict(true, true, false, false, None), Tie);
+        assert_eq!(
+            head_row_verdict(true, false, false, false, None),
+            Mismatched
+        );
+        assert_eq!(head_row_verdict(false, false, true, true, None), Mismatched);
+        assert_eq!(head_row_verdict(false, false, false, true, None), Tie);
+        assert_eq!(head_row_verdict(false, false, false, false, None), Matched);
     }
 
     #[test]
