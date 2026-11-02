@@ -2685,13 +2685,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     )));
                 }
             }
-            if decode.device_inputs
-                && (!decode.tokens_bf16.is_empty()
-                    || batch.iter().any(|other| !other.device_inputs))
-            {
+            if decode.device_inputs && (!decode.tokens_bf16.is_empty() || batch.len() != 1) {
+                // The peer copy writes destination row 0 only (one request per step).
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} has invalid device inputs (needs empty streams \
-                     and a whole device-staged batch)"
+                     and a single-request batch)"
                 )));
             }
             if decode.mtp_glue.is_none() && decode.tokens_bf16.is_empty() && !decode.device_inputs {
