@@ -122,6 +122,61 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(report.router["tie"], 0)
         self.assertEqual(report.pools["pending_block"].excluded_tokens, 0)
 
+    def test_real_router_mismatch_is_returned_for_the_chained_cut(self):
+        report = compare_range.LayerReport()
+        output = types.SimpleNamespace(
+            router_indices=np.array([[0, 2]], np.int32),
+            router_logits=np.array([[3.0, 1.0, 2.0]], np.float32),
+            router_weights=np.array([[0.5, 0.5]], np.float32),
+            streams=np.zeros((1, 4, 1), np.float32),
+            pending_block=np.zeros((1, 1), np.float32),
+            pending_injection=np.zeros((1, 1), np.float32),
+            selected=None,
+        )
+        arrays = {
+            "router_indices": np.array([[0, 1]], np.int32),
+            "router_logits": np.array([[3.0, 2.0, 1.0]], np.float32),
+            "router_weights": np.array([[0.5, 0.5]], np.float32),
+            "output_streams": np.zeros((1, 4, 1), np.float32),
+            "output_pending_block": np.zeros((1, 1), np.float32),
+            "output_pending_injection": np.zeros((1, 1), np.float32),
+            "qsa_selected": None,
+        }
+        mismatches = compare_range.compare_layer(report, output, arrays, 0, np.array([0]), "test")
+        self.assertEqual(mismatches, [0])
+        self.assertEqual(report.router["mismatched"], 1)
+
+    def test_status_depends_only_on_isolated_health(self):
+        isolated = compare_range.LayerReport()
+        chained = compare_range.LayerReport()
+        chained.router["mismatched"] = 1
+        chained.pool("streams").nonfinite = 1
+        chained.selection["tokens"] = 1
+        reports = {"chained": {11: chained}, "isolated": {11: isolated}}
+        self.assertTrue(compare_range.isolated_health(reports))
+        isolated.router["mismatched"] = 1
+        self.assertFalse(compare_range.isolated_health(reports))
+        isolated.router["mismatched"] = 0
+        isolated.pool("streams").nonfinite = 1
+        self.assertFalse(compare_range.isolated_health(reports))
+        isolated.pools.clear()
+        isolated.selection["tokens"] = 1
+        self.assertFalse(compare_range.isolated_health(reports))
+        self.assertFalse(compare_range.isolated_health({"chained": {11: chained}}))
+
+    def test_chained_cut_keeps_its_layer_and_excludes_later_positions(self):
+        cut = {"chunk": 6, "layer": 11, "token": 3}
+        measured = compare_range.chained_position_measured
+        self.assertTrue(measured(cut, 5, 23))
+        self.assertTrue(measured(cut, 6, 10))
+        self.assertTrue(measured(cut, 6, 11))
+        self.assertFalse(measured(cut, 6, 12))
+        self.assertFalse(measured(cut, 7, 0))
+        document = compare_range.envelope_document(
+            "capture", [], {}, compare_range.Pool("rank_output"), chained_reference_cut=cut,
+        )
+        self.assertEqual(document["chained_reference_cut"], cut)
+
     def test_envelope_document_matches_the_rust_reader(self):
         report = compare_range.LayerReport()
         report.pool("streams").add([0.0, 0.25], [0.0, 0.0])

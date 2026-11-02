@@ -12,13 +12,16 @@ accepted count the next step's first position implies. Every layer runs twice:
 - chained: layer 0 fed vLLM's layer-0 input (its embedding), later layers the reference's own
   previous-layer outputs, as a native chained run.
 
-Each output is compared with vLLM's captured output over the whole replay (errors pooled across
-steps): streams, pending block (router-exception tokens excluded), pending injection, router
-weights (shared experts, exception tokens excluded) and router sets (tie/near-tie rule); QSA
-layers captured in full add the gated attention, the K/V rows written and exact selections. The
-chained last layer's output is combined and compared with vLLM's `rank_output` only when it is
-also the capture's last layer. `--envelope-output` writes the pooled p99/max per (layer, mode,
-output) plus the reference's per-position exact QSA cutoff-tie sets.
+Each output is compared with vLLM's captured output (errors pooled across steps): streams,
+pending block (router-exception tokens excluded), pending injection, router weights (shared
+experts, exception tokens excluded) and router sets (tie/near-tie rule); QSA layers captured in
+full add the gated attention, the K/V rows written and exact selections. PASS describes isolated
+health only. The first real chained router mismatch is recorded as (chunk, layer, token); chained
+measurements stop above that layer and in every later chunk, although execution continues to
+propagate state. The chained last layer's output is combined and compared with vLLM's
+`rank_output` only before that cut and when it is also the capture's last layer.
+`--envelope-output` writes the pooled p99/max per (layer, mode, output), the chained cut and the
+reference's per-position exact QSA cutoff-tie sets.
 """
 
 from __future__ import annotations
@@ -239,12 +242,13 @@ def selection_tie(
     )
 
 
-def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens: np.ndarray, where: str):
+def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens: np.ndarray, where: str) -> list[int]:
     capture = lambda name: layer_array(arrays, layer, name)  # noqa: E731
     reference_ids = output.router_indices
     capture_ids = capture("router_indices")[tokens]
     logits = capture("router_logits")[tokens]
     excluded = np.zeros(len(tokens), bool)
+    real_mismatches = []
     natural_ids = np.argsort(-output.router_logits, axis=1, kind="stable")[:, : reference_ids.shape[1]].astype(np.int32)
     for row, (ours, theirs) in enumerate(zip(reference_ids, capture_ids, strict=True)):
         report.router["tokens"] += 1
@@ -258,6 +262,7 @@ def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens:
         if cutoff is None:
             report.router["mismatched"] += 1
             report.mismatches.append({"at": where, "token": int(tokens[row])})
+            real_mismatches.append(row)
         else:
             report.router[cutoff] += 1
             excluded[row] = True
@@ -269,7 +274,7 @@ def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens:
     report.pool("router_weights").add(output.router_weights, aligned, select=shared, excluded=excluded)
     selected = capture("qsa_selected")
     if getattr(output, "selected", None) is None or selected is None:
-        return
+        return real_mismatches
     count = len(tokens)
     report.selection["tokens"] += count
     for row, token in enumerate(tokens):
@@ -289,6 +294,13 @@ def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens:
         position = int(output.positions[row])
         report.pool("kv_key").add(output.qsa_cache.key[position], capture("qsa_kv_written_key")[written])
         report.pool("kv_value").add(output.qsa_cache.value[position], capture("qsa_kv_written_value")[written])
+    return real_mismatches
+
+
+def chained_position_measured(cut: dict | None, chunk: int, layer: int) -> bool:
+    if cut is None:
+        return True
+    return chunk < cut["chunk"] or (chunk == cut["chunk"] and layer <= cut["layer"])
 
 
 def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chained", "isolated"), log=None):
@@ -296,6 +308,7 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
     chunks = schedule(steps)
     reports = {mode: {decoder.index: LayerReport() for decoder in decoders} for mode in modes}
     rank_output = Pool("rank_output")
+    chained_reference_cut = None
     chained = fresh_state(decoders, eos)
     isolated = [fresh_state([decoder], eos) for decoder in decoders]
     for number, chunk in enumerate(chunks):
@@ -315,11 +328,22 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                     teacher_force=layer_array(arrays, decoder.index, "router_indices")[tokens],
                     teacher_logits=layer_array(arrays, decoder.index, "router_logits")[tokens],
                 )
-                compare_layer(reports["chained"][decoder.index], output, arrays, decoder.index, tokens, where)
+                if chained_position_measured(chained_reference_cut, number, decoder.index):
+                    mismatches = compare_layer(
+                        reports["chained"][decoder.index], output, arrays, decoder.index, tokens, where,
+                    )
+                    if chained_reference_cut is None and mismatches:
+                        chained_reference_cut = {
+                            "chunk": number, "layer": decoder.index, "token": mismatches[0],
+                        }
                 outputs.append(output)
                 streams, pending = output.streams, (output.pending_block, output.pending_injection)
             captured = arrays.get("rank_output")
-            if captured is not None and decoders[-1].index == capture_last_layer(arrays):
+            if (
+                chained_reference_cut is None
+                and captured is not None
+                and decoders[-1].index == capture_last_layer(arrays)
+            ):
                 last = decoders[-1].layer
                 combined = np.stack([
                     last._combine(token, block, injection)
@@ -344,10 +368,24 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                 isolated[position] = commit_range_state([decoder], [output], ids, state, chunk["accepted"])
         if log:
             print(f"chunk {number + 1}/{len(chunks)} {where} {time.perf_counter() - started:.1f}s", file=log, flush=True)
-    return chunks, reports, rank_output
+    return chunks, reports, rank_output, chained_reference_cut
 
 
-def envelope_document(directory, decoders, reports, rank_output, status="PASS") -> dict:
+def isolated_health(reports: dict) -> bool:
+    layers = reports.get("isolated")
+    if not layers:
+        return False
+    real = sum(report.router["mismatched"] for report in layers.values())
+    nonfinite = sum(pool.nonfinite for report in layers.values() for pool in report.pools.values())
+    selections = [report.selection for report in layers.values()]
+    return real == 0 and nonfinite == 0 and all(
+        selection["matched"] + selection["tie"] == selection["tokens"] for selection in selections
+    )
+
+
+def envelope_document(
+    directory, decoders, reports, rank_output, status="PASS", chained_reference_cut=None,
+) -> dict:
     envelope = {}
     selection_ties = {}
     for mode, layers in reports.items():
@@ -363,6 +401,7 @@ def envelope_document(directory, decoders, reports, rank_output, status="PASS") 
         "status": status,
         "capture_dir": str(directory),
         "layers": [decoder.index for decoder in decoders],
+        "chained_reference_cut": chained_reference_cut,
         "envelope": envelope,
         "qsa_selection_ties": selection_ties,
     }
@@ -389,16 +428,13 @@ def main(argv=None) -> int:
         with (args.checkpoint / "config.json").open() as f:
             eos = int(json.load(f)["text_config"]["eos_token_id"])
         decoders = [DecoderLayer.from_checkpoint(args.checkpoint, index) for index in layers]
-        chunks, reports, rank_output = replay(args.capture_dir, decoders, eos, modes, log=sys.stderr)
+        chunks, reports, rank_output, chained_reference_cut = replay(
+            args.capture_dir, decoders, eos, modes, log=sys.stderr,
+        )
     except (OSError, ValueError, KeyError) as error:
         print(f"replay comparison failed: {error}", file=sys.stderr)
         return 2
-    real = sum(report.router["mismatched"] for layers_ in reports.values() for report in layers_.values())
-    selections = [report.selection for layers_ in reports.values() for report in layers_.values()]
-    nonfinite = sum(
-        pool.nonfinite for layers_ in reports.values() for report in layers_.values() for pool in report.pools.values()
-    )
-    passed = real == 0 and nonfinite == 0 and all(s["matched"] + s["tie"] == s["tokens"] for s in selections)
+    passed = isolated_health(reports)
     report = {
         "status": "PASS" if passed else "FAIL",
         "capture_dir": str(args.capture_dir),
@@ -406,6 +442,7 @@ def main(argv=None) -> int:
             {"positions": [int(chunk["positions"][0]), int(chunk["positions"][-1])], "accepted": chunk["accepted"]}
             for chunk in chunks
         ],
+        "chained_reference_cut": chained_reference_cut,
         "layers": {mode: {str(layer): r.summary() for layer, r in layers_.items()} for mode, layers_ in reports.items()},
         "rank_output": rank_output.summary(),
     }
@@ -416,18 +453,30 @@ def main(argv=None) -> int:
             router = layer_report.router
             print(f"{mode} layer {layer:2d}: max {line} router mismatched={router['mismatched']} "
                   f"tie={router['tie']} near_tie={router['near_tie']}", file=sys.stderr)
-    teacher_forced = sum(
-        layer_report.router["teacher_forced"]
-        for layers_ in reports.values() for layer_report in layers_.values()
+    teacher_forced = {
+        mode: sum(layer_report.router["teacher_forced"] for layer_report in layers_.values())
+        for mode, layers_ in reports.items()
+    }
+    print(
+        f"teacher_forced tokens={sum(teacher_forced.values())} "
+        f"chained={teacher_forced.get('chained', 0)} isolated={teacher_forced.get('isolated', 0)}",
+        file=sys.stderr,
     )
-    print(f"teacher_forced tokens={teacher_forced}", file=sys.stderr)
-    print(json.dumps({"status": report["status"], "rank_output": report["rank_output"]}, sort_keys=True))
+    print(f"chained reference cut={json.dumps(chained_reference_cut, sort_keys=True)}", file=sys.stderr)
+    print(json.dumps({
+        "status": report["status"],
+        "chained_reference_cut": chained_reference_cut,
+        "teacher_forced": teacher_forced,
+        "rank_output": report["rank_output"],
+    }, sort_keys=True))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     if args.envelope_output:
         args.envelope_output.parent.mkdir(parents=True, exist_ok=True)
-        document = envelope_document(args.capture_dir, decoders, reports, rank_output, report["status"])
+        document = envelope_document(
+            args.capture_dir, decoders, reports, rank_output, report["status"], chained_reference_cut,
+        )
         args.envelope_output.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     return 0 if passed else 1
 

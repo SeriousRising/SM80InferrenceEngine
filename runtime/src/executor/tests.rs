@@ -3757,9 +3757,13 @@ fn replay_chained_exceptions_are_sticky_and_rank_output_skips_last_layer_ties() 
             }
         }
     };
-    let inject_drift = |arrays: &mut [(String, TestNpy)]| {
+    let inject_drift = |arrays: &mut [(String, TestNpy)], layers: &[u32]| {
+        let targets: Vec<String> = layers
+            .iter()
+            .map(|layer| format!("{}output_streams", capture::layer_prefix(*layer)))
+            .collect();
         for (name, array) in arrays {
-            if name == "layer01_output_streams" || name == "layer02_output_streams" {
+            if targets.contains(name) {
                 let tokens = array.shape[0];
                 *array = test_npy(
                     "<f4",
@@ -3792,7 +3796,7 @@ fn replay_chained_exceptions_are_sticky_and_rank_output_skips_last_layer_ties() 
         ("decode_000001", 9..14),
     ] {
         let mut arrays = light_step_arrays(&positions.collect::<Vec<_>>());
-        inject_drift(&mut arrays);
+        inject_drift(&mut arrays, &[1, 2]);
         if step == "prefill_000000" {
             inject_router(&mut arrays, 0, true);
         }
@@ -3816,8 +3820,32 @@ fn replay_chained_exceptions_are_sticky_and_rank_output_skips_last_layer_ties() 
         "isolated outputs must remain gated while chained drift is skipped"
     );
 
+    let mut exception_gated = envelope.clone();
+    exception_gated
+        .layers
+        .get_mut(&(0, replay::ReplayMode::Isolated))
+        .unwrap()
+        .insert("streams".to_owned(), wide);
+    let mut exception_layer = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_router(&mut exception_layer, 0, true);
+    inject_drift(&mut exception_layer, &[0]);
+    write_npz(&capture.0.join("prefill_000000.npz"), exception_layer);
+    assert!(
+        !run(&exception_gated),
+        "the exception layer's own chained outputs must remain gated"
+    );
+
+    let mut before_exception = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_router(&mut before_exception, 1, true);
+    inject_drift(&mut before_exception, &[0]);
+    write_npz(&capture.0.join("prefill_000000.npz"), before_exception);
+    assert!(
+        !run(&exception_gated),
+        "chained layers before the exception must remain gated"
+    );
+
     let mut mismatch = light_step_arrays(&(0..7).collect::<Vec<_>>());
-    inject_drift(&mut mismatch);
+    inject_drift(&mut mismatch, &[1, 2]);
     inject_router(&mut mismatch, 0, false);
     write_npz(&capture.0.join("prefill_000000.npz"), mismatch);
     assert!(!run(&envelope), "a non-tie router mismatch must fail");
@@ -3834,6 +3862,22 @@ fn replay_chained_exceptions_are_sticky_and_rank_output_skips_last_layer_ties() 
     assert!(
         run(&envelope),
         "a last-layer tie must skip rank_output as well as later chunks"
+    );
+
+    let mut reference_cut = envelope.clone();
+    reference_cut.chained_reference_cut = Some((0, 1, 0));
+    for (step, positions) in [
+        ("prefill_000000", 0..7),
+        ("decode_000000", 7..12),
+        ("decode_000001", 9..14),
+    ] {
+        let mut arrays = light_step_arrays(&positions.collect::<Vec<_>>());
+        inject_drift(&mut arrays, &[2]);
+        write_npz(&capture.0.join(format!("{step}.npz")), arrays);
+    }
+    assert!(
+        run(&reference_cut),
+        "the reference cut must skip downstream drift, later chunks and rank_output"
     );
 }
 

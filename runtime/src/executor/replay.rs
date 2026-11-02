@@ -63,6 +63,8 @@ pub struct ReplayEnvelope {
     pub layers: BTreeMap<(u32, ReplayMode), BTreeMap<String, Envelope>>,
     /// Reference exact cutoff-tie blocks by layer, mode and token position.
     pub selection_ties: BTreeMap<(u32, ReplayMode), BTreeMap<i64, BTreeSet<usize>>>,
+    /// First real chained reference router mismatch as (chunk, layer, token within chunk).
+    pub chained_reference_cut: Option<(usize, u32, usize)>,
     pub rank_output: Option<Envelope>,
 }
 
@@ -147,6 +149,23 @@ impl ReplayEnvelope {
                     }
                 }
             }
+        }
+        if !root["chained_reference_cut"].is_null() {
+            let cut = root["chained_reference_cut"]
+                .as_object()
+                .ok_or_else(|| invalid("chained_reference_cut must be an object"))?;
+            let integer = |name: &str| {
+                cut[name].as_u64().ok_or_else(|| {
+                    invalid("cut chunk, layer and token must be nonnegative integers")
+                })
+            };
+            result.chained_reference_cut = Some((
+                usize::try_from(integer("chunk")?)
+                    .map_err(|_| invalid("cut chunk does not fit this host"))?,
+                u32::try_from(integer("layer")?).map_err(|_| invalid("cut layer exceeds u32"))?,
+                usize::try_from(integer("token")?)
+                    .map_err(|_| invalid("cut token does not fit this host"))?,
+            ));
         }
         if !root["rank_output"].is_null() {
             result.rank_output = Some(envelope(&root["rank_output"])?);
@@ -451,7 +470,11 @@ pub(super) fn replay_with_executor(
         ExecutorError::InvalidPackage("missing layer_output tolerance".to_owned())
     })?;
     let mut last_decodes = Vec::new();
-    let mut first_exception: Option<(usize, u32, usize)> = None;
+    let mut first_native_exception: Option<(usize, u32, usize)> = None;
+    let reference_cut = replay
+        .envelope
+        .and_then(|envelope| envelope.chained_reference_cut);
+    let mut reference_announced = false;
     for (chunk_index, chunk) in chunks.iter().enumerate() {
         let capture = &captures[chunk.step];
         let ids: Vec<i64> = {
@@ -538,7 +561,7 @@ pub(super) fn replay_with_executor(
                 )?])
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let current_exception = first_exception.or_else(|| {
+        let current_native_exception = first_native_exception.or_else(|| {
             layers.iter().enumerate().find_map(|(position, layer)| {
                 native_exceptions[position][0]
                     .iter()
@@ -546,13 +569,26 @@ pub(super) fn replay_with_executor(
                     .map(|token| (chunk_index, *layer, token))
             })
         });
-        if first_exception.is_none()
-            && let Some((chunk, layer, token)) = current_exception
+        if first_native_exception.is_none()
+            && let Some((chunk, layer, token)) = current_native_exception
         {
             println!(
                 "chained: skipped (upstream tie at chunk {chunk} layer {layer} token {token})"
             );
         }
+        let active_reference = reference_cut.filter(|(chunk, _, _)| *chunk <= chunk_index);
+        if let Some((chunk, layer, token)) = active_reference
+            && !reference_announced
+        {
+            println!(
+                "chained: skipped (reference mismatch at chunk {chunk} layer {layer} token {token})"
+            );
+            reference_announced = true;
+        }
+        let current_exception = [current_native_exception, active_reference]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(chunk, layer, _)| (*chunk, *layer));
         for (index, mode) in [ReplayMode::Chained, ReplayMode::Isolated]
             .into_iter()
             .enumerate()
@@ -609,7 +645,7 @@ pub(super) fn replay_with_executor(
                 }
             }
         }
-        first_exception = current_exception;
+        first_native_exception = current_native_exception;
         timing.comparison_seconds += compared.elapsed().as_secs_f64();
         for decode in &decodes {
             executor.commit(decode.request, chunk.accepted)?;
@@ -749,6 +785,7 @@ mod tests {
             "envelope": {"5": {"chained": {"streams": {"p99": 0.001, "max": 0.01, "n": 5}},
                                "isolated": {"streams": {"p99": 0.0005, "max": 0.004}}}},
             "qsa_selection_ties": {"5": {"chained": [{"position": 2048, "blocks": [1, 3]}]}},
+            "chained_reference_cut": {"chunk": 6, "layer": 11, "token": 3},
             "rank_output": {"p99": 0.002, "max": 0.03}}"#;
         let envelope = ReplayEnvelope::parse(text).unwrap();
         assert_eq!(
@@ -763,8 +800,10 @@ mod tests {
             envelope.selection_ties[&(5, ReplayMode::Chained)][&2048],
             BTreeSet::from([1, 3])
         );
+        assert_eq!(envelope.chained_reference_cut, Some((6, 11, 3)));
         assert_eq!(envelope.rank_output.unwrap().max, 0.03);
         assert!(ReplayEnvelope::parse(&text.replace("v1", "v0")).is_err());
+        assert!(ReplayEnvelope::parse(&text.replace("\"token\": 3", "\"token\": -1")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("PASS", "FAIL")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("\"max\": 0.01", "\"max\": -1")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("isolated", "other")).is_err());
