@@ -38,7 +38,10 @@ def _layer_arrays(layer, state, tokens, output, rng):
         ).astype(np.float32),
         "router_indices": output.router_indices,
         "router_weights": output.router_weights,
-        "query_start_loc": np.array([0, token_count], dtype=np.int32),
+        # Real captures pad query_start_loc to max_num_seqs+1 entries.
+        "query_start_loc": np.concatenate(
+            [[0, token_count], np.full(15, token_count)]
+        ).astype(np.int32),
     }
 
 
@@ -394,6 +397,49 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertFalse(result["pass"])
         self.assertEqual(result["excluded_tokens"], 1)
         self.assertEqual(result["elements"], 3)
+
+
+LONG_CAPTURE = Path(
+    "/home/charrison/Projects/SM80InferrenceEngine/.local/captures/layers0-3-long-20261102"
+)
+
+
+@unittest.skipUnless(LONG_CAPTURE.is_dir(), "long-context capture missing")
+class LongCaptureChunkTests(unittest.TestCase):
+    """The real long capture lost its second prefill chunk (prefill ends at
+    position 1616, decode_000000 starts at 2418); both Python tools must
+    reject it by name instead of comparing against incomplete history."""
+
+    def trimmed(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keys = (
+            "input_positions", "query_start_loc", "has_initial_state",
+            "layer03_qsa_positions", "layer03_input_positions",
+            "layer03_qsa_main_query_start_loc",
+        )
+        for stem in ("prefill_000000", "decode_000000"):
+            with np.load(LONG_CAPTURE / f"{stem}.npz") as capture:
+                arrays = {key: capture[key] for key in keys if key in capture.files}
+            np.savez(directory / f"{stem}.npz", **arrays)
+            (directory / f"{stem}.json").write_text(
+                (LONG_CAPTURE / f"{stem}.json").read_text()
+            )
+        return directory
+
+    def test_compare_layer0_chunk_check_names_missing_chunk(self):
+        directory = self.trimmed()
+        checker = compare_layer0._PrefillChunks()
+        with self.assertRaisesRegex(ValueError, "missing prefill chunk prefill_000001"):
+            for path, sidecar in compare_layer0.ordered_step_paths(directory):
+                with np.load(path) as capture:
+                    arrays = {name: capture[name] for name in capture.files}
+                checker.check(path, sidecar, arrays)
+
+    def test_compare_qsa_load_steps_names_missing_chunk(self):
+        import compare_qsa
+
+        with self.assertRaisesRegex(ValueError, "missing prefill chunk prefill_000001"):
+            compare_qsa.load_steps(self.trimmed(), 3)
 
 
 class Bf16UlpTests(unittest.TestCase):

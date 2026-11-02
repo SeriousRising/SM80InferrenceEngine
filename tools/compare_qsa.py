@@ -23,32 +23,85 @@ DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/
 
 
 def load_steps(directory: Path, layer: int):
-    """Capture steps in execution order, each as (name, arrays-for-this-layer)."""
-    steps = []
+    """Capture steps in execution order, each as (name, arrays-for-this-layer).
+
+    Steps are loaded in execution order and chunked-prefill completeness is
+    checked as each step loads, so an incomplete capture fails by chunk name
+    at the first decode file instead of after a full comparison run."""
+    entries = []
     for path in directory.glob("*.npz"):
         sidecar = json.loads(path.with_suffix(".json").read_text())
         if sidecar.get("format") != "sm80-layer0-capture/v1":
             raise ValueError(f"unsupported capture format in {path}")
         if sidecar["layers"].get(str(layer)) != "full_attention":
             raise ValueError(f"{path.name} has no full-attention layer {layer}")
-        prefix = f"layer{layer:02d}_"
+        order = (sidecar["step"]["kind"] != "prefill", int(sidecar["step"]["index"]))
+        entries.append((order, path))
+    if not entries:
+        raise ValueError(f"no captures in {directory}")
+    prefix = f"layer{layer:02d}_"
+    checker = _PrefillChunkCheck()
+    steps = []
+    for order, path in sorted(entries, key=lambda item: item[0]):
         with np.load(path, allow_pickle=False) as capture:
             arrays = {_short(name[len(prefix) :]): capture[name] for name in capture.files if name.startswith(prefix)}
-        order = (sidecar["step"]["kind"] != "prefill", sidecar["step"]["index"])
-        steps.append((order, path.stem, arrays))
-    if not steps:
-        raise ValueError(f"no captures in {directory}")
-    ordered = sorted(steps, key=lambda item: item[0])
-    # Chunked prefill: chunk indices must run 0, 1, ... with no gap; a missing
-    # chunk would otherwise surface only as unexplained missing history rows.
-    prefills = [order[1] for order, _, _ in ordered if not order[0]]
-    for expected, index in enumerate(prefills):
-        if index != expected:
-            raise ValueError(
-                f"missing prefill chunk prefill_{expected:06d}: "
-                "prefill chunks are not contiguous"
-            )
-    return [(name, arrays) for _, name, arrays in ordered]
+        checker.check(order, path.stem, arrays)
+        steps.append((path.stem, arrays))
+    return steps
+
+
+def _step_positions(arrays):
+    positions = arrays["positions"]
+    return positions[0] if positions.ndim == 2 else positions
+
+
+class _PrefillChunkCheck:
+    """Fail fast, by chunk name, when chunked prefill is incomplete — the same
+    checks as the Rust history rebuild, instead of a minutes-long run ending in
+    history_complete=false. Chunk indices must run 0, 1, ...; chunk positions
+    must partition the prompt contiguously; the first decode step must start
+    where the last chunk ended (a missing last chunk leaves a gap there)."""
+
+    def __init__(self):
+        self.count = 0
+        self.next_position = None
+        self.saw_decode = False
+
+    def check(self, order, name, arrays):
+        is_decode, index = order
+        if self.saw_decode:
+            return
+        positions = _step_positions(arrays)
+        if not is_decode:
+            if index != self.count:
+                raise ValueError(
+                    f"missing prefill chunk prefill_{self.count:06d} before {name}: "
+                    "prefill chunks are not contiguous"
+                )
+            if len(positions):
+                if not np.array_equal(
+                    positions, np.arange(positions[0], positions[0] + len(positions))
+                ):
+                    raise ValueError(f"{name}: prefill positions are not contiguous within the chunk")
+                if self.next_position is not None and int(positions[0]) != self.next_position:
+                    raise ValueError(
+                        f"{name}: prefill positions are not contiguous with the previous "
+                        f"chunk (expected first position {self.next_position}, found {int(positions[0])})"
+                    )
+                self.next_position = int(positions[-1]) + 1
+            self.count += 1
+        else:
+            self.saw_decode = True
+            if (
+                self.next_position is not None
+                and len(positions)
+                and int(positions[0]) != self.next_position
+            ):
+                raise ValueError(
+                    f"missing prefill chunk prefill_{self.count:06d} before {name}: "
+                    f"prefill positions end at {self.next_position} but decode starts "
+                    f"at {int(positions[0])}"
+                )
 
 
 def _short(name: str) -> str:

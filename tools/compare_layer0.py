@@ -21,10 +21,9 @@ import numpy as np
 from reference_layer0 import (
     DecoderLayer,
     Layer0Reference,
-    RequestOutput,
     RequestState,
     _run_layer,
-    run_decode_step,
+    run_prefill_chunks,
 )
 
 
@@ -57,26 +56,9 @@ DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/
 
 
 def _run_request(layer, tokens, state):
-    outputs = []
-    for start in range(0, tokens.shape[0], 5):
-        output = run_decode_step(layer, [tokens[start : start + 5]], [state])[0]
-        outputs.append(output)
-        final = output.final_state()
-        state = RequestState(
-            final.conv_history,
-            final.recurrent,
-            final.position,
-            state.pending_block,
-            state.pending_injection,
-        )
-    if len(outputs) == 1:
-        return outputs[0]
-    return RequestOutput(
-        **{
-            name: np.concatenate([getattr(output, name) for output in outputs])
-            for name in vars(outputs[0])
-        }
-    )
+    # One step's tokens as a single prefill chunk: run_prefill_chunks splits it
+    # into 5-token sub-steps threading the GDN state, as the sequential walk does.
+    return run_prefill_chunks(layer, [tokens], state)[0]
 
 
 def bf16_ulp(values):
@@ -625,11 +607,28 @@ class _PrefillChunks:
         self.next_position = None
         self.saw_decode = False
 
+    @staticmethod
+    def _single_request(sidecar, arrays):
+        """One real request in this step? Real captures pad query_start_loc to
+        max_num_seqs+1 entries ([0, 1616, 1616, ...]), so count requests from
+        the sidecar batch, falling back to query_start_loc with its repeated
+        trailing padding entries stripped."""
+        batch = sidecar.get("batch") or {}
+        keys = ("num_prefills", "num_decodes", "num_spec_decodes")
+        if any(key in batch for key in keys):
+            return sum(int(batch.get(key, 0)) for key in keys) == 1
+        query = arrays.get("query_start_loc")
+        if query is None or not len(query):
+            return False
+        effective = np.asarray(query).reshape(-1)
+        while len(effective) > 1 and effective[-1] == effective[-2]:
+            effective = effective[:-1]
+        return len(effective) == 2
+
     def check(self, path, sidecar, arrays):
         kind, index = sidecar["step"]["kind"], int(sidecar["step"]["index"])
         # Position contiguity is only well-defined for the armed single request.
-        query = arrays.get("query_start_loc")
-        positions = _text_positions(arrays) if query is not None and len(query) == 2 else None
+        positions = _text_positions(arrays) if self._single_request(sidecar, arrays) else None
         if kind == "prefill":
             if self.saw_decode:
                 raise ValueError(f"{path.stem}: prefill chunk after decode steps")

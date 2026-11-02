@@ -223,8 +223,10 @@ class FakeLayer:
 
     def forward(self, streams, pending):
         c = self.capture
-        positions = T(np.arange(TOKENS, dtype=np.int64))
-        qsl = T(np.array([0, TOKENS], np.int32))
+        positions = T(np.arange(TOKENS, dtype=np.int64) + getattr(self, "position_offset", 0))
+        # Real captures pad query_start_loc to max_num_seqs+1 entries.
+        padded = np.concatenate([[0, TOKENS], np.full(15, TOKENS)]).astype(np.int32)
+        qsl = T(np.asarray(getattr(self, "qsl", None) if getattr(self, "qsl", None) is not None else padded, np.int32))
         c.capture_layer_start(self, streams, pending, None if pending is None else T(np.ones((TOKENS, HC))),
                               positions, qsl)
         if self.ple is not None:
@@ -247,9 +249,12 @@ class FakeLayer:
         return out, block
 
 
-def run_model(capture):
+def run_model(capture, position_offset=0, qsl=None):
     layers = [FakeLayer(capture, index, kind) for index, kind in enumerate(
         ["linear_attention"] * 3 + ["full_attention", "linear_attention"])]
+    for layer in layers:
+        layer.position_offset = position_offset
+        layer.qsl = qsl
     streams = T(np.zeros((TOKENS, HC * HIDDEN), np.float32))
     pending = None
     for layer in layers:
@@ -362,6 +367,52 @@ class CaptureLayersTest(unittest.TestCase):
         with contextlib.redirect_stdout(stdout):
             self.assertEqual(inspect_capture.main([str(directory)]), 0)
         self.assertIn("2 prefill chunk(s), 1 decode step(s)", stdout.getvalue())
+
+    def test_short_last_chunk_is_prefill_while_below_prompt_len(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        metadata = {
+            "model.layers.0.linear_attn": prefill_metadata(False),
+            "common": ns(num_prompt_tokens=T([2 * TOKENS])),
+        }
+        capture, stack = load_capture(directory, 1, metadata)
+        with stack:
+            run_model(capture, position_offset=0)
+            # GDN labels this <=5-token last chunk a spec decode; its first
+            # position (2) is below the recorded prompt length (4): prefill.
+            metadata["model.layers.0.linear_attn"] = gdn_metadata()
+            run_model(capture, position_offset=TOKENS)
+            run_model(capture, position_offset=2 * TOKENS)
+        stems = sorted(path.stem for path in directory.glob("*.npz"))
+        self.assertEqual(stems, ["decode_000000", "prefill_000000", "prefill_000001"])
+        sidecar = json.loads((directory / "decode_000000.json").read_text())
+        self.assertEqual(sidecar["prompt_len"], 2 * TOKENS)
+        chunk = json.loads((directory / "prefill_000001.json").read_text())["prefill_chunk"]
+        self.assertEqual((chunk["first_position"], chunk["last_position"]), (TOKENS, 2 * TOKENS - 1))
+
+    def test_short_extend_fallback_without_prompt_len_metadata(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        short_extend = prefill_metadata(True)
+        short_extend.num_prefills, short_extend.num_prefill_tokens = 0, 0
+        short_extend.num_decodes, short_extend.num_decode_tokens = 1, TOKENS
+        metadata = {"model.layers.0.linear_attn": prefill_metadata(False)}
+        capture, stack = load_capture(directory, 1, metadata)
+        with stack:
+            run_model(capture, position_offset=0)
+            metadata["model.layers.0.linear_attn"] = short_extend
+            run_model(capture, position_offset=TOKENS)
+            metadata["model.layers.0.linear_attn"] = gdn_metadata()
+            run_model(capture, position_offset=2 * TOKENS)
+        stems = sorted(path.stem for path in directory.glob("*.npz"))
+        self.assertEqual(stems, ["decode_000000", "prefill_000000", "prefill_000001"])
+
+    def test_multi_request_step_is_rejected(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        capture, stack = load_capture(directory, 1)
+        with stack, self.assertRaisesRegex(RuntimeError, "one armed request per step, found 2"):
+            run_model(capture, qsl=[0, 1, TOKENS])
 
     def test_inspect_reports_missing_layer(self):
         _, _, directory = self.capture(4)
