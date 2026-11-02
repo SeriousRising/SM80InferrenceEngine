@@ -195,6 +195,29 @@ pub fn draft_next_round(
     verify_multi_bf16: &[u16],
     draft_count: usize,
 ) -> Result<DraftRound, ExecutorError> {
+    draft_next_round_with_hook(
+        drafter,
+        accepted,
+        drafts,
+        verify_multi_bf16,
+        draft_count,
+        &mut |_| {},
+    )
+}
+
+/// [`draft_next_round`], additionally calling `on_draft` with the drafts
+/// known so far after each new draft token is produced. The hook runs
+/// while later draft steps are still ahead, so callers can start
+/// overlapping work for the next verify step (rank-0 host-row prefetch,
+/// Unit PP) with the remaining drafting. It cannot affect the drafts.
+pub fn draft_next_round_with_hook(
+    drafter: &mut MtpDrafter<'_>,
+    accepted: &Accepted,
+    drafts: &[i32],
+    verify_multi_bf16: &[u16],
+    draft_count: usize,
+    on_draft: &mut dyn FnMut(&[i32]),
+) -> Result<DraftRound, ExecutorError> {
     let rows = accepted.count + 1;
     if verify_multi_bf16.len() < rows * HC_WIDTH {
         return Err(ExecutorError::InvalidBatch(
@@ -206,10 +229,11 @@ pub fn draft_next_round(
         .map(|id| i64::from(*id))
         .collect();
     next_ids.push(i64::from(accepted.bonus));
-    drafter.draft_after_target(
+    drafter.draft_after_target_with_hook(
         &next_ids,
         &verify_multi_bf16[..rows * HC_WIDTH],
         draft_count,
+        on_draft,
     )
 }
 
@@ -371,6 +395,19 @@ impl<'ctx> MtpDrafter<'ctx> {
         target_multi: &[u16],
         drafts: usize,
     ) -> Result<DraftRound, ExecutorError> {
+        self.draft_after_target_with_hook(next_token_ids, target_multi, drafts, &mut |_| {})
+    }
+
+    /// [`Self::draft_after_target`], calling `on_draft` with the drafts
+    /// known so far after the absorb step and after each decode step
+    /// (see `draft_next_round_with_hook`).
+    pub fn draft_after_target_with_hook(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        drafts: usize,
+        on_draft: &mut dyn FnMut(&[i32]),
+    ) -> Result<DraftRound, ExecutorError> {
         if drafts == 0 || drafts > MAX_DRAFTS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "draft count must be in 1..={MAX_DRAFTS}"
@@ -378,12 +415,14 @@ impl<'ctx> MtpDrafter<'ctx> {
         }
         let mut steps = vec![self.absorb(next_token_ids, target_multi)?];
         let mut tokens = vec![*steps[0].argmax.last().expect("checked rows")];
+        on_draft(&tokens);
         for _ in 1..drafts {
             let previous = steps.last().expect("draft steps");
             let last_row = previous.multi_bf16[previous.multi_bf16.len() - HC_WIDTH..].to_vec();
             let previous_token = i64::from(*tokens.last().expect("drafts"));
             let step = self.step_rows(&[previous_token], &last_row)?;
             tokens.push(step.argmax[0]);
+            on_draft(&tokens);
             steps.push(step);
         }
         Ok(DraftRound {
