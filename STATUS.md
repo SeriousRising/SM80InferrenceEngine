@@ -19,6 +19,15 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Marlin NVFP4 MoE (Unit OO, merged 2026-11-02)
+
+`--moe-backend marlin` (with `--marlin-kernels build/kernels/marlin_moe`, built by `tools/build_kernels.py --set marlin_moe`) runs the routed experts with a raw-CUDA port of vLLM's Marlin MoE (a5a30471, Apache-2.0), weights repacked on the GPU at load one projection at a time. Default stays Triton. On SM80:
+- Device test (`tools/test_marlin_moe.py`): preprocessing byte-exact with vLLM's `prepare_nvfp4_moe_layer_for_marlin`; gate/up and down each within 1-2 BF16 steps of our Triton kernels at M=1..5 incl. shared experts; chained mean drift ~0.4 % of mean |output|.
+- MoE per 24-layer rank: 5 tokens 9.84 -> 4.25 ms (rank 0), 9.97 -> 4.31 ms (rank 1); 1 token 3.61 -> 4.17 ms (slower).
+- Layers 0-3 capture gates unchanged (7/8, decode_000005 the known failure; graph == eager).
+- Generation (with Unit NN): long prompt greedy 23.3 ms/token; MTP4 49.7 ms/round, 2.97 tokens/round, **58.1 tok/s** (from 44.2 before OO+NN). Text matches Triton until a 0-step tie at token 79.
+- Round phases (medians): rank 0 wall 30.9 ms = host staging 16.9 + GPU 13.9; rank 1 12.7 ms; drafter 6.2 ms (GPU 5.2); peer copy 0.17 ms. Rank-0 host staging is now the largest single cost.
+
 ## MTP round overhead (Unit NN, merged 2026-11-02)
 
 `sm80-generate` now copies the PP payload GPU0 -> GPU1 with `cuMemcpyPeerAsync` when peer access is available (`--pp-peer auto`, the default; `off` keeps the pinned-host path), skips per-layer snapshot copies generation never reads, fans commit positions out on the device (38 -> 2 host syncs per round), and reports a per-round phase breakdown with `--phase-timing`. On SM80 every run produced token ids identical to the host path and to the pre-NN outputs. Long prompt, MTP4, timing-only runs: 59.0 ms/round with peer copy vs 63.3 ms through host memory (47.0 vs 43.9 tok/s); greedy peer vs host differ by about 1 ms either way between runs. Phase medians per round: verify argmax download 4.4 ms (includes waiting for the GPU), drafter GPU 5.1 ms, commits 0.3 ms per rank.
