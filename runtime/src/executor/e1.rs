@@ -211,6 +211,7 @@ fn run_e1_with_executor_and_bench(
             entry_pending: None,
             layer_inputs: Vec::new(),
             mtp_glue: None,
+            device_inputs: false,
         });
     }
     let (output, step_timing) = executor.step_timed(&decodes)?;

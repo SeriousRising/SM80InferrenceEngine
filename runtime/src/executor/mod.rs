@@ -557,6 +557,13 @@ pub struct DecodeRequest {
     /// MTP drafter step inputs; mutually exclusive with `tokens_bf16` and
     /// `entry_pending`, valid only on an `mtp_head` executor.
     pub mtp_glue: Option<MtpGlueInput>,
+    /// Input streams are already in the executor's `scratch.inputs` rows
+    /// (device-source staging: a `cuMemcpyPeerAsync` of the PP payload,
+    /// `copy_peer_payload_into_inputs`). `tokens_bf16` must be empty and
+    /// `token_ids` give the token count; staging skips the inputs upload
+    /// and every other staged byte is identical to the host path. All
+    /// requests in a batch must agree.
+    pub device_inputs: bool,
 }
 
 /// Device-glue inputs for one MTP drafter step (docs/mtp.md): host-normed
@@ -806,6 +813,21 @@ pub struct GenerationRequestOutput {
 #[derive(Clone, Debug)]
 pub struct GenerationStepOutput {
     pub requests: Vec<GenerationRequestOutput>,
+}
+
+/// CUDA events bracketing one peer payload copy, recorded only when the
+/// caller asked for phase timing. Reading them after the destination
+/// rank's step (which already synchronizes its end event) costs no extra
+/// synchronization.
+pub struct PeerCopyEvents<'ctx> {
+    start: Event<'ctx>,
+    end: Event<'ctx>,
+}
+
+impl PeerCopyEvents<'_> {
+    pub fn gpu_seconds(&self) -> Result<f64, ExecutorError> {
+        Ok(f64::from(self.start.elapsed_time(&self.end)?) / 1000.0)
+    }
 }
 
 /// Bit-for-bit comparison of two step outputs (floats by bit pattern). Returns the
@@ -1085,6 +1107,8 @@ struct GraphKey {
     last_layer: u32,
     layer_inputs_used: bool,
     mtp_glue: bool,
+    /// Generation steps skip `save_snapshots`, so their launch list differs.
+    generation_step: bool,
     qsa_splits: u32,
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
@@ -1223,6 +1247,10 @@ pub struct Layer0Executor<'ctx> {
     /// The in-flight step carries MTP device-glue inputs (set per step like
     /// `record_kernel_timing`); `launch_step` runs the FC GEMMs first.
     mtp_step: Cell<bool>,
+    /// The in-flight step is a generation step (`step_generation_timed`):
+    /// it reads only the payload/head buffers, never `collect_outputs`, so
+    /// `launch_step` skips the per-layer `save_snapshots` copies.
+    generation_step: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
     timing_stamp: Cell<TimingStamp>,
 }
@@ -1896,6 +1924,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
                 mtp_step: Cell::new(false),
+                generation_step: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
             },
@@ -2405,19 +2434,41 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.step_generation_inner(batch, true)
+    }
+
+    /// Like [`Self::step_generation_timed`] but leaves the PP payload on
+    /// device (in `scratch.streams_a`) instead of downloading it: the peer
+    /// payload path copies it straight into the next rank's inputs
+    /// (`copy_peer_payload_into_inputs`). Outputs carry empty payloads.
+    pub fn step_generation_timed_keep_payload(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.step_generation_inner(batch, false)
+    }
+
+    fn step_generation_inner(
+        &mut self,
+        batch: &[DecodeRequest],
+        download_payload: bool,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
             return Err(ExecutorError::InvalidBatch(
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
         }
-        let mut timing = self.run_timed(batch)?;
+        self.generation_step.set(true);
+        let timed = self.run_timed(batch);
+        self.generation_step.set(false);
+        let mut timing = timed?;
         let started = Instant::now();
         let mut requests = Vec::with_capacity(batch.len());
         for decode in batch {
             let slot = decode.request.slot_index();
             let token_count = decode.token_count();
             let mut payload_bf16 = Vec::new();
-            if let Some(host) = &self.generation_payload {
+            if download_payload && let Some(host) = &self.generation_payload {
                 let first = self.scratch.output_compact[slot][0];
                 let len = token_count * HC_WIDTH;
                 self.stream.copy_to_host_range_len(
@@ -2428,14 +2479,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 payload_bf16.extend_from_slice(&host.as_slice()?[..len]);
             }
-            let next_token = if let Some(host) = &self.generation_argmax {
-                let compact = self.scratch.output_compact[slot][token_count - 1];
-                self.stream
-                    .copy_to_host_range_len(&self.scratch.head_argmax, compact, host, 1)?;
-                Some(host.as_slice()?[0])
-            } else {
-                None
-            };
             // MTP (docs/mtp.md): every row's argmax verifies drafts, and the
             // pre-mixer multi rows in streams_a feed the drafter.
             let mut argmax = Vec::new();
@@ -2477,6 +2520,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .map(|row| top2_margin(row))
                     .collect();
             }
+            // The per-row argmax download above already holds the last
+            // row's token; only head steps without multi rows need the
+            // extra single-element download (and its stream sync).
+            let next_token = if let Some(last) = argmax.last() {
+                Some(*last)
+            } else if let Some(host) = &self.generation_argmax {
+                let compact = self.scratch.output_compact[slot][token_count - 1];
+                self.stream
+                    .copy_to_host_range_len(&self.scratch.head_argmax, compact, host, 1)?;
+                Some(host.as_slice()?[0])
+            } else {
+                None
+            };
             requests.push(GenerationRequestOutput {
                 request: decode.request,
                 payload_bf16,
@@ -2488,6 +2544,51 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         timing.output_download_seconds = started.elapsed().as_secs_f64();
         Ok((GenerationStepOutput { requests }, timing))
+    }
+
+    /// Device-to-device PP payload staging (docs/perf-step.md): copies
+    /// `source`'s materialized payload rows for `source_request` (left in
+    /// its `scratch.streams_a` by `step_generation_timed_keep_payload`)
+    /// into this executor's `scratch.inputs` with `cuMemcpyPeerAsync` on
+    /// this stream. The destination rows start at compact row 0, so the
+    /// next step here must stage this payload's request first (the
+    /// two-rank generator always steps a single request). Stage that step
+    /// with `DecodeRequest::device_inputs`; its other uploads and the
+    /// staging fence stay on this stream after the copy, so no extra
+    /// cross-stream wait is needed once the source step has completed
+    /// (generation steps synchronize before returning). Peer access must
+    /// already be enabled between the contexts.
+    pub fn copy_peer_payload_into_inputs<'src>(
+        &self,
+        source: &Layer0Executor<'src>,
+        source_request: Request,
+        tokens: usize,
+        timed: bool,
+    ) -> Result<Option<PeerCopyEvents<'ctx>>, ExecutorError> {
+        if !source.pipeline_payload || !(1..=MAX_TOKENS).contains(&tokens) {
+            return Err(ExecutorError::InvalidBatch(
+                "peer payload staging needs a pipeline_payload source and 1..=5 tokens".to_owned(),
+            ));
+        }
+        let slot = source_request.slot_index();
+        let first = source.scratch.output_compact[slot][0];
+        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        self.stream.copy_peer_range(
+            &source.scratch.streams_a,
+            source.context,
+            first * HC_WIDTH,
+            &self.scratch.inputs,
+            0,
+            tokens * HC_WIDTH,
+        )?;
+        let events = match start {
+            Some(start) => Some(PeerCopyEvents {
+                start,
+                end: self.stream.record_event()?,
+            }),
+            None => None,
+        };
+        Ok(events)
     }
 
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
@@ -2619,6 +2720,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if !self.mtp_head
                     || glue.rows() != Some(token_count)
                     || !decode.tokens_bf16.is_empty()
+                    || decode.device_inputs
                     || decode.entry_pending.is_some()
                     || batch.iter().any(|other| other.mtp_glue.is_none())
                 {
@@ -2628,7 +2730,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     )));
                 }
             }
-            if decode.mtp_glue.is_none() && decode.tokens_bf16.is_empty() {
+            if decode.device_inputs && (!decode.tokens_bf16.is_empty() || batch.len() != 1) {
+                // The peer copy writes destination row 0 only (one request per step).
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "request {index} has invalid device inputs (needs empty streams \
+                     and a single-request batch)"
+                )));
+            }
+            if decode.mtp_glue.is_none() && decode.tokens_bf16.is_empty() && !decode.device_inputs {
                 let Some(host) = &self.embedding else {
                     return Err(ExecutorError::InvalidBatch(format!(
                         "request {index} has no streams and the range cannot embed token ids"
@@ -2735,6 +2844,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             last_layer: *self.layers.last().expect("a nonempty range"),
             layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
             mtp_glue: batch.iter().any(|decode| decode.mtp_glue.is_some()),
+            generation_step: self.generation_step.get(),
             qsa_splits,
             qsa_scores_tokens,
         })
@@ -2869,6 +2979,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                             &glue.normed_embed_bf16[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
                         );
                     self.staging.has_pending.as_mut_slice()?[compact] = 1;
+                } else if decode.device_inputs {
+                    // The stream rows already sit in scratch.inputs (peer
+                    // copy, compact order); the inputs upload below is the
+                    // one staging copy this path skips.
                 } else if decode.tokens_bf16.is_empty() {
                     let (_, table) = self
                         .embedding
@@ -2997,7 +3111,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             (&scratch.inputs, &scratch.pending_block)
         };
         let stream = &self.stream;
-        stream.copy_from_host_prefix_async(&staging.inputs, inputs_target, lengths.inputs)?;
+        if !batch.iter().any(|decode| decode.device_inputs) {
+            stream.copy_from_host_prefix_async(&staging.inputs, inputs_target, lengths.inputs)?;
+        }
         stream.copy_from_host_prefix_async(
             &staging.pending_block,
             pending_target,
@@ -3194,8 +3310,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.scratch.mlp_input,
             )?;
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
-            self.scratch
-                .save_snapshots(&self.stream, position, tokens as usize)?;
+            // Generation steps never read the per-layer step outputs
+            // (payload/head come straight from scratch), so the five
+            // snapshot copies per layer are pure overhead there. Full
+            // steps (E1/capture/replay, `collect_outputs`) keep them.
+            if !self.generation_step.get() {
+                self.scratch
+                    .save_snapshots(&self.stream, position, tokens as usize)?;
+            }
         }
         if self.pipeline_payload && !isolated {
             self.set_timing_section(perf::TimingSection::Hc);
@@ -4652,11 +4774,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             *target = slot.position;
         }
-        // One pinned source cannot feed two copies in flight; positions are a few bytes.
-        for pool in self.states.iter().filter_map(LayerPools::gdn) {
+        // One pinned source cannot feed two copies in flight, so upload the
+        // positions once and fan them out device-to-device on the same
+        // stream; the final synchronize below is the only fence (it also
+        // releases the pinned source). This replaces one event sync per
+        // GDN pool (18 per rank) with ordered copies of identical bytes.
+        let mut pools = self.states.iter().filter_map(LayerPools::gdn);
+        if let Some(first) = pools.next() {
             self.stream
-                .copy_from_host_async(&self.staging.position, &pool.position)?;
-            self.stream.record_event()?.synchronize()?;
+                .copy_from_host_async(&self.staging.position, &first.position)?;
+            for pool in pools {
+                self.stream.copy_device_range(
+                    &first.position,
+                    0,
+                    &pool.position,
+                    0,
+                    MAX_REQUESTS,
+                )?;
+            }
         }
         self.stream.synchronize()?;
         Ok(())
