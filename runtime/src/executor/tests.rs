@@ -2448,8 +2448,8 @@ fn stage_breakdown_accounts_for_staging_and_prefetch_is_state_free() {
         }
         mock::clear_calls();
         let timing = executor.bench_step(&[decode(request, 3)]).unwrap();
-        let rows = executor.ple.as_ref().unwrap().staged.as_slice().unwrap()[..3 * PLE_EMBED]
-            .to_vec();
+        let rows =
+            executor.ple.as_ref().unwrap().staged.as_slice().unwrap()[..3 * PLE_EMBED].to_vec();
         (timing, rows, mock::calls())
     };
 
@@ -5132,7 +5132,11 @@ fn drafter_hook_reports_each_draft_prefix_as_it_is_produced() {
     assert_eq!(seen.len(), 3);
     for (index, prefix) in seen.iter().enumerate() {
         assert_eq!(prefix.len(), index + 1);
-        assert_eq!(*prefix, round.drafts[..index + 1], "prefixes of the final drafts");
+        assert_eq!(
+            *prefix,
+            round.drafts[..index + 1],
+            "prefixes of the final drafts"
+        );
     }
     drafter.release().unwrap();
 }

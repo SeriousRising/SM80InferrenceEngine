@@ -2073,11 +2073,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .ids(token_ids, &self.slots[index].ngram_context);
             ple.host.prefetch(&ids);
         }
-        if let Some((_, table)) = self
-            .embedding
-            .as_ref()
-            .and_then(|host| host.get(EMBEDDING))
-        {
+        if let Some((_, table)) = self.embedding.as_ref().and_then(|host| host.get(EMBEDDING)) {
             for &id in token_ids {
                 prefetch_embedding_row(table, id);
             }
@@ -3045,11 +3041,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple.host.prefetch(&ple_ids);
             stage.ple_prefetch_seconds = prefetch_started.elapsed().as_secs_f64();
         }
-        if let Some((_, table)) = self
-            .embedding
-            .as_ref()
-            .and_then(|host| host.get(EMBEDDING))
-        {
+        if let Some((_, table)) = self.embedding.as_ref().and_then(|host| host.get(EMBEDDING)) {
             let prefetch_started = Instant::now();
             for decode in batch {
                 if decode.mtp_glue.is_some()
@@ -3192,9 +3184,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // staging; gather/dequant/upload keep their own timings.
             let gather_started = Instant::now();
             let fp8 = &mut ple.fp8[..compact * PLE_EMBED];
-            ple.host
-                .gather(&ple_ids, fp8)
-                .map_err(ExecutorError::Ple)?;
+            ple.host.gather(&ple_ids, fp8).map_err(ExecutorError::Ple)?;
             let dequant_started = Instant::now();
             ple.host
                 .dequantize(fp8, &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED]);

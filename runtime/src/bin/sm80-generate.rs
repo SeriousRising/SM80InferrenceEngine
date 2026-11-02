@@ -836,8 +836,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     &step.multi_bf16,
                     arguments.mtp,
                     &mut |drafts_so_far| {
-                        generator
-                            .prefetch_rank0_verify(i64::from(accepted.bonus), drafts_so_far)
+                        generator.prefetch_rank0_verify(i64::from(accepted.bonus), drafts_so_far)
                     },
                 )?;
                 glue_seconds += round.glue_seconds();
