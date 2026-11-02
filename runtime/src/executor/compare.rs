@@ -646,6 +646,7 @@ pub struct OutputComparisons {
     pub router_mismatches: usize,
     pub router_tie_exceptions: usize,
     pub router_near_tie_exceptions: usize,
+    pub router_rounding_swap_exceptions: usize,
     pub position_mismatches: usize,
     /// QSA layers: tokens whose packed top-k selection differs (must be exact).
     pub selection_mismatches: usize,
@@ -747,10 +748,12 @@ impl OutputComparisons {
             stats.print(self.layer, name);
         }
         println!(
-            "router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} {}",
+            "layer={} router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={} {}",
+            self.layer,
             self.router_mismatches,
             self.router_tie_exceptions,
             self.router_near_tie_exceptions,
+            self.router_rounding_swap_exceptions,
             verdict(self.router_mismatches == 0),
         );
         println!(
@@ -771,54 +774,139 @@ impl OutputComparisons {
     }
 }
 
-/// A set mismatch is allowed only at an exact/near tie and when every differing expert's expected
-/// logit is within one BF16 ulp of the 10th logit. Returns, per token, whether it is such an allowed
-/// exception; its MoE-derived outputs (pending block, router weights) are excluded from the gates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouterException {
+    Tie,
+    NearTie,
+    RoundingSwap,
+}
+
+/// Absolute distance in BF16 representable values after round-to-nearest-even. Signed zeroes
+/// coincide and nonfinite inputs have no step distance.
+pub fn bf16_steps_between(left: f32, right: f32) -> Option<u32> {
+    if !left.is_finite() || !right.is_finite() {
+        return None;
+    }
+    let ordered = |value: f32| {
+        let bits = super::e1::f32_to_bf16(value);
+        let magnitude = u32::from(bits & 0x7fff);
+        if bits & 0x8000 == 0 {
+            0x8000 + magnitude
+        } else {
+            0x8000 - magnitude
+        }
+    };
+    Some(ordered(left).abs_diff(ordered(right)))
+}
+
+/// Classify one expert-set difference against the captured row. `actual_logits` is the native row
+/// for native gates and the reference row for reference gates. It is required only for the two-step
+/// rounding class; the original exact/one-step classes need captured evidence alone.
+pub fn router_set_exception(
+    actual: &[i32],
+    expected: &[i32],
+    actual_logits: Option<&[f32]>,
+    expected_logits: &[f32],
+    top_k: usize,
+) -> Option<RouterException> {
+    if actual.len() != top_k
+        || expected.len() != top_k
+        || top_k == 0
+        || top_k >= expected_logits.len()
+    {
+        return None;
+    }
+    let differing: Vec<i32> = actual
+        .iter()
+        .filter(|expert| !expected.contains(expert))
+        .chain(expected.iter().filter(|expert| !actual.contains(expert)))
+        .copied()
+        .collect();
+    if differing.is_empty()
+        || differing
+            .iter()
+            .any(|&expert| expert < 0 || expert as usize >= expected_logits.len())
+    {
+        return None;
+    }
+    let mut ordered = expected_logits.to_vec();
+    ordered.sort_by(f32::total_cmp);
+    let tenth = ordered[ordered.len() - top_k];
+    let eleventh = ordered[ordered.len() - top_k - 1];
+    let ulp = bf16_ulp(tenth);
+    if f64::from(tenth - eleventh) <= ulp
+        && differing
+            .iter()
+            .all(|&expert| f64::from((expected_logits[expert as usize] - tenth).abs()) <= ulp)
+    {
+        return Some(if tenth == eleventh {
+            RouterException::Tie
+        } else {
+            RouterException::NearTie
+        });
+    }
+    let actual_logits = actual_logits.filter(|row| row.len() == expected_logits.len())?;
+    let cutoff_rounding = bf16_steps_between(tenth, eleventh)? <= 2;
+    let row_rounding = actual_logits
+        .iter()
+        .zip(expected_logits)
+        .all(|(&actual, &expected)| matches!(bf16_steps_between(actual, expected), Some(0 | 1)));
+    let differing_near_cutoff = differing.iter().all(|&expert| {
+        matches!(
+            bf16_steps_between(expected_logits[expert as usize], tenth),
+            Some(0..=2)
+        )
+    });
+    if !cutoff_rounding || !row_rounding || !differing_near_cutoff {
+        return None;
+    }
+    Some(RouterException::RoundingSwap)
+}
+
+/// Returns, per token, whether an expert-set difference is an allowed exception. Its MoE-derived
+/// outputs (pending block, router weights) are excluded from the gates.
 pub fn compare_router_sets(
     actual: &[i32],
     reference: &[i32],
+    actual_logits: Option<&[f32]>,
     reference_logits: Option<&[f32]>,
     top_k: usize,
     comparisons: &mut OutputComparisons,
 ) -> Vec<bool> {
+    if top_k == 0 {
+        comparisons.router_mismatches += 1;
+        return Vec::new();
+    }
     let mut exceptions = vec![false; actual.len() / top_k];
-    if actual.len() != reference.len() {
+    if actual.len() != reference.len() || top_k >= 512 {
         comparisons.router_mismatches += 1;
         return exceptions;
     }
     for token in 0..actual.len() / top_k {
-        let actual = &actual[token * top_k..(token + 1) * top_k];
-        let reference = &reference[token * top_k..(token + 1) * top_k];
-        let matches = actual.iter().all(|expert| reference.contains(expert))
-            && reference.iter().all(|expert| actual.contains(expert));
-        if matches {
-            continue;
-        }
-        let cutoff = reference_logits.and_then(|logits| {
-            let row = &logits[token * 512..(token + 1) * 512];
-            let mut ordered = row.to_vec();
-            ordered.sort_by(f32::total_cmp);
-            let tenth = ordered[512 - top_k];
-            let eleventh = ordered[512 - top_k - 1];
-            let ulp = bf16_ulp(tenth);
-            let differing = actual
-                .iter()
-                .filter(|expert| !reference.contains(expert))
-                .chain(reference.iter().filter(|expert| !actual.contains(expert)));
-            if f64::from(tenth - eleventh) > ulp
-                || differing.into_iter().any(|&expert| {
-                    expert < 0
-                        || expert as usize >= row.len()
-                        || f64::from((row[expert as usize] - tenth).abs()) > ulp
-                })
-            {
-                return None;
+        let actual_ids = &actual[token * top_k..(token + 1) * top_k];
+        let reference_ids = &reference[token * top_k..(token + 1) * top_k];
+        let actual_row =
+            actual_logits.and_then(|logits| logits.get(token * 512..(token + 1) * 512));
+        let exception = reference_logits
+            .and_then(|logits| logits.get(token * 512..(token + 1) * 512))
+            .and_then(|reference_row| {
+                router_set_exception(actual_ids, reference_ids, actual_row, reference_row, top_k)
+            });
+        match exception {
+            Some(RouterException::Tie) => comparisons.router_tie_exceptions += 1,
+            Some(RouterException::NearTie) => comparisons.router_near_tie_exceptions += 1,
+            Some(RouterException::RoundingSwap) => {
+                comparisons.router_rounding_swap_exceptions += 1;
             }
-            Some((tenth, eleventh))
-        });
-        match cutoff {
-            Some((tenth, eleventh)) if tenth == eleventh => comparisons.router_tie_exceptions += 1,
-            Some(_) => comparisons.router_near_tie_exceptions += 1,
+            None if actual_ids
+                .iter()
+                .all(|expert| reference_ids.contains(expert))
+                && reference_ids
+                    .iter()
+                    .all(|expert| actual_ids.contains(expert)) =>
+            {
+                continue;
+            }
             None => {
                 comparisons.router_mismatches += 1;
                 continue;
@@ -850,7 +938,7 @@ pub fn shared_router_weights(
 /// Per (layer position, request): the first upstream exception as `(layer, token)`.
 pub type UpstreamExceptions = Vec<Vec<Option<(u32, usize)>>>;
 
-/// First native router tie/near-tie exception upstream of each (layer position, request):
+/// First native router tie/near-tie/rounding-swap exception upstream of each (layer position, request):
 /// `exceptions[position][request]` is that layer's per-token exception flags. Result entry
 /// `(layer, token)` means the chained comparison at that position for that request is a
 /// drift report only; the exception's own layer is still gated. Layer 0 is never skipped.
@@ -966,13 +1054,27 @@ mod tests {
         let mut reference = actual.clone();
         reference[0] = 10;
         let mut logits = vec![2.0; 512];
-        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
+        compare_router_sets(
+            &actual,
+            &reference,
+            None,
+            Some(&logits),
+            10,
+            &mut comparisons,
+        );
         assert_eq!(comparisons.router_mismatches, 0);
         assert_eq!(comparisons.router_tie_exceptions, 1);
         for (expert, logit) in logits.iter_mut().take(11).enumerate() {
             *logit = expert as f32;
         }
-        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
+        compare_router_sets(
+            &actual,
+            &reference,
+            None,
+            Some(&logits),
+            10,
+            &mut comparisons,
+        );
         assert_eq!(comparisons.router_mismatches, 1);
     }
 
@@ -1049,23 +1151,45 @@ mod tests {
             *logit = 3.0 + expert as f32;
         }
         logits[10] = 3.0 - 0.015625;
-        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
+        compare_router_sets(
+            &actual,
+            &reference,
+            None,
+            Some(&logits),
+            10,
+            &mut comparisons,
+        );
         assert_eq!(comparisons.router_near_tie_exceptions, 1);
         assert_eq!(comparisons.router_tie_exceptions, 0);
         assert_eq!(comparisons.router_mismatches, 0);
 
         logits[10] = 3.0 - 0.03125;
-        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
+        compare_router_sets(
+            &actual,
+            &reference,
+            None,
+            Some(&logits),
+            10,
+            &mut comparisons,
+        );
         assert_eq!(comparisons.router_mismatches, 1);
         logits[10] = 3.0 - 0.015625;
         logits[0] = 4.5;
-        compare_router_sets(&actual, &reference, Some(&logits), 10, &mut comparisons);
+        compare_router_sets(
+            &actual,
+            &reference,
+            None,
+            Some(&logits),
+            10,
+            &mut comparisons,
+        );
         assert_eq!(comparisons.router_mismatches, 2);
-        compare_router_sets(&actual, &reference, None, 10, &mut comparisons);
+        compare_router_sets(&actual, &reference, None, None, 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 3);
         let excluded = compare_router_sets(
             &actual,
             &reference[..9],
+            None,
             Some(&logits),
             10,
             &mut comparisons,
@@ -1077,6 +1201,74 @@ mod tests {
             shared_router_weights(&[2, 1], &[0.2, 0.1], &[1, 2], &[10.0, 20.0]);
         assert_eq!(weights, [0.2, 0.1]);
         assert_eq!(expected, [20.0, 10.0]);
+    }
+
+    #[test]
+    fn rounding_swap_accepts_layer36_and_rejects_each_wider_difference() {
+        let expected: Vec<i32> = (0..10).collect();
+        let mut actual = expected.clone();
+        actual[0] = 10;
+        let mut captured = vec![-20.0; 512];
+        captured[..10].fill(-5.0);
+        captured[10] = -5.0625;
+        let mut native = captured.clone();
+        native[0] = -5.03125;
+        native[10] = -5.03125;
+
+        assert_eq!(
+            router_set_exception(&actual, &expected, Some(&native), &captured, 10),
+            Some(RouterException::RoundingSwap)
+        );
+        let mut comparisons = OutputComparisons::default();
+        let excluded = compare_router_sets(
+            &actual,
+            &expected,
+            Some(&native),
+            Some(&captured),
+            10,
+            &mut comparisons,
+        );
+        assert_eq!(excluded, [true]);
+        assert_eq!(comparisons.router_rounding_swap_exceptions, 1);
+        assert_eq!(comparisons.router_near_tie_exceptions, 0);
+        assert_eq!(comparisons.router_mismatches, 0);
+
+        let mut three_step = captured.clone();
+        three_step[10] = -5.09375;
+        let mut three_step_native = native.clone();
+        three_step_native[10] = -5.0625;
+        assert_eq!(
+            router_set_exception(
+                &actual,
+                &expected,
+                Some(&three_step_native),
+                &three_step,
+                10
+            ),
+            None
+        );
+
+        let mut two_step_native = native.clone();
+        two_step_native[10] = -5.125;
+        assert_eq!(
+            router_set_exception(&actual, &expected, Some(&two_step_native), &captured, 10),
+            None
+        );
+
+        let mut row_outlier = native.clone();
+        row_outlier[400] = 0.0;
+        assert_eq!(
+            router_set_exception(&actual, &expected, Some(&row_outlier), &captured, 10),
+            None
+        );
+
+        let far_actual: Vec<i32> = (1..10).chain([11]).collect();
+        let mut far_below = captured.clone();
+        far_below[11] = -6.0;
+        assert_eq!(
+            router_set_exception(&far_actual, &expected, Some(&far_below), &far_below, 10),
+            None
+        );
     }
 
     #[test]

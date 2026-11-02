@@ -4114,11 +4114,20 @@ fn native_exceptions_include_reference_allowed_qsa_selection_ties() {
     };
     let ties = std::collections::BTreeMap::from([(15, std::collections::BTreeSet::from([1, 2]))]);
     assert_eq!(
-        capture::native_exceptions(&capture, "", &request, &native, Some(&ties)).unwrap(),
+        capture::native_exceptions(
+            &capture,
+            "",
+            &request,
+            &native,
+            &native.router_logits,
+            Some(&ties)
+        )
+        .unwrap(),
         vec![true]
     );
     assert_eq!(
-        capture::native_exceptions(&capture, "", &request, &native, None).unwrap(),
+        capture::native_exceptions(&capture, "", &request, &native, &native.router_logits, None)
+            .unwrap(),
         vec![false]
     );
 }

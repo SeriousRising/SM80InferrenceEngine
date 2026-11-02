@@ -249,22 +249,55 @@ def router_cutoff(logits, top_k):
     return None
 
 
-def router_set_cutoff(actual, expected, logits, top_k):
-    """Return the cutoff kind only when every differing expert is within one ulp of it."""
+def bf16_steps_between(left, right):
+    """Distance in BF16 representable values, or None for a nonfinite endpoint."""
+    left = bf16_round(np.asarray(left, dtype=np.float32)).item()
+    right = bf16_round(np.asarray(right, dtype=np.float32)).item()
+    if not np.isfinite(left) or not np.isfinite(right):
+        return None
+
+    def ordered(value):
+        bits = int(np.asarray(value, dtype=np.float32).view(np.uint32)) >> 16
+        magnitude = bits & 0x7FFF
+        return 0x8000 + magnitude if bits & 0x8000 == 0 else 0x8000 - magnitude
+
+    return abs(ordered(left) - ordered(right))
+
+
+def router_set_cutoff(actual, expected, logits, top_k, actual_logits=None):
+    """Classify a set difference; actual_logits is the native/reference side's own full row."""
     actual = np.asarray(actual, dtype=np.int32)
     expected = np.asarray(expected, dtype=np.int32)
-    if actual.shape != expected.shape or actual.size != top_k:
+    logits = np.asarray(logits, dtype=np.float32)
+    if actual.shape != expected.shape or actual.size != top_k or not 0 < top_k < len(logits):
         return None
     differing = set(actual.tolist()) ^ set(expected.tolist())
-    if not differing:
+    if not differing or any(not 0 <= expert < len(logits) for expert in differing):
         return None
+    ordered = np.sort(logits)
+    kth, next_ = ordered[-top_k], ordered[-top_k - 1]
     cutoff = router_cutoff(logits, top_k)
-    if cutoff is None:
+    if cutoff is not None and all(
+        abs(float(logits[expert]) - float(kth)) <= bf16_ulp(kth) for expert in differing
+    ):
+        return cutoff
+    if actual_logits is None:
         return None
-    kth = np.sort(np.asarray(logits, dtype=np.float32))[-top_k]
-    if any(abs(float(logits[expert]) - float(kth)) > bf16_ulp(kth) for expert in differing):
+    actual_logits = np.asarray(actual_logits, dtype=np.float32)
+    if actual_logits.shape != logits.shape:
         return None
-    return cutoff
+    gap_steps = bf16_steps_between(kth, next_)
+    cutoff_rounding = gap_steps is not None and gap_steps <= 2
+    row_rounding = all(
+        bf16_steps_between(own, captured) in (0, 1)
+        for own, captured in zip(actual_logits, logits, strict=True)
+    )
+    differing_near_cutoff = all(
+        bf16_steps_between(logits[expert], kth) in (0, 1, 2) for expert in differing
+    )
+    if not cutoff_rounding or not row_rounding or not differing_near_cutoff:
+        return None
+    return "rounding_swap"
 
 
 def _fp8_e4m3_table() -> np.ndarray:
@@ -685,7 +718,7 @@ class Layer0Reference:
         if teacher_forced is not None:
             captured = np.asarray(teacher_forced, dtype=np.int32)
             expected = logits if expected_logits is None else np.asarray(expected_logits, dtype=np.float32)
-            if router_set_cutoff(indices, captured, expected, c.top_k) is not None:
+            if router_set_cutoff(indices, captured, expected, c.top_k, logits) is not None:
                 indices = captured
         weights = probabilities[indices].copy()
         weights /= np.sum(weights, dtype=np.float32)

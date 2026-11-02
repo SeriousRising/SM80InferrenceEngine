@@ -464,9 +464,13 @@ fn compare_request(
     } else {
         None
     };
+    let expected_ids = router_ids.i32()?;
+    let native_logits =
+        executor.router_logits_for_mismatches(comparison.layer, actual, &expected_ids, 10)?;
     let excluded = compare_router_sets(
         &actual.router_indices,
-        &router_ids.i32()?,
+        &expected_ids,
+        Some(&native_logits),
         router_logits.as_deref(),
         10,
         comparison,

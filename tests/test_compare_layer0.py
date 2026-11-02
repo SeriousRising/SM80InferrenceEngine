@@ -363,6 +363,49 @@ class CompareLayer0Tests(unittest.TestCase):
             compare_layer0.router_set_cutoff(actual[:1], expected[:1], logits, top_k)
         )
 
+    def test_rounding_swap_layer36_boundaries(self):
+        expected = np.arange(10, dtype=np.int32)
+        actual = expected.copy()
+        actual[0] = 10
+        captured = np.full(512, -20.0, dtype=np.float32)
+        captured[:10] = -5.0
+        captured[10] = -5.0625
+        native = captured.copy()
+        native[0] = native[10] = -5.03125
+        self.assertEqual(
+            compare_layer0.router_set_cutoff(actual, expected, captured, 10, native),
+            "rounding_swap",
+        )
+
+        three_step = captured.copy()
+        three_step[10] = -5.09375
+        three_step_native = native.copy()
+        three_step_native[10] = -5.0625
+        self.assertIsNone(
+            compare_layer0.router_set_cutoff(
+                actual, expected, three_step, 10, three_step_native
+            )
+        )
+
+        two_step_native = native.copy()
+        two_step_native[10] = -5.125
+        self.assertIsNone(
+            compare_layer0.router_set_cutoff(actual, expected, captured, 10, two_step_native)
+        )
+
+        row_outlier = native.copy()
+        row_outlier[400] = 0.0
+        self.assertIsNone(
+            compare_layer0.router_set_cutoff(actual, expected, captured, 10, row_outlier)
+        )
+
+        far_actual = np.append(np.arange(1, 10, dtype=np.int32), 11)
+        far_below = captured.copy()
+        far_below[11] = -6.0
+        self.assertIsNone(
+            compare_layer0.router_set_cutoff(far_actual, expected, far_below, 10, far_below)
+        )
+
     def test_router_mismatch_beyond_one_ulp_fails(self):
         layer = make_tiny_layer()
         with tempfile.TemporaryDirectory() as temporary:

@@ -9,9 +9,9 @@ use crate::reference::{
 };
 
 use super::compare::{
-    ENVELOPE_SCALE, Envelope, EnvelopeMode, ErrorStats, OutputComparisons, UpstreamExceptions,
-    compare_router_sets, envelope_for_mode, selection_tie, shared_router_weights,
-    upstream_exceptions, verdict,
+    ENVELOPE_SCALE, Envelope, EnvelopeMode, ErrorStats, OutputComparisons, RouterException,
+    UpstreamExceptions, compare_router_sets, envelope_for_mode, router_set_exception,
+    selection_tie, shared_router_weights, upstream_exceptions, verdict,
 };
 use super::dump::{DumpCollector, DumpContext, RouterEntry, cutoff as router_cutoff};
 use super::e1::{
@@ -652,7 +652,7 @@ fn run_with_executor(
     commit_decodes(&mut executor, &decodes)?;
     if !single {
         // Drift report: the chained run from the same captured states. A request's
-        // layers downstream of a native router tie/near-tie exception are reported
+        // layers downstream of a native router exception are reported
         // but not gated: the different expert set, not kernel error, drives them.
         for (decode, initial) in decodes.iter().zip(&initials) {
             executor.initialize(decode.request, initial)?;
@@ -666,13 +666,20 @@ fn run_with_executor(
                     .iter()
                     .enumerate()
                     .map(|(index, request)| {
-                        native_exceptions(
-                            &capture,
-                            prefix,
-                            request,
-                            &chained.layers[position].requests[index],
-                            None,
-                        )
+                        let native = &chained.layers[position].requests[index];
+                        let captured = capture.get(&format!("{prefix}router_indices"))?.i32()?;
+                        let ids: Vec<i32> = request
+                            .token_indices
+                            .iter()
+                            .flat_map(|&flat| captured[flat * 10..(flat + 1) * 10].to_vec())
+                            .collect();
+                        let logits = executor.router_logits_for_mismatches(
+                            layers[position],
+                            native,
+                            &ids,
+                            10,
+                        )?;
+                        native_exceptions(&capture, prefix, request, native, &logits, None)
                     })
                     .collect::<Result<Vec<_>, _>>()
             })
@@ -778,12 +785,13 @@ fn layer_injections(layers: &[Vec<CaptureRequest>]) -> Result<Vec<LayerInjection
         .collect()
 }
 
-/// Per-token native router tie/near-tie and reference-allowed QSA selection-tie exceptions.
+/// Per-token native router and reference-allowed QSA selection-tie exceptions.
 pub(super) fn native_exceptions(
     capture: &NpzFile,
     layer: &str,
     request: &CaptureRequest,
     native: &NativeRequestOutput,
+    native_logits: &[f32],
     selection_ties: Option<&BTreeMap<i64, BTreeSet<usize>>>,
 ) -> Result<Vec<bool>, ExecutorError> {
     let captured_ids = capture.get(&format!("{layer}router_indices"))?.i32()?;
@@ -802,6 +810,7 @@ pub(super) fn native_exceptions(
     let mut exceptions = compare_router_sets(
         &native.router_indices[..tokens * 10],
         &request_ids,
+        Some(native_logits),
         Some(&request_logits),
         10,
         &mut OutputComparisons::default(),
@@ -1828,10 +1837,12 @@ impl CaptureComparison {
             }
         }
         println!(
-            "native router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} positions_mismatches={} {}",
+            "layer={} native router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={} positions_mismatches={} {}",
+            self.layer,
             self.native_gates.router_mismatches,
             self.native_gates.router_tie_exceptions,
             self.native_gates.router_near_tie_exceptions,
+            self.native_gates.router_rounding_swap_exceptions,
             self.native_gates.position_mismatches,
             verdict(
                 self.native_gates.router_mismatches == 0
@@ -1839,10 +1850,12 @@ impl CaptureComparison {
             ),
         );
         println!(
-            "reference router_indices mismatches={} tie_exceptions={} near_tie_exceptions={}",
+            "layer={} reference router_indices mismatches={} tie_exceptions={} near_tie_exceptions={} rounding_swap_exceptions={}",
+            self.layer,
             self.reference_gates.router_mismatches,
             self.reference_gates.router_tie_exceptions,
             self.reference_gates.router_near_tie_exceptions,
+            self.reference_gates.router_rounding_swap_exceptions,
         );
         if self.qsa {
             println!(
@@ -1928,9 +1941,12 @@ pub(super) fn compare_request(
                 .copied()
         })
         .collect();
+    let native_logits =
+        executor.router_logits_for_mismatches(comparison.layer, native, &request_ids, 10)?;
     let native_excluded = compare_router_sets(
         &native.router_indices[..tokens * 10],
         &request_ids,
+        Some(&native_logits),
         Some(&request_logits),
         10,
         &mut comparison.native_gates,
@@ -1939,6 +1955,7 @@ pub(super) fn compare_request(
         Some(reference) => compare_router_sets(
             &reference.router_indices[..tokens * 10],
             &request_ids,
+            Some(&reference.router_logits),
             Some(&request_logits),
             10,
             &mut comparison.reference_gates,
@@ -2193,17 +2210,25 @@ fn record_dump(
         }
         let captured_row = &captured_logits[flat * 512..(flat + 1) * 512];
         let captured_cutoff = router_cutoff(captured_row, 10);
-        let kind = if !sets_differ {
-            "worst_token"
-        } else if !native_excluded[token] {
-            "mismatch"
-        } else if captured_cutoff.is_some_and(|cutoff| cutoff.kth == cutoff.next) {
-            "tie"
-        } else {
-            "near_tie"
-        };
         let native_row = (native.router_logits.len() >= (token + 1) * 512)
             .then(|| native.router_logits[token * 512..(token + 1) * 512].to_vec());
+        let exception = router_set_exception(
+            native_ids,
+            token_captured_ids,
+            native_row.as_deref(),
+            captured_row,
+            10,
+        );
+        let kind = if !sets_differ {
+            "worst_token"
+        } else {
+            match exception {
+                Some(RouterException::Tie) => "tie",
+                Some(RouterException::NearTie) => "near_tie",
+                Some(RouterException::RoundingSwap) => "rounding_swap",
+                None => "mismatch",
+            }
+        };
         dump.collector.record_router(RouterEntry {
             chunk: meta.chunk,
             step: meta.step.clone(),
@@ -2254,6 +2279,7 @@ mod tests {
             let excluded = compare_router_sets(
                 &actual,
                 &reference,
+                None,
                 Some(&logits),
                 10,
                 &mut comparison.native_gates,

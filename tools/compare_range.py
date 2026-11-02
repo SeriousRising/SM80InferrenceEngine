@@ -17,7 +17,7 @@ accepted count the next step's first position implies. Every layer runs twice:
 
 Each output is compared with vLLM's captured output (errors pooled across steps): streams,
 pending block (router-exception tokens excluded), pending injection, router weights (shared
-experts, exception tokens excluded) and router sets (tie/near-tie rule); QSA layers captured in
+experts, exception tokens excluded) and router sets (tie/near-tie/rounding-swap rule); QSA layers captured in
 full add the gated attention, the K/V rows written and exact selections. PASS requires isolated
 router/selection health and finite values at every measured position in either mode. The first
 real chained router or QSA-selection mismatch is recorded as (chunk, layer, token); chained
@@ -215,7 +215,7 @@ class LayerReport:
         self.pools: dict[str, Pool] = {}
         self.router = {
             "tokens": 0, "matched": 0, "natural_matched": 0, "teacher_forced": 0,
-            "tie": 0, "near_tie": 0, "mismatched": 0,
+            "tie": 0, "near_tie": 0, "rounding_swap": 0, "mismatched": 0,
         }
         self.selection = {"tokens": 0, "matched": 0, "tie": 0}
         self.head = {"rows": 0, "matched": 0, "tie": 0, "mismatched": 0}
@@ -287,7 +287,9 @@ def compare_layer(
             report.router["matched"] += 1
             report.router["teacher_forced"] += int(not natural_match)
             continue
-        cutoff = router_set_cutoff(natural_ids[row], theirs, logits[row], reference_ids.shape[1])
+        cutoff = router_set_cutoff(
+            natural_ids[row], theirs, logits[row], reference_ids.shape[1], output.router_logits[row]
+        )
         if cutoff is None:
             report.router["mismatched"] += 1
             report.mismatches.append({"at": where, "token": int(tokens[row])})
@@ -642,7 +644,8 @@ def main(argv=None) -> int:
             line = " ".join(f"{name}={values['max']:.3g}" for name, values in outputs.items())
             router = layer_report.router
             print(f"{mode} layer {layer:2d}: max {line} router mismatched={router['mismatched']} "
-                  f"tie={router['tie']} near_tie={router['near_tie']}", file=sys.stderr)
+                  f"tie={router['tie']} near_tie={router['near_tie']} "
+                  f"rounding_swap={router['rounding_swap']}", file=sys.stderr)
     teacher_forced = {
         mode: sum(layer_report.router["teacher_forced"] for layer_report in layers_.values())
         for mode, layers_ in reports.items()

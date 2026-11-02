@@ -184,6 +184,8 @@ pub struct RequestInput {
     pub streams: Vec<f32>,
 }
 
+type MoeOutput = (Vec<f32>, Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestOutput {
     pub streams: Vec<f32>,
@@ -194,6 +196,7 @@ pub struct RequestOutput {
     pub positions: Vec<i64>,
     pub router_indices: Vec<i32>,
     pub router_weights: Vec<f32>,
+    pub router_logits: Vec<f32>,
     pub router_probabilities: Vec<f32>,
     /// PLE layers only: post-token short-convolution history `[tokens, channels, window]`.
     pub ple_conv_states: Vec<f32>,
@@ -653,6 +656,7 @@ impl<'a> Layer0Reference<'a> {
             positions: Vec::with_capacity(input.tokens),
             router_indices: Vec::with_capacity(input.tokens * c.top_k),
             router_weights: Vec::with_capacity(input.tokens * c.top_k),
+            router_logits: Vec::with_capacity(input.tokens * c.num_experts),
             router_probabilities: Vec::with_capacity(input.tokens * c.num_experts),
             ple_conv_states: Vec::new(),
         };
@@ -694,7 +698,8 @@ impl<'a> Layer0Reference<'a> {
                     &logits[token * c.num_experts..(token + 1) * c.num_experts],
                 )
             });
-            let (mlp_output, indices, weights, probabilities) = self.moe(&mlp_input, forced);
+            let (mlp_output, indices, weights, logits, probabilities) =
+                self.moe(&mlp_input, forced);
             output.streams.extend_from_slice(&combined);
             output.pending_block.extend_from_slice(&mlp_output);
             output.pending_injection.extend_from_slice(&mlp_injection);
@@ -702,6 +707,7 @@ impl<'a> Layer0Reference<'a> {
             output.recurrent_states.extend_from_slice(&recurrent);
             output.router_indices.extend_from_slice(&indices);
             output.router_weights.extend_from_slice(&weights);
+            output.router_logits.extend_from_slice(&logits);
             output
                 .router_probabilities
                 .extend_from_slice(&probabilities);
@@ -852,11 +858,7 @@ impl<'a> Layer0Reference<'a> {
         )
     }
 
-    fn moe(
-        &self,
-        input: &[f32],
-        teacher_force: Option<(&[i32], &[f32])>,
-    ) -> (Vec<f32>, Vec<i32>, Vec<f32>, Vec<f32>) {
+    fn moe(&self, input: &[f32], teacher_force: Option<(&[i32], &[f32])>) -> MoeOutput {
         let c = &self.config;
         let logits: Vec<f32> = linear(input, &self.router, c.num_experts, c.hidden_size)
             .into_iter()
@@ -880,7 +882,7 @@ impl<'a> Layer0Reference<'a> {
         });
         order.truncate(c.top_k);
         if let Some(forced) = teacher_force.and_then(|(captured, expected_logits)| {
-            teacher_forced_order(&order, captured, expected_logits)
+            teacher_forced_order(&order, captured, expected_logits, &logits)
         }) {
             order = forced;
         }
@@ -941,7 +943,7 @@ impl<'a> Layer0Reference<'a> {
         for index in 0..c.hidden_size {
             shared[index] = routed[index] + shared[index] * shared_gate;
         }
-        (shared, indices, weights, probabilities)
+        (shared, indices, weights, logits, probabilities)
     }
 }
 
@@ -961,46 +963,16 @@ fn teacher_forced_order(
     natural: &[usize],
     captured: &[i32],
     expected_logits: &[f32],
+    natural_logits: &[f32],
 ) -> Option<Vec<usize>> {
-    let top_k = natural.len();
-    if captured.len() != top_k
-        || top_k == 0
-        || top_k >= expected_logits.len()
-        || captured
-            .iter()
-            .any(|&expert| expert < 0 || expert as usize >= expected_logits.len())
-        || (natural
-            .iter()
-            .all(|expert| captured.contains(&(*expert as i32)))
-            && captured
-                .iter()
-                .all(|expert| natural.contains(&(*expert as usize))))
-    {
-        return None;
-    }
-    let mut ordered = expected_logits.to_vec();
-    ordered.sort_by(f32::total_cmp);
-    let tenth = ordered[ordered.len() - top_k];
-    let eleventh = ordered[ordered.len() - top_k - 1];
-    let ulp = reference_bf16_ulp(tenth);
-    if f64::from(tenth - eleventh) > ulp {
-        return None;
-    }
-    let differs = natural
-        .iter()
-        .copied()
-        .filter(|expert| !captured.contains(&(*expert as i32)))
-        .chain(
-            captured
-                .iter()
-                .map(|&expert| expert as usize)
-                .filter(|expert| !natural.contains(expert)),
-        );
-    for expert in differs {
-        if f64::from((expected_logits[expert] - tenth).abs()) > ulp {
-            return None;
-        }
-    }
+    let natural_ids: Vec<i32> = natural.iter().map(|&expert| expert as i32).collect();
+    crate::executor::compare::router_set_exception(
+        &natural_ids,
+        captured,
+        Some(natural_logits),
+        expected_logits,
+        natural.len(),
+    )?;
     Some(captured.iter().map(|&expert| expert as usize).collect())
 }
 
