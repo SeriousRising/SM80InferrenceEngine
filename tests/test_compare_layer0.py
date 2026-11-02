@@ -218,6 +218,25 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertIn('"status": "FAIL"', output)
         self.assertIn("layer_output", output)
 
+    def test_prefill_outlier_stays_diagnostic_without_inflating_decode_envelope(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fake_capture(root, layer)
+            arrays = write_fake_non_spec_capture(root, layer)
+            arrays["output_pending_block"][0, 0] += 0.5
+            np.savez(root / "prefill_000000.npz", **arrays)
+            status, output = self.run_cli(temporary, layer)
+        report = json.loads(output)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["vllm_envelope_steps"], "decode")
+        self.assertLess(report["vllm_envelope"]["pending_block"]["max"], 0.5)
+        prefill = next(step for step in report["steps"] if step["kind"] == "prefill")
+        pending = next(
+            check for check in prefill["checks"] if check["name"].endswith(".hc_pending_block")
+        )
+        self.assertGreaterEqual(pending["max_abs"], 0.5)
+
     def test_perturbed_router_selection_fails_exact_gate(self):
         layer = make_tiny_layer()
         with tempfile.TemporaryDirectory() as temporary:

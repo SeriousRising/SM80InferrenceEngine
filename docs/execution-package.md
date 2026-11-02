@@ -12,36 +12,40 @@ Revision 2026-11-01-P99N: the p99 limit applies only to outputs with at least 1,
 
 Revision 2026-11-02-TIES: references now round router logits to BF16 before top-k, break equal scores toward the lower expert index, and teacher-force vLLM's captured expert set on an allowed tie/near-tie. This prevents a reference-only set difference from feeding later layers and recurrent/convolution state. The tie exception is narrower: set sizes must match and every differing expert's expected logit must be within one BF16 ulp of the tenth logit. Native router-exception exclusions remain; the teacher-forced reference normally has none. E1 router weights are aligned by expert ID, E1 envelopes use the same ULP-aware `over_limit` path as capture mode, missing layer-N arrays and out-of-range PLE windows are errors, and the BF16 allowance is `min(ulp(captured), ulp(native))` on both sides of a power of two. vLLM's path is `qwen3_next.py:217-227` -> `fused_topk_router.py:80-113` -> CUDA `topkGating`; its lower-index tie rule is explicit in `.local/recovered/trackb-reconstruction/csrc/libtorch_stable/moe/topk_softmax_kernels.cu:515-537`.
 
-The nine-step layers 0-3 rerun (isolated and chained) is `.local/captures/compare-range0-3-ties-20261102-final.json`. Natural BF16 routing matched 438/469 router checks (93.3902%); teacher forcing changed 31 allowed tie/near-tie sets, for final agreement 469/469 with zero mismatches and zero reference exclusions. The report's fixed-tolerance status remains `FAIL` (105 checks, versus 116 in the old report); this is the pre-existing fixed-profile diagnostic, not the native envelope verdict. Constants below are capture p99/max, old -> new; native limits remain 1.5x the new values.
+The nine-step layers 0-3 rerun (isolated and chained) is `.local/captures/compare-range0-3-ties-decode-20261102.json`. Natural BF16 routing matched 438/469 router checks (93.3902%); teacher forcing changed 31 allowed tie/near-tie sets, for final agreement 469/469 with zero mismatches and zero reference exclusions. The report's fixed-tolerance status remains `FAIL` (105 checks, versus 116 in the old report); this is the pre-existing fixed-profile diagnostic, not the native envelope verdict. Native capture mode and E1 gate decode only, so `vllm_envelope*` aggregates only `decode_000000..7`; prefill remains in the step checks and summary as diagnostics. Constants below are capture p99/max. The superseded prefill-inclusive column preserves the review baseline; native limits are 1.5x the decode-native values.
 
-| Layer | Output | Old p99 / max | New p99 / max |
-| --- | --- | --- | --- |
-| 0 | streams | 0.000224898 / 0.00160256 | unchanged |
-| 0 | pending block | 0.00116157 / 0.00737679 | 0.00122095 / 0.0342848 |
-| 0 | pending injection | 0.261453 / 0.271309 | unchanged |
-| 0 | GDN convolution | 0.0181695 / 0.0804291 | unchanged |
-| 0 | GDN recurrent | 0.000192758 / 0.0283108 | unchanged |
-| 0 | router weights | 0.00267913 / 0.00315273 | 0.00356301 / 0.00392836 |
-| 1 | streams | 0.000901523 / 0.0136279 | 0.000460410 / 0.0116173 |
-| 1 | pending block | 0.000795088 / 0.00162451 | 0.000511353 / 0.00163131 |
-| 1 | pending injection | 0.259914 / 0.268198 | 0.153237 / 0.171429 |
-| 1 | GDN convolution | 0.0458865 / 0.144807 | 0.0117221 / 0.0653477 |
-| 1 | GDN recurrent | 0.000112124 / 0.00368470 | 0.0000834627 / 0.00152842 |
-| 1 | router weights | 0.00349666 / 0.00437626 | 0.00315489 / 0.00336772 |
-| 1 | PLE short-conv history | 0.00748529 / 0.183221 | 0.00751477 / 0.182371 |
-| 2 | streams | 0.00112860 / 0.0120333 | 0.000515782 / 0.00962770 |
-| 2 | pending block | 0.00322541 / 0.0205393 | 0.00204493 / 0.0276244 |
-| 2 | pending injection | 0.221657 / 0.332881 | 0.208741 / 0.217010 |
-| 2 | GDN convolution | 0.0765232 / 0.233942 | 0.0158670 / 0.0554676 |
-| 2 | GDN recurrent | 0.000197492 / 0.00654799 | 0.0000745465 / 0.00175869 |
-| 2 | router weights | 0.00931412 / 0.0120589 | 0.00376484 / 0.00475335 |
-| 3 | streams | 0.001934855 / 0.04447865 | 0.000975185 / 0.0537510 |
-| 3 | pending block | 0.001232446 / 0.004352674 | 0.000486588 / 0.00119589 |
-| 3 | pending injection | 0.2484645 / 0.2755184 | 0.115696 / 0.150438 |
-| 3 | router weights | 0.004511257 / 0.007956862 | 0.00459127 / 0.00479105 |
-| 3 | gated attention | 0.004113573 / 0.04521045 | 0.00177707 / 0.0104031 |
-| 3 | K rows written | 0.09367798 / 0.1875 | 0.0234375 / 0.046875 |
-| 3 | V rows written | 0.03515625 / 0.1003418 | 0.00878906 / 0.02734375 |
+| Layer | Output | Pre-TIES p99 / max | Prefill-inclusive p99 / max | Decode-native p99 / max |
+| --- | --- | --- | --- | --- |
+| 0 | streams | 0.000224898 / 0.00160256 | unchanged | 0.000120388 / 0.000852950 |
+| 0 | pending block | 0.00116157 / 0.00737679 | 0.00122095 / 0.0342848 | 0.00122095 / 0.00760061 |
+| 0 | pending injection | 0.261453 / 0.271309 | unchanged | 0.231825 / 0.239147 |
+| 0 | GDN convolution | 0.0181695 / 0.0804291 | unchanged | 0.0141897 / 0.0804291 |
+| 0 | GDN recurrent | 0.000192758 / 0.0283108 | unchanged | 0.0000808835 / 0.0247653 |
+| 0 | router weights | 0.00267913 / 0.00315273 | 0.00356301 / 0.00392836 | 0.00345837 / 0.00345996 |
+| 1 | streams | 0.000901523 / 0.0136279 | 0.000460410 / 0.0116173 | 0.000232228 / 0.00278624 |
+| 1 | pending block | 0.000795088 / 0.00162451 | 0.000511353 / 0.00163131 | 0.000499735 / 0.00163131 |
+| 1 | pending injection | 0.259914 / 0.268198 | 0.153237 / 0.171429 | 0.134837 / 0.145538 |
+| 1 | GDN convolution | 0.0458865 / 0.144807 | 0.0117221 / 0.0653477 | 0.0113325 / 0.0653477 |
+| 1 | GDN recurrent | 0.000112124 / 0.00368470 | 0.0000834627 / 0.00152842 | 0.0000372423 / 0.00152842 |
+| 1 | router weights | 0.00349666 / 0.00437626 | 0.00315489 / 0.00336772 | unchanged from prefill-inclusive |
+| 1 | PLE short-conv history | 0.00748529 / 0.183221 | 0.00751477 / 0.182371 | 0.00432394 / 0.182371 |
+| 2 | streams | 0.00112860 / 0.0120333 | 0.000515782 / 0.00962770 | 0.000241906 / 0.00281148 |
+| 2 | pending block | 0.00322541 / 0.0205393 | 0.00204493 / 0.0276244 | 0.000943493 / 0.00335342 |
+| 2 | pending injection | 0.221657 / 0.332881 | 0.208741 / 0.217010 | unchanged from prefill-inclusive |
+| 2 | GDN convolution | 0.0765232 / 0.233942 | 0.0158670 / 0.0554676 | unchanged from prefill-inclusive |
+| 2 | GDN recurrent | 0.000197492 / 0.00654799 | 0.0000745465 / 0.00175869 | 0.0000579026 / 0.00150850 |
+| 2 | router weights | 0.00931412 / 0.0120589 | 0.00376484 / 0.00475335 | unchanged from prefill-inclusive |
+| 3 | streams | 0.001934855 / 0.04447865 | 0.000975185 / 0.0537510 | 0.000319882 / 0.00280134 |
+| 3 | pending block | 0.001232446 / 0.004352674 | 0.000486588 / 0.00119589 | unchanged from prefill-inclusive |
+| 3 | pending injection | 0.2484645 / 0.2755184 | 0.115696 / 0.150438 | 0.112309 / 0.117771 |
+| 3 | router weights | 0.004511257 / 0.007956862 | 0.00459127 / 0.00479105 | unchanged from prefill-inclusive |
+| 3 | gated attention | 0.004113573 / 0.04521045 | 0.00177707 / 0.0104031 | 0.00158597 / 0.00859743 |
+| 3 | K rows written | 0.09367798 / 0.1875 | 0.0234375 / 0.046875 | unchanged from prefill-inclusive |
+| 3 | V rows written | 0.03515625 / 0.1003418 | 0.00878906 / 0.02734375 | 0.00878906 / 0.015625 |
+
+The large prefill-inclusive layer-0 pending-block max came from one token: `prefill_000000`, non-spec request 0, token 0, element 268 (reference 3.37197, vLLM 3.40625). Experts 142/368 are a genuine tie at -4.875. Its MoE input has max |x| = 7.44, versus at most 2.75 for every other layer-0 token; even vLLM's own weights leave a 0.0357 residual, so this is rounding amplified by input magnitude rather than tie-driven downstream drift. That token accounts for the 0.0342848 spike. The same prefill's upstream drift accounts for layer-2 pending-block max 0.0276244 and layer-3 streams max 0.0537510; prefill also supplied layer-0 router-weight max 0.00392836 and layer-1 PLE p99 0.00751477. Native execution gates decode steps, so these prefill outliers remain visible as diagnostics but do not loosen every decode token's limits.
+
+The remaining increases over pre-TIES are decode BF16 effects. Layer-0 pending-block p99/max rose slightly to 0.00122095 / 0.00760061, layer-1 pending-block max to 0.00163131 (decode_000004), layer-3 router-weight p99 to 0.00459127, and layer-0 router weights to 0.00345837 / 0.00345996. BF16 rounding moves float32 logits straddling a BF16 boundary a full step apart, matching vLLM, and changes the selected-weight renormalization. For example, decode_000000 layer-0 router-weight max changed from 0.00315273 to 0.00333369. All other final constants are unchanged or lower than pre-TIES.
 
 Revision 2026-11-01-RANGE: one package may hold a contiguous range of GDN layers, and the PLE n-gram table stays outside it. Both grammar additions are new record forms, so older readers reject such packages instead of misreading them; single-layer packages are unchanged.
 
@@ -220,16 +224,16 @@ The `fixed-tolerance` profile remains the elementwise gate for FP32-vs-FP32 refe
 | `hc_pending` | 0.02 | 0.02 | Applies to pending block and injection. |
 | `logits` | 0.05 | 0.05 | Later reference-LM-head gate; top-1 must also match when the reference top-two gap exceeds 0.1. |
 
-The `vllm-envelope` profile is the native E1 acceptance gate. For each output, native-vs-reference p99 and max must each be at most 1.5 times the corresponding NumPy-reference-vs-vLLM statistic. Baselines below are the greatest per-request values across all nine steps in capture 2026-11-01 (prefill included), measured after BF16 routing and tie teacher forcing (revision 2026-11-02-TIES) as reported in `vllm_envelope` by `tools/compare_layer0.py`. The runtime constants are `VLLM_ENVELOPE_2026_11_02` in `runtime/src/executor/compare.rs`.
+The `vllm-envelope` profile is the native E1 acceptance gate. For each output, native-vs-reference p99 and max must each be at most 1.5 times the corresponding NumPy-reference-vs-vLLM statistic. Baselines below are the greatest per-request values across the eight decode steps in capture 2026-11-01, measured after BF16 routing and tie teacher forcing (revision 2026-11-02-TIES) as reported in `vllm_envelope` by `tools/compare_layer0.py`; prefill is diagnostic only. The runtime constants are `VLLM_ENVELOPE_2026_11_02` in `runtime/src/executor/compare.rs`.
 
-| Output | Capture p99 | Capture max | Native p99 limit | Native max limit | Before 2026-11-02-TIES (p99 / max) |
+| Output | Decode p99 | Decode max | Native p99 limit | Native max limit | Prefill-inclusive (p99 / max) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| streams | 0.00022489780560135955 | 0.00160256028175354 | 0.0003373467084020393 | 0.00240384042263031 | unchanged |
-| pending block | 0.0012209476530551913 | 0.03428483009338379 | 0.001831421479582787 | 0.051427245140075685 | 0.001161567158997059 / 0.0073767900466918945 |
-| pending injection | 0.26145263671874985 | 0.27130889892578125 | 0.3921789550781248 | 0.4069633483886719 | unchanged |
-| GDN convolution | 0.018169517517089846 | 0.0804290771484375 | 0.02725427627563477 | 0.12064361572265625 | unchanged |
-| GDN recurrent | 0.00019275846891105139 | 0.028310775756835938 | 0.0002891377033665771 | 0.042466163635253906 | unchanged |
-| router weights | 0.003563010394573212 | 0.00392836332321167 | 0.005344515591859818 | 0.005892544984817505 | 0.0026791304349899282 / 0.0031527280807495117 |
+| streams | 0.00012038839980959931 | 0.0008529499173164368 | 0.00018058259971439898 | 0.0012794248759746552 | 0.00022489780560135955 / 0.00160256028175354 |
+| pending block | 0.0012209476530551913 | 0.007600605487823486 | 0.001831421479582787 | 0.01140090823173523 | 0.0012209476530551913 / 0.03428483009338379 |
+| pending injection | 0.23182533264160152 | 0.23914718627929688 | 0.34773799896240226 | 0.3587207794189453 | 0.26145263671874985 / 0.27130889892578125 |
+| GDN convolution | 0.014189720153808594 | 0.0804290771484375 | 0.02128458023071289 | 0.12064361572265625 | 0.018169517517089846 / 0.0804290771484375 |
+| GDN recurrent | 0.00008088350296020508 | 0.0247652530670166 | 0.00012132525444030762 | 0.0371478796005249 | 0.00019275846891105139 / 0.028310775756835938 |
+| router weights | 0.003458368480205536 | 0.0034599602222442627 | 0.005187552720308304 | 0.005189940333366394 | 0.003563010394573212 / 0.00392836332321167 |
 
 Direct capture mode uses the same envelope: every native-vs-vLLM element must be within the native max limit (or the BF16 allowance below), and each output's p99 within the native p99 limit, after native router-exception tokens are excluded. The same-run teacher-forced reference-vs-vLLM statistics are still printed but do not set the limit.
 

@@ -10,49 +10,49 @@ pub struct Envelope {
     pub max: f64,
 }
 
-// `vllm_envelope` from tools/compare_layer0.py on capture 2026-11-01, revision 2026-11-02-TIES:
-// BF16 routing with captured expert sets teacher-forced at allowed ties (no reference exclusions).
+// Decode-only `vllm_envelope` from tools/compare_layer0.py on capture 2026-11-01, revision
+// 2026-11-02-TIES. Prefill stays in the report as a diagnostic but never sets native limits.
 pub const VLLM_ENVELOPE_2026_11_02: &[(&str, Envelope)] = &[
     (
         "streams",
         Envelope {
-            p99: 0.00022489780560135955,
-            max: 0.00160256028175354,
+            p99: 0.00012038839980959931,
+            max: 0.0008529499173164368,
         },
     ),
     (
         "pending_block",
         Envelope {
             p99: 0.0012209476530551913,
-            max: 0.03428483009338379,
+            max: 0.007600605487823486,
         },
     ),
     (
         "pending_injection",
         Envelope {
-            p99: 0.26145263671874985,
-            max: 0.27130889892578125,
+            p99: 0.23182533264160152,
+            max: 0.23914718627929688,
         },
     ),
     (
         "conv_history",
         Envelope {
-            p99: 0.018169517517089846,
+            p99: 0.014189720153808594,
             max: 0.0804290771484375,
         },
     ),
     (
         "recurrent",
         Envelope {
-            p99: 0.00019275846891105139,
-            max: 0.028310775756835938,
+            p99: 8.088350296020508e-05,
+            max: 0.0247652530670166,
         },
     ),
     (
         "router_weights",
         Envelope {
-            p99: 0.003563010394573212,
-            max: 0.00392836332321167,
+            p99: 0.003458368480205536,
+            max: 0.0034599602222442627,
         },
     ),
 ];
@@ -86,10 +86,9 @@ pub fn bf16_ulp(value: f32) -> f64 {
     2f64.powi(exponent - 7)
 }
 
-/// Chained reference-vs-vLLM envelopes from `--layers 0-3` on capture layers0-3-20261101,
-/// revision 2026-11-02-TIES (`.local/captures/compare-range0-3-ties-20261102-final.json`). Routing uses
-/// BF16 logits and teacher-forces captured expert sets at allowed ties, so upstream tie drift is
-/// absent. The QSA cache is rebuilt from captured rows, as before.
+/// Decode-only chained reference-vs-vLLM envelopes from `--layers 0-3` on capture
+/// layers0-3-20261101, revision 2026-11-02-TIES
+/// (`.local/captures/compare-range0-3-ties-decode-20261102.json`). Prefill remains diagnostic.
 pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
     (
         1,
@@ -97,35 +96,35 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "streams",
                 Envelope {
-                    p99: 0.0004604103788733488,
-                    max: 0.011617302894592285,
+                    p99: 0.0002322275005280972,
+                    max: 0.0027862414717674255,
                 },
             ),
             (
                 "pending_block",
                 Envelope {
-                    p99: 0.0005113528668880462,
+                    p99: 0.0004997347109019758,
                     max: 0.001631312072277069,
                 },
             ),
             (
                 "pending_injection",
                 Envelope {
-                    p99: 0.15323736190795886,
-                    max: 0.17142868041992188,
+                    p99: 0.1348374938964843,
+                    max: 0.145538330078125,
                 },
             ),
             (
                 "conv_history",
                 Envelope {
-                    p99: 0.011722122430801393,
+                    p99: 0.011332483440637618,
                     max: 0.06534767150878906,
                 },
             ),
             (
                 "recurrent",
                 Envelope {
-                    p99: 8.346268907189359e-05,
+                    p99: 3.724227601196637e-05,
                     max: 0.001528419554233551,
                 },
             ),
@@ -139,7 +138,7 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "ple_conv",
                 Envelope {
-                    p99: 0.007514773011207584,
+                    p99: 0.004323944449424744,
                     max: 0.1823711395263672,
                 },
             ),
@@ -151,15 +150,15 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "streams",
                 Envelope {
-                    p99: 0.0005157823115587239,
-                    max: 0.009627699851989746,
+                    p99: 0.00024190559983253558,
+                    max: 0.0028114765882492065,
                 },
             ),
             (
                 "pending_block",
                 Envelope {
-                    p99: 0.002044934630393961,
-                    max: 0.02762436866760254,
+                    p99: 0.0009434929117560394,
+                    max: 0.003353416919708252,
                 },
             ),
             (
@@ -179,8 +178,8 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "recurrent",
                 Envelope {
-                    p99: 7.454652804881321e-05,
-                    max: 0.0017586946487426758,
+                    p99: 5.790256895124926e-05,
+                    max: 0.0015085041522979736,
                 },
             ),
             (
@@ -198,8 +197,8 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "streams",
                 Envelope {
-                    p99: 0.0009751850925386159,
-                    max: 0.05375099182128906,
+                    p99: 0.0003198822215199472,
+                    max: 0.002801336348056793,
                 },
             ),
             (
@@ -212,8 +211,8 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "pending_injection",
                 Envelope {
-                    p99: 0.11569599151611322,
-                    max: 0.1504383087158203,
+                    p99: 0.11230875015258786,
+                    max: 0.11777114868164062,
                 },
             ),
             (
@@ -226,8 +225,8 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
             (
                 "qsa_attention",
                 Envelope {
-                    p99: 0.001777073293924335,
-                    max: 0.010403096675872803,
+                    p99: 0.0015859747678041464,
+                    max: 0.00859743356704712,
                 },
             ),
             (
@@ -241,7 +240,7 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
                 "kv_value",
                 Envelope {
                     p99: 0.0087890625,
-                    max: 0.02734375,
+                    max: 0.015625,
                 },
             ),
         ],
@@ -541,6 +540,10 @@ pub fn compare_router_sets(
     comparisons: &mut OutputComparisons,
 ) -> Vec<bool> {
     let mut exceptions = vec![false; actual.len() / top_k];
+    if actual.len() != reference.len() {
+        comparisons.router_mismatches += 1;
+        return exceptions;
+    }
     for token in 0..actual.len() / top_k {
         let actual = &actual[token * top_k..(token + 1) * top_k];
         let reference = &reference[token * top_k..(token + 1) * top_k];
@@ -729,6 +732,15 @@ mod tests {
         assert_eq!(comparisons.router_mismatches, 2);
         compare_router_sets(&actual, &reference, None, 10, &mut comparisons);
         assert_eq!(comparisons.router_mismatches, 3);
+        let excluded = compare_router_sets(
+            &actual,
+            &reference[..9],
+            Some(&logits),
+            10,
+            &mut comparisons,
+        );
+        assert_eq!(excluded, [false]);
+        assert_eq!(comparisons.router_mismatches, 4);
 
         let (weights, expected) =
             shared_router_weights(&[2, 1], &[0.2, 0.1], &[1, 2], &[10.0, 20.0]);

@@ -666,6 +666,9 @@ def compare_capture(directory, layer, decoders=None):
         )
         checks.extend(step_checks)
         ties.extend(step_ties)
+    decode_checks = [
+        check for step in steps if step["kind"] == "decode" for check in step["checks"]
+    ]
     return {
         "status": "PASS" if all(check["pass"] for check in checks) else "FAIL",
         "capture_dir": str(directory),
@@ -677,10 +680,11 @@ def compare_capture(directory, layer, decoders=None):
             "router_ties": len(ties),
             **_router_summary(checks),
         },
+        "vllm_envelope_steps": "decode",
         "vllm_envelope": capture_envelope(
-            [check for check in checks if ".layer0" not in check["name"] and ".chained." not in check["name"]]
+            [check for check in decode_checks if ".layer0" not in check["name"] and ".chained." not in check["name"]]
         ),
-        "vllm_envelope_layers": layer_envelopes(checks, decoders or []),
+        "vllm_envelope_layers": layer_envelopes(decode_checks, decoders or []),
         "rust": {
             "status": "NOT_RUN",
             "reason": "Run the runtime binary layer0-compare separately for Rust/NumPy agreement.",
