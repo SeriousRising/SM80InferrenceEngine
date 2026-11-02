@@ -317,7 +317,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         self.launch_preprocess(
             stream,
             "marlin_zero_i32",
-            LaunchConfig::one_dimensional(1, 256),
+            LaunchConfig::one_dimensional(buffer.len().div_ceil(256) as u32, 256),
             &[buffer.as_arg(), (buffer.len() as i32).into()],
         )
     }

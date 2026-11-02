@@ -149,7 +149,8 @@ def check_preprocessing(driver, functions, sms, stream, device):
         elif index % 3 == 1:
             actual = actual.view(torch.uint8)
             reference = reference.view(torch.uint8)
-        assert torch.equal(actual, reference), f"preprocessing tensor {index} differs"
+        # Shapes differ from upstream ([E,2N,K/2] vs [E,K/16,4N]); memory order is what must match.
+        assert torch.equal(actual.flatten(), reference.flatten()), f"preprocessing tensor {index} differs"
     print("PASS preprocessing: byte-exact weights/scales and exact global scales", flush=True)
 
 
@@ -204,11 +205,12 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
     dummy_blocks = torch.zeros(1, dtype=torch.int32, device=device)
     dummy_count = torch.zeros(1, dtype=torch.int32, device=device)
 
-    for tokens in range(1, 6):
+    # Last case shares experts across tokens (37 is odd, so a token's 10 ids stay distinct mod 64).
+    for tokens, modulus in [(t, E) for t in range(1, 6)] + [(5, 64)]:
         pairs = tokens * TOPK
         x = (torch.rand(tokens, K, dtype=torch.float32, device=device) * 0.5 - 0.25).to(torch.bfloat16)
         ids = ((torch.arange(pairs, dtype=torch.int64, device=device) * 37
-                + torch.arange(pairs, dtype=torch.int64, device=device) // 10 * 11) % E).to(torch.int32)
+                + torch.arange(pairs, dtype=torch.int64, device=device) // 10 * 11) % modulus).to(torch.int32)
         weights = torch.rand(pairs, dtype=torch.float32, device=device) * 0.9 + 0.05
         reference_act = torch.empty(pairs, N, dtype=torch.bfloat16, device=device)
         reference_out = torch.empty(pairs, K, dtype=torch.bfloat16, device=device)
@@ -248,10 +250,10 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
             difference = (actual.float() - expected.float()).abs()
             tolerance = 0.02 + 0.02 * expected.float().abs()
             assert bool((difference <= tolerance).all()), (
-                f"M={tokens} {label}: max={difference.max().item():.6g}, "
+                f"M={tokens}{'' if modulus == E else ' shared-experts'} {label}: max={difference.max().item():.6g}, "
                 f"p99={difference.flatten().kthvalue(max(1, int(difference.numel() * 0.99))).values.item():.6g}"
             )
-            print(f"PASS M={tokens} {label}: max_abs={difference.max().item():.6g}", flush=True)
+            print(f"PASS M={tokens}{'' if modulus == E else ' shared-experts'} {label}: max_abs={difference.max().item():.6g}", flush=True)
 
 
 def main():
