@@ -24,6 +24,7 @@ from reference_layer0 import (
     RequestOutput,
     RequestState,
     _run_layer,
+    qsa_tied_blocks,
     run_decode_step,
 )
 
@@ -547,6 +548,12 @@ def compare_qsa_request(decoder, view, group, token_indices, history, step_name,
             "tokens": count,
             "matched_tokens": matched,
             "history": coverage,
+            "reference_ties": [
+                {"position": int(actual.positions[row]), "blocks": qsa_tied_blocks(
+                    actual.selected[row], actual.qsa_scores[row],
+                ).tolist()}
+                for row in range(count)
+            ],
         },
     ]
     return checks, ties, actual

@@ -1,6 +1,6 @@
-//! Package tensors that stay in host memory: read-only mappings of caller-supplied files,
-//! hash-checked before use. The PLE n-gram table (~51 GB of FP8 rows) lives here instead of
-//! in the package file or on the GPU.
+//! Checkpoint-backed package tensors: read-only mappings of caller-supplied files, hash-checked
+//! before use. PLE and embeddings stay on the host; unchanged device weights are uploaded from
+//! the same validated mappings instead of duplicated in the package.
 
 use std::collections::HashMap;
 use std::error::Error;

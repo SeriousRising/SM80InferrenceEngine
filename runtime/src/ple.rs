@@ -121,17 +121,17 @@ impl PleHost {
     ) -> Result<Option<Self>, String> {
         let prefix = format!("layers.{layer}.ple.ple_embedding.");
         if package
-            .tensor(&format!("{prefix}layer_multipliers"))
+            .tensor_with_host(&format!("{prefix}layer_multipliers"), Some(host.as_ref()))
             .is_none()
         {
             return Ok(None);
         }
         let i64s = |name: &str| -> Result<Vec<i64>, String> {
             let name = format!("{prefix}{name}");
-            let (descriptor, bytes) = package
-                .tensor(&name)
+            let (dtype, _, _, bytes) = package
+                .tensor_with_host(&name, Some(host.as_ref()))
                 .ok_or_else(|| format!("missing tensor {name}"))?;
-            if descriptor.dtype != DType::I64 {
+            if dtype != DType::I64 {
                 return Err(format!("{name} must be i64"));
             }
             Ok(bytes
@@ -149,10 +149,10 @@ impl PleHost {
             *eos.first().ok_or("empty eos_token_id")?,
         )?;
         let scale_name = format!("{prefix}ngram_embedding.weight_scale");
-        let (descriptor, bytes) = package
-            .tensor(&scale_name)
+        let (dtype, _, _, bytes) = package
+            .tensor_with_host(&scale_name, Some(host.as_ref()))
             .ok_or_else(|| format!("missing tensor {scale_name}"))?;
-        if descriptor.dtype != DType::Bf16 || bytes.len() != 2 {
+        if dtype != DType::Bf16 || bytes.len() != 2 {
             return Err(format!("{scale_name} must be one bf16 value"));
         }
         let scale = decode_bf16(u16::from_le_bytes([bytes[0], bytes[1]]));

@@ -323,9 +323,9 @@ fn expected_byte_length(
         .ok_or_else(|| PackageError::InvalidShape(name.to_owned()))
 }
 
-/// A tensor kept outside the package in a host-resident file (the PLE n-gram table), mapped by
-/// the executor and hash-checked like package tensors. `file` is a logical name the caller
-/// resolves inside a directory it supplies.
+/// A tensor kept outside the package in a checkpoint file (PLE, embedding, or an unchanged
+/// device weight), mapped and hash-checked like package tensors. `file` is a logical name the
+/// caller resolves inside a directory it supplies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostTensorDescriptor {
     pub name: String,
@@ -893,6 +893,31 @@ impl<'a> ValidatedPackage<'a> {
                 let start = tensor.offset as usize;
                 let end = start + tensor.byte_length as usize;
                 (tensor, &self.bytes[start..end])
+            })
+    }
+
+    /// An embedded or mapped checkpoint tensor, with the same validated metadata contract.
+    pub fn tensor_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b crate::host_tensors::HostTensors>,
+    ) -> Option<(DType, &'b [NonZeroU64], Layout, &'b [u8])> {
+        if let Some((descriptor, bytes)) = self.tensor(name) {
+            return Some((
+                descriptor.dtype,
+                &descriptor.shape,
+                descriptor.layout,
+                bytes,
+            ));
+        }
+        host.and_then(|host| host.get(name))
+            .map(|(descriptor, bytes)| {
+                (
+                    descriptor.dtype,
+                    descriptor.shape.as_slice(),
+                    descriptor.layout,
+                    bytes,
+                )
             })
     }
 }

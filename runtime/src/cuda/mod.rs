@@ -497,6 +497,173 @@ pub struct Function<'ctx> {
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
 
+/// Thread interaction mode of a stream capture (`CUstreamCaptureMode`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureMode {
+    Global = 0,
+    ThreadLocal = 1,
+    Relaxed = 2,
+}
+
+/// Capture state of a stream (`CUstreamCaptureStatus`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureStatus {
+    None,
+    Active,
+    Invalidated,
+}
+
+/// Outcome of [`GraphExec::update`] (`CUgraphExecUpdateResult`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GraphUpdateResult {
+    Success,
+    Error,
+    TopologyChanged,
+    NodeTypeChanged,
+    FunctionChanged,
+    ParametersChanged,
+    NotSupported,
+    UnsupportedFunctionChange,
+    AttributesChanged,
+    Unknown(i32),
+}
+
+impl GraphUpdateResult {
+    fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Success,
+            1 => Self::Error,
+            2 => Self::TopologyChanged,
+            3 => Self::NodeTypeChanged,
+            4 => Self::FunctionChanged,
+            5 => Self::ParametersChanged,
+            6 => Self::NotSupported,
+            7 => Self::UnsupportedFunctionChange,
+            8 => Self::AttributesChanged,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// One node of a [`Graph`]; valid while its graph is alive.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphNode {
+    handle: ffi::GraphNodeHandle,
+}
+
+/// A captured graph template. Buffers referenced by captured work are not tracked by the
+/// graph: callers must keep them alive until every [`GraphExec`] made from it is destroyed
+/// and a stream fence has passed its last launch. The executor's graphs only reference
+/// buffers the executor itself owns for its whole lifetime.
+pub struct Graph<'ctx> {
+    driver: Rc<Driver>,
+    handle: Cell<ffi::GraphHandle>,
+    brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
+}
+
+impl<'ctx> Graph<'ctx> {
+    pub fn instantiate(&self) -> Result<GraphExec<'ctx>> {
+        let handle = self.driver.graph_instantiate(self.handle.get())?;
+        Ok(GraphExec {
+            driver: Rc::clone(&self.driver),
+            handle: Cell::new(handle),
+            brand: PhantomData,
+        })
+    }
+
+    pub fn node_count(&self) -> Result<usize> {
+        Ok(self.driver.graph_nodes(self.handle.get())?.len())
+    }
+
+    /// The graph's kernel nodes (node type `CU_GRAPH_NODE_TYPE_KERNEL`), in driver order.
+    pub fn kernel_nodes(&self) -> Result<Vec<GraphNode>> {
+        let mut kernel = Vec::new();
+        for handle in self.driver.graph_nodes(self.handle.get())? {
+            if self.driver.graph_node_type(handle)? == 0 {
+                kernel.push(GraphNode { handle });
+            }
+        }
+        Ok(kernel)
+    }
+
+    pub fn kernel_node_config(&self, node: GraphNode) -> Result<LaunchConfig> {
+        self.driver.graph_kernel_node_config(node.handle)
+    }
+}
+
+impl Drop for Graph<'_> {
+    fn drop(&mut self) {
+        let handle = self.handle.replace(std::ptr::null_mut());
+        if !handle.is_null() {
+            let _ = self.driver.graph_destroy(handle);
+        }
+    }
+}
+
+/// An instantiated graph, launchable with [`Stream::launch_graph`].
+pub struct GraphExec<'ctx> {
+    driver: Rc<Driver>,
+    handle: Cell<ffi::GraphExecHandle>,
+    brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
+}
+
+impl<'ctx> GraphExec<'ctx> {
+    /// Replaces one kernel node's launch in this exec; the template graph is unchanged.
+    /// The node must come from the template this exec was instantiated from.
+    pub fn set_kernel_node_launch(
+        &self,
+        node: GraphNode,
+        function: &Function<'ctx>,
+        config: LaunchConfig,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<()> {
+        config.validate()?;
+        let mut values = launch_values(args);
+        let mut pointers = values
+            .iter_mut()
+            .map(|value| value.as_mut_pointer())
+            .collect::<Vec<_>>();
+        self.driver.graph_exec_kernel_node_set_params(
+            self.handle.get(),
+            node.handle,
+            function.handle,
+            config,
+            &mut pointers,
+        )
+    }
+
+    /// Updates this exec in place from a same-topology template.
+    pub fn update(&self, graph: &Graph<'ctx>) -> Result<GraphUpdateResult> {
+        Ok(GraphUpdateResult::from_code(
+            self.driver
+                .graph_exec_update(self.handle.get(), graph.handle.get())?,
+        ))
+    }
+}
+
+impl Drop for GraphExec<'_> {
+    fn drop(&mut self) {
+        let handle = self.handle.replace(std::ptr::null_mut());
+        if !handle.is_null() {
+            let _ = self.driver.graph_exec_destroy(handle);
+        }
+    }
+}
+
+fn launch_values(args: &[KernelArg<'_, '_>]) -> Vec<LaunchValue> {
+    args.iter()
+        .map(|argument| match &argument.value {
+            KernelArgValue::Device { pointer, .. } => LaunchValue::U64(*pointer),
+            KernelArgValue::U32(value) => LaunchValue::U32(*value),
+            KernelArgValue::I32(value) => LaunchValue::I32(*value),
+            KernelArgValue::U64(value) => LaunchValue::U64(*value),
+            KernelArgValue::I64(value) => LaunchValue::I64(*value),
+            KernelArgValue::F32(value) => LaunchValue::F32(*value),
+            KernelArgValue::F64(value) => LaunchValue::F64(*value),
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 enum KernelArgValue {
     Device {
@@ -787,18 +954,7 @@ impl<'ctx> Stream<'ctx> {
         args: &[KernelArg<'ctx, '_>],
     ) -> Result<()> {
         config.validate()?;
-        let mut values = args
-            .iter()
-            .map(|argument| match &argument.value {
-                KernelArgValue::Device { pointer, .. } => LaunchValue::U64(*pointer),
-                KernelArgValue::U32(value) => LaunchValue::U32(*value),
-                KernelArgValue::I32(value) => LaunchValue::I32(*value),
-                KernelArgValue::U64(value) => LaunchValue::U64(*value),
-                KernelArgValue::I64(value) => LaunchValue::I64(*value),
-                KernelArgValue::F32(value) => LaunchValue::F32(*value),
-                KernelArgValue::F64(value) => LaunchValue::F64(*value),
-            })
-            .collect::<Vec<_>>();
+        let mut values = launch_values(args);
         let mut pointers = values
             .iter_mut()
             .map(|value| value.as_mut_pointer())
@@ -1092,6 +1248,55 @@ impl<'ctx> Stream<'ctx> {
 
     pub fn close(self) -> Result<()> {
         self.inner.close()
+    }
+
+    /// Starts capturing work enqueued on this stream into a graph. Captured work does not
+    /// execute, and neither synchronization nor allocation is legal until [`Self::end_capture`].
+    pub fn begin_capture(&self, mode: CaptureMode) -> Result<()> {
+        self.inner
+            .context
+            .driver
+            .stream_begin_capture(self.inner.handle.get(), mode as i32)
+    }
+
+    /// Ends the capture and returns its graph. Always call this after a successful
+    /// [`Self::begin_capture`], even when an enqueue in between failed, so the stream
+    /// leaves capture mode.
+    pub fn end_capture(&self) -> Result<Graph<'ctx>> {
+        let handle = self
+            .inner
+            .context
+            .driver
+            .stream_end_capture(self.inner.handle.get())?;
+        Ok(Graph {
+            driver: Rc::clone(&self.inner.context.driver),
+            handle: Cell::new(handle),
+            brand: PhantomData,
+        })
+    }
+
+    pub fn capture_status(&self) -> Result<CaptureStatus> {
+        Ok(
+            match self
+                .inner
+                .context
+                .driver
+                .stream_is_capturing(self.inner.handle.get())?
+            {
+                1 => CaptureStatus::Active,
+                2 => CaptureStatus::Invalidated,
+                _ => CaptureStatus::None,
+            },
+        )
+    }
+
+    /// Launches an instantiated graph. Referenced buffers stay the caller's
+    /// responsibility (see [`Graph`]): nothing is submitted to the stream's fences.
+    pub fn launch_graph(&self, exec: &GraphExec<'ctx>) -> Result<()> {
+        self.inner
+            .context
+            .driver
+            .graph_launch(exec.handle.get(), self.inner.handle.get())
     }
 }
 

@@ -296,13 +296,23 @@ impl<'a> Layer0Reference<'a> {
         package: &ValidatedPackage<'a>,
         layer: u32,
     ) -> Result<Self, ReferenceError> {
+        Self::from_package_layer_with_host(package, layer, None)
+    }
+
+    pub fn from_package_layer_with_host(
+        package: &ValidatedPackage<'a>,
+        layer: u32,
+        host: Option<Arc<HostTensors>>,
+    ) -> Result<Self, ReferenceError> {
+        let host = host.as_deref();
         let prefix = &format!("layers.{layer}.");
         let config = Layer0Config::from_package(package, prefix)?;
         let c = &config;
-        let attn = load_hyper_connection(package, prefix, "attn_hyper_connection", c)?;
-        let mlp = load_hyper_connection(package, prefix, "mlp_hyper_connection", c)?;
+        let attn = load_hyper_connection(package, host, prefix, "attn_hyper_connection", c)?;
+        let mlp = load_hyper_connection(package, host, prefix, "mlp_hyper_connection", c)?;
         let qkvz = dense(
             package,
+            host,
             prefix,
             "linear_attn.in_proj_qkvz.weight",
             DType::Bf16,
@@ -311,6 +321,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let ba = dense(
             package,
+            host,
             prefix,
             "linear_attn.in_proj_ba.weight",
             DType::Bf16,
@@ -319,6 +330,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let conv = dense(
             package,
+            host,
             prefix,
             "linear_attn.conv1d.weight",
             DType::Bf16,
@@ -327,6 +339,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let dt_bias = dense(
             package,
+            host,
             prefix,
             "linear_attn.dt_bias",
             DType::Bf16,
@@ -335,6 +348,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let a_log = dense(
             package,
+            host,
             prefix,
             "linear_attn.A_log",
             DType::F32,
@@ -343,6 +357,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let gdn_norm = dense(
             package,
+            host,
             prefix,
             "linear_attn.norm.weight",
             DType::Bf16,
@@ -351,6 +366,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let out = dense(
             package,
+            host,
             prefix,
             "linear_attn.out_proj.weight",
             DType::Bf16,
@@ -359,6 +375,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let router = dense(
             package,
+            host,
             prefix,
             "mlp.gate.weight",
             DType::Bf16,
@@ -367,6 +384,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let shared_expert_gate = dense(
             package,
+            host,
             prefix,
             "mlp.shared_expert_gate.weight",
             DType::Bf16,
@@ -375,6 +393,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let shared_gate_up = dense(
             package,
+            host,
             prefix,
             "mlp.shared_expert.gate_up_proj.weight",
             DType::Bf16,
@@ -383,6 +402,7 @@ impl<'a> Layer0Reference<'a> {
         )?;
         let shared_down = dense(
             package,
+            host,
             prefix,
             "mlp.shared_expert.down_proj.weight",
             DType::Bf16,
@@ -869,6 +889,7 @@ impl PleReference {
         layer: u32,
         config: &Layer0Config,
     ) -> Result<Option<Self>, ReferenceError> {
+        let device_host = host.clone();
         let Some(host) = PleHost::from_package(package, host, layer).map_err(ReferenceError)?
         else {
             return Ok(None);
@@ -883,6 +904,7 @@ impl PleReference {
         let norm = |name: &str| {
             dense(
                 package,
+                Some(device_host.as_ref()),
                 prefix,
                 name,
                 DType::Bf16,
@@ -897,6 +919,7 @@ impl PleReference {
             epsilon: config.rms_norm_eps,
             kv: dense(
                 package,
+                Some(device_host.as_ref()),
                 prefix,
                 "kv_proj.weight",
                 DType::Bf16,
@@ -908,6 +931,7 @@ impl PleReference {
             norm_conv: norm("norm_conv.weight")?,
             conv: dense(
                 package,
+                Some(device_host.as_ref()),
                 prefix,
                 "conv1d.weight",
                 DType::Bf16,
@@ -1059,7 +1083,8 @@ impl<'a> RangeReference<'a> {
     ) -> Result<Self, ReferenceError> {
         let mut layers = Vec::new();
         for &index in indices {
-            let model = Layer0Reference::from_package_layer(package, index)?;
+            let model =
+                Layer0Reference::from_package_layer_with_host(package, index, host.clone())?;
             let ple = match &host {
                 Some(host) => {
                     PleReference::from_package(package, host.clone(), index, model.config())?
@@ -1177,6 +1202,7 @@ impl<'a> RangeReference<'a> {
 
 fn load_hyper_connection(
     package: &ValidatedPackage<'_>,
+    host: Option<&HostTensors>,
     prefix: &str,
     role: &str,
     config: &Layer0Config,
@@ -1184,6 +1210,7 @@ fn load_hyper_connection(
     let flat = config.hc_count * config.hidden_size;
     let norm = dense(
         package,
+        host,
         prefix,
         &format!("{role}.hc_norm.weight"),
         DType::Bf16,
@@ -1192,6 +1219,7 @@ fn load_hyper_connection(
     )?;
     let up = dense(
         package,
+        host,
         prefix,
         &format!("{role}.input_mix_weight_up.weight"),
         DType::Bf16,
@@ -1205,6 +1233,7 @@ fn load_hyper_connection(
     }
     let fused = dense(
         package,
+        host,
         prefix,
         &fused_name,
         DType::Bf16,
@@ -1258,13 +1287,22 @@ fn raw<'a>(
 
 fn dense(
     package: &ValidatedPackage<'_>,
+    host: Option<&HostTensors>,
     prefix: &str,
     suffix: &str,
     dtype: DType,
     layout: Layout,
     shape: &[usize],
 ) -> Result<Vec<f32>, ReferenceError> {
-    let bytes = raw(package, prefix, suffix, dtype, layout, shape)?;
+    let name = format!("{prefix}{suffix}");
+    let (actual_dtype, actual_shape, actual_layout, bytes) = package
+        .tensor_with_host(&name, host)
+        .ok_or_else(|| ReferenceError(format!("missing tensor {name}")))?;
+    if actual_dtype != dtype || actual_layout != layout || dimensions(actual_shape) != shape {
+        return Err(ReferenceError(format!(
+            "tensor metadata mismatch for {name}"
+        )));
+    }
     match dtype {
         DType::Bf16 => Ok(bytes
             .as_chunks::<2>()

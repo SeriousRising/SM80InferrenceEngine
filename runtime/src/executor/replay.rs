@@ -14,10 +14,10 @@
 //! Each (layer, mode) is gated over the whole replay against `ENVELOPE_SCALE` (1.5) times the envelope that
 //! `tools/compare_range.py --envelope-output` measured for the NumPy reference under the same
 //! schedule, with the usual BF16-ulp, router tie and p99 (>= 1,000 values) rules. QSA layers
-//! captured in full add exact selections and the gated attention/K/V rows. The chained last
-//! layer, combined with its pending block, is compared with vLLM's `rank_output`.
+//! captured in full add reference-gated selection ties and the gated attention/K/V rows. The
+//! chained last layer is compared with `rank_output` only when it is also the capture's last layer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -60,6 +60,8 @@ impl ReplayMode {
 #[derive(Clone, Debug, Default)]
 pub struct ReplayEnvelope {
     pub layers: BTreeMap<(u32, ReplayMode), BTreeMap<String, Envelope>>,
+    /// Reference exact cutoff-tie blocks by layer, mode and token position.
+    pub selection_ties: BTreeMap<(u32, ReplayMode), BTreeMap<i64, BTreeSet<usize>>>,
     pub rank_output: Option<Envelope>,
 }
 
@@ -98,6 +100,48 @@ impl ReplayEnvelope {
                     .map(|(name, value)| Ok((name.clone(), envelope(value)?)))
                     .collect::<Result<_, ExecutorError>>()?;
                 result.layers.insert((layer, mode), table);
+            }
+        }
+        if !root["qsa_selection_ties"].is_null() {
+            let ties = root["qsa_selection_ties"]
+                .as_object()
+                .ok_or_else(|| invalid("qsa_selection_ties must be an object"))?;
+            for (layer, modes) in ties {
+                let layer: u32 = layer
+                    .parse()
+                    .map_err(|_| invalid("tie layer keys are integers"))?;
+                for (mode, entries) in modes.as_object().ok_or_else(|| invalid("tie modes"))? {
+                    let mode = match mode.as_str() {
+                        "chained" => ReplayMode::Chained,
+                        "isolated" => ReplayMode::Isolated,
+                        _ => return Err(invalid("tie modes are chained or isolated")),
+                    };
+                    let entries = entries
+                        .as_array()
+                        .ok_or_else(|| invalid("tie entries must be arrays"))?;
+                    let by_position = result.selection_ties.entry((layer, mode)).or_default();
+                    for entry in entries {
+                        let position = entry["position"]
+                            .as_i64()
+                            .ok_or_else(|| invalid("tie positions must be integers"))?;
+                        let blocks = entry["blocks"]
+                            .as_array()
+                            .ok_or_else(|| invalid("tie blocks must be arrays"))?
+                            .iter()
+                            .map(|block| {
+                                block
+                                    .as_u64()
+                                    .and_then(|block| usize::try_from(block).ok())
+                                    .ok_or_else(|| {
+                                        invalid("tie blocks must be nonnegative integers")
+                                    })
+                            })
+                            .collect::<Result<BTreeSet<_>, _>>()?;
+                        if by_position.insert(position, blocks).is_some() {
+                            return Err(invalid("duplicate tie position"));
+                        }
+                    }
+                }
             }
         }
         if !root["rank_output"].is_null() {
@@ -247,6 +291,23 @@ fn token_ids(capture: &NpzFile) -> Result<Vec<i64>, ExecutorError> {
     }
 }
 
+fn capture_last_layer(capture: &NpzFile) -> Result<u32, ExecutorError> {
+    let mut last = 0;
+    for name in capture.arrays.keys() {
+        let Some(digits) = name
+            .strip_prefix("layer")
+            .and_then(|name| name.strip_suffix("_input_streams"))
+        else {
+            continue;
+        };
+        let layer = digits
+            .parse::<u32>()
+            .map_err(|_| ExecutorError::Npz(format!("invalid layer input array name {name}")))?;
+        last = last.max(layer);
+    }
+    Ok(last)
+}
+
 fn bf16_rows(
     capture: &NpzFile,
     name: &str,
@@ -391,6 +452,11 @@ pub(super) fn replay_with_executor(
         };
         let layer0_inputs = bf16_rows(capture, "input_streams", WIDTH, &chunk.tokens)?;
         let embedded = executor.embed(&ids);
+        if executor.has_embedding() && embedded.is_none() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "embedding lookup failed for replay token ids {ids:?}"
+            )));
+        }
         if let Some(streams) = &embedded {
             embedding_mismatches += streams
                 .iter()
@@ -459,12 +525,17 @@ pub(super) fn replay_with_executor(
                     &request,
                     &native.layers[position].requests[index],
                     None,
+                    replay.envelope.and_then(|envelope| {
+                        envelope.selection_ties.get(&(layers[position], mode))
+                    }),
                     comparisons.get_mut(&(mode, position)).expect("every layer"),
                     false,
                 )?;
             }
         }
-        if let Some(captured) = capture.arrays.get("rank_output") {
+        if layers.last() == Some(&capture_last_layer(capture)?)
+            && let Some(captured) = capture.arrays.get("rank_output")
+        {
             let captured = captured.f32()?;
             let last = &native.layers[layers.len() - 1].requests[0];
             for (snapshot, &token) in last.snapshots.iter().zip(&chunk.tokens) {
@@ -599,6 +670,7 @@ mod tests {
         let text = r#"{"format": "sm80-replay-envelope/v1", "layers": [0, 5],
             "envelope": {"5": {"chained": {"streams": {"p99": 0.001, "max": 0.01, "n": 5}},
                                "isolated": {"streams": {"p99": 0.0005, "max": 0.004}}}},
+            "qsa_selection_ties": {"5": {"chained": [{"position": 2048, "blocks": [1, 3]}]}},
             "rank_output": {"p99": 0.002, "max": 0.03}}"#;
         let envelope = ReplayEnvelope::parse(text).unwrap();
         assert_eq!(
@@ -608,6 +680,10 @@ mod tests {
         assert_eq!(
             envelope.layers[&(5, ReplayMode::Isolated)]["streams"].p99,
             0.0005
+        );
+        assert_eq!(
+            envelope.selection_ties[&(5, ReplayMode::Chained)][&2048],
+            BTreeSet::from([1, 3])
         );
         assert_eq!(envelope.rank_output.unwrap().max, 0.03);
         assert!(ReplayEnvelope::parse(&text.replace("v1", "v0")).is_err());

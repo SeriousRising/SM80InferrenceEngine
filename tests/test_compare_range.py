@@ -54,15 +54,30 @@ class SelectionTieTest(unittest.TestCase):
         return np.array(tokens + [-1] * (width - 1 - len(tokens)) + [len(tokens)], np.int32)
 
     def test_same_cases_as_the_rust_rule(self):
+        expected = self.row([0, 1, 2], [20, 21])
+        tied = np.array([1, 3], np.int32)
+        tie = compare_range.selection_tie
+        self.assertTrue(tie(self.row([0, 2, 3], [20, 21]), expected, 5, tied))
+        self.assertFalse(tie(self.row([0, 2, 4], [20, 21]), expected, 5, tied))
+        self.assertFalse(tie(self.row([1, 2, 3], [20, 21]), expected, 5, tied))
+        self.assertFalse(tie(self.row([0, 2, 3], [20]), expected, 5, tied))
+        self.assertFalse(tie(expected, expected, 5, tied))
+        self.assertFalse(tie(self.row([0, 2], [20, 21]), expected, 5, tied))
+        self.assertFalse(tie(self.row([0, 2, 3], [20, 21]), expected, 5, []))
+
+    def test_reference_scores_define_the_tied_set(self):
         scores = np.array([5.0, 0.0, 4.0, 0.0, -0.0], np.float32)
         expected = self.row([0, 1, 2], [20, 21])
-        tie = compare_range.selection_tie
-        self.assertTrue(tie(self.row([0, 2, 3], [20, 21]), expected, scores))
-        self.assertFalse(tie(self.row([0, 2, 4], [20, 21]), expected, scores))
-        self.assertFalse(tie(self.row([1, 2, 3], [20, 21]), expected, scores))
-        self.assertFalse(tie(self.row([0, 2, 3], [20]), expected, scores))
-        self.assertFalse(tie(expected, expected, scores))
-        self.assertFalse(tie(self.row([0, 2], [20, 21]), expected, scores))
+        np.testing.assert_array_equal(compare_range.qsa_tied_blocks(expected, scores), [1, 3])
+        np.testing.assert_array_equal(
+            compare_range.qsa_tied_blocks(expected, np.array([5.0, 1.0, 4.0, 2.0, -0.0], np.float32)), [],
+        )
+
+    def test_swaps_per_token_are_capped(self):
+        count = compare_range.MAX_SELECTION_TIE_SWAPS + 1
+        expected = self.row(list(range(count)), [], width=8 * count + 1)
+        actual = self.row(list(range(count, 2 * count)), [], width=8 * count + 1)
+        self.assertFalse(compare_range.selection_tie(actual, expected, 2 * count, range(2 * count)))
 
 
 class PoolTest(unittest.TestCase):
@@ -83,12 +98,19 @@ class PoolTest(unittest.TestCase):
     def test_envelope_document_matches_the_rust_reader(self):
         report = compare_range.LayerReport()
         report.pool("streams").add([0.0, 0.25], [0.0, 0.0])
+        report.reference_ties = [{"position": 2048, "blocks": [1, 3]}]
         rank = compare_range.Pool("rank_output")
         decoders = [types.SimpleNamespace(index=0)]
         document = compare_range.envelope_document("capture", decoders, {"chained": {0: report}}, rank)
         self.assertEqual(document["format"], "sm80-replay-envelope/v1")
         self.assertEqual(document["envelope"]["0"]["chained"]["streams"]["max"], 0.25)
+        self.assertEqual(document["qsa_selection_ties"]["0"]["chained"], report.reference_ties)
         self.assertNotIn("rank_output", document)
+
+    def test_rank_output_layer_is_detected_from_the_capture(self):
+        arrays = {"input_streams": None, "layer03_input_streams": None, "layer23_input_streams": None}
+        self.assertEqual(compare_range.capture_last_layer(arrays), 23)
+        self.assertEqual(compare_range.capture_last_layer({"input_streams": None}), 0)
 
 
 if __name__ == "__main__":

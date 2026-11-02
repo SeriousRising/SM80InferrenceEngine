@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::execution_package::Tolerance;
 
@@ -404,27 +404,33 @@ impl ErrorStats {
     }
 }
 
-/// Whether two packed QSA selections (request-relative token indices, -1 padding, trailing count)
-/// differ only by blocks tied at the top-k cutoff: the same open-group tail, as many blocks
-/// gained as lost, and every differing block's `scores` entry (the indexer score per complete
-/// block, from the side that ran the top-k) exactly equal to the lowest selected score. Indexer
-/// scores are sums of ReLU'd terms, so exact ties (often 0.0) are likely once there are more
-/// blocks than the budget, and vLLM's persistent top-k does not order ties.
-pub fn selection_tie(actual: &[i32], expected: &[i32], scores: &[f32], ratio: usize) -> bool {
-    let blocks = |row: &[i32]| -> Option<(Vec<usize>, Vec<i32>)> {
+pub const MAX_SELECTION_TIE_SWAPS: usize = 16;
+
+/// Whether two packed QSA selections differ only by a bounded number of swaps inside the
+/// NumPy reference's exact cutoff-tie set. The reference, not either native implementation,
+/// supplies `tied_blocks`; missing evidence never permits an exception.
+pub fn selection_tie(
+    actual: &[i32],
+    expected: &[i32],
+    complete_blocks: usize,
+    tied_blocks: Option<&BTreeSet<usize>>,
+    ratio: usize,
+) -> bool {
+    let Some(tied_blocks) = tied_blocks.filter(|blocks| blocks.len() > 1) else {
+        return false;
+    };
+    let blocks = |row: &[i32]| -> Option<(BTreeSet<usize>, Vec<i32>)> {
         let count = usize::try_from(*row.last()?).ok()?;
-        let mut blocks = Vec::new();
+        let mut blocks = BTreeSet::new();
         let mut tail = Vec::new();
         for &token in row.get(..count)? {
             let block = usize::try_from(token).ok()? / ratio;
-            if block < scores.len() {
-                blocks.push(block);
+            if block < complete_blocks {
+                blocks.insert(block);
             } else {
                 tail.push(token);
             }
         }
-        blocks.sort_unstable();
-        blocks.dedup();
         Some((blocks, tail))
     };
     let (Some((actual, actual_tail)), Some((expected, expected_tail))) =
@@ -432,28 +438,16 @@ pub fn selection_tie(actual: &[i32], expected: &[i32], scores: &[f32], ratio: us
     else {
         return false;
     };
-    let gained: Vec<_> = actual
-        .iter()
-        .filter(|block| !expected.contains(block))
-        .collect();
-    let lost: Vec<_> = expected
-        .iter()
-        .filter(|block| !actual.contains(block))
-        .collect();
-    let Some(cutoff) = actual
-        .iter()
-        .map(|&block| scores[block])
-        .min_by(f32::total_cmp)
-    else {
-        return false;
-    };
+    let gained: Vec<_> = actual.difference(&expected).collect();
+    let lost: Vec<_> = expected.difference(&actual).collect();
     actual_tail == expected_tail
         && !gained.is_empty()
         && gained.len() == lost.len()
+        && gained.len() <= MAX_SELECTION_TIE_SWAPS
         && gained
             .iter()
             .chain(&lost)
-            .all(|&&block| scores[block].to_bits() == cutoff.to_bits())
+            .all(|block| tied_blocks.contains(*block))
 }
 
 #[derive(Default)]
@@ -636,7 +630,9 @@ pub fn verdict(passed: bool) -> &'static str {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::selection_tie;
+    use std::collections::BTreeSet;
+
+    use super::{MAX_SELECTION_TIE_SWAPS, selection_tie};
 
     /// Packed row of `blocks` (4 tokens each) plus the open tail, padded to `width`.
     fn row(blocks: &[i32], tail: &[i32], width: usize) -> Vec<i32> {
@@ -652,47 +648,42 @@ mod selection_tests {
     }
 
     #[test]
-    fn only_blocks_tied_at_the_cutoff_may_swap() {
-        // Five complete blocks, budget three: block 1 and 3 tie at the cutoff score 0.0.
-        let scores = [5.0, 0.0, 4.0, 0.0, -0.0];
+    fn only_reference_cutoff_ties_may_swap_and_swaps_are_capped() {
         let expected = row(&[0, 1, 2], &[20, 21], 20);
+        let tied = BTreeSet::from([1, 3]);
         assert!(selection_tie(
             &row(&[0, 2, 3], &[20, 21], 20),
             &expected,
-            &scores,
+            5,
+            Some(&tied),
             4
         ));
-        // -0.0 is not bitwise 0.0, a higher block is not at the cutoff, tails must match.
-        assert!(!selection_tie(
-            &row(&[0, 2, 4], &[20, 21], 20),
-            &expected,
-            &scores,
-            4
-        ));
-        assert!(!selection_tie(
-            &row(&[1, 2, 3], &[20, 21], 20),
-            &expected,
-            &scores,
-            4
-        ));
-        assert!(!selection_tie(
-            &row(&[0, 2, 3], &[20], 20),
-            &expected,
-            &scores,
-            4
-        ));
-        // Identical rows are not a tie exception, and a dropped block is not a swap.
-        assert!(!selection_tie(&expected, &expected, &scores, 4));
-        assert!(!selection_tie(
-            &row(&[0, 2], &[20, 21], 20),
-            &expected,
-            &scores,
-            4
-        ));
+        for actual in [
+            row(&[0, 2, 4], &[20, 21], 20),
+            row(&[1, 2, 3], &[20, 21], 20),
+            row(&[0, 2, 3], &[20], 20),
+            row(&[0, 2], &[20, 21], 20),
+            expected.clone(),
+        ] {
+            assert!(!selection_tie(&actual, &expected, 5, Some(&tied), 4));
+        }
         assert!(!selection_tie(
             &row(&[0, 2, 3], &[20, 21], 20),
             &expected,
-            &[],
+            5,
+            None,
+            4
+        ));
+
+        let count = MAX_SELECTION_TIE_SWAPS + 1;
+        let expected_blocks: Vec<i32> = (0..count as i32).collect();
+        let actual_blocks: Vec<i32> = (count as i32..2 * count as i32).collect();
+        let tied: BTreeSet<usize> = (0..2 * count).collect();
+        assert!(!selection_tie(
+            &row(&actual_blocks, &[], 4 * 2 * count + 1),
+            &row(&expected_blocks, &[], 4 * 2 * count + 1),
+            2 * count,
+            Some(&tied),
             4
         ));
     }

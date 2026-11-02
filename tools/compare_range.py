@@ -16,8 +16,9 @@ Each output is compared with vLLM's captured output over the whole replay (error
 steps): streams, pending block (router-exception tokens excluded), pending injection, router
 weights (shared experts, exception tokens excluded) and router sets (tie/near-tie rule); QSA
 layers captured in full add the gated attention, the K/V rows written and exact selections. The
-chained last layer's output is also combined and compared with vLLM's `rank_output` (what PP
-rank 0 sends on). `--envelope-output` writes the pooled p99/max per (layer, mode, output).
+chained last layer's output is combined and compared with vLLM's `rank_output` only when it is
+also the capture's last layer. `--envelope-output` writes the pooled p99/max per (layer, mode,
+output) plus the reference's per-position exact QSA cutoff-tie sets.
 """
 
 from __future__ import annotations
@@ -31,9 +32,12 @@ import time
 import numpy as np
 
 from compare_layer0 import _align_router_weights, _text_positions, bf16_ulp, router_cutoff
-from reference_layer0 import DecoderLayer, RangeRequestState, RequestState, _run_layer, commit_range_state
+from reference_layer0 import (
+    DecoderLayer, RangeRequestState, RequestState, _run_layer, commit_range_state, qsa_tied_blocks,
+)
 
 MAX_TOKENS = 5
+MAX_SELECTION_TIE_SWAPS = 16
 ENVELOPE_FORMAT = "sm80-replay-envelope/v1"
 # Outputs vLLM stores in BF16 (one BF16 ulp allowance in the fixed-tolerance report).
 BF16_OUTPUTS = {"streams", "pending_block", "pending_injection", "qsa_attention", "kv_key", "kv_value", "rank_output"}
@@ -66,6 +70,11 @@ def load_steps(directory: Path) -> list[tuple[str, dict]]:
 
 def layer_array(arrays: dict, layer: int, name: str):
     return arrays.get(f"layer{layer:02d}_{name}" if layer else name)
+
+
+def capture_last_layer(arrays: dict) -> int:
+    layers = [int(name[5:7]) for name in arrays if name.startswith("layer") and name[7:] == "_input_streams"]
+    return max([0, *layers])
 
 
 def token_ids(arrays: dict) -> np.ndarray:
@@ -187,6 +196,7 @@ class LayerReport:
         self.pools: dict[str, Pool] = {}
         self.router = {"tokens": 0, "matched": 0, "tie": 0, "near_tie": 0, "mismatched": 0}
         self.selection = {"tokens": 0, "matched": 0, "tie": 0}
+        self.reference_ties: list[dict] = []
         self.mismatches: list[dict] = []
 
     def pool(self, name: str) -> Pool:
@@ -201,22 +211,29 @@ class LayerReport:
         }
 
 
-def selection_tie(actual: np.ndarray, expected: np.ndarray, scores: np.ndarray, ratio: int = 4) -> bool:
-    """runtime/src/executor/compare.rs `selection_tie`: the rows differ only by blocks whose
-    scores (from the side that ran the top-k) all equal the lowest selected score exactly."""
+def selection_tie(
+    actual: np.ndarray, expected: np.ndarray, complete_blocks: int, tied_blocks: np.ndarray, ratio: int = 4,
+) -> bool:
+    """runtime/src/executor/compare.rs `selection_tie`, gated by reference tie evidence."""
+    tied_blocks = set(np.asarray(tied_blocks, np.int64).tolist())
+    if len(tied_blocks) < 2:
+        return False
 
     def split(row):
         tokens = row[: row[-1]]
         blocks = tokens // ratio
-        scored = blocks < len(scores)
+        scored = blocks < complete_blocks
         return set(blocks[scored].tolist()), sorted(tokens[~scored].tolist())
 
     (ours, our_tail), (theirs, their_tail) = split(actual), split(expected)
     gained, lost = ours - theirs, theirs - ours
-    if not ours or not gained or len(gained) != len(lost) or our_tail != their_tail:
-        return False
-    cutoff = np.float32(min(scores[block] for block in ours))
-    return all(np.float32(scores[block]).tobytes() == cutoff.tobytes() for block in gained | lost)
+    return (
+        bool(gained)
+        and len(gained) == len(lost)
+        and len(gained) <= MAX_SELECTION_TIE_SWAPS
+        and our_tail == their_tail
+        and gained | lost <= tied_blocks
+    )
 
 
 def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens: np.ndarray, where: str):
@@ -249,9 +266,12 @@ def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens:
     count = len(tokens)
     report.selection["tokens"] += count
     for row, token in enumerate(tokens):
+        scores = output.qsa_scores[row]
+        tied = qsa_tied_blocks(output.selected[row], scores)
+        report.reference_ties.append({"position": int(output.positions[row]), "blocks": tied.tolist()})
         if np.array_equal(output.selected[row], selected[token]):
             report.selection["matched"] += 1
-        elif selection_tie(output.selected[row], selected[token], output.qsa_scores[row]):
+        elif selection_tie(output.selected[row], selected[token], len(scores), tied):
             report.selection["tie"] += 1
     report.pool("qsa_attention").add(output.attn_gated, capture("qsa_attn_output")[tokens].reshape(count, -1))
     mapping = capture("qsa_main_slot_mapping")
@@ -290,7 +310,7 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                 outputs.append(output)
                 streams, pending = output.streams, (output.pending_block, output.pending_injection)
             captured = arrays.get("rank_output")
-            if captured is not None:
+            if captured is not None and decoders[-1].index == capture_last_layer(arrays):
                 last = decoders[-1].layer
                 combined = np.stack([
                     last._combine(token, block, injection)
@@ -316,17 +336,21 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
 
 def envelope_document(directory, decoders, reports, rank_output) -> dict:
     envelope = {}
+    selection_ties = {}
     for mode, layers in reports.items():
         for layer, report in layers.items():
             target = envelope.setdefault(str(layer), {}).setdefault(mode, {})
             for name, pool in report.pools.items():
                 summary = pool.summary()
                 target[name] = {"p99": summary["p99"], "max": summary["max"], "n": summary["n"]}
+            if report.reference_ties:
+                selection_ties.setdefault(str(layer), {})[mode] = report.reference_ties
     document = {
         "format": ENVELOPE_FORMAT,
         "capture_dir": str(directory),
         "layers": [decoder.index for decoder in decoders],
         "envelope": envelope,
+        "qsa_selection_ties": selection_ties,
     }
     summary = rank_output.summary()
     if summary["n"]:

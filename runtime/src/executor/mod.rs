@@ -18,12 +18,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
-    Blas, Context, CudaError, DeviceBuffer, Event, Function, KernelArg, LaunchConfig, PinnedBuffer,
-    Stream,
+    Blas, CaptureMode, Context, CudaError, DeviceBuffer, Event, Function, GraphExec, KernelArg,
+    LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
-    DType, ExecutionPackage, ExecutionShape, Layout, PackageError, StateBuffer, TensorDescriptor,
-    Tolerance, ValidatedPackage, sha256,
+    DType, ExecutionPackage, ExecutionShape, Layout, PackageError, StateBuffer, Tolerance,
+    ValidatedPackage, sha256,
 };
 use crate::host_tensors::HostTensors;
 use crate::ple::PleHost;
@@ -32,8 +32,8 @@ use abi::{KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 use qsa::{
-    COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QSA_KERNEL_NAMES, QsaStep, RING, SELECTION_STRIDE,
-    qsa_expected_arguments,
+    BLOCK_TOPK, COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QSA_KERNEL_NAMES, QsaStep, RING,
+    SELECTION_STRIDE, qsa_expected_arguments,
 };
 pub use tuning::{TUNING_FORMAT, TuningEntry, TuningMeasurement, W8a16Tuning};
 
@@ -63,6 +63,10 @@ pub const DEFAULT_MAX_CONTEXT: usize = 4096;
 const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
 /// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
 pub const W8A16_TUNE_M: [u32; 9] = [1, 2, 4, 8, 16, 32, 48, 64, 80];
+/// Captured step buckets kept per executor. Past 2,048 QSA positions the bucket key
+/// changes every few steps, so without a cap a long decode would accumulate graphs
+/// that never replay; at the cap new buckets simply stay eager.
+const MAX_GRAPH_BUCKETS: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum GemmBackend {
@@ -81,10 +85,10 @@ pub struct ExecutorOptions {
     pub w8a16_tuning: Option<PathBuf>,
     /// Inclusive sub-range of the package's layers to execute; None runs all of them.
     pub layers: Option<(u32, u32)>,
-    /// Directory holding the package's host-tensor files (the checkpoint's PLE table shards).
+    /// Directory holding checkpoint files for PLE and by-reference device weights.
     pub host_dir: Option<PathBuf>,
-    /// The package's validated host tensors; required when a layer has PLE. Runners fill this
-    /// from `host_dir` with [`open_host_tensors`].
+    /// The package's validated host tensors; required for PLE and by-reference weights. Runners
+    /// fill this from `host_dir` with [`open_host_tensors`].
     pub host_tensors: Option<Arc<HostTensors>>,
     /// `tools/build_kernels.py --set qsa` output; required when the range has a QSA layer.
     pub qsa_kernels: Option<PathBuf>,
@@ -97,6 +101,14 @@ pub struct ExecutorOptions {
     /// Timed steps record an event pair around every kernel for a per-kernel breakdown. Off,
     /// they record only the step's start and end, so host enqueue is not inflated by the events.
     pub kernel_timing: bool,
+    /// Capture each fixed-shape step bucket into a CUDA graph on first use and replay it
+    /// with one `cuGraphLaunch` per step after the usual input uploads. Off by default;
+    /// the eager path is unchanged when off. See `launch_step_graphed`.
+    pub cuda_graph: bool,
+    /// Project in_proj_qkvz from the BF16 weight instead of the W8A16 copy (diagnostic:
+    /// separates kernel errors from int8 rounding). None reads the `SM80_QKVZ_BF16`
+    /// environment variable once, at executor load.
+    pub qkvz_bf16: Option<bool>,
 }
 
 /// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
@@ -184,6 +196,10 @@ pub fn open_host_tensors(
         .map_err(|error| ExecutorError::Ple(error.to_string()))?;
     options.host_tensors = Some(Arc::new(host));
     Ok((options, started.elapsed().as_secs_f64()))
+}
+
+fn is_device_host_tensor(name: &str) -> bool {
+    name.starts_with("layers.") && !name.contains(".ple_embedding.ngram_embedding.shard_")
 }
 
 #[derive(Debug)]
@@ -424,6 +440,177 @@ pub struct StepOutput {
     pub layers: Vec<LayerStepOutput>,
 }
 
+/// Bit-for-bit comparison of two step outputs (floats by bit pattern). Returns the
+/// first differing field as `layer/request/token/field[index]`, or None when equal.
+/// Used by `--compare-eager`, where graph replay must reproduce the eager step exactly.
+pub fn outputs_first_bit_difference(left: &StepOutput, right: &StepOutput) -> Option<String> {
+    trait Bits: Copy {
+        fn bits(self) -> u64;
+    }
+    impl Bits for u16 {
+        fn bits(self) -> u64 {
+            u64::from(self)
+        }
+    }
+    impl Bits for i32 {
+        fn bits(self) -> u64 {
+            u64::from(self as u32)
+        }
+    }
+    impl Bits for f32 {
+        fn bits(self) -> u64 {
+            u64::from(self.to_bits())
+        }
+    }
+    fn field<T: Bits>(where_: &str, name: &str, left: &[T], right: &[T]) -> Option<String> {
+        if left.len() != right.len() {
+            return Some(format!(
+                "{where_}/{name} length {} != {}",
+                left.len(),
+                right.len()
+            ));
+        }
+        left.iter()
+            .zip(right)
+            .position(|(a, b)| a.bits() != b.bits())
+            .map(|index| format!("{where_}/{name}[{index}]"))
+    }
+    if left.layers.len() != right.layers.len() {
+        return Some(format!(
+            "layers length {} != {}",
+            left.layers.len(),
+            right.layers.len()
+        ));
+    }
+    for (left_layer, right_layer) in left.layers.iter().zip(&right.layers) {
+        if left_layer.layer != right_layer.layer
+            || left_layer.requests.len() != right_layer.requests.len()
+        {
+            return Some(format!("layer {} shape", left_layer.layer));
+        }
+        for (request, (left_request, right_request)) in left_layer
+            .requests
+            .iter()
+            .zip(&right_layer.requests)
+            .enumerate()
+        {
+            let at = format!("layer{}/request{request}", left_layer.layer);
+            if let Some(found) = field(
+                &at,
+                "router_indices",
+                &left_request.router_indices,
+                &right_request.router_indices,
+            )
+            .or_else(|| {
+                field(
+                    &at,
+                    "router_weights",
+                    &left_request.router_weights,
+                    &right_request.router_weights,
+                )
+            }) {
+                return Some(found);
+            }
+            if left_request.snapshots.len() != right_request.snapshots.len() {
+                return Some(format!("{at}/snapshots length"));
+            }
+            for (token, (left_snapshot, right_snapshot)) in left_request
+                .snapshots
+                .iter()
+                .zip(&right_request.snapshots)
+                .enumerate()
+            {
+                let at = format!("{at}/token{token}");
+                if left_snapshot.position != right_snapshot.position {
+                    return Some(format!("{at}/position"));
+                }
+                let found = field(
+                    &at,
+                    "streams",
+                    &left_snapshot.streams_bf16,
+                    &right_snapshot.streams_bf16,
+                )
+                .or_else(|| {
+                    field(
+                        &at,
+                        "pending_block",
+                        &left_snapshot.pending_block_bf16,
+                        &right_snapshot.pending_block_bf16,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "pending_injection",
+                        &left_snapshot.pending_injection_bf16,
+                        &right_snapshot.pending_injection_bf16,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "conv_history",
+                        &left_snapshot.conv_history_bf16,
+                        &right_snapshot.conv_history_bf16,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "recurrent",
+                        &left_snapshot.recurrent_f32,
+                        &right_snapshot.recurrent_f32,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "ple_conv_history",
+                        &left_snapshot.ple_conv_history_bf16,
+                        &right_snapshot.ple_conv_history_bf16,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "qsa_gated",
+                        &left_snapshot.qsa_gated_bf16,
+                        &right_snapshot.qsa_gated_bf16,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "qsa_selection",
+                        &left_snapshot.qsa_selection,
+                        &right_snapshot.qsa_selection,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "qsa_key",
+                        &left_snapshot.qsa_key_bf16,
+                        &right_snapshot.qsa_key_bf16,
+                    )
+                })
+                .or_else(|| {
+                    field(
+                        &at,
+                        "qsa_value",
+                        &left_snapshot.qsa_value_bf16,
+                        &right_snapshot.qsa_value_bf16,
+                    )
+                });
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LoadTiming {
     pub package_validation_seconds: f64,
@@ -448,6 +635,17 @@ pub struct PleTiming {
     pub upload_seconds: f64,
 }
 
+/// CUDA-graph state of one step (`--cuda-graph` only; defaults on the eager path).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GraphStepInfo {
+    /// Set on the bucket's first step: `cuGraphInstantiateWithFlags` wall time.
+    pub instantiate_seconds: Option<f64>,
+    /// Nodes in the bucket's captured graph.
+    pub nodes: Option<usize>,
+    /// The step ran as one `cuGraphLaunch` instead of eager launches.
+    pub replay: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StepTiming {
     pub host_enqueue_seconds: f64,
@@ -455,9 +653,27 @@ pub struct StepTiming {
     /// `host_enqueue_seconds` is launch and per-token snapshot-copy enqueue.
     pub stage_inputs_seconds: f64,
     pub ple: PleTiming,
+    /// GPU time between the step's start and end events. The start event is recorded
+    /// after input staging and its metadata fence, so this is launch work only.
     pub gpu_seconds: f64,
     pub output_download_seconds: f64,
     pub kernels: Vec<KernelTiming>,
+    pub graph: GraphStepInfo,
+}
+
+/// Everything host-side that shapes a step's launches. Per-step values (metadata,
+/// positions, slot and page indices, accepted counts, token inputs) are read by the
+/// kernels from fixed device buffers and so do not belong here; QSA split-K and the
+/// indexer-scores launch are the two host scalars derived from `max_position`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GraphKey {
+    batch: u32,
+    tokens_per_request: u32,
+    first_layer: u32,
+    last_layer: u32,
+    qsa_splits: u32,
+    /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
+    qsa_scores_tokens: u32,
 }
 
 struct TimedKernel<'ctx> {
@@ -541,6 +757,14 @@ impl<'ctx> PleState<'ctx> {
 /// Executes a contiguous range of GDN decoder layers (layer 0 alone, or e.g. 0..=2 with PLE).
 pub struct Layer0Executor<'ctx> {
     stream: Stream<'ctx>,
+    /// Instantiated step graphs by bucket. Declared before every buffer owner so the
+    /// execs are destroyed (after the stream's drop-time sync) before any buffer frees.
+    graphs: HashMap<GraphKey, GraphExec<'ctx>>,
+    graph_nodes: HashMap<GraphKey, usize>,
+    eager_only: HashSet<GraphKey>,
+    cuda_graph: bool,
+    qkvz_bf16: bool,
+    last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
     w8a16_tuning: Option<W8a16Tuning>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
@@ -681,7 +905,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .copied()
                 .filter(|&layer| is_qsa(layer))
                 .collect();
-            validate_package(&package, &package_layers, ple_layer, &qsa_layers)?;
+            validate_package(
+                &package,
+                &package_layers,
+                ple_layer,
+                &qsa_layers,
+                options.host_tensors.as_deref(),
+            )?;
         }
         let max_context = options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT);
         if max_context == 0 || !max_context.is_multiple_of(PAGE) {
@@ -720,7 +950,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .iter()
                 .filter(|descriptor| selected(&descriptor.name))
                 .map(|descriptor| descriptor.byte_length as usize)
-                .sum(),
+                .sum::<usize>()
+                + package
+                    .manifest()
+                    .host_tensors
+                    .iter()
+                    .filter(|descriptor| {
+                        is_device_host_tensor(&descriptor.name) && selected(&descriptor.name)
+                    })
+                    .map(|descriptor| descriptor.byte_length as usize)
+                    .sum::<usize>(),
             gdn_state: (layers.len() - qsa_count) * StatePools::DEVICE_BYTES,
             qsa_cache: qsa_count * QsaCaches::device_bytes(max_context),
             qsa_scratch: if qsa_count > 0 {
@@ -782,21 +1021,48 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             None => None,
         };
+        let selected_tensors: Vec<_> = package
+            .manifest()
+            .tensors
+            .iter()
+            .filter(|descriptor| selected(&descriptor.name))
+            .map(|descriptor| {
+                (
+                    descriptor.name.clone(),
+                    descriptor.dtype,
+                    descriptor.byte_length,
+                )
+            })
+            .chain(
+                package
+                    .manifest()
+                    .host_tensors
+                    .iter()
+                    .filter(|descriptor| {
+                        is_device_host_tensor(&descriptor.name) && selected(&descriptor.name)
+                    })
+                    .map(|descriptor| {
+                        (
+                            descriptor.name.clone(),
+                            descriptor.dtype,
+                            descriptor.byte_length,
+                        )
+                    }),
+            )
+            .collect();
         let mut tensors = HashMap::new();
         let mut staged_bytes = 0;
-        for descriptor in &package.manifest().tensors {
-            if !selected(&descriptor.name) {
-                continue;
-            }
-            let (_, bytes) = package
-                .tensor(&descriptor.name)
-                .expect("validated tensor remains present");
-            let (staged, uploaded) = upload_tensor(ctx, &stream, descriptor, bytes, &mut tensors)?;
+        for (name, dtype, byte_length) in selected_tensors {
+            let (_, _, _, bytes) = package
+                .tensor_with_host(&name, options.host_tensors.as_deref())
+                .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+            let (staged, uploaded) =
+                upload_tensor(ctx, &stream, &name, dtype, bytes, &mut tensors)?;
             timing.pinned_staging_seconds += staged.as_secs_f64();
             timing.h2d_upload_seconds += uploaded.as_secs_f64();
             // Pinned staging lives until its copy completes; bound it so a 24-layer package
             // never pins its whole size in host RAM.
-            staged_bytes += bytes.len();
+            staged_bytes += byte_length as usize;
             if staged_bytes >= MAX_STAGED_BYTES {
                 let started = Instant::now();
                 stream.record_event()?.synchronize()?;
@@ -908,6 +1174,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok((
             Self {
                 stream,
+                graphs: HashMap::new(),
+                graph_nodes: HashMap::new(),
+                eager_only: HashSet::new(),
+                cuda_graph: options.cuda_graph,
+                qkvz_bf16: options
+                    .qkvz_bf16
+                    .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
+                last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
                 w8a16_tuning,
                 tensors,
@@ -1253,10 +1527,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.record_kernel_timing.set(self.kernel_timing);
         let result = (|| {
             let host_started = Instant::now();
-            let start = self.stream.record_event()?;
             let tokens = self.stage_inputs(batch)?;
             let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
-            self.launch_step(tokens, batch.len() as u32)?;
+            // Recorded after the staging fence, so gpu_seconds is launch work only and
+            // never the host PLE gather/dequant or the metadata sync inside staging.
+            let start = self.stream.record_event()?;
+            self.launch_step_graphed(batch, tokens)?;
             let end = self.stream.record_event()?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             end.synchronize()?;
@@ -1280,6 +1556,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gpu_seconds: f64::from(start.elapsed_time(&end)?) / 1000.0,
                 output_download_seconds: 0.0,
                 kernels,
+                graph: *self.last_graph.borrow(),
             })
         })();
         self.record_kernel_timing.set(false);
@@ -1378,7 +1655,134 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn step_inner(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
         let tokens = self.stage_inputs(batch)?;
+        self.launch_step_graphed(batch, tokens)?;
+        Ok(())
+    }
+
+    /// Number of captured step buckets (0 unless steps ran with `cuda_graph`).
+    pub fn graph_bucket_count(&self) -> usize {
+        self.graphs.len()
+    }
+
+    /// The bucket `batch` launches under, or None when graphs are off or the requests do
+    /// not all carry the same token count (those steps stay eager). `stage_inputs` has
+    /// already run, so the QSA host scalars match what `launch_step` recomputes.
+    fn graph_key(&self, batch: &[DecodeRequest], tokens: u32) -> Option<GraphKey> {
+        if !self.cuda_graph {
+            return None;
+        }
+        let tokens_per_request = batch[0].tokens_bf16.len() / HC_WIDTH;
+        if batch
+            .iter()
+            .any(|decode| decode.tokens_bf16.len() / HC_WIDTH != tokens_per_request)
+        {
+            return None;
+        }
+        let (qsa_splits, qsa_scores_tokens) = match &self.qsa {
+            Some(qsa) => {
+                let max_visible = (qsa.max_position + 1) / COMPRESS_RATIO as u32;
+                (
+                    qsa::default_splits(tokens, qsa.max_position),
+                    if max_visible as usize > BLOCK_TOPK {
+                        max_visible
+                    } else {
+                        0
+                    },
+                )
+            }
+            None => (0, 0),
+        };
+        Some(GraphKey {
+            batch: batch.len() as u32,
+            tokens_per_request: tokens_per_request as u32,
+            first_layer: self.layers[0],
+            last_layer: *self.layers.last().expect("a nonempty range"),
+            qsa_splits,
+            qsa_scores_tokens,
+        })
+    }
+
+    /// `launch_step`, through a CUDA graph when `--cuda-graph` captured this bucket.
+    ///
+    /// First use of a bucket executes eagerly, which also warms everything capture
+    /// forbids (cuBLASLt heuristic plans and any lazy library state), then re-enqueues
+    /// the identical step under stream capture; captured work does not execute, so the
+    /// step still runs exactly once. Later steps upload their per-step data in
+    /// `stage_inputs` as usual and replay with one `cuGraphLaunch`.
+    ///
+    /// Capture-safe by construction: every buffer `launch_step` touches is a fixed
+    /// allocation owned by the executor, per-step values arrive through those buffers,
+    /// the cuBLASLt workspace is the executor's fixed allocation with plans cached by
+    /// the eager warmup, and nothing in `launch_step` allocates, synchronizes, downloads
+    /// or records events (per-kernel timing events are suppressed for the capture
+    /// enqueue; step boundary events stay outside). Not capture-safe, and kept outside:
+    /// `stage_inputs` (host PLE gather, uploads, metadata fence), `initialize`,
+    /// `commit` and output downloads.
+    fn launch_step_graphed(
+        &mut self,
+        batch: &[DecodeRequest],
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        *self.last_graph.borrow_mut() = GraphStepInfo::default();
+        let Some(key) = self.graph_key(batch, tokens) else {
+            return self.launch_step(tokens, batch.len() as u32);
+        };
+        if let Some(exec) = self.graphs.get(&key) {
+            self.stream.launch_graph(exec)?;
+            *self.last_graph.borrow_mut() = GraphStepInfo {
+                instantiate_seconds: None,
+                nodes: self.graph_nodes.get(&key).copied(),
+                replay: true,
+            };
+            return Ok(());
+        }
+        // Past the top-k budget the scores grid changes every 4 positions, so capturing would churn buckets.
+        if key.qsa_scores_tokens != 0
+            || self.graphs.len() >= MAX_GRAPH_BUCKETS
+            || self.eager_only.contains(&key)
+        {
+            return self.launch_step(tokens, batch.len() as u32);
+        }
         self.launch_step(tokens, batch.len() as u32)?;
+        self.stream.synchronize()?;
+        let timing_was_on = self.record_kernel_timing.get();
+        self.record_kernel_timing.set(false);
+        let captured = self
+            .stream
+            .begin_capture(CaptureMode::ThreadLocal)
+            .map_err(ExecutorError::from)
+            .and_then(|()| {
+                let enqueued = self.launch_step(tokens, batch.len() as u32);
+                // Always end the capture so the stream is usable again, then report
+                // the first failure.
+                let graph = self.stream.end_capture().map_err(ExecutorError::from);
+                enqueued.and(graph)
+            });
+        self.record_kernel_timing.set(timing_was_on);
+        let started = Instant::now();
+        // The eager step already ran and changed device state, so a capture failure must not fail
+        // (and invite a retry of) this step: the bucket just stays eager.
+        let (exec, nodes) = match captured.and_then(|graph| {
+            let nodes = graph.node_count().unwrap_or(0);
+            Ok((graph.instantiate()?, nodes))
+        }) {
+            Ok(built) => built,
+            Err(error) => {
+                eprintln!(
+                    "layer0-run: CUDA graph capture failed for {key:?}, running it eagerly: {error}"
+                );
+                self.eager_only.insert(key);
+                return Ok(());
+            }
+        };
+        let instantiate_seconds = started.elapsed().as_secs_f64();
+        self.graphs.insert(key, exec);
+        self.graph_nodes.insert(key, nodes);
+        *self.last_graph.borrow_mut() = GraphStepInfo {
+            instantiate_seconds: Some(instantiate_seconds),
+            nodes: Some(nodes),
+            replay: false,
+        };
         Ok(())
     }
 
@@ -1750,8 +2154,9 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         let name = |suffix: &str| format!("layers.{layer}.linear_attn.{suffix}");
         let states = self.states[position].gdn().expect("a GDN layer");
-        // Diagnostic: SM80_QKVZ_BF16=1 uses the BF16 weight to separate kernel errors from int8 rounding.
-        if std::env::var_os("SM80_QKVZ_BF16").is_some() {
+        // Diagnostic (ExecutorOptions::qkvz_bf16, defaulting to SM80_QKVZ_BF16 at load):
+        // the BF16 weight separates kernel errors from int8 rounding.
+        if self.qkvz_bf16 {
             self.gemm(
                 input,
                 &name("in_proj_qkvz.weight"),
@@ -3220,11 +3625,12 @@ fn embed_token(table: &[u8], id: i64, target: &mut [u16]) {
 fn upload_tensor<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
-    descriptor: &TensorDescriptor,
+    name: &str,
+    dtype: DType,
     bytes: &[u8],
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
 ) -> Result<(Duration, Duration), ExecutorError> {
-    let elements = bytes.len() / descriptor.dtype.byte_width() as usize;
+    let elements = bytes.len() / dtype.byte_width() as usize;
     let mut staged = Duration::ZERO;
     let mut uploaded = Duration::ZERO;
     macro_rules! upload {
@@ -3242,11 +3648,11 @@ fn upload_tensor<'ctx>(
             let started = Instant::now();
             let device = ctx.allocate::<$type>(elements)?;
             stream.copy_from_host_async(&host, &device)?;
-            tensors.insert(descriptor.name.clone(), TensorBuffer::$variant(device));
+            tensors.insert(name.to_owned(), TensorBuffer::$variant(device));
             uploaded += started.elapsed();
         }};
     }
-    match descriptor.dtype {
+    match dtype {
         DType::U8 | DType::Fp8E4m3 => upload!(u8, U8, |source: &[u8]| source[0]),
         DType::I8 => upload!(i8, I8, |source: &[u8]| source[0] as i8),
         DType::I32 => upload!(i32, I32, |source: &[u8]| i32::from_le_bytes(
@@ -3270,6 +3676,7 @@ fn validate_package(
     layers: &[u32],
     ple_layer: Option<u32>,
     qsa_layers: &[u32],
+    host: Option<&HostTensors>,
 ) -> Result<(), ExecutorError> {
     match package.manifest().shape {
         ExecutionShape::GdnDecode(shape) | ExecutionShape::HybridDecode(shape)
@@ -3300,14 +3707,25 @@ fn validate_package(
             );
         for (group, spec) in specs {
             let name = format!("layers.{layer}.{group}{}", spec.name);
-            let (tensor, _) = package
-                .tensor(&name)
+            let (dtype, shape, layout, _) = package
+                .tensor_with_host(&name, host)
                 .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
-            validate_descriptor(tensor, spec.dtype, spec.shape, spec.layout)?;
+            if dtype != spec.dtype || dimensions(shape) != spec.shape || layout != spec.layout {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "wrong dtype/shape/layout for {name}"
+                )));
+            }
             expected += 1;
         }
     }
-    if package.manifest().tensors.len() != expected {
+    let actual = package.manifest().tensors.len()
+        + package
+            .manifest()
+            .host_tensors
+            .iter()
+            .filter(|tensor| is_device_host_tensor(&tensor.name))
+            .count();
+    if actual != expected {
         return Err(ExecutorError::InvalidPackage(
             "unexpected extra tensors".to_owned(),
         ));
@@ -3330,21 +3748,6 @@ fn validate_package(
             .find(|state| state.name == spec.name)
             .ok_or_else(|| ExecutorError::InvalidPackage(format!("missing state {}", spec.name)))?;
         validate_state(state, spec)?;
-    }
-    Ok(())
-}
-
-fn validate_descriptor(
-    tensor: &TensorDescriptor,
-    dtype: DType,
-    shape: &[u64],
-    layout: Layout,
-) -> Result<(), ExecutorError> {
-    if tensor.dtype != dtype || dimensions(&tensor.shape) != shape || tensor.layout != layout {
-        return Err(ExecutorError::InvalidPackage(format!(
-            "wrong dtype/shape/layout for {}",
-            tensor.name
-        )));
     }
     Ok(())
 }

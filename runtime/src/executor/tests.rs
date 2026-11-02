@@ -410,6 +410,68 @@ fn load_uploads_with_one_fence() {
 }
 
 #[test]
+fn by_reference_weights_upload_the_same_bytes_as_embedded_weights() {
+    let ctx = context();
+    mock::enable_upload_contents();
+    let directory = kernels();
+    let checkpoint = Directory::new();
+    let reference_name = "layers.0.linear_attn.dt_bias";
+    let reference_bytes = [0x34, 0x12];
+    std::fs::write(
+        checkpoint.0.join("weights.bin"),
+        [0, 0, 0, reference_bytes[0], reference_bytes[1]],
+    )
+    .unwrap();
+    let tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            let payload = if spec.name == "linear_attn.dt_bias" {
+                reference_bytes.to_vec()
+            } else {
+                vec![0; spec.dtype.byte_width() as usize]
+            };
+            (
+                format!("layers.0.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                payload,
+            )
+        })
+        .collect();
+    let shape = "shape gdn_decode 0 1 16 4".to_owned();
+    let embedded = build_package(&tensors, std::slice::from_ref(&shape));
+    let extra = [
+        shape,
+        format!(
+            "host_tensor {reference_name} bf16 1 row-major weights.bin 3 2 {}",
+            digest_hex(sha256(&reference_bytes).as_bytes())
+        ),
+        format!("provenance {reference_name} host-copy synthetic.source"),
+    ];
+    let referenced_tensors: Vec<_> = tensors
+        .iter()
+        .filter(|tensor| tensor.0 != reference_name)
+        .cloned()
+        .collect();
+    let referenced = build_package(&referenced_tensors, &extra);
+    assert!(referenced.len() < embedded.len());
+
+    let _embedded = load(&ctx, &embedded, &directory);
+    let mut embedded_uploads = mock::upload_contents();
+    embedded_uploads.sort();
+    mock::clear_uploads();
+    let options = ExecutorOptions {
+        host_dir: Some(checkpoint.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let options = open_host_tensors(&referenced, &options).unwrap().0;
+    let _referenced = load_with(&ctx, &referenced, &directory, &options).unwrap();
+    let mut referenced_uploads = mock::upload_contents();
+    referenced_uploads.sort();
+    assert_eq!(referenced_uploads, embedded_uploads);
+}
+
+#[test]
 fn load_rejects_a_cubin_hash_mismatch() {
     let ctx = context();
     let package = tiny_package();
@@ -684,6 +746,184 @@ fn timed_step_records_events_around_each_kernel_only_when_asked() {
     assert_eq!(records, 3);
 }
 
+#[test]
+fn timed_step_start_event_follows_input_staging() {
+    // gpu_seconds must be launch work only: the start event is recorded after the
+    // staging uploads and their metadata fence, not before host staging.
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    let request = executor.acquire().unwrap();
+    let decode = decode(request, 2);
+    mock::clear_calls();
+
+    executor.bench_step(std::slice::from_ref(&decode)).unwrap();
+    let calls = mock::calls();
+    let first_record = calls
+        .iter()
+        .position(|operation| *operation == Operation::EventRecord)
+        .unwrap();
+    let last_upload = calls
+        .iter()
+        .rposition(|operation| *operation == Operation::CopyHostToDevice)
+        .unwrap();
+    let first_launch = calls
+        .iter()
+        .position(|operation| *operation == Operation::LaunchKernel)
+        .unwrap();
+    assert!(
+        last_upload < first_record && first_record < first_launch,
+        "staging must precede every step event: {calls:?}"
+    );
+}
+
+#[test]
+fn qkvz_bf16_option_switches_the_projection() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        qkvz_bf16: Some(true),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(request, 1)]).unwrap();
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 29);
+    assert!(
+        launches
+            .iter()
+            .all(|launch| launch.name != "w8a16_gemm_kernel"),
+        "{launches:?}"
+    );
+}
+
+#[test]
+fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+
+    // Eager reference: golden launches, no graph driver calls at all.
+    let mut eager = load(&ctx, &package, &directory);
+    let eager_requests: Vec<_> = (0..2).map(|_| eager.acquire().unwrap()).collect();
+    let eager_decodes: Vec<_> = eager_requests
+        .iter()
+        .map(|request| decode(*request, 2))
+        .collect();
+    mock::clear_calls();
+    mock::clear_launches();
+    let eager_output = eager.step(&eager_decodes).unwrap();
+    let calls = mock::calls();
+    assert!(!calls.contains(&Operation::StreamBeginCapture), "{calls:?}");
+    assert!(!calls.contains(&Operation::GraphLaunch), "{calls:?}");
+    for request in &eager_requests {
+        eager.commit(*request, 1).unwrap();
+    }
+
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut graph = load_with(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..2).map(|_| graph.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 2)).collect();
+
+    // First step of the bucket: executes eagerly, then captures the identical step.
+    mock::clear_calls();
+    mock::clear_launches();
+    mock::clear_device_copies();
+    mock::clear_uploads();
+    mock::clear_graph_launches();
+    let (captured_output, timing) = graph.step_timed(&decodes).unwrap();
+    assert!(timing.graph.instantiate_seconds.is_some());
+    assert!(!timing.graph.replay);
+    let expected = golden(4, 2);
+    let captured: Vec<_> = mock::captured_launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    assert_eq!(captured, expected);
+    // The eager half and the captured half of this step enqueue identical copies.
+    let copies = mock::device_copies();
+    assert!(
+        !copies.is_empty() && copies.len().is_multiple_of(2),
+        "{copies:?}"
+    );
+    let (eager_copies, capture_copies) = copies.split_at(copies.len() / 2);
+    assert_eq!(eager_copies, capture_copies);
+    assert_eq!(mock::captured_copies(), capture_copies);
+    assert_eq!(
+        timing.graph.nodes,
+        Some(expected.len() + capture_copies.len())
+    );
+    let calls = mock::calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|operation| **operation == Operation::GraphInstantiate)
+            .count(),
+        1
+    );
+    assert_eq!(mock::graph_launch_count(), 0);
+    assert_eq!(graph.graph_bucket_count(), 1);
+    assert_eq!(
+        super::outputs_first_bit_difference(&eager_output, &captured_output),
+        None
+    );
+    let first_uploads = mock::uploads();
+    for request in &requests {
+        graph.commit(*request, 1).unwrap();
+    }
+
+    // Second step of the bucket: same uploads, no kernel launches, one graph launch.
+    mock::clear_calls();
+    mock::clear_launches();
+    mock::clear_uploads();
+    mock::clear_graph_launches();
+    let (replay_output, timing) = graph.step_timed(&decodes).unwrap();
+    assert!(timing.graph.replay);
+    assert_eq!(timing.graph.instantiate_seconds, None);
+    assert!(mock::launches().is_empty());
+    assert_eq!(mock::graph_launch_count(), 1);
+    assert_eq!(mock::uploads(), first_uploads);
+    let eager_output = eager.step(&eager_decodes).unwrap();
+    assert_eq!(
+        super::outputs_first_bit_difference(&eager_output, &replay_output),
+        None
+    );
+}
+
+#[test]
+fn cuda_graph_non_uniform_batch_stays_eager() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let first = executor.acquire().unwrap();
+    let second = executor.acquire().unwrap();
+    mock::clear_calls();
+    mock::clear_launches();
+    executor
+        .step(&[decode(first, 1), decode(second, 3)])
+        .unwrap();
+    assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+    assert_eq!(executor.graph_bucket_count(), 0);
+    let actual: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|launch| launch.grid)
+        .collect();
+    let expected: Vec<_> = golden(4, 2).into_iter().map(|(_, grid)| grid).collect();
+    assert_eq!(actual, expected);
+}
+
 struct TestNpy {
     descr: &'static str,
     shape: Vec<usize>,
@@ -910,6 +1150,29 @@ fn capture_mode_uses_spec_layout_and_one_token_parallel_step() {
 }
 
 #[test]
+fn capture_graph_parity_compares_eager_and_replay_bit_for_bit() {
+    let ctx = context();
+    let package = tiny_package();
+    let kernels = kernels();
+    let captures = Directory::new();
+    write_spec_capture(&captures.0);
+    mock::clear_graph_launches();
+    let report = super::capture::run_capture_graph_parity_without_reference(
+        &ctx,
+        &package,
+        &kernels.0,
+        &captures.0,
+        "decode_000003",
+        &ExecutorOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.first_difference, None);
+    assert!(report.steps_compared >= 3, "{}", report.steps_compared);
+    assert!(report.replay_steps >= 2, "{}", report.replay_steps);
+    assert_eq!(mock::graph_launch_count(), report.replay_steps);
+}
+
+#[test]
 fn e1_mock_path_reports_both_profiles() {
     let ctx = context();
     let package = tiny_package();
@@ -1068,6 +1331,65 @@ fn cublas_backend_replaces_exactly_the_ten_triton_gemms_in_order() {
     );
     assert_eq!(names[2], "cublas_bf16_gemm");
     assert_eq!(names[6], "w8a16_gemm");
+}
+
+#[test]
+fn cuda_graph_capture_adds_no_cublas_heuristic_calls() {
+    use crate::cuda::cublaslt::mock::{self as cublas_mock, Call};
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let count = |calls: &[Call], heuristic: bool| {
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::Heuristic { .. }) == heuristic)
+            .count()
+    };
+
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        ..ExecutorOptions::default()
+    };
+    let mut eager = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = eager.acquire().unwrap();
+    cublas_mock::clear_calls();
+    eager.step(&[decode(request, 2)]).unwrap();
+    let eager_calls = cublas_mock::calls();
+    let (eager_heuristics, eager_matmuls) = (
+        count(&eager_calls, true),
+        eager_calls
+            .iter()
+            .filter(|call| matches!(call, Call::Matmul { .. }))
+            .count(),
+    );
+    assert!(eager_heuristics > 0 && eager_matmuls > 0);
+
+    // Graph first step = eager warmup + capture enqueue: matmuls double, heuristics do not.
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut graph = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = graph.acquire().unwrap();
+    let decodes = [decode(request, 2)];
+    cublas_mock::clear_calls();
+    graph.step(&decodes).unwrap();
+    let calls = cublas_mock::calls();
+    assert_eq!(count(&calls, true), eager_heuristics);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::Matmul { .. }))
+            .count(),
+        2 * eager_matmuls
+    );
+    graph.commit(request, 1).unwrap();
+
+    // Replay enqueues no cuBLASLt calls from the host at all.
+    cublas_mock::clear_calls();
+    graph.step(&decodes).unwrap();
+    assert!(cublas_mock::calls().is_empty());
 }
 
 #[test]
@@ -2271,7 +2593,7 @@ fn ranges_hold_several_qsa_layers_each_with_its_own_caches_and_outputs() {
     ] {
         assert_ne!(address(3, buffer), address(7, buffer), "{buffer:?}");
     }
-    // Scores are per layer too: the selection tie rule reads them after the whole range ran.
+    // Scores are per layer too and remain addressable after the whole range ran.
     assert_ne!(
         address(3, qsa::Buffer::Scores),
         address(7, qsa::Buffer::Scores)
@@ -2281,6 +2603,58 @@ fn ranges_hold_several_qsa_layers_each_with_its_own_caches_and_outputs() {
         address(7, qsa::Buffer::QueryStart)
     );
     executor.commit(request, 1).unwrap();
+}
+
+#[test]
+fn cuda_graph_covers_six_qsa_layers_with_fixed_per_layer_caches() {
+    let ctx = context();
+    let package = hybrid_package_through(23, false);
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    assert_eq!(kinds.iter().filter(|&&qsa| qsa).count(), 6);
+    let cache_addresses: Vec<_> = [3, 7, 11, 15, 19, 23]
+        .into_iter()
+        .map(|position| {
+            match executor
+                .qsa_operand(position, qsa::Buffer::KeyCache)
+                .unwrap()
+            {
+                QsaOperand::Bf16(buffer) => buffer.address(),
+                _ => unreachable!(),
+            }
+        })
+        .collect();
+    let request = executor.acquire().unwrap();
+    executor
+        .initialize(request, &fresh_state_for(&kinds))
+        .unwrap();
+    executor.step(&[decode(request, 2)]).unwrap();
+    assert_eq!(
+        mock::captured_launches()
+            .iter()
+            .filter(|launch| launch.name == "qsa_select_kernel")
+            .count(),
+        6
+    );
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 1).unwrap();
+    mock::clear_graph_launches();
+    executor.step(&[decode(request, 2)]).unwrap();
+    assert_eq!(mock::graph_launch_count(), 1);
+    for (position, &address) in [3, 7, 11, 15, 19, 23].into_iter().zip(&cache_addresses) {
+        match executor
+            .qsa_operand(position, qsa::Buffer::KeyCache)
+            .unwrap()
+        {
+            QsaOperand::Bf16(buffer) => assert_eq!(buffer.address(), address),
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]
@@ -2475,11 +2849,20 @@ fn real_package_validates_and_reports_its_device_footprint() {
     let ctx = context();
     // No free memory: load validates the package, computes the footprint and stops there.
     mock::set_memory_info(0, 64 << 30);
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        host_dir: std::env::var_os("SM80_PLE_DIR").map(PathBuf::from),
+        ..ExecutorOptions::default()
+    };
+    let (options, _) = if options.host_dir.is_some() {
+        open_host_tensors(mapped.bytes(), &options).unwrap()
+    } else {
+        (options, 0.0)
+    };
     for max_context in [4096, 32768] {
         let options = ExecutorOptions {
-            gemm: GemmBackend::MockCublas,
             max_context: Some(max_context),
-            ..ExecutorOptions::default()
+            ..options.clone()
         };
         let error = Layer0Executor::load_with_options(
             &ctx,
@@ -2607,6 +2990,28 @@ fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requ
         assert_eq!(routers, (4 + 2) * 4);
     }
 
+    let partial_options = ExecutorOptions {
+        layers: Some((0, 2)),
+        ..options.clone()
+    };
+    let mut partial_envelope = envelope.clone();
+    partial_envelope.rank_output = Some(compare::Envelope {
+        p99: -1.0,
+        max: -1.0,
+    });
+    let executor = load_range(&ctx, &package, &directory, &partial_options).unwrap();
+    let report = replay::replay_with_executor(
+        executor,
+        &capture.0,
+        &replay::ReplayOptions {
+            envelope: Some(&partial_envelope),
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert!(report.passed, "partial ranges must skip rank_output");
+
     // A capture whose next step does not continue the committed positions is rejected.
     write_npz(
         &capture.0.join("decode_000001.npz"),
@@ -2625,6 +3030,41 @@ fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requ
     .err()
     .unwrap();
     assert!(error.to_string().contains("outside this step"), "{error}");
+}
+
+#[test]
+fn replay_rejects_out_of_vocab_ids_instead_of_using_captured_streams() {
+    let capture = Directory::new();
+    let mut arrays = light_step_arrays(&[0, 1]);
+    arrays.retain(|(name, _)| name != "input_ids");
+    arrays.push((
+        "input_ids".to_owned(),
+        values_i64(&[2], &[TEST_VOCAB as i64, TEST_VOCAB as i64]),
+    ));
+    write_npz(&capture.0.join("prefill_000000.npz"), arrays);
+    let ctx = context();
+    let package = hybrid_package_through(3, true);
+    let (directory, table, qsa) = (kernels(), embedding_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let error = replay::replay_with_executor(
+        executor,
+        &capture.0,
+        &replay::ReplayOptions {
+            envelope: None,
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error.to_string().contains("embedding lookup failed"),
+        "{error}"
+    );
 }
 
 #[test]

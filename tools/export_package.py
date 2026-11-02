@@ -5,7 +5,8 @@ The PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard t
 `host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
 maps those files read-only and checks every hash before use. `--embedding` (ranges starting at
 layer 0, PP rank 0) adds the BF16 token embedding the same way, as host tensor
-`embed_tokens.weight`.
+`embed_tokens.weight`. `--reference-weights` also leaves unchanged direct device weights in their
+checkpoint shards; fused, padded, stacked and quantized tensors stay embedded.
 """
 
 import argparse
@@ -619,15 +620,26 @@ class ConfigValue:
 
 
 class HostTensor:
-    def __init__(self, name, source):
+    def __init__(self, name, source, dtype=None, shape=None, layout="row-major"):
         self.name = name
         self.source = source
-        self.dtype = source.dtype
-        self.shape = source.shape
+        self.dtype = source.dtype if dtype is None else dtype
+        self.shape = source.shape if shape is None else tuple(shape)
+        self.layout = layout
         self.file = Path(source.shard.path).name
         self.offset = source.shard.data_start + source.start
         self.byte_length = source.byte_length
         self.sha256 = None
+
+
+def by_reference(tensor):
+    """Unchanged one-source tensors can point into their checkpoint shard."""
+    if tensor.transform not in ("copy", "reshape-row-major") or len(tensor.sources) != 1:
+        return None
+    source = tensor.sources[0]
+    return HostTensor(
+        tensor.name, source, tensor.dtype, tensor.shape, tensor.layout,
+    )
 
 
 def build_ple(checkpoint, layer):
@@ -770,7 +782,7 @@ def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
         )
     for tensor in host:
         lines.append(
-            f"host_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} row-major "
+            f"host_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} {tensor.layout} "
             f"{tensor.file} {tensor.offset} {tensor.byte_length} {tensor.sha256}"
         )
     for tensor in tensors:
@@ -797,9 +809,10 @@ def build_manifest(checkpoint, tensors, host, layers, project_root):
     raise ExportError("manifest offsets did not converge")
 
 
-def export_package(layers, checkpoint_dir, output_file, embedding=False):
+def export_package(layers, checkpoint_dir, output_file, embedding=False, reference_weights=False):
     """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix.
-    `embedding` adds the token embedding as a host tensor (ranges that start at layer 0)."""
+    `embedding` adds the token embedding as a host tensor (ranges that start at layer 0).
+    `reference_weights` leaves unchanged direct device weights in the checkpoint."""
     first, last = (layers, layers) if isinstance(layers, int) else layers
     layers = list(range(first, last + 1))
     if not layers or first < 0:
@@ -835,6 +848,12 @@ def export_package(layers, checkpoint_dir, output_file, embedding=False):
                 (text["vocab_size"], text["hidden_size"]),
             )
             host.append(HostTensor("embed_tokens.weight", source))
+        reference_count = 0
+        if reference_weights:
+            referenced = [by_reference(tensor) for tensor in tensors]
+            reference_count = sum(tensor is not None for tensor in referenced)
+            host.extend(tensor for tensor in referenced if tensor is not None)
+            tensors = [tensor for tensor, reference in zip(tensors, referenced) if reference is None]
         for tensor in tensors:
             tensor.hash()
         hash_host_tensors(host)
@@ -872,6 +891,7 @@ def export_package(layers, checkpoint_dir, output_file, embedding=False):
             "sha256": sha256_file(output),
             "tensor_count": len(tensors),
             "host_tensor_count": len(host),
+            "device_reference_count": reference_count,
         }
     finally:
         checkpoint.close()
@@ -884,6 +904,7 @@ def main():
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--embedding", action="store_true", help="add embed_tokens as a host tensor (first layer 0)")
+    parser.add_argument("--reference-weights", action="store_true", help="reference unchanged direct weights in the checkpoint")
     args = parser.parse_args()
     if (args.layer is None) == (args.layers is None):
         parser.error("use exactly one of --layer or --layers")
@@ -893,7 +914,10 @@ def main():
     else:
         layers = args.layer
     try:
-        result = export_package(layers, args.checkpoint, args.output, embedding=args.embedding)
+        result = export_package(
+            layers, args.checkpoint, args.output, embedding=args.embedding,
+            reference_weights=args.reference_weights,
+        )
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")
     print(json.dumps(result, sort_keys=True))

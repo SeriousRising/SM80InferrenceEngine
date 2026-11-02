@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -45,6 +45,10 @@ pub struct BenchmarkReport {
     pub host_split: Vec<(&'static str, TimingSummary)>,
     pub gpu: TimingSummary,
     pub kernels: Vec<KernelBenchmark>,
+    /// CUDA graphs: total instantiate time across bench steps that captured a bucket.
+    pub graph_instantiate_seconds: Option<f64>,
+    /// Bench steps that ran as one `cuGraphLaunch`.
+    pub graph_replay_steps: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -327,12 +331,19 @@ pub(super) fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
             gpu: summarize(values),
         })
         .collect();
+    let graph_instantiate_seconds = steps
+        .iter()
+        .filter_map(|step| step.graph.instantiate_seconds)
+        .reduce(|total, seconds| total + seconds);
+    let graph_replay_steps = steps.iter().filter(|step| step.graph.replay).count();
     BenchmarkReport {
         steps,
         host_enqueue,
         host_split,
         gpu,
         kernels,
+        graph_instantiate_seconds,
+        graph_replay_steps,
     }
 }
 
@@ -445,17 +456,43 @@ fn compare_request(
         );
         let selected = expected.get(&(prefix.clone() + "selected"))?;
         expect_shape(selected, &[tokens, qsa::SELECTION_STRIDE])?;
-        for (expected, snapshot) in selected
+        let exact_ties = expected.arrays.get(&(prefix.clone() + "qsa_exact_tie"));
+        let tied_blocks = expected.arrays.get(&(prefix.clone() + "qsa_tied_blocks"));
+        for (row, (expected, snapshot)) in selected
             .i32()?
             .chunks(qsa::SELECTION_STRIDE)
             .zip(&actual.snapshots)
+            .enumerate()
         {
             if expected != snapshot.qsa_selection {
-                // The reference's scores are not exported; ties are judged on the native scores.
+                let tied = match (exact_ties, tied_blocks) {
+                    (Some(exact), Some(blocks)) if exact.bool()?.get(row) == Some(&true) => {
+                        let width = blocks.shape.get(1).copied().ok_or_else(|| {
+                            ExecutorError::Npz("qsa_tied_blocks must be a matrix".to_owned())
+                        })?;
+                        if blocks.shape.first() != Some(&tokens) || width == 0 {
+                            return Err(ExecutorError::Npz(
+                                "qsa_tied_blocks has the wrong shape".to_owned(),
+                            ));
+                        }
+                        let blocks = blocks.i32()?;
+                        Some(
+                            blocks[row * width..(row + 1) * width]
+                                .iter()
+                                .filter(|&&block| block >= 0)
+                                .map(|&block| block as usize)
+                                .collect::<BTreeSet<_>>(),
+                        )
+                    }
+                    _ => None,
+                };
+                let complete_blocks =
+                    usize::try_from(snapshot.position + 1).unwrap_or(0) / qsa::COMPRESS_RATIO;
                 if super::compare::selection_tie(
                     &snapshot.qsa_selection,
                     expected,
-                    &snapshot.qsa_scores,
+                    complete_blocks,
+                    tied.as_ref(),
                     qsa::COMPRESS_RATIO,
                 ) {
                     comparison.selection_tie_exceptions += 1;

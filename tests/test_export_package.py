@@ -209,7 +209,7 @@ def parse_package(data, host=None):
         fields = line.split()
         if fields[0] == 'host_tensor' and host is not None:
             host[fields[1]] = {
-                'dtype': fields[2], 'shape': fields[3], 'file': fields[5],
+                'dtype': fields[2], 'shape': fields[3], 'layout': fields[4], 'file': fields[5],
                 'offset': int(fields[6]), 'byte_length': int(fields[7]), 'sha256': fields[8],
             }
         fields = line.split()
@@ -335,6 +335,38 @@ class ExportPackageTests(unittest.TestCase):
                 self.assertIn(
                     f"checkpoint {shard} {hashlib.sha256((checkpoint / shard).read_bytes()).hexdigest()}",
                     lines,
+                )
+
+    def test_reference_weights_match_embedded_upload_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            make_checkpoint(checkpoint)
+            export_package(0, checkpoint, root / 'embedded.qep')
+            result = export_package(0, checkpoint, root / 'reference.qep', reference_weights=True)
+            embedded_data = (root / 'embedded.qep').read_bytes()
+            reference_data = (root / 'reference.qep').read_bytes()
+            _, embedded, _ = parse_package(embedded_data)
+            host = {}
+            _, referenced, provenance = parse_package(reference_data, host)
+            self.assertEqual(result['device_reference_count'], 11)
+            self.assertEqual(len(host), 11)
+            self.assertEqual(len(referenced), 14)
+            self.assertLess(len(reference_data), len(embedded_data))
+            for name, descriptor in host.items():
+                shard = (checkpoint / descriptor['file']).read_bytes()
+                stored = shard[descriptor['offset']:descriptor['offset'] + descriptor['byte_length']]
+                original = embedded[name]
+                self.assertEqual(stored, payload(embedded_data, original), name)
+                self.assertEqual(descriptor['sha256'], original['sha256'], name)
+                self.assertEqual(descriptor['dtype'], original['dtype'], name)
+                self.assertEqual(descriptor['shape'], original['shape'], name)
+                self.assertEqual(descriptor['layout'], original['layout'], name)
+                self.assertEqual(provenance[name][0], 'host-copy')
+            for name, descriptor in referenced.items():
+                self.assertEqual(
+                    payload(reference_data, descriptor), payload(embedded_data, embedded[name]), name,
                 )
 
     def test_layer_range_with_ple_keeps_the_table_outside_the_package(self):
