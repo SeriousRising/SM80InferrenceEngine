@@ -22,8 +22,8 @@ use crate::cuda::{
     LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
-    DType, ExecutionPackage, ExecutionShape, Layout, PackageError, StateBuffer, Tolerance,
-    ValidatedPackage, sha256,
+    DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError,
+    StateBuffer, Tolerance, ValidatedPackage, sha256,
 };
 use crate::host_tensors::HostTensors;
 use crate::ple::PleHost;
@@ -185,14 +185,15 @@ pub fn open_host_tensors(
     let mut options = options.clone();
     let package = ExecutionPackage::parse(package_bytes)?;
     let descriptors = &package.manifest().host_tensors;
-    if descriptors.is_empty() || options.host_tensors.is_some() {
+    let device_descriptors = &package.manifest().device_tensors;
+    if (descriptors.is_empty() && device_descriptors.is_empty()) || options.host_tensors.is_some() {
         return Ok((options, 0.0));
     }
     let directory = options.host_dir.clone().ok_or_else(|| {
-        ExecutorError::Ple("the package has host tensors; pass their directory".to_owned())
+        ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
     })?;
     let started = Instant::now();
-    let host = HostTensors::open(descriptors, &directory)
+    let host = HostTensors::open_with_device(descriptors, device_descriptors, &directory)
         .map_err(|error| ExecutorError::Ple(error.to_string()))?;
     options.host_tensors = Some(Arc::new(host));
     Ok((options, started.elapsed().as_secs_f64()))
@@ -671,6 +672,7 @@ struct GraphKey {
     tokens_per_request: u32,
     first_layer: u32,
     last_layer: u32,
+    layer_inputs_used: bool,
     qsa_splits: u32,
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
@@ -872,7 +874,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             .enumerate()
             .filter(|(_, layer)| {
                 package
-                    .tensor(&format!("layers.{layer}.ple.kv_proj.weight"))
+                    .tensor_metadata_with_host(
+                        &format!("layers.{layer}.ple.kv_proj.weight"),
+                        options.host_tensors.as_deref(),
+                    )
                     .is_some()
             })
             .map(|(position, _)| position)
@@ -884,7 +889,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let is_qsa = |layer: u32| {
             package
-                .tensor(&format!("layers.{layer}.{QSA_MARKER}"))
+                .tensor_metadata_with_host(
+                    &format!("layers.{layer}.{QSA_MARKER}"),
+                    options.host_tensors.as_deref(),
+                )
                 .is_some()
         };
         if matches!(package.manifest().shape, ExecutionShape::GdnDecode(_))
@@ -897,7 +905,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         if strict_shapes {
             let ple_layer = package_layers.iter().copied().find(|layer| {
                 package
-                    .tensor(&format!("layers.{layer}.ple.kv_proj.weight"))
+                    .tensor_metadata_with_host(
+                        &format!("layers.{layer}.ple.kv_proj.weight"),
+                        options.host_tensors.as_deref(),
+                    )
                     .is_some()
             });
             let qsa_layers: Vec<u32> = package_layers
@@ -959,6 +970,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                         is_device_host_tensor(&descriptor.name) && selected(&descriptor.name)
                     })
                     .map(|descriptor| descriptor.byte_length as usize)
+                    .sum::<usize>()
+                + package
+                    .manifest()
+                    .device_tensors
+                    .iter()
+                    .filter(|descriptor| selected(&descriptor.name))
+                    .map(|descriptor| {
+                        descriptor.zero_tail_bytes as usize
+                            + descriptor
+                                .ranges
+                                .iter()
+                                .map(|range| range.byte_length as usize)
+                                .sum::<usize>()
+                    })
                     .sum::<usize>(),
             gdn_state: (layers.len() - qsa_count) * StatePools::DEVICE_BYTES,
             qsa_cache: qsa_count * QsaCaches::device_bytes(max_context),
@@ -1049,15 +1074,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                         )
                     }),
             )
+            .chain(
+                package
+                    .manifest()
+                    .device_tensors
+                    .iter()
+                    .filter(|descriptor| selected(&descriptor.name))
+                    .map(|descriptor| {
+                        (
+                            descriptor.name.clone(),
+                            descriptor.dtype,
+                            descriptor.zero_tail_bytes
+                                + descriptor
+                                    .ranges
+                                    .iter()
+                                    .map(|range| range.byte_length)
+                                    .sum::<u64>(),
+                        )
+                    }),
+            )
             .collect();
         let mut tensors = HashMap::new();
         let mut staged_bytes = 0;
         for (name, dtype, byte_length) in selected_tensors {
-            let (_, _, _, bytes) = package
-                .tensor_with_host(&name, options.host_tensors.as_deref())
-                .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
-            let (staged, uploaded) =
-                upload_tensor(ctx, &stream, &name, dtype, bytes, &mut tensors)?;
+            let (staged, uploaded) = if let Some((descriptor, ranges)) = options
+                .host_tensors
+                .as_deref()
+                .and_then(|host| host.device(&name))
+            {
+                upload_device_tensor(ctx, &stream, descriptor, &ranges, &mut tensors)?
+            } else {
+                let (_, _, _, bytes) = package
+                    .tensor_with_host(&name, options.host_tensors.as_deref())
+                    .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+                upload_tensor(ctx, &stream, &name, dtype, &bytes, &mut tensors)?
+            };
             timing.pinned_staging_seconds += staged.as_secs_f64();
             timing.h2d_upload_seconds += uploaded.as_secs_f64();
             // Pinned staging lives until its copy completes; bound it so a 24-layer package
@@ -1671,10 +1722,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !self.cuda_graph {
             return None;
         }
-        let tokens_per_request = batch[0].tokens_bf16.len() / HC_WIDTH;
+        let tokens_per_request = batch[0].token_count();
         if batch
             .iter()
-            .any(|decode| decode.tokens_bf16.len() / HC_WIDTH != tokens_per_request)
+            .any(|decode| decode.token_count() != tokens_per_request)
         {
             return None;
         }
@@ -1697,6 +1748,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             tokens_per_request: tokens_per_request as u32,
             first_layer: self.layers[0],
             last_layer: *self.layers.last().expect("a nonempty range"),
+            layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
             qsa_splits,
             qsa_scores_tokens,
         })
@@ -3671,6 +3723,72 @@ fn upload_tensor<'ctx>(
     Ok((staged, uploaded))
 }
 
+fn upload_device_tensor<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    descriptor: &DeviceTensorDescriptor,
+    ranges: &[&[u8]],
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+) -> Result<(Duration, Duration), ExecutorError> {
+    let mut staged = Duration::ZERO;
+    let mut uploaded = Duration::ZERO;
+    let zero_tail = descriptor.zero_tail_bytes as usize;
+    macro_rules! upload {
+        ($type:ty, $variant:ident, $convert:expr) => {{
+            let width = std::mem::size_of::<$type>();
+            let elements =
+                (ranges.iter().map(|range| range.len()).sum::<usize>() + zero_tail) / width;
+            let device = ctx.allocate::<$type>(elements)?;
+            let mut offset = 0;
+            for bytes in ranges {
+                let elements = bytes.len() / width;
+                let started = Instant::now();
+                let mut host = ctx.allocate_pinned::<$type>(elements)?;
+                for (target, source) in host
+                    .as_mut_slice()?
+                    .iter_mut()
+                    .zip(bytes.chunks_exact(width))
+                {
+                    *target = $convert(source);
+                }
+                staged += started.elapsed();
+                let started = Instant::now();
+                stream.copy_from_host_range_async(&host, &device, offset)?;
+                uploaded += started.elapsed();
+                offset += elements;
+            }
+            if zero_tail != 0 {
+                let elements = zero_tail / width;
+                let started = Instant::now();
+                let mut host = ctx.allocate_pinned::<$type>(elements)?;
+                host.as_mut_slice()?.fill(0 as $type);
+                staged += started.elapsed();
+                let started = Instant::now();
+                stream.copy_from_host_range_async(&host, &device, offset)?;
+                uploaded += started.elapsed();
+            }
+            tensors.insert(descriptor.name.clone(), TensorBuffer::$variant(device));
+        }};
+    }
+    match descriptor.dtype {
+        DType::U8 | DType::Fp8E4m3 => upload!(u8, U8, |source: &[u8]| source[0]),
+        DType::I8 => upload!(i8, I8, |source: &[u8]| source[0] as i8),
+        DType::I32 => upload!(i32, I32, |source: &[u8]| i32::from_le_bytes(
+            source.try_into().unwrap()
+        )),
+        DType::I64 => upload!(i64, I64, |source: &[u8]| i64::from_le_bytes(
+            source.try_into().unwrap()
+        )),
+        DType::Bf16 | DType::F16 => upload!(u16, Bf16, |source: &[u8]| u16::from_le_bytes(
+            source.try_into().unwrap()
+        )),
+        DType::F32 => upload!(f32, F32, |source: &[u8]| f32::from_bits(
+            u32::from_le_bytes(source.try_into().unwrap())
+        )),
+    }
+    Ok((staged, uploaded))
+}
+
 fn validate_package(
     package: &ValidatedPackage<'_>,
     layers: &[u32],
@@ -3707,8 +3825,8 @@ fn validate_package(
             );
         for (group, spec) in specs {
             let name = format!("layers.{layer}.{group}{}", spec.name);
-            let (dtype, shape, layout, _) = package
-                .tensor_with_host(&name, host)
+            let (dtype, shape, layout) = package
+                .tensor_metadata_with_host(&name, host)
                 .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
             if dtype != spec.dtype || dimensions(shape) != spec.shape || layout != spec.layout {
                 return Err(ExecutorError::InvalidPackage(format!(
@@ -3724,7 +3842,8 @@ fn validate_package(
             .host_tensors
             .iter()
             .filter(|tensor| is_device_host_tensor(&tensor.name))
-            .count();
+            .count()
+        + package.manifest().device_tensors.len();
     if actual != expected {
         return Err(ExecutorError::InvalidPackage(
             "unexpected extra tensors".to_owned(),

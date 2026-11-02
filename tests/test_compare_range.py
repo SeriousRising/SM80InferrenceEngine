@@ -103,9 +103,14 @@ class PoolTest(unittest.TestCase):
         decoders = [types.SimpleNamespace(index=0)]
         document = compare_range.envelope_document("capture", decoders, {"chained": {0: report}}, rank)
         self.assertEqual(document["format"], "sm80-replay-envelope/v1")
+        self.assertEqual(document["status"], "PASS")
         self.assertEqual(document["envelope"]["0"]["chained"]["streams"]["max"], 0.25)
         self.assertEqual(document["qsa_selection_ties"]["0"]["chained"], report.reference_ties)
         self.assertNotIn("rank_output", document)
+        failed = compare_range.envelope_document(
+            "capture", decoders, {"chained": {0: report}}, rank, status="FAIL",
+        )
+        self.assertEqual(failed["status"], "FAIL")
 
     def test_rank_output_layer_is_detected_from_the_capture(self):
         arrays = {"input_streams": None, "layer03_input_streams": None, "layer23_input_streams": None}

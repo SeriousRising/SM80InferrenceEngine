@@ -998,6 +998,16 @@ impl<'ctx> Stream<'ctx> {
         destination: &DeviceBuffer<'ctx, T>,
         destination_offset: usize,
     ) -> Result<()> {
+        self.copy_from_host_range_async(source, destination, destination_offset)?;
+        self.record_event()?.synchronize()
+    }
+
+    pub fn copy_from_host_range_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, T>,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+    ) -> Result<()> {
         let destination_end = destination_offset.checked_add(source.len);
         if destination_end.is_none_or(|end| end > destination.len) {
             return Err(CudaError::InvalidLength {
@@ -1026,7 +1036,7 @@ impl<'ctx> Stream<'ctx> {
             Resource::Device(Rc::clone(&destination.allocation)),
             Resource::Host(Rc::clone(&source.allocation)),
         ]);
-        self.record_event()?.synchronize()
+        Ok(())
     }
 
     pub fn copy_to_host<T: Element>(

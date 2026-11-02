@@ -410,30 +410,30 @@ fn load_uploads_with_one_fence() {
 }
 
 #[test]
-fn by_reference_weights_upload_the_same_bytes_as_embedded_weights() {
+fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
     let ctx = context();
     mock::enable_upload_contents();
     let directory = kernels();
     let checkpoint = Directory::new();
     let reference_name = "layers.0.linear_attn.dt_bias";
-    let reference_bytes = [0x34, 0x12];
+    let reference_bytes = [0x34, 0x12, 0x56, 0x78, 0, 0];
     std::fs::write(
         checkpoint.0.join("weights.bin"),
-        [0, 0, 0, reference_bytes[0], reference_bytes[1]],
+        [0, 0, 0, 0x34, 0x12, 0, 0, 0, 0, 0x56, 0x78],
     )
     .unwrap();
     let tensors: Vec<_> = TENSOR_SPECS
         .iter()
         .map(|spec| {
-            let payload = if spec.name == "linear_attn.dt_bias" {
-                reference_bytes.to_vec()
+            let (shape, payload) = if spec.name == "linear_attn.dt_bias" {
+                (vec![3], reference_bytes.to_vec())
             } else {
-                vec![0; spec.dtype.byte_width() as usize]
+                (vec![1], vec![0; spec.dtype.byte_width() as usize])
             };
             (
                 format!("layers.0.{}", spec.name),
                 spec.dtype,
-                vec![1],
+                shape,
                 payload,
             )
         })
@@ -442,9 +442,14 @@ fn by_reference_weights_upload_the_same_bytes_as_embedded_weights() {
     let embedded = build_package(&tensors, std::slice::from_ref(&shape));
     let extra = [
         shape,
+        format!("device_tensor {reference_name} bf16 3 row-major 2 2"),
         format!(
-            "host_tensor {reference_name} bf16 1 row-major weights.bin 3 2 {}",
-            digest_hex(sha256(&reference_bytes).as_bytes())
+            "device_range {reference_name} weights.bin 3 2 {}",
+            digest_hex(sha256(&reference_bytes[..2]).as_bytes())
+        ),
+        format!(
+            "device_range {reference_name} weights.bin 9 2 {}",
+            digest_hex(sha256(&reference_bytes[2..4]).as_bytes())
         ),
         format!("provenance {reference_name} host-copy synthetic.source"),
     ];
@@ -454,10 +459,14 @@ fn by_reference_weights_upload_the_same_bytes_as_embedded_weights() {
         .cloned()
         .collect();
     let referenced = build_package(&referenced_tensors, &extra);
-    assert!(referenced.len() < embedded.len());
 
     let _embedded = load(&ctx, &embedded, &directory);
     let mut embedded_uploads = mock::upload_contents();
+    let embedded_range = embedded_uploads
+        .iter()
+        .position(|bytes| bytes == &reference_bytes)
+        .unwrap();
+    embedded_uploads.remove(embedded_range);
     embedded_uploads.sort();
     mock::clear_uploads();
     let options = ExecutorOptions {
@@ -467,8 +476,24 @@ fn by_reference_weights_upload_the_same_bytes_as_embedded_weights() {
     let options = open_host_tensors(&referenced, &options).unwrap().0;
     let _referenced = load_with(&ctx, &referenced, &directory, &options).unwrap();
     let mut referenced_uploads = mock::upload_contents();
+    let tail = referenced_uploads.split_off(referenced_uploads.len() - 3);
+    assert_eq!(
+        tail,
+        [
+            reference_bytes[..2].to_vec(),
+            reference_bytes[2..4].to_vec(),
+            reference_bytes[4..].to_vec(),
+        ]
+    );
     referenced_uploads.sort();
     assert_eq!(referenced_uploads, embedded_uploads);
+    std::fs::write(checkpoint.0.join("weights.bin"), [0; 11]).unwrap();
+    let options = ExecutorOptions {
+        host_dir: Some(checkpoint.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let error = open_host_tensors(&referenced, &options).err().unwrap();
+    assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
 }
 
 #[test]
@@ -895,6 +920,58 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
         super::outputs_first_bit_difference(&eager_output, &replay_output),
         None
     );
+}
+
+#[test]
+fn cuda_graph_id_only_requests_use_token_count() {
+    let ctx = context();
+    let package = hybrid_package_through(3, true);
+    let (directory, table, qsa) = (kernels(), embedding_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize(request, &fresh_state()).unwrap();
+    let embedded = || DecodeRequest {
+        tokens_bf16: Vec::new(),
+        token_ids: vec![2, 5],
+        ..decode(request, 0)
+    };
+    executor.step(&[embedded()]).unwrap();
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 1).unwrap();
+    mock::clear_graph_launches();
+    executor.step(&[embedded()]).unwrap();
+    assert_eq!(mock::graph_launch_count(), 1);
+}
+
+#[test]
+fn cuda_graph_key_distinguishes_layer_input_mode() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize(request, &fresh_state()).unwrap();
+    executor.step(&[decode(request, 2)]).unwrap();
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 1).unwrap();
+    let input = || LayerInput {
+        streams_bf16: vec![0; 2 * HC_WIDTH],
+        block_bf16: vec![0; 2 * HIDDEN_SIZE],
+        injection_bf16: vec![0; 2 * HC_STREAMS],
+    };
+    let mut isolated = decode(request, 2);
+    isolated.layer_inputs = (1..4).map(|_| input()).collect();
+    executor.step(&[isolated]).unwrap();
+    assert_eq!(executor.graph_bucket_count(), 2);
 }
 
 #[test]

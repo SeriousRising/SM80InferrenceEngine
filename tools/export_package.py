@@ -5,8 +5,8 @@ The PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard t
 `host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
 maps those files read-only and checks every hash before use. `--embedding` (ranges starting at
 layer 0, PP rank 0) adds the BF16 token embedding the same way, as host tensor
-`embed_tokens.weight`. `--reference-weights` also leaves unchanged direct device weights in their
-checkpoint shards; fused, padded, stacked and quantized tensors stay embedded.
+`embed_tokens.weight`. `--reference-weights` assembles device tensors from ordered checkpoint
+ranges plus an optional zero tail. Only data changed by quantization or dtype conversion stays embedded.
 """
 
 import argparse
@@ -632,14 +632,44 @@ class HostTensor:
         self.sha256 = None
 
 
+class DeviceRange:
+    def __init__(self, source):
+        self.path = source.shard.path
+        self.file = Path(source.shard.path).name
+        self.offset = source.shard.data_start + source.start
+        self.byte_length = source.byte_length
+        self.sha256 = None
+
+
+class DeviceTensor:
+    def __init__(self, tensor, ranges, zero_tail):
+        self.name = tensor.name
+        self.dtype = tensor.dtype
+        self.shape = tensor.shape
+        self.layout = tensor.layout
+        self.sources = tensor.sources
+        self.ranges = ranges
+        self.zero_tail = zero_tail
+
+
 def by_reference(tensor):
-    """Unchanged one-source tensors can point into their checkpoint shard."""
-    if tensor.transform not in ("copy", "reshape-row-major") or len(tensor.sources) != 1:
+    """Byte-preserving copies, joins and stacks can reference ordered checkpoint ranges."""
+    transforms = {"copy", "reshape-row-major", "concat0", "concat0-zero-pad16", "stack0", "stack0-gate-up"}
+    if tensor.transform not in transforms or any(not hasattr(source, "shard") for source in tensor.sources):
         return None
-    source = tensor.sources[0]
-    return HostTensor(
-        tensor.name, source, tensor.dtype, tensor.shape, tensor.layout,
-    )
+    ranges = []
+    for source in tensor.sources:
+        current = DeviceRange(source)
+        previous = ranges[-1] if ranges else None
+        if previous and previous.path == current.path and previous.offset + previous.byte_length == current.offset:
+            previous.byte_length += current.byte_length
+        else:
+            ranges.append(current)
+    referenced_bytes = sum(source.byte_length for source in tensor.sources)
+    zero_tail = tensor.byte_length - referenced_bytes
+    if zero_tail < 0:
+        raise ExportError(f"{tensor.name}: reference ranges exceed the tensor byte length")
+    return DeviceTensor(tensor, ranges, zero_tail)
 
 
 def build_ple(checkpoint, layer):
@@ -734,11 +764,27 @@ def hash_host_tensors(host):
         list(pool.map(run, by_file.items()))
 
 
+def hash_device_tensors(device):
+    by_file = {}
+    for tensor in device:
+        for range_ in tensor.ranges:
+            by_file.setdefault(range_.path, []).append(range_)
+
+    def run(item):
+        path, ranges = item
+        bounds = [(range_.offset, range_.offset + range_.byte_length) for range_ in ranges]
+        for range_, digest in zip(ranges, hash_file_and_ranges(path, bounds)):
+            range_.sha256 = digest
+
+    with ThreadPoolExecutor(max_workers=min(8, len(by_file) or 1)) as pool:
+        list(pool.map(run, by_file.items()))
+
+
 def align(value):
     return (value + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
 
 
-def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
+def manifest_lines(checkpoint, tensors, host, device, layers, file_bytes, project_root):
     text = checkpoint.config["text_config"]
     qsa = any(is_qsa_layer(text, layer) for layer in layers)
     gdn = not all(is_qsa_layer(text, layer) for layer in layers)
@@ -785,19 +831,32 @@ def manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root):
             f"host_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} {tensor.layout} "
             f"{tensor.file} {tensor.offset} {tensor.byte_length} {tensor.sha256}"
         )
+    for tensor in device:
+        lines.append(
+            f"device_tensor {tensor.name} {tensor.dtype} {format_shape(tensor.shape)} "
+            f"{tensor.layout} {len(tensor.ranges)} {tensor.zero_tail}"
+        )
+        for range_ in tensor.ranges:
+            lines.append(
+                f"device_range {tensor.name} {range_.file} {range_.offset} "
+                f"{range_.byte_length} {range_.sha256}"
+            )
     for tensor in tensors:
         sources = ",".join(source.name for source in tensor.sources)
         lines.append(f"provenance {tensor.name} {tensor.transform} {sources}")
     for tensor in host:
         lines.append(f"provenance {tensor.name} host-copy {tensor.source.name}")
+    for tensor in device:
+        sources = ",".join(source.name for source in tensor.sources)
+        lines.append(f"provenance {tensor.name} host-copy {sources}")
     lines.append("end")
     return lines
 
 
-def build_manifest(checkpoint, tensors, host, layers, project_root):
+def build_manifest(checkpoint, tensors, host, device, layers, project_root):
     file_bytes = 0
     for _ in range(100):
-        lines = manifest_lines(checkpoint, tensors, host, layers, file_bytes, project_root)
+        lines = manifest_lines(checkpoint, tensors, host, device, layers, file_bytes, project_root)
         offset = align(len("\n".join(lines).encode("ascii")) + 1)
         for tensor in tensors:
             tensor.offset = offset
@@ -833,6 +892,7 @@ def export_package(layers, checkpoint_dir, output_file, embedding=False, referen
         project_root = Path(__file__).resolve().parents[1]
         tensors = []
         host = []
+        device = []
         for layer in layers:
             tensors.extend(build_tensors(checkpoint, layer))
             # vLLM attaches PLE to zero-based layer i when i + 1 is in ple_layer_ids (model.py:209-224).
@@ -852,12 +912,13 @@ def export_package(layers, checkpoint_dir, output_file, embedding=False, referen
         if reference_weights:
             referenced = [by_reference(tensor) for tensor in tensors]
             reference_count = sum(tensor is not None for tensor in referenced)
-            host.extend(tensor for tensor in referenced if tensor is not None)
+            device.extend(tensor for tensor in referenced if tensor is not None)
             tensors = [tensor for tensor, reference in zip(tensors, referenced) if reference is None]
         for tensor in tensors:
             tensor.hash()
         hash_host_tensors(host)
-        header = build_manifest(checkpoint, tensors, host, layers, project_root)
+        hash_device_tensors(device)
+        header = build_manifest(checkpoint, tensors, host, device, layers, project_root)
         if tensors[0].offset != align(len(header)):
             raise ExportError("internal manifest alignment error")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -892,6 +953,7 @@ def export_package(layers, checkpoint_dir, output_file, embedding=False, referen
             "tensor_count": len(tensors),
             "host_tensor_count": len(host),
             "device_reference_count": reference_count,
+            "device_range_count": sum(len(tensor.ranges) for tensor in device),
         }
     finally:
         checkpoint.close()

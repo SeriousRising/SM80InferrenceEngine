@@ -200,7 +200,7 @@ def add_layer(dense, routed, prefix, hidden, hc_count, lowrank, value_heads, val
             )
 
 
-def parse_package(data, host=None):
+def parse_package(data, host=None, device=None):
     header_end = data.index(b'end\n') + 4
     lines = data[:header_end].decode('ascii').splitlines()
     tensors = {}
@@ -212,6 +212,16 @@ def parse_package(data, host=None):
                 'dtype': fields[2], 'shape': fields[3], 'layout': fields[4], 'file': fields[5],
                 'offset': int(fields[6]), 'byte_length': int(fields[7]), 'sha256': fields[8],
             }
+        if fields[0] == 'device_tensor' and device is not None:
+            device[fields[1]] = {
+                'dtype': fields[2], 'shape': fields[3], 'layout': fields[4],
+                'range_count': int(fields[5]), 'zero_tail': int(fields[6]), 'ranges': [],
+            }
+        if fields[0] == 'device_range' and device is not None:
+            device[fields[1]]['ranges'].append({
+                'file': fields[2], 'offset': int(fields[3]),
+                'byte_length': int(fields[4]), 'sha256': fields[5],
+            })
         fields = line.split()
         if fields[0] == 'tensor':
             tensors[fields[1]] = {
@@ -348,18 +358,30 @@ class ExportPackageTests(unittest.TestCase):
             embedded_data = (root / 'embedded.qep').read_bytes()
             reference_data = (root / 'reference.qep').read_bytes()
             _, embedded, _ = parse_package(embedded_data)
-            host = {}
-            _, referenced, provenance = parse_package(reference_data, host)
-            self.assertEqual(result['device_reference_count'], 11)
-            self.assertEqual(len(host), 11)
-            self.assertEqual(len(referenced), 14)
+            device = {}
+            _, referenced, provenance = parse_package(reference_data, device=device)
+            self.assertEqual(result['device_reference_count'], 22)
+            self.assertEqual(len(device), 22)
+            self.assertEqual(len(referenced), 3)
+            self.assertEqual(
+                set(referenced),
+                {
+                    'layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q',
+                    'layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale',
+                    'layers.0.linear_attn.A_log',
+                },
+            )
             self.assertLess(len(reference_data), len(embedded_data))
-            for name, descriptor in host.items():
-                shard = (checkpoint / descriptor['file']).read_bytes()
-                stored = shard[descriptor['offset']:descriptor['offset'] + descriptor['byte_length']]
+            for name, descriptor in device.items():
+                stored = b''.join(
+                    (checkpoint / range_['file']).read_bytes()[
+                        range_['offset']:range_['offset'] + range_['byte_length']
+                    ]
+                    for range_ in descriptor['ranges']
+                ) + bytes(descriptor['zero_tail'])
                 original = embedded[name]
                 self.assertEqual(stored, payload(embedded_data, original), name)
-                self.assertEqual(descriptor['sha256'], original['sha256'], name)
+                self.assertEqual(descriptor['range_count'], len(descriptor['ranges']), name)
                 self.assertEqual(descriptor['dtype'], original['dtype'], name)
                 self.assertEqual(descriptor['shape'], original['shape'], name)
                 self.assertEqual(descriptor['layout'], original['layout'], name)

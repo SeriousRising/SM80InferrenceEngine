@@ -334,7 +334,7 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
     return chunks, reports, rank_output
 
 
-def envelope_document(directory, decoders, reports, rank_output) -> dict:
+def envelope_document(directory, decoders, reports, rank_output, status="PASS") -> dict:
     envelope = {}
     selection_ties = {}
     for mode, layers in reports.items():
@@ -347,6 +347,7 @@ def envelope_document(directory, decoders, reports, rank_output) -> dict:
                 selection_ties.setdefault(str(layer), {})[mode] = report.reference_ties
     document = {
         "format": ENVELOPE_FORMAT,
+        "status": status,
         "capture_dir": str(directory),
         "layers": [decoder.index for decoder in decoders],
         "envelope": envelope,
@@ -408,7 +409,7 @@ def main(argv=None) -> int:
         args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     if args.envelope_output:
         args.envelope_output.parent.mkdir(parents=True, exist_ok=True)
-        document = envelope_document(args.capture_dir, decoders, reports, rank_output)
+        document = envelope_document(args.capture_dir, decoders, reports, rank_output, report["status"])
         args.envelope_output.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     return 0 if passed else 1
 

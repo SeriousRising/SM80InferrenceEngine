@@ -73,6 +73,9 @@ impl ReplayEnvelope {
         if root["format"] != ENVELOPE_FORMAT {
             return Err(invalid("unknown format"));
         }
+        if root["status"] != "PASS" {
+            return Err(invalid("the NumPy reference run did not pass"));
+        }
         let envelope = |value: &Value| -> Result<Envelope, ExecutorError> {
             match (value["p99"].as_f64(), value["max"].as_f64()) {
                 (Some(p99), Some(max)) if p99 >= 0.0 && max >= 0.0 => Ok(Envelope { p99, max }),
@@ -667,7 +670,7 @@ mod tests {
 
     #[test]
     fn envelope_files_parse_per_layer_and_mode() {
-        let text = r#"{"format": "sm80-replay-envelope/v1", "layers": [0, 5],
+        let text = r#"{"format": "sm80-replay-envelope/v1", "status": "PASS", "layers": [0, 5],
             "envelope": {"5": {"chained": {"streams": {"p99": 0.001, "max": 0.01, "n": 5}},
                                "isolated": {"streams": {"p99": 0.0005, "max": 0.004}}}},
             "qsa_selection_ties": {"5": {"chained": [{"position": 2048, "blocks": [1, 3]}]}},
@@ -687,6 +690,7 @@ mod tests {
         );
         assert_eq!(envelope.rank_output.unwrap().max, 0.03);
         assert!(ReplayEnvelope::parse(&text.replace("v1", "v0")).is_err());
+        assert!(ReplayEnvelope::parse(&text.replace("PASS", "FAIL")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("\"max\": 0.01", "\"max\": -1")).is_err());
         assert!(ReplayEnvelope::parse(&text.replace("isolated", "other")).is_err());
     }
