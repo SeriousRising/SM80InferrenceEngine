@@ -200,7 +200,29 @@ def run_checks(gpu=False, splitk_only=False):
 
             torch.cuda.synchronize()
             for tensor, array in zip(tensors, arrays, strict=True):
-                array[:] = tensor.cpu().numpy().view(array.dtype)
+                if array.dtype == np.uint16:
+                    array[:] = tensor.cpu().view(torch.int16).numpy().view(np.uint16)
+                else:
+                    array[:] = tensor.cpu().numpy().view(array.dtype)
+
+    def check_e2m1_lut():
+        expected = np.array(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+             -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            dtype=np.float32,
+        )
+        actual = np.full(16, np.nan, dtype=np.float32)
+        arrays = [actual]
+        tensors = device_arrays(arrays)
+        if gpu:
+            moe.nvfp4_e2m1_lut_kernel[(1,)](*tensors, num_warps=1, num_stages=2)
+        else:
+            moe.nvfp4_e2m1_lut_kernel[(1,)](*tensors)
+        copy_back(tensors, arrays)
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        print("PASS e2m1_lut/all16", flush=True)
+
+    check_e2m1_lut()
 
     def launch(spec, grid, arrays, constants, tokens=None):
         tokens = m if tokens is None else tokens
@@ -245,7 +267,7 @@ def run_checks(gpu=False, splitk_only=False):
         # (gate/up two 128-wide K steps per split, down one), so a finalize
         # that drops splits or a wrong split start changes the result. The
         # small K=256 cases cannot see either: their splits 2-4 are all zero.
-        m2, e2, k2, n2 = 1, 4, 1280, 640
+        m2, e2, k2, n2 = 3, 4, 1280, 640
         pairs2 = m2 * topk
         rng2 = np.random.default_rng(20261102)
         x2 = to_bf16(rng2.normal(0, 0.25, (m2, k2)).astype(np.float32))

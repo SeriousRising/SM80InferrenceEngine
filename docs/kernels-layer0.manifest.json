@@ -1569,7 +1569,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "nvfp4_gate_up.lut16_n32_k256_w4.ptx",
-          "sha256": "0d0c72cfff667fe62fa92a98276cea9c1aa6f402b27ea6d27569d3a54c20eefb",
+          "sha256": "245116f411b4a8fefb016688ff9dd50d759c65bba7e4bd3ed70733ca123a5f09",
           "shared_memory_bytes": 2048
         },
         {
@@ -1600,7 +1600,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "nvfp4_gate_up.lut16_n16_k128_w2.ptx",
-          "sha256": "5b188bffb932daa5fb09e20d39fd1adf93aeeb4ef76427512abc9409d98d3c27",
+          "sha256": "e13532947f51f3c2a3304d3c4beb57ae39a503f0dc230834d89a47b6ff66e447",
           "shared_memory_bytes": 512
         },
         {
@@ -1664,7 +1664,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "nvfp4_gate_up.splitk5_lut16_n32_k128_w4.ptx",
-          "sha256": "9323d292517bf5cf82bd475ec014391fb27afdc5289795ac74c71a6b9fb2208a",
+          "sha256": "9cc2db47d283ace26d4430ee447a578be5c79fda0cabbc0d16ab1d4ae0c5f6ce",
           "shared_memory_bytes": 1024
         },
         {
@@ -1988,7 +1988,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "nvfp4_down.lut16_n32_k128_w4.ptx",
-          "sha256": "15c8be40af0d2bf044e3416427a3def7d29c968185a48619452748d8e391c888",
+          "sha256": "3616fc5f575cc9951df8e707ab579ef42db7c78d7be22598e6c727298b1d8ed8",
           "shared_memory_bytes": 1024
         },
         {
@@ -2018,7 +2018,7 @@
           "num_stages": 3,
           "num_warps": 2,
           "ptx": "nvfp4_down.lut16_n16_k128_w2.ptx",
-          "sha256": "e897dc6e057f93c4659dfdba6dd1d05f034cc199e52883623623db67408683df",
+          "sha256": "f67464fb5b029abc7ead8881f86dc7b2045d0266ea1e7dcfd7a0e5b8c37014c2",
           "shared_memory_bytes": 512
         },
         {
@@ -2080,7 +2080,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "nvfp4_down.splitk5_lut16_n32_k128_w4.ptx",
-          "sha256": "003a8db26194f65dbfd4c6d66379edb668f7ee320731a482dbc57393a06cf9ea",
+          "sha256": "2fb974b69cd5fe676a255ae25677c3b0fd826ff869dc4fd3a786b19237481d70",
           "shared_memory_bytes": 1024
         },
         {

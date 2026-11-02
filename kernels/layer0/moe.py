@@ -651,8 +651,8 @@ def _e2m1_lut(nibble):
         .reg .b32 sign;
         .reg .b16 value;
         and.b32 magnitude, $1, 7;
+        shl.b32 magnitude, magnitude, 4;
         prmt.b32 magnitude, 0x3e3c3800, 0x46444240, magnitude;
-        shl.b32 magnitude, magnitude, 8;
         and.b32 sign, $1, 8;
         shl.b32 sign, sign, 12;
         or.b32 magnitude, magnitude, sign;
@@ -665,6 +665,12 @@ def _e2m1_lut(nibble):
         is_pure=True,
         pack=1,
     )
+
+
+@triton.jit
+def nvfp4_e2m1_lut_kernel(out):
+    codes = tl.arange(0, 16)
+    tl.store(out + codes, _e2m1_lut(codes))
 
 
 @triton.jit
