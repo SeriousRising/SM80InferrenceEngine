@@ -356,6 +356,8 @@ class QSALayerReference(Layer0Reference):
         cache: QSACache,
         pending_block: np.ndarray | None = None,
         pending_injection: np.ndarray | None = None,
+        teacher_force: np.ndarray | None = None,
+        teacher_logits: np.ndarray | None = None,
     ) -> QSAStepOutput:
         """One request's step: tokens [T, HC, H] at consecutive positions; per-token pending [T, ...]."""
         c = self.config
@@ -367,6 +369,14 @@ class QSALayerReference(Layer0Reference):
             raise ValueError("step positions must be consecutive and nonnegative")
         if (pending_block is None) != (pending_injection is None):
             raise ValueError("pending HC block and injection must be provided together")
+        if teacher_force is not None:
+            teacher_force = np.asarray(teacher_force, dtype=np.int32)
+            if teacher_force.shape != (len(tokens), c.top_k):
+                raise ValueError("teacher-forced router indices must have shape [T, top_k]")
+        if teacher_logits is not None:
+            teacher_logits = np.asarray(teacher_logits, dtype=np.float32)
+            if teacher_logits.shape != (len(tokens), c.num_experts):
+                raise ValueError("teacher-forced router logits must have shape [T, experts]")
         rows = []
         for index, (streams, position) in enumerate(zip(tokens, positions, strict=True)):
             block = None if pending_block is None else pending_block[index]
@@ -376,7 +386,11 @@ class QSALayerReference(Layer0Reference):
             attention = self.qsa.token(attn_input, int(position), cache)
             combined = self._combine(combined, attention.output, attn_injection)
             mlp_input, mlp_injection = self._mix("mlp", combined)
-            mlp_output, router_indices, router_weights, router_logits = self._moe(mlp_input)
+            forced = None if teacher_force is None else teacher_force[index]
+            expected = None if teacher_logits is None else teacher_logits[index]
+            mlp_output, router_indices, router_weights, router_logits = self._moe(
+                mlp_input, forced, expected
+            )
             rows.append((combined, mlp_output, mlp_injection, router_indices, router_weights, router_logits, attention))
         columns = list(zip(*rows, strict=True))
         return QSAStepOutput(*(np.stack(column) for column in columns[:6]), attention=list(columns[6]))

@@ -1621,6 +1621,57 @@ fn capture_range_reads_layer_prefixed_arrays_and_checks_the_ple_lookup() {
     assert_eq!(report.timing.step.kernels.len(), 3 * 29 + 3);
 }
 
+#[test]
+fn capture_rejects_missing_layer_arrays_and_out_of_range_ple_windows() {
+    let captures = Directory::new();
+    write_npz(
+        &captures.0.join("decode_000003.npz"),
+        spec_capture_arrays(""),
+    );
+    let parsed = NpzFile::read(captures.0.join("decode_000003.npz")).unwrap();
+    let error = super::capture::read_requests(&parsed, "layer01_")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("layer01_input_positions"));
+
+    let mut arrays = spec_capture_arrays("");
+    arrays.extend(spec_capture_arrays("layer01_"));
+    arrays.extend(spec_capture_arrays("layer02_"));
+    arrays.extend([
+        (
+            "layer01_ple_input_ids".to_owned(),
+            values_i64(&[2], &[0, 0]),
+        ),
+        (
+            "layer01_ple_ngram_context".to_owned(),
+            values_i64(&[1, 2], &[0, 0]),
+        ),
+        (
+            "layer01_ple_ngram_ids".to_owned(),
+            values_i64(&[2, 16], &[0; 32]),
+        ),
+        (
+            "layer01_ple_embeddings".to_owned(),
+            zeros_f32(&[2, PLE_EMBED]),
+        ),
+        (
+            "layer01_ple_spec_conv_before".to_owned(),
+            zeros_f32(&[1, HC_WIDTH, PLE_STATE_LEN]),
+        ),
+        (
+            "layer01_ple_spec_conv_after".to_owned(),
+            zeros_f32(&[1, HC_WIDTH, PLE_STATE_LEN]),
+        ),
+    ]);
+    write_npz(&captures.0.join("decode_000004.npz"), arrays);
+    let parsed = NpzFile::read(captures.0.join("decode_000004.npz")).unwrap();
+    let requests = super::capture::read_requests(&parsed, "layer02_").unwrap();
+    let error = super::capture::read_ple(&parsed, "layer01_", &requests)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("out of range"));
+}
+
 /// CPU check of the host PLE lookup against a real Unit R capture:
 /// SM80_RANGE_PACKAGE=.local/packages/layers0-2.qep SM80_PLE_DIR=.local/model-layers0-3
 /// SM80_RANGE_CAPTURE=.local/captures/layers0-3-20261101 cargo test --release -- --ignored real_capture

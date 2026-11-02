@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::cuda::Context;
 use crate::execution_package::ExecutionPackage;
 
-use super::compare::{OutputComparisons, compare_router_sets};
+use super::compare::{OutputComparisons, compare_router_sets, shared_router_weights};
 use super::npz::{NpyArray, NpzFile};
 use super::qsa;
 use super::{
@@ -480,15 +480,19 @@ fn compare_request(
             comparison,
         );
     }
-    record_values(
-        executor,
-        "router_weights",
-        "layer_output",
-        &router_weights.f32()?,
-        &actual.router_weights,
-        &excluded,
-        comparison,
-    );
+    let expected_ids = router_ids.i32()?;
+    let expected_weights = router_weights.f32()?;
+    let tolerance = executor.tolerance("layer_output").unwrap();
+    for (token, &excluded) in excluded.iter().enumerate() {
+        let range = token * 10..(token + 1) * 10;
+        let (weights, expected) = shared_router_weights(
+            &actual.router_indices[range.clone()],
+            &actual.router_weights[range.clone()],
+            &expected_ids[range.clone()],
+            &expected_weights[range],
+        );
+        comparison.record_token("router_weights", &weights, &expected, tolerance, excluded);
+    }
     for (token, position) in positions.iter().enumerate() {
         comparison.position_mismatches +=
             usize::from(actual.snapshots[token].position != *position);

@@ -491,6 +491,53 @@ fn assert_output_equal(actual: &RequestOutput, expected: &RequestOutput) {
 }
 
 #[test]
+fn router_rounds_to_bf16_and_teacher_forces_only_an_allowed_tie_set() {
+    assert_eq!(super::round_bf16(1.002).to_bits(), 1.0_f32.to_bits());
+    let package = tiny_package();
+    let mut layer = layer(&package);
+    layer.config.top_k = 1;
+    layer.router.fill(0.0);
+    layer.router[0] = 1.0;
+    layer.router[16] = 1.002;
+    let mut router_input = vec![0.0; 16];
+    router_input[0] = 1.0;
+    let (_, indices, _, probabilities) = layer.moe(&router_input, None);
+    assert_eq!(indices, [0]);
+    assert_eq!(probabilities[0].to_bits(), probabilities[1].to_bits());
+
+    layer.config.top_k = 2;
+    layer.router.fill(0.0);
+    let config = layer.config().clone();
+    let initial = state(&config, 7);
+    let input = input(&config, 1);
+    let natural = layer
+        .run_decode_step(std::slice::from_ref(&input), std::slice::from_ref(&initial))
+        .unwrap()
+        .remove(0);
+    let forced = layer
+        .run_decode_step_with_teacher_force(
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&initial),
+            &[vec![2, 1]],
+            &[vec![0.0; 6]],
+        )
+        .unwrap()
+        .remove(0);
+    assert_eq!(natural.router_indices, [0, 1]);
+    assert_eq!(forced.router_indices, [2, 1]);
+    let rejected = layer
+        .run_decode_step_with_teacher_force(
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&initial),
+            &[vec![2, 1]],
+            &[vec![3.0, 3.0, 0.0, 0.0, 0.0, 0.0]],
+        )
+        .unwrap()
+        .remove(0);
+    assert_eq!(rejected.router_indices, natural.router_indices);
+}
+
+#[test]
 fn speculative_tokens_match_sequential_decode() {
     let package = tiny_package();
     let layer = layer(&package);

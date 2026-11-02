@@ -9,7 +9,8 @@ use crate::reference::{
 };
 
 use super::compare::{
-    ENVELOPE_SCALE, ErrorStats, OutputComparisons, compare_router_sets, envelope_for, verdict,
+    ENVELOPE_SCALE, ErrorStats, OutputComparisons, compare_router_sets, envelope_for,
+    shared_router_weights, verdict,
 };
 use super::e1::{
     BenchmarkReport, PhaseTiming, benchmark_report, bf16_to_f32, expect_shape, f32_to_bf16,
@@ -32,16 +33,13 @@ fn layer_prefix(layer: u32) -> String {
     }
 }
 
-/// `{prefix}{name}`, falling back to the unprefixed step-wide array.
+/// `{prefix}{name}`; layers above zero never fall back to layer 0's arrays.
 fn layer_array<'a>(
     capture: &'a NpzFile,
     prefix: &str,
     name: &str,
 ) -> Result<&'a super::npz::NpyArray, ExecutorError> {
-    match capture.arrays.get(&format!("{prefix}{name}")) {
-        Some(array) => Ok(array),
-        None => capture.get(name),
-    }
+    capture.get(&format!("{prefix}{name}"))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -302,9 +300,48 @@ fn run_with_executor(
                         .map_or_else(Vec::new, |ple| ple.histories[index].clone()),
                 })
                 .collect();
+            let teacher_force = (0..model.layers.len())
+                .map(|position| {
+                    let captured = capture
+                        .get(&format!("{}router_indices", prefixes[position]))?
+                        .i32()?;
+                    Ok(per_layer[position]
+                        .iter()
+                        .map(|request| {
+                            request
+                                .token_indices
+                                .iter()
+                                .flat_map(|&flat| captured[flat * 10..(flat + 1) * 10].to_vec())
+                                .collect()
+                        })
+                        .collect::<Vec<Vec<i32>>>())
+                })
+                .collect::<Result<Vec<Vec<Vec<i32>>>, ExecutorError>>()?;
+            let teacher_logits = (0..model.layers.len())
+                .map(|position| {
+                    let captured = capture
+                        .get(&format!("{}router_logits", prefixes[position]))?
+                        .f32()?;
+                    Ok(per_layer[position]
+                        .iter()
+                        .map(|request| {
+                            request
+                                .token_indices
+                                .iter()
+                                .flat_map(|&flat| captured[flat * 512..(flat + 1) * 512].to_vec())
+                                .collect()
+                        })
+                        .collect::<Vec<Vec<f32>>>())
+                })
+                .collect::<Result<Vec<Vec<Vec<f32>>>, ExecutorError>>()?;
             Some(
                 model
-                    .run_decode_step(&inputs, &states)
+                    .run_decode_step_with_teacher_force(
+                        &inputs,
+                        &states,
+                        &teacher_force,
+                        &teacher_logits,
+                    )
                     .map_err(|error| ExecutorError::Npz(error.to_string()))?,
             )
         }
@@ -507,32 +544,39 @@ pub(super) fn read_ple(
         };
         // The committed history starts at the accepted-count offset (ops/ple.py:382-386).
         let offset = match request.group {
-            Group::Spec => request
-                .accepted
-                .saturating_sub(1)
-                .min(window - PLE_STATE_LEN),
+            Group::Spec => request.accepted.checked_sub(1).ok_or_else(|| {
+                ExecutorError::Npz("speculative accepted_counts must be positive".to_owned())
+            })?,
             Group::NonSpec => 0,
         };
         let before = row(before)?;
         let after = row(after)?;
         let tokens = request.token_indices.len();
-        let window_at = |values: &[f32], start: usize| -> Vec<f32> {
+        let window_at = |values: &[f32], start: usize| -> Result<Vec<f32>, ExecutorError> {
+            if start + PLE_STATE_LEN > window {
+                return Err(ExecutorError::Npz(
+                    "PLE short-conv window is out of range".to_owned(),
+                ));
+            }
             let mut history = vec![0.0; PLE_WIDTH * PLE_STATE_LEN];
             for channel in 0..PLE_WIDTH {
                 for column in 0..PLE_STATE_LEN {
                     history[channel * PLE_STATE_LEN + column] =
-                        values[channel * window + (start + column).min(window - 1)];
+                        values[channel * window + start + column];
                 }
             }
-            history
+            Ok(history)
         };
-        result.histories.push(window_at(&before, offset));
+        result.histories.push(window_at(&before, offset)?);
         result.after.push(
             (0..tokens)
-                .flat_map(|token| match request.group {
+                .map(|token| match request.group {
                     Group::Spec => window_at(&after, token),
                     Group::NonSpec => window_at(&after, 0),
                 })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
                 .collect(),
         );
     }
@@ -1338,24 +1382,6 @@ fn compare_request(
     Ok(())
 }
 
-/// (actual, captured) weights for the experts both sides selected, aligned by expert ID.
-fn shared_router_weights(
-    ids: &[i32],
-    weights: &[f32],
-    captured_ids: &[i32],
-    captured_weights: &[f32],
-) -> (Vec<f32>, Vec<f32>) {
-    ids.iter()
-        .zip(weights)
-        .filter_map(|(expert, &weight)| {
-            captured_ids
-                .iter()
-                .position(|candidate| candidate == expert)
-                .map(|index| (weight, captured_weights[index]))
-        })
-        .unzip()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,18 +1392,19 @@ mod tests {
             absolute: 0.0,
             relative: 0.0,
         };
-        let mut tie = vec![0.0; 512];
-        tie[0] = 2.0;
-        tie[1] = 2.0;
+        let tie = vec![2.0; 512];
         let mut gap = vec![0.0; 512];
         for (expert, logit) in gap.iter_mut().take(11).enumerate() {
             *logit = expert as f32;
         }
+        let actual: Vec<i32> = (0..10).collect();
+        let mut reference = actual.clone();
+        reference[0] = 10;
         for (logits, exception) in [(tie, true), (gap, false)] {
             let mut comparison = CaptureComparison::default();
             let excluded = compare_router_sets(
-                &[0; 10],
-                &[1; 10],
+                &actual,
+                &reference,
                 Some(&logits),
                 10,
                 &mut comparison.native_gates,

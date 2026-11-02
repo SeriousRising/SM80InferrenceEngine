@@ -10,6 +10,39 @@ Revision 2026-11-01-ENV: one gate definition for capture mode, E1 and `compare_l
 
 Revision 2026-11-01-P99N: the p99 limit applies only to outputs with at least 1,000 compared values (`P99_MIN_SAMPLES`). Below that the p99 is the max or next to it, so the p99 limit acted as a second, tighter max limit. Evidence: the layers 0-3 capture, decode_000000, layer 3 router weights (n=40): p99 0.00806 over the p99 limit 0.00677 while max 0.00839 was inside the max limit 0.01194; the other 7 steps passed. The max limit and the ulp/tie rules are unchanged.
 
+Revision 2026-11-02-TIES: references now round router logits to BF16 before top-k, break equal scores toward the lower expert index, and teacher-force vLLM's captured expert set on an allowed tie/near-tie. This prevents a reference-only set difference from feeding later layers and recurrent/convolution state. The tie exception is narrower: set sizes must match and every differing expert's expected logit must be within one BF16 ulp of the tenth logit. Native router-exception exclusions remain; the teacher-forced reference normally has none. E1 router weights are aligned by expert ID, E1 envelopes use the same ULP-aware `over_limit` path as capture mode, missing layer-N arrays and out-of-range PLE windows are errors, and the BF16 allowance is `min(ulp(captured), ulp(native))` on both sides of a power of two. vLLM's path is `qwen3_next.py:217-227` -> `fused_topk_router.py:80-113` -> CUDA `topkGating`; its lower-index tie rule is explicit in `.local/recovered/trackb-reconstruction/csrc/libtorch_stable/moe/topk_softmax_kernels.cu:515-537`.
+
+The nine-step layers 0-3 rerun (isolated and chained) is `.local/captures/compare-range0-3-ties-20261102-final.json`. Natural BF16 routing matched 438/469 router checks (93.3902%); teacher forcing changed 31 allowed tie/near-tie sets, for final agreement 469/469 with zero mismatches and zero reference exclusions. The report's fixed-tolerance status remains `FAIL` (105 checks, versus 116 in the old report); this is the pre-existing fixed-profile diagnostic, not the native envelope verdict. Constants below are capture p99/max, old -> new; native limits remain 1.5x the new values.
+
+| Layer | Output | Old p99 / max | New p99 / max |
+| --- | --- | --- | --- |
+| 0 | streams | 0.000224898 / 0.00160256 | unchanged |
+| 0 | pending block | 0.00116157 / 0.00737679 | 0.00122095 / 0.0342848 |
+| 0 | pending injection | 0.261453 / 0.271309 | unchanged |
+| 0 | GDN convolution | 0.0181695 / 0.0804291 | unchanged |
+| 0 | GDN recurrent | 0.000192758 / 0.0283108 | unchanged |
+| 0 | router weights | 0.00267913 / 0.00315273 | 0.00356301 / 0.00392836 |
+| 1 | streams | 0.000901523 / 0.0136279 | 0.000460410 / 0.0116173 |
+| 1 | pending block | 0.000795088 / 0.00162451 | 0.000511353 / 0.00163131 |
+| 1 | pending injection | 0.259914 / 0.268198 | 0.153237 / 0.171429 |
+| 1 | GDN convolution | 0.0458865 / 0.144807 | 0.0117221 / 0.0653477 |
+| 1 | GDN recurrent | 0.000112124 / 0.00368470 | 0.0000834627 / 0.00152842 |
+| 1 | router weights | 0.00349666 / 0.00437626 | 0.00315489 / 0.00336772 |
+| 1 | PLE short-conv history | 0.00748529 / 0.183221 | 0.00751477 / 0.182371 |
+| 2 | streams | 0.00112860 / 0.0120333 | 0.000515782 / 0.00962770 |
+| 2 | pending block | 0.00322541 / 0.0205393 | 0.00204493 / 0.0276244 |
+| 2 | pending injection | 0.221657 / 0.332881 | 0.208741 / 0.217010 |
+| 2 | GDN convolution | 0.0765232 / 0.233942 | 0.0158670 / 0.0554676 |
+| 2 | GDN recurrent | 0.000197492 / 0.00654799 | 0.0000745465 / 0.00175869 |
+| 2 | router weights | 0.00931412 / 0.0120589 | 0.00376484 / 0.00475335 |
+| 3 | streams | 0.001934855 / 0.04447865 | 0.000975185 / 0.0537510 |
+| 3 | pending block | 0.001232446 / 0.004352674 | 0.000486588 / 0.00119589 |
+| 3 | pending injection | 0.2484645 / 0.2755184 | 0.115696 / 0.150438 |
+| 3 | router weights | 0.004511257 / 0.007956862 | 0.00459127 / 0.00479105 |
+| 3 | gated attention | 0.004113573 / 0.04521045 | 0.00177707 / 0.0104031 |
+| 3 | K rows written | 0.09367798 / 0.1875 | 0.0234375 / 0.046875 |
+| 3 | V rows written | 0.03515625 / 0.1003418 | 0.00878906 / 0.02734375 |
+
 Revision 2026-11-01-RANGE: one package may hold a contiguous range of GDN layers, and the PLE n-gram table stays outside it. Both grammar additions are new record forms, so older readers reject such packages instead of misreading them; single-layer packages are unchanged.
 
 - `shape gdn_decode <first>-<last> <min-batch> <max-batch> <max-speculative-tokens>` (a single `<layer>` still means `<layer>-<layer>`). Every layer must be a `linear_attention` layer; tensors are named `layers.<L>.*` with the per-layer table below.
@@ -19,7 +52,7 @@ Revision 2026-11-01-RANGE: one package may hold a contiguous range of GDN layers
 
 PLE placement: vLLM applies PLE at zero-based layer 1 (`(layer_idx + 1) in ple_layer_ids`, `model.py:209-224`, `ple_layer_ids=[2]`), on the materialized streams after layer 1's entry combine and before its attention mix (`model.py:313-331`). The executor hashes and gathers on the host: token ids are known before the step, the gather is 16 rows x 160 B per token (at most 205 KB per step), and dequantization to BF16 (`bf16(fp8) * bf16(scale)`, `ngram_embedding.py:417`) is exact on the host. The result rides the step's existing metadata upload (one 1 MB pinned copy). The alternative, vLLM's UVA lookup, would need 51 GB of page-locked memory on a 104 GiB shared VM. On the real capture the host ids and BF16 embeddings match vLLM exactly on all 8 decode steps. Cost: cold rows page-fault from NVMe during staging; this is unmeasured.
 
-Gates for layers 1 and 2 use their own capture-wide envelopes, `VLLM_ENVELOPE_LAYERS_2026_11_01` in `runtime/src/executor/compare.rs`, measured chained (each layer fed the reference's own previous-layer output, as native runs are) by `tools/compare_layer0.py --layers 0-2` on capture `layers0-3-20261101`:
+Before revision 2026-11-02-TIES, gates for layers 1 and 2 used these capture-wide envelopes, measured chained by `tools/compare_layer0.py --layers 0-2` on capture `layers0-3-20261101` (superseded by `VLLM_ENVELOPE_LAYERS_2026_11_02`; the old/new table above is authoritative):
 
 | Layer | Output | Capture p99 | Capture max |
 | --- | --- | ---: | ---: |
@@ -187,22 +220,22 @@ The `fixed-tolerance` profile remains the elementwise gate for FP32-vs-FP32 refe
 | `hc_pending` | 0.02 | 0.02 | Applies to pending block and injection. |
 | `logits` | 0.05 | 0.05 | Later reference-LM-head gate; top-1 must also match when the reference top-two gap exceeds 0.1. |
 
-The `vllm-envelope` profile is the native E1 acceptance gate. For each output, native-vs-reference p99 and max must each be at most 1.5 times the corresponding NumPy-reference-vs-vLLM statistic. Baselines below are the greatest per-request values across all nine steps in capture 2026-11-01 (prefill included), with router-exception tokens excluded from pending block and router weights (revision 2026-11-01-ENV), as reported in `vllm_envelope` by `tools/compare_layer0.py`; the capture table and failed-gate percentiles are in `docs/reference-layer0.md:106-153`. The runtime constants are `VLLM_ENVELOPE_2026_11_01` in `runtime/src/executor/compare.rs`.
+The `vllm-envelope` profile is the native E1 acceptance gate. For each output, native-vs-reference p99 and max must each be at most 1.5 times the corresponding NumPy-reference-vs-vLLM statistic. Baselines below are the greatest per-request values across all nine steps in capture 2026-11-01 (prefill included), measured after BF16 routing and tie teacher forcing (revision 2026-11-02-TIES) as reported in `vllm_envelope` by `tools/compare_layer0.py`. The runtime constants are `VLLM_ENVELOPE_2026_11_02` in `runtime/src/executor/compare.rs`.
 
-| Output | Capture p99 | Capture max | Native p99 limit | Native max limit | Before 2026-11-01-ENV (p99 / max) |
+| Output | Capture p99 | Capture max | Native p99 limit | Native max limit | Before 2026-11-02-TIES (p99 / max) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | streams | 0.00022489780560135955 | 0.00160256028175354 | 0.0003373467084020393 | 0.00240384042263031 | unchanged |
-| pending block | 0.001161567158997059 | 0.0073767900466918945 | 0.0017423507384955886 | 0.011065185070037842 | 0.007121767690405254 / 0.04630017280578613 |
+| pending block | 0.0012209476530551913 | 0.03428483009338379 | 0.001831421479582787 | 0.051427245140075685 | 0.001161567158997059 / 0.0073767900466918945 |
 | pending injection | 0.26145263671874985 | 0.27130889892578125 | 0.3921789550781248 | 0.4069633483886719 | unchanged |
 | GDN convolution | 0.018169517517089846 | 0.0804290771484375 | 0.02725427627563477 | 0.12064361572265625 | unchanged |
 | GDN recurrent | 0.00019275846891105139 | 0.028310775756835938 | 0.0002891377033665771 | 0.042466163635253906 | unchanged |
-| router weights | 0.0026791304349899282 | 0.0031527280807495117 | 0.004018695652484893 | 0.004729092121124268 | 0.0026791304349899282 / 0.005165308713912964 |
+| router weights | 0.003563010394573212 | 0.00392836332321167 | 0.005344515591859818 | 0.005892544984817505 | 0.0026791304349899282 / 0.0031527280807495117 |
 
-Direct capture mode uses the same envelope: every native-vs-vLLM element must be within the native max limit (or one BF16 ulp, below), and each output's p99 within the native p99 limit, after router-exception tokens are excluded. The same-run reference-vs-vLLM statistics are still printed, with their own `excluded_tokens`, but no longer set the limit.
+Direct capture mode uses the same envelope: every native-vs-vLLM element must be within the native max limit (or the BF16 allowance below), and each output's p99 within the native p99 limit, after native router-exception tokens are excluded. The same-run teacher-forced reference-vs-vLLM statistics are still printed but do not set the limit.
 
-**BF16 ulp allowance** (revision 2026-11-01-BF16). For the outputs vLLM stores in BF16 (streams, pending block, pending injection, conv history), an element also passes if its error is at most one BF16 ulp of the captured value: `ulp(v) = 2^(floor(log2|v|) - 7)`. Zero and subnormal `v` use the subnormal spacing `2^-133`. Nonfinite values always fail. Recurrent state and router weights are float32 and get no allowance. Both `layer0-run --capture` (`bf16_ulp_allowed=`) and `tools/compare_layer0.py` (`bf16_ulp_allowed`) report how many elements needed the allowance. `compare_layer0.py` applies it on top of the fixed atol/rtol profile, where it changes nothing whenever `rtol >= 2^-7`. `layer0-compare` (FP32 vs FP32) does not use it.
+**BF16 ulp allowance** (revisions 2026-11-01-BF16 and 2026-11-02-TIES). For the outputs vLLM stores in BF16 (streams, pending block, pending injection, conv history), an element also passes if its error is at most `min(ulp(captured), ulp(native))`, where `ulp(v) = 2^(floor(log2|v|) - 7)`. Taking the smaller spacing prevents a two-ulp error below a power of two from passing. Zero and subnormal `v` use the subnormal spacing `2^-133`. Nonfinite values always fail. Recurrent state and router weights are float32 and get no allowance. Both `layer0-run --capture` (`bf16_ulp_allowed=`) and `tools/compare_layer0.py` (`bf16_ulp_allowed`) report how many elements needed the allowance. `compare_layer0.py` applies it on top of the fixed atol/rtol profile, where it changes nothing whenever `rtol >= 2^-7`. `layer0-compare` (FP32 vs FP32) does not use it.
 
-**Router near-ties.** Selected expert sets must match per token, except when the expected router logits (vLLM's captured BF16 logits in capture mode and `compare_layer0.py`; the reference logits in E1) have a gap between their tenth and eleventh largest values of at most one BF16 ulp of the tenth. A zero gap is reported as an exact tie (`tie_exceptions`) and a nonzero gap as a near-tie (`near_tie_exceptions`); any other mismatch fails. An allowed exception token's pending block and router weights are excluded from the element gates for that side and must only be finite (revision 2026-11-01-ENV). Router weights are aligned by expert ID and compared only for experts both sides selected, so an allowed set difference does not surface as a nonfinite weight.
+**Router near-ties.** Selected expert sets must match per token, except when the expected router logits (vLLM's captured BF16 logits in capture mode and `compare_layer0.py`; the reference logits in E1) have a tenth/eleventh gap of at most one BF16 ulp of the tenth and every differing expert's expected logit is within one ulp of the tenth; set sizes must also match. A zero gap is reported as an exact tie (`tie_exceptions`) and a nonzero gap as a near-tie (`near_tie_exceptions`); any other mismatch fails. A native exception token's pending block and router weights are excluded from the element gates and must only be finite. References instead teacher-force the captured set on these tokens so downstream state does not inherit a reference-only routing difference. Router weights are aligned by expert ID and compared only for experts both sides selected.
 
 After speculative rollback, restored committed convolution/recurrent state, position, and state-index metadata must be byte-identical to a run that never emitted rejected tokens. HC pending outputs are not rollback state. Numerical tolerance does not apply to rollback identity.
 

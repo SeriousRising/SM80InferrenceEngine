@@ -24,6 +24,9 @@ from reference_layer0 import (
     RequestOutput,
     RequestState,
     _run_layer,
+    bf16_ulp,
+    router_cutoff,
+    router_set_cutoff,
     run_decode_step,
 )
 
@@ -37,7 +40,7 @@ TOLERANCES = {
 }
 # vLLM stores these outputs in BF16; recurrent state and router weights are float32.
 BF16_GATES = {"layer_output", "hc_pending", "gdn_conv"}
-# Check-name suffix -> runtime output name in VLLM_ENVELOPE_2026_11_01 (runtime/src/executor/compare.rs).
+# Check-name suffix -> runtime output name in VLLM_ENVELOPE_2026_11_02 (runtime/src/executor/compare.rs).
 ENVELOPE_OUTPUTS = {
     "layer_output": "streams",
     "hc_pending_block": "pending_block",
@@ -56,10 +59,12 @@ STEP_ARRAYS = ("query_start_loc", "num_tokens_per_request")
 DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/model-layer0")
 
 
-def _run_request(layer, tokens, state):
+def _run_request(layer, tokens, state, teacher_force=None, teacher_logits=None):
     outputs = []
     for start in range(0, tokens.shape[0], 5):
-        output = run_decode_step(layer, [tokens[start : start + 5]], [state])[0]
+        forced = None if teacher_force is None else [teacher_force[start : start + 5]]
+        expected = None if teacher_logits is None else [teacher_logits[start : start + 5]]
+        output = run_decode_step(layer, [tokens[start : start + 5]], [state], forced, expected)[0]
         outputs.append(output)
         final = output.final_state()
         state = RequestState(
@@ -77,27 +82,6 @@ def _run_request(layer, tokens, state):
             for name in vars(outputs[0])
         }
     )
-
-
-def bf16_ulp(values):
-    """One BF16 ulp at |value|: 2^(floor(log2|v|) - 7); zero and subnormals use 2^-133."""
-    magnitude = np.abs(np.asarray(values, dtype=np.float64))
-    _, exponent = np.frexp(magnitude)
-    exponent = np.where(magnitude >= 2.0**-126, exponent - 1, -126)
-    return np.ldexp(1.0, exponent - 7)
-
-
-def router_cutoff(logits, top_k):
-    """Classify the top-k cutoff as "tie", "near_tie" (gap <= 1 BF16 ulp of the k-th logit) or None."""
-    ordered = np.sort(np.asarray(logits, dtype=np.float32))
-    if top_k >= len(ordered):
-        return None
-    kth, next_ = ordered[-top_k], ordered[-top_k - 1]
-    if kth == next_:
-        return "tie"
-    if float(kth) - float(next_) <= bf16_ulp(kth):
-        return "near_tie"
-    return None
 
 
 def _numerical_check(name, gate, actual, expected, select=None, excluded=None):
@@ -133,7 +117,8 @@ def _numerical_check(name, gate, actual, expected, select=None, excluded=None):
     within = difference <= atol + rtol * np.abs(expected64)
     ulp_allowed = np.zeros_like(within)
     if gate in BF16_GATES:
-        ulp_allowed = ~within & (difference <= bf16_ulp(expected64))
+        ulp = np.minimum(bf16_ulp(expected64), bf16_ulp(actual64))
+        ulp_allowed = ~within & (difference <= ulp)
     passed = bool(np.all(finite & (within | ulp_allowed)))
     finite_difference = difference[finite]
     percentiles = [50, 90, 95, 99]
@@ -258,7 +243,13 @@ def _compare_request(layer, arrays, group, request, step_name):
     token_indices, positions, state, _ = _initial_state(
         arrays, group, request, layer.config.conv_kernel_size - 1
     )
-    actual = _run_request(layer, arrays["input_streams"][token_indices], state)
+    actual = _run_request(
+        layer,
+        arrays["input_streams"][token_indices],
+        state,
+        arrays["router_indices"][token_indices],
+        arrays["router_logits"][token_indices],
+    )
     return _output_checks(
         actual, arrays, group, request, token_indices, positions,
         f"{step_name}.{group}.request_{request}",
@@ -281,16 +272,27 @@ def _output_checks(actual, arrays, group, request, token_indices, positions, pre
         set(reference.tolist()) == set(capture.tolist())
         for reference, capture in zip(reference_ids, capture_ids, strict=True)
     ]
+    natural_ids = np.argsort(-actual.router_logits, axis=1, kind="stable")[
+        :, : reference_ids.shape[1]
+    ].astype(np.int32)
+    natural_matches = [
+        set(natural.tolist()) == set(capture.tolist())
+        for natural, capture in zip(natural_ids, capture_ids, strict=True)
+    ]
+    natural_matched = sum(natural_matches)
     cutoffs = {
-        index: router_cutoff(capture_logits[index], reference_ids.shape[1])
-        for index, matches in enumerate(set_matches)
+        index: router_set_cutoff(
+            natural_ids[index], capture_ids[index], capture_logits[index], reference_ids.shape[1]
+        )
+        for index, matches in enumerate(natural_matches)
         if not matches
     }
     mismatched = [index for index, cutoff in cutoffs.items() if cutoff is None]
-    # Allowed tie/near-tie tokens routed through other experts, so their MoE-derived outputs
-    # (pending block; shared weights renormalized over a different set) are excluded.
+    # Teacher-forced outputs stay in the envelope; only an unresolved set difference is excluded.
     excluded = np.zeros(len(set_matches), bool)
-    excluded[[index for index, cutoff in cutoffs.items() if cutoff is not None]] = True
+    excluded[[
+        index for index, cutoff in cutoffs.items() if cutoff is not None and not set_matches[index]
+    ]] = True
     checks = [
         _numerical_check(
             f"{prefix}.layer_output",
@@ -360,9 +362,19 @@ def _output_checks(actual, arrays, group, request, token_indices, positions, pre
             "tokens": len(set_matches),
             "matched_tokens": matched_tokens,
             "exact_match_rate": matched_tokens / len(set_matches),
-            "tie_tokens": [i for i, cutoff in cutoffs.items() if cutoff == "tie"],
+            "natural_matched_tokens": natural_matched,
+            "natural_exact_match_rate": natural_matched / len(set_matches),
+            "teacher_forced_tokens": sum(
+                not natural and matched
+                for natural, matched in zip(natural_matches, set_matches, strict=True)
+            ),
+            "tie_tokens": [
+                i for i, cutoff in cutoffs.items() if cutoff == "tie" and not set_matches[i]
+            ],
             "near_tie_tokens": [
-                i for i, cutoff in cutoffs.items() if cutoff == "near_tie"
+                i
+                for i, cutoff in cutoffs.items()
+                if cutoff == "near_tie" and not set_matches[i]
             ],
             "mismatched_tokens": mismatched,
             "ordered_ids_match": bool(np.array_equal(reference_ids, capture_ids)),
@@ -389,10 +401,16 @@ def _router_summary(checks):
     ]
     tokens = sum(check["tokens"] for check in selections)
     matched = sum(check["matched_tokens"] for check in selections)
+    natural_matched = sum(check["natural_matched_tokens"] for check in selections)
     return {
         "router_tokens": tokens,
         "router_matched_tokens": matched,
         "router_exact_match_rate": matched / tokens if tokens else None,
+        "router_natural_matched_tokens": natural_matched,
+        "router_natural_exact_match_rate": natural_matched / tokens if tokens else None,
+        "router_teacher_forced_tokens": sum(
+            check["teacher_forced_tokens"] for check in selections
+        ),
         "router_tie_exceptions": sum(len(c["tie_tokens"]) for c in selections),
         "router_near_tie_exceptions": sum(
             len(c["near_tie_tokens"]) for c in selections
@@ -494,7 +512,11 @@ def compare_layer_request(decoder, view, group, request, step_name, label, strea
         ids, context, ple_history, expected_after = _ple_inputs(
             view, group, request, token_indices, initial_slot, decoder.ple
         )
-    actual = _run_layer(decoder, streams, pending, state, ids, context, ple_history, trace)
+    actual = _run_layer(
+        decoder, streams, pending, state, ids, context, ple_history, trace,
+        teacher_force=view["router_indices"][token_indices],
+        teacher_logits=view["router_logits"][token_indices],
+    )
     prefix = f"{step_name}.{label}.{group}.request_{request}"
     checks, ties = _output_checks(actual, view, group, request, token_indices, positions, prefix)
     if decoder.ple is not None:
@@ -525,7 +547,11 @@ def compare_qsa_request(decoder, view, group, token_indices, history, step_name,
         if view["input_pending_block"].size:
             pending = (view["input_pending_block"][token_indices], view["input_pending_injection"][token_indices])
     state = RequestState(None, None, int(positions[token_indices[0]]) - 1, qsa_cache=cache)
-    actual = _run_layer(decoder, streams, pending, state, None, None, None)
+    actual = _run_layer(
+        decoder, streams, pending, state, None, None, None,
+        teacher_force=view["router_indices"][token_indices],
+        teacher_logits=view["router_logits"][token_indices],
+    )
     prefix = f"{step_name}.{label}.{group}.request_0"
     checks, ties = _output_checks(actual, view, group, 0, token_indices, positions, prefix)
     count = len(token_indices)
