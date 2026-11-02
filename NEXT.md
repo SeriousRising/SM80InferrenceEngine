@@ -40,3 +40,5 @@ Opus review 2 (executor/kernels, 2026-11-02) follow-ups: (1) reused-slot QSA rin
 | G | 6 | GPU-gated: run H+F on layer 0, compare with E1/E2 and a vLLM capture, measure host overhead | window approved until 2026-11-02 17:29Z | smoke passed; capture taken; native layer 0 runs on SM80 and matches references on outputs (state gates pending K) |
 
 Rules: one change per unit, verify before the next; every delegate branch gets an independent Opus 5.5 review before merge (Cody, 2026-11-02); delegates never touch VM131 GPUs or main; merge only after Claude re-runs the evidence on the branch head.
+
+Unit CC Opus review follow-ups (low): allocate `inject_*` buffers lazily (~47 MB on the 24-layer executor); label or move capture `timing.step` (now the eager isolated step); hc_combine argument-pointer check in the isolated launch-list test.
