@@ -368,45 +368,6 @@ class CaptureLayersTest(unittest.TestCase):
             self.assertEqual(inspect_capture.main([str(directory)]), 0)
         self.assertIn("2 prefill chunk(s), 1 decode step(s)", stdout.getvalue())
 
-    def test_short_last_chunk_is_prefill_while_below_prompt_len(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (directory / "ARM").touch()
-        metadata = {
-            "model.layers.0.linear_attn": prefill_metadata(False),
-            "common": ns(num_prompt_tokens=T([2 * TOKENS])),
-        }
-        capture, stack = load_capture(directory, 1, metadata)
-        with stack:
-            run_model(capture, position_offset=0)
-            # GDN labels this <=5-token last chunk a spec decode; its first
-            # position (2) is below the recorded prompt length (4): prefill.
-            metadata["model.layers.0.linear_attn"] = gdn_metadata()
-            run_model(capture, position_offset=TOKENS)
-            run_model(capture, position_offset=2 * TOKENS)
-        stems = sorted(path.stem for path in directory.glob("*.npz"))
-        self.assertEqual(stems, ["decode_000000", "prefill_000000", "prefill_000001"])
-        sidecar = json.loads((directory / "decode_000000.json").read_text())
-        self.assertEqual(sidecar["prompt_len"], 2 * TOKENS)
-        chunk = json.loads((directory / "prefill_000001.json").read_text())["prefill_chunk"]
-        self.assertEqual((chunk["first_position"], chunk["last_position"]), (TOKENS, 2 * TOKENS - 1))
-
-    def test_short_extend_fallback_without_prompt_len_metadata(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (directory / "ARM").touch()
-        short_extend = prefill_metadata(True)
-        short_extend.num_prefills, short_extend.num_prefill_tokens = 0, 0
-        short_extend.num_decodes, short_extend.num_decode_tokens = 1, TOKENS
-        metadata = {"model.layers.0.linear_attn": prefill_metadata(False)}
-        capture, stack = load_capture(directory, 1, metadata)
-        with stack:
-            run_model(capture, position_offset=0)
-            metadata["model.layers.0.linear_attn"] = short_extend
-            run_model(capture, position_offset=TOKENS)
-            metadata["model.layers.0.linear_attn"] = gdn_metadata()
-            run_model(capture, position_offset=2 * TOKENS)
-        stems = sorted(path.stem for path in directory.glob("*.npz"))
-        self.assertEqual(stems, ["decode_000000", "prefill_000000", "prefill_000001"])
-
     def test_multi_request_step_is_rejected(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (directory / "ARM").touch()

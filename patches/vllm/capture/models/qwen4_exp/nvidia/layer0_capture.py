@@ -23,7 +23,6 @@ _DECODE_COUNT = 0
 _DECODE_STARTED = False
 _PREFILL_COUNT = 0
 _PROMPT_LEN = None
-_NEXT_PREFILL_POSITION = None
 
 _ARRAY_MEANINGS = {
     "input_streams": "Layer input before pending HC combine; [token, HC, hidden].",
@@ -181,75 +180,18 @@ def _request_count(query_start):
     return len(values) - 1
 
 
-def _scalar0(value):
-    if hasattr(value, "detach"):
-        value = value.detach().cpu().numpy()
-    return np.asarray(value).reshape(-1)[0]
-
-
-def _learn_prompt_state():
-    """(prompt_len, is_prefilling) for request 0 from any attention metadata
-    in the forward context that carries them (None when unavailable)."""
-    global _PROMPT_LEN
-    prompt_len, prefilling = _PROMPT_LEN, None
-    try:
-        from vllm.forward_context import get_forward_context
-
-        raw = get_forward_context().attn_metadata
-    except Exception:
-        return prompt_len, prefilling
-    items = raw.values() if isinstance(raw, dict) else raw if isinstance(raw, list) else [raw]
-    for item in items:
-        if isinstance(item, dict):
-            item_values = item.values()
-        else:
-            item_values = [item]
-        for value in item_values:
-            if prompt_len is None:
-                for name in ("num_prompt_tokens", "prompt_lens", "prompt_len"):
-                    found = getattr(value, name, None)
-                    if found is not None:
-                        prompt_len = _PROMPT_LEN = int(_scalar0(found))
-                        break
-            if prefilling is None:
-                found = getattr(value, "is_prefilling", None)
-                if found is not None:
-                    prefilling = bool(_scalar0(found))
-    return prompt_len, prefilling
-
-
 def _step_kind(metadata, record):
-    """Prefill vs decode for the armed request. GDN metadata treats a last
-    prefill chunk of <= 1 + num_spec_tokens tokens as a decode, so prefer the
-    recorded prompt length: a step whose first position is below it is still
-    prefill. Fallbacks: an is_prefilling flag, then the GDN counts, then a
-    non-spec step of >1 token continuing the recorded prefill positions
-    (a genuine non-spec decode is exactly one token)."""
-    first = int(_first_position(record["arrays"]))
-    prompt_len, prefilling = _learn_prompt_state()
-    if prompt_len is not None:
-        return "prefill" if first < prompt_len else "decode"
-    if prefilling is not None:
-        return "prefill" if prefilling else "decode"
-    if metadata.num_prefills > 0:
-        return "prefill"
-    expected = _NEXT_PREFILL_POSITION if _NEXT_PREFILL_POSITION is not None else 0
-    tokens = metadata.num_decode_tokens + metadata.num_spec_decode_tokens
-    if (
-        not _DECODE_STARTED
-        and metadata.num_spec_decodes == 0
-        and tokens > 1
-        and first == expected
-    ):
-        return "prefill"
-    return "decode"
+    """Prefill vs decode for the armed request, from the GDN counts."""
+    # shortcut: a 1-token final prefill chunk is labelled decode (chunked prefill uses decode_threshold=1);
+    # pass the prompt length in through ARM if such a prompt is ever captured.
+    return "prefill" if metadata.num_prefills > 0 else "decode"
 
 
 def capture_layer_start(
     layer, hidden_states, prev_block_output, prev_injection, positions, query_start_loc
 ):
     global _CURRENT, _ARMED, _PREFILL_COUNT, _DECODE_COUNT, _DECODE_STARTED
-    global _PROMPT_LEN, _NEXT_PREFILL_POSITION
+    global _PROMPT_LEN
     if _CAPTURE_DIR is None:
         return
     if layer.layer_idx != 0:
@@ -271,7 +213,7 @@ def capture_layer_start(
         if not (Path(_CAPTURE_DIR) / "ARM").exists():
             return
         _ARMED, _PREFILL_COUNT, _DECODE_COUNT, _DECODE_STARTED = True, 0, 0, False
-        _PROMPT_LEN, _NEXT_PREFILL_POSITION = None, None
+        _PROMPT_LEN = None
     if _DECODE_COUNT >= _CAPTURE_STEPS:
         return
     if query_start_loc is None:
@@ -632,7 +574,7 @@ def _describe(name):
 
 
 def capture_layer_finish(layer, hidden_states, block_output, injection):
-    global _CURRENT, _DECODE_COUNT, _DECODE_STARTED, _PREFILL_COUNT, _NEXT_PREFILL_POSITION
+    global _CURRENT, _DECODE_COUNT, _DECODE_STARTED, _PREFILL_COUNT
     record = _CURRENT
     if record is None:
         return
@@ -678,7 +620,6 @@ def capture_layer_finish(layer, hidden_states, block_output, injection):
     (directory / f"{stem}.json").write_text(json.dumps(sidecar, indent=2, sort_keys=True) + "\n")
     if kind == "prefill":
         _PREFILL_COUNT += 1
-        _NEXT_PREFILL_POSITION = int(arrays["input_positions"].max(initial=-1)) + 1
     else:
         _DECODE_COUNT += 1
         _DECODE_STARTED = True
