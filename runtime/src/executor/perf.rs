@@ -66,6 +66,10 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "nvfp4_down"
         | "moe_align_block_size"
         | "moe_reduce_shared_gate"
+        | "marlin_moe_align8"
+        | "marlin_nvfp4_m8_k128_n128_t256"
+        | "marlin_nvfp4_m8_k64_n128_t128"
+        | "marlin_nvfp4_m8_k128_n64_t128"
         | "silu_and_mul" => "moe",
         "router_top10" => "router",
         "gdn_conv_history"

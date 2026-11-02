@@ -9,7 +9,7 @@ use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::generate::{TwoRankGenerator, TwoRankStep};
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, open_host_tensors,
+    ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, MoeBackend, open_host_tensors,
 };
 
 struct Arguments {
@@ -154,6 +154,14 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
             "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
+            "--moe-backend" => {
+                options.moe_backend = match value.as_str() {
+                    "triton" => MoeBackend::Triton,
+                    "marlin" => MoeBackend::Marlin,
+                    _ => return Err("--moe-backend must be triton or marlin".to_owned()),
+                }
+            }
+            "--marlin-kernels" => options.marlin_kernels = Some(PathBuf::from(value)),
             "--checkpoint-dir" | "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
             "--max-context" => {
@@ -171,6 +179,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
         "cublas" => GemmBackend::Cublas { library: cublaslt },
         _ => return Err("--gemm must be triton or cublas".to_owned()),
     };
+    if matches!(options.moe_backend, MoeBackend::Triton) && options.marlin_kernels.is_some() {
+        return Err("--marlin-kernels requires --moe-backend marlin".to_owned());
+    }
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());
     }

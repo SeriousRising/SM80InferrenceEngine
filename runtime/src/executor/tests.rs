@@ -299,6 +299,123 @@ fn kernels() -> Directory {
     directory
 }
 
+fn marlin_kernels() -> Directory {
+    let directory = Directory::new();
+    let gemm_arguments = serde_json::json!([
+        {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},
+        {"name":"C","type":"*bf16"}, {"name":"C_tmp","type":"*fp32"},
+        {"name":"b_bias","type":"*bf16"}, {"name":"a_scales","type":"*fp32"},
+        {"name":"scales","type":"*u8"}, {"name":"global_scale","type":"*fp32"},
+        {"name":"zp","type":"*u8"}, {"name":"sorted_token_ids","type":"*i32"},
+        {"name":"expert_ids","type":"*i32"}, {"name":"num_tokens_past_padded","type":"*i32"},
+        {"name":"topk_weights","type":"*fp32"}, {"name":"top_k","type":"i32"},
+        {"name":"mul_topk_weights","type":"i32"}, {"name":"prob_m","type":"i32"},
+        {"name":"prob_n","type":"i32"}, {"name":"prob_k","type":"i32"},
+        {"name":"locks","type":"*i32"}, {"name":"has_bias","type":"i32"},
+        {"name":"use_atomic_add","type":"i32"}, {"name":"use_fp32_reduce","type":"i32"}
+    ]);
+    let mut entries = Vec::new();
+    let marlin_digest = digest_hex(sha256(b"marlin mock cubin").as_bytes());
+    for (name, k, n, threads, shared) in [
+        ("marlin_nvfp4_m8_k128_n128_t256", 128, 128, 256, 57_600),
+        ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28_928),
+        ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37_120),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
+            "hidden_arguments": [], "constexprs": {
+                "MOE_BLOCK_SIZE": 8, "THREAD_K": k, "THREAD_N": n,
+                "THREADS": threads, "STAGES": 4, "GROUP_BLOCKS": 1
+            },
+            "num_warps": threads / 32, "num_stages": 4,
+            "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
+            "cubin": "marlin_moe.cubin", "sha256": marlin_digest.clone()
+        }));
+    }
+    let repack_digest = digest_hex(sha256(b"repack mock cubin").as_bytes());
+    for (name, arguments, warps, shared) in [
+        (
+            "marlin_repack_nvfp4",
+            serde_json::json!([
+                {"name":"input","type":"*u8"}, {"name":"output","type":"*u8"},
+                {"name":"size_k","type":"i32"}, {"name":"size_n","type":"i32"},
+                {"name":"input_expert_stride","type":"i32"},
+                {"name":"output_expert_stride","type":"i32"}
+            ]),
+            8,
+            4096,
+        ),
+        (
+            "marlin_zero_i32",
+            serde_json::json!([
+                {"name":"values","type":"*i32"}, {"name":"count","type":"i32"}
+            ]),
+            4,
+            0,
+        ),
+        (
+            "marlin_nvfp4_scale_reduce",
+            serde_json::json!([
+                {"name":"scales","type":"*u8"}, {"name":"max_scaled","type":"*u32"},
+                {"name":"count","type":"i32"}
+            ]),
+            4,
+            0,
+        ),
+        (
+            "marlin_nvfp4_process_scales",
+            serde_json::json!([
+                {"name":"input","type":"*u8"}, {"name":"output","type":"*u8"},
+                {"name":"max_scaled","type":"*u32"}, {"name":"groups","type":"i32"},
+                {"name":"size_n","type":"i32"}
+            ]),
+            4,
+            0,
+        ),
+        (
+            "marlin_nvfp4_process_global_scales",
+            serde_json::json!([
+                {"name":"input","type":"*fp32"}, {"name":"output","type":"*fp32"},
+                {"name":"max_scaled","type":"*u32"}, {"name":"experts","type":"i32"},
+                {"name":"input_stride","type":"i32"}
+            ]),
+            4,
+            0,
+        ),
+        (
+            "marlin_moe_align8",
+            serde_json::json!([
+                {"name":"topk_ids","type":"*i32"}, {"name":"sorted_token_ids","type":"*i32"},
+                {"name":"expert_ids","type":"*i32"}, {"name":"total_tokens_post_pad","type":"*i32"},
+                {"name":"tokens","type":"i32"}, {"name":"max_num_tokens_padded","type":"i32"},
+                {"name":"max_num_m_blocks","type":"i32"}
+            ]),
+            8,
+            0,
+        ),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name, "entry_symbol": name, "arguments": arguments,
+            "hidden_arguments": [], "constexprs": {}, "num_warps": warps,
+            "num_stages": 4, "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
+            "cubin": "repack.cubin", "sha256": repack_digest.clone()
+        }));
+    }
+    std::fs::write(directory.0.join("marlin_moe.cubin"), b"marlin mock cubin").unwrap();
+    std::fs::write(directory.0.join("repack.cubin"), b"repack mock cubin").unwrap();
+    std::fs::write(
+        directory.0.join("manifest.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "format": "sm80-cuda-kernels/v1",
+            "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+            "kernels": entries
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    directory
+}
+
 fn load<'ctx>(ctx: &'ctx Context, package: &[u8], directory: &Directory) -> Layer0Executor<'ctx> {
     Layer0Executor::load_impl(
         ctx,
@@ -5358,4 +5475,116 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
         .find(|kernel| kernel.name == "fused_sigmoid_gating_delta_rule_update")
         .unwrap();
     assert_eq!(recurrent.family, "gdn_conv_recurrent");
+}
+
+#[test]
+fn marlin_backend_repacks_then_launches_all_decode_shapes() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let options = ExecutorOptions {
+        moe_backend: MoeBackend::Marlin,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    assert!(executor.footprint.weights >= marlin::REPACK_PEAK_BYTES);
+    assert!(executor.footprint.step_scratch >= marlin::MarlinBackend::device_bytes(74));
+
+    let load_launches = mock::launches();
+    let load_names: Vec<&str> = load_launches
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        load_names,
+        [
+            "marlin_zero_i32",
+            "marlin_zero_i32",
+            "marlin_repack_nvfp4",
+            "marlin_zero_i32",
+            "marlin_nvfp4_scale_reduce",
+            "marlin_nvfp4_process_scales",
+            "marlin_nvfp4_process_global_scales",
+            "marlin_repack_nvfp4",
+            "marlin_zero_i32",
+            "marlin_nvfp4_scale_reduce",
+            "marlin_nvfp4_process_scales",
+            "marlin_nvfp4_process_global_scales",
+        ]
+    );
+    for (projection, size_k, size_n, words, groups, global_stride) in [
+        (2, 2560, 1280, 409_600, 160, 2),
+        (7, 640, 2560, 204_800, 40, 1),
+    ] {
+        let repack = &load_launches[projection];
+        assert_eq!(repack.grid, [74, 512, 1]);
+        assert_eq!(repack.block, [256, 1, 1]);
+        assert_eq!(repack.shared_memory_bytes, 4096);
+        assert_eq!(&repack.arguments[2..], &[size_k, size_n, words, words]);
+        let scales = &load_launches[projection + 3];
+        assert_eq!(scales.grid, [(groups * size_n / 256) as u32, 512, 1]);
+        assert_eq!(&scales.arguments[3..], &[groups, size_n]);
+        assert_eq!(load_launches[projection + 4].arguments[4], global_stride);
+    }
+
+    for tokens in 1..=5 {
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        executor.step(&[decode(request, tokens)]).unwrap();
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 31);
+        assert!(
+            !launches
+                .iter()
+                .any(|launch| launch.name.starts_with("nvfp4_"))
+        );
+        assert_eq!(
+            launches.last().unwrap().name,
+            "moe_reduce_shared_gate_kernel"
+        );
+        let align = launches
+            .iter()
+            .find(|launch| launch.name == "marlin_moe_align8")
+            .unwrap();
+        assert_eq!(&align.arguments[4..], &[tokens as u64, 4_384, 548]);
+        let gemms: Vec<_> = launches
+            .iter()
+            .filter(|launch| launch.name == "marlin_nvfp4_m8_k64_n128_t128")
+            .collect();
+        assert_eq!(gemms.len(), 2);
+        for gemm in &gemms {
+            assert_eq!(gemm.grid, [222, 1, 1]);
+            assert_eq!(gemm.block, [128, 1, 1]);
+            assert_eq!(gemm.shared_memory_bytes, 53_609);
+            assert_eq!(gemm.arguments.len(), 22);
+            assert_eq!(
+                gemm.arguments[3],
+                executor.marlin.as_ref().unwrap().c_tmp_buffer().address()
+            );
+            assert_eq!(
+                gemm.arguments[18],
+                executor.marlin.as_ref().unwrap().locks_buffer().address()
+            );
+        }
+        assert_eq!(
+            gemms[0].arguments[2],
+            executor.marlin.as_ref().unwrap().gate_up_buffer().address()
+        );
+        assert_eq!(
+            &gemms[0].arguments[13..18],
+            &[10, 0, tokens as u64, 1280, 2560]
+        );
+        assert_eq!(
+            &gemms[1].arguments[13..18],
+            &[1, 1, tokens as u64 * 10, 2560, 640]
+        );
+        assert!(
+            launches
+                .iter()
+                .any(|launch| launch.name == "silu_and_mul_kernel"
+                    && launch.grid == [tokens as u32 * 10, 1, 1])
+        );
+    }
 }

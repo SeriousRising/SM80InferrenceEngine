@@ -254,6 +254,21 @@ impl Context {
         self.info
     }
 
+    pub fn multi_processor_count(&self) -> Result<i32> {
+        let device = self.inner.driver.device_get(self.info.ordinal)?;
+        self.inner
+            .driver
+            .device_attribute(device, ffi::DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    }
+
+    pub fn max_shared_memory_per_block_optin(&self) -> Result<i32> {
+        let device = self.inner.driver.device_get(self.info.ordinal)?;
+        self.inner.driver.device_attribute(
+            device,
+            ffi::DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+        )
+    }
+
     /// `cuDeviceCanAccessPeer` from this context's device to `peer_ordinal`.
     /// A probe only: `false` (or a driver error) keeps callers on host staging.
     pub fn can_access_peer(&self, peer_ordinal: i32) -> Result<bool> {
@@ -575,6 +590,7 @@ impl<'ctx> Module<'ctx> {
         let name = CString::new(name).map_err(|_| CudaError::InteriorNul("function name"))?;
         let handle = self.driver.module_get_function(self.handle, &name)?;
         Ok(Function {
+            driver: Rc::clone(&self.driver),
             handle,
             brand: PhantomData,
         })
@@ -584,8 +600,24 @@ impl<'ctx> Module<'ctx> {
 /// Modules are never unloaded, so a function stays valid for its context's lifetime and can be
 /// resolved once and kept.
 pub struct Function<'ctx> {
+    driver: Rc<Driver>,
     handle: ffi::FunctionHandle,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
+}
+
+impl Function<'_> {
+    pub fn set_max_dynamic_shared_memory(&self, bytes: u32) -> Result<()> {
+        self.driver.function_set_attribute(
+            self.handle,
+            ffi::FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            bytes,
+        )
+    }
+
+    pub fn num_registers(&self) -> Result<i32> {
+        self.driver
+            .function_get_attribute(self.handle, ffi::FUNCTION_ATTRIBUTE_NUM_REGS)
+    }
 }
 
 /// Thread interaction mode of a stream capture (`CUstreamCaptureMode`).

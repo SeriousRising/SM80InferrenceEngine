@@ -6,6 +6,7 @@ pub mod e1;
 pub mod generate;
 mod grid;
 mod manifest;
+mod marlin;
 pub mod mtp;
 pub mod npz;
 pub mod perf;
@@ -97,9 +98,20 @@ pub enum GemmBackend {
     MockCublas,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MoeBackend {
+    #[default]
+    Triton,
+    Marlin,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ExecutorOptions {
     pub gemm: GemmBackend,
+    /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
+    pub moe_backend: MoeBackend,
+    /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
+    pub marlin_kernels: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
     pub w8a16_tuning: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
@@ -1174,6 +1186,7 @@ pub struct Layer0Executor<'ctx> {
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
+    marlin: Option<marlin::MarlinBackend<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
     functions: HashMap<String, Function<'ctx>>,
@@ -1445,6 +1458,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             _ => None,
         };
         let qsa_count = layers.iter().filter(|&&layer| is_qsa(layer)).count();
+        let marlin_sms = if matches!(options.moe_backend, MoeBackend::Marlin) {
+            Some(ctx.multi_processor_count()?)
+        } else {
+            None
+        };
+        let marlin_repack = marlin_sms.map(|_| marlin::REPACK_PEAK_BYTES).unwrap_or(0);
+        let marlin_scratch = marlin_sms
+            .map(marlin::MarlinBackend::device_bytes)
+            .unwrap_or(0);
         let footprint = DeviceFootprint {
             weights: package
                 .manifest()
@@ -1475,7 +1497,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 .map(|range| range.byte_length as usize)
                                 .sum::<usize>()
                     })
-                    .sum::<usize>(),
+                    .sum::<usize>()
+                + marlin_repack,
             gdn_state: (layers.len() - qsa_count) * StatePools::DEVICE_BYTES,
             qsa_cache: qsa_count * QsaCaches::device_bytes(max_context),
             qsa_scratch: if qsa_count > 0 {
@@ -1488,7 +1511,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some()),
+            step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some())
+                + marlin_scratch,
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
             } else {
@@ -1784,6 +1808,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         let blas = blas
             .map(|blas| Ok::<_, CudaError>((blas, ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)))
             .transpose()?;
+        let marlin = if matches!(options.moe_backend, MoeBackend::Marlin) {
+            if options.moe_tuning.is_some() {
+                return Err(ExecutorError::Tuning(
+                    "--moe-tuning applies only to the Triton MoE backend".to_owned(),
+                ));
+            }
+            let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("marlin_moe")
+            });
+            let backend = marlin::MarlinBackend::load(ctx, &stream, &directory)?;
+            for &layer in &layers {
+                backend.preprocess_layer(&stream, &mut tensors, layer)?;
+            }
+            Some(backend)
+        } else {
+            None
+        };
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
         let layers_len = layers.len();
@@ -1802,6 +1846,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 blas,
                 w8a16_tuning,
                 moe_tuning,
+                marlin,
                 tensors,
                 functions,
                 kernels,
@@ -3698,72 +3743,77 @@ impl<'ctx> Layer0Executor<'ctx> {
             ],
         )?;
         self.set_timing_section(perf::TimingSection::Moe);
-        let gate_up_build = self.moe_build("nvfp4_gate_up", batch);
-        let down_build = self.moe_build("nvfp4_down", batch);
-        if gate_up_build.name.starts_with("grouped_") || down_build.name.starts_with("grouped_") {
-            self.launch(
-                "moe_align_block_size",
+        if let Some(marlin) = &self.marlin {
+            self.launch_marlin_experts(marlin, layer, batch, input)?;
+        } else {
+            let gate_up_build = self.moe_build("nvfp4_gate_up", batch);
+            let down_build = self.moe_build("nvfp4_down", batch);
+            if gate_up_build.name.starts_with("grouped_") || down_build.name.starts_with("grouped_")
+            {
+                self.launch(
+                    "moe_align_block_size",
+                    batch,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.router_ids.as_arg(),
+                        self.scratch.sorted_expert_pairs.as_arg(),
+                        self.scratch.expert_block_ids.as_arg(),
+                        self.scratch.expert_block_count.as_arg(),
+                        (batch as i32).into(),
+                    ],
+                )?;
+            }
+            let gate_meta = if gate_up_build.name.starts_with("splitk") {
+                self.scratch.moe_splitk_partials.as_arg()
+            } else {
+                self.scratch.sorted_expert_pairs.as_arg()
+            };
+            self.launch_moe_projection(
+                "nvfp4_gate_up",
+                gate_up_build,
                 batch,
                 batch,
                 1,
                 &[
+                    input.as_arg(),
+                    self.tensor(&name("experts.w13_weight"))?.as_arg(),
+                    self.tensor(&name("experts.w13_weight_scale"))?.as_arg(),
+                    self.tensor(&name("experts.w13_weight_scale_2"))?.as_arg(),
                     self.scratch.router_ids.as_arg(),
-                    self.scratch.sorted_expert_pairs.as_arg(),
+                    self.scratch.expert_act.as_arg(),
+                    gate_meta,
+                    self.scratch.expert_block_ids.as_arg(),
+                    self.scratch.expert_block_count.as_arg(),
+                    (batch as i32).into(),
+                ],
+            )?;
+            let down_meta = if down_build.name.starts_with("splitk") {
+                self.scratch.moe_splitk_partials.as_arg()
+            } else {
+                self.scratch.sorted_expert_pairs.as_arg()
+            };
+            self.launch_moe_projection(
+                "nvfp4_down",
+                down_build,
+                batch,
+                batch,
+                1,
+                &[
+                    self.scratch.expert_act.as_arg(),
+                    self.tensor(&name("experts.w2_weight"))?.as_arg(),
+                    self.tensor(&name("experts.w2_weight_scale"))?.as_arg(),
+                    self.tensor(&name("experts.w2_weight_scale_2"))?.as_arg(),
+                    self.scratch.router_weights.as_arg(),
+                    self.scratch.router_ids.as_arg(),
+                    self.scratch.expert_partial.as_arg(),
+                    down_meta,
                     self.scratch.expert_block_ids.as_arg(),
                     self.scratch.expert_block_count.as_arg(),
                     (batch as i32).into(),
                 ],
             )?;
         }
-        let gate_meta = if gate_up_build.name.starts_with("splitk") {
-            self.scratch.moe_splitk_partials.as_arg()
-        } else {
-            self.scratch.sorted_expert_pairs.as_arg()
-        };
-        self.launch_moe_projection(
-            "nvfp4_gate_up",
-            gate_up_build,
-            batch,
-            batch,
-            1,
-            &[
-                input.as_arg(),
-                self.tensor(&name("experts.w13_weight"))?.as_arg(),
-                self.tensor(&name("experts.w13_weight_scale"))?.as_arg(),
-                self.tensor(&name("experts.w13_weight_scale_2"))?.as_arg(),
-                self.scratch.router_ids.as_arg(),
-                self.scratch.expert_act.as_arg(),
-                gate_meta,
-                self.scratch.expert_block_ids.as_arg(),
-                self.scratch.expert_block_count.as_arg(),
-                (batch as i32).into(),
-            ],
-        )?;
-        let down_meta = if down_build.name.starts_with("splitk") {
-            self.scratch.moe_splitk_partials.as_arg()
-        } else {
-            self.scratch.sorted_expert_pairs.as_arg()
-        };
-        self.launch_moe_projection(
-            "nvfp4_down",
-            down_build,
-            batch,
-            batch,
-            1,
-            &[
-                self.scratch.expert_act.as_arg(),
-                self.tensor(&name("experts.w2_weight"))?.as_arg(),
-                self.tensor(&name("experts.w2_weight_scale"))?.as_arg(),
-                self.tensor(&name("experts.w2_weight_scale_2"))?.as_arg(),
-                self.scratch.router_weights.as_arg(),
-                self.scratch.router_ids.as_arg(),
-                self.scratch.expert_partial.as_arg(),
-                down_meta,
-                self.scratch.expert_block_ids.as_arg(),
-                self.scratch.expert_block_count.as_arg(),
-                (batch as i32).into(),
-            ],
-        )?;
         self.gemm(
             input,
             &name("shared_expert.gate_up_proj.weight"),
@@ -3811,6 +3861,124 @@ impl<'ctx> Layer0Executor<'ctx> {
             ],
         )?;
         Ok(())
+    }
+
+    fn launch_marlin_experts(
+        &self,
+        marlin: &marlin::MarlinBackend<'ctx>,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let name = |suffix: &str| format!("layers.{layer}.mlp.experts.{suffix}");
+        self.timed(
+            || "marlin_moe_align8".to_owned(),
+            || {
+                marlin.launch_align(
+                    &self.stream,
+                    &[
+                        self.scratch.router_ids.as_arg(),
+                        self.scratch.sorted_expert_pairs.as_arg(),
+                        self.scratch.expert_block_ids.as_arg(),
+                        self.scratch.expert_block_count.as_arg(),
+                        (batch as i32).into(),
+                        (marlin::MAX_TOKENS_PADDED as i32).into(),
+                        (marlin::MAX_M_BLOCKS as i32).into(),
+                    ],
+                )
+            },
+        )?;
+        self.launch_marlin_gemm(
+            marlin,
+            input,
+            self.tensor(&name("w13_weight"))?,
+            marlin.gate_up_buffer(),
+            self.tensor(&name("w13_weight_scale"))?,
+            self.tensor(&name("w13_weight_scale_2"))?,
+            &self.scratch.router_weights,
+            10,
+            0,
+            batch,
+            1280,
+            2560,
+        )?;
+        self.launch(
+            "silu_and_mul",
+            batch * 10,
+            batch * 10,
+            1,
+            &[
+                marlin.gate_up_buffer().as_arg(),
+                self.scratch.expert_act.as_arg(),
+            ],
+        )?;
+        self.launch_marlin_gemm(
+            marlin,
+            &self.scratch.expert_act,
+            self.tensor(&name("w2_weight"))?,
+            &self.scratch.expert_partial,
+            self.tensor(&name("w2_weight_scale"))?,
+            self.tensor(&name("w2_weight_scale_2"))?,
+            &self.scratch.router_weights,
+            1,
+            1,
+            batch * 10,
+            2560,
+            640,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_gemm(
+        &self,
+        marlin: &marlin::MarlinBackend<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &TensorBuffer<'ctx>,
+        output: &DeviceBuffer<'ctx, u16>,
+        scales: &TensorBuffer<'ctx>,
+        global_scale: &TensorBuffer<'ctx>,
+        topk_weights: &DeviceBuffer<'ctx, f32>,
+        top_k: u32,
+        mul_topk_weights: i32,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+    ) -> Result<(), ExecutorError> {
+        let selected = marlin.select(prob_m, prob_n, prob_k, top_k)?;
+        let arguments = [
+            input.as_arg(),
+            weight.as_arg(),
+            output.as_arg(),
+            marlin.c_tmp_buffer().as_arg(),
+            weight.as_arg(),
+            global_scale.as_arg(),
+            scales.as_arg(),
+            global_scale.as_arg(),
+            weight.as_arg(),
+            self.scratch.sorted_expert_pairs.as_arg(),
+            self.scratch.expert_block_ids.as_arg(),
+            self.scratch.expert_block_count.as_arg(),
+            topk_weights.as_arg(),
+            (top_k as i32).into(),
+            mul_topk_weights.into(),
+            (prob_m as i32).into(),
+            (prob_n as i32).into(),
+            (prob_k as i32).into(),
+            marlin.locks_buffer().as_arg(),
+            0i32.into(),
+            0i32.into(),
+            1i32.into(),
+        ];
+        let config = LaunchConfig::new(
+            [selected.grid, 1, 1],
+            [selected.spec.num_warps * 32, 1, 1],
+            selected.shared_memory,
+        );
+        let name = selected.spec.name.clone();
+        self.timed(
+            || name,
+            || Ok(self.stream.launch(selected.function, config, &arguments)?),
+        )
     }
 
     fn gemm(
@@ -3997,6 +4165,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         routing: &MoeTuningRouting,
     ) -> Result<MoeTuning, ExecutorError> {
         self.context.make_current()?;
+        if self.marlin.is_some() {
+            return Err(ExecutorError::Tuning(
+                "MoE variant tuning is available only for the Triton backend".to_owned(),
+            ));
+        }
         if repetitions == 0 || m_values.iter().any(|m| !(1..=80).contains(m)) {
             return Err(ExecutorError::InvalidBatch(
                 "MoE tuning needs repetitions and M values in 1..=80".to_owned(),

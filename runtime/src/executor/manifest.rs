@@ -6,6 +6,7 @@ use super::grid::Grid;
 #[derive(Clone, Debug)]
 pub(crate) struct KernelManifest {
     pub kernels: Vec<KernelSpec>,
+    native_cuda: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -38,7 +39,7 @@ impl KernelManifest {
         let manifest = Self::parse_any(text)?;
         // Layer-0 builds have 16 kernels, PLE and MoE alignment add up to three; the executor
         // checks the set it needs.
-        if !(16..=20).contains(&manifest.kernels.len()) {
+        if manifest.native_cuda || !(16..=20).contains(&manifest.kernels.len()) {
             return Err(ExecutorError::Manifest(format!(
                 "expected 16..=20 kernels, found {}",
                 manifest.kernels.len()
@@ -51,11 +52,16 @@ impl KernelManifest {
     pub(crate) fn parse_any(text: &str) -> Result<Self, ExecutorError> {
         let root = JsonParser::new(text).parse()?;
         let root = object(&root, "root")?;
-        if string(required(root, "format")?, "format")? != "sm80-triton-kernels/v1" {
-            return Err(ExecutorError::Manifest(
-                "unsupported kernel manifest format".to_owned(),
-            ));
-        }
+        let format = string(required(root, "format")?, "format")?;
+        let native_cuda = match format {
+            "sm80-triton-kernels/v1" => false,
+            "sm80-cuda-kernels/v1" => true,
+            _ => {
+                return Err(ExecutorError::Manifest(
+                    "unsupported kernel manifest format".to_owned(),
+                ));
+            }
+        };
         let target = object(required(root, "target")?, "target")?;
         if string(required(target, "backend")?, "target.backend")? != "cuda"
             || number(required(target, "architecture")?, "target.architecture")? != 80
@@ -85,7 +91,7 @@ impl KernelManifest {
                     })
                 })
                 .collect::<Result<Vec<_>, ExecutorError>>()?;
-            let mut spec = compiled_kernel(entry, name.clone(), arguments.clone())?;
+            let mut spec = compiled_kernel(native_cuda, entry, name.clone(), arguments.clone())?;
             if let Some(variants) = entry.get("variants") {
                 let mut labels = HashSet::new();
                 for variant in array(variants, "kernel.variants")? {
@@ -100,18 +106,26 @@ impl KernelManifest {
                             "invalid or duplicate variant {label:?} for {name}"
                         )));
                     }
-                    spec.variants
-                        .push(compiled_kernel(variant, label, arguments.clone())?);
+                    spec.variants.push(compiled_kernel(
+                        native_cuda,
+                        variant,
+                        label,
+                        arguments.clone(),
+                    )?);
                 }
             }
             kernels.push(spec);
         }
-        Ok(Self { kernels })
+        Ok(Self {
+            kernels,
+            native_cuda,
+        })
     }
 }
 
 /// Fields every compiled cubin carries, for a kernel's default build and each tile variant.
 fn compiled_kernel(
+    native_cuda: bool,
     entry: &BTreeMap<String, Json>,
     name: String,
     arguments: Vec<KernelArgument>,
@@ -140,9 +154,14 @@ fn compiled_kernel(
             Ok(hidden_name)
         })
         .collect::<Result<Vec<_>, ExecutorError>>()?;
-    if hidden_names != ["global_scratch", "profile_scratch"] {
+    let expected_hidden: &[&str] = if native_cuda {
+        &[]
+    } else {
+        &["global_scratch", "profile_scratch"]
+    };
+    if hidden_names != expected_hidden {
         return Err(ExecutorError::Manifest(format!(
-            "{name} must declare Triton's global_scratch and profile_scratch parameters"
+            "{name} has the wrong hidden kernel parameters"
         )));
     }
     let num_warps = number(required(entry, "num_warps")?, "kernel.num_warps")?;
@@ -155,8 +174,7 @@ fn compiled_kernel(
         required(entry, "shared_memory_bytes")?,
         "kernel.shared_memory_bytes",
     )?;
-    // Above 48 KiB a launch needs the opt-in function attribute, which the executor does not set.
-    if shared_memory_bytes > 48 * 1024 {
+    if !native_cuda && shared_memory_bytes > 48 * 1024 {
         return Err(ExecutorError::Manifest(format!(
             "{name} needs {shared_memory_bytes} bytes of shared memory, above 48 KiB"
         )));

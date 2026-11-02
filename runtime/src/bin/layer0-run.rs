@@ -15,8 +15,8 @@ use sm80_runtime::executor::perf::{
 };
 use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, Layer0Executor, MOE_TUNE_M, MoeTuningRouting, StepTiming,
-    W8A16_TUNE_M, compare::verdict, open_host_tensors,
+    ExecutorOptions, GemmBackend, Layer0Executor, MOE_TUNE_M, MoeBackend, MoeTuningRouting,
+    StepTiming, W8A16_TUNE_M, compare::verdict, open_host_tensors,
 };
 
 enum Mode {
@@ -133,6 +133,14 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
             "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
+            "--moe-backend" => {
+                options.moe_backend = match value.as_str() {
+                    "triton" => MoeBackend::Triton,
+                    "marlin" => MoeBackend::Marlin,
+                    _ => return Err("--moe-backend must be triton or marlin".to_owned()),
+                }
+            }
+            "--marlin-kernels" => options.marlin_kernels = Some(PathBuf::from(value)),
             "--dump-worst" => options.dump_worst = Some(PathBuf::from(value)),
             "--dump-worst-top" => {
                 options.dump_worst_top = value
@@ -171,6 +179,12 @@ fn arguments() -> Result<Option<Arguments>, String> {
         "cublas" => GemmBackend::Cublas { library: cublaslt },
         _ => return Err("--gemm must be triton or cublas".to_owned()),
     };
+    if matches!(options.moe_backend, MoeBackend::Marlin) && tune_moe.is_some() {
+        return Err("--tune-moe supports only --moe-backend triton".to_owned());
+    }
+    if matches!(options.moe_backend, MoeBackend::Triton) && options.marlin_kernels.is_some() {
+        return Err("--marlin-kernels requires --moe-backend marlin".to_owned());
+    }
     if options.cuda_graph && options.kernel_timing {
         return Err(
             "--cuda-graph cannot combine with --kernel-timing (per-kernel events are not captured)"

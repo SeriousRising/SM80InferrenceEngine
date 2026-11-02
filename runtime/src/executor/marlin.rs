@@ -1,0 +1,530 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
+use crate::execution_package::sha256;
+
+use super::manifest::{KernelManifest, KernelSpec};
+use super::{ExecutorError, TensorBuffer};
+
+pub(crate) const EXPERTS: usize = 512;
+pub(crate) const MAX_PAIRS: usize = 800;
+pub(crate) const MAX_TOKENS_PADDED: usize = MAX_PAIRS + EXPERTS * 7;
+pub(crate) const MAX_M_BLOCKS: usize = MAX_TOKENS_PADDED / 8;
+pub(crate) const REPACK_PEAK_BYTES: usize = 1_415_577_600;
+const STAGES: u32 = 4;
+const GROUP_SIZE: u32 = 16;
+
+const GEMM_NAMES: [&str; 3] = [
+    "marlin_nvfp4_m8_k128_n128_t256",
+    "marlin_nvfp4_m8_k64_n128_t128",
+    "marlin_nvfp4_m8_k128_n64_t128",
+];
+const PREPROCESS_NAMES: [&str; 6] = [
+    "marlin_repack_nvfp4",
+    "marlin_zero_i32",
+    "marlin_nvfp4_scale_reduce",
+    "marlin_nvfp4_process_scales",
+    "marlin_nvfp4_process_global_scales",
+    "marlin_moe_align8",
+];
+
+struct GemmConfig {
+    spec: KernelSpec,
+    registers: i32,
+}
+
+pub(crate) struct MarlinBackend<'ctx> {
+    context: &'ctx Context,
+    gemms: Vec<GemmConfig>,
+    preprocess_specs: HashMap<String, KernelSpec>,
+    functions: HashMap<String, Function<'ctx>>,
+    sms: i32,
+    max_shared: i32,
+    locks: DeviceBuffer<'ctx, i32>,
+    c_tmp: DeviceBuffer<'ctx, f32>,
+    scale_max: DeviceBuffer<'ctx, u32>,
+    gate_up: DeviceBuffer<'ctx, u16>,
+}
+
+pub(crate) struct MarlinLaunch<'a, 'ctx> {
+    pub spec: &'a KernelSpec,
+    pub function: &'a Function<'ctx>,
+    pub grid: u32,
+    pub shared_memory: u32,
+}
+
+impl<'ctx> MarlinBackend<'ctx> {
+    pub fn device_bytes(sms: i32) -> usize {
+        let locks = sms as usize * 4 * 4;
+        let c_tmp = c_tmp_elements(sms) * 4;
+        let gate_up = MAX_PAIRS * 1280 * 2;
+        locks + c_tmp + 4 + gate_up
+    }
+
+    pub fn load(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        directory: &Path,
+    ) -> Result<Self, ExecutorError> {
+        let path = directory.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest = KernelManifest::parse_any(&text)?;
+        let mut specs = HashMap::new();
+        for spec in manifest.kernels {
+            validate_abi(&spec)?;
+            specs.insert(spec.name.clone(), spec);
+        }
+        for name in GEMM_NAMES.iter().chain(&PREPROCESS_NAMES) {
+            if !specs.contains_key(*name) {
+                return Err(ExecutorError::Manifest(format!(
+                    "Marlin kernel set is missing {name}"
+                )));
+            }
+        }
+        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() {
+            return Err(ExecutorError::Manifest(
+                "Marlin kernel set has unexpected entries".to_owned(),
+            ));
+        }
+
+        let sms = ctx.multi_processor_count()?;
+        let max_shared = ctx.max_shared_memory_per_block_optin()?;
+        if sms <= 0 || max_shared <= 0 {
+            return Err(ExecutorError::Manifest(
+                "invalid SM/shared-memory device attributes".to_owned(),
+            ));
+        }
+        let mut functions = HashMap::new();
+        let mut modules = HashMap::new();
+        for spec in specs.values() {
+            if !modules.contains_key(&spec.cubin) {
+                let path: PathBuf = directory.join(&spec.cubin);
+                let image = std::fs::read(&path).map_err(|source| ExecutorError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if sha256(&image).as_bytes() != &spec.sha256 {
+                    return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+                }
+                modules.insert(spec.cubin.clone(), ctx.load_module(&image)?);
+            }
+            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+            if GEMM_NAMES.contains(&spec.name.as_str()) {
+                function.set_max_dynamic_shared_memory(max_shared as u32)?;
+            }
+            functions.insert(spec.name.clone(), function);
+        }
+
+        let mut gemms = Vec::new();
+        for name in GEMM_NAMES {
+            let spec = specs[name].clone();
+            let registers = functions[name].num_registers()?;
+            validate_gemm_config(&spec, max_shared - 512)?;
+            gemms.push(GemmConfig { spec, registers });
+        }
+        let preprocess_specs = specs
+            .into_iter()
+            .filter(|(name, _)| PREPROCESS_NAMES.contains(&name.as_str()))
+            .collect();
+        let backend = Self {
+            context: ctx,
+            gemms,
+            preprocess_specs,
+            functions,
+            sms,
+            max_shared,
+            locks: ctx.allocate(sms as usize * 4)?,
+            c_tmp: ctx.allocate(c_tmp_elements(sms))?,
+            scale_max: ctx.allocate(1)?,
+            gate_up: ctx.allocate(MAX_PAIRS * 1280)?,
+        };
+        backend.launch_zero(stream, &backend.locks)?;
+        backend.launch_zero(stream, &backend.scale_max)?;
+        stream.synchronize()?;
+        Ok(backend)
+    }
+
+    pub fn select(
+        &self,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        top_k: u32,
+    ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        let mut best: Option<MarlinLaunch<'_, 'ctx>> = None;
+        let mut best_count = 0;
+        for config in &self.gemms {
+            let thread_k = config.spec.constexprs["THREAD_K"];
+            let thread_n = config.spec.constexprs["THREAD_N"];
+            let threads = config.spec.constexprs["THREADS"];
+            if prob_k % thread_k != 0 || prob_n % thread_n != 0 {
+                continue;
+            }
+            let cache = config.spec.shared_memory_bytes;
+            let reg_size = config.registers.max(1) as u32 * threads * 4;
+            let mut allow = (255 * 1024 / reg_size)
+                .min(self.max_shared as u32 / (cache + 1536))
+                .min(4)
+                .max(1);
+            let work = prob_n / thread_n * prob_m * top_k * 4;
+            if work < self.sms as u32 * allow {
+                allow = (work / self.sms as u32).max(1);
+            }
+            if allow > best_count {
+                let shared = if allow > 1 {
+                    self.max_shared as u32 / allow - 1024
+                } else {
+                    self.max_shared as u32
+                };
+                if cache > shared {
+                    continue;
+                }
+                best_count = allow;
+                best = Some(MarlinLaunch {
+                    spec: &config.spec,
+                    function: &self.functions[&config.spec.name],
+                    grid: self.sms as u32 * allow,
+                    shared_memory: shared,
+                });
+            }
+        }
+        best.ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "no Marlin config supports M={prob_m} N={prob_n} K={prob_k}"
+            ))
+        })
+    }
+
+    pub fn launch_align(
+        &self,
+        stream: &Stream<'ctx>,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        self.launch_preprocess(
+            stream,
+            "marlin_moe_align8",
+            LaunchConfig::one_dimensional(1, 256),
+            arguments,
+        )
+    }
+
+    pub fn gate_up_buffer(&self) -> &DeviceBuffer<'ctx, u16> {
+        &self.gate_up
+    }
+
+    pub fn c_tmp_buffer(&self) -> &DeviceBuffer<'ctx, f32> {
+        &self.c_tmp
+    }
+
+    pub fn locks_buffer(&self) -> &DeviceBuffer<'ctx, i32> {
+        &self.locks
+    }
+
+    pub fn preprocess_layer(
+        &self,
+        stream: &Stream<'ctx>,
+        tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+        layer: u32,
+    ) -> Result<(), ExecutorError> {
+        for projection in [Projection::GateUp, Projection::Down] {
+            let prefix = format!("layers.{layer}.mlp.experts.{}", projection.name());
+            let weight_name = format!("{prefix}_weight");
+            let scale_name = format!("{prefix}_weight_scale");
+            let global_name = format!("{prefix}_weight_scale_2");
+            let weight = share_u8(tensors, &weight_name)?;
+            let scales = share_u8(tensors, &scale_name)?;
+            let globals = share_f32(tensors, &global_name)?;
+            let (size_n, size_k) = projection.shape();
+            let groups = size_k / 16;
+            let weight_out = self.context.allocate(weight.len())?;
+            let scales_out = self.context.allocate(scales.len())?;
+            let globals_out = self.context.allocate(EXPERTS)?;
+            let weight_words = size_n * size_k / 8;
+
+            self.launch_preprocess(
+                stream,
+                "marlin_repack_nvfp4",
+                LaunchConfig::new([self.sms as u32, EXPERTS as u32, 1], [256, 1, 1], 4096),
+                &[
+                    weight.as_arg(),
+                    weight_out.as_arg(),
+                    (size_k as i32).into(),
+                    (size_n as i32).into(),
+                    (weight_words as i32).into(),
+                    (weight_words as i32).into(),
+                ],
+            )?;
+            self.launch_zero(stream, &self.scale_max)?;
+            self.launch_preprocess(
+                stream,
+                "marlin_nvfp4_scale_reduce",
+                LaunchConfig::one_dimensional(scales.len().div_ceil(256) as u32, 256),
+                &[
+                    scales.as_arg(),
+                    self.scale_max.as_arg(),
+                    (scales.len() as i32).into(),
+                ],
+            )?;
+            self.launch_preprocess(
+                stream,
+                "marlin_nvfp4_process_scales",
+                LaunchConfig::new(
+                    [(groups * size_n).div_ceil(256) as u32, EXPERTS as u32, 1],
+                    [256, 1, 1],
+                    0,
+                ),
+                &[
+                    scales.as_arg(),
+                    scales_out.as_arg(),
+                    self.scale_max.as_arg(),
+                    (groups as i32).into(),
+                    (size_n as i32).into(),
+                ],
+            )?;
+            self.launch_preprocess(
+                stream,
+                "marlin_nvfp4_process_global_scales",
+                LaunchConfig::one_dimensional(2, 256),
+                &[
+                    globals.as_arg(),
+                    globals_out.as_arg(),
+                    self.scale_max.as_arg(),
+                    (EXPERTS as i32).into(),
+                    (projection.global_stride() as i32).into(),
+                ],
+            )?;
+            stream.synchronize()?;
+            tensors.insert(weight_name, TensorBuffer::U8(weight_out));
+            tensors.insert(scale_name, TensorBuffer::U8(scales_out));
+            tensors.insert(global_name, TensorBuffer::F32(globals_out));
+        }
+        Ok(())
+    }
+
+    fn launch_zero<T: crate::cuda::Element>(
+        &self,
+        stream: &Stream<'ctx>,
+        buffer: &DeviceBuffer<'ctx, T>,
+    ) -> Result<(), ExecutorError> {
+        self.launch_preprocess(
+            stream,
+            "marlin_zero_i32",
+            LaunchConfig::one_dimensional(1, 256),
+            &[buffer.as_arg(), (buffer.len() as i32).into()],
+        )
+    }
+
+    fn launch_preprocess(
+        &self,
+        stream: &Stream<'ctx>,
+        name: &str,
+        config: LaunchConfig,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let spec = &self.preprocess_specs[name];
+        if arguments.len() != spec.arguments.len() {
+            return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
+        }
+        stream.launch(&self.functions[name], config, arguments)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Projection {
+    GateUp,
+    Down,
+}
+
+impl Projection {
+    fn name(self) -> &'static str {
+        match self {
+            Self::GateUp => "w13",
+            Self::Down => "w2",
+        }
+    }
+
+    fn shape(self) -> (usize, usize) {
+        match self {
+            Self::GateUp => (1280, 2560),
+            Self::Down => (2560, 640),
+        }
+    }
+
+    fn global_stride(self) -> usize {
+        match self {
+            Self::GateUp => 2,
+            Self::Down => 1,
+        }
+    }
+}
+
+fn c_tmp_elements(sms: i32) -> usize {
+    (2560 * MAX_TOKENS_PADDED).min(sms as usize * 4 * 8 * 256 * 2)
+}
+
+fn share_u8<'ctx>(
+    tensors: &HashMap<String, TensorBuffer<'ctx>>,
+    name: &str,
+) -> Result<DeviceBuffer<'ctx, u8>, ExecutorError> {
+    match tensors.get(name) {
+        Some(TensorBuffer::U8(buffer)) => Ok(buffer.share()),
+        _ => Err(ExecutorError::MissingTensor(name.to_owned())),
+    }
+}
+
+fn share_f32<'ctx>(
+    tensors: &HashMap<String, TensorBuffer<'ctx>>,
+    name: &str,
+) -> Result<DeviceBuffer<'ctx, f32>, ExecutorError> {
+    match tensors.get(name) {
+        Some(TensorBuffer::F32(buffer)) => Ok(buffer.share()),
+        _ => Err(ExecutorError::MissingTensor(name.to_owned())),
+    }
+}
+
+fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), ExecutorError> {
+    let thread_k = spec.constexprs["THREAD_K"];
+    let thread_n = spec.constexprs["THREAD_N"];
+    let threads = spec.constexprs["THREADS"];
+    if spec.constexprs["MOE_BLOCK_SIZE"] != 8
+        || spec.constexprs["STAGES"] != STAGES
+        || spec.constexprs["GROUP_BLOCKS"] != 1
+        || spec.num_warps * 32 != threads
+        || thread_k < 64
+        || thread_n < 64
+        || thread_n > 256
+        || threads < 128
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid Marlin config for {}",
+            spec.name
+        )));
+    }
+    let cache = kernel_cache_size(thread_k, thread_n, threads);
+    if cache != spec.shared_memory_bytes || cache as i32 > max_shared {
+        return Err(ExecutorError::Manifest(format!(
+            "wrong Marlin shared-memory size for {}",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+fn kernel_cache_size(thread_k: u32, thread_n: u32, _threads: u32) -> u32 {
+    let tb_groups = thread_k.div_ceil(GROUP_SIZE);
+    let sh_b = STAGES * (thread_k * thread_n / 8) * 4;
+    let sh_a = STAGES * 16 * thread_k * 2;
+    let sh_red = 16 * (thread_n + 8) * 2;
+    let sh_bias = thread_n * 2;
+    let tmp = sh_b.max(sh_red).max(sh_b.min(sh_red) + sh_bias);
+    let sh_s = tb_groups * thread_n * 2 * STAGES;
+    let block_meta = 16 * 16;
+    tmp + sh_a + sh_s + block_meta
+}
+
+fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
+    let expected: &[(&str, &str)] = if GEMM_NAMES.contains(&spec.name.as_str()) {
+        &[
+            ("A", "*bf16"),
+            ("B", "*u8"),
+            ("C", "*bf16"),
+            ("C_tmp", "*fp32"),
+            ("b_bias", "*bf16"),
+            ("a_scales", "*fp32"),
+            ("scales", "*u8"),
+            ("global_scale", "*fp32"),
+            ("zp", "*u8"),
+            ("sorted_token_ids", "*i32"),
+            ("expert_ids", "*i32"),
+            ("num_tokens_past_padded", "*i32"),
+            ("topk_weights", "*fp32"),
+            ("top_k", "i32"),
+            ("mul_topk_weights", "i32"),
+            ("prob_m", "i32"),
+            ("prob_n", "i32"),
+            ("prob_k", "i32"),
+            ("locks", "*i32"),
+            ("has_bias", "i32"),
+            ("use_atomic_add", "i32"),
+            ("use_fp32_reduce", "i32"),
+        ]
+    } else {
+        match spec.name.as_str() {
+            "marlin_repack_nvfp4" => &[
+                ("input", "*u8"),
+                ("output", "*u8"),
+                ("size_k", "i32"),
+                ("size_n", "i32"),
+                ("input_expert_stride", "i32"),
+                ("output_expert_stride", "i32"),
+            ],
+            "marlin_zero_i32" => &[("values", "*i32"), ("count", "i32")],
+            "marlin_nvfp4_scale_reduce" => {
+                &[("scales", "*u8"), ("max_scaled", "*u32"), ("count", "i32")]
+            }
+            "marlin_nvfp4_process_scales" => &[
+                ("input", "*u8"),
+                ("output", "*u8"),
+                ("max_scaled", "*u32"),
+                ("groups", "i32"),
+                ("size_n", "i32"),
+            ],
+            "marlin_nvfp4_process_global_scales" => &[
+                ("input", "*fp32"),
+                ("output", "*fp32"),
+                ("max_scaled", "*u32"),
+                ("experts", "i32"),
+                ("input_stride", "i32"),
+            ],
+            "marlin_moe_align8" => &[
+                ("topk_ids", "*i32"),
+                ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"),
+                ("total_tokens_post_pad", "*i32"),
+                ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"),
+                ("max_num_m_blocks", "i32"),
+            ],
+            _ => {
+                return Err(ExecutorError::Manifest(format!(
+                    "unknown Marlin kernel {}",
+                    spec.name
+                )));
+            }
+        }
+    };
+    let actual: Vec<_> = spec
+        .arguments
+        .iter()
+        .map(|argument| (argument.name.as_str(), argument.argument_type.as_str()))
+        .collect();
+    if actual != expected {
+        return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_sizes_match_vllm_formula() {
+        assert_eq!(kernel_cache_size(128, 128, 256), 57_600);
+        assert_eq!(kernel_cache_size(64, 128, 128), 28_928);
+        assert_eq!(kernel_cache_size(128, 64, 128), 37_120);
+    }
+
+    #[test]
+    fn maximum_workspace_shapes_cover_all_80_rows() {
+        assert_eq!(MAX_TOKENS_PADDED, 4_384);
+        assert_eq!(MAX_M_BLOCKS, 548);
+        assert_eq!(c_tmp_elements(74), 1_212_416);
+        assert_eq!(REPACK_PEAK_BYTES, 1_415_577_600);
+    }
+}

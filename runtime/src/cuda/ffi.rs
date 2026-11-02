@@ -16,8 +16,12 @@ pub(crate) type GraphNodeHandle = *mut c_void;
 type DeviceHandle = c_int;
 type DriverResult = c_int;
 
+pub(crate) const DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+pub(crate) const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+pub(crate) const FUNCTION_ATTRIBUTE_NUM_REGS: c_int = 4;
+pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 type Init = unsafe extern "C" fn(c_uint) -> DriverResult;
 type DeviceGetCount = unsafe extern "C" fn(*mut c_int) -> DriverResult;
@@ -52,6 +56,8 @@ type CopyDeviceToDevice2D = unsafe extern "C" fn(*const Memory2D, StreamHandle) 
 type ModuleLoadData = unsafe extern "C" fn(*mut ModuleHandle, *const c_void) -> DriverResult;
 type ModuleGetFunction =
     unsafe extern "C" fn(*mut FunctionHandle, ModuleHandle, *const c_char) -> DriverResult;
+type FunctionSetAttribute = unsafe extern "C" fn(FunctionHandle, c_int, c_uint) -> DriverResult;
+type FunctionGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, FunctionHandle) -> DriverResult;
 type LaunchKernel = unsafe extern "C" fn(
     FunctionHandle,
     c_uint,
@@ -176,6 +182,8 @@ pub(crate) struct DriverApi {
     copy_device_to_device_2d: CopyDeviceToDevice2D,
     module_load_data: ModuleLoadData,
     module_get_function: ModuleGetFunction,
+    function_set_attribute: FunctionSetAttribute,
+    function_get_attribute: FunctionGetAttribute,
     launch_kernel: LaunchKernel,
     get_error_name: GetErrorName,
     get_error_string: GetErrorString,
@@ -240,6 +248,8 @@ impl Driver {
             copy_device_to_device_2d: CopyDeviceToDevice2D = "cuMemcpy2DAsync" / "cuMemcpy2DAsync_v2",
             module_load_data: ModuleLoadData = "cuModuleLoadData" / "cuModuleLoadData",
             module_get_function: ModuleGetFunction = "cuModuleGetFunction" / "cuModuleGetFunction",
+            function_set_attribute: FunctionSetAttribute = "cuFuncSetAttribute" / "cuFuncSetAttribute",
+            function_get_attribute: FunctionGetAttribute = "cuFuncGetAttribute" / "cuFuncGetAttribute",
             launch_kernel: LaunchKernel = "cuLaunchKernel" / "cuLaunchKernel",
             get_error_name: GetErrorName = "cuGetErrorName" / "cuGetErrorName",
             get_error_string: GetErrorString = "cuGetErrorString" / "cuGetErrorString",
@@ -579,6 +589,31 @@ impl Driver {
         Ok(function)
     }
 
+    pub(crate) fn function_set_attribute(
+        &self,
+        function: FunctionHandle,
+        attribute: c_int,
+        value: c_uint,
+    ) -> Result<()> {
+        self.check(
+            unsafe { (self.api.function_set_attribute)(function, attribute, value) },
+            "cuFuncSetAttribute",
+        )
+    }
+
+    pub(crate) fn function_get_attribute(
+        &self,
+        function: FunctionHandle,
+        attribute: c_int,
+    ) -> Result<c_int> {
+        let mut value = 0;
+        self.check(
+            unsafe { (self.api.function_get_attribute)(&mut value, attribute, function) },
+            "cuFuncGetAttribute",
+        )?;
+        Ok(value)
+    }
+
     pub(crate) fn launch_kernel(
         &self,
         function: FunctionHandle,
@@ -890,6 +925,8 @@ pub(crate) mod mock {
         CopyDeviceToDevice,
         ModuleLoadData,
         ModuleGetFunction,
+        FunctionSetAttribute,
+        FunctionGetAttribute,
         LaunchKernel,
         StreamBeginCapture,
         StreamEndCapture,
@@ -911,6 +948,8 @@ pub(crate) mod mock {
         pub grid: [u32; 3],
         pub block: [u32; 3],
         pub shared_memory_bytes: u32,
+        /// Raw pointer values and zero-extended i32 arguments for the Marlin test ABI.
+        pub arguments: Vec<u64>,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1188,10 +1227,11 @@ pub(crate) mod mock {
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe {
-                *value = if attribute == DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR {
-                    8
-                } else {
-                    0
+                *value = match attribute {
+                    DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 8,
+                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => 74,
+                    DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => 163_900,
+                    _ => 0,
                 }
             };
         }
@@ -1524,6 +1564,36 @@ pub(crate) mod mock {
         result
     }
 
+    unsafe extern "C" fn function_set_attribute(
+        function: FunctionHandle,
+        _: c_int,
+        _: c_uint,
+    ) -> DriverResult {
+        let result = record(Operation::FunctionSetAttribute);
+        if result == 0 {
+            check_resource(function as usize)
+        } else {
+            result
+        }
+    }
+
+    unsafe extern "C" fn function_get_attribute(
+        value: *mut c_int,
+        _: c_int,
+        function: FunctionHandle,
+    ) -> DriverResult {
+        let result = record(Operation::FunctionGetAttribute);
+        if result == 0 {
+            let function_result = check_resource(function as usize);
+            if function_result != 0 {
+                return function_result;
+            }
+            // SAFETY: mock receives the same valid output pointer as the real driver.
+            unsafe { *value = 128 };
+        }
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe extern "C" fn launch_kernel(
         function: FunctionHandle,
@@ -1535,7 +1605,7 @@ pub(crate) mod mock {
         block_z: c_uint,
         shared_memory_bytes: c_uint,
         stream: StreamHandle,
-        _: *mut *mut c_void,
+        argument_values: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> DriverResult {
         let result = record(Operation::LaunchKernel);
@@ -1555,11 +1625,36 @@ pub(crate) mod mock {
                     .get(&(function as usize))
                     .cloned()
                     .unwrap_or_default();
+                let (count, scalars): (usize, &[usize]) = match name.as_str() {
+                    value if value.starts_with("marlin_nvfp4_m8_") => {
+                        (22, &[13, 14, 15, 16, 17, 19, 20, 21])
+                    }
+                    "marlin_repack_nvfp4" => (6, &[2, 3, 4, 5]),
+                    "marlin_zero_i32" => (2, &[1]),
+                    "marlin_nvfp4_scale_reduce" => (3, &[2]),
+                    "marlin_nvfp4_process_scales" | "marlin_nvfp4_process_global_scales" => {
+                        (5, &[3, 4])
+                    }
+                    "marlin_moe_align8" => (7, &[4, 5, 6]),
+                    _ => (0, &[]),
+                };
+                let mut arguments = Vec::with_capacity(count);
+                for (index, _) in (0..count).enumerate() {
+                    // SAFETY: the mock's Marlin ABI table matches the test launch signatures.
+                    let pointer = unsafe { *argument_values.add(index) };
+                    // SAFETY: each entry points at its live Rust launch value for this call.
+                    arguments.push(if scalars.contains(&index) {
+                        unsafe { (pointer as *const i32).read() as u32 as u64 }
+                    } else {
+                        unsafe { (pointer as *const u64).read() }
+                    });
+                }
                 let record = LaunchRecord {
                     name,
                     grid: [grid_x, grid_y, grid_z],
                     block: [block_x, block_y, block_z],
                     shared_memory_bytes,
+                    arguments,
                 };
                 state.launches.push(record.clone());
                 state.capture_node(CapturedNode::Kernel {
@@ -1857,6 +1952,8 @@ pub(crate) mod mock {
             copy_device_to_device_2d,
             module_load_data,
             module_get_function,
+            function_set_attribute,
+            function_get_attribute,
             launch_kernel,
             get_error_name,
             get_error_string,
