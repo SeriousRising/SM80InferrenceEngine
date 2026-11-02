@@ -9,6 +9,7 @@ use super::{Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
 /// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
 pub struct Blas<'ctx> {
+    context: &'ctx Context,
     library: Rc<CublasLt>,
     handle: Handle,
     plans: RefCell<HashMap<[u32; 3], Plan>>,
@@ -21,9 +22,11 @@ impl<'ctx> Blas<'ctx> {
         Self::with_library(ctx, CublasLt::load(library)?)
     }
 
-    pub(crate) fn with_library(_ctx: &'ctx Context, library: Rc<CublasLt>) -> Result<Self> {
+    pub(crate) fn with_library(ctx: &'ctx Context, library: Rc<CublasLt>) -> Result<Self> {
+        ctx.make_current()?;
         let handle = library.create()?;
         Ok(Self {
+            context: ctx,
             library,
             handle,
             plans: RefCell::new(HashMap::new()),
@@ -48,6 +51,7 @@ impl<'ctx> Blas<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<()> {
+        self.context.make_current()?;
         if m == 0 || n == 0 || k == 0 {
             return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero"));
         }
@@ -105,6 +109,9 @@ impl<'ctx> Blas<'ctx> {
 
 impl Drop for Blas<'_> {
     fn drop(&mut self) {
+        if self.context.make_current().is_err() {
+            return;
+        }
         for plan in self.plans.get_mut().values() {
             let _ = self.library.destroy_plan(plan);
         }

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::{DecodeRequest, ExecutorError, Layer0Executor, Request, StepTiming};
 
 #[derive(Clone, Debug)]
@@ -5,22 +7,27 @@ pub struct TwoRankStep {
     pub next_token: i32,
     pub rank0: StepTiming,
     pub rank1: StepTiming,
+    pub rank0_wall_seconds: f64,
+    pub rank1_wall_seconds: f64,
 }
 
 impl TwoRankStep {
-    /// Rank 0's payload D2H plus rank 1's payload/metadata H2D staging.
+    /// Sequential rank-0 payload D2H plus rank-1 input/payload staging, not a peer-copy time.
     pub fn transfer_seconds(&self) -> f64 {
         self.rank0.output_download_seconds + self.rank1.stage_inputs_seconds
     }
 
     pub fn rank0_seconds(&self) -> f64 {
-        self.rank0.host_enqueue_seconds + self.rank0.gpu_seconds
+        self.rank0_wall_seconds - self.rank0.output_download_seconds
     }
 
     pub fn rank1_seconds(&self) -> f64 {
-        self.rank1.host_enqueue_seconds - self.rank1.stage_inputs_seconds
-            + self.rank1.gpu_seconds
-            + self.rank1.output_download_seconds
+        self.rank1_wall_seconds - self.rank1.stage_inputs_seconds
+    }
+
+    pub fn has_graph_warmup(&self) -> bool {
+        self.rank0.graph.instantiate_seconds.is_some()
+            || self.rank1.graph.instantiate_seconds.is_some()
     }
 }
 
@@ -78,7 +85,9 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             entry_pending: None,
             layer_inputs: Vec::new(),
         };
+        let rank0_started = Instant::now();
         let (output0, timing0) = self.rank0.step_generation_timed(&[input0])?;
+        let rank0_wall_seconds = rank0_started.elapsed().as_secs_f64();
         let payload = output0.requests[0].payload_bf16.clone();
         let input1 = DecodeRequest {
             request: self.request1,
@@ -87,7 +96,9 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             entry_pending: None,
             layer_inputs: Vec::new(),
         };
+        let rank1_started = Instant::now();
         let (output1, timing1) = self.rank1.step_generation_timed(&[input1])?;
+        let rank1_wall_seconds = rank1_started.elapsed().as_secs_f64();
         let next_token = output1.requests[0].next_token.ok_or_else(|| {
             ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
         })?;
@@ -97,6 +108,8 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             next_token,
             rank0: timing0,
             rank1: timing1,
+            rank0_wall_seconds,
+            rank1_wall_seconds,
         })
     }
 

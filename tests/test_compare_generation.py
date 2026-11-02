@@ -16,10 +16,10 @@ compare_generation = load("compare_generation")
 
 class CompareGenerationTests(unittest.TestCase):
     def native(self, ids=(1, 2, 3)):
-        return {"generated_ids": list(ids)}
+        return {"generated_ids": list(ids), "prompt_ids": [11, 12]}
 
     def response(self, ids=(1, 2, 3)):
-        return {"choices": [{"token_ids": list(ids)}]}
+        return {"prompt_token_ids": [11, 12], "choices": [{"token_ids": list(ids)}]}
 
     def test_exact_and_short_prefix_comparisons(self):
         report = compare_generation.compare(self.native(), self.response(), None, set())
@@ -37,6 +37,17 @@ class CompareGenerationTests(unittest.TestCase):
         self.assertFalse(report["exact_match"])
         with self.assertRaisesRegex(ValueError, "not mismatches"):
             compare_generation.compare(self.native(), self.response(), None, {0})
+
+    def test_prompt_ids_are_a_separate_required_parity_gate(self):
+        response = self.response()
+        response["prompt_token_ids"] = [11, 99]
+        report = compare_generation.compare(self.native(), response, None, set())
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["prompt_mismatches"][0]["index"], 1)
+        self.assertEqual(report["mismatches"], [])
+        del response["prompt_token_ids"]
+        with self.assertRaisesRegex(ValueError, "prompt_token_ids"):
+            compare_generation.compare(self.native(), response, None, set())
 
     def test_logprob_token_id_form_and_missing_ids(self):
         response = {"choices": [{"token_ids": None, "logprobs": {"content": [

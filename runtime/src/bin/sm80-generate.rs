@@ -217,9 +217,31 @@ fn prompt_ids(arguments: &Arguments) -> Result<Vec<i64>, Box<dyn Error>> {
     Ok(ids)
 }
 
-fn eos_id(arguments: &Arguments) -> Result<i64, Box<dyn Error>> {
+fn append_eos_ids(ids: &mut Vec<i64>, value: &Value) {
+    if let Some(id) = value.as_i64() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    } else if let Some(values) = value.as_array() {
+        for value in values {
+            append_eos_ids(ids, value);
+        }
+    }
+}
+
+fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i64> {
+    let mut ids = Vec::new();
+    append_eos_ids(&mut ids, &config["text_config"]["eos_token_id"]);
+    append_eos_ids(&mut ids, &config["eos_token_id"]);
+    if let Some(generation) = generation {
+        append_eos_ids(&mut ids, &generation["eos_token_id"]);
+    }
+    ids
+}
+
+fn eos_ids(arguments: &Arguments) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(id) = arguments.eos_id {
-        return Ok(id);
+        return Ok(vec![id]);
     }
     let checkpoint = arguments
         .options
@@ -227,10 +249,16 @@ fn eos_id(arguments: &Arguments) -> Result<i64, Box<dyn Error>> {
         .as_ref()
         .ok_or("--checkpoint-dir is required")?;
     let config: Value = serde_json::from_slice(&std::fs::read(checkpoint.join("config.json"))?)?;
-    config["text_config"]["eos_token_id"]
-        .as_i64()
-        .or_else(|| config["eos_token_id"].as_i64())
-        .ok_or_else(|| "checkpoint config has no eos_token_id; use --eos-id".into())
+    let generation = match std::fs::read(checkpoint.join("generation_config.json")) {
+        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let ids = eos_ids_from_configs(&config, generation.as_ref());
+    if ids.is_empty() {
+        return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
+    }
+    Ok(ids)
 }
 
 fn require_sm80(context: &Context) -> Result<(), Box<dyn Error>> {
@@ -270,13 +298,28 @@ fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRank
         "wall_ms": milliseconds(wall_seconds),
         "rank0_ms": milliseconds(step.rank0_seconds()),
         "rank1_ms": milliseconds(step.rank1_seconds()),
+        "rank0_wall_ms": milliseconds(step.rank0_wall_seconds),
+        "rank1_wall_ms": milliseconds(step.rank1_wall_seconds),
         "transfer_ms": milliseconds(step.transfer_seconds()),
+        "transfer_definition": "rank0 pinned payload D2H plus rank1 input/payload H2D staging",
         "rank0_gpu_ms": milliseconds(step.rank0.gpu_seconds),
         "rank1_gpu_ms": milliseconds(step.rank1.gpu_seconds),
         "rank0_host_enqueue_ms": milliseconds(step.rank0.host_enqueue_seconds),
         "rank1_host_enqueue_ms": milliseconds(step.rank1.host_enqueue_seconds),
         "rank0_payload_download_ms": milliseconds(step.rank0.output_download_seconds),
         "rank1_argmax_download_ms": milliseconds(step.rank1.output_download_seconds),
+        "rank0_graph": {
+            "warmup": step.rank0.graph.instantiate_seconds.is_some(),
+            "instantiate_ms": step.rank0.graph.instantiate_seconds.map(milliseconds),
+            "replay": step.rank0.graph.replay,
+            "nodes": step.rank0.graph.nodes,
+        },
+        "rank1_graph": {
+            "warmup": step.rank1.graph.instantiate_seconds.is_some(),
+            "instantiate_ms": step.rank1.graph.instantiate_seconds.map(milliseconds),
+            "replay": step.rank1.graph.replay,
+            "nodes": step.rank1.graph.nodes,
+        },
     })
 }
 
@@ -314,7 +357,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         std::fs::create_dir_all(parent)?;
     }
     let prompt_ids = prompt_ids(&arguments)?;
-    let eos = eos_id(&arguments)?;
+    let eos = eos_ids(&arguments)?;
     if let Some(max_context) = arguments.options.max_context
         && prompt_ids.len() + arguments.max_tokens > max_context
     {
@@ -374,7 +417,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         if is_last {
             generated_ids.push(step.next_token);
             println!("token 0 id={} phase=prefill", step.next_token);
-            stopped_on_eos = step.next_token as i64 == eos;
+            stopped_on_eos = eos.contains(&(step.next_token as i64));
         }
     }
 
@@ -382,17 +425,24 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut decode_rank0_seconds = Vec::new();
     let mut decode_rank1_seconds = Vec::new();
     let mut decode_transfer_seconds = Vec::new();
+    let mut decode_warmup_seconds = Vec::new();
+    let mut decode_steady_seconds = Vec::new();
     while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
         let id = i64::from(*generated_ids.last().expect("prefill emits one token"));
         let started = Instant::now();
         let step = generator.run_chunk(vec![id], Vec::new())?;
         let elapsed = started.elapsed().as_secs_f64();
         decode_wall_seconds.push(elapsed);
+        if step.has_graph_warmup() {
+            decode_warmup_seconds.push(elapsed);
+        } else {
+            decode_steady_seconds.push(elapsed);
+        }
         decode_rank0_seconds.push(step.rank0_seconds());
         decode_rank1_seconds.push(step.rank1_seconds());
         decode_transfer_seconds.push(step.transfer_seconds());
         generated_ids.push(step.next_token);
-        stopped_on_eos = step.next_token as i64 == eos;
+        stopped_on_eos = eos.contains(&(step.next_token as i64));
         println!(
             "token {} id={} wall_ms={:.3} rank0_ms={:.3} rank1_ms={:.3} transfer_ms={:.3}",
             generated_ids.len() - 1,
@@ -429,16 +479,30 @@ fn run() -> Result<(), Box<dyn Error>> {
             |value| format!("{:.3}", milliseconds(value))
         ),
     );
+    println!(
+        "graph_warmup_steps={} decode_steady_mean_ms={} decode_steady_median_ms={}",
+        decode_warmup_seconds.len(),
+        mean(&decode_steady_seconds).map_or_else(
+            || "n/a".to_owned(),
+            |value| format!("{:.3}", milliseconds(value))
+        ),
+        median(&decode_steady_seconds).map_or_else(
+            || "n/a".to_owned(),
+            |value| format!("{:.3}", milliseconds(value))
+        ),
+    );
     let report = json!({
         "format": "sm80-generation/v1",
         "prompt_ids": prompt_ids,
         "generated_ids": generated_ids,
         "text": text,
-        "eos_token_id": eos,
+        "eos_token_ids": eos,
         "stopped_on_eos": stopped_on_eos,
         "max_tokens": arguments.max_tokens,
         "prefill_ms": milliseconds(prefill_seconds),
         "decode": latency_summary(&decode_wall_seconds),
+        "decode_warmup": latency_summary(&decode_warmup_seconds),
+        "decode_steady_state": latency_summary(&decode_steady_seconds),
         "decode_rank0": latency_summary(&decode_rank0_seconds),
         "decode_rank1": latency_summary(&decode_rank1_seconds),
         "decode_transfer": latency_summary(&decode_transfer_seconds),
@@ -467,7 +531,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{mean, median, parse_ids};
+    use serde_json::json;
+
+    use super::{eos_ids_from_configs, mean, median, parse_ids};
 
     #[test]
     fn prompt_ids_and_latency_statistics_are_well_defined() {
@@ -478,5 +544,16 @@ mod tests {
         assert_eq!(median(&[]), None);
         assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
         assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    }
+
+    #[test]
+    fn eos_stops_on_the_union_of_both_checkpoint_configs() {
+        let config = json!({"text_config": {"eos_token_id": 248044}});
+        let generation = json!({"eos_token_id": [248046, 248044]});
+        assert_eq!(
+            eos_ids_from_configs(&config, Some(&generation)),
+            [248044, 248046]
+        );
+        assert_eq!(eos_ids_from_configs(&config, None), [248044]);
     }
 }

@@ -160,18 +160,42 @@ impl LaunchConfig {
     }
 }
 
+thread_local! {
+    static CURRENT_CONTEXT: Cell<ffi::ContextHandle> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+fn note_current_context(handle: ffi::ContextHandle) {
+    CURRENT_CONTEXT.with(|current| current.set(handle));
+}
+
 struct ContextInner {
     driver: Rc<Driver>,
     handle: Cell<ffi::ContextHandle>,
 }
 
 impl ContextInner {
+    fn make_current(&self) -> Result<()> {
+        let handle = self.handle.get();
+        if CURRENT_CONTEXT.with(|current| current.get()) == handle {
+            return Ok(());
+        }
+        self.driver.context_set_current(handle)?;
+        note_current_context(handle);
+        Ok(())
+    }
+
     fn close(&self) -> Result<()> {
-        let handle = self.handle.replace(std::ptr::null_mut());
+        let handle = self.handle.get();
         if handle.is_null() {
             return Ok(());
         }
-        self.driver.context_destroy(handle)
+        self.make_current()?;
+        self.handle.replace(std::ptr::null_mut());
+        let result = self.driver.context_destroy(handle);
+        if result.is_ok() {
+            note_current_context(std::ptr::null_mut());
+        }
+        result
     }
 }
 
@@ -208,6 +232,7 @@ impl Context {
         let compute_capability_minor =
             driver.device_attribute(device, ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         let handle = driver.context_create(device)?;
+        note_current_context(handle);
         Ok(Self {
             inner: Rc::new(ContextInner {
                 driver,
@@ -221,11 +246,16 @@ impl Context {
         })
     }
 
+    pub fn make_current(&self) -> Result<()> {
+        self.inner.make_current()
+    }
+
     pub fn device_info(&self) -> DeviceInfo {
         self.info
     }
 
     pub fn stream(&self) -> Result<Stream<'_>> {
+        self.make_current()?;
         let handle = self.inner.driver.stream_create()?;
         Ok(Stream {
             inner: Rc::new(StreamInner {
@@ -241,10 +271,12 @@ impl Context {
     }
 
     pub fn allocate<T: Element>(&self, len: usize) -> Result<DeviceBuffer<'_, T>> {
+        self.make_current()?;
         let bytes = byte_len::<T>(len)?;
         let pointer = self.inner.driver.memory_allocate(bytes)?;
         Ok(DeviceBuffer {
             allocation: Rc::new(Allocation {
+                context: Rc::clone(&self.inner),
                 driver: Rc::clone(&self.inner.driver),
                 pointer: Cell::new(pointer),
             }),
@@ -255,12 +287,14 @@ impl Context {
     }
 
     pub fn allocate_pinned<T: Element>(&self, len: usize) -> Result<PinnedBuffer<'_, T>> {
+        self.make_current()?;
         let bytes = byte_len::<T>(len)?;
         let pointer = self.inner.driver.memory_allocate_host(bytes)?;
         ffi::zero_host(pointer, bytes);
         Ok(PinnedBuffer {
             allocation: Rc::new(HostAllocation {
                 allocation: Allocation {
+                    context: Rc::clone(&self.inner),
                     driver: Rc::clone(&self.inner.driver),
                     pointer: Cell::new(pointer as ffi::DevicePointer),
                 },
@@ -274,10 +308,12 @@ impl Context {
 
     /// (free, total) device memory in bytes, as cuMemGetInfo reports it for this context.
     pub fn memory_info(&self) -> Result<(usize, usize)> {
+        self.make_current()?;
         self.inner.driver.memory_get_info()
     }
 
     pub fn load_module(&self, image: &[u8]) -> Result<Module<'_>> {
+        self.make_current()?;
         if image.is_empty() {
             return Err(CudaError::InvalidLength {
                 what: "module image",
@@ -290,6 +326,7 @@ impl Context {
         terminated.push(0);
         let handle = self.inner.driver.module_load_data(&terminated)?;
         Ok(Module {
+            context: Rc::clone(&self.inner),
             driver: Rc::clone(&self.inner.driver),
             handle,
             brand: PhantomData,
@@ -317,16 +354,19 @@ fn byte_len<T>(len: usize) -> Result<usize> {
 }
 
 struct Allocation {
+    context: Rc<ContextInner>,
     driver: Rc<Driver>,
     pointer: Cell<ffi::DevicePointer>,
 }
 
 impl Allocation {
     fn release(&self) -> Result<()> {
-        let pointer = self.pointer.replace(0);
+        let pointer = self.pointer.get();
         if pointer == 0 {
             return Ok(());
         }
+        self.context.make_current()?;
+        self.pointer.replace(0);
         self.driver.memory_free(pointer)
     }
 }
@@ -344,10 +384,12 @@ struct HostAllocation {
 
 impl HostAllocation {
     fn release(&self) -> Result<()> {
-        let pointer = self.allocation.pointer.replace(0);
+        let pointer = self.allocation.pointer.get();
         if pointer == 0 {
             return Ok(());
         }
+        self.allocation.context.make_current()?;
+        self.allocation.pointer.replace(0);
         self.allocation
             .driver
             .memory_free_host(pointer as *mut std::ffi::c_void)
@@ -485,6 +527,7 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
 }
 
 pub struct Module<'ctx> {
+    context: Rc<ContextInner>,
     driver: Rc<Driver>,
     handle: ffi::ModuleHandle,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
@@ -492,6 +535,7 @@ pub struct Module<'ctx> {
 
 impl<'ctx> Module<'ctx> {
     pub fn get_function(&self, name: &str) -> Result<Function<'ctx>> {
+        self.context.make_current()?;
         let name = CString::new(name).map_err(|_| CudaError::InteriorNul("function name"))?;
         let handle = self.driver.module_get_function(self.handle, &name)?;
         Ok(Function {
@@ -567,6 +611,7 @@ pub struct GraphNode {
 /// and a stream fence has passed its last launch. The executor's graphs only reference
 /// buffers the executor itself owns for its whole lifetime.
 pub struct Graph<'ctx> {
+    context: Rc<ContextInner>,
     driver: Rc<Driver>,
     handle: Cell<ffi::GraphHandle>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
@@ -574,8 +619,10 @@ pub struct Graph<'ctx> {
 
 impl<'ctx> Graph<'ctx> {
     pub fn instantiate(&self) -> Result<GraphExec<'ctx>> {
+        self.context.make_current()?;
         let handle = self.driver.graph_instantiate(self.handle.get())?;
         Ok(GraphExec {
+            context: Rc::clone(&self.context),
             driver: Rc::clone(&self.driver),
             handle: Cell::new(handle),
             brand: PhantomData,
@@ -583,11 +630,13 @@ impl<'ctx> Graph<'ctx> {
     }
 
     pub fn node_count(&self) -> Result<usize> {
+        self.context.make_current()?;
         Ok(self.driver.graph_nodes(self.handle.get())?.len())
     }
 
     /// The graph's kernel nodes (node type `CU_GRAPH_NODE_TYPE_KERNEL`), in driver order.
     pub fn kernel_nodes(&self) -> Result<Vec<GraphNode>> {
+        self.context.make_current()?;
         let mut kernel = Vec::new();
         for handle in self.driver.graph_nodes(self.handle.get())? {
             if self.driver.graph_node_type(handle)? == 0 {
@@ -598,21 +647,25 @@ impl<'ctx> Graph<'ctx> {
     }
 
     pub fn kernel_node_config(&self, node: GraphNode) -> Result<LaunchConfig> {
+        self.context.make_current()?;
         self.driver.graph_kernel_node_config(node.handle)
     }
 }
 
 impl Drop for Graph<'_> {
     fn drop(&mut self) {
-        let handle = self.handle.replace(std::ptr::null_mut());
-        if !handle.is_null() {
-            let _ = self.driver.graph_destroy(handle);
+        if self.context.make_current().is_ok() {
+            let handle = self.handle.replace(std::ptr::null_mut());
+            if !handle.is_null() {
+                let _ = self.driver.graph_destroy(handle);
+            }
         }
     }
 }
 
 /// An instantiated graph, launchable with [`Stream::launch_graph`].
 pub struct GraphExec<'ctx> {
+    context: Rc<ContextInner>,
     driver: Rc<Driver>,
     handle: Cell<ffi::GraphExecHandle>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
@@ -628,6 +681,7 @@ impl<'ctx> GraphExec<'ctx> {
         config: LaunchConfig,
         args: &[KernelArg<'ctx, '_>],
     ) -> Result<()> {
+        self.context.make_current()?;
         config.validate()?;
         let mut values = launch_values(args);
         let mut pointers = values
@@ -645,6 +699,7 @@ impl<'ctx> GraphExec<'ctx> {
 
     /// Updates this exec in place from a same-topology template.
     pub fn update(&self, graph: &Graph<'ctx>) -> Result<GraphUpdateResult> {
+        self.context.make_current()?;
         Ok(GraphUpdateResult::from_code(
             self.driver
                 .graph_exec_update(self.handle.get(), graph.handle.get())?,
@@ -654,9 +709,11 @@ impl<'ctx> GraphExec<'ctx> {
 
 impl Drop for GraphExec<'_> {
     fn drop(&mut self) {
-        let handle = self.handle.replace(std::ptr::null_mut());
-        if !handle.is_null() {
-            let _ = self.driver.graph_exec_destroy(handle);
+        if self.context.make_current().is_ok() {
+            let handle = self.handle.replace(std::ptr::null_mut());
+            if !handle.is_null() {
+                let _ = self.driver.graph_exec_destroy(handle);
+            }
         }
     }
 }
@@ -713,6 +770,7 @@ macro_rules! scalar_args {
 scalar_args!(u32 => U32, i32 => I32, u64 => U64, i64 => I64, f32 => F32, f64 => F64);
 
 struct EventInner {
+    context: Rc<ContextInner>,
     driver: Rc<Driver>,
     handle: Cell<ffi::EventHandle>,
     /// The recording stream: it reclaims work up to this event, and a dropped event's handle
@@ -721,11 +779,17 @@ struct EventInner {
 }
 
 impl EventInner {
+    fn make_current(&self) -> Result<()> {
+        self.context.make_current()
+    }
+
     fn close(&self) -> Result<()> {
-        let handle = self.handle.replace(std::ptr::null_mut());
+        let handle = self.handle.get();
         if handle.is_null() {
             return Ok(());
         }
+        self.make_current()?;
+        self.handle.replace(std::ptr::null_mut());
         self.driver.event_destroy(handle)
     }
 }
@@ -754,6 +818,7 @@ pub struct Event<'ctx> {
 
 impl<'ctx> Event<'ctx> {
     pub fn synchronize(&self) -> Result<()> {
+        self.inner.make_current()?;
         self.inner
             .driver
             .event_synchronize(self.inner.handle.get())?;
@@ -764,6 +829,7 @@ impl<'ctx> Event<'ctx> {
     }
 
     pub fn elapsed_time(&self, later: &Event<'ctx>) -> Result<f32> {
+        self.inner.make_current()?;
         self.inner
             .driver
             .event_elapsed_time(self.inner.handle.get(), later.inner.handle.get())
@@ -810,6 +876,7 @@ impl StreamInner {
         );
         Ok(Event {
             inner: Rc::new(EventInner {
+                context: Rc::clone(&self.context),
                 driver: Rc::clone(&self.context.driver),
                 handle: Cell::new(handle),
                 stream: Rc::downgrade(self),
@@ -825,6 +892,7 @@ impl StreamInner {
     }
 
     fn record<'ctx>(self: &Rc<Self>) -> Result<Event<'ctx>> {
+        self.context.make_current()?;
         let event = self.event()?;
         self.context
             .driver
@@ -864,6 +932,7 @@ impl StreamInner {
     }
 
     fn synchronize(&self) -> Result<()> {
+        self.context.make_current()?;
         self.context.driver.stream_synchronize(self.handle.get())?;
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         let recorded = self.reclaim_through(u64::MAX);
@@ -935,12 +1004,14 @@ pub struct Stream<'ctx> {
 
 impl<'ctx> Stream<'ctx> {
     pub fn allocate_pinned<T: Element>(&self, len: usize) -> Result<PinnedBuffer<'ctx, T>> {
+        self.inner.context.make_current()?;
         let bytes = byte_len::<T>(len)?;
         let pointer = self.inner.context.driver.memory_allocate_host(bytes)?;
         ffi::zero_host(pointer, bytes);
         Ok(PinnedBuffer {
             allocation: Rc::new(HostAllocation {
                 allocation: Allocation {
+                    context: Rc::clone(&self.inner.context),
                     driver: Rc::clone(&self.inner.context.driver),
                     pointer: Cell::new(pointer as ffi::DevicePointer),
                 },
@@ -964,6 +1035,7 @@ impl<'ctx> Stream<'ctx> {
         config: LaunchConfig,
         args: &[KernelArg<'ctx, '_>],
     ) -> Result<()> {
+        self.inner.context.make_current()?;
         config.validate()?;
         let mut values = launch_values(args);
         let mut pointers = values
@@ -1019,6 +1091,7 @@ impl<'ctx> Stream<'ctx> {
         destination: &DeviceBuffer<'ctx, T>,
         destination_offset: usize,
     ) -> Result<()> {
+        self.inner.context.make_current()?;
         let destination_end = destination_offset.checked_add(source.len);
         if destination_end.is_none_or(|end| end > destination.len) {
             return Err(CudaError::InvalidLength {
@@ -1058,6 +1131,7 @@ impl<'ctx> Stream<'ctx> {
         source_offset: usize,
         destination: &DeviceBuffer<'ctx, T>,
     ) -> Result<()> {
+        self.inner.context.make_current()?;
         let source_end = source_offset.checked_add(destination.byte_len());
         if source_end.is_none_or(|end| end > source.len) {
             return Err(CudaError::InvalidLength {
@@ -1107,8 +1181,19 @@ impl<'ctx> Stream<'ctx> {
         source_offset: usize,
         destination: &PinnedBuffer<'ctx, T>,
     ) -> Result<()> {
-        let source_end = source_offset.checked_add(destination.len);
-        if source_end.is_none_or(|end| end > source.len) {
+        self.copy_to_host_range_len(source, source_offset, destination, destination.len)
+    }
+
+    pub fn copy_to_host_range_len<T: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        source_offset: usize,
+        destination: &PinnedBuffer<'ctx, T>,
+        len: usize,
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        let source_end = source_offset.checked_add(len);
+        if len == 0 || len > destination.len || source_end.is_none_or(|end| end > source.len) {
             return Err(CudaError::InvalidLength {
                 what: "device source range",
                 expected: source.len,
@@ -1124,10 +1209,13 @@ impl<'ctx> Stream<'ctx> {
             .get()
             .checked_add((source_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device source pointer"))?;
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(CudaError::SizeOverflow("device download"))?;
         self.inner.context.driver.copy_device_to_host(
             destination.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
             source_pointer,
-            destination.byte_len(),
+            bytes,
             self.inner.handle.get(),
         )?;
         destination.allocation.in_flight.set(true);
@@ -1144,6 +1232,7 @@ impl<'ctx> Stream<'ctx> {
         device: &DeviceBuffer<'ctx, T>,
         to_device: bool,
     ) -> Result<()> {
+        self.inner.context.make_current()?;
         if host.len != device.len {
             return Err(CudaError::InvalidLength {
                 what: "copy",
@@ -1187,6 +1276,7 @@ impl<'ctx> Stream<'ctx> {
         destination_offset: usize,
         len: usize,
     ) -> Result<()> {
+        self.inner.context.make_current()?;
         let source_end = source_offset.checked_add(len);
         let destination_end = destination_offset.checked_add(len);
         if len == 0 || source_end.is_none_or(|end| end > source.len) {
@@ -1243,6 +1333,7 @@ impl<'ctx> Stream<'ctx> {
         row_len: usize,
         rows: usize,
     ) -> Result<()> {
+        self.inner.context.make_current()?;
         let end = |offset: usize, pitch: usize| {
             if rows == 0 || row_len == 0 || pitch < row_len {
                 return None;
@@ -1308,6 +1399,7 @@ impl<'ctx> Stream<'ctx> {
     /// Starts capturing work enqueued on this stream into a graph. Captured work does not
     /// execute, and neither synchronization nor allocation is legal until [`Self::end_capture`].
     pub fn begin_capture(&self, mode: CaptureMode) -> Result<()> {
+        self.inner.context.make_current()?;
         self.inner
             .context
             .driver
@@ -1318,12 +1410,14 @@ impl<'ctx> Stream<'ctx> {
     /// [`Self::begin_capture`], even when an enqueue in between failed, so the stream
     /// leaves capture mode.
     pub fn end_capture(&self) -> Result<Graph<'ctx>> {
+        self.inner.context.make_current()?;
         let handle = self
             .inner
             .context
             .driver
             .stream_end_capture(self.inner.handle.get())?;
         Ok(Graph {
+            context: Rc::clone(&self.inner.context),
             driver: Rc::clone(&self.inner.context.driver),
             handle: Cell::new(handle),
             brand: PhantomData,
@@ -1331,6 +1425,7 @@ impl<'ctx> Stream<'ctx> {
     }
 
     pub fn capture_status(&self) -> Result<CaptureStatus> {
+        self.inner.context.make_current()?;
         Ok(
             match self
                 .inner
@@ -1348,6 +1443,7 @@ impl<'ctx> Stream<'ctx> {
     /// Launches an instantiated graph. Referenced buffers stay the caller's
     /// responsibility (see [`Graph`]): nothing is submitted to the stream's fences.
     pub fn launch_graph(&self, exec: &GraphExec<'ctx>) -> Result<()> {
+        self.inner.context.make_current()?;
         self.inner
             .context
             .driver

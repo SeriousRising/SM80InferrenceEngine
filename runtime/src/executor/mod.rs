@@ -965,6 +965,7 @@ impl<'ctx> PleState<'ctx> {
 
 /// Executes a contiguous range of GDN decoder layers (layer 0 alone, or e.g. 0..=2 with PLE).
 pub struct Layer0Executor<'ctx> {
+    context: &'ctx Context,
     stream: Stream<'ctx>,
     /// Instantiated step graphs by bucket. Declared before every buffer owner so the
     /// execs are destroyed (after the stream's drop-time sync) before any buffer frees.
@@ -994,6 +995,8 @@ pub struct Layer0Executor<'ctx> {
     footprint: DeviceFootprint,
     scratch: Scratch<'ctx>,
     staging: Staging<'ctx>,
+    generation_payload: Option<PinnedBuffer<'ctx, u16>>,
+    generation_argmax: Option<PinnedBuffer<'ctx, i32>>,
     slots: [Slot; MAX_REQUESTS],
     generations: [u64; MAX_REQUESTS],
     tolerances: HashMap<String, Tolerance>,
@@ -1055,6 +1058,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         strict_shapes: bool,
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
+        ctx.make_current()?;
         let mut timing = LoadTiming::default();
         let started = Instant::now();
         let package = package.validate()?;
@@ -1537,6 +1541,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let layers_len = layers.len();
         Ok((
             Self {
+                context: ctx,
                 stream,
                 graphs: HashMap::new(),
                 graph_nodes: HashMap::new(),
@@ -1565,6 +1570,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 },
                 footprint,
                 staging: Staging::new(ctx)?,
+                generation_payload: if options.pipeline_payload {
+                    Some(ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS * HC_WIDTH)?)
+                } else {
+                    None
+                },
+                generation_argmax: if options.final_head {
+                    Some(ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?)
+                } else {
+                    None
+                },
                 slots: [Slot::FREE; MAX_REQUESTS],
                 generations: [1; MAX_REQUESTS],
                 tolerances,
@@ -1637,6 +1652,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     pub fn acquire(&mut self) -> Result<Request, ExecutorError> {
+        self.context.make_current()?;
         let index = self
             .slots
             .iter()
@@ -1684,6 +1700,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// Starts a newly acquired, zeroed request at position -1 without uploading reference state.
     pub fn initialize_fresh(&mut self, request: Request) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
         let index = self.validate_request(request)?;
         if self.slots[index].pending_step {
             return Err(ExecutorError::StepPending);
@@ -1713,6 +1730,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         request: Request,
         initial: &InitialState,
     ) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
         let index = self.validate_request(request)?;
         if self.slots[index].pending_step {
             return Err(ExecutorError::StepPending);
@@ -1856,6 +1874,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     pub fn release(&mut self, request: Request) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
         let index = request.slot_index();
         if !self.slots[index].active
             && self.generations[index] == request.generation.wrapping_add(1)
@@ -1890,6 +1909,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     pub fn step(&mut self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
+        self.context.make_current()?;
         self.validate_batch(batch)?;
         for decode in batch {
             let index = decode.request.slot_index();
@@ -1934,18 +1954,22 @@ impl<'ctx> Layer0Executor<'ctx> {
             let slot = decode.request.slot_index();
             let token_count = decode.token_count();
             let mut payload_bf16 = Vec::new();
-            if self.pipeline_payload {
+            if let Some(host) = &self.generation_payload {
                 let first = self.scratch.output_compact[slot][0];
-                payload_bf16 = read_range(
-                    &self.stream,
+                let len = token_count * HC_WIDTH;
+                self.stream.copy_to_host_range_len(
                     &self.scratch.streams_a,
                     first * HC_WIDTH,
-                    token_count * HC_WIDTH,
+                    host,
+                    len,
                 )?;
+                payload_bf16.extend_from_slice(&host.as_slice()?[..len]);
             }
-            let next_token = if self.final_head {
+            let next_token = if let Some(host) = &self.generation_argmax {
                 let compact = self.scratch.output_compact[slot][token_count - 1];
-                Some(read_range(&self.stream, &self.scratch.head_argmax, compact, 1)?[0])
+                self.stream
+                    .copy_to_host_range_len(&self.scratch.head_argmax, compact, host, 1)?;
+                Some(host.as_slice()?[0])
             } else {
                 None
             };
@@ -1988,6 +2012,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         injections: Option<&[LayerInjection]>,
     ) -> Result<StepTiming, ExecutorError> {
+        self.context.make_current()?;
         self.validate_batch(batch)?;
         for decode in batch {
             let index = decode.request.slot_index();
@@ -3275,6 +3300,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         m_values: &[u32],
         repetitions: usize,
     ) -> Result<W8a16Tuning, ExecutorError> {
+        self.context.make_current()?;
         if repetitions == 0 || m_values.iter().any(|m| !(1..=80).contains(m)) {
             return Err(ExecutorError::InvalidBatch(
                 "tuning needs repetitions and M values in 1..=80".to_owned(),
@@ -3363,6 +3389,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         repetitions: usize,
         routing: &MoeTuningRouting,
     ) -> Result<MoeTuning, ExecutorError> {
+        self.context.make_current()?;
         if repetitions == 0 || m_values.iter().any(|m| !(1..=80).contains(m)) {
             return Err(ExecutorError::InvalidBatch(
                 "MoE tuning needs repetitions and M values in 1..=80".to_owned(),
@@ -3746,6 +3773,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     pub fn commit(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
         let index = self.validate_request(request)?;
         if !self.slots[index].pending_step {
             return Err(ExecutorError::NoStep);
@@ -3796,6 +3824,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.stream.synchronize()?;
         Ok(())
+    }
+}
+
+impl Drop for Layer0Executor<'_> {
+    fn drop(&mut self) {
+        let _ = self.context.make_current();
     }
 }
 

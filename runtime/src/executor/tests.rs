@@ -4536,7 +4536,9 @@ fn real_capture_rank1_replays_through_the_mock_executor() {
 fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
     mock::reset();
     let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let context0 = mock::current_context();
     let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let context1 = mock::current_context();
     let package0 = range_package(23, false);
     let package1 = rank1_package();
     let directory = kernels();
@@ -4560,10 +4562,20 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
         mock::clear_calls();
         mock::clear_launches();
         mock::clear_uploads();
+        let history_start = mock::context_history().len();
         let step = generator
             .run_chunk(vec![100; tokens], vec![0; tokens * HC_WIDTH])
             .unwrap();
         assert_eq!(step.next_token, 0);
+        assert_eq!(
+            &mock::context_history()[history_start..],
+            [context0, context1, context0, context1],
+            "rank 0 -> rank 1 -> rank 0 commit -> rank 1 commit"
+        );
+        assert!(!mock::calls().iter().any(|call| matches!(
+            call,
+            Operation::MemoryAllocateHost | Operation::MemoryFreeHost
+        )));
         let launches = mock::launches();
         let rank0_launches = 24 * 29 + 1;
         assert_eq!(launches[rank0_launches - 1].name, "hc_combine_kernel");

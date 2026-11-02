@@ -30,9 +30,33 @@ def generated_ids(response):
     )
 
 
+def prompt_ids(response):
+    ids = response.get("prompt_token_ids")
+    if ids is None:
+        raise ValueError(
+            "vLLM response has no prompt_token_ids; rerun with return_token_ids=true"
+        )
+    if not all(type(token) is int and token >= 0 for token in ids):
+        raise ValueError("vLLM prompt_token_ids must be nonnegative integers")
+    return ids
+
+
 def compare(native, reference, limit, allowed):
     native_ids = native["generated_ids"]
     reference_ids = generated_ids(reference)
+    native_prompt = native["prompt_ids"]
+    reference_prompt = prompt_ids(reference)
+    prompt_mismatches = [
+        {"index": index, "native_id": native_prompt[index], "vllm_id": reference_prompt[index]}
+        for index in range(min(len(native_prompt), len(reference_prompt)))
+        if native_prompt[index] != reference_prompt[index]
+    ]
+    if len(native_prompt) != len(reference_prompt):
+        prompt_mismatches.append({
+            "index": min(len(native_prompt), len(reference_prompt)),
+            "native_count": len(native_prompt),
+            "vllm_count": len(reference_prompt),
+        })
     if limit is None:
         if len(native_ids) != len(reference_ids):
             raise ValueError(
@@ -57,11 +81,13 @@ def compare(native, reference, limit, allowed):
         raise ValueError(f"--allow-mismatch indices are not mismatches: {unused}")
     return {
         "format": "sm80-generation-comparison/v1",
-        "status": "PASS" if not unexpected else "FAIL",
+        "status": "PASS" if not unexpected and not prompt_mismatches else "FAIL",
         "compared_tokens": limit,
+        "compared_prompt_tokens": len(native_prompt),
         "native_token_count": len(native_ids),
         "vllm_token_count": len(reference_ids),
-        "exact_match": not mismatches,
+        "exact_match": not mismatches and not prompt_mismatches,
+        "prompt_mismatches": prompt_mismatches,
         "allowed_mismatches": [item for item in mismatches if item["index"] in allowed],
         "mismatches": unexpected,
     }

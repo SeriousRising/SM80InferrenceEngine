@@ -25,6 +25,7 @@ type DeviceGet = unsafe extern "C" fn(*mut DeviceHandle, c_int) -> DriverResult;
 type DeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, DeviceHandle) -> DriverResult;
 type ContextCreate = unsafe extern "C" fn(*mut ContextHandle, c_uint, DeviceHandle) -> DriverResult;
 type ContextDestroy = unsafe extern "C" fn(ContextHandle) -> DriverResult;
+type ContextSetCurrent = unsafe extern "C" fn(ContextHandle) -> DriverResult;
 type StreamCreate = unsafe extern "C" fn(*mut StreamHandle, c_uint) -> DriverResult;
 type StreamDestroy = unsafe extern "C" fn(StreamHandle) -> DriverResult;
 type StreamSynchronize = unsafe extern "C" fn(StreamHandle) -> DriverResult;
@@ -150,6 +151,7 @@ pub(crate) struct DriverApi {
     device_get_attribute: DeviceGetAttribute,
     context_create: ContextCreate,
     context_destroy: ContextDestroy,
+    context_set_current: ContextSetCurrent,
     stream_create: StreamCreate,
     stream_destroy: StreamDestroy,
     stream_synchronize: StreamSynchronize,
@@ -211,6 +213,7 @@ impl Driver {
             device_get_attribute: DeviceGetAttribute = "cuDeviceGetAttribute" / "cuDeviceGetAttribute",
             context_create: ContextCreate = "cuCtxCreate" / "cuCtxCreate_v2",
             context_destroy: ContextDestroy = "cuCtxDestroy" / "cuCtxDestroy_v2",
+            context_set_current: ContextSetCurrent = "cuCtxSetCurrent" / "cuCtxSetCurrent",
             stream_create: StreamCreate = "cuStreamCreate" / "cuStreamCreate",
             stream_destroy: StreamDestroy = "cuStreamDestroy" / "cuStreamDestroy_v2",
             stream_synchronize: StreamSynchronize = "cuStreamSynchronize" / "cuStreamSynchronize",
@@ -324,6 +327,13 @@ impl Driver {
         self.check(
             unsafe { (self.api.context_destroy)(context) },
             "cuCtxDestroy",
+        )
+    }
+
+    pub(crate) fn context_set_current(&self, context: ContextHandle) -> Result<()> {
+        self.check(
+            unsafe { (self.api.context_set_current)(context) },
+            "cuCtxSetCurrent",
         )
     }
 
@@ -830,6 +840,7 @@ pub(crate) mod mock {
         DeviceGetAttribute,
         ContextCreate,
         ContextDestroy,
+        ContextSetCurrent,
         StreamCreate,
         StreamDestroy,
         StreamSynchronize,
@@ -897,6 +908,9 @@ pub(crate) mod mock {
     struct State {
         calls: Vec<Operation>,
         failures: HashMap<Operation, DriverResult>,
+        current_context: usize,
+        context_history: Vec<usize>,
+        resource_contexts: HashMap<usize, usize>,
         next_handle: usize,
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
@@ -1057,6 +1071,44 @@ pub(crate) mod mock {
         })
     }
 
+    pub(crate) fn current_context() -> usize {
+        STATE.with(|state| state.borrow().current_context)
+    }
+
+    pub(crate) fn context_history() -> Vec<usize> {
+        STATE.with(|state| state.borrow().context_history.clone())
+    }
+
+    fn set_current(context: usize) {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.current_context = context;
+            if state.context_history.last() != Some(&context) {
+                state.context_history.push(context);
+            }
+        });
+    }
+
+    fn register(resource: usize) {
+        STATE.with(|state| {
+            let context = state.borrow().current_context;
+            state
+                .borrow_mut()
+                .resource_contexts
+                .insert(resource, context);
+        });
+    }
+
+    fn check_resource(resource: usize) -> DriverResult {
+        STATE.with(|state| {
+            let state = state.borrow();
+            match state.resource_contexts.get(&resource) {
+                Some(context) if *context != state.current_context => 201,
+                _ => 0,
+            }
+        })
+    }
+
     unsafe extern "C" fn init(_: c_uint) -> DriverResult {
         record(Operation::Init)
     }
@@ -1107,12 +1159,26 @@ pub(crate) mod mock {
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *context = handle() as ContextHandle };
+            // SAFETY: the output pointer was just initialized above.
+            set_current(unsafe { *context } as usize);
         }
         result
     }
 
-    unsafe extern "C" fn context_destroy(_: ContextHandle) -> DriverResult {
-        record(Operation::ContextDestroy)
+    unsafe extern "C" fn context_destroy(context: ContextHandle) -> DriverResult {
+        let result = record(Operation::ContextDestroy);
+        if result == 0 && current_context() == context as usize {
+            set_current(0);
+        }
+        result
+    }
+
+    unsafe extern "C" fn context_set_current(context: ContextHandle) -> DriverResult {
+        let result = record(Operation::ContextSetCurrent);
+        if result == 0 {
+            set_current(context as usize);
+        }
+        result
     }
 
     unsafe extern "C" fn stream_create(stream: *mut StreamHandle, _: c_uint) -> DriverResult {
@@ -1120,16 +1186,28 @@ pub(crate) mod mock {
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *stream = handle() as StreamHandle };
+            // SAFETY: the output pointer was just initialized above.
+            register(unsafe { *stream } as usize);
         }
         result
     }
 
-    unsafe extern "C" fn stream_destroy(_: StreamHandle) -> DriverResult {
-        record(Operation::StreamDestroy)
+    unsafe extern "C" fn stream_destroy(stream: StreamHandle) -> DriverResult {
+        let result = record(Operation::StreamDestroy);
+        if result == 0 {
+            check_resource(stream as usize)
+        } else {
+            result
+        }
     }
 
-    unsafe extern "C" fn stream_synchronize(_: StreamHandle) -> DriverResult {
-        record(Operation::StreamSynchronize)
+    unsafe extern "C" fn stream_synchronize(stream: StreamHandle) -> DriverResult {
+        let result = record(Operation::StreamSynchronize);
+        if result == 0 {
+            check_resource(stream as usize)
+        } else {
+            result
+        }
     }
 
     unsafe extern "C" fn event_create(event: *mut EventHandle, _: c_uint) -> DriverResult {
@@ -1137,33 +1215,63 @@ pub(crate) mod mock {
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *event = handle() as EventHandle };
+            // SAFETY: the output pointer was just initialized above.
+            register(unsafe { *event } as usize);
         }
         result
     }
 
-    unsafe extern "C" fn event_record(_: EventHandle, _: StreamHandle) -> DriverResult {
-        record(Operation::EventRecord)
+    unsafe extern "C" fn event_record(event: EventHandle, stream: StreamHandle) -> DriverResult {
+        let result = record(Operation::EventRecord);
+        if result == 0 {
+            let event_result = check_resource(event as usize);
+            if event_result != 0 {
+                event_result
+            } else {
+                check_resource(stream as usize)
+            }
+        } else {
+            result
+        }
     }
 
-    unsafe extern "C" fn event_synchronize(_: EventHandle) -> DriverResult {
-        record(Operation::EventSynchronize)
+    unsafe extern "C" fn event_synchronize(event: EventHandle) -> DriverResult {
+        let result = record(Operation::EventSynchronize);
+        if result == 0 {
+            check_resource(event as usize)
+        } else {
+            result
+        }
     }
 
     unsafe extern "C" fn event_elapsed_time(
         elapsed: *mut f32,
-        _: EventHandle,
-        _: EventHandle,
+        first: EventHandle,
+        second: EventHandle,
     ) -> DriverResult {
         let result = record(Operation::EventElapsedTime);
         if result == 0 {
+            let first_result = check_resource(first as usize);
+            if first_result != 0 {
+                return first_result;
+            }
+            let second_result = check_resource(second as usize);
+            if second_result != 0 {
+                return second_result;
+            }
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *elapsed = 1.25 };
         }
         result
     }
 
-    unsafe extern "C" fn event_destroy(_: EventHandle) -> DriverResult {
-        record(Operation::EventDestroy)
+    unsafe extern "C" fn event_destroy(event: EventHandle) -> DriverResult {
+        let result = record(Operation::EventDestroy);
+        if result == 0 {
+            check_resource(event as usize)
+        } else {
+            result
+        }
     }
 
     unsafe extern "C" fn memory_allocate(
@@ -1175,12 +1283,19 @@ pub(crate) mod mock {
             STATE.with(|state| state.borrow_mut().allocated_bytes += bytes);
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *pointer = handle() as DevicePointer };
+            // SAFETY: the output pointer was just initialized above.
+            register(unsafe { *pointer } as usize);
         }
         result
     }
 
-    unsafe extern "C" fn memory_free(_: DevicePointer) -> DriverResult {
-        record(Operation::MemoryFree)
+    unsafe extern "C" fn memory_free(pointer: DevicePointer) -> DriverResult {
+        let result = record(Operation::MemoryFree);
+        if result == 0 {
+            check_resource(pointer as usize)
+        } else {
+            result
+        }
     }
 
     unsafe extern "C" fn memory_allocate_host(
@@ -1196,12 +1311,19 @@ pub(crate) mod mock {
                 unsafe { *pointer = allocation.as_mut_ptr().cast() };
                 state.host_allocations.push(allocation);
             });
+            // SAFETY: the output pointer was just initialized above.
+            register(unsafe { *pointer } as usize);
         }
         result
     }
 
-    unsafe extern "C" fn memory_free_host(_: *mut c_void) -> DriverResult {
-        record(Operation::MemoryFreeHost)
+    unsafe extern "C" fn memory_free_host(pointer: *mut c_void) -> DriverResult {
+        let result = record(Operation::MemoryFreeHost);
+        if result == 0 {
+            check_resource(pointer as usize)
+        } else {
+            result
+        }
     }
 
     unsafe extern "C" fn memory_get_info(free: *mut usize, total: *mut usize) -> DriverResult {
@@ -1223,10 +1345,14 @@ pub(crate) mod mock {
         destination: DevicePointer,
         source: *const c_void,
         bytes: usize,
-        _: StreamHandle,
+        stream: StreamHandle,
     ) -> DriverResult {
         let result = record(Operation::CopyHostToDevice);
         if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.uploads.push(Upload { destination, bytes });
@@ -1245,10 +1371,14 @@ pub(crate) mod mock {
         _: *mut c_void,
         _: DevicePointer,
         bytes: usize,
-        _: StreamHandle,
+        stream: StreamHandle,
     ) -> DriverResult {
         let result = record(Operation::CopyDeviceToHost);
         if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             STATE.with(|state| state.borrow_mut().downloads.push(bytes));
         }
         result
@@ -1258,10 +1388,14 @@ pub(crate) mod mock {
         destination: DevicePointer,
         source: DevicePointer,
         bytes: usize,
-        _: StreamHandle,
+        stream: StreamHandle,
     ) -> DriverResult {
         let result = record(Operation::CopyDeviceToDevice);
         if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let copy = DeviceCopy {
@@ -1278,10 +1412,14 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn copy_device_to_device_2d(
         copy: *const Memory2D,
-        _: StreamHandle,
+        stream: StreamHandle,
     ) -> DriverResult {
         let result = record(Operation::CopyDeviceToDevice);
         if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             // SAFETY: the safe wrapper supplies a live descriptor for this call.
             let copy = unsafe { &*copy };
             STATE.with(|state| {
@@ -1306,20 +1444,27 @@ pub(crate) mod mock {
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *module = handle() as ModuleHandle };
+            // SAFETY: the output pointer was just initialized above.
+            register(unsafe { *module } as usize);
         }
         result
     }
 
     unsafe extern "C" fn module_get_function(
         function: *mut FunctionHandle,
-        _: ModuleHandle,
+        module: ModuleHandle,
         name: *const c_char,
     ) -> DriverResult {
         let result = record(Operation::ModuleGetFunction);
         if result == 0 {
+            let context_result = check_resource(module as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             let handle = handle();
             // SAFETY: mock receives the same valid output pointer and NUL-terminated name as the real driver.
             unsafe { *function = handle as FunctionHandle };
+            register(handle);
             // SAFETY: CUDA function names are NUL terminated for the duration of this call.
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
@@ -1341,12 +1486,20 @@ pub(crate) mod mock {
         block_y: c_uint,
         block_z: c_uint,
         shared_memory_bytes: c_uint,
-        _: StreamHandle,
+        stream: StreamHandle,
         _: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> DriverResult {
         let result = record(Operation::LaunchKernel);
         if result == 0 {
+            let function_result = check_resource(function as usize);
+            if function_result != 0 {
+                return function_result;
+            }
+            let stream_result = check_resource(stream as usize);
+            if stream_result != 0 {
+                return stream_result;
+            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let name = state
@@ -1385,9 +1538,13 @@ pub(crate) mod mock {
         0
     }
 
-    unsafe extern "C" fn stream_begin_capture(_: StreamHandle, _: c_int) -> DriverResult {
+    unsafe extern "C" fn stream_begin_capture(stream: StreamHandle, _: c_int) -> DriverResult {
         let result = record(Operation::StreamBeginCapture);
         if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.capturing = true;
@@ -1398,14 +1555,19 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn stream_end_capture(
-        _: StreamHandle,
+        stream: StreamHandle,
         graph: *mut GraphHandle,
     ) -> DriverResult {
         let result = record(Operation::StreamEndCapture);
         if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             let handle = handle();
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *graph = handle as GraphHandle };
+            register(handle);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.capturing = false;
@@ -1417,9 +1579,16 @@ pub(crate) mod mock {
         result
     }
 
-    unsafe extern "C" fn stream_is_capturing(_: StreamHandle, status: *mut c_int) -> DriverResult {
+    unsafe extern "C" fn stream_is_capturing(
+        stream: StreamHandle,
+        status: *mut c_int,
+    ) -> DriverResult {
         let result = record(Operation::StreamIsCapturing);
         if result == 0 {
+            let context_result = check_resource(stream as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *status = i32::from(STATE.with(|state| state.borrow().capturing)) };
         }
@@ -1433,9 +1602,14 @@ pub(crate) mod mock {
     ) -> DriverResult {
         let result = record(Operation::GraphInstantiate);
         if result == 0 {
+            let context_result = check_resource(graph as usize);
+            if context_result != 0 {
+                return context_result;
+            }
             let handle = handle();
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *exec = handle as GraphExecHandle };
+            register(handle);
             STATE.with(|state| {
                 state
                     .borrow_mut()
@@ -1446,9 +1620,17 @@ pub(crate) mod mock {
         result
     }
 
-    unsafe extern "C" fn graph_launch(exec: GraphExecHandle, _: StreamHandle) -> DriverResult {
+    unsafe extern "C" fn graph_launch(exec: GraphExecHandle, stream: StreamHandle) -> DriverResult {
         let result = record(Operation::GraphLaunch);
         if result == 0 {
+            let exec_result = check_resource(exec as usize);
+            if exec_result != 0 {
+                return exec_result;
+            }
+            let stream_result = check_resource(stream as usize);
+            if stream_result != 0 {
+                return stream_result;
+            }
             STATE.with(|state| {
                 state.borrow_mut().graph_launches.push(exec as usize);
             });
@@ -1605,6 +1787,7 @@ pub(crate) mod mock {
             device_get_attribute,
             context_create,
             context_destroy,
+            context_set_current,
             stream_create,
             stream_destroy,
             stream_synchronize,
