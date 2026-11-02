@@ -3550,6 +3550,10 @@ fn light_step_arrays(positions: &[i64]) -> Vec<(String, TestNpy)> {
             "rank_output".to_owned(),
             zeros_f32(&[tokens, HC_STREAMS, HIDDEN_SIZE]),
         ),
+        (
+            "layer01_ple_input_streams".to_owned(),
+            zeros_f32(&[tokens, HC_STREAMS, HIDDEN_SIZE]),
+        ),
     ];
     for layer in 0..4_u32 {
         let prefix = capture::layer_prefix(layer);
@@ -3645,26 +3649,6 @@ fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requ
         assert_eq!(routers, (4 + 2) * 4);
     }
 
-    let mut tied = light_step_arrays(&(0..7).collect::<Vec<_>>());
-    for (name, array) in &mut tied {
-        if name == "router_indices" {
-            *array = values_i32(&[7, 10], &vec![1; 70]);
-        }
-    }
-    write_npz(&capture.0.join("prefill_000000.npz"), tied);
-    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
-    let report = replay::replay_with_executor(
-        executor,
-        &capture.0,
-        &replay::ReplayOptions {
-            envelope: Some(&envelope),
-            benchmark_steps: 0,
-        },
-        e1::PhaseTiming::default(),
-    )
-    .unwrap();
-    assert!(report.passed, "an upstream tie must not fail replay");
-
     let partial_options = ExecutorOptions {
         layers: Some((0, 2)),
         ..options.clone()
@@ -3705,6 +3689,198 @@ fn replay_runs_a_light_capture_from_position_zero_with_chained_and_isolated_requ
     .err()
     .unwrap();
     assert!(error.to_string().contains("outside this step"), "{error}");
+}
+
+#[test]
+fn replay_chained_exceptions_are_sticky_and_rank_output_skips_last_layer_ties() {
+    let capture = Directory::new();
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        layer_inputs: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let zero = compare::Envelope { p99: 0.0, max: 0.0 };
+    let wide = compare::Envelope { p99: 2.0, max: 2.0 };
+    let failing = compare::Envelope {
+        p99: -1.0,
+        max: -1.0,
+    };
+    let mut envelope = replay::ReplayEnvelope {
+        rank_output: Some(failing),
+        ..replay::ReplayEnvelope::default()
+    };
+    for layer in 0..4 {
+        for mode in [replay::ReplayMode::Chained, replay::ReplayMode::Isolated] {
+            let outputs = [
+                "streams",
+                "pending_block",
+                "pending_injection",
+                "router_weights",
+            ]
+            .map(|name| (name.to_owned(), zero));
+            envelope
+                .layers
+                .insert((layer, mode), outputs.into_iter().collect());
+        }
+    }
+    for layer in [1, 2] {
+        envelope
+            .layers
+            .get_mut(&(layer, replay::ReplayMode::Isolated))
+            .unwrap()
+            .insert("streams".to_owned(), wide);
+    }
+
+    let inject_router = |arrays: &mut [(String, TestNpy)], layer: u32, allowed_tie: bool| {
+        let prefix = capture::layer_prefix(layer);
+        for (name, array) in arrays {
+            if name == &format!("{prefix}router_indices") {
+                let tokens = array.shape[0];
+                let mut ids = vec![0; tokens * 10];
+                ids[..10].fill(1);
+                *array = values_i32(&[tokens, 10], &ids);
+            } else if !allowed_tie && name == &format!("{prefix}router_logits") {
+                let tokens = array.shape[0];
+                let logits: Vec<f32> = (0..tokens * 512)
+                    .map(|index| (index % 512) as f32)
+                    .collect();
+                *array = test_npy(
+                    "<f4",
+                    &[tokens, 512],
+                    logits
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect(),
+                );
+            }
+        }
+    };
+    let inject_drift = |arrays: &mut [(String, TestNpy)]| {
+        for (name, array) in arrays {
+            if name == "layer01_output_streams" || name == "layer02_output_streams" {
+                let tokens = array.shape[0];
+                *array = test_npy(
+                    "<f4",
+                    &[tokens, HC_STREAMS, HIDDEN_SIZE],
+                    std::iter::repeat_n(1.0_f32, tokens * HC_STREAMS * HIDDEN_SIZE)
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect(),
+                );
+            }
+        }
+    };
+    let run = |envelope: &replay::ReplayEnvelope| {
+        let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+        replay::replay_with_executor(
+            executor,
+            &capture.0,
+            &replay::ReplayOptions {
+                envelope: Some(envelope),
+                benchmark_steps: 0,
+            },
+            e1::PhaseTiming::default(),
+        )
+        .unwrap()
+        .passed
+    };
+
+    for (step, positions) in [
+        ("prefill_000000", 0..7),
+        ("decode_000000", 7..12),
+        ("decode_000001", 9..14),
+    ] {
+        let mut arrays = light_step_arrays(&positions.collect::<Vec<_>>());
+        inject_drift(&mut arrays);
+        if step == "prefill_000000" {
+            inject_router(&mut arrays, 0, true);
+        }
+        write_npz(&capture.0.join(format!("{step}.npz")), arrays);
+    }
+    assert!(
+        run(&envelope),
+        "a layer-0 tie must skip nonzero chained drift in its own and every later chunk"
+    );
+
+    let mut isolated_failure = envelope.clone();
+    for layer in [1, 2] {
+        isolated_failure
+            .layers
+            .get_mut(&(layer, replay::ReplayMode::Isolated))
+            .unwrap()
+            .insert("streams".to_owned(), zero);
+    }
+    assert!(
+        !run(&isolated_failure),
+        "isolated outputs must remain gated while chained drift is skipped"
+    );
+
+    let mut mismatch = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_drift(&mut mismatch);
+    inject_router(&mut mismatch, 0, false);
+    write_npz(&capture.0.join("prefill_000000.npz"), mismatch);
+    assert!(!run(&envelope), "a non-tie router mismatch must fail");
+
+    let mut last_layer_tie = light_step_arrays(&(0..7).collect::<Vec<_>>());
+    inject_router(&mut last_layer_tie, 3, true);
+    write_npz(&capture.0.join("prefill_000000.npz"), last_layer_tie);
+    for (step, positions) in [("decode_000000", 7..12), ("decode_000001", 9..14)] {
+        write_npz(
+            &capture.0.join(format!("{step}.npz")),
+            light_step_arrays(&positions.collect::<Vec<_>>()),
+        );
+    }
+    assert!(
+        run(&envelope),
+        "a last-layer tie must skip rank_output as well as later chunks"
+    );
+}
+
+#[test]
+fn native_exceptions_include_reference_allowed_qsa_selection_ties() {
+    let directory = Directory::new();
+    let mut expected = vec![-1; qsa::SELECTION_STRIDE];
+    expected[0] = 0;
+    expected[1] = 4;
+    expected[qsa::SELECTION_STRIDE - 1] = 2;
+    let mut actual = expected.clone();
+    actual[1] = 8;
+    write_npz(
+        &directory.0.join("step.npz"),
+        vec![
+            ("router_indices", zeros_i32(&[1, 10])),
+            ("router_logits", zeros_f32(&[1, 512])),
+            (
+                "qsa_selected",
+                values_i32(&[1, qsa::SELECTION_STRIDE], &expected),
+            ),
+        ],
+    );
+    let capture = NpzFile::read(directory.0.join("step.npz")).unwrap();
+    let request = capture::CaptureRequest::boundary(vec![0], -1);
+    let native = RequestOutput {
+        request: Request {
+            slot: 0,
+            generation: 0,
+        },
+        snapshots: vec![StateSnapshot {
+            position: 15,
+            qsa_selection: actual,
+            ..StateSnapshot::default()
+        }],
+        router_indices: vec![0; 10],
+        router_weights: vec![0.0; 10],
+    };
+    let ties = std::collections::BTreeMap::from([(15, std::collections::BTreeSet::from([1, 2]))]);
+    assert_eq!(
+        capture::native_exceptions(&capture, "", &request, &native, Some(&ties)).unwrap(),
+        vec![true]
+    );
+    assert_eq!(
+        capture::native_exceptions(&capture, "", &request, &native, None).unwrap(),
+        vec![false]
+    );
 }
 
 #[test]

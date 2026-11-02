@@ -665,6 +665,7 @@ fn run_with_executor(
                             prefix,
                             request,
                             &chained.layers[position].requests[index],
+                            None,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -760,12 +761,13 @@ fn layer_injections(layers: &[Vec<CaptureRequest>]) -> Result<Vec<LayerInjection
         .collect()
 }
 
-/// Per-token native router tie/near-tie exceptions of one request against the capture.
+/// Per-token native router tie/near-tie and reference-allowed QSA selection-tie exceptions.
 pub(super) fn native_exceptions(
     capture: &NpzFile,
     layer: &str,
     request: &CaptureRequest,
     native: &NativeRequestOutput,
+    selection_ties: Option<&BTreeMap<i64, BTreeSet<usize>>>,
 ) -> Result<Vec<bool>, ExecutorError> {
     let captured_ids = capture.get(&format!("{layer}router_indices"))?.i32()?;
     let captured_logits = capture.get(&format!("{layer}router_logits"))?.f32()?;
@@ -780,13 +782,43 @@ pub(super) fn native_exceptions(
         .iter()
         .flat_map(|&flat| captured_logits[flat * 512..(flat + 1) * 512].to_vec())
         .collect();
-    Ok(compare_router_sets(
+    let mut exceptions = compare_router_sets(
         &native.router_indices[..tokens * 10],
         &request_ids,
         Some(&request_logits),
         10,
         &mut OutputComparisons::default(),
-    ))
+    );
+    let Some(selected) = capture.arrays.get(&format!("{layer}qsa_selected")) else {
+        return Ok(exceptions);
+    };
+    let selected = selected.i32()?;
+    let as_set = |positions: &[i32]| {
+        let mut valid: Vec<i32> = positions.iter().copied().filter(|&p| p >= 0).collect();
+        valid.sort_unstable();
+        valid.dedup();
+        valid
+    };
+    for (token, exception) in exceptions.iter_mut().enumerate() {
+        let flat = request.token_indices[token];
+        let expected = &selected[flat * SELECTION_STRIDE..(flat + 1) * SELECTION_STRIDE];
+        let actual = &native.snapshots[token].qsa_selection;
+        if as_set(expected) != as_set(actual) {
+            let snapshot = &native.snapshots[token];
+            let complete_blocks =
+                usize::try_from(snapshot.position + 1).unwrap_or(0) / COMPRESS_RATIO;
+            if selection_tie(
+                actual,
+                expected,
+                complete_blocks,
+                selection_ties.and_then(|ties| ties.get(&snapshot.position)),
+                COMPRESS_RATIO,
+            ) {
+                *exception = true;
+            }
+        }
+    }
+    Ok(exceptions)
 }
 
 /// Compares one native step against the capture under `mode`'s envelopes. Requests

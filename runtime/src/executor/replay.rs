@@ -31,7 +31,7 @@ use super::capture::{
     CaptureComparison, CaptureReport, CaptureRequest, compare_request, layer_prefix,
     native_exceptions, text_positions,
 };
-use super::compare::{Envelope, UpstreamExceptions, upstream_exceptions, verdict};
+use super::compare::{Envelope, verdict};
 use super::e1::{PhaseTiming, benchmark_report, bf16_to_f32, f32_to_bf16};
 use super::npz::NpzFile;
 use super::{
@@ -298,12 +298,15 @@ fn token_ids(capture: &NpzFile) -> Result<Vec<i64>, ExecutorError> {
 fn capture_last_layer(capture: &NpzFile) -> Result<u32, ExecutorError> {
     let mut last = 0;
     for name in capture.arrays.keys() {
-        let Some(digits) = name
+        let Some((digits, suffix)) = name
             .strip_prefix("layer")
-            .and_then(|name| name.strip_suffix("_input_streams"))
+            .and_then(|name| name.split_once('_'))
         else {
             continue;
         };
+        if suffix != "input_streams" || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
         let layer = digits
             .parse::<u32>()
             .map_err(|_| ExecutorError::Npz(format!("invalid layer input array name {name}")))?;
@@ -448,7 +451,7 @@ pub(super) fn replay_with_executor(
         ExecutorError::InvalidPackage("missing layer_output tolerance".to_owned())
     })?;
     let mut last_decodes = Vec::new();
-    let mut upstream: UpstreamExceptions = layers.iter().map(|_| vec![None]).collect();
+    let mut first_exception: Option<(usize, u32, usize)> = None;
     for (chunk_index, chunk) in chunks.iter().enumerate() {
         let capture = &captures[chunk.step];
         let ids: Vec<i64> = {
@@ -516,7 +519,7 @@ pub(super) fn replay_with_executor(
         let (native, step_timing) = executor.step_timed(&decodes)?;
         timing.step = step_timing;
         let compared = Instant::now();
-        let next_upstream = prefixes
+        let native_exceptions = prefixes
             .iter()
             .enumerate()
             .map(|(position, prefix)| {
@@ -527,22 +530,39 @@ pub(super) fn replay_with_executor(
                     prefix,
                     &request,
                     &native.layers[position].requests[0],
+                    replay.envelope.and_then(|envelope| {
+                        envelope
+                            .selection_ties
+                            .get(&(layers[position], ReplayMode::Chained))
+                    }),
                 )?])
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let next_upstream = upstream_exceptions(&next_upstream, &layers);
+        let current_exception = first_exception.or_else(|| {
+            layers.iter().enumerate().find_map(|(position, layer)| {
+                native_exceptions[position][0]
+                    .iter()
+                    .position(|flag| *flag)
+                    .map(|token| (chunk_index, *layer, token))
+            })
+        });
+        if first_exception.is_none()
+            && let Some((chunk, layer, token)) = current_exception
+        {
+            println!(
+                "chained: skipped (upstream tie at chunk {chunk} layer {layer} token {token})"
+            );
+        }
         for (index, mode) in [ReplayMode::Chained, ReplayMode::Isolated]
             .into_iter()
             .enumerate()
         {
             for (position, prefix) in prefixes.iter().enumerate() {
-                if mode == ReplayMode::Chained && next_upstream[position][0].is_some() {
-                    if upstream[position][0].is_none() {
-                        let (layer, token) = next_upstream[position][0].unwrap();
-                        println!(
-                            "chained: skipped (upstream tie at chunk {chunk_index} layer {layer} token {token})"
-                        );
-                    }
+                if mode == ReplayMode::Chained
+                    && current_exception.is_some_and(|(chunk, layer, _)| {
+                        chunk_index > chunk || layers[position] > layer
+                    })
+                {
                     continue;
                 }
                 let request =
@@ -562,7 +582,7 @@ pub(super) fn replay_with_executor(
                 )?;
             }
         }
-        if next_upstream[layers.len() - 1][0].is_none()
+        if current_exception.is_none()
             && layers.last() == Some(&capture_last_layer(capture)?)
             && let Some(captured) = capture.arrays.get("rank_output")
         {
@@ -589,7 +609,7 @@ pub(super) fn replay_with_executor(
                 }
             }
         }
-        upstream = next_upstream;
+        first_exception = current_exception;
         timing.comparison_seconds += compared.elapsed().as_secs_f64();
         for decode in &decodes {
             executor.commit(decode.request, chunk.accepted)?;
