@@ -906,6 +906,7 @@ pub(crate) mod mock {
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
         uploads: Vec<Upload>,
+        downloads: Vec<usize>,
         upload_contents: Vec<Vec<u8>>,
         record_upload_contents: bool,
         capturing: bool,
@@ -971,10 +972,15 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow().uploads.clone())
     }
 
+    pub(crate) fn downloads() -> Vec<usize> {
+        STATE.with(|state| state.borrow().downloads.clone())
+    }
+
     pub(crate) fn clear_uploads() {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.uploads.clear();
+            state.downloads.clear();
             state.upload_contents.clear();
         });
     }
@@ -1059,7 +1065,7 @@ pub(crate) mod mock {
         let result = record(Operation::DeviceGetCount);
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *count = 1 };
+            unsafe { *count = 2 };
         }
         result
     }
@@ -1238,10 +1244,14 @@ pub(crate) mod mock {
     unsafe extern "C" fn copy_device_to_host(
         _: *mut c_void,
         _: DevicePointer,
-        _: usize,
+        bytes: usize,
         _: StreamHandle,
     ) -> DriverResult {
-        record(Operation::CopyDeviceToHost)
+        let result = record(Operation::CopyDeviceToHost);
+        if result == 0 {
+            STATE.with(|state| state.borrow_mut().downloads.push(bytes));
+        }
+        result
     }
 
     unsafe extern "C" fn copy_device_to_device(

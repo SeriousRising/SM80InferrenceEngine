@@ -4531,3 +4531,72 @@ fn real_capture_rank1_replays_through_the_mock_executor() {
     println!("rank-1 replayed {steps} chunks");
     assert!(steps > 0);
 }
+
+#[test]
+fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = range_package(23, false);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let options0 = ExecutorOptions {
+        pipeline_payload: true,
+        ..ExecutorOptions::default()
+    };
+    let options1 = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let executor0 = load_range(&ctx0, &package0, &directory, &options0).unwrap();
+    let executor1 = load_range(&ctx1, &package1, &directory, &options1).unwrap();
+    let mut generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
+    assert_eq!(generator.committed_positions().unwrap(), (-1, -1));
+
+    let mut expected_position = -1;
+    for tokens in [5, 1] {
+        mock::clear_calls();
+        mock::clear_launches();
+        mock::clear_uploads();
+        let step = generator
+            .run_chunk(vec![100; tokens], vec![0; tokens * HC_WIDTH])
+            .unwrap();
+        assert_eq!(step.next_token, 0);
+        let launches = mock::launches();
+        let rank0_launches = 24 * 29 + 1;
+        assert_eq!(launches[rank0_launches - 1].name, "hc_combine_kernel");
+        assert_eq!(launches.last().unwrap().name, "lm_argmax_kernel");
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|launch| launch.name == "lm_argmax_kernel")
+                .count(),
+            1
+        );
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|call| **call == Operation::CopyDeviceToHost)
+                .count(),
+            2,
+            "one pinned [T,10240] payload download plus one argmax"
+        );
+        assert_eq!(mock::downloads(), [tokens * HC_WIDTH * 2, 4]);
+        assert_eq!(
+            mock::uploads()
+                .iter()
+                .filter(|upload| upload.bytes == MAX_TOKENS * MAX_REQUESTS * HC_WIDTH * 2)
+                .count(),
+            2,
+            "rank-0 input and rank-1 payload uploads"
+        );
+        expected_position += tokens as i64;
+        assert_eq!(
+            generator.committed_positions().unwrap(),
+            (expected_position, expected_position)
+        );
+    }
+    generator.release().unwrap();
+}

@@ -2,6 +2,7 @@ mod abi;
 pub mod capture;
 pub mod compare;
 pub mod e1;
+pub mod generate;
 mod grid;
 mod manifest;
 pub mod npz;
@@ -127,6 +128,8 @@ pub struct ExecutorOptions {
     /// Run the final HC mixer + lm_head + device argmax after the last layer
     /// (docs/rank1.md). Requires the package's head tensors and the lm_argmax kernel.
     pub final_head: bool,
+    /// Materialize the last layer's delayed tuple as the [T, 10240] PP boundary payload.
+    pub pipeline_payload: bool,
 }
 
 /// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
@@ -628,6 +631,20 @@ pub struct StepOutput {
     pub head: Vec<RequestHeadOutput>,
 }
 
+#[derive(Clone, Debug)]
+pub struct GenerationRequestOutput {
+    pub request: Request,
+    /// Materialized PP boundary `[tokens, 10240]`, present on rank 0.
+    pub payload_bf16: Vec<u16>,
+    /// Greedy token after this request's last input token, present on rank 1.
+    pub next_token: Option<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenerationStepOutput {
+    pub requests: Vec<GenerationRequestOutput>,
+}
+
 /// Bit-for-bit comparison of two step outputs (floats by bit pattern). Returns the
 /// first differing field as `layer/request/token/field[index]`, or None when equal.
 /// Used by `--compare-eager`, where graph replay must reproduce the eager step exactly.
@@ -983,6 +1000,7 @@ pub struct Layer0Executor<'ctx> {
     initialize_states: bool,
     kernel_timing: bool,
     final_head: bool,
+    pipeline_payload: bool,
     record_kernel_timing: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
 }
@@ -1065,6 +1083,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::InvalidPackage(
                 "the final head requires the executed range to end at the last model layer (47)"
                     .to_owned(),
+            ));
+        }
+        if options.final_head && options.pipeline_payload {
+            return Err(ExecutorError::InvalidPackage(
+                "final_head and pipeline_payload are separate rank modes".to_owned(),
             ));
         }
         let ple_layers: Vec<usize> = layers
@@ -1548,6 +1571,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 initialize_states: strict_shapes,
                 kernel_timing: options.kernel_timing,
                 final_head: options.final_head,
+                pipeline_payload: options.pipeline_payload,
                 record_kernel_timing: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
             },
@@ -1572,6 +1596,10 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn has_final_head(&self) -> bool {
         self.final_head
+    }
+
+    pub fn has_pipeline_payload(&self) -> bool {
+        self.pipeline_payload
     }
 
     /// Whether requests may omit streams and pass token ids for the executor to embed.
@@ -1652,6 +1680,32 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot: index as u8,
             generation,
         })
+    }
+
+    /// Starts a newly acquired, zeroed request at position -1 without uploading reference state.
+    pub fn initialize_fresh(&mut self, request: Request) -> Result<(), ExecutorError> {
+        let index = self.validate_request(request)?;
+        if self.slots[index].pending_step {
+            return Err(ExecutorError::StepPending);
+        }
+        let mut position = self.stream.allocate_pinned::<i64>(1)?;
+        position.as_mut_slice()?[0] = -1;
+        for pool in self.states.iter().filter_map(LayerPools::gdn) {
+            self.stream
+                .copy_from_host_range(&position, &pool.position, index)?;
+        }
+        self.slots[index].position = -1;
+        for (target, slot) in self
+            .staging
+            .position
+            .as_mut_slice()?
+            .iter_mut()
+            .zip(self.slots)
+        {
+            *target = slot.position;
+        }
+        self.stream.record_event()?.synchronize()?;
+        Ok(())
     }
 
     pub fn initialize(
@@ -1819,6 +1873,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
+    pub fn committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
+        Ok(self.slots[self.validate_request(request)?].position)
+    }
+
     fn validate_request(&self, request: Request) -> Result<usize, ExecutorError> {
         let index = request.slot_index();
         let slot = self.slots.get(index).ok_or(ExecutorError::InvalidRequest)?;
@@ -1858,6 +1916,47 @@ impl<'ctx> Layer0Executor<'ctx> {
         let output = self.collect_outputs(batch)?;
         timing.output_download_seconds = started.elapsed().as_secs_f64();
         Ok((output, timing))
+    }
+
+    pub fn step_generation_timed(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        if !self.pipeline_payload && !self.final_head {
+            return Err(ExecutorError::InvalidBatch(
+                "generation steps need pipeline_payload or final_head".to_owned(),
+            ));
+        }
+        let mut timing = self.run_timed(batch)?;
+        let started = Instant::now();
+        let mut requests = Vec::with_capacity(batch.len());
+        for decode in batch {
+            let slot = decode.request.slot_index();
+            let token_count = decode.token_count();
+            let mut payload_bf16 = Vec::new();
+            if self.pipeline_payload {
+                let first = self.scratch.output_compact[slot][0];
+                payload_bf16 = read_range(
+                    &self.stream,
+                    &self.scratch.streams_a,
+                    first * HC_WIDTH,
+                    token_count * HC_WIDTH,
+                )?;
+            }
+            let next_token = if self.final_head {
+                let compact = self.scratch.output_compact[slot][token_count - 1];
+                Some(read_range(&self.stream, &self.scratch.head_argmax, compact, 1)?[0])
+            } else {
+                None
+            };
+            requests.push(GenerationRequestOutput {
+                request: decode.request,
+                payload_bf16,
+                next_token,
+            });
+        }
+        timing.output_download_seconds = started.elapsed().as_secs_f64();
+        Ok((GenerationStepOutput { requests }, timing))
     }
 
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
@@ -2427,6 +2526,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
             self.scratch
                 .save_snapshots(&self.stream, position, tokens as usize)?;
+        }
+        if self.pipeline_payload && !isolated {
+            self.launch(
+                "hc_combine",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.streams_b.as_arg(),
+                    self.scratch.pending_block.as_arg(),
+                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.ones.as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                ],
+            )?;
         }
         if self.final_head && !isolated {
             self.launch_final_head(tokens)?;

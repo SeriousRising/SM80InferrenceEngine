@@ -536,3 +536,53 @@ done
 ```
 
 Pass: `capture-range PASS` on all 8 steps. Expect `chained: skipped` lines on steps where native routing takes a tie exception at layers 1-3 (7 of 8 steps at the TIES head; only `decode_000006` was exception-free chained). An isolated failure is a real per-layer regression: read that layer's `isolated` block first; a chained failure with no skip line upstream of it is drift beyond the chained envelope, not a tie artifact.
+
+## Native two-rank greedy generation (prepared, not run)
+
+`sm80-generate` loads one CUDA context per device in rank order (rank 0 allocations before rank 1 becomes current), embeds and runs layers 0-23 on `--device0`, materializes the `[T,10240]` BF16 boundary with `hc_combine`, and runs layers 24-47 plus the final head on `--device1`. This first transfer path always uses synchronized pinned-host staging, not P2P: rank 0 downloads only the boundary rows and rank 1 uploads them with its input metadata. The reported `transfer_ms` is rank-0 payload download plus rank-1 input staging; rank times exclude those phases. There is no MTP or peer-copy claim.
+
+The executor supports at most five tokens per request per step, so both prefill and decode use `MAX_TOKENS=5`; prefill commits every chunk on both ranks. The last prefill chunk produces generated token 0, then each one-token decode step commits both ranks before the next. Generation stops at `--max-tokens` or the checkpoint EOS. The JSON records every step, prefill wall time, decode mean/median wall time, and rank0/rank1/transfer splits. The rank-1 argmax download avoids downloading full logits or any intermediate layer outputs.
+
+No Rust tokenizer dependency is present in `Cargo.lock`. `tools/tokenize.py` uses offline `transformers`, applies the capture request's user-message template with `add_generation_prompt=True` and `enable_thinking=False`, and decodes output text without special tokens. `--prompt-ids` accepts pre-templated ids instead. `tools/tokenize_image.sh` runs that helper with the serving image's Python and no network; tokenization/detokenization happens only outside the generation loop.
+
+In an approved idle two-SM80 window, sync this branch and rebuild the layer-0 kernels (the final head needs `lm_argmax`). From `runtime/` on VM131:
+
+```sh
+CHECKPOINT=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+cd ~/SM80InferrenceEngine
+sudo docker run --rm --network none --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/build_kernels.py --set layer0 --out build/kernels/layer0
+cd runtime
+cargo build --release --bin sm80-generate
+cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep \
+  --checkpoint-dir "$CHECKPOINT" \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --moe-tuning ../.local/timing/moe-tuning-ff.json --cuda-graph --max-context 4096 \
+  --device0 0 --device1 1 --max-tokens 64 \
+  --prompt 'List the integers from 1 through 20, separated by spaces.' \
+  --tokenizer-command ../tools/tokenize_image.sh \
+  --output ../.local/generation/native-greedy.json
+```
+
+The existing `.local/captures/rank1-20261102/response.json` has the expected text (`1 2 ... 20`) but `token_ids:null`, so it cannot prove token-id equality. During the same vLLM capture configuration, repeat its exact request with `return_token_ids:true`; optionally add `logprobs:true`, `top_logprobs:2`, and `return_tokens_as_token_ids:true` for top-two evidence. Do not request prompt logprobs with the rank-1 capture. For example, merge these fields into the saved `request.json` and POST it to the same endpoint:
+
+```json
+{"return_token_ids": true, "logprobs": true, "top_logprobs": 2, "return_tokens_as_token_ids": true}
+```
+
+Then compare all generated ids, or deliberately compare a short prefix:
+
+```sh
+python3 tools/compare_generation.py \
+  .local/generation/native-greedy.json .local/generation/vllm-greedy-response.json \
+  --output .local/generation/comparison.json
+python3 tools/compare_generation.py \
+  .local/generation/native-greedy.json .local/generation/vllm-greedy-response.json \
+  --tokens 20 --output .local/generation/comparison-prefix.json
+```
+
+Exact ids and lengths are the default gate. A near-tie is not an automatic pass: inspect vLLM's top-two values and the native reference's one-BF16-ulp near-tie flag, then waive only that zero-based position with `--allow-mismatch INDEX` (repeatable). The report keeps waived and unexpected mismatches separate. CUDA numerics, two-context execution, graph capture with the head, tokenizer-template ids on the actual checkpoint, and end-to-end token parity remain unverified until this window runs.

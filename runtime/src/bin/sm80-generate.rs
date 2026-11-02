@@ -1,0 +1,482 @@
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use sm80_runtime::cuda::Context;
+use sm80_runtime::execution_package::ExecutionPackage;
+use sm80_runtime::executor::generate::{TwoRankGenerator, TwoRankStep};
+use sm80_runtime::executor::{
+    ExecutorOptions, GemmBackend, Layer0Executor, MAX_TOKENS, open_host_tensors,
+};
+
+struct Arguments {
+    rank0_package: PathBuf,
+    rank1_package: PathBuf,
+    kernels: PathBuf,
+    device0: i32,
+    device1: i32,
+    prompt: Option<String>,
+    prompt_ids: Option<Vec<i64>>,
+    max_tokens: usize,
+    eos_id: Option<i64>,
+    output: PathBuf,
+    python: PathBuf,
+    tokenizer_helper: PathBuf,
+    tokenizer_command: Option<PathBuf>,
+    options: ExecutorOptions,
+}
+
+fn parse_ids(text: &str) -> Result<Vec<i64>, String> {
+    let ids = text
+        .replace(',', " ")
+        .split_whitespace()
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .map_err(|_| "--prompt-ids must contain only integers".to_owned())
+                .and_then(|id| {
+                    (id >= 0)
+                        .then_some(id)
+                        .ok_or_else(|| "token ids must be nonnegative".to_owned())
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.is_empty() {
+        return Err("--prompt-ids must not be empty".to_owned());
+    }
+    Ok(ids)
+}
+
+fn arguments() -> Result<Option<Arguments>, String> {
+    let mut rank0_package = None;
+    let mut rank1_package = None;
+    let mut kernels = None;
+    let mut device0 = 0;
+    let mut device1 = 1;
+    let mut prompt = None;
+    let mut prompt_ids = None;
+    let mut max_tokens = 64;
+    let mut eos_id = None;
+    let mut output = None;
+    let mut python = PathBuf::from("python3");
+    let mut tokenizer_helper = PathBuf::from("../tools/tokenize.py");
+    let mut tokenizer_command = None;
+    let mut gemm = "triton".to_owned();
+    let mut cublaslt = None;
+    let mut options = ExecutorOptions::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        if argument == "--help" {
+            println!(
+                "usage: sm80-generate --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR --output FILE (--prompt TEXT | --prompt-ids IDS) [OPTIONS]\n\
+                 --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
+                 --max-tokens N               maximum greedy output tokens (default 64)\n\
+                 --eos-id N                   override checkpoint text_config.eos_token_id\n\
+                 --prompt TEXT                apply chat template with enable_thinking=false\n\
+                 --prompt-ids IDS             pre-templated comma/space-separated ids\n\
+                 --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
+                 --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
+                 --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+                 Prefill and decode both use chunks of at most 5 tokens. The PP payload uses pinned host staging."
+            );
+            return Ok(None);
+        }
+        if argument == "--cuda-graph" {
+            options.cuda_graph = true;
+            continue;
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {argument}"))?;
+        match argument.as_str() {
+            "--rank0-package" => rank0_package = Some(PathBuf::from(value)),
+            "--rank1-package" => rank1_package = Some(PathBuf::from(value)),
+            "--kernels" => kernels = Some(PathBuf::from(value)),
+            "--device0" => {
+                device0 = value
+                    .parse()
+                    .map_err(|_| "--device0 must be an integer".to_owned())?
+            }
+            "--device1" => {
+                device1 = value
+                    .parse()
+                    .map_err(|_| "--device1 must be an integer".to_owned())?
+            }
+            "--prompt" => prompt = Some(value),
+            "--prompt-ids" => prompt_ids = Some(parse_ids(&value)?),
+            "--max-tokens" => {
+                max_tokens = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| *count > 0)
+                    .ok_or_else(|| "--max-tokens must be a positive integer".to_owned())?
+            }
+            "--eos-id" => {
+                eos_id = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "--eos-id must be an integer".to_owned())?,
+                )
+            }
+            "--output" => output = Some(PathBuf::from(value)),
+            "--python" => python = PathBuf::from(value),
+            "--tokenizer-helper" => tokenizer_helper = PathBuf::from(value),
+            "--tokenizer-command" => tokenizer_command = Some(PathBuf::from(value)),
+            "--gemm" => gemm = value,
+            "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
+            "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
+            "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
+            "--checkpoint-dir" | "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
+            "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
+            "--max-context" => {
+                options.max_context = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "--max-context must be a positive integer".to_owned())?,
+                )
+            }
+            _ => return Err(format!("unknown argument {argument}")),
+        }
+    }
+    options.gemm = match gemm.as_str() {
+        "triton" => GemmBackend::Triton,
+        "cublas" => GemmBackend::Cublas { library: cublaslt },
+        _ => return Err("--gemm must be triton or cublas".to_owned()),
+    };
+    if prompt.is_some() == prompt_ids.is_some() {
+        return Err("use exactly one of --prompt or --prompt-ids".to_owned());
+    }
+    Ok(Some(Arguments {
+        rank0_package: rank0_package.ok_or_else(|| "--rank0-package is required".to_owned())?,
+        rank1_package: rank1_package.ok_or_else(|| "--rank1-package is required".to_owned())?,
+        kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,
+        device0,
+        device1,
+        prompt,
+        prompt_ids,
+        max_tokens,
+        eos_id,
+        output: output.ok_or_else(|| "--output is required".to_owned())?,
+        python,
+        tokenizer_helper,
+        tokenizer_command,
+        options,
+    }))
+}
+
+fn tokenizer_call(arguments: &Arguments, flag: &str, value: &str) -> Result<Value, Box<dyn Error>> {
+    let checkpoint = arguments
+        .options
+        .host_dir
+        .as_ref()
+        .ok_or("--checkpoint-dir is required for tokenization and referenced weights")?;
+    let mut command = if let Some(path) = &arguments.tokenizer_command {
+        Command::new(path)
+    } else {
+        let mut command = Command::new(&arguments.python);
+        command.arg(&arguments.tokenizer_helper);
+        command
+    };
+    let output = command
+        .arg("--checkpoint-dir")
+        .arg(checkpoint)
+        .arg(flag)
+        .arg(value)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "tokenizer helper failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn prompt_ids(arguments: &Arguments) -> Result<Vec<i64>, Box<dyn Error>> {
+    if let Some(ids) = &arguments.prompt_ids {
+        return Ok(ids.clone());
+    }
+    let value = tokenizer_call(
+        arguments,
+        "--prompt",
+        arguments.prompt.as_deref().expect("checked prompt"),
+    )?;
+    let ids = value["prompt_ids"]
+        .as_array()
+        .ok_or("tokenizer helper returned no prompt_ids")?
+        .iter()
+        .map(|id| id.as_i64().ok_or("tokenizer returned a non-integer id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.is_empty() {
+        return Err("the templated prompt is empty".into());
+    }
+    Ok(ids)
+}
+
+fn eos_id(arguments: &Arguments) -> Result<i64, Box<dyn Error>> {
+    if let Some(id) = arguments.eos_id {
+        return Ok(id);
+    }
+    let checkpoint = arguments
+        .options
+        .host_dir
+        .as_ref()
+        .ok_or("--checkpoint-dir is required")?;
+    let config: Value = serde_json::from_slice(&std::fs::read(checkpoint.join("config.json"))?)?;
+    config["text_config"]["eos_token_id"]
+        .as_i64()
+        .or_else(|| config["eos_token_id"].as_i64())
+        .ok_or_else(|| "checkpoint config has no eos_token_id; use --eos-id".into())
+}
+
+fn require_sm80(context: &Context) -> Result<(), Box<dyn Error>> {
+    let info = context.device_info();
+    if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
+        return Err(format!("device {} is not SM80", info.ordinal).into());
+    }
+    Ok(())
+}
+
+fn load_rank<'ctx>(
+    context: &'ctx Context,
+    package: &Path,
+    kernels: &Path,
+    options: &ExecutorOptions,
+) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
+    let bytes = std::fs::read(package)?;
+    let (options, _) = open_host_tensors(&bytes, options)?;
+    let (executor, _) = Layer0Executor::load_with_options(
+        context,
+        ExecutionPackage::parse(&bytes)?,
+        kernels,
+        &options,
+    )?;
+    Ok(executor)
+}
+
+fn milliseconds(seconds: f64) -> f64 {
+    seconds * 1000.0
+}
+
+fn step_json(phase: &str, input_tokens: usize, wall_seconds: f64, step: &TwoRankStep) -> Value {
+    json!({
+        "phase": phase,
+        "input_tokens": input_tokens,
+        "generated_token": step.next_token,
+        "wall_ms": milliseconds(wall_seconds),
+        "rank0_ms": milliseconds(step.rank0_seconds()),
+        "rank1_ms": milliseconds(step.rank1_seconds()),
+        "transfer_ms": milliseconds(step.transfer_seconds()),
+        "rank0_gpu_ms": milliseconds(step.rank0.gpu_seconds),
+        "rank1_gpu_ms": milliseconds(step.rank1.gpu_seconds),
+        "rank0_host_enqueue_ms": milliseconds(step.rank0.host_enqueue_seconds),
+        "rank1_host_enqueue_ms": milliseconds(step.rank1.host_enqueue_seconds),
+        "rank0_payload_download_ms": milliseconds(step.rank0.output_download_seconds),
+        "rank1_argmax_download_ms": milliseconds(step.rank1.output_download_seconds),
+    })
+}
+
+fn mean(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+fn median(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let middle = sorted.len() / 2;
+    Some(if sorted.len().is_multiple_of(2) {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    })
+}
+
+fn latency_summary(values: &[f64]) -> Value {
+    json!({"mean_ms": mean(values).map(milliseconds), "median_ms": median(values).map(milliseconds)})
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let Some(arguments) =
+        arguments().map_err(|message| format!("{message}\nuse --help for usage"))?
+    else {
+        return Ok(());
+    };
+    if let Some(parent) = arguments.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let prompt_ids = prompt_ids(&arguments)?;
+    let eos = eos_id(&arguments)?;
+    if let Some(max_context) = arguments.options.max_context
+        && prompt_ids.len() + arguments.max_tokens > max_context
+    {
+        return Err(format!(
+            "prompt ({}) plus max tokens ({}) exceeds --max-context {max_context}",
+            prompt_ids.len(),
+            arguments.max_tokens
+        )
+        .into());
+    }
+
+    // Load in this order: each new CUDA context is current on this thread, and weight allocation
+    // uses that current context. Later work is explicitly submitted to each executor's own stream.
+    let context0 = Context::new(arguments.device0)?;
+    require_sm80(&context0)?;
+    let options0 = ExecutorOptions {
+        pipeline_payload: true,
+        ..arguments.options.clone()
+    };
+    let rank0 = load_rank(
+        &context0,
+        &arguments.rank0_package,
+        &arguments.kernels,
+        &options0,
+    )?;
+    if !rank0.has_embedding() {
+        return Err("rank-0 package has no embed_tokens.weight".into());
+    }
+    eprintln!("loaded rank 0 on device {}", arguments.device0);
+    let context1 = Context::new(arguments.device1)?;
+    require_sm80(&context1)?;
+    let options1 = ExecutorOptions {
+        final_head: true,
+        ..arguments.options.clone()
+    };
+    let rank1 = load_rank(
+        &context1,
+        &arguments.rank1_package,
+        &arguments.kernels,
+        &options1,
+    )?;
+    eprintln!("loaded rank 1 on device {}", arguments.device1);
+    let mut generator = TwoRankGenerator::new(rank0, rank1)?;
+
+    let mut generated_ids = Vec::with_capacity(arguments.max_tokens);
+    let mut steps = Vec::new();
+    let mut prefill_seconds = 0.0;
+    let mut stopped_on_eos = false;
+    let mut prefill_chunks = prompt_ids.chunks(MAX_TOKENS).peekable();
+    while let Some(chunk) = prefill_chunks.next() {
+        let started = Instant::now();
+        let step = generator.run_chunk(chunk.to_vec(), Vec::new())?;
+        let elapsed = started.elapsed().as_secs_f64();
+        prefill_seconds += elapsed;
+        let is_last = prefill_chunks.peek().is_none();
+        steps.push(step_json("prefill", chunk.len(), elapsed, &step));
+        if is_last {
+            generated_ids.push(step.next_token);
+            println!("token 0 id={} phase=prefill", step.next_token);
+            stopped_on_eos = step.next_token as i64 == eos;
+        }
+    }
+
+    let mut decode_wall_seconds = Vec::new();
+    let mut decode_rank0_seconds = Vec::new();
+    let mut decode_rank1_seconds = Vec::new();
+    let mut decode_transfer_seconds = Vec::new();
+    while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
+        let id = i64::from(*generated_ids.last().expect("prefill emits one token"));
+        let started = Instant::now();
+        let step = generator.run_chunk(vec![id], Vec::new())?;
+        let elapsed = started.elapsed().as_secs_f64();
+        decode_wall_seconds.push(elapsed);
+        decode_rank0_seconds.push(step.rank0_seconds());
+        decode_rank1_seconds.push(step.rank1_seconds());
+        decode_transfer_seconds.push(step.transfer_seconds());
+        generated_ids.push(step.next_token);
+        stopped_on_eos = step.next_token as i64 == eos;
+        println!(
+            "token {} id={} wall_ms={:.3} rank0_ms={:.3} rank1_ms={:.3} transfer_ms={:.3}",
+            generated_ids.len() - 1,
+            step.next_token,
+            milliseconds(elapsed),
+            milliseconds(step.rank0_seconds()),
+            milliseconds(step.rank1_seconds()),
+            milliseconds(step.transfer_seconds()),
+        );
+        steps.push(step_json("decode", 1, elapsed, &step));
+    }
+    generator.release()?;
+
+    let text_ids = generated_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let text = tokenizer_call(&arguments, "--decode-ids", &text_ids)?["text"]
+        .as_str()
+        .ok_or("tokenizer helper returned no text")?
+        .to_owned();
+    println!("generated ids: {text_ids}");
+    println!("generated text: {text}");
+    println!(
+        "prefill_ms={:.3} decode_mean_ms={} decode_median_ms={}",
+        milliseconds(prefill_seconds),
+        mean(&decode_wall_seconds).map_or_else(
+            || "n/a".to_owned(),
+            |value| format!("{:.3}", milliseconds(value))
+        ),
+        median(&decode_wall_seconds).map_or_else(
+            || "n/a".to_owned(),
+            |value| format!("{:.3}", milliseconds(value))
+        ),
+    );
+    let report = json!({
+        "format": "sm80-generation/v1",
+        "prompt_ids": prompt_ids,
+        "generated_ids": generated_ids,
+        "text": text,
+        "eos_token_id": eos,
+        "stopped_on_eos": stopped_on_eos,
+        "max_tokens": arguments.max_tokens,
+        "prefill_ms": milliseconds(prefill_seconds),
+        "decode": latency_summary(&decode_wall_seconds),
+        "decode_rank0": latency_summary(&decode_rank0_seconds),
+        "decode_rank1": latency_summary(&decode_rank1_seconds),
+        "decode_transfer": latency_summary(&decode_transfer_seconds),
+        "prefill_chunk_tokens": MAX_TOKENS,
+        "payload_transfer": "pinned-host-staging",
+        "steps": steps,
+    });
+    let mut bytes = serde_json::to_vec_pretty(&report)?;
+    bytes.push(b'\n');
+    std::fs::write(&arguments.output, bytes)?;
+    eprintln!("wrote {}", arguments.output.display());
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("sm80-generate: {error}");
+        let mut source = error.source();
+        while let Some(error) = source {
+            eprintln!("caused by: {error}");
+            source = error.source();
+        }
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mean, median, parse_ids};
+
+    #[test]
+    fn prompt_ids_and_latency_statistics_are_well_defined() {
+        assert_eq!(parse_ids("1, 2  3").unwrap(), [1, 2, 3]);
+        assert!(parse_ids("").is_err());
+        assert!(parse_ids("1,-2").is_err());
+        assert_eq!(mean(&[]), None);
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    }
+}
