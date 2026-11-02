@@ -19,6 +19,12 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Marlin NVFP4 MoE port (Unit OO, CPU implementation, GPU pending)
+
+`t3/marlin-moe-kernel-port` adds raw-CUDA SM80 BF16/NVFP4 Marlin sources ported from vLLM `a5a30471`, a `--set marlin_moe` cubin/manifest build, on-GPU per-projection repack and scale processing, and an opt-in `--moe-backend marlin` runtime path. The default remains Triton. Marlin uses M=8 alignment through M=80, its FP32 locks/reduction scratch, the existing SiLU and top-10/shared-expert reduction. Original weights are released after each projection's repack; the footprint reserves the conservative 1.318 GiB full-layer duplicate bound (actual largest projection duplicate is 0.879 GiB), never a second full model copy. `docs/kernels-moe.md` has the design, memory accounting, expected timing rationale and exact GPU commands.
+
+CPU verification: full Rust suite 165 passed, 13 environment-gated ignored; the Marlin mock test covers repack arguments, workspace pointers and M=1..5 launches. Python build-manifest test passes and the GPU script is syntax-checked. No local `nvcc` exists, so cubins are unbuilt; no device test, capture, generation or performance measurement has run. Claude owns all GPU execution.
+
 ## Verify-step profile and staging cut (Unit LL, merged 2026-11-02)
 
 `layer0-run --perf-step --perf-tokens N` times synthetic steps per kernel family (docs/perf-step.md). Per rank, 1 -> 5 tokens (GPU ms, per-kernel timing adds a little overhead):

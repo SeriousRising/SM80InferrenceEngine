@@ -74,4 +74,105 @@ The expected but unmeasured target is 1.4-1.8x lower MoE projection time at M=1.
 
 A one-launch gate/up+SiLU+down kernel per pair was analyzed but not added. A single CTA per pair gives only 50 CTAs at M=5 and 10 at M=1 on 74 SMs, and Triton has no dynamically indexable 640-element register/shared array that would let that CTA retain the intermediate without either a global-scratch round trip or recomputing gate/up for every down tile. Both alternatives trade away occupancy or bytes to save one launch, while the current M=5 grids already have enough CTAs. The LUT and split schedules keep the useful parallelism and are the stronger implementation candidate.
 
-A Marlin-style weight repack was also deferred. W13 plus scales is 943,718,400 bytes per layer and W2 plus scales is 471,859,200 bytes: 1,415,577,600 bytes (1.318 GiB) per layer, 31.64 GiB across 24 layers. Rank 0 already budgets 42.5 GiB of 64 GiB, leaving about 21.5 GiB, so a full second copy does not fit. Transforming and releasing originals layer by layer would peak at about 1.32 GiB extra and fits, but the word-load GEMV already reads the modelopt bytes contiguously with no transformation cost. Repack is useful only if later PTX/timing evidence shows fragment ordering, rather than decode ALU or dependency latency, is the limiter.
+## Marlin NVFP4 backend (Unit OO)
+
+Status: CUDA C++ sources, build path, runtime backend and mock-driver tests are implemented on `t3/marlin-moe-kernel-port`. There is no local `nvcc` on the implementation host, so the cubins are **unbuilt** and no GPU numerical or timing result exists yet. The default remains `--moe-backend triton`; Marlin is opt-in with `--moe-backend marlin`. `--marlin-kernels DIR` overrides the kernel directory and otherwise defaults to `marlin_moe` beside the main `layer0` directory. Triton `--moe-tuning` is rejected with this backend.
+
+### Port and launch schedule
+
+`kernels/marlin_moe/` ports vLLM `a5a30471ff2bb7f0824f2da10e358af98d304472`, retaining the Apache-2.0 notices and source provenance: `csrc/libtorch_stable/moe/marlin_moe_wna16/marlin_template.h`, its shared Marlin/dequant/MMA headers, `gptq_marlin_repack.cu`, `moe_align_sum_kernels.cu`, and the preprocessing in `marlin_utils_fp4.py`. The extern-C entries use raw pointers and 32-bit integers, not Torch types or libtorch headers. Only SM80, BF16 activations, E2M1 weights, E4M3 group-16 scales and FP32 global scales are instantiated.
+
+The three M=8 small-batch thread configurations are `(thread_k, thread_n, threads) = (128,128,256), (64,128,128), (128,64,128)`. vLLM's block-size heuristic chooses M=8 throughout the executor's M=1..80 range. The runtime reproduces its occupancy heuristic using each cubin's register count, SM count and opt-in shared-memory limit, sets `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)`, and launches `sms * blocks_per_sm` persistent CTAs. Locks use `sms * 4` zero-initialized i32 entries. FP32 cross-CTA reduction uses the larger of the two projections' bounded scratch requirement: at 74 SMs, 1,212,416 floats (4.624 MiB). The additional 1280-wide gate/up buffer is 2,048,000 bytes (1.953 MiB) for the maximum 800 pairs. Sorted IDs, expert IDs and the padded-token count reuse existing executor scratch sized for 4,384 IDs and 548 M=8 blocks.
+
+Per layer, the Marlin path is:
+
+1. `marlin_moe_align8`: histogram, expert-padded offsets and stable pair sort into M=8 blocks, with sentinel `M*10` padding and the actual padded count on device. There is no host synchronization.
+2. Marlin gate/up writes `[M*10,1280]` BF16. The existing `silu_and_mul` writes `[M*10,640]` BF16.
+3. Marlin down applies the FP32 global scale and router weight and writes the same `[M*10,2560]` BF16 pair partials as the Triton backend. The existing shared-expert projections and `moe_reduce_shared_gate` are unchanged, including top-10 summation order and sigmoid-gated shared output.
+
+Rounding therefore differs from the current Triton kernels at the dequantized-weight/scaled-BF16 operand layout, Marlin's FP32 MMA and cross-CTA reduction order, and the separate BF16 gate/up store before SiLU. Gate/up applies its global scale in FP32 before the BF16 store. Down multiplies the router weight by its global scale in FP32, rounds that factor to BF16, and uses it for the BF16 pair-output write. The existing final reduction adds no new rounding rule. Acceptance remains the current MoE tolerance and capture envelopes, not bit equality.
+
+### On-GPU preprocessing and memory bound
+
+The execution package keeps the original ModelOpt layout. At executor load, each W13/W2 projection is transformed independently on device and its original tensors are released after a stream fence. The repack gathers directly from `[expert, output, packed-K]`; it does not allocate a transposed intermediate. Block scales undergo Marlin's 64-entry permutation and `[0,2,1,3]` interleave, BF16-to-FP16 conversion, shared power-of-two scale-factor normalization and S0E5M3 conversion. One device-wide maximum per projection determines the scale factor across all 512 experts. Global scales receive the BF16 exponent-bias factor `2^119` and division by the same factor; W13 selects the gate column `[:,0]`, matching both vLLM and the existing native path.
+
+Repacked weight and scale bytes are the same size as their originals. W13 global scales shrink from `[512,2]` to `[512]`. Releasing W13 before starting W2 bounds the actual duplicate projection storage to W13's 943,718,400 bytes (0.879 GiB). The load-time footprint deliberately reserves the more conservative full-layer W13+W2 bound of 1,415,577,600 bytes (1.318 GiB); a full second copy of all 24 layers is never allocated. The final Marlin weight footprint is the original footprint minus 2 KiB per layer, plus the small persistent workspaces above.
+
+### Build and device test
+
+From the repository root on VM131, in an approved execution window:
+
+```sh
+# No GPU or network is needed for the cubin build. CUDA 13.0 nvcc is in the image.
+docker run --rm --network none --env NVCC=/usr/local/cuda/bin/nvcc --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/build_kernels.py --set marlin_moe --out build/kernels/marlin_moe
+
+# Byte-exact preprocessing vs vLLM and full-shape outputs vs the Triton reference, M=1..5.
+docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/test_marlin_moe.py --kernels build/kernels/marlin_moe --device 0
+```
+
+The device script checks repacked weights/scales and global scales byte-for-byte against vLLM on two experts, then checks Marlin's activation and router-weighted down output against `kernels/layer0/moe.py` on all 512 experts at M=1,2,3,4,5 within `atol=rtol=0.02`. A successful CPU build test or mock launch is not a substitute for this gate.
+
+### Both-rank performance commands
+
+From `runtime/` on VM131 after building all three kernel sets and the release binaries:
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+COMMON="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe"
+for t in 1 5; do
+  cargo run --release --bin layer0-run -- --package ../.local/packages/layers0-23.ref.qep $COMMON \
+    --layers 0-23 --perf-step --perf-tokens $t --bench 50 \
+    --timing-json ../.local/timing/marlin-perf-rank0-t$t.json || exit
+  cargo run --release --bin layer0-run -- --package ../.local/packages/layers24-47.ref.qep $COMMON \
+    --layers 24-47 --final-head --device 1 --perf-step --perf-tokens $t --bench 50 \
+    --timing-json ../.local/timing/marlin-perf-rank1-t$t.json || exit
+done
+```
+
+Compare `benchmark.families.moe` with the LUT16 numbers in `STATUS.md` and keep the same zero-input caveat from `docs/perf-step.md`: cross-check a real capture step before accepting a tuning conclusion. vLLM's measured 48-layer M=5 Marlin time (~8.6 ms over both ranks) is 0.179 ms/layer. Adding native alignment/SiLU and the unchanged ~0.06 ms shared-expert/reduction work gives an expected **total** of roughly 0.24-0.28 ms/layer at M=5, versus the current ~0.40 ms. That is an estimate of ~5.8-6.7 ms per 24-layer rank, not a measured result. At M=1, expect roughly 0.12-0.16 ms/layer total, so the gain may be small because fixed launches and the shared expert dominate.
+
+### Layers 0-3 capture gates
+
+The expected result is isolated 8/8 and chained 7/8: `decode_000005` retains the known layer-1 chained-drift failure. Do not waive a new isolated failure or any different chained failure. From `runtime/`:
+
+```sh
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
+    --package ../.local/packages/layers0-3.ref.qep $COMMON \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 10 --kernel-timing --timing-json "../.local/timing/marlin-gate-$step.json"
+done
+```
+
+Inspect every `capture-range` verdict rather than relying on the loop's final exit status. Marlin's different accumulation order is expected to change some BF16 values within the established envelope; it must not loosen the router, BF16-ulp or chained-drift rules.
+
+### Greedy and MTP4 long-prompt generation
+
+Use the same 0-23 and 24-47 reference packages. These commands run the long A/B with margins so `tools/compare_generation.py` can prove or reject the known near-tie case. Remove `--record-margins` for a separate timing run because the diagnostic downloads perturb timing.
+
+```sh
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep $COMMON \
+  --cuda-graph --max-context 4096 --device0 0 --device1 1 \
+  --tokenizer-command ../tools/tokenize_image.sh"
+$GEN --max-tokens 256 --record-margins \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/marlin-greedy-long.json
+$GEN --max-tokens 256 --record-margins --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/marlin-mtp4-long.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/marlin-greedy-long.json ../.local/generation/marlin-mtp4-long.json \
+  --output ../.local/generation/marlin-long-comparison.json
+# When the matching vLLM response with token IDs is available, also run:
+python3 ../tools/compare_generation.py \
+  ../.local/generation/marlin-greedy-long.json ../.local/generation/vllm-greedy-response.json \
+  --output ../.local/generation/marlin-vllm-comparison.json
+```
+
+Accept exact ids or the comparator's `PASS_NEAR_TIE` only when both recorded margins and the swapped pair satisfy its rule. Also record greedy tok/s, MTP acceptance and steady-state round time alongside the per-rank perf JSONs. No speedup or output-equivalence claim is made before these gates run.

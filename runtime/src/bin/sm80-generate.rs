@@ -86,6 +86,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+                 --moe-backend triton|marlin --marlin-kernels DIR  routed experts (default triton)\n\
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
                  --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
                  --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\

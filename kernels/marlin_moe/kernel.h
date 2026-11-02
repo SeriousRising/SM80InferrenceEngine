@@ -2,6 +2,8 @@
 // Raw-pointer ABI for the vLLM Marlin MoE compute body; no Torch types.
 #pragma once
 
+#include <cstdint>
+
 #define MARLIN_KERNEL_PARAMS                                                 \
   const int4 *__restrict__ A, const int4 *__restrict__ B,                    \
       int4 *__restrict__ C, int4 *__restrict__ C_tmp,                        \

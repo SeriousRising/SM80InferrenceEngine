@@ -99,18 +99,23 @@ impl<'ctx> MarlinBackend<'ctx> {
             ));
         }
         let mut functions = HashMap::new();
+        let mut images = HashMap::new();
         let mut modules = HashMap::new();
         for spec in specs.values() {
-            if !modules.contains_key(&spec.cubin) {
+            if !images.contains_key(&spec.cubin) {
                 let path: PathBuf = directory.join(&spec.cubin);
                 let image = std::fs::read(&path).map_err(|source| ExecutorError::Io {
                     path: path.clone(),
                     source,
                 })?;
-                if sha256(&image).as_bytes() != &spec.sha256 {
-                    return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
-                }
-                modules.insert(spec.cubin.clone(), ctx.load_module(&image)?);
+                images.insert(spec.cubin.clone(), image);
+            }
+            let image = &images[&spec.cubin];
+            if sha256(image).as_bytes() != &spec.sha256 {
+                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+            }
+            if !modules.contains_key(&spec.cubin) {
+                modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
             if GEMM_NAMES.contains(&spec.name.as_str()) {
@@ -161,15 +166,14 @@ impl<'ctx> MarlinBackend<'ctx> {
             let thread_k = config.spec.constexprs["THREAD_K"];
             let thread_n = config.spec.constexprs["THREAD_N"];
             let threads = config.spec.constexprs["THREADS"];
-            if prob_k % thread_k != 0 || prob_n % thread_n != 0 {
+            if !prob_k.is_multiple_of(thread_k) || !prob_n.is_multiple_of(thread_n) {
                 continue;
             }
             let cache = config.spec.shared_memory_bytes;
             let reg_size = config.registers.max(1) as u32 * threads * 4;
             let mut allow = (255 * 1024 / reg_size)
                 .min(self.max_shared as u32 / (cache + 1536))
-                .min(4)
-                .max(1);
+                .clamp(1, 4);
             let work = prob_n / thread_n * prob_m * top_k * 4;
             if work < self.sms as u32 * allow {
                 allow = (work / self.sms as u32).max(1);
@@ -396,8 +400,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
         || spec.constexprs["GROUP_BLOCKS"] != 1
         || spec.num_warps * 32 != threads
         || thread_k < 64
-        || thread_n < 64
-        || thread_n > 256
+        || !(64..=256).contains(&thread_n)
         || threads < 128
     {
         return Err(ExecutorError::Manifest(format!(

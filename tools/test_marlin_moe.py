@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""SM80 Marlin MoE preprocessing and M=1..5 checks; run in the serving image."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+E, TOPK, K, N = 512, 10, 2560, 640
+MAX_PAIRS = 800
+MAX_PADDED = MAX_PAIRS + E * 7
+MAX_BLOCKS = MAX_PADDED // 8
+
+
+class Driver:
+    def __init__(self):
+        self.lib = ctypes.CDLL("libcuda.so.1")
+        self.lib.cuInit(0)
+        self.lib.cuModuleGetFunction.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p
+        ]
+        self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint]
+        self.lib.cuFuncGetAttribute.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p
+        ]
+        self.lib.cuDeviceGetAttribute.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int
+        ]
+        self.lib.cuLaunchKernel.argtypes = [
+            ctypes.c_void_p,
+            *([ctypes.c_uint] * 6),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+
+    @staticmethod
+    def check(result):
+        if result:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+    def modules(self, directory):
+        modules = {}
+        functions = {}
+        manifest = json.loads((directory / "manifest.json").read_text())
+        for spec in manifest["kernels"]:
+            if spec["cubin"] not in modules:
+                image = (directory / spec["cubin"]).read_bytes()
+                assert hashlib.sha256(image).hexdigest() == spec["sha256"]
+                module = ctypes.c_void_p()
+                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), image))
+                modules[spec["cubin"]] = module
+            function = ctypes.c_void_p()
+            self.check(self.lib.cuModuleGetFunction(
+                ctypes.byref(function), modules[spec["cubin"]], spec["entry_symbol"].encode()
+            ))
+            functions[spec["name"]] = (spec, function)
+        return manifest["kernels"], functions
+
+    def attribute(self, device, attribute):
+        value = ctypes.c_int()
+        self.check(self.lib.cuDeviceGetAttribute(ctypes.byref(value), attribute, device))
+        return value.value
+
+    def registers(self, function):
+        value = ctypes.c_int()
+        self.check(self.lib.cuFuncGetAttribute(ctypes.byref(value), 4, function))
+        return value.value
+
+    def launch(self, entry, grid, block, shared, arguments, stream):
+        spec, function = entry
+        assert len(arguments) == len(spec["arguments"])
+        values = []
+        for value, argument in zip(arguments, spec["arguments"], strict=True):
+            if argument["type"].startswith("*"):
+                values.append(ctypes.c_uint64(int(value)))
+            else:
+                assert argument["type"] == "i32"
+                values.append(ctypes.c_int32(int(value)))
+        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(value) for value in values])
+        self.check(self.lib.cuLaunchKernel(
+            function, *grid, *block, shared, stream, pointers, None
+        ))
+
+
+def launch(driver, functions, name, grid, block, shared, arguments, stream):
+    driver.launch(functions[name], grid, (block, 1, 1), shared, arguments, stream)
+
+
+def repack(driver, functions, weight, scales, global_scale, size_n, size_k, sms, stream):
+    experts = weight.shape[0]
+    weight_out = torch.empty_like(weight)
+    scales_out = torch.empty_like(scales)
+    global_out = torch.empty(experts, dtype=torch.float32, device=weight.device)
+    max_scaled = torch.zeros(1, dtype=torch.int32, device=weight.device)
+    words = size_n * size_k // 8
+    launch(driver, functions, "marlin_repack_nvfp4", (sms, experts, 1), 256, 4096,
+           [weight, weight_out, size_k, size_n, words, words], stream)
+    launch(driver, functions, "marlin_zero_i32", (1, 1, 1), 256, 0,
+           [max_scaled, 1], stream)
+    launch(driver, functions, "marlin_nvfp4_scale_reduce",
+           ((scales.numel() + 255) // 256, 1, 1), 256, 0,
+           [scales, max_scaled, scales.numel()], stream)
+    launch(driver, functions, "marlin_nvfp4_process_scales",
+           ((size_n * size_k // 16 + 255) // 256, experts, 1), 256, 0,
+           [scales, scales_out, max_scaled, size_k // 16, size_n], stream)
+    launch(driver, functions, "marlin_nvfp4_process_global_scales", (2, 1, 1), 256, 0,
+           [global_scale, global_out, max_scaled, experts, global_scale.shape[1]], stream)
+    return weight_out, scales_out, global_out, max_scaled
+
+
+def check_preprocessing(driver, functions, sms, stream, device):
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+        prepare_nvfp4_moe_layer_for_marlin,
+    )
+
+    experts = 2
+    torch.manual_seed(20261102)
+    w13 = torch.randint(256, (experts, 2 * N, K // 2), dtype=torch.uint8, device=device)
+    w2 = torch.randint(256, (experts, K, N // 2), dtype=torch.uint8, device=device)
+    s13 = torch.randint(0x30, 0x38, (experts, 2 * N, K // 16), dtype=torch.uint8, device=device)
+    s2 = torch.randint(0x30, 0x38, (experts, K, N // 16), dtype=torch.uint8, device=device)
+    g13 = torch.rand(experts, 2, dtype=torch.float32, device=device) * 0.2 + 0.1
+    g2 = torch.rand(experts, dtype=torch.float32, device=device) * 0.2 + 0.1
+    ours13 = repack(driver, functions, w13, s13.view(torch.uint8), g13, 2 * N, K, sms, stream)
+    ours2 = repack(driver, functions, w2, s2.view(torch.uint8), g2.view(-1, 1), K, N, sms, stream)
+    layer = SimpleNamespace(
+        num_experts=experts, hidden_size=K, intermediate_size_per_partition=N,
+        params_dtype=torch.bfloat16,
+    )
+    expected = prepare_nvfp4_moe_layer_for_marlin(
+        layer, w13, s13.view(torch.float8_e4m3fn), g13[:, 0].contiguous(),
+        w2, s2.view(torch.float8_e4m3fn), g2, True,
+    )
+    torch.cuda.synchronize()
+    for index, (actual, reference) in enumerate(zip((*ours13[:3], *ours2[:3], expected), strict=True)):
+        if index % 3 == 0:
+            actual = actual.view(torch.int32)
+        elif index % 3 == 1:
+            actual = actual.view(torch.uint8)
+            reference = reference.view(torch.uint8)
+        assert torch.equal(actual, reference), f"preprocessing tensor {index} differs"
+    print("PASS preprocessing: byte-exact weights/scales and exact global scales", flush=True)
+
+
+def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared):
+    best = None
+    best_count = 0
+    for name, thread_k, thread_n in (
+        ("marlin_nvfp4_m8_k128_n128_t256", 128, 128),
+        ("marlin_nvfp4_m8_k64_n128_t128", 64, 128),
+        ("marlin_nvfp4_m8_k128_n64_t128", 128, 64),
+    ):
+        spec, function = functions[name]
+        if prob_k % thread_k or prob_n % thread_n:
+            continue
+        threads = spec["constexprs"]["THREADS"]
+        registers = driver.registers(function)
+        cache = spec["shared_memory_bytes"]
+        reg_size = max(registers, 1) * threads * 4
+        allow = max(1, min(255 * 1024 // reg_size, max_shared // (cache + 1536), 4))
+        work = prob_n // thread_n * prob_m * top_k * 4
+        if work < sms * allow:
+            allow = max(work // sms, 1)
+        if allow > best_count:
+            shared = max_shared // allow - 1024 if allow > 1 else max_shared
+            if cache <= shared:
+                best_count = allow
+                best = (name, shared)
+    assert best is not None
+    driver.check(driver.lib.cuFuncSetAttribute(functions[best[0]][1], 8, max_shared))
+    return best[0], sms * best_count, best[1]
+
+
+def check_moe(driver, functions, sms, max_shared, stream, device):
+    from kernels.layer0 import moe
+
+    torch.manual_seed(20261103)
+    w13 = torch.randint(256, (E, 2 * N, K // 2), dtype=torch.uint8, device=device)
+    w2 = torch.randint(256, (E, K, N // 2), dtype=torch.uint8, device=device)
+    s13 = torch.randint(0x30, 0x38, (E, 2 * N, K // 16), dtype=torch.uint8, device=device)
+    s2 = torch.randint(0x30, 0x38, (E, K, N // 16), dtype=torch.uint8, device=device)
+    g13 = torch.rand(E, 2, dtype=torch.float32, device=device) * 0.2 + 0.1
+    g2 = torch.rand(E, dtype=torch.float32, device=device) * 0.2 + 0.1
+    marlin13 = repack(driver, functions, w13, s13, g13, 2 * N, K, sms, stream)
+    marlin2 = repack(driver, functions, w2, s2, g2.view(-1, 1), K, N, sms, stream)
+    sorted_ids = torch.empty(MAX_PADDED, dtype=torch.int32, device=device)
+    expert_ids = torch.empty(MAX_BLOCKS, dtype=torch.int32, device=device)
+    padded = torch.zeros(1, dtype=torch.int32, device=device)
+    locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
+    c_tmp = torch.empty(min(2 * N * MAX_PADDED, sms * 4 * 8 * 256 * 2),
+                        dtype=torch.float32, device=device)
+    dummy_sorted = torch.zeros(1, dtype=torch.int32, device=device)
+    dummy_blocks = torch.zeros(1, dtype=torch.int32, device=device)
+    dummy_count = torch.zeros(1, dtype=torch.int32, device=device)
+
+    for tokens in range(1, 6):
+        pairs = tokens * TOPK
+        x = (torch.rand(tokens, K, dtype=torch.float32, device=device) * 0.5 - 0.25).to(torch.bfloat16)
+        ids = ((torch.arange(pairs, dtype=torch.int64, device=device) * 37
+                + torch.arange(pairs, dtype=torch.int64, device=device) // 10 * 11) % E).to(torch.int32)
+        weights = torch.rand(pairs, dtype=torch.float32, device=device) * 0.9 + 0.05
+        reference_act = torch.empty(pairs, N, dtype=torch.bfloat16, device=device)
+        reference_out = torch.empty(pairs, K, dtype=torch.bfloat16, device=device)
+        moe.nvfp4_gate_up_kernel[(pairs * (N // 32),)](
+            x, w13, s13, g13, ids, reference_act, dummy_sorted, dummy_blocks, dummy_count,
+            tokens, K=K, N=N, TOPK=TOPK, GSTRIDE=2, BLOCK_N=32, BLOCK_K=128,
+            num_warps=4, num_stages=3,
+        )
+        moe.nvfp4_down_kernel[(pairs * (K // 32),)](
+            reference_act, w2, s2, g2, weights, ids, reference_out,
+            dummy_sorted, dummy_blocks, dummy_count, tokens,
+            K=K, N=N, TOPK=TOPK, BLOCK_N=32, BLOCK_K=128,
+            num_warps=4, num_stages=3,
+        )
+
+        launch(driver, functions, "marlin_moe_align8", (1, 1, 1), 256, 0,
+               [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream)
+        gate_up = torch.empty(pairs, 2 * N, dtype=torch.bfloat16, device=device)
+        act = torch.empty(pairs, N, dtype=torch.bfloat16, device=device)
+        out = torch.empty(pairs, K, dtype=torch.bfloat16, device=device)
+        name, grid, shared = choose(driver, functions, tokens, 2 * N, K, TOPK, sms, max_shared)
+        launch(driver, functions, name, (grid, 1, 1),
+               functions[name][0]["num_warps"] * 32, shared,
+               [x, marlin13[0], gate_up, c_tmp, marlin13[0], marlin13[2], marlin13[1],
+                marlin13[2], marlin13[0], sorted_ids, expert_ids, padded, weights,
+                TOPK, 0, tokens, 2 * N, K, locks, 0, 0, 1], stream)
+        moe.silu_and_mul_kernel[(pairs,)](gate_up, act, N=N, BLOCK_N=1024,
+                                          num_warps=4, num_stages=2)
+        name, grid, shared = choose(driver, functions, pairs, K, N, 1, sms, max_shared)
+        launch(driver, functions, name, (grid, 1, 1),
+               functions[name][0]["num_warps"] * 32, shared,
+               [act, marlin2[0], out, c_tmp, marlin2[0], marlin2[2], marlin2[1],
+                marlin2[2], marlin2[0], sorted_ids, expert_ids, padded, weights,
+                1, 1, pairs, K, N, locks, 0, 0, 1], stream)
+        torch.cuda.synchronize()
+        for label, actual, expected in (("act", act, reference_act), ("down", out, reference_out)):
+            difference = (actual.float() - expected.float()).abs()
+            tolerance = 0.02 + 0.02 * expected.float().abs()
+            assert bool((difference <= tolerance).all()), (
+                f"M={tokens} {label}: max={difference.max().item():.6g}, "
+                f"p99={difference.flatten().kthvalue(max(1, int(difference.numel() * 0.99))).values.item():.6g}"
+            )
+            print(f"PASS M={tokens} {label}: max_abs={difference.max().item():.6g}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_moe")
+    parser.add_argument("--device", type=int, default=0)
+    args = parser.parse_args()
+    torch.cuda.set_device(args.device)
+    torch.cuda.init()
+    assert torch.cuda.get_device_capability(args.device) == (8, 0)
+    driver = Driver()
+    _, functions = driver.modules(args.kernels)
+    sms = driver.attribute(args.device, 16)
+    max_shared = driver.attribute(args.device, 97)
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    check_preprocessing(driver, functions, sms, stream, args.device)
+    check_moe(driver, functions, sms, max_shared, stream, args.device)
+    print("PASS Marlin MoE M=1..5 against the existing Triton reference", flush=True)
+
+
+if __name__ == "__main__":
+    main()

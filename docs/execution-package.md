@@ -230,7 +230,7 @@ Names below are prefixed with `layers.0.`. Every BF16 tensor uses `row-major` un
 | `mlp.experts.w2_weight_scale` | fp8e4m3 `[512,2560,40]` | `modelopt-nvfp4-block-scale-v1` |
 | `mlp.experts.w2_weight_scale_2` | f32 `[512]` | `modelopt-nvfp4-global-scale-v1` |
 
-W13 stacks each expert's gate then up projection, exactly as in vLLM's FusedMoE loader. The packed and scale shapes are checkpoint-native: 1,280 packed bytes represent 2,560 E2M1 inputs, 160 scales cover those inputs in groups of 16, and 320 packed bytes represent W2's 640 inputs with 40 scales. Python only fuses and stacks contiguous source bytes; neither Python nor Rust runs Marlin repacking. `A_log` is converted from checkpoint BF16 to f32 by shifting its bits into the upper half of each f32, and QKVZ has 16,384 rows because TP1 concatenates 10,240 QKV rows with 6,144 Z rows.
+W13 stacks each expert's gate then up projection, exactly as in vLLM's FusedMoE loader. The packed and scale shapes are checkpoint-native: 1,280 packed bytes represent 2,560 E2M1 inputs, 160 scales cover those inputs in groups of 16, and 320 packed bytes represent W2's 640 inputs with 40 scales. Python only fuses and stacks contiguous source bytes. The package always preserves that original layout; when `--moe-backend marlin` is selected, Rust repacks on GPU at load, one projection at a time, and releases each original after a stream fence (Unit OO, `docs/kernels-moe.md`). The default Triton backend performs no repacking. `A_log` is converted from checkpoint BF16 to f32 by shifting its bits into the upper half of each f32, and QKVZ has 16,384 rows because TP1 concatenates 10,240 QKV rows with 6,144 Z rows.
 
 ### Executor-owned state
 
