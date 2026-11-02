@@ -1681,6 +1681,11 @@ impl CaptureComparison {
         }
     }
 
+    /// Replace the gating envelope (replay prefix gating selects it after measuring).
+    pub(super) fn set_envelope(&mut self, envelope: BTreeMap<String, Envelope>) {
+        self.envelope = Some(envelope);
+    }
+
     fn envelope(&self, name: &str) -> Option<Envelope> {
         match &self.envelope {
             Some(table) => table.get(name).copied(),

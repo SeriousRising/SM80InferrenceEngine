@@ -317,5 +317,16 @@ class CompareHeadMappingTest(unittest.TestCase):
         self.assertEqual(report.pool("logits").summary()["n"], 8)
 
 
+class ArgmaxTieExcusedTest(unittest.TestCase):
+    def test_only_captured_tied_ids_are_excused(self):
+        ids = np.array([10, 20, 30])
+        values = np.array([8.0, 8.0, 1.0], np.float32)  # 10 and 20 exactly tied at the top
+        self.assertTrue(compare_range.argmax_tie_excused(20, ids, values))
+        self.assertFalse(compare_range.argmax_tie_excused(30, ids, values))  # tied set, far below
+        self.assertFalse(compare_range.argmax_tie_excused(99, ids, values))  # not a captured id
+        self.assertFalse(compare_range.argmax_tie_excused(20, ids, None))  # no captured evidence
+        self.assertFalse(compare_range.argmax_tie_excused(20, None, values))
+
+
 if __name__ == "__main__":
     unittest.main()
