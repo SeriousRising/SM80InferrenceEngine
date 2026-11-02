@@ -749,6 +749,48 @@ def build_ple(checkpoint, layer):
     return tensors, host
 
 
+def build_head(checkpoint):
+    """Final HC mixer + untied lm_head (docs/rank1.md; vLLM model.py:462-475,712-717)."""
+    text = checkpoint.config["text_config"]
+    hidden = text["hidden_size"]
+    width = text["hc_count"] * hidden
+    lowrank = text["hc_lowrank"]
+    prefix = "model.language_model.hyper_connection_mixer"
+    tensors = [
+        direct_tensor(
+            "hyper_connection_mixer.hc_norm.weight",
+            expect(checkpoint.tensor(f"{prefix}.hc_norm.weight"), "bf16", (width,)),
+        ),
+        direct_tensor(
+            "hyper_connection_mixer.input_mix_weight_down.weight",
+            expect(checkpoint.tensor(f"{prefix}.input_mix_weight_down.weight"), "bf16", (lowrank, width)),
+        ),
+        direct_tensor(
+            "hyper_connection_mixer.input_mix_weight_up.weight",
+            expect(checkpoint.tensor(f"{prefix}.input_mix_weight_up.weight"), "bf16", (width, lowrank)),
+        ),
+        direct_tensor(
+            "lm_head.weight",
+            expect(checkpoint.tensor("lm_head.weight"), "bf16", (text["vocab_size"], hidden)),
+        ),
+    ]
+    return tensors
+
+
+def build_mtp(checkpoint):
+    """Every `mtp.*` checkpoint tensor verbatim (BF16, unexecuted; docs/rank1.md)."""
+    names = sorted(name for name in checkpoint.weight_map if name.startswith("mtp."))
+    if not names:
+        raise ExportError("checkpoint has no mtp.* tensors")
+    tensors = []
+    for name in names:
+        source = checkpoint.tensor(name)
+        if source.dtype != "bf16":
+            raise ExportError(f"{name}: MTP export expects BF16, got {source.dtype}")
+        tensors.append(direct_tensor(name, source))
+    return tensors
+
+
 def hash_host_tensors(host):
     by_file = {}
     for tensor in host:
@@ -868,9 +910,14 @@ def build_manifest(checkpoint, tensors, host, device, layers, project_root):
     raise ExportError("manifest offsets did not converge")
 
 
-def export_package(layers, checkpoint_dir, output_file, embedding=False, reference_weights=False):
+def export_package(
+    layers, checkpoint_dir, output_file, embedding=False, reference_weights=False,
+    head=False, mtp=False,
+):
     """Export `layers`: one layer index or an inclusive (first, last) pair; GDN and QSA layers mix.
     `embedding` adds the token embedding as a host tensor (ranges that start at layer 0).
+    `head` adds the final HC mixer + lm_head and `mtp` the unexecuted mtp.* section
+    (ranges that end at the last model layer; docs/rank1.md).
     `reference_weights` leaves unchanged direct device weights in the checkpoint."""
     first, last = (layers, layers) if isinstance(layers, int) else layers
     layers = list(range(first, last + 1))
@@ -900,6 +947,16 @@ def export_package(layers, checkpoint_dir, output_file, embedding=False, referen
                 ple_tensors, ple_host = build_ple(checkpoint, layer)
                 tensors.extend(ple_tensors)
                 host.extend(ple_host)
+        if head:
+            num_layers = text.get("num_hidden_layers") or len(text.get("layer_types") or [])
+            if not num_layers or last != num_layers - 1:
+                raise ExportError(
+                    "--head requires the range to end at the last model layer "
+                    f"({num_layers - 1 if num_layers else 'unknown'}), got {last}"
+                )
+            tensors.extend(build_head(checkpoint))
+        if mtp:
+            tensors.extend(build_mtp(checkpoint))
         if embedding:
             # vLLM embeds on PP rank 0 and repeats the row per HC stream (model.py:539-540).
             source = expect(
@@ -967,6 +1024,8 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--embedding", action="store_true", help="add embed_tokens as a host tensor (first layer 0)")
     parser.add_argument("--reference-weights", action="store_true", help="reference unchanged direct weights in the checkpoint")
+    parser.add_argument("--head", action="store_true", help="append final HC mixer + lm_head (rank 1)")
+    parser.add_argument("--mtp", action="store_true", help="append mtp.* tensors verbatim (unexecuted)")
     args = parser.parse_args()
     if (args.layer is None) == (args.layers is None):
         parser.error("use exactly one of --layer or --layers")
@@ -978,7 +1037,7 @@ def main():
     try:
         result = export_package(
             layers, args.checkpoint, args.output, embedding=args.embedding,
-            reference_weights=args.reference_weights,
+            reference_weights=args.reference_weights, head=args.head, mtp=args.mtp,
         )
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")

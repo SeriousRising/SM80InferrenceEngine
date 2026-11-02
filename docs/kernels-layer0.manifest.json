@@ -54,6 +54,43 @@
     {
       "arguments": [
         {
+          "name": "logits_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "out_ptr",
+          "type": "*i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_V": 8192,
+        "V": 248320
+      },
+      "cubin": "lm_argmax.cubin",
+      "entry_symbol": "lm_argmax_kernel",
+      "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "lm_argmax",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "lm_argmax.ptx",
+      "sha256": "60e155a8614e10faee3cb9721a458e5ec8d1d6eb9261cc15837fa9333ed369a0",
+      "shared_memory_bytes": 16
+    },
+    {
+      "arguments": [
+        {
           "name": "x_ptr",
           "type": "*bf16"
         },

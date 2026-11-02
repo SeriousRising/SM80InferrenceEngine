@@ -27,11 +27,16 @@ python3 - "$OUT" <<'PY'
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
-steps = sorted(root.glob("*.npz"))
-prefills = [path for path in steps if path.name.startswith("prefill_")]
-decodes = [path for path in steps if path.name.startswith("decode_")]
-assert len(prefills) >= 1, f"expected at least 1 prefill chunk, found {len(prefills)}"
-assert len(decodes) == 8, f"expected exactly 8 decode captures, found {len(decodes)}"
-assert all(path.with_suffix(".json").is_file() for path in steps), "every .npz needs its .json sidecar"
-print(f"Captured {len(steps)} steps ({len(prefills)} prefill chunk(s), {len(decodes)} decode) under {root}")
+# PP ranks write separate directories (rank 0 top-level, rank 1 under rank24/);
+# a rank-1-only capture leaves the top level empty, so assert per present directory.
+directories = [d for d in [root, *sorted(root.glob("rank*"))] if any(d.glob("*.npz"))]
+assert directories, f"no .npz captures under {root} or its rank*/ subdirectories"
+for directory in directories:
+    steps = sorted(directory.glob("*.npz"))
+    prefills = [path for path in steps if path.name.startswith("prefill_")]
+    decodes = [path for path in steps if path.name.startswith("decode_")]
+    assert len(prefills) >= 1, f"{directory}: expected at least 1 prefill chunk, found {len(prefills)}"
+    assert len(decodes) == 8, f"{directory}: expected exactly 8 decode captures, found {len(decodes)}"
+    assert all(path.with_suffix(".json").is_file() for path in steps), "every .npz needs its .json sidecar"
+    print(f"Captured {len(steps)} steps ({len(prefills)} prefill chunk(s), {len(decodes)} decode) under {directory}")
 PY

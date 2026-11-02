@@ -1671,3 +1671,226 @@ fn softplus(value: f32) -> f32 {
         value.exp().ln_1p()
     }
 }
+
+/// CPU reference for the rank-1 tail (docs/rank1.md): the final HC mixer
+/// (`use_combine=False`, no new injection) plus the untied BF16 lm_head.
+/// Mirrors vLLM model.py:611-624 and hyperconnection.py:153-188.
+pub struct FinalHeadReference {
+    pub hidden_size: usize,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub vocab_size: usize,
+    norm: Vec<f32>,
+    down: Vec<f32>,
+    up: Vec<f32>,
+    lm_head: Vec<f32>,
+}
+
+/// One token's head outputs: materialized streams, sampled stream, logits, greedy id.
+pub struct HeadOutput {
+    pub multi: Vec<f32>,
+    pub sample: Vec<f32>,
+    /// BF16-rounded logits, as vLLM's BF16 lm_head emits them.
+    pub logits: Vec<f32>,
+    pub argmax: usize,
+    /// Top-1/top-2 gap within 1 BF16 ulp: another correct implementation may pick either.
+    pub near_tie: bool,
+}
+
+impl FinalHeadReference {
+    pub fn from_package(package: &ValidatedPackage<'_>) -> Result<Self, ReferenceError> {
+        Self::from_package_with_host(package, None)
+    }
+
+    pub fn from_package_with_host(
+        package: &ValidatedPackage<'_>,
+        host: Option<&HostTensors>,
+    ) -> Result<Self, ReferenceError> {
+        let shape = |name: &str| -> Result<Vec<usize>, ReferenceError> {
+            let (_, shape, _) = package
+                .tensor_metadata_with_host(name, host)
+                .ok_or_else(|| ReferenceError(format!("missing tensor {name}")))?;
+            Ok(dimensions(shape))
+        };
+        let norm_shape = shape("hyper_connection_mixer.hc_norm.weight")?;
+        let down_shape = shape("hyper_connection_mixer.input_mix_weight_down.weight")?;
+        let lm_shape = shape("lm_head.weight")?;
+        if norm_shape.len() != 1 || down_shape.len() != 2 || down_shape[1] != norm_shape[0] {
+            return Err(ReferenceError("invalid final mixer shapes".to_owned()));
+        }
+        if lm_shape.len() != 2 {
+            return Err(ReferenceError(
+                "lm_head.weight must be [vocab, hidden]".to_owned(),
+            ));
+        }
+        let (vocab_size, hidden_size) = (lm_shape[0], lm_shape[1]);
+        if hidden_size == 0 || !norm_shape[0].is_multiple_of(hidden_size) {
+            return Err(ReferenceError(
+                "hc_norm width is not a multiple of hidden".to_owned(),
+            ));
+        }
+        let flat = norm_shape[0];
+        Ok(Self {
+            hidden_size,
+            hc_count: flat / hidden_size,
+            hc_lowrank: down_shape[0],
+            vocab_size,
+            norm: dense(
+                package,
+                host,
+                "",
+                "hyper_connection_mixer.hc_norm.weight",
+                DType::Bf16,
+                Layout::RowMajor,
+                &[flat],
+            )?,
+            down: dense(
+                package,
+                host,
+                "",
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                DType::Bf16,
+                Layout::RowMajor,
+                &down_shape,
+            )?,
+            up: dense(
+                package,
+                host,
+                "",
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                DType::Bf16,
+                Layout::RowMajor,
+                &[flat, down_shape[0]],
+            )?,
+            lm_head: dense(
+                package,
+                host,
+                "",
+                "lm_head.weight",
+                DType::Bf16,
+                Layout::RowMajor,
+                &lm_shape,
+            )?,
+        })
+    }
+
+    /// Synthetic head for tests; shapes follow from the weight lengths.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        hidden_size: usize,
+        hc_count: usize,
+        hc_lowrank: usize,
+        vocab_size: usize,
+        norm: Vec<f32>,
+        down: Vec<f32>,
+        up: Vec<f32>,
+        lm_head: Vec<f32>,
+    ) -> Self {
+        Self {
+            hidden_size,
+            hc_count,
+            hc_lowrank,
+            vocab_size,
+            norm,
+            down,
+            up,
+            lm_head,
+        }
+    }
+
+    pub fn forward(
+        &self,
+        streams: &[f32],
+        pending_block: Option<&[f32]>,
+        pending_injection: Option<&[f32]>,
+    ) -> Result<HeadOutput, ReferenceError> {
+        let flat = self.hc_count * self.hidden_size;
+        if streams.len() != flat {
+            return Err(ReferenceError(
+                "streams must have HC*hidden values".to_owned(),
+            ));
+        }
+        if pending_block.is_some() != pending_injection.is_some() {
+            return Err(ReferenceError(
+                "pending block and injection go together".to_owned(),
+            ));
+        }
+        if let (Some(block), Some(injection)) = (pending_block, pending_injection)
+            && (block.len() != self.hidden_size || injection.len() != self.hc_count)
+        {
+            return Err(ReferenceError(
+                "pending block/injection shape mismatch".to_owned(),
+            ));
+        }
+        // vLLM's hc_combine_norm stores the combined streams in BF16 before the norm.
+        let multi: Vec<f32> = combine(streams, pending_block, pending_injection, self.hc_count)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
+        let mut normed = vec![0.0; flat];
+        for stream in 0..self.hc_count {
+            let offset = stream * self.hidden_size;
+            rms_norm(
+                &multi[offset..offset + self.hidden_size],
+                &self.norm[offset..offset + self.hidden_size],
+                RMS_NORM_EPS,
+                true,
+                &mut normed[offset..offset + self.hidden_size],
+            );
+        }
+        // vLLM stores every final-mixer intermediate in BF16 (docs/rank1.md):
+        // normed xn, down output, hc_silu output and the up gate.
+        for value in &mut normed {
+            *value = round_bf16(*value);
+        }
+        let lowrank: Vec<f32> = linear(&normed, &self.down, self.hc_lowrank, flat)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
+        let activated: Vec<f32> = lowrank
+            .iter()
+            .map(|&value| round_bf16(silu(value / self.hc_count as f32)))
+            .collect();
+        let gate: Vec<f32> = linear(&activated, &self.up, flat, self.hc_lowrank)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
+        let mut sample = vec![0.0; self.hidden_size];
+        for (hidden, output) in sample.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for stream in 0..self.hc_count {
+                let index = stream * self.hidden_size + hidden;
+                sum += sigmoid(gate[index]) * normed[index];
+            }
+            *output = sum / self.hc_count as f32;
+        }
+        for value in &mut sample {
+            *value = round_bf16(*value);
+        }
+        let logits: Vec<f32> = linear(&sample, &self.lm_head, self.vocab_size, self.hidden_size)
+            .iter()
+            .map(|&value| round_bf16(value))
+            .collect();
+        // First maximal index wins, matching greedy sampling tie behavior.
+        let mut argmax = 0;
+        let mut runner_up = f32::NEG_INFINITY;
+        for (index, &value) in logits.iter().enumerate() {
+            if value > logits[argmax] {
+                runner_up = runner_up.max(logits[argmax]);
+                argmax = index;
+            } else if index != argmax {
+                runner_up = runner_up.max(value);
+            }
+        }
+        let near_tie = self.vocab_size > 1
+            && f64::from(logits[argmax] - runner_up) <= reference_bf16_ulp(logits[argmax]);
+        Ok(HeadOutput {
+            multi,
+            sample,
+            logits,
+            argmax,
+            near_tie,
+        })
+    }
+}

@@ -46,7 +46,14 @@ def main(argv=None):
     parser.add_argument("capture_dir", type=Path)
     parser.add_argument("--step", help="step stem to list in full, e.g. decode_000003")
     args = parser.parse_args(argv)
-    paths = sorted(args.capture_dir.glob("*.npz"), key=step_order)
+    # Rank 0 writes top-level; other PP ranks write rank<first_layer>/ subdirectories.
+    def label(path):
+        return path.name if path.parent == args.capture_dir else f"{path.parent.name}/{path.name}"
+
+    paths = sorted(
+        [*args.capture_dir.glob("*.npz"), *args.capture_dir.glob("rank*/*.npz")],
+        key=lambda path: (label(path).split("/")[0] if "/" in label(path) else "", step_order(path)),
+    )
     if not paths:
         print(f"no .npz captures in {args.capture_dir}", file=sys.stderr)
         return 1
@@ -58,7 +65,7 @@ def main(argv=None):
     for path in paths:
         sidecar_path = path.with_suffix(".json")
         if not sidecar_path.is_file():
-            print(f"{path.stem}: MISSING sidecar")
+            print(f"{label(path)[:-4]}: MISSING sidecar")
             ok = False
             continue
         sidecar = json.loads(sidecar_path.read_text())
@@ -76,9 +83,11 @@ def main(argv=None):
             if chunk
             else ""
         )
-        print(f"{path.stem}: {sidecar['step']['kind']}{chunk_text} layers {expected} arrays [{counts}] {megabytes:.1f} MB{status}")
-        if path.stem == (args.step or paths[0].stem):
-            detail = (path.stem, sidecar.get("layers", {}), layers)
+        print(f"{label(path)[:-4]}: {sidecar['step']['kind']}{chunk_text} layers {expected} arrays [{counts}] {megabytes:.1f} MB{status}")
+        if label(path)[:-4] == (args.step or label(paths[0])[:-4]) or (
+            args.step and path.stem == args.step
+        ):
+            detail = (label(path)[:-4], sidecar.get("layers", {}), layers)
     if detail is None:
         print(f"step {args.step} not found", file=sys.stderr)
         return 1

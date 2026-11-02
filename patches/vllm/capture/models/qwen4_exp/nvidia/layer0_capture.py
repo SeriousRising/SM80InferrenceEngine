@@ -23,9 +23,6 @@ import numpy as np
 
 _CAPTURE_DIR = os.environ.get("SM80_CAPTURE_DIR")
 _CAPTURE_STEPS = int(os.environ.get("SM80_CAPTURE_STEPS", "8"))
-
-
-
 def parse_layers(text, count=True):
     """Layer indices of a list of layers and ranges; with `count`, a bare number N means
     layers 0..N-1 (SM80_CAPTURE_LAYERS's original form)."""
@@ -42,12 +39,15 @@ def parse_layers(text, count=True):
     return layers
 
 
-_CAPTURE_LAYERS = parse_layers(os.environ.get("SM80_CAPTURE_LAYERS", "1")) | {0}
+_FIRST_LAYER = int(os.environ.get("SM80_CAPTURE_FIRST_LAYER", "0"))
+_CAPTURE_LAYERS = parse_layers(os.environ.get("SM80_CAPTURE_LAYERS", "1")) | {_FIRST_LAYER}
 _FULL_LAYERS = (
     parse_layers(os.environ["SM80_CAPTURE_FULL_LAYERS"], count=False) & _CAPTURE_LAYERS
     if os.environ.get("SM80_CAPTURE_FULL_LAYERS")
     else set(_CAPTURE_LAYERS)
-) | {0}
+) | {_FIRST_LAYER}
+_CAPTURE_FINAL = os.environ.get("SM80_CAPTURE_FINAL", "0") == "1"
+_LOGITS_TOPK = int(os.environ.get("SM80_CAPTURE_LOGITS_TOPK", "32"))
 _ARMED = False
 _CURRENT = None
 _DECODE_COUNT = 0
@@ -119,6 +119,12 @@ _ARRAY_MEANINGS = {
     "qsa_raw_key_written": "Indexer raw-key cache rows at those slots after the write.",
     "qsa_compressed_key_written_slots": "Indexer compressed-key cache slots written this step.",
     "qsa_compressed_key_written": "Indexer compressed-key cache rows at those slots after the write.",
+    "final_multi": "Materialized multi-stream state after the final HC combine; [token, HC, hidden].",
+    "final_sample": "Single-stream output of the final HC mixer feeding lm_head; [token, hidden].",
+    "logits_topk_ids": "Largest-logit token ids per sampled row (vLLM logits_indices: one per request plus speculative rows, not per token); [row, k].",
+    "logits_topk_values": "Largest logits per sampled row; [row, k].",
+    "logits_last": "Full logits of the last sampled row (the armed request's sampled row in a one-request capture); [vocab].",
+    "logits_argmax": "Greedy next-token id per sampled row; [row].",
 }
 _LAYER_PREFIX = re.compile(r"^layer(\d\d)_")
 
@@ -185,6 +191,17 @@ def _metadata(module):
     return raw.get(module.prefix) if isinstance(raw, dict) else None
 
 
+def _metadata_query_start_loc():
+    from vllm.forward_context import get_forward_context
+
+    raw = get_forward_context().attn_metadata
+    for metadata in raw.values() if isinstance(raw, dict) else ():
+        found = getattr(metadata, "query_start_loc", None)
+        if found is not None and hasattr(found, "shape"):
+            return found
+    return None
+
+
 def _state_tensors(module):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
@@ -208,7 +225,8 @@ def _save_state_group(record, module, group, indices, phase):
 
 
 def _first_position(arrays):
-    positions = np.asarray(arrays["input_positions"])
+    key = next(name for name in arrays if name.endswith("input_positions"))
+    positions = np.asarray(arrays[key])
     return int(positions.min()) if positions.size else 0
 
 
@@ -240,7 +258,7 @@ def capture_layer_start(
     global _PROMPT_LEN
     if _CAPTURE_DIR is None:
         return
-    if layer.layer_idx != 0:
+    if layer.layer_idx != _FIRST_LAYER:
         record = _CURRENT
         if record is None:
             return
@@ -258,7 +276,7 @@ def capture_layer_start(
         return
     if _CURRENT is not None:
         return
-    # Startup profiling and warmup also run layer 0; record only after the client creates ARM.
+    # Startup profiling and warmup also run the first layer; record only after the client creates ARM.
     if not _ARMED:
         if not (Path(_CAPTURE_DIR) / "ARM").exists():
             return
@@ -267,7 +285,10 @@ def capture_layer_start(
     if _DECODE_COUNT >= _CAPTURE_STEPS:
         return
     if query_start_loc is None:
-        raise RuntimeError("Layer-0 capture requires query_start_loc on PP rank 0")
+        # PP rank 1 has no PLE layer, so the runner doesn't pass query_start_loc; attention metadata carries it.
+        query_start_loc = _metadata_query_start_loc()
+    if query_start_loc is None:
+        raise RuntimeError("Layer capture requires query_start_loc on the first captured PP rank")
     Path(_CAPTURE_DIR).mkdir(parents=True, exist_ok=True)
     query_start = _integer(query_start_loc)
     # The capture is one armed request; a second client's request in the same
@@ -278,23 +299,32 @@ def capture_layer_start(
             f"Layer capture records one armed request per step, found {requests} "
             "requests in query_start_loc"
         )
+    prefix = f"layer{layer.layer_idx:02d}_" if _FIRST_LAYER else ""
     arrays = {
-        "input_streams": _streams(layer.config, hidden_states),
-        "input_positions": _integer(positions),
-        "input_pending_block": _pending(prev_block_output),
-        "input_pending_injection": _pending(prev_injection),
+        prefix + "input_streams": _streams(layer.config, hidden_states),
+        prefix + "input_positions": _integer(positions),
+        prefix + "input_pending_block": _pending(prev_block_output),
+        prefix + "input_pending_injection": _pending(prev_injection),
         "query_start_loc": query_start,
         "num_tokens_per_request": np.diff(query_start),
     }
+    last_layer = max(_CAPTURE_LAYERS)
+    if _CAPTURE_FINAL and last_layer != layer.config.num_hidden_layers - 1:
+        raise RuntimeError(
+            "SM80_CAPTURE_FINAL=1 defers the record write to the final mixer, "
+            f"but this record ends at layer {last_layer}, not the last model layer "
+            f"{layer.config.num_hidden_layers - 1}; it would never be written"
+        )
     if input_ids is not None:
         arrays["input_ids"] = _integer(input_ids.reshape(-1))
     _CURRENT = {
         "arrays": arrays,
         "batch": {},
         "state_groups": [],
-        "prefix": "",
+        "prefix": prefix,
         "light": False,
-        "layers": {0: layer.layer_type},
+        "layers": {layer.layer_idx: layer.layer_type},
+        "last_layer": last_layer,
     }
 
 
@@ -313,7 +343,7 @@ def capture_gdn_before(module):
     if metadata is None:
         _CURRENT = None
         return
-    if not record["prefix"]:
+    if record["prefix"] in ("", f"layer{_FIRST_LAYER:02d}_"):
         kind = _step_kind(metadata, record)
         if kind == "decode" and _PROMPT_LEN is None:
             # First genuine decode starts at the prompt length; record it.
@@ -627,33 +657,75 @@ def _describe(name):
     return f"Layer {int(match[1])}: {meaning}" if match else meaning
 
 
+
+def _record_dir():
+    """Per-rank output directory: rank-1 records go under rank<first_layer>/ so
+    the two PP workers sharing SM80_CAPTURE_DIR never write the same file names."""
+    base = Path(_CAPTURE_DIR)
+    return base / f"rank{_FIRST_LAYER}" if _FIRST_LAYER else base
+
 def capture_layer_finish(layer, hidden_states, block_output, injection):
-    global _CURRENT, _DECODE_COUNT, _DECODE_STARTED, _PREFILL_COUNT
     record = _CURRENT
-    if record is None:
+    if record is None or layer.layer_idx > record["last_layer"]:
         return
     _put(record, "output_streams", _streams(layer.config, hidden_states))
     _put(record, "output_pending_block", _float(block_output))
     _put(record, "output_pending_injection", _float(injection))
 
 
+def capture_final(config, multi_hidden, sample_hidden):
+    """Final HC mixer outputs (docs/rank1.md); called on the last PP rank only."""
+    record = _CURRENT
+    if record is None:
+        return
+    record["arrays"]["final_multi"] = _streams(config, multi_hidden)
+    record["arrays"]["final_sample"] = _float(sample_hidden)
+
+
+def capture_logits(logits):
+    """Top-k logits per sampled row plus the full last sampled row; writes the record."""
+    record = _CURRENT
+    if record is None or logits is None:
+        return
+    values = _float(logits)
+    k = min(_LOGITS_TOPK, values.shape[-1])
+    ids = np.argpartition(-values, k - 1, axis=1)[:, :k]
+    ids = np.take_along_axis(ids, np.argsort(-np.take_along_axis(values, ids, axis=1), axis=1), axis=1)
+    record["arrays"]["logits_topk_ids"] = ids.astype(np.int64)
+    record["arrays"]["logits_topk_values"] = np.take_along_axis(values, ids, axis=1)
+    record["arrays"]["logits_last"] = values[-1].copy()
+    record["arrays"]["logits_argmax"] = np.argmax(values, axis=1).astype(np.int64)
+    _write_record(record)
+
+
 def capture_step_end(config, rank_output=None):
-    """Write the step after the rank's last layer; `rank_output` is what PP sends onward."""
-    global _CURRENT, _DECODE_COUNT, _PREFILL_COUNT
+    """Write the step after the rank's last layer; `rank_output` is what PP sends onward.
+
+    With SM80_CAPTURE_FINAL=1 on the last rank (rank_output is None) the write is
+    deferred to capture_logits so the final mixer outputs join the same record."""
+    global _CURRENT
     record = _CURRENT
     if record is None:
         return
     if "kind" not in record:
-        # Layer 0 never saw GDN metadata (profiling or a dummy run): nothing to write.
+        # The first captured layer never saw GDN metadata (profiling/dummy): nothing to write.
         _CURRENT = None
         return
     record["prefix"] = ""
     if rank_output is not None:
         _put(record, "rank_output", _streams(config, rank_output))
+    if _CAPTURE_FINAL and rank_output is None:
+        return
+    _write_record(record)
+
+
+def _write_record(record):
+    global _CURRENT, _DECODE_COUNT, _DECODE_STARTED, _PREFILL_COUNT
     kind = record["kind"]
     index = _PREFILL_COUNT if kind == "prefill" else _DECODE_COUNT
     stem = f"{kind}_{index:06d}"
-    directory = Path(_CAPTURE_DIR)
+    directory = _record_dir()
+    directory.mkdir(parents=True, exist_ok=True)
     arrays = record["arrays"]
     with (directory / f"{stem}.npz").open("wb") as output:
         np.savez(output, **arrays)
@@ -667,7 +739,9 @@ def capture_step_end(config, rank_output=None):
                 "prefill_chunk": {
                     "index": index,
                     "first_position": int(_first_position(arrays)),
-                    "last_position": int(arrays["input_positions"].max(initial=-1)),
+                    "last_position": int(
+                        arrays[next(k for k in arrays if k.endswith("input_positions"))].max(initial=-1)
+                    ),
                     "num_tokens": int(arrays["query_start_loc"][-1]),
                 }
             }

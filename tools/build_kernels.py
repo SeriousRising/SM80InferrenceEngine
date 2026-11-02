@@ -44,6 +44,11 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",
         ),
         KernelSpec(
+            "lm_argmax", hc.lm_argmax_kernel,
+            {"logits_ptr": "*bf16", "out_ptr": "*i32"},
+            {"V": 248320, "BLOCK_V": 8192}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
             "hc_gemma_rms_norm", hc.hc_gemma_rms_norm_kernel,
             {"x_ptr": "*bf16", "weight_ptr": "*bf16", "out_ptr": "*bf16", "eps": "fp32"},
             {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",

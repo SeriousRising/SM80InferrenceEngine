@@ -11,7 +11,7 @@ use super::qsa;
 use super::{
     CONV_HISTORY_ELEMENTS, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE,
     InitialState, Layer0Executor, LayerState, LoadTiming, MAX_REQUESTS, PLE_STATE_LEN,
-    RECURRENT_STATE_ELEMENTS, RequestOutput, StepTiming,
+    RECURRENT_STATE_ELEMENTS, RequestOutput, StepTiming, VOCAB_SIZE,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -254,6 +254,64 @@ fn run_e1_with_executor_and_bench(
         comparison.print();
         comparisons.push(comparison);
     }
+    // Final head (docs/rank1.md): fixed-tolerance gate on sample/logits plus an
+    // argmax check that exempts reference-flagged near-tie rows. Envelope gating
+    // for the head comes from the rank-1 capture (compare_range), not E1.
+    let mut head_comparison = OutputComparisons {
+        layer: layers.last().copied().unwrap_or(0),
+        ..OutputComparisons::default()
+    };
+    let mut head_argmax_mismatches = 0usize;
+    let mut head_argmax_tie_exceptions = 0usize;
+    if !output.head.is_empty() {
+        let no_exclusions = vec![false; tokens];
+        for (request, actual) in output.head.iter().enumerate() {
+            let sample = expected.get(&format!("request_{request}_head_sample"))?;
+            expect_shape(sample, &[tokens, HIDDEN_SIZE])?;
+            record_values(
+                &executor,
+                "final_sample",
+                "layer_output",
+                &sample.f32()?,
+                &bf16_values(&actual.sample_bf16),
+                &no_exclusions,
+                &mut head_comparison,
+            );
+            let logits = expected.get(&format!("request_{request}_head_logits"))?;
+            expect_shape(logits, &[tokens, VOCAB_SIZE])?;
+            record_values(
+                &executor,
+                "logits",
+                "logits",
+                &logits.f32()?,
+                &bf16_values(&actual.logits_bf16),
+                &no_exclusions,
+                &mut head_comparison,
+            );
+            let argmax = expected.get(&format!("request_{request}_head_argmax"))?;
+            expect_shape(argmax, &[tokens])?;
+            let near_tie_name = format!("request_{request}_head_near_tie");
+            let near_tie: Vec<bool> = match expected.arrays.get(&near_tie_name) {
+                Some(_) => expected.get(&near_tie_name)?.bool()?,
+                None => vec![false; tokens],
+            };
+            for ((&expected_id, &actual_id), &tie) in
+                argmax.i64()?.iter().zip(&actual.argmax).zip(&near_tie)
+            {
+                if expected_id != i64::from(actual_id) {
+                    if tie {
+                        head_argmax_tie_exceptions += 1;
+                    } else {
+                        head_argmax_mismatches += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "final head (argmax mismatches {head_argmax_mismatches}, tie exceptions {head_argmax_tie_exceptions})"
+        );
+        head_comparison.print();
+    }
     timing.comparison_seconds = started.elapsed().as_secs_f64();
 
     for handle in requests.iter().copied() {
@@ -271,6 +329,18 @@ fn run_e1_with_executor_and_bench(
         benchmark = Some(benchmark_report(steps));
     }
     let mut failures = Vec::new();
+    if !output.head.is_empty() {
+        for (name, stats) in &head_comparison.values {
+            if !stats.fixed_pass() {
+                failures.push(format!("final head: {name} exceeds the fixed tolerance"));
+            }
+        }
+        if head_argmax_mismatches > 0 {
+            failures.push(format!(
+                "final head: {head_argmax_mismatches} argmax mismatches outside near-tie rows"
+            ));
+        }
+    }
     for (layer, comparison) in layers.iter().zip(&comparisons) {
         for failure in comparison.envelope_failures() {
             failures.push(if single {
@@ -286,12 +356,16 @@ fn run_e1_with_executor_and_bench(
         compared_values: comparisons
             .iter()
             .map(OutputComparisons::compared_values)
-            .sum(),
+            .sum::<usize>()
+            + head_comparison.compared_values(),
         maximum_absolute_error: comparisons
             .iter()
             .map(OutputComparisons::maximum_absolute_error)
-            .fold(0.0, f64::max),
-        fixed_tolerance_passed: comparisons.iter().all(OutputComparisons::fixed_pass),
+            .fold(0.0, f64::max)
+            .max(head_comparison.maximum_absolute_error()),
+        fixed_tolerance_passed: comparisons.iter().all(OutputComparisons::fixed_pass)
+            && head_comparison.fixed_pass()
+            && head_argmax_mismatches == 0,
         vllm_envelope_passed: comparisons.iter().all(OutputComparisons::envelope_pass),
         timing,
         benchmark,

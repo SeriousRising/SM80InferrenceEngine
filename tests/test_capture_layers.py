@@ -171,7 +171,7 @@ def prefill_metadata(has_initial):
     )
 
 
-def load_capture(directory, layers, full=None, metadata=None):
+def load_capture(directory, layers, full=None, metadata=None, extra_env=None):
     if metadata is None and isinstance(full, dict):
         metadata, full = full, None
     vllm = types.ModuleType("vllm")
@@ -199,7 +199,7 @@ def load_capture(directory, layers, full=None, metadata=None):
         "vllm.model_executor.layers.mamba.mamba_utils": mamba_utils,
     }
     env = {"SM80_CAPTURE_DIR": str(directory), "SM80_CAPTURE_LAYERS": str(layers),
-           "SM80_CAPTURE_STEPS": "1"}
+           "SM80_CAPTURE_STEPS": "1", **(extra_env or {})}
     if full is not None:
         env["SM80_CAPTURE_FULL_LAYERS"] = full
     stack = contextlib.ExitStack()
@@ -279,6 +279,59 @@ class CaptureLayersTest(unittest.TestCase):
         with np.load(npz) as data:
             arrays = {name: data[name] for name in data.files}
         return arrays, json.loads(npz.with_suffix(".json").read_text()), directory
+
+
+    def test_rank1_first_layer_final_and_logits(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        metadata = {
+            "model.layers.24.linear_attn": gdn_metadata(),
+            "model.layers.25.linear_attn": gdn_metadata(),
+        }
+        env = {"SM80_CAPTURE_FIRST_LAYER": "24", "SM80_CAPTURE_FINAL": "1",
+               "SM80_CAPTURE_LOGITS_TOPK": "3"}
+        capture, stack = load_capture(directory, "24-25", metadata=metadata, extra_env=env)
+        with stack:
+            streams = T(np.zeros((TOKENS, HC * HIDDEN), np.float32))
+            pending = None
+            for index in (24, 25):
+                layer = FakeLayer(capture, index, "linear_attention")
+                layer.prefix = f"model.layers.{index}.linear_attn"
+                # The fake model ends at layer 25, so FINAL can legally defer the write.
+                layer.config = ns(hc_count=HC, hidden_size=HIDDEN, num_hidden_layers=26)
+                streams, pending = layer.forward(streams, pending)
+            config = ns(hc_count=HC, hidden_size=HIDDEN, num_hidden_layers=26)
+            capture.capture_step_end(config)  # last rank: FINAL defers the write
+            self.assertTrue(capture.capture_active())
+            capture.capture_final(config, streams, T(np.ones((TOKENS, HIDDEN), np.float32)))
+            logits = np.zeros((TOKENS, 10), np.float32)  # one sampled row per fake token
+            logits[0, 7] = logits[1, 3] = 5.0
+            capture.capture_logits(T(logits))
+            self.assertFalse(capture.capture_active())
+        with np.load(directory / "rank24" / "decode_000000.npz") as data:
+            arrays = {name: data[name] for name in data.files}
+        self.assertIn("layer24_input_streams", arrays)
+        self.assertIn("layer25_output_pending_block", arrays)
+        self.assertNotIn("input_streams", arrays)
+        self.assertEqual(arrays["final_sample"].shape, (TOKENS, HIDDEN))
+        self.assertEqual(arrays["final_multi"].shape, (TOKENS, HC, HIDDEN))
+        self.assertEqual(arrays["logits_topk_ids"].shape, (TOKENS, 3))
+        self.assertEqual(arrays["logits_topk_ids"][0, 0], 7)
+        self.assertEqual(arrays["logits_last"].shape, (10,))
+        np.testing.assert_array_equal(arrays["logits_argmax"], [7, 3])
+
+
+    def test_capture_final_requires_the_last_model_layer(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "ARM").touch()
+        metadata = {"model.layers.24.linear_attn": gdn_metadata()}
+        env = {"SM80_CAPTURE_FIRST_LAYER": "24", "SM80_CAPTURE_FINAL": "1"}
+        capture, stack = load_capture(directory, "24-25", metadata=metadata, extra_env=env)
+        with stack:
+            layer = FakeLayer(capture, 24, "linear_attention")
+            streams = T(np.zeros((TOKENS, HC * HIDDEN), np.float32))
+            with self.assertRaisesRegex(RuntimeError, "SM80_CAPTURE_FINAL"):
+                layer.forward(streams, None)
 
     def test_single_layer_default_keeps_layer0_names(self):
         arrays, sidecar, _ = self.capture(1)
@@ -435,6 +488,21 @@ class CaptureLayersTest(unittest.TestCase):
             self.assertEqual(inspect_capture.main([str(directory)]), 0)
         self.assertIn("prefill_000000: prefill layers [0]", stdout.getvalue())
         self.assertIn("input_streams", stdout.getvalue())
+
+    def test_inspect_lists_rank_subdirectory(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rank = directory / "rank24"
+        rank.mkdir()
+        np.savez(rank / "decode_000000.npz",
+                 layer24_input_streams=np.zeros((3, HC, HIDDEN), np.float32),
+                 final_sample=np.zeros((3, HIDDEN), np.float32))
+        (rank / "decode_000000.json").write_text(json.dumps(
+            {"format": "sm80-layer0-capture/v1", "step": {"kind": "decode", "index": 0},
+             "layers": {"24": "linear_attention"}}))
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(inspect_capture.main([str(directory)]), 0)
+        self.assertIn("rank24/decode_000000: decode layers [24]", stdout.getvalue())
+        self.assertIn("final_sample", stdout.getvalue())
 
 
 if __name__ == "__main__":
