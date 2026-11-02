@@ -1896,6 +1896,21 @@ fn moe_tuning_combine_build_skips_the_separate_reduction() {
         .unwrap();
     assert_eq!(launches[combined].grid, [5 * 80, 1, 1]);
     assert!(!names.contains(&"moe_reduce_shared_gate_kernel"));
+    // The combine reads this layer's shared output and gate, so the whole
+    // shared expert (gate_up GEMM, SiLU, down GEMM, gate GEMM) runs first.
+    let shared_silu = names
+        .iter()
+        .rposition(|name| *name == "silu_and_mul_kernel")
+        .unwrap();
+    assert_eq!(
+        names[shared_silu - 1..combined],
+        [
+            "bf16_gemm_kernel",
+            "silu_and_mul_kernel",
+            "bf16_gemm_kernel",
+            "bf16_gemm_kernel"
+        ]
+    );
     assert_eq!(launches.len(), 28);
     executor.commit(request, 0).unwrap();
     executor.release(request).unwrap();
