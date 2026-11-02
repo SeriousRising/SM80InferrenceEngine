@@ -99,8 +99,9 @@ kernels. Rank totals at 5 tokens should land near 20 ms per rank in replay
    for all of it, at any token count. It now uploads only the compact prefix
    the kernels read (~0.15 MB at 1x5, same bytes in every read region).
    This is also most of what the PP `transfer_ms` metric was charging to
-   "transfer" (see below). The event fence at the end of staging remains: it
-   serializes H2D before the first kernel at both shapes.
+   "transfer" (see below). The event fence at the end of staging remained
+   then; Unit PP removed its sync (stream ordering already serializes H2D
+   before the first kernel; docs/mtp.md, "Unit PP").
 
 ## PP transfer (~2.7 ms for a 20-100 KB payload)
 
@@ -120,10 +121,11 @@ Peer access is enabled once at setup after all executors allocated
 (mappings tax later allocs); `--pp-peer auto|on|off` selects, with the
 pinned-host path as the `auto` fallback. `sm80-generate` prints
 `pp peer access: ...` and `pp payload: peer|host`, and the JSON records
-`pp_peer_access`, `payload_mode` and `payload_transfer`. One staging
-fence remains per rank step (`stage_inputs` ends with a record+sync that
-releases the pinned staging buffers; in peer mode it also waits out the
-payload copy). Overlapping rank 1 with the transfer is not possible per
+`pp_peer_access`, `payload_mode` and `payload_transfer`. Since Unit PP
+there is no staging fence sync per rank step: the uploads (and in peer
+mode the payload copy ahead of them) are ordered before the kernels on
+the same stream, and the pinned staging buffers are released by the
+step-end event sync. Overlapping rank 1 with the transfer is not possible per
 step — rank 1's first kernel consumes the payload — only across steps.
 
 ## Fixes in this branch

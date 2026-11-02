@@ -303,6 +303,8 @@ step — accepted as a genuine near-tie.)
     second time. The staging fence at the end of `stage_inputs` stays:
     it is what releases the pinned staging buffers, and in peer mode it
     is also where the payload copy's completion is waited on.
+    (Superseded by Unit PP below: the fence sync is gone; the step-end
+    event sync releases the buffers.)
   - **Phase timing** (`--phase-timing`, off by default): every step gains
     a `phases` object (rank-0 stage/enqueue/GPU/wall, payload download or
     peer enqueue + peer-copy GPU, rank-1 stage/enqueue/GPU/wall, argmax
@@ -428,3 +430,146 @@ snapshot-copy share of the old ~2.8-3.0 ms unaccounted bucket, and
 If `pp payload: host ... (fallback: ...)` appears with `--pp-peer on`
 failing instead, the probe/enable result on this rig changed — record
 it; do not work around it in the window.
+
+## Unit PP: rank-0 staging breakdown and host-row prefetch (CPU-side, not yet GPU-run)
+
+Measured before PP (SM80, long prompt, MTP4, `--cuda-graph
+--moe-backend marlin --phase-timing`, round medians): round 49.7 ms,
+**rank0_stage 16.9 ms** vs rank1_stage 0.23 ms — the largest single
+cost in the round, and rank-0-specific. Rank 0 is the only rank with a
+host PLE lookup (n-gram hashing, gather from the ~51 GB memory-mapped
+FP8 table, LUT dequant, upload), a host token-embedding gather, and
+(at equal shape) the same QSA tables and metadata uploads rank 1
+stages in 0.23 ms. On the desktop with a warm page cache the whole PLE
+host path is 0.045 ms at 48 tokens (docs/execution.md, Unit U), so the
+suspects on VM131 were page faults on the mapped table (51 GB of PLE
+shards compete with weight `pread` traffic for ~94 GB of page cache)
+and the staging fence.
+
+What PP changes — data movement and scheduling only; staged bytes and
+generated ids must stay bit-identical for the same flags:
+
+- **Breakdown.** `StepTiming.stage` (`StageTiming`) splits
+  `stage_inputs_seconds` into `embed`, `ple_prefetch`, `qsa`,
+  `uploads`, `fence` and residual `other`, next to the existing PLE
+  four (`ids/gather/dequant/upload` in `PleTiming`). Host `Instant`s
+  only — no extra syncs, collected whether or not `--phase-timing` is
+  on. With `--phase-timing`, every step's `phases` gains
+  `rank0_stage_detail` / `rank1_stage_detail` (same keys with `_ms`
+  suffixes), `mtp.phases_median_ms` carries their medians nested under
+  the same names, and each spec round logs a `spec round_stage ...`
+  line. The parts sum to `rank*_stage_ms` up to timer resolution.
+- **Early ids + non-blocking prefetch.** `stage_inputs` now hashes the
+  PLE n-gram ids first and issues `madvise(MADV_WILLNEED)` for every
+  PLE table row and embedding row the step will gather, before the
+  embedding/embed loop, QSA staging and uploads run — the kernel pages
+  the rows in while that host work proceeds. `PleHost::prefetch` is a
+  pure hint (out-of-table ids skipped; the gather still reports them).
+- **Prefetch during drafting.** `Layer0Executor::prefetch_token_inputs`
+  (state-free, stream-free) plus
+  `TwoRankGenerator::prefetch_rank0_verify`: `sm80-generate` pages in
+  the bonus token's rows right after acceptance, then each draft
+  prefix's rows as the drafter produces it (`draft_next_round_with_hook`
+  / `draft_after_target_with_hook` in `mtp.rs`). A prefix's n-gram ids
+  are exactly the full verify step's ids for those positions, so this
+  is exact, not speculative; commit/rollback semantics are untouched
+  (a rejected draft only wasted a page-in). Rank 0's gather then runs
+  after the ~6 ms draft chain instead of faulting cold.
+- **`MADV_RANDOM` for host-tensor files.** After the sequential hash
+  pass, mappings of files holding host tensors (PLE shards, the
+  embedding shard) now get `MADV_RANDOM` even when the package also
+  has device ranges (before, they stayed `MADV_SEQUENTIAL`, so each
+  scattered row fault triggered speculative readahead that evicted
+  other rows). Device ranges are read with `pread`, not the mappings.
+- **No staging fence sync.** `stage_inputs` no longer ends with
+  `record_event().synchronize()`. Every upload is on the executor's
+  stream ahead of the kernels that read it, so stream ordering makes
+  the bytes visible; the pinned staging buffers stay in flight until
+  the step-end event sync (which every step path already performs)
+  releases them, and nothing host-side reads or rewrites them in
+  between. The old fence made the host wait out the uploads — and
+  anything else still queued on the stream — before enqueueing any
+  kernel. `fence_ms` stays in the breakdown at 0. Mock evidence: an
+  untimed step now records 2 events (start/end) and 179 driver calls
+  for layers 0-3 (was 3 and 181); `stage_breakdown_*` asserts no
+  `EventSynchronize` between the first upload and the first kernel
+  and bit-identical staged PLE rows with and without prefetch.
+
+Expected readout on the next run (medians under
+`mtp.phases_median_ms.rank0_stage_detail`): `ple_ids_ms`,
+`ple_dequant_ms` and `ple_upload_ms` are microseconds on the desktop
+and should stay small; whatever remains large names the culprit —
+`ple_gather_ms` still in the milliseconds after prefetch points at
+fault latency exceeding the draft-chain cover (next levers: threaded
+gather, a bounded pinned host hot-row cache; not the GPU — the table
+does not fit), `embed_ms` large is the same story for the embedding
+shard, `qsa_ms`/`uploads_ms` large would contradict rank 1's 0.23 ms
+and point at driver/PCIe queueing, and `other_ms` large means the
+breakdown is missing a part. If `rank0_stage_ms` itself drops by
+roughly the whole 16.9 − (remaining parts), the fence wait was the
+bill (it was charged inside staging, so pre-PP runs cannot separate
+it retroactively).
+
+## Unit PP GPU gate (approved window, from `runtime/` on VM131)
+
+Bit-identity first (against the existing marlin MTP4 output whose
+round measured 49.7 ms), then the breakdown. No `--record-margins`
+on the timing run.
+
+```sh
+CHECKPOINT=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+LONG='Explain in detail how a steam turbine converts heat into electricity, step by step.'
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep \
+  --checkpoint-dir $CHECKPOINT \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe \
+  --cuda-graph --max-context 4096 \
+  --device0 0 --device1 1 --tokenizer-command ../tools/tokenize_image.sh"
+ls ../.local/generation/   # note the existing marlin MTP4 long-prompt output (49.7 ms/round run)
+# 1. PP timing run: same flags as the measured baseline plus --phase-timing.
+$GEN --max-tokens 256 --phase-timing \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/pp-mtp4-long-timing.json || exit
+# 2. Ids must be BIT-identical to the pre-PP output (substitute its name
+#    from the ls above): only staging data movement changed.
+python3 - <<'EOF' || exit
+import json, sys
+def ids(p):
+    d = json.load(open(p)); return d["prompt_ids"], d["generated_ids"]
+new = ids("../.local/generation/pp-mtp4-long-timing.json")
+old = ids("../.local/generation/<existing marlin mtp4 long output>.json")
+print("pp == pre-pp:", new == old)
+sys.exit(0 if new == old else 1)
+EOF
+# 3. Breakdown readout: which named part of rank0_stage remains?
+python3 -c "import json; d=json.load(open('../.local/generation/pp-mtp4-long-timing.json')); \
+  m=d['mtp']['phases_median_ms']; print('round_ms', m['round_ms'], 'rank0_stage_ms', m['rank0_stage_ms']); \
+  print('rank0_stage_detail', json.dumps(m['rank0_stage_detail'], indent=1)); \
+  print('rank1_stage_detail', json.dumps(m['rank1_stage_detail'], indent=1))"
+# (stdout of run 1 also has one `spec round_stage ...` line per round.)
+# 4. Greedy-vs-MTP4 sanity on the PP binary (margins pair; near-tie rule
+#    as in the NN gate, step 4 there).
+$GEN --max-tokens 256 --record-margins --prompt "$LONG" \
+  --output ../.local/generation/pp-greedy-long.json || exit
+$GEN --max-tokens 256 --record-margins \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/pp-mtp4-long.json || exit
+python3 ../tools/compare_generation.py \
+  ../.local/generation/pp-greedy-long.json ../.local/generation/pp-mtp4-long.json \
+  --output ../.local/generation/pp-comparison-long.json || exit
+```
+
+Pass: step 2 prints `pp == pre-pp: True` (any id difference is a
+staging bug, not numerics — kernels and staged bytes are unchanged);
+step 4 matches the known verdicts (exact, or the token-73
+`PASS_NEAR_TIE`); step 3 shows `fence_ms` 0 and the detail parts
+summing to `rank0_stage_ms`. Readout vs the 49.7 ms round /
+16.9 ms rank0_stage baseline: report `round_ms`, `rank0_stage_ms`
+and every `rank0_stage_detail` median, then pick the next lever from
+the expected-readout list above. If `ple_gather_ms` is still
+multi-millisecond, also record `grep -c . /proc/vmstat` deltas or
+`ps -o majflt` for the process around the run if cheap — major faults
+confirm the page-cache story before building a hot-row cache.
