@@ -121,7 +121,7 @@ def patch_interpreter_bf16_dot():
     interpreter.InterpreterBuilder.create_dot = create_dot
 
 
-def run_checks(gpu=False):
+def run_checks(gpu=False, splitk_only=False):
     if not gpu:
         patch_interpreter_bf16_dot()
     sys.path.insert(0, str(ROOT))
@@ -150,16 +150,20 @@ def run_checks(gpu=False):
     def dequant_bf16(packed, scales):
         return bf16_round(dequantize_nvfp4(packed, scales, 1.0))
 
-    expected_act = np.empty((pairs, n), dtype=np.float32)
-    for pair, expert in enumerate(ids):
-        gate_up = from_bf16(x[pair // topk]) @ dequant_bf16(w13[expert], s13[expert]).T
-        gate_up *= g13[expert, 0]
-        gate, up = np.split(gate_up, 2)
-        expected_act[pair] = bf16_round(gate * (1.0 / (1.0 + np.exp(-gate))) * up)
-    expected_out = np.empty((pairs, k), dtype=np.float32)
-    for pair, expert in enumerate(ids):
-        out = expected_act[pair] @ dequant_bf16(w2[expert], s2[expert]).T
-        expected_out[pair] = bf16_round(out * weights[pair] * g2[expert])
+    def compute_expected(routing, pair_weights):
+        act = np.empty((len(routing), n), dtype=np.float32)
+        for pair, expert in enumerate(routing):
+            gate_up = from_bf16(x[pair // topk]) @ dequant_bf16(w13[expert], s13[expert]).T
+            gate_up *= g13[expert, 0]
+            gate, up = np.split(gate_up, 2)
+            act[pair] = bf16_round(gate * (1.0 / (1.0 + np.exp(-gate))) * up)
+        out = np.empty((len(routing), k), dtype=np.float32)
+        for pair, expert in enumerate(routing):
+            result = act[pair] @ dequant_bf16(w2[expert], s2[expert]).T
+            out[pair] = bf16_round(result * pair_weights[pair] * g2[expert])
+        return act, out
+
+    expected_act, expected_out = compute_expected(ids, weights)
 
     def device_arrays(arrays):
         if not gpu:
@@ -216,6 +220,78 @@ def run_checks(gpu=False):
         np.testing.assert_array_equal(actual_sorted[: len(expected_sorted)], expected_sorted, err_msg=label)
         np.testing.assert_array_equal(actual_blocks[: len(expected_blocks)], expected_blocks, err_msg=label)
         print(f"PASS alignment/{label}", flush=True)
+
+    specs = {spec.name: spec for spec in kernel_specs() if spec.name.startswith("nvfp4_")}
+
+    def run_splitk_case():
+        # Shape k=1280, n=640: every one of the 5 splits holds real work
+        # (gate/up two 128-wide K steps per split, down one), so a finalize
+        # that drops splits or a wrong split start changes the result. The
+        # main m=7 shape cannot see either: its splits 2-4 are all zero.
+        m2, e2, k2, n2 = 3, 4, 1280, 640
+        pairs2 = m2 * topk
+        rng2 = np.random.default_rng(20261102)
+        x2 = to_bf16(rng2.normal(0, 0.25, (m2, k2)).astype(np.float32))
+        w13_2 = rng2.integers(0, 256, (e2, 2 * n2, k2 // 2), dtype=np.uint8)
+        s13_2 = rng2.integers(0x30, 0x38, (e2, 2 * n2, k2 // 16), dtype=np.uint8)
+        g13_2 = rng2.uniform(0.1, 0.3, (e2, 2)).astype(np.float32)
+        w2_2 = rng2.integers(0, 256, (e2, k2, n2 // 2), dtype=np.uint8)
+        s2_2 = rng2.integers(0x30, 0x38, (e2, k2, n2 // 16), dtype=np.uint8)
+        g2_2 = rng2.uniform(0.1, 0.3, e2).astype(np.float32)
+        ids2 = np.array([(index * 3 + 1) % e2 for index in range(pairs2)], dtype=np.int32)
+        weights2 = rng2.uniform(0.05, 0.95, pairs2).astype(np.float32)
+        act2 = np.empty((pairs2, n2), dtype=np.float32)
+        for pair, expert in enumerate(ids2):
+            gate_up = from_bf16(x2[pair // topk]) @ dequant_bf16(w13_2[expert], s13_2[expert]).T
+            gate_up *= g13_2[expert, 0]
+            gate, up = np.split(gate_up, 2)
+            act2[pair] = bf16_round(gate * (1.0 / (1.0 + np.exp(-gate))) * up)
+        out2 = np.empty((pairs2, k2), dtype=np.float32)
+        for pair, expert in enumerate(ids2):
+            result = act2[pair] @ dequant_bf16(w2_2[expert], s2_2[expert]).T
+            out2[pair] = bf16_round(result * weights2[pair] * g2_2[expert])
+        for name, expected in (("nvfp4_gate_up", act2), ("nvfp4_down", out2)):
+            default = specs[name]
+            grouped_fn = (
+                moe.nvfp4_gate_up_grouped_kernel if name == "nvfp4_gate_up"
+                else moe.nvfp4_down_grouped_kernel
+            )
+            by_label = dict(moe_variants(default, grouped_fn, n2 if name == "nvfp4_gate_up" else k2))
+            spec = by_label["splitk5_n32_k128_w4"]
+            fin = by_label["splitk5_n32_k128_w4_fin"]
+
+            def constants_of(build):
+                constants = {
+                    key: value for key, value in build.constants.items()
+                    if key not in ("E", "BLOCK_M")
+                }
+                constants.update(K=k2, N=n2, TOPK=topk)
+                return constants
+
+            splits = spec.constants["MOE_SPLITS"]
+            width = 2 * n2 if name == "nvfp4_gate_up" else k2
+            partials = np.full(splits * pairs2 * width, np.nan, dtype=np.float32)
+            metadata = [partials, block_expert_ids, block_count]
+            if name == "nvfp4_gate_up":
+                out = np.full((pairs2, n2), 0x7E7E, dtype=np.uint16)
+                arrays = [x2, w13_2, s13_2, g13_2, ids2, out, *metadata]
+                tiles = n2 // 32
+            else:
+                out = np.full((pairs2, k2), 0x7E7E, dtype=np.uint16)
+                arrays = [to_bf16(act2), w2_2, s2_2, g2_2, weights2, ids2, out, *metadata]
+                tiles = k2 // 32
+            launch(spec, (pairs2 * tiles * splits,), arrays, constants_of(spec), tokens=m2)
+            assert np.isfinite(partials).all(), f"{name} splitk partials unwritten"
+            launch(fin, (pairs2,), arrays, constants_of(fin), tokens=m2)
+            np.testing.assert_allclose(
+                from_bf16(out), expected, rtol=2e-2, atol=2e-2,
+                err_msg=f"{name}/splitk5 k={k2} n={n2}",
+            )
+            print(f"PASS {name}/splitk5 k={k2} n={n2} m={m2}", flush=True)
+
+    if splitk_only:
+        run_splitk_case()
+        return
 
     check_alignment(1, (np.arange(10) * 57 % 512).astype(np.int32), "m1")
     check_alignment(5, np.zeros(50, dtype=np.int32), "m5_all_expert0")
@@ -284,7 +360,7 @@ def run_checks(gpu=False):
             np.testing.assert_array_equal(out[pair_total:], 0x7E7E, err_msg=f"{tag} padding")
             if default_bits is None:
                 default_bits = out.copy()
-            elif label.startswith(("n16_", "grouped_")):
+            elif label.startswith(("n16_", "grouped_")) or label == "n64_k128_w4":
                 # Same BLOCK_K tiling and reduction order as the default build.
                 np.testing.assert_array_equal(out, default_bits, err_msg=f"{tag} vs default")
             else:
@@ -296,22 +372,39 @@ def run_checks(gpu=False):
                 )
             print(f"PASS {tag}", flush=True)
 
-    specs = {spec.name: spec for spec in kernel_specs() if spec.name.startswith("nvfp4_")}
     run_projection("nvfp4_gate_up", m, pairs, padded_pairs, ids, x, expected_act)
     run_projection("nvfp4_down", m, pairs, padded_pairs, ids, to_bf16(expected_act), expected_out)
     decode_variants = {
         "default", "gemv_n32_k256_w4", "gemv_n16_k128_w2",
         "gemv_n32_k128_w4", "splitk5_n32_k128_w4",
     }
+    # M=1 with ten distinct experts, as a real router selects.
+    ids_m1 = np.array([0, 3, 5, 7, 9, 11, 13, 15, 2, 4], dtype=np.int32)
+    act_m1, out_m1 = compute_expected(ids_m1, weights[:topk])
     run_projection(
-        "nvfp4_gate_up", 1, topk, topk, ids[:topk], x[:1], expected_act[:topk],
+        "nvfp4_gate_up", 1, topk, topk, ids_m1, x[:1], act_m1,
         only=decode_variants,
     )
     run_projection(
-        "nvfp4_down", 1, topk, topk, ids[:topk], to_bf16(expected_act[:topk]),
-        expected_out[:topk], only=decode_variants,
+        "nvfp4_down", 1, topk, topk, ids_m1, to_bf16(act_m1),
+        out_m1, only=decode_variants,
     )
+    # M=3: distinct experts within each token, experts shared across tokens.
+    ids_m3 = np.array(
+        list(range(10)) + list(range(5, 15)) + [15, 0, 5, 10, 1, 6, 11, 2, 7, 12],
+        dtype=np.int32,
+    )
+    act_m3, out_m3 = compute_expected(ids_m3, weights[: 3 * topk])
+    run_projection(
+        "nvfp4_gate_up", 3, 3 * topk, 3 * topk, ids_m3, x[:3], act_m3,
+        only=decode_variants,
+    )
+    run_projection(
+        "nvfp4_down", 3, 3 * topk, 3 * topk, ids_m3, to_bf16(act_m3),
+        out_m3, only=decode_variants,
+    )
+    run_splitk_case()
 
 
 if __name__ == "__main__":
-    run_checks(gpu="--gpu" in sys.argv)
+    run_checks(gpu="--gpu" in sys.argv, splitk_only="--splitk-only" in sys.argv)
