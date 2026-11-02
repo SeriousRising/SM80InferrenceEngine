@@ -123,7 +123,7 @@ impl TwoRankStep {
     /// sequential rank-0 payload D2H plus rank-1 input/payload staging.
     /// Peer: the copy's GPU time when phase timing recorded it, else its
     /// host enqueue time (the copy itself then waits inside rank 1's
-    /// staging fence, counted in rank-1 stage time).
+    /// rank-1 staging uploads, counted in rank-1 stage time).
     pub fn transfer_seconds(&self) -> f64 {
         match self.payload_mode {
             PpPayloadMode::Host => {
@@ -410,6 +410,18 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     /// Rank 0's PLE n-gram context (the two tokens before its next step).
     pub fn rank0_ngram_context(&self) -> Result<[i64; 2], ExecutorError> {
         self.rank0.ngram_context(self.request0)
+    }
+
+    /// Best-effort early page-in of rank 0's host rows for the next
+    /// verify step `[current, drafts...]` (PLE n-gram rows + embedding
+    /// rows). MTP drivers call this while the drafter (rank 1) produces
+    /// the drafts, so rank 0's gather in `run_verify` finds the pages
+    /// resident; a prefix of the drafts prefetches exactly that prefix's
+    /// rows. Pure hint — errors are dropped, semantics unchanged.
+    pub fn prefetch_rank0_verify(&self, current: i64, drafts: &[i32]) {
+        let mut ids = vec![current];
+        ids.extend(drafts.iter().map(|id| i64::from(*id)));
+        let _ = self.rank0.prefetch_token_inputs(self.request0, &ids);
     }
 
     #[cfg(test)]

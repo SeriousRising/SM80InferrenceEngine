@@ -905,7 +905,8 @@ fn timed_step_records_events_around_each_kernel_only_when_asked() {
     // Events come from the stream's pool once the first steps have created them.
     assert!(!mock::calls().contains(&Operation::EventCreate));
 
-    // Without kernel timing a step records only its start, the metadata fence and its end.
+    // Without kernel timing a step records only its start and end events
+    // (staging uploads ride the same stream; no metadata fence, Unit PP).
     let mut untimed = load(&ctx, &package, &directory);
     let request = untimed.acquire().unwrap();
     let decode = super::tests::decode(request, 1);
@@ -919,13 +920,13 @@ fn timed_step_records_events_around_each_kernel_only_when_asked() {
         .iter()
         .filter(|operation| **operation == Operation::EventRecord)
         .count();
-    assert_eq!(records, 3);
+    assert_eq!(records, 2);
 }
 
 #[test]
 fn timed_step_start_event_follows_input_staging() {
     // gpu_seconds must be launch work only: the start event is recorded after the
-    // staging uploads and their metadata fence, not before host staging.
+    // staging uploads, not before host staging.
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
@@ -2408,6 +2409,81 @@ fn range_commit_restores_every_layer_and_the_ple_state() {
     // Tokens 100 and 101 were accepted.
     assert_eq!(executor.slots[0].ngram_context, [100, 101]);
     assert_eq!(executor.slots[0].position, 2);
+}
+
+#[test]
+fn stage_breakdown_accounts_for_staging_and_prefetch_is_state_free() {
+    // Unit PP: the stage breakdown names every part of stage_inputs, the
+    // early prefetch touches no executor state and stages bit-identical
+    // PLE rows, and no event is synchronized between the staging uploads
+    // and the first kernel (the metadata fence is gone).
+    let ctx = context();
+    let package = range_package(2, true);
+    let directory = kernels();
+    let table = ple_directory();
+
+    let staged_rows = |prefetch: bool| {
+        let options = ple_options(&package, &table);
+        let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        if prefetch {
+            let (context, position, step_tokens) = {
+                let slot = executor.slots[0];
+                (slot.ngram_context, slot.position, slot.step_tokens)
+            };
+            executor
+                .prefetch_token_inputs(request, &[100, 101, 102])
+                .unwrap();
+            let slot = executor.slots[0];
+            assert_eq!(slot.ngram_context, context, "prefetch must not move state");
+            assert_eq!(slot.position, position);
+            assert_eq!(slot.step_tokens, step_tokens);
+            assert!(!slot.pending_step);
+            assert!(executor.prefetch_token_inputs(request, &[]).is_err());
+            assert!(
+                executor
+                    .prefetch_token_inputs(request, &[1, 2, 3, 4, 5, 6])
+                    .is_err()
+            );
+        }
+        mock::clear_calls();
+        let timing = executor.bench_step(&[decode(request, 3)]).unwrap();
+        let rows =
+            executor.ple.as_ref().unwrap().staged.as_slice().unwrap()[..3 * PLE_EMBED].to_vec();
+        (timing, rows, mock::calls())
+    };
+
+    let (timing, rows, calls) = staged_rows(true);
+    let (_, plain_rows, _) = staged_rows(false);
+    assert_eq!(rows, plain_rows, "prefetch must not change staged bytes");
+
+    let ple = timing.ple;
+    let accounted = timing.stage.named_seconds()
+        + timing.stage.other_seconds
+        + ple.ids_seconds
+        + ple.gather_seconds
+        + ple.dequant_seconds
+        + ple.upload_seconds;
+    assert!(
+        (accounted - timing.stage_inputs_seconds).abs() < 0.002,
+        "breakdown {accounted} vs stage_inputs {}",
+        timing.stage_inputs_seconds
+    );
+    assert_eq!(timing.stage.fence_seconds, 0.0);
+    assert!(timing.stage.uploads_seconds >= 0.0 && timing.stage.other_seconds >= 0.0);
+
+    let first_upload = calls
+        .iter()
+        .position(|operation| *operation == Operation::CopyHostToDevice)
+        .unwrap();
+    let first_launch = calls
+        .iter()
+        .position(|operation| *operation == Operation::LaunchKernel)
+        .unwrap();
+    assert!(
+        !calls[first_upload..first_launch].contains(&Operation::EventSynchronize),
+        "no fence sync between uploads and kernels: {calls:?}"
+    );
 }
 
 #[test]
@@ -4390,8 +4466,9 @@ fn step_driver_calls_do_not_grow_with_batch_or_tokens() {
         counts.push(calls.len());
     }
     // 117 launches, 16 uploads, 42 device copies (2 strided splits per HC mix, 2 for GDN's BA,
-    // 5 snapshot arrays per layer), and 3 event records, 2 waits and 1 elapsed-time read.
-    assert_eq!(counts, [181, 181, 181]);
+    // 5 snapshot arrays per layer), and 2 event records, 1 wait and 1 elapsed-time read
+    // (the staging metadata fence and its wait are gone, Unit PP).
+    assert_eq!(counts, [179, 179, 179]);
 }
 
 fn head_package() -> Vec<u8> {
@@ -5019,6 +5096,48 @@ fn mtp_drafter_steps_rewind_and_commit_counts_on_the_mock() {
     assert_eq!(round.drafts.len(), 1);
     assert_eq!(drafter.base_position(), 5);
     assert_eq!(drafter.committed_position().unwrap(), 5);
+    drafter.release().unwrap();
+}
+
+#[test]
+fn drafter_hook_reports_each_draft_prefix_as_it_is_produced() {
+    // Unit PP: the hook sees [d1], [d1, d2], ... while later draft steps
+    // are still ahead (that's what lets rank-0 prefetch overlap them),
+    // and the drafts are the unhooked path's.
+    use super::mtp::MtpDrafter;
+
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx, &directory);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let mut drafter = MtpDrafter::new(executor, host).unwrap();
+
+    let multi = |rows: usize| vec![0u16; rows * HC_WIDTH];
+    let mut seen: Vec<Vec<i32>> = Vec::new();
+    let round = drafter
+        .draft_after_target_with_hook(&[1, 2], &multi(2), 3, &mut |drafts| {
+            seen.push(drafts.to_vec());
+        })
+        .unwrap();
+    assert_eq!(seen.len(), 3);
+    for (index, prefix) in seen.iter().enumerate() {
+        assert_eq!(prefix.len(), index + 1);
+        assert_eq!(
+            *prefix,
+            round.drafts[..index + 1],
+            "prefixes of the final drafts"
+        );
+    }
     drafter.release().unwrap();
 }
 

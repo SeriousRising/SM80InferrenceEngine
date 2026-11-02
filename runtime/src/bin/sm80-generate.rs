@@ -9,9 +9,9 @@ use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::generate::{
     PpPayloadMode, PpPeerRequest, TwoRankGenerator, TwoRankStep,
 };
-use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round};
+use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, GemmFamily, Layer0Executor, MAX_TOKENS, MoeBackend,
+    ExecutorOptions, GemmBackend, GemmFamily, Layer0Executor, MAX_TOKENS, MoeBackend, StepTiming,
     open_host_tensors,
 };
 
@@ -398,6 +398,26 @@ fn margin_json(id: i32, margin: &sm80_runtime::executor::TokenMargin) -> Value {
     })
 }
 
+/// Breakdown of one rank's `stage_inputs_seconds` (Unit PP): PLE
+/// ids/gather/dequant/upload, the non-blocking prefetch issue, token
+/// embedding, QSA tables, upload enqueue, the staging fence wait and
+/// the residual. Sums to the rank's `*_stage_ms` up to timer resolution.
+fn stage_detail_json(timing: &StepTiming) -> Value {
+    json!({
+        "embed_ms": milliseconds(timing.stage.embed_seconds),
+        "ple_ids_ms": milliseconds(timing.ple.ids_seconds),
+        "ple_prefetch_ms": milliseconds(timing.stage.ple_prefetch_seconds),
+        "ple_gather_ms": milliseconds(timing.ple.gather_seconds),
+        "ple_dequant_ms": milliseconds(timing.ple.dequant_seconds),
+        "ple_upload_ms": milliseconds(timing.ple.upload_seconds),
+        "qsa_ms": milliseconds(timing.stage.qsa_seconds),
+        "uploads_ms": milliseconds(timing.stage.uploads_seconds),
+        // No staging fence since Unit PP; null rather than a measured 0.
+        "fence_ms": Value::Null,
+        "other_ms": milliseconds(timing.stage.other_seconds),
+    })
+}
+
 /// Wall-clock phase breakdown of one two-rank step (`--phase-timing`).
 /// GPU times are the step events; host times are `Instant`s around work
 /// that already synchronizes, so enabling this adds no sync. Fields the
@@ -410,6 +430,7 @@ fn phases_json(step: &TwoRankStep) -> Value {
     json!({
         "payload_mode": step.payload_mode.as_str(),
         "rank0_stage_ms": milliseconds(step.rank0.stage_inputs_seconds),
+        "rank0_stage_detail": stage_detail_json(&step.rank0),
         "rank0_enqueue_ms": milliseconds(
             step.rank0.host_enqueue_seconds - step.rank0.stage_inputs_seconds),
         "rank0_gpu_ms": milliseconds(step.rank0.gpu_seconds),
@@ -419,6 +440,7 @@ fn phases_json(step: &TwoRankStep) -> Value {
         "peer_enqueue_ms": peer.then(|| milliseconds(step.peer_enqueue_seconds)),
         "peer_copy_gpu_ms": step.peer_copy_gpu_seconds.map(milliseconds),
         "rank1_stage_ms": milliseconds(step.rank1.stage_inputs_seconds),
+        "rank1_stage_detail": stage_detail_json(&step.rank1),
         "rank1_enqueue_ms": milliseconds(
             step.rank1.host_enqueue_seconds - step.rank1.stage_inputs_seconds),
         "rank1_gpu_ms": milliseconds(step.rank1.gpu_seconds),
@@ -530,6 +552,34 @@ fn phase_summary(steps: &[Value]) -> Value {
             .collect();
         if let Some(value) = median(&values) {
             summary.insert((*key).into(), json!(value));
+        }
+    }
+    // Stage-detail medians stay nested under their rank's detail object.
+    const DETAIL_KEYS: &[&str] = &[
+        "embed_ms",
+        "ple_ids_ms",
+        "ple_prefetch_ms",
+        "ple_gather_ms",
+        "ple_dequant_ms",
+        "ple_upload_ms",
+        "qsa_ms",
+        "uploads_ms",
+        "fence_ms",
+        "other_ms",
+    ];
+    for detail in ["rank0_stage_detail", "rank1_stage_detail"] {
+        let mut detail_summary = serde_json::Map::new();
+        for key in DETAIL_KEYS {
+            let values: Vec<f64> = steps
+                .iter()
+                .filter_map(|step| step["phases"][detail][key].as_f64())
+                .collect();
+            if let Some(value) = median(&values) {
+                detail_summary.insert((*key).into(), json!(value));
+            }
+        }
+        if !detail_summary.is_empty() {
+            summary.insert(detail.into(), Value::Object(detail_summary));
         }
     }
     if summary.is_empty() {
@@ -700,8 +750,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 chunks[index + 1][0]
             });
             if is_last && arguments.max_tokens > 1 {
-                let round =
-                    drafter.draft_after_target(&next_ids, &step.multi_bf16, arguments.mtp)?;
+                // Page in rank 0's rows for the first verify step while
+                // the drafter (rank 1) produces its drafts (Unit PP).
+                let round = drafter.draft_after_target_with_hook(
+                    &next_ids,
+                    &step.multi_bf16,
+                    arguments.mtp,
+                    &mut |drafts_so_far| {
+                        generator.prefetch_rank0_verify(i64::from(step.next_token), drafts_so_far)
+                    },
+                )?;
                 draft_seconds += round.wall_seconds();
                 drafts = round.drafts;
             } else {
@@ -774,8 +832,21 @@ fn run() -> Result<(), Box<dyn Error>> {
             // (wall, glue, gpu, stage, download, commit) of the draft chain.
             let mut draft_phase: Option<(f64, f64, f64, f64, f64, f64)> = None;
             if !stopped_on_eos && generated_ids.len() < arguments.max_tokens {
-                let round =
-                    draft_next_round(drafter, &accepted, &drafts, &step.multi_bf16, arguments.mtp)?;
+                // The next verify step is [bonus, drafts...]; page in
+                // rank 0's PLE/embedding rows as each draft appears,
+                // overlapping the rest of the draft chain (Unit PP). The
+                // bonus token's rows can start before drafting at all.
+                generator.prefetch_rank0_verify(i64::from(accepted.bonus), &[]);
+                let round = draft_next_round_with_hook(
+                    drafter,
+                    &accepted,
+                    &drafts,
+                    &step.multi_bf16,
+                    arguments.mtp,
+                    &mut |drafts_so_far| {
+                        generator.prefetch_rank0_verify(i64::from(accepted.bonus), drafts_so_far)
+                    },
+                )?;
                 glue_seconds += round.glue_seconds();
                 draft_seconds += round.wall_seconds();
                 round_seconds += round.wall_seconds();
@@ -876,6 +947,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                     milliseconds(draft_wall),
                     milliseconds(host_glue),
                     milliseconds(round_seconds),
+                );
+                let detail = &step.rank0.stage;
+                println!(
+                    "spec round_stage round={} rank0_embed_ms={:.3} ple_ids_ms={:.3} \
+                     ple_prefetch_ms={:.3} ple_gather_ms={:.3} ple_dequant_ms={:.3} \
+                     ple_upload_ms={:.3} qsa_ms={:.3} uploads_ms={:.3} \
+                     other_ms={:.3}",
+                    accepted_counts.len(),
+                    milliseconds(detail.embed_seconds),
+                    milliseconds(step.rank0.ple.ids_seconds),
+                    milliseconds(detail.ple_prefetch_seconds),
+                    milliseconds(step.rank0.ple.gather_seconds),
+                    milliseconds(step.rank0.ple.dequant_seconds),
+                    milliseconds(step.rank0.ple.upload_seconds),
+                    milliseconds(detail.qsa_seconds),
+                    milliseconds(detail.uploads_seconds),
+                    milliseconds(detail.other_seconds),
                 );
             }
             steps.push(entry);
@@ -1050,13 +1138,23 @@ mod tests {
     }
 
     fn timed_step(mode: PpPayloadMode) -> TwoRankStep {
-        let rank0 = StepTiming {
+        let mut rank0 = StepTiming {
             stage_inputs_seconds: 0.001,
             host_enqueue_seconds: 0.003,
             gpu_seconds: 0.020,
             output_download_seconds: 0.002,
             ..StepTiming::default()
         };
+        // Unit PP stage breakdown: parts sum to stage_inputs_seconds.
+        rank0.stage.embed_seconds = 0.0002;
+        rank0.ple.ids_seconds = 0.0001;
+        rank0.stage.ple_prefetch_seconds = 0.00005;
+        rank0.ple.gather_seconds = 0.0003;
+        rank0.ple.dequant_seconds = 0.00005;
+        rank0.ple.upload_seconds = 0.00005;
+        rank0.stage.qsa_seconds = 0.0001;
+        rank0.stage.uploads_seconds = 0.0001;
+        rank0.stage.other_seconds = 0.00005;
         let rank1 = StepTiming {
             stage_inputs_seconds: 0.0015,
             host_enqueue_seconds: 0.004,
@@ -1096,6 +1194,15 @@ mod tests {
         assert!(phases["payload_download_ms"].is_null());
         assert_eq!(phases["argmax_download_ms"], 0.5);
         assert_eq!(phases["commit_rank1_ms"], 0.6);
+        // Stage detail (Unit PP): every named part present, in ms.
+        let detail = &phases["rank0_stage_detail"];
+        assert_eq!(detail["embed_ms"], 0.2);
+        assert_eq!(detail["ple_ids_ms"], 0.1);
+        assert_eq!(detail["ple_gather_ms"], 0.3);
+        assert_eq!(detail["ple_dequant_ms"], 0.05);
+        assert!(detail["fence_ms"].is_null());
+        assert_eq!(detail["other_ms"], 0.05);
+        assert!(phases["rank1_stage_detail"]["qsa_ms"].is_number());
         // Peer transfer reports the copy's GPU time when phase-timed.
         assert_eq!(peer["transfer_ms"], 0.4);
 
@@ -1112,6 +1219,8 @@ mod tests {
         let summary = phase_summary(&[peer, host]);
         assert_eq!(summary["rank0_gpu_ms"], 20.0);
         assert_eq!(summary["peer_copy_gpu_ms"], 0.4);
+        assert_eq!(summary["rank0_stage_detail"]["ple_gather_ms"], 0.3);
+        assert_eq!(summary["rank0_stage_detail"]["embed_ms"], 0.2);
         assert!(phase_summary(&[]).is_null());
     }
 

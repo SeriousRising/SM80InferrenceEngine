@@ -1217,15 +1217,53 @@ pub struct GraphStepInfo {
     pub replay: bool,
 }
 
+/// Named parts of `stage_inputs_seconds` beyond the PLE four in
+/// [`PleTiming`]. Collected with host `Instant`s only — never an extra
+/// synchronization — so the fields are valid with or without phase
+/// timing. `embed + ple_prefetch + ple(ids+gather+dequant+upload) + qsa
+/// + uploads + fence + other == stage_inputs_seconds` up to timer
+/// resolution (`other` is the residual: zeroing, metadata fills, gaps).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageTiming {
+    /// Host token-embedding gather into staging (rank 0's embed path).
+    pub embed_seconds: f64,
+    /// Issuing the PLE + embedding `MADV_WILLNEED` prefetches (non-blocking).
+    pub ple_prefetch_seconds: f64,
+    /// QSA positions / request-slot / page-table staging and uploads.
+    pub qsa_seconds: f64,
+    /// Enqueue of the layer-input and metadata/input H2D copies.
+    pub uploads_seconds: f64,
+    /// Wait for the staging uploads to complete on the stream. Zero: the
+    /// uploads are ordered before the kernels on the same stream and the
+    /// pinned staging buffers are released by the step-end event sync,
+    /// so staging no longer blocks on a metadata fence (Unit PP).
+    pub fence_seconds: f64,
+    /// Residual staging time not named above.
+    pub other_seconds: f64,
+}
+
+impl StageTiming {
+    /// Sum of the named parts (without the PLE four, without `other`).
+    pub fn named_seconds(&self) -> f64 {
+        self.embed_seconds
+            + self.ple_prefetch_seconds
+            + self.qsa_seconds
+            + self.uploads_seconds
+            + self.fence_seconds
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StepTiming {
     pub host_enqueue_seconds: f64,
-    /// Input staging and uploads including PLE, up to the metadata fence; the rest of
+    /// Input staging and uploads including PLE; the rest of
     /// `host_enqueue_seconds` is launch and per-token snapshot-copy enqueue.
     pub stage_inputs_seconds: f64,
     pub ple: PleTiming,
+    /// Breakdown of `stage_inputs_seconds` (Unit PP).
+    pub stage: StageTiming,
     /// GPU time between the step's start and end events. The start event is recorded
-    /// after input staging and its metadata fence, so this is launch work only.
+    /// after input staging, so this is launch work only.
     pub gpu_seconds: f64,
     pub output_download_seconds: f64,
     pub kernels: Vec<KernelTiming>,
@@ -1393,6 +1431,8 @@ pub struct Layer0Executor<'ctx> {
     generation_step: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
     timing_stamp: Cell<TimingStamp>,
+    /// Latest `stage_inputs` breakdown, copied into each `StepTiming`.
+    stage_timing: StageTiming,
 }
 
 impl<'ctx> Layer0Executor<'ctx> {
@@ -2078,6 +2118,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 generation_step: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
+                stage_timing: StageTiming::default(),
             },
             timing,
         ))
@@ -2153,6 +2194,42 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// The slot's PLE n-gram context (the two tokens before its next step).
     pub fn ngram_context(&self, request: Request) -> Result<[i64; 2], ExecutorError> {
         Ok(self.slots[self.validate_request(request)?].ngram_context)
+    }
+
+    /// Starts paging in the host rows a step of `token_ids` for `request`
+    /// would gather — its PLE n-gram rows (hashed against the slot's
+    /// committed context) and its embedding rows — without touching any
+    /// executor state, stream or staging buffer. Callers run it early
+    /// (MTP: while the drafter produces the verify tokens on the other
+    /// rank) so `stage_inputs` finds the pages resident. Ids for a
+    /// prefix of the step's tokens are the same ids the full step
+    /// computes, so a partial list (drafts known so far) is exact, not
+    /// speculative. `stage_inputs` issues the same hints again; repeats
+    /// are harmless.
+    pub fn prefetch_token_inputs(
+        &self,
+        request: Request,
+        token_ids: &[i64],
+    ) -> Result<(), ExecutorError> {
+        let index = self.validate_request(request)?;
+        if token_ids.is_empty() || token_ids.len() > MAX_TOKENS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "prefetch takes 1..={MAX_TOKENS} token ids"
+            )));
+        }
+        if let Some(ple) = &self.ple {
+            let ids = ple
+                .host
+                .hash
+                .ids(token_ids, &self.slots[index].ngram_context);
+            ple.host.prefetch(&ids);
+        }
+        if let Some((_, table)) = self.embedding.as_ref().and_then(|host| host.get(EMBEDDING)) {
+            for &id in token_ids {
+                prefetch_embedding_row(table, id);
+            }
+        }
+        Ok(())
     }
 
     /// Whether steps run the mixer + lm_head + argmax tail (rank 1 or the MTP drafter).
@@ -2705,7 +2782,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// next step here must stage this payload's request first (the
     /// two-rank generator always steps a single request). Stage that step
     /// with `DecodeRequest::device_inputs`; its other uploads and the
-    /// staging fence stay on this stream after the copy, so no extra
+    /// staging uploads stay on this stream after the copy, so no extra
     /// cross-stream wait is needed once the source step has completed
     /// (generation steps synchronize before returning). Peer access must
     /// already be enabled between the contexts.
@@ -2789,7 +2866,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.stage_injections(batch, injections)?;
             }
             let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
-            // Recorded after the staging fence, so gpu_seconds is launch work only and
+            // Recorded after staging, so gpu_seconds is launch work only and
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
             if injections.is_some() {
@@ -2821,6 +2898,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .ple
                     .as_ref()
                     .map_or_else(PleTiming::default, |ple| ple.timing),
+                stage: self.stage_timing,
                 gpu_seconds: f64::from(start.elapsed_time(&end)?) / 1000.0,
                 output_download_seconds: 0.0,
                 kernels,
@@ -3015,7 +3093,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// the eager warmup, and nothing in `launch_step` allocates, synchronizes, downloads
     /// or records events (per-kernel timing events are suppressed for the capture
     /// enqueue; step boundary events stay outside). Not capture-safe, and kept outside:
-    /// `stage_inputs` (host PLE gather, uploads, metadata fence), `initialize`,
+    /// `stage_inputs` (host PLE gather, uploads), `initialize`,
     /// `commit` and output downloads.
     fn launch_step_graphed(
         &mut self,
@@ -3089,8 +3167,46 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Only the compact prefix is ever read on device (grids are sized by
         // token/request counts), so zero and upload just that prefix; the
         // uploaded bytes for every read region are unchanged.
+        let stage_started = Instant::now();
+        let mut stage = StageTiming::default();
         let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
         let lengths = staging_lengths(batch.len(), total);
+        // PLE n-gram ids first (they need only token ids and the committed
+        // context), then non-blocking prefetches of the PLE rows and the
+        // embedding rows this step will gather: the kernel pages them in
+        // while the rest of staging runs, instead of the gather faulting
+        // on each scattered row of the ~51 GB mapped table serially. The
+        // staged bytes are unchanged; only when their pages arrive moves.
+        let mut ple_ids: Vec<i64> = Vec::new();
+        let mut ple_ids_seconds = 0.0f64;
+        if let Some(ple) = &self.ple {
+            let ids_started = Instant::now();
+            ple_ids.reserve(total * ple.host.hash.heads());
+            for decode in batch {
+                let slot = &mut self.slots[decode.request.slot_index()];
+                slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
+                ple_ids.extend(ple.host.hash.ids(&decode.token_ids, &slot.ngram_context));
+            }
+            ple_ids_seconds = ids_started.elapsed().as_secs_f64();
+            let prefetch_started = Instant::now();
+            ple.host.prefetch(&ple_ids);
+            stage.ple_prefetch_seconds = prefetch_started.elapsed().as_secs_f64();
+        }
+        if let Some((_, table)) = self.embedding.as_ref().and_then(|host| host.get(EMBEDDING)) {
+            let prefetch_started = Instant::now();
+            for decode in batch {
+                if decode.mtp_glue.is_some()
+                    || decode.device_inputs
+                    || !decode.tokens_bf16.is_empty()
+                {
+                    continue;
+                }
+                for &id in &decode.token_ids {
+                    prefetch_embedding_row(table, id);
+                }
+            }
+            stage.ple_prefetch_seconds += prefetch_started.elapsed().as_secs_f64();
+        }
         self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
         self.staging.pending_block.as_mut_slice()?[..lengths.pending_block].fill(0);
         self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
@@ -3140,7 +3256,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .as_ref()
                         .and_then(|host| host.get(EMBEDDING))
                         .expect("validated batch");
+                    let embed_started = Instant::now();
                     embed_token(table, decode.token_ids[token], target);
+                    stage.embed_seconds += embed_started.elapsed().as_secs_f64();
                 } else {
                     target.copy_from_slice(
                         &decode.tokens_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH],
@@ -3172,6 +3290,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.staging.query_starts.as_mut_slice()?[batch.len()] = compact as i32;
         self.staging.ones.as_mut_slice()?[..lengths.ones].fill(1);
+        let qsa_started = Instant::now();
         if let Some(qsa) = &mut self.qsa {
             let pages = qsa.max_context / PAGE;
             let mut token = 0;
@@ -3210,17 +3329,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 batch.len() * pages,
             )?;
         }
+        stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
         if let Some(ple) = &mut self.ple {
-            let started = Instant::now();
-            let mut ids = Vec::with_capacity(compact * ple.host.hash.heads());
-            for decode in batch {
-                let slot = &mut self.slots[decode.request.slot_index()];
-                slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
-                ids.extend(ple.host.hash.ids(&decode.token_ids, &slot.ngram_context));
-            }
+            // Ids were hashed (and their rows prefetched) at the top of
+            // staging; gather/dequant/upload keep their own timings.
             let gather_started = Instant::now();
             let fp8 = &mut ple.fp8[..compact * PLE_EMBED];
-            ple.host.gather(&ids, fp8).map_err(ExecutorError::Ple)?;
+            ple.host.gather(&ple_ids, fp8).map_err(ExecutorError::Ple)?;
             let dequant_started = Instant::now();
             ple.host
                 .dequantize(fp8, &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED]);
@@ -3231,12 +3346,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 compact * PLE_EMBED,
             )?;
             ple.timing = PleTiming {
-                ids_seconds: (gather_started - started).as_secs_f64(),
+                ids_seconds: ple_ids_seconds,
                 gather_seconds: (dequant_started - gather_started).as_secs_f64(),
                 dequant_seconds: (upload_started - dequant_started).as_secs_f64(),
                 upload_seconds: upload_started.elapsed().as_secs_f64(),
             };
         }
+        let uploads_started = Instant::now();
         if let Some(inputs) = &mut self.layer_inputs {
             inputs.used = batch.iter().any(|decode| !decode.layer_inputs.is_empty());
             if inputs.used {
@@ -3316,7 +3432,26 @@ impl<'ctx> Layer0Executor<'ctx> {
             lengths.has_pending,
         )?;
         stream.copy_from_host_prefix_async(&staging.ones, &scratch.ones, lengths.ones)?;
-        self.stream.record_event()?.synchronize()?;
+        stage.uploads_seconds = uploads_started.elapsed().as_secs_f64();
+        // No metadata fence sync (Unit PP): every upload above is on this
+        // stream ahead of the kernels that read it, so stream ordering
+        // already makes the staged bytes visible; the pinned staging
+        // buffers stay in flight until the step-end event sync in
+        // `run_timed_inner` (or the next stream sync) releases them, and
+        // nothing reads or rewrites them host-side in between. The old
+        // record+synchronize here made the host wait out the uploads —
+        // and anything else still queued on the stream — before it could
+        // enqueue the step's kernels. `fence_seconds` stays in the
+        // breakdown at zero so phase reports keep the field.
+        let ple_seconds = self.ple.as_ref().map_or(0.0, |ple| {
+            ple.timing.ids_seconds
+                + ple.timing.gather_seconds
+                + ple.timing.dequant_seconds
+                + ple.timing.upload_seconds
+        });
+        stage.other_seconds =
+            (stage_started.elapsed().as_secs_f64() - stage.named_seconds() - ple_seconds).max(0.0);
+        self.stage_timing = stage;
         Ok(compact as u32)
     }
 
@@ -5827,6 +5962,16 @@ impl<'ctx> Staging<'ctx> {
 
 /// One token's HC streams from the BF16 embedding table: vLLM repeats the row once per stream
 /// (model.py:539-540). `id` is in range (checked by the caller).
+/// Starts paging in token `id`'s embedding row (bounds-checked hint; an
+/// out-of-range id is skipped here and still rejected by batch validation).
+fn prefetch_embedding_row(table: &[u8], id: i64) {
+    let Ok(id) = usize::try_from(id) else { return };
+    let row = id * HIDDEN_SIZE * 2;
+    if let Some(bytes) = table.get(row..row + HIDDEN_SIZE * 2) {
+        crate::host_tensors::prefetch_mapped(bytes);
+    }
+}
+
 fn embed_token(table: &[u8], id: i64, target: &mut [u16]) {
     let row = id as usize * HIDDEN_SIZE * 2;
     let (first, rest) = target.split_at_mut(HIDDEN_SIZE);
