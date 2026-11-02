@@ -4713,10 +4713,16 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
         assert_eq!(
             mock::uploads()
                 .iter()
-                .filter(|upload| upload.bytes == MAX_TOKENS * MAX_REQUESTS * HC_WIDTH * 2)
+                .filter(|upload| upload.bytes == tokens * HC_WIDTH * 2)
                 .count(),
             2,
-            "rank-0 input and rank-1 payload uploads"
+            "rank-0 input and rank-1 payload uploads (compact prefix only)"
+        );
+        assert!(
+            mock::uploads()
+                .iter()
+                .all(|upload| upload.bytes != MAX_TOKENS * MAX_REQUESTS * HC_WIDTH * 2),
+            "no step uploads the full 16x5 staging buffer"
         );
         expected_position += tokens as i64;
         assert_eq!(
@@ -4725,4 +4731,53 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
         );
     }
     generator.release().unwrap();
+}
+
+#[test]
+fn perf_step_runs_synthetic_steps_and_stamps_families() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    // Kernel timing is an ExecutorOptions flag the mock `load` does not take;
+    // load through the options path the CLI uses, minus strict shapes.
+    let mut executor = load(&ctx, &package, &directory);
+    executor.kernel_timing = true;
+    let report = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .expect("synthetic perf steps on the mock driver");
+    assert_eq!(report.tokens, 5);
+    assert_eq!(report.benchmark.steps.len(), 2);
+    let kernels = &report.benchmark.steps[0].kernels;
+    assert_eq!(kernels.len(), 29, "one stamped timing per launch");
+    assert!(kernels.iter().all(|kernel| kernel.layer == Some(0)));
+    assert!(kernels.iter().all(|kernel| kernel.layer_kind == "gdn"));
+    let families: Vec<&str> = kernels.iter().map(|kernel| kernel.family).collect();
+    for expected in [
+        "hc",
+        "gdn_projection",
+        "gdn_conv_recurrent",
+        "router",
+        "moe",
+    ] {
+        assert!(
+            families.contains(&expected),
+            "missing {expected} in {families:?}"
+        );
+    }
+    assert!(!families.contains(&"other"), "{families:?}");
+    let moe = kernels
+        .iter()
+        .find(|kernel| kernel.name == "nvfp4_gate_up")
+        .unwrap();
+    assert_eq!(moe.family, "moe");
+    let recurrent = kernels
+        .iter()
+        .find(|kernel| kernel.name == "fused_sigmoid_gating_delta_rule_update")
+        .unwrap();
+    assert_eq!(recurrent.family, "gdn_conv_recurrent");
 }

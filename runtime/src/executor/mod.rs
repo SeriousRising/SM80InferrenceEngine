@@ -7,6 +7,7 @@ pub mod generate;
 mod grid;
 mod manifest;
 pub mod npz;
+pub mod perf;
 pub mod qsa;
 pub mod replay;
 mod tuning;
@@ -862,6 +863,31 @@ pub struct LoadTiming {
 pub struct KernelTiming {
     pub name: String,
     pub gpu_seconds: f64,
+    /// Report family (`perf::TimingSection::family`, or the name fallback
+    /// `perf::classify_kernel` outside a marked section).
+    pub family: &'static str,
+    /// Decoder layer the launch belongs to; the final head uses the last layer.
+    pub layer: Option<u32>,
+    /// `gdn`, `qsa`, `head`, or `-` outside a layer.
+    pub layer_kind: &'static str,
+}
+
+/// Section stamp `timed` copies onto each timed kernel (docs/perf-step.md).
+#[derive(Clone, Copy, Debug)]
+struct TimingStamp {
+    section: perf::TimingSection,
+    layer: Option<u32>,
+    layer_kind: &'static str,
+}
+
+impl Default for TimingStamp {
+    fn default() -> Self {
+        Self {
+            section: perf::TimingSection::Other,
+            layer: None,
+            layer_kind: "-",
+        }
+    }
 }
 
 /// Host time of the PLE lookup within one step's enqueue.
@@ -919,6 +945,9 @@ struct GraphKey {
 
 struct TimedKernel<'ctx> {
     name: String,
+    family: &'static str,
+    layer: Option<u32>,
+    layer_kind: &'static str,
     start: Event<'ctx>,
     end: Event<'ctx>,
 }
@@ -1040,6 +1069,7 @@ pub struct Layer0Executor<'ctx> {
     dump_worst_top: usize,
     record_kernel_timing: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
+    timing_stamp: Cell<TimingStamp>,
 }
 
 impl<'ctx> Layer0Executor<'ctx> {
@@ -1634,6 +1664,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
+                timing_stamp: Cell::new(TimingStamp::default()),
             },
             timing,
         ))
@@ -2120,6 +2151,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.slots[index].pending_step = true;
         }
         self.timed_kernels.borrow_mut().clear();
+        self.timing_stamp.set(TimingStamp::default());
         self.record_kernel_timing.set(self.kernel_timing);
         let result = (|| {
             let host_started = Instant::now();
@@ -2147,6 +2179,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     Ok(KernelTiming {
                         name: kernel.name.clone(),
                         gpu_seconds: f64::from(kernel.start.elapsed_time(&kernel.end)?) / 1000.0,
+                        family: kernel.family,
+                        layer: kernel.layer,
+                        layer_kind: kernel.layer_kind,
                     })
                 })
                 .collect::<Result<Vec<_>, CudaError>>()?;
@@ -2392,10 +2427,15 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn stage_inputs(&mut self, batch: &[DecodeRequest]) -> Result<u32, ExecutorError> {
-        self.staging.inputs.as_mut_slice()?.fill(0);
-        self.staging.pending_block.as_mut_slice()?.fill(0);
-        self.staging.pending_injection.as_mut_slice()?.fill(0);
-        self.staging.has_pending.as_mut_slice()?.fill(0);
+        // Only the compact prefix is ever read on device (grids are sized by
+        // token/request counts), so zero and upload just that prefix; the
+        // uploaded bytes for every read region are unchanged.
+        let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        let lengths = staging_lengths(batch.len(), total);
+        self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
+        self.staging.pending_block.as_mut_slice()?[..lengths.pending_block].fill(0);
+        self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
+        self.staging.has_pending.as_mut_slice()?[..lengths.has_pending].fill(0);
         let mut compact = 0;
         for (request_index, decode) in batch.iter().enumerate() {
             let slot_index = decode.request.slot_index();
@@ -2444,7 +2484,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         self.staging.query_starts.as_mut_slice()?[batch.len()] = compact as i32;
-        self.staging.ones.as_mut_slice()?.fill(1);
+        self.staging.ones.as_mut_slice()?[..lengths.ones].fill(1);
         if let Some(qsa) = &mut self.qsa {
             let pages = qsa.max_context / PAGE;
             let mut token = 0;
@@ -2467,12 +2507,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                     *target = (slot_index * pages + page) as i32;
                 }
             }
-            self.stream
-                .copy_from_host_async(&qsa.staged_positions, &qsa.positions)?;
-            self.stream
-                .copy_from_host_async(&qsa.staged_request_slot, &qsa.request_slot)?;
-            self.stream
-                .copy_from_host_async(&qsa.staged_page_table, &qsa.page_table)?;
+            self.stream.copy_from_host_prefix_async(
+                &qsa.staged_positions,
+                &qsa.positions,
+                total,
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &qsa.staged_request_slot,
+                &qsa.request_slot,
+                batch.len(),
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &qsa.staged_page_table,
+                &qsa.page_table,
+                batch.len() * pages,
+            )?;
         }
         if let Some(ple) = &mut self.ple {
             let started = Instant::now();
@@ -2489,8 +2538,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple.host
                 .dequantize(fp8, &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED]);
             let upload_started = Instant::now();
-            self.stream
-                .copy_from_host_async(&ple.staged, &ple.embeddings)?;
+            self.stream.copy_from_host_prefix_async(
+                &ple.staged,
+                &ple.embeddings,
+                compact * PLE_EMBED,
+            )?;
             ple.timing = PleTiming {
                 ids_seconds: (gather_started - started).as_secs_f64(),
                 gather_seconds: (dequant_started - gather_started).as_secs_f64(),
@@ -2513,30 +2565,59 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let staging = &self.staging;
         let scratch = &self.scratch;
-        self.stream
-            .copy_from_host_async(&staging.inputs, &scratch.inputs)?;
-        self.stream
-            .copy_from_host_async(&staging.pending_block, &scratch.pending_block)?;
-        self.stream
-            .copy_from_host_async(&staging.pending_injection, &scratch.pending_injection)?;
-        self.stream
-            .copy_from_host_async(&staging.conv_indices, &scratch.conv_indices)?;
-        self.stream
-            .copy_from_host_async(&staging.causal_conv_indices, &scratch.causal_conv_indices)?;
-        self.stream
-            .copy_from_host_async(&staging.recurrent_indices, &scratch.recurrent_indices)?;
-        self.stream
-            .copy_from_host_async(&staging.token_request, &scratch.token_request)?;
-        self.stream
-            .copy_from_host_async(&staging.query_starts, &scratch.query_starts)?;
-        self.stream
-            .copy_from_host_async(&staging.conv_accepted, &scratch.conv_accepted)?;
-        self.stream
-            .copy_from_host_async(&staging.recurrent_accepted, &scratch.recurrent_accepted)?;
-        self.stream
-            .copy_from_host_async(&staging.has_pending, &scratch.has_pending)?;
-        self.stream
-            .copy_from_host_async(&staging.ones, &scratch.ones)?;
+        let stream = &self.stream;
+        stream.copy_from_host_prefix_async(&staging.inputs, &scratch.inputs, lengths.inputs)?;
+        stream.copy_from_host_prefix_async(
+            &staging.pending_block,
+            &scratch.pending_block,
+            lengths.pending_block,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.pending_injection,
+            &scratch.pending_injection,
+            lengths.pending_injection,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.conv_indices,
+            &scratch.conv_indices,
+            lengths.per_request,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.causal_conv_indices,
+            &scratch.causal_conv_indices,
+            lengths.per_request_tokens,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.recurrent_indices,
+            &scratch.recurrent_indices,
+            lengths.per_request_tokens,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.token_request,
+            &scratch.token_request,
+            lengths.has_pending,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.query_starts,
+            &scratch.query_starts,
+            lengths.query_starts,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.conv_accepted,
+            &scratch.conv_accepted,
+            lengths.per_request,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.recurrent_accepted,
+            &scratch.recurrent_accepted,
+            lengths.per_request,
+        )?;
+        stream.copy_from_host_prefix_async(
+            &staging.has_pending,
+            &scratch.has_pending,
+            lengths.has_pending,
+        )?;
+        stream.copy_from_host_prefix_async(&staging.ones, &scratch.ones, lengths.ones)?;
         self.stream.record_event()?.synchronize()?;
         Ok(compact as u32)
     }
@@ -2570,6 +2651,14 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// the previous layer's streams/pending. The graph path only ever passes `false`.
     fn launch_step(&self, tokens: u32, batch: u32, isolated: bool) -> Result<(), ExecutorError> {
         for (position, &layer) in self.layers.iter().enumerate() {
+            self.set_timing_layer(
+                layer,
+                if self.states[position].qsa().is_some() {
+                    "qsa"
+                } else {
+                    "gdn"
+                },
+            );
             // The first layer takes the staged inputs and entry pending; later layers take the
             // previous layer's streams and same-token pending block/injection (model.py:535-543),
             // or the capture-mode injections staged for this layer.
@@ -2654,6 +2743,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .save_snapshots(&self.stream, position, tokens as usize)?;
         }
         if self.pipeline_payload && !isolated {
+            self.set_timing_section(perf::TimingSection::Hc);
             self.launch(
                 "hc_combine",
                 tokens,
@@ -2677,6 +2767,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Final HC mixer + lm_head + argmax (docs/rank1.md). Consumes the last layer's
     /// delayed tuple: streams in `streams_b`, pending block/injection from its MLP mix.
     fn launch_final_head(&self, tokens: u32) -> Result<(), ExecutorError> {
+        self.timing_stamp.set(TimingStamp {
+            section: perf::TimingSection::FinalHead,
+            layer: self.layers.last().copied(),
+            layer_kind: "head",
+        });
         self.launch(
             "hc_combine",
             tokens,
@@ -2766,6 +2861,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         tokens: u32,
         batch: u32,
     ) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::Ple);
         let prefix = format!("layers.{layer}.ple.");
         self.gemm(
             &ple.embeddings,
@@ -2824,6 +2920,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         streams: &DeviceBuffer<'ctx, u16>,
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::Hc);
         let prefix = format!("layers.{layer}.{role}_hyper_connection.");
         self.launch(
             "hc_gemma_rms_norm",
@@ -2904,6 +3001,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::GdnProjection);
         let name = |suffix: &str| format!("layers.{layer}.linear_attn.{suffix}");
         let states = self.states[position].gdn().expect("a GDN layer");
         // Diagnostic (ExecutorOptions::qkvz_bf16, defaulting to SM80_QKVZ_BF16 at load):
@@ -2956,6 +3054,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tokens as usize,
             )?;
         }
+        self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
         self.launch(
             "gdn_conv_history",
             tokens,
@@ -3043,6 +3142,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 RMS_EPS.into(),
             ],
         )?;
+        self.set_timing_section(perf::TimingSection::GdnProjection);
         self.gemm(
             &self.scratch.gated,
             &name("out_proj.weight"),
@@ -3063,6 +3163,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         tokens: u32,
         batch: u32,
     ) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::QsaAttention);
         let scratch = self.qsa.as_ref().expect("QSA scratch");
         let step = QsaStep {
             tokens,
@@ -3171,6 +3272,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::Router);
         let router_logits = &self.scratch.router_logits[position];
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
@@ -3185,6 +3287,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.router_weights.as_arg(),
             ],
         )?;
+        self.set_timing_section(perf::TimingSection::Moe);
         let gate_up_build = self.moe_build("nvfp4_gate_up", batch);
         let down_build = self.moe_build("nvfp4_down", batch);
         if gate_up_build.name.starts_with("grouped_") || down_build.name.starts_with("grouped_") {
@@ -3678,6 +3781,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
+    fn set_timing_layer(&self, layer: u32, layer_kind: &'static str) {
+        self.timing_stamp.set(TimingStamp {
+            section: perf::TimingSection::Hc,
+            layer: Some(layer),
+            layer_kind,
+        });
+    }
+
+    fn set_timing_section(&self, section: perf::TimingSection) {
+        let mut stamp = self.timing_stamp.get();
+        stamp.section = section;
+        self.timing_stamp.set(stamp);
+    }
+
     fn timed(
         &self,
         name: impl FnOnce() -> String,
@@ -3689,8 +3806,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         let start = self.stream.record_event()?;
         enqueue()?;
         let end = self.stream.record_event()?;
+        let name = name();
+        let stamp = self.timing_stamp.get();
+        let family = if stamp.section == perf::TimingSection::Other {
+            perf::classify_kernel(&name)
+        } else {
+            stamp.section.family()
+        };
         self.timed_kernels.borrow_mut().push(TimedKernel {
-            name: name(),
+            name,
+            family,
+            layer: stamp.layer,
+            layer_kind: stamp.layer_kind,
             start,
             end,
         });
@@ -4750,6 +4877,34 @@ struct Staging<'ctx> {
     has_pending: PinnedBuffer<'ctx, i32>,
     ones: PinnedBuffer<'ctx, i32>,
     position: PinnedBuffer<'ctx, i64>,
+}
+
+/// Element counts of the staging prefix one step reads on device. Per-request
+/// index buffers keep their `request * MAX_TOKENS` row layout, so their
+/// prefix is `batch * MAX_TOKENS`, not the compact token count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StagingLengths {
+    pub inputs: usize,
+    pub pending_block: usize,
+    pub pending_injection: usize,
+    pub per_request: usize,
+    pub per_request_tokens: usize,
+    pub query_starts: usize,
+    pub has_pending: usize,
+    pub ones: usize,
+}
+
+pub(crate) fn staging_lengths(batch: usize, total_tokens: usize) -> StagingLengths {
+    StagingLengths {
+        inputs: total_tokens * HC_WIDTH,
+        pending_block: total_tokens * HIDDEN_SIZE,
+        pending_injection: total_tokens * HC_STREAMS,
+        per_request: batch,
+        per_request_tokens: batch * MAX_TOKENS,
+        query_starts: batch + 1,
+        has_pending: total_tokens,
+        ones: total_tokens,
+    }
 }
 
 impl<'ctx> Staging<'ctx> {

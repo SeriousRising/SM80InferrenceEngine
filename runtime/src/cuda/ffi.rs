@@ -26,6 +26,9 @@ type DeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, DeviceHandle) 
 type ContextCreate = unsafe extern "C" fn(*mut ContextHandle, c_uint, DeviceHandle) -> DriverResult;
 type ContextDestroy = unsafe extern "C" fn(ContextHandle) -> DriverResult;
 type ContextSetCurrent = unsafe extern "C" fn(ContextHandle) -> DriverResult;
+type DeviceCanAccessPeer =
+    unsafe extern "C" fn(*mut c_int, DeviceHandle, DeviceHandle) -> DriverResult;
+type ContextEnablePeerAccess = unsafe extern "C" fn(ContextHandle, c_uint) -> DriverResult;
 type StreamCreate = unsafe extern "C" fn(*mut StreamHandle, c_uint) -> DriverResult;
 type StreamDestroy = unsafe extern "C" fn(StreamHandle) -> DriverResult;
 type StreamSynchronize = unsafe extern "C" fn(StreamHandle) -> DriverResult;
@@ -152,6 +155,8 @@ pub(crate) struct DriverApi {
     context_create: ContextCreate,
     context_destroy: ContextDestroy,
     context_set_current: ContextSetCurrent,
+    device_can_access_peer: DeviceCanAccessPeer,
+    context_enable_peer_access: ContextEnablePeerAccess,
     stream_create: StreamCreate,
     stream_destroy: StreamDestroy,
     stream_synchronize: StreamSynchronize,
@@ -214,6 +219,8 @@ impl Driver {
             context_create: ContextCreate = "cuCtxCreate" / "cuCtxCreate_v2",
             context_destroy: ContextDestroy = "cuCtxDestroy" / "cuCtxDestroy_v2",
             context_set_current: ContextSetCurrent = "cuCtxSetCurrent" / "cuCtxSetCurrent",
+            device_can_access_peer: DeviceCanAccessPeer = "cuDeviceCanAccessPeer" / "cuDeviceCanAccessPeer",
+            context_enable_peer_access: ContextEnablePeerAccess = "cuCtxEnablePeerAccess" / "cuCtxEnablePeerAccess",
             stream_create: StreamCreate = "cuStreamCreate" / "cuStreamCreate",
             stream_destroy: StreamDestroy = "cuStreamDestroy" / "cuStreamDestroy_v2",
             stream_synchronize: StreamSynchronize = "cuStreamSynchronize" / "cuStreamSynchronize",
@@ -327,6 +334,28 @@ impl Driver {
         self.check(
             unsafe { (self.api.context_destroy)(context) },
             "cuCtxDestroy",
+        )
+    }
+
+    pub(crate) fn device_can_access_peer(
+        &self,
+        device: DeviceHandle,
+        peer: DeviceHandle,
+    ) -> Result<bool> {
+        let mut can_access = 0;
+        // SAFETY: can_access is a valid output pointer and both handles came from cuDeviceGet.
+        self.check(
+            unsafe { (self.api.device_can_access_peer)(&mut can_access, device, peer) },
+            "cuDeviceCanAccessPeer",
+        )?;
+        Ok(can_access != 0)
+    }
+
+    pub(crate) fn context_enable_peer_access(&self, peer: ContextHandle) -> Result<()> {
+        // SAFETY: the caller made its own context current; peer is a live context handle.
+        self.check(
+            unsafe { (self.api.context_enable_peer_access)(peer, 0) },
+            "cuCtxEnablePeerAccess",
         )
     }
 
@@ -841,6 +870,8 @@ pub(crate) mod mock {
         ContextCreate,
         ContextDestroy,
         ContextSetCurrent,
+        DeviceCanAccessPeer,
+        ContextEnablePeerAccess,
         StreamCreate,
         StreamDestroy,
         StreamSynchronize,
@@ -1122,13 +1153,30 @@ pub(crate) mod mock {
         result
     }
 
-    unsafe extern "C" fn device_get(device: *mut DeviceHandle, _: c_int) -> DriverResult {
+    unsafe extern "C" fn device_get(device: *mut DeviceHandle, ordinal: c_int) -> DriverResult {
         let result = record(Operation::DeviceGet);
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *device = 7 };
+            unsafe { *device = 7 + ordinal };
         }
         result
+    }
+
+    unsafe extern "C" fn device_can_access_peer(
+        can_access: *mut c_int,
+        device: DeviceHandle,
+        peer: DeviceHandle,
+    ) -> DriverResult {
+        let result = record(Operation::DeviceCanAccessPeer);
+        if result == 0 {
+            // SAFETY: mock receives the same valid output pointer as the real driver.
+            unsafe { *can_access = c_int::from(device != peer) };
+        }
+        result
+    }
+
+    unsafe extern "C" fn context_enable_peer_access(_: ContextHandle, _: c_uint) -> DriverResult {
+        record(Operation::ContextEnablePeerAccess)
     }
 
     unsafe extern "C" fn device_get_attribute(
@@ -1788,6 +1836,8 @@ pub(crate) mod mock {
             context_create,
             context_destroy,
             context_set_current,
+            device_can_access_peer,
+            context_enable_peer_access,
             stream_create,
             stream_destroy,
             stream_synchronize,

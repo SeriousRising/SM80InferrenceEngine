@@ -8,6 +8,41 @@ fn context() -> Context {
     Context::with_driver(mock::driver(), 0).unwrap()
 }
 
+#[test]
+fn peer_access_probe_and_prefix_copy_go_through_the_driver() {
+    let context = context();
+    // The mock has two devices; a device cannot peer with itself.
+    assert!(context.can_access_peer(1).unwrap());
+    assert!(!context.can_access_peer(0).unwrap());
+    assert!(matches!(
+        context.can_access_peer(2),
+        Err(CudaError::InvalidDevice {
+            ordinal: 2,
+            count: 2
+        })
+    ));
+    let peer = Context::with_driver(mock::driver(), 1).unwrap();
+    context.enable_peer_access(&peer).unwrap();
+    let calls = mock::calls();
+    assert!(calls.contains(&Operation::DeviceCanAccessPeer));
+    assert!(calls.contains(&Operation::ContextEnablePeerAccess));
+
+    let stream = context.stream().unwrap();
+    let host = context.allocate_pinned::<u16>(8).unwrap();
+    let device = context.allocate::<u16>(8).unwrap();
+    stream
+        .copy_from_host_prefix_async(&host, &device, 3)
+        .unwrap();
+    assert!(matches!(
+        stream.copy_from_host_prefix_async(&host, &device, 9),
+        Err(CudaError::InvalidLength { .. })
+    ));
+    assert!(matches!(
+        stream.copy_from_host_prefix_async(&host, &device, 0),
+        Err(CudaError::InvalidLength { .. })
+    ));
+}
+
 fn expect_driver_error<T>(result: Result<T>, expected: &'static str) {
     match result {
         Err(CudaError::Driver {

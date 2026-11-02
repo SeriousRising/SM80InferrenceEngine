@@ -1,0 +1,430 @@
+//! Per-family step timing (docs/perf-step.md): classifies the kernels of one
+//! executor step into the families the perf report aggregates, and runs the
+//! synthetic timing-only step (`layer0-run --perf-step`) that needs no E1
+//! reference, no capture and no output downloads.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+use crate::cuda::Context;
+use crate::execution_package::ExecutionPackage;
+
+use super::e1::{BenchmarkReport, PhaseTiming, TimingSummary, benchmark_report};
+use super::{
+    DecodeRequest, ExecutorError, ExecutorOptions, HC_WIDTH, KernelTiming, Layer0Executor,
+    MAX_TOKENS, StepTiming,
+};
+
+/// The launch section a kernel belongs to; set by the executor before each
+/// section launches so the generic GEMM names (`cublas_bf16_gemm`,
+/// `bf16_gemm`) still land in the right family.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TimingSection {
+    #[default]
+    Other,
+    /// HC combine/mix launches around the token mixer and MLP.
+    Hc,
+    /// GDN in/out projections (qkvz BF16 or W8A16, ba, out_proj).
+    GdnProjection,
+    /// GDN causal conv, recurrent delta-rule update and their unpack/norm.
+    GdnConvRecurrent,
+    /// The whole QSA attention section (docs/kernels-qsa.md).
+    QsaAttention,
+    /// Router GEMM plus `router_top10`.
+    Router,
+    /// Expert projections, alignment, shared expert and the final reduce.
+    Moe,
+    /// PLE kv projection, gate and short conv (host lookup is in `PleTiming`).
+    Ple,
+    /// Final HC mixer, lm_head GEMM and argmax.
+    FinalHead,
+}
+
+impl TimingSection {
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::Hc => "hc",
+            Self::GdnProjection => "gdn_projection",
+            Self::GdnConvRecurrent => "gdn_conv_recurrent",
+            Self::QsaAttention => "qsa_attention",
+            Self::Router => "router",
+            Self::Moe => "moe",
+            Self::Ple => "ple",
+            Self::FinalHead => "final_head",
+        }
+    }
+}
+
+/// Family for a kernel launched outside a marked section (tuners, future
+/// call sites). Section-stamped timings never reach this fallback.
+pub fn classify_kernel(name: &str) -> &'static str {
+    let base = name.split('/').next().unwrap_or(name);
+    match base {
+        "nvfp4_gate_up"
+        | "nvfp4_down"
+        | "moe_align_block_size"
+        | "moe_reduce_shared_gate"
+        | "silu_and_mul" => "moe",
+        "router_top10" => "router",
+        "gdn_conv_history"
+        | "causal_conv1d_update"
+        | "gdn_unpack_qkv"
+        | "fused_sigmoid_gating_delta_rule_update"
+        | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
+        "w8a16_gemm" => "gdn_projection",
+        "qsa_qk_norm_rope_cache"
+        | "qsa_index_prep"
+        | "qsa_index_scores"
+        | "qsa_select"
+        | "qsa_attention"
+        | "qsa_attention_split"
+        | "qsa_attention_merge" => "qsa_attention",
+        "hc_combine" | "hc_gemma_rms_norm" | "hc_lowrank_silu" | "hc_gated_mix" => "hc",
+        "ple_gate" | "ple_short_conv" => "ple",
+        "lm_argmax" => "final_head",
+        _ => "other",
+    }
+}
+
+/// Median GPU seconds and launch count of one family over benchmark steps.
+#[derive(Clone, Debug)]
+pub struct FamilyBenchmark {
+    pub family: String,
+    pub gpu: TimingSummary,
+    /// Launches per step (from the first step; fixed for a step shape).
+    pub launches: usize,
+}
+
+/// Median GPU seconds of one (layer, family) cell over benchmark steps.
+#[derive(Clone, Debug)]
+pub struct LayerFamilyBenchmark {
+    pub layer: u32,
+    /// `gdn`, `qsa`, `head` or `-` for launches outside a layer.
+    pub layer_kind: String,
+    pub family: String,
+    pub gpu: TimingSummary,
+    pub launches: usize,
+}
+
+fn summarize(values: Vec<f64>) -> TimingSummary {
+    let mut values = values;
+    values.sort_by(f64::total_cmp);
+    let percentile = |p: f64| values[((values.len() - 1) as f64 * p) as usize];
+    TimingSummary {
+        median_seconds: percentile(0.5),
+        p10_seconds: percentile(0.1),
+        p90_seconds: percentile(0.9),
+    }
+}
+
+fn aggregate<K: Clone + Ord>(
+    steps: &[StepTiming],
+    key: fn(&KernelTiming) -> K,
+) -> Vec<(K, TimingSummary, usize)> {
+    let mut samples = BTreeMap::<K, Vec<f64>>::new();
+    let mut launches = BTreeMap::<K, usize>::new();
+    for (index, step) in steps.iter().enumerate() {
+        let mut totals = BTreeMap::<K, f64>::new();
+        let mut counts = BTreeMap::<K, usize>::new();
+        for kernel in &step.kernels {
+            let cell = key(kernel);
+            *totals.entry(cell.clone()).or_default() += kernel.gpu_seconds;
+            *counts.entry(cell).or_default() += 1;
+        }
+        for (cell, total) in totals {
+            samples.entry(cell).or_default().push(total);
+        }
+        if index == 0 {
+            launches = counts;
+        }
+    }
+    samples
+        .into_iter()
+        .map(|(cell, values)| {
+            let count = launches.get(&cell).copied().unwrap_or(0);
+            (cell, summarize(values), count)
+        })
+        .collect()
+}
+
+/// Per-family medians over `steps`, slowest first.
+pub fn family_benchmarks(steps: &[StepTiming]) -> Vec<FamilyBenchmark> {
+    let mut families: Vec<_> = aggregate(steps, |kernel| kernel.family.to_owned())
+        .into_iter()
+        .map(|(family, gpu, launches)| FamilyBenchmark {
+            family,
+            gpu,
+            launches,
+        })
+        .collect();
+    families.sort_by(|a, b| b.gpu.median_seconds.total_cmp(&a.gpu.median_seconds));
+    families
+}
+
+/// Per-(layer, family) medians over `steps`, by layer then slowest first.
+pub fn layer_family_benchmarks(steps: &[StepTiming]) -> Vec<LayerFamilyBenchmark> {
+    let mut cells: Vec<_> = aggregate(steps, |kernel| {
+        (
+            kernel.layer.unwrap_or(u32::MAX),
+            kernel.layer_kind.to_owned(),
+            kernel.family.to_owned(),
+        )
+    })
+    .into_iter()
+    .map(
+        |((layer, layer_kind, family), gpu, launches)| LayerFamilyBenchmark {
+            layer,
+            layer_kind,
+            family,
+            gpu,
+            launches,
+        },
+    )
+    .collect();
+    cells.sort_by(|a, b| {
+        a.layer
+            .cmp(&b.layer)
+            .then(b.gpu.median_seconds.total_cmp(&a.gpu.median_seconds))
+    });
+    cells
+}
+
+/// Step GPU time no timed kernel accounts for: the untimed D2D copies
+/// (HC split copies, B/A split, `save_snapshots`) plus launch gaps, median.
+pub fn unaccounted_seconds(steps: &[StepTiming]) -> Option<f64> {
+    if steps.is_empty() || steps.iter().all(|step| step.kernels.is_empty()) {
+        return None;
+    }
+    let mut values: Vec<f64> = steps
+        .iter()
+        .map(|step| {
+            step.gpu_seconds
+                - step
+                    .kernels
+                    .iter()
+                    .map(|kernel| kernel.gpu_seconds)
+                    .sum::<f64>()
+        })
+        .collect();
+    values.sort_by(f64::total_cmp);
+    Some(values[values.len() / 2])
+}
+
+#[derive(Clone, Debug)]
+pub struct PerfReport {
+    pub layers: Vec<u32>,
+    pub tokens: usize,
+    pub warmup_steps: usize,
+    pub timing: PhaseTiming,
+    pub benchmark: BenchmarkReport,
+}
+
+/// Synthetic timing-only steps: one fresh request of `tokens` zero BF16
+/// stream rows (token id 1 for PLE), `warmup_steps` discarded steps, then
+/// `benchmark_steps` timed steps through `bench_step` — no downloads, no
+/// reference compare. Shape-true for every family; MoE routing of zero
+/// inputs may pick fewer distinct experts than real activations, so read
+/// grouped-MoE medians against a capture-step `--kernel-timing` run.
+pub fn run_perf_step(
+    ctx: &Context,
+    package_path: impl AsRef<Path>,
+    kernels_dir: impl AsRef<Path>,
+    tokens: usize,
+    warmup_steps: usize,
+    benchmark_steps: usize,
+    options: &ExecutorOptions,
+) -> Result<PerfReport, ExecutorError> {
+    if !(1..=MAX_TOKENS).contains(&tokens) || benchmark_steps == 0 {
+        return Err(ExecutorError::InvalidBatch(
+            "perf-step needs 1..=5 tokens and at least one benchmark step".to_owned(),
+        ));
+    }
+    let mut timing = PhaseTiming::default();
+    let package_path = package_path.as_ref();
+    let started = Instant::now();
+    let mapped = crate::host_tensors::MappedFile::open(package_path).map_err(|source| {
+        ExecutorError::Io {
+            path: package_path.to_owned(),
+            source,
+        }
+    })?;
+    let package_bytes = mapped.bytes();
+    timing.package_read_seconds = started.elapsed().as_secs_f64();
+    let (options, host_seconds) = super::open_host_tensors(package_bytes, options)?;
+    timing.host_table_seconds = host_seconds;
+    let package = ExecutionPackage::parse(package_bytes)?;
+    let (executor, load_timing) =
+        Layer0Executor::load_with_options(ctx, package, kernels_dir, &options)?;
+    timing.load = load_timing;
+    run_perf_with_executor(executor, tokens, warmup_steps, benchmark_steps, timing)
+}
+
+pub(super) fn run_perf_with_executor(
+    mut executor: Layer0Executor<'_>,
+    tokens: usize,
+    warmup_steps: usize,
+    benchmark_steps: usize,
+    mut timing: PhaseTiming,
+) -> Result<PerfReport, ExecutorError> {
+    let layers = executor.layers().to_vec();
+    let request = executor.acquire()?;
+    executor.initialize_fresh(request)?;
+    let decode = DecodeRequest {
+        request,
+        tokens_bf16: vec![0; tokens * HC_WIDTH],
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+    };
+    for _ in 0..warmup_steps {
+        executor.bench_step(std::slice::from_ref(&decode))?;
+        executor.commit(request, tokens - 1)?;
+    }
+    let mut steps = Vec::with_capacity(benchmark_steps);
+    for _ in 0..benchmark_steps {
+        steps.push(executor.bench_step(std::slice::from_ref(&decode))?);
+        executor.commit(request, tokens - 1)?;
+    }
+    executor.release(request)?;
+    let benchmark = benchmark_report(steps);
+    timing.step = benchmark
+        .steps
+        .first()
+        .cloned()
+        .unwrap_or_else(StepTiming::default);
+    Ok(PerfReport {
+        layers,
+        tokens,
+        warmup_steps,
+        timing,
+        benchmark,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kernel(
+        name: &str,
+        family: &'static str,
+        layer: u32,
+        kind: &'static str,
+        ms: f64,
+    ) -> KernelTiming {
+        KernelTiming {
+            name: name.to_owned(),
+            gpu_seconds: ms / 1000.0,
+            family,
+            layer: Some(layer),
+            layer_kind: kind,
+        }
+    }
+
+    fn step(gpu_ms: f64, kernels: Vec<KernelTiming>) -> StepTiming {
+        StepTiming {
+            gpu_seconds: gpu_ms / 1000.0,
+            kernels,
+            ..StepTiming::default()
+        }
+    }
+
+    #[test]
+    fn classify_covers_every_family_and_variant_names() {
+        assert_eq!(classify_kernel("nvfp4_gate_up/grouped_m16"), "moe");
+        assert_eq!(classify_kernel("router_top10"), "router");
+        assert_eq!(
+            classify_kernel("fused_sigmoid_gating_delta_rule_update"),
+            "gdn_conv_recurrent"
+        );
+        assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
+        assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
+        assert_eq!(classify_kernel("hc_gated_mix"), "hc");
+        assert_eq!(classify_kernel("ple_short_conv"), "ple");
+        assert_eq!(classify_kernel("lm_argmax"), "final_head");
+        assert_eq!(classify_kernel("bf16_gemm"), "other");
+        assert_eq!(classify_kernel("something_new"), "other");
+    }
+
+    #[test]
+    fn section_families_match_the_report_names() {
+        assert_eq!(TimingSection::GdnProjection.family(), "gdn_projection");
+        assert_eq!(TimingSection::QsaAttention.family(), "qsa_attention");
+        assert_eq!(TimingSection::FinalHead.family(), "final_head");
+        assert_eq!(TimingSection::Other.family(), "other");
+    }
+
+    #[test]
+    fn families_sum_per_step_then_take_the_median() {
+        let steps = vec![
+            step(
+                10.0,
+                vec![
+                    kernel("nvfp4_gate_up", "moe", 0, "gdn", 3.0),
+                    kernel("nvfp4_down", "moe", 0, "gdn", 2.0),
+                    kernel("hc_combine", "hc", 0, "gdn", 1.0),
+                ],
+            ),
+            step(
+                12.0,
+                vec![
+                    kernel("nvfp4_gate_up", "moe", 0, "gdn", 4.0),
+                    kernel("nvfp4_down", "moe", 0, "gdn", 3.0),
+                    kernel("hc_combine", "hc", 0, "gdn", 1.0),
+                ],
+            ),
+        ];
+        let families = family_benchmarks(&steps);
+        assert_eq!(families.len(), 2);
+        assert_eq!(families[0].family, "moe");
+        assert_eq!(families[0].launches, 2);
+        assert!((families[0].gpu.median_seconds - 0.005).abs() < 1e-12);
+        assert_eq!(families[1].family, "hc");
+        let unaccounted = unaccounted_seconds(&steps).expect("timed steps");
+        assert!((unaccounted - 0.004).abs() < 1e-12, "{unaccounted}");
+    }
+
+    #[test]
+    fn layer_cells_keep_layer_kind_and_order() {
+        let steps = vec![step(
+            9.0,
+            vec![
+                kernel("qsa_attention", "qsa_attention", 3, "qsa", 4.0),
+                kernel("cublas_bf16_gemm", "gdn_projection", 0, "gdn", 2.0),
+                kernel("lm_argmax", "final_head", 47, "head", 1.0),
+            ],
+        )];
+        let cells = layer_family_benchmarks(&steps);
+        assert_eq!(cells.len(), 3);
+        assert_eq!((cells[0].layer, cells[0].layer_kind.as_str()), (0, "gdn"));
+        assert_eq!((cells[1].layer, cells[1].layer_kind.as_str()), (3, "qsa"));
+        assert_eq!((cells[2].layer, cells[2].layer_kind.as_str()), (47, "head"));
+    }
+
+    #[test]
+    fn staging_prefixes_cover_exactly_the_read_regions() {
+        // Decode shapes of the perf report: 1x1 and 1x5. HC_WIDTH is 10240.
+        let one = super::super::staging_lengths(1, 1);
+        assert_eq!(one.inputs, 10240);
+        assert_eq!(one.pending_block, 2560);
+        assert_eq!(one.per_request_tokens, 5);
+        assert_eq!(one.query_starts, 2);
+        let five = super::super::staging_lengths(1, 5);
+        assert_eq!(five.inputs, 5 * 10240);
+        assert_eq!(five.has_pending, 5);
+        // The full buffers stage 16 requests x 5 tokens; prefixes must be
+        // far below that at decode shapes and equal to it only at 16x5.
+        assert!(five.inputs < 16 * 5 * 10240);
+        let full = super::super::staging_lengths(16, 80);
+        assert_eq!(full.inputs, 16 * 5 * 10240);
+        assert_eq!(full.per_request_tokens, 16 * 5);
+    }
+
+    #[test]
+    fn unaccounted_is_none_without_kernel_timing() {
+        assert_eq!(unaccounted_seconds(&[]), None);
+        assert_eq!(unaccounted_seconds(&[step(5.0, Vec::new())]), None);
+    }
+}
