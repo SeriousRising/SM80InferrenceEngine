@@ -83,7 +83,8 @@ class Driver:
         values = []
         for value, argument in zip(arguments, spec["arguments"], strict=True):
             if argument["type"].startswith("*"):
-                values.append(ctypes.c_uint64(int(value)))
+                pointer = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
+                values.append(ctypes.c_uint64(pointer))
             else:
                 assert argument["type"] == "i32"
                 values.append(ctypes.c_int32(int(value)))
