@@ -1709,7 +1709,7 @@ impl CaptureComparison {
     }
 
     /// Per-token exclusion of router-exception tokens, `[native, reference]`.
-    fn record_token(
+    pub(super) fn record_token(
         &mut self,
         name: &str,
         native: &[f32],

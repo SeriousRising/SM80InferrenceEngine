@@ -4300,3 +4300,153 @@ fn max_context_must_be_a_page_multiple_before_anything_is_allocated() {
         assert_eq!(mock::allocated_bytes(), allocated);
     }
 }
+
+/// Layers 24..=47 in the real [linear x3, full] pattern plus the final head; no PLE.
+fn rank1_package() -> Vec<u8> {
+    let qsa = |layer: u32| layer % 4 == 3;
+    let mut tensors: Vec<_> = (24..=47)
+        .flat_map(|layer| {
+            let mixer: &[TensorSpec] = if qsa(layer) { QSA_TENSOR_SPECS } else { &[] };
+            TENSOR_SPECS
+                .iter()
+                .filter(move |spec| !(qsa(layer) && spec.name.starts_with("linear_attn.")))
+                .chain(mixer)
+                .map(move |spec| {
+                    (
+                        format!("layers.{layer}.{}", spec.name),
+                        spec.dtype,
+                        vec![1],
+                        vec![0; spec.dtype.byte_width() as usize],
+                    )
+                })
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS {
+        tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    build_package(&tensors, &["shape hybrid_decode 24-47 1 16 4".to_owned()])
+}
+
+#[test]
+fn rank1_range_24_47_with_final_head_runs_from_the_pp_payload() {
+    let ctx = context();
+    let package = rank1_package();
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert_eq!(executor.layers(), (24..=47).collect::<Vec<_>>());
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    assert_eq!(kinds.iter().filter(|qsa| **qsa).count(), 6);
+    assert!(executor.footprint().qsa_cache > 0);
+    assert_eq!(executor.footprint().allocated(), mock::allocated_bytes());
+    // The PP payload is the materialized [T, 10240] rank_output: streams in,
+    // no entry pending, no embedding (decode() models exactly that).
+    let requests: Vec<_> = (0..2).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor
+            .initialize(request, &fresh_state_for(&kinds))
+            .unwrap();
+    }
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 2)).collect();
+    assert!(decodes.iter().all(|decode| decode.entry_pending.is_none()));
+    mock::clear_launches();
+    let output = executor.step(&decodes).unwrap();
+    assert_eq!(output.layers.len(), 24);
+    assert_eq!(output.layers[23].layer, 47);
+    assert_eq!(output.head.len(), 2);
+    for head in &output.head {
+        assert_eq!(head.sample_bf16.len(), 2 * HIDDEN_SIZE);
+        assert_eq!(head.logits_bf16.len(), 2 * VOCAB_SIZE);
+        assert_eq!(head.argmax.len(), 2);
+    }
+    let launches = mock::launches();
+    let tail: Vec<&str> = launches[launches.len() - 8..]
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(tail[7], "lm_argmax_kernel");
+    // Six QSA layers ran their attention sections in one step.
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name == "qsa_select_kernel")
+            .count(),
+        6
+    );
+}
+
+#[test]
+#[ignore = "set SM80_E1_RANK1_DIR to the directory holding e1-range24-47-* references"]
+fn real_e1_rank1_references_parse_through_the_mock_executor() {
+    let directory = PathBuf::from(std::env::var_os("SM80_E1_RANK1_DIR").unwrap());
+    let ctx = context();
+    let package = rank1_package();
+    let (kernels, qsa) = (kernels(), qsa_kernels());
+    for shape in ["s0-b1-s0", "s1-b4-s4", "s2-b16-s2"] {
+        let options = ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            ..ExecutorOptions::default()
+        };
+        let executor = load_range(&ctx, &package, &kernels, &options).unwrap();
+        // Mock device memory reads back zeros: only names, shapes and plumbing are checked.
+        let report = e1::run_e1_with_executor(
+            executor,
+            directory.join(format!("e1-range24-47-{shape}.inputs.npz")),
+            directory.join(format!("e1-range24-47-{shape}.npz")),
+        )
+        .unwrap();
+        assert!(
+            !report
+                .failures
+                .iter()
+                .any(|failure| failure.contains("missing")),
+            "{:?}",
+            report.failures
+        );
+    }
+}
+
+#[test]
+#[ignore = "set SM80_CAPTURE_RANK1_DIR to a rank24/ capture directory (layers 24-47)"]
+fn real_capture_rank1_replays_through_the_mock_executor() {
+    let directory = PathBuf::from(std::env::var_os("SM80_CAPTURE_RANK1_DIR").unwrap());
+    let ctx = context();
+    let package = rank1_package();
+    let (kernels, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        layer_inputs: true,
+        ..ExecutorOptions::default()
+    };
+    let executor = load_range(&ctx, &package, &kernels, &options).unwrap();
+    mock::clear_launches();
+    // Mock device memory reads back zeros: schedule, parsing and plumbing only.
+    let report = replay::replay_with_executor(
+        executor,
+        &directory,
+        &replay::ReplayOptions {
+            envelope: None,
+            benchmark_steps: 0,
+        },
+        e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert!(!report.passed);
+    let steps = mock::launches()
+        .iter()
+        .filter(|launch| launch.name == "lm_argmax_kernel")
+        .count();
+    println!("rank-1 replayed {steps} chunks");
+    assert!(steps > 0);
+}

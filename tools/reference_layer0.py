@@ -1025,6 +1025,10 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--speculative", type=int, default=0, choices=range(5))
+    parser.add_argument("--head", action="store_true",
+                        help="append final-mixer + lm_head outputs (range must end at layer 47)")
+    parser.add_argument("--uncompressed", action="store_true",
+                        help="write stored (not deflated) NPZ files")
     parser.add_argument(
         "--layers",
         default="0",
@@ -1098,11 +1102,28 @@ def main() -> None:
             for name, value in vars(output).items():
                 if isinstance(value, np.ndarray):
                     arrays[prefix + name] = value
+    if args.head:
+        if layer_indices[-1] != 47:
+            parser.error("--head requires the range to end at layer 47")
+        from reference_rank1 import FinalHeadReference
+
+        head = FinalHeadReference.from_checkpoint(args.checkpoint)
+        for request, output in enumerate(outputs[-1]):
+            result = head.forward(
+                output.streams.reshape(len(output.streams), -1),
+                output.pending_block,
+                output.pending_injection,
+            )
+            arrays[f"request_{request}_head_sample"] = result.sample
+            arrays[f"request_{request}_head_logits"] = result.logits
+            arrays[f"request_{request}_head_argmax"] = result.argmax
+            arrays[f"request_{request}_head_near_tie"] = result.near_tie
     input_output = args.input_output or args.output.with_name(args.output.stem + ".inputs.npz")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     input_output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(args.output, **arrays)
-    np.savez_compressed(input_output, **input_arrays)
+    save = np.savez if args.uncompressed else np.savez_compressed
+    save(args.output, **arrays)
+    save(input_output, **input_arrays)
     report = {
         "output": str(args.output),
         "input": str(input_output),

@@ -325,6 +325,53 @@ ssh vm131 'cd SM80InferrenceEngine && sha256sum .local/packages/layers0-23.ref.q
 # Both kernel sets in the serving image, no network (unchanged since Unit T; rebuild after the sync).
 ```
 
+## PP rank 1: layers 24-47 + final head (prepared, not run)
+
+`docs/rank1.md` has the model semantics. Prepared on the desktop without a GPU; nothing in this section has run on SM80.
+
+- By-reference package `.local/packages/layers24-47.ref.qep`: 778,606,016 bytes, sha256 `dc82b1996f1fedaf549388e61ecfe9e815ff74455313d49ce92aa1283f16eeed`, 54 embedded tensors (0.70 GiB: the 18 GDN layers' computed W8A16 q+scale and BF16-to-F32 `A_log`, the only non-byte-preserving transforms), 563 multi-range device tensors and 86,519 ranges. Exported in 18 s with `python3 tools/export_package.py --layers 24-47 --head --mtp --reference-weights --checkpoint .local/model-full --output .local/packages/layers24-47.ref.qep`. The head (mixer + `lm_head`, 1.20 GiB of ranges) and all 31 `mtp.*` tensors (4.86 GiB of ranges, carried unexecuted and never uploaded) are by-reference like the layers, so nothing rank-1-specific stays embedded. Rust CPU validation: the package parses and validates, the checkpoint ranges hash-check on open, `RangeReference` loads the GDN prefix 24-26 (the Rust range reference is GDN-only) and `FinalHeadReference` loads through the same ranges; the embedded twin is `.local/packages/layers24-47-head.qep` (39,671,070,976 bytes, sha256 `40a3ebff49dce705bffa05e7491c84690d4434bd022c200b223b6be2c0db8708`, 586 tensors, no MTP section).
+- Device footprint (derived the same way the loader computes it; it prints the exact figure as `device_footprint` and checks it before allocating): uploaded weights 36.93 GiB (embedded 0.70 + ranges 41.08 − MTP 4.86 not uploaded), GDN state 4.66 GiB (18 layers, as rank 0), QSA caches 0.785 GiB at `--max-context 4096`, QSA scratch 0.03, step scratch about 0.11 (rank 0's 0.07 plus the head's 39.7 MB logits buffer), cuBLASLt workspace 0.03, plus the 1 GiB reserve: about 43.6 GiB in total. `--device 1` selects GPU 1, where vLLM's rank 1 runs.
+- E1 references `.local/e1-range24-47-{s0-b1-s0,s1-b4-s4,s2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 24-47 --head --uncompressed --checkpoint .local/model-full`, 12 s / 81 s / 187 s wall including load and write; stored NPZ, 59 MB / 1.2 GB / 2.8 GB). `--head` appends `request_N_head_{sample,logits,argmax,near_tie}` from the tie-aware NumPy head; E1 compares them at the fixed `layer_output`/`logits` tolerances and gates argmax outside near-tie rows (top-2 within 1 BF16 ulp). All three parse through the mock executor with the 24-47 range and `--final-head` (`SM80_E1_RANK1_DIR=$PWD/../.local cargo test --release --lib real_e1_rank1 -- --ignored` from `runtime/`, 73 s), and a mock test steps the full 24-47 range from the PP payload (streams in, no entry pending, no embedding) through all six QSA layers and the head with an exact footprint match.
+- Capture variant `experiments/vllm/capture-rank1.json`: `SM80_CAPTURE_FIRST_LAYER=24`, `SM80_CAPTURE_LAYERS=24-47`, `SM80_CAPTURE_FULL_LAYERS=24-27`, `SM80_CAPTURE_FINAL=1`. The record starts at layer 24 in the PP-rank-1 worker, light boundary arrays for 28-47, `final_multi`/`final_sample` and the sampled logits rows (top-32, full last row, argmax) at the tail; records land in `$SM80_CAPTURE_DIR/rank24/` so the two workers never share file names. `tools/compare_range.py --layers 24-47` replays chained from the captured layer-24 payload and isolated per layer with the same sticky rules as rank 0, and runs the final head in both modes (`final_sample`/`logits` pools under layer 47, tie-aware argmax and top-k against the sampled rows it can map: every step token on decode steps, the last token on prefill steps). `layer0-run --replay` accepts the same capture directory (point it at the `rank24/` subdirectory), feeds chained from the same payload, and gates the native head against the layer-47 envelope entries with the same sampled-row mapping and near-tie exemption (computed from the native logits gap).
+
+### Window steps
+
+Before the window (desktop, no GPU): the rank-1 capture needs its own approved window, like rank 0's. The E1 references and package above are already built; ship them with the sync.
+
+```sh
+VARIANT=experiments/vllm/capture-rank1.json CAPTURE_NAME=rank1 bash tools/capture_window.sh 45
+CAP=$(ls -d .local/captures/rank1-* | tail -1)
+python3 tools/inspect_capture.py "$CAP"                        # rank24/ steps, layers 24-47, light 28-47
+python3 tools/compare_range.py "$CAP/rank24" --checkpoint .local/model-full --layers 24-47 \
+  --output .local/replay/rank1.json --envelope-output .local/replay/rank1.envelope.json
+(cd runtime && SM80_CAPTURE_RANK1_DIR=$PWD/../$CAP/rank24 cargo test --release --lib real_capture_rank1_replays -- --ignored --nocapture)
+rsync -a --info=progress2 .local/packages/layers24-47.ref.qep vm131:SM80InferrenceEngine/.local/packages/
+rsync -a .local/e1-range24-47-* vm131:SM80InferrenceEngine/.local/
+rsync -a "$CAP" vm131:SM80InferrenceEngine/.local/captures/
+rsync -a .local/replay/rank1.envelope.json vm131:SM80InferrenceEngine/.local/replay/
+ssh vm131 'cd SM80InferrenceEngine && sha256sum .local/packages/layers24-47.ref.qep'   # dc82b199...
+```
+
+GPU window, from `runtime/` on VM131 (rank 1 is GPU 1; `--device 1` throughout). Loop 1 needs no new capture; loop 2 is the acceptance gate after the rank-1 capture.
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+RANGE="--package ../.local/packages/layers24-47.ref.qep --checkpoint-dir $PLE --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-tuning ../.local/timing/moe-tuning.json --device 1 --layers 24-47 --final-head"
+# 1. E1 timing + fixed-tolerance gate of the full rank (b1, b4 with S=4, b16 with S=2).
+for shape in s0-b1-s0 s1-b4-s4 s2-b16-s2; do
+  cargo run --release --bin layer0-run -- $RANGE \
+    --input ../.local/e1-range24-47-$shape.inputs.npz --expected ../.local/e1-range24-47-$shape.npz \
+    --bench 50 --timing-json ../.local/timing/range24-47-$shape.json
+done
+# 2. After the rank-1 capture: the 24-47 + head gate (chained from the PP payload + isolated).
+CAP=../.local/captures/$(ls ../.local/captures | grep '^rank1-' | tail -1)/rank24
+cargo run --release --bin layer0-run -- $RANGE \
+  --capture "$CAP" --replay ../.local/replay/rank1.envelope.json \
+  --bench 50 --timing-json ../.local/timing/rank1-replay.json
+```
+
+As with rank 0, E1's `OVERALL` also covers the 0-3 capture envelopes, so read the per-layer `fixed=` lines and the `final head` lines; the replay is the acceptance gate. Triage mirrors rank 0, plus: `final head argmax mismatches` with clean `final_sample` points at the lm_head GEMM or `lm_argmax`; a `final_sample` failure with clean layer-47 outputs points at the mixer launches (combine/norm/gated mix). Each load maps and hashes 86,519 device ranges; there is no PLE table or embedding on this rank, and the MTP section is never uploaded.
+
 ## NVFP4 MoE variants and tuning (prepared, not run)
 
 `docs/kernels-moe.md` has the bottleneck analysis. Each NVFP4 projection keeps its capture-proven default and adds `n16_k128_w4` and `grouped_m16_n32_k128_w4`; every cubin is hash-checked at load. Grouped execution adds one device-side `moe_align_block_size` launch per layer, using a histogram, cumulative offsets and one packed-key sort to build 16-row expert blocks without a host sync. `layer0-run --tune-moe --capture DIR [--step NAME]` reads layer-0 decode router IDs through M=5 and round-robin prefill IDs from all four captured layers for larger M, then times all three builds of both projections at M = 1, 5, 20, 48 and 80 on the first layer's real expert shapes. Every grouped warmup and measured repetition includes alignment, and each median is the sum of alignment and projection time for that repetition. The table is `sm80-moe-tuning/v1`; `--moe-tuning TABLE.json` applies its per-projection M-bucket choices and no table keeps the defaults. Timing is not a numerical gate; trust a table only after the E1 and capture gates pass. `--moe-tuning` also works with the full 0-23 range and `--replay`. With `--cuda-graph`, the existing (batch, tokens/request, layer range) bucket key fixes total M and therefore the MoE builds and whether alignment is captured. Alignment buffers are fixed scratch allocations shared by layer launches, so they remain valid during graph capture and replay.

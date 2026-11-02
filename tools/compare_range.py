@@ -9,8 +9,11 @@ accepted count the next step's first position implies. Every layer runs twice:
 
 - isolated: fed vLLM's own captured input streams and pending block/injection for every token,
   with state built from those inputs;
-- chained: layer 0 fed vLLM's layer-0 input (its embedding), later layers the reference's own
-  previous-layer outputs, as a native chained run.
+- chained: the first layer fed vLLM's captured input for it (layer 0's embedding, or the
+  PP payload at layer 24 for a rank-1 range), later layers the reference's own
+  previous-layer outputs, as a native chained run. A range ending at layer 47 also runs
+  the final head (reference_rank1) in both modes: final_sample/logits pools on layer 47
+  plus a tie-aware argmax check against the captured sampled rows.
 
 Each output is compared with vLLM's captured output (errors pooled across steps): streams,
 pending block (router-exception tokens excluded), pending injection, router weights (shared
@@ -43,7 +46,7 @@ MAX_TOKENS = 5
 MAX_SELECTION_TIE_SWAPS = 16
 ENVELOPE_FORMAT = "sm80-replay-envelope/v1"
 # Outputs vLLM stores in BF16 (one BF16 ulp allowance in the fixed-tolerance report).
-BF16_OUTPUTS = {"streams", "pending_block", "pending_injection", "qsa_attention", "kv_key", "kv_value", "rank_output"}
+BF16_OUTPUTS = {"streams", "pending_block", "pending_injection", "qsa_attention", "kv_key", "kv_value", "rank_output", "final_sample", "logits"}
 TOLERANCES = {"router_weights": (0.02, 0.02)}
 DEFAULT_TOLERANCE = (0.02, 0.02)
 
@@ -51,14 +54,23 @@ DEFAULT_TOLERANCE = (0.02, 0.02)
 def parse_layers(text: str) -> list[int]:
     first, _, last = text.partition("-")
     layers = list(range(int(first), int(last or first) + 1))
-    if not layers or layers[0] != 0:
-        raise ValueError("--layers must be a range starting at layer 0")
+    if not layers:
+        raise ValueError("--layers must be a nonempty layer or inclusive range")
     return layers
 
 
 def step_order(path: Path):
     kind, _, index = path.stem.rpartition("_")
     return ({"prefill": 0, "decode": 1}[kind], int(index))
+
+
+def text_positions(arrays: dict) -> np.ndarray:
+    """`_text_positions` over the first captured layer's positions array."""
+    if "input_positions" not in arrays:
+        key = next((name for name in arrays if name.endswith("_input_positions")), None)
+        if key is not None:
+            arrays = {**arrays, "input_positions": arrays[key]}
+    return _text_positions(arrays)
 
 
 def load_steps(directory: Path) -> list[tuple[str, dict]]:
@@ -85,7 +97,10 @@ def token_ids(arrays: dict) -> np.ndarray:
     if ids is None:
         ids = arrays.get("layer01_ple_input_ids")  # captures from before input_ids (Unit R)
     if ids is None:
-        raise ValueError("capture has neither input_ids nor layer01_ple_input_ids")
+        # Only PLE/embedding (rank 0) consume ids; a rank-1 capture may omit them.
+        if not any(name.endswith("input_positions") for name in arrays):
+            raise ValueError("capture has neither input_ids nor layer01_ple_input_ids")
+        return np.zeros(len(text_positions(arrays)), np.int64)
     return ids.astype(np.int64)
 
 
@@ -97,7 +112,7 @@ def schedule(steps: list[tuple[str, dict]]) -> list[dict]:
         # query_start_loc may be padded to the batch size (repeated final offsets).
         if np.count_nonzero(np.diff(arrays["query_start_loc"])) != 1 or arrays["query_start_loc"][0] != 0:
             raise ValueError(f"{name}: the replay supports single-request captures")
-        positions = _text_positions(arrays).astype(np.int64)
+        positions = text_positions(arrays).astype(np.int64)
         if np.any(np.diff(positions) != 1):
             raise ValueError(f"{name}: positions are not consecutive")
         if name.startswith("prefill"):
@@ -111,7 +126,7 @@ def schedule(steps: list[tuple[str, dict]]) -> list[dict]:
                 raise ValueError(f"{name}: a decode step has more than {MAX_TOKENS} tokens")
             accepted = len(positions) - 1
             if index + 1 < len(steps):
-                following = int(_text_positions(steps[index + 1][1])[0])
+                following = int(text_positions(steps[index + 1][1])[0])
                 accepted = following - int(positions[0]) - 1
                 if not 0 <= accepted < len(positions):
                     raise ValueError(f"{name}: next step starts at {following}, outside this step")
@@ -202,6 +217,7 @@ class LayerReport:
             "tie": 0, "near_tie": 0, "mismatched": 0,
         }
         self.selection = {"tokens": 0, "matched": 0, "tie": 0}
+        self.head = {"rows": 0, "matched": 0, "tie": 0, "mismatched": 0}
         self.reference_ties: list[dict] = []
         self.mismatches: list[dict] = []
 
@@ -213,6 +229,7 @@ class LayerReport:
             "outputs": {name: pool.summary() for name, pool in sorted(self.pools.items())},
             "router": self.router,
             "qsa_selection": self.selection,
+            "head_argmax": self.head,
             "router_mismatches": self.mismatches[:20],
         }
 
@@ -297,13 +314,64 @@ def compare_layer(report: LayerReport, output, arrays: dict, layer: int, tokens:
     return real_mismatches
 
 
+
+def sampled_rows(arrays: dict, tokens: np.ndarray) -> dict[int, int]:
+    """Map step token index -> captured sampled-logits row, where determinable.
+
+    vLLM gathers one sampled row per request plus speculative rows; in a
+    single-request capture that is either every step token (decode) or only
+    the last one (prefill). Other shapes are not guessed at."""
+    topk = arrays.get("logits_topk_ids")
+    if topk is None:
+        return {}
+    step_tokens = len(text_positions(arrays))
+    if len(topk) == step_tokens:
+        return {int(token): int(token) for token in tokens}
+    if len(topk) == 1 and step_tokens - 1 in tokens:
+        return {step_tokens - 1: 0}
+    return {}
+
+
+def compare_head(report: LayerReport, head, output, arrays: dict, tokens: np.ndarray) -> None:
+    """Final mixer + lm_head against the capture (docs/rank1.md), tie-aware argmax."""
+    result = head.forward(
+        output.streams.reshape(len(tokens), -1), output.pending_block, output.pending_injection
+    )
+    if "final_sample" in arrays:
+        report.pool("final_sample").add(result.sample, arrays["final_sample"][tokens])
+    rows = sampled_rows(arrays, tokens)
+    if "logits_last" in arrays and rows:
+        last = max(rows)
+        report.pool("logits").add(result.logits[last], arrays["logits_last"])
+    topk_ids = arrays.get("logits_topk_ids")
+    captured_argmax = arrays.get("logits_argmax")
+    for token, row in rows.items():
+        local = int(np.flatnonzero(tokens == token)[0])
+        if topk_ids is not None:
+            wanted = topk_ids[row]
+            ours = np.argpartition(-result.logits[local], len(wanted) - 1)[: len(wanted)]
+            if set(ours.tolist()) != set(wanted.tolist()) and not result.near_tie[local]:
+                report.head["mismatched"] += 1
+                report.head["rows"] += 1
+                continue
+        report.head["rows"] += 1
+        if captured_argmax is None:
+            continue
+        if int(result.argmax[local]) == int(captured_argmax[row]):
+            report.head["matched"] += 1
+        elif result.near_tie[local]:
+            report.head["tie"] += 1
+        else:
+            report.head["mismatched"] += 1
+
+
 def chained_position_measured(cut: dict | None, chunk: int, layer: int) -> bool:
     if cut is None:
         return True
     return chunk < cut["chunk"] or (chunk == cut["chunk"] and layer <= cut["layer"])
 
 
-def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chained", "isolated"), log=None):
+def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chained", "isolated"), log=None, head=None):
     steps = load_steps(directory)
     chunks = schedule(steps)
     reports = {mode: {decoder.index: LayerReport() for decoder in decoders} for mode in modes}
@@ -318,7 +386,7 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
         where = f"{name}[{int(tokens[0])}:{int(tokens[-1]) + 1}]"
         started = time.perf_counter()
         if "chained" in modes:
-            streams = arrays["input_streams"][tokens]
+            streams = layer_array(arrays, decoders[0].index, "input_streams")[tokens]
             pending = None
             outputs = []
             for position, decoder in enumerate(decoders):
@@ -350,6 +418,8 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                     for token, block, injection in zip(streams, *pending, strict=True)
                 ])
                 rank_output.add(combined, captured[tokens])
+            if head is not None and chained_position_measured(chained_reference_cut, number, decoders[-1].index):
+                compare_head(reports["chained"][decoders[-1].index], head, outputs[-1], arrays, tokens)
             chained = commit_range_state(decoders, outputs, ids, chained, chunk["accepted"])
         if "isolated" in modes:
             for position, decoder in enumerate(decoders):
@@ -365,6 +435,8 @@ def replay(directory: Path, decoders: list[DecoderLayer], eos: int, modes=("chai
                     teacher_logits=layer_array(arrays, decoder.index, "router_logits")[tokens],
                 )
                 compare_layer(reports["isolated"][decoder.index], output, arrays, decoder.index, tokens, where)
+                if head is not None and decoder.index == decoders[-1].index:
+                    compare_head(reports["isolated"][decoder.index], head, output, arrays, tokens)
                 isolated[position] = commit_range_state([decoder], [output], ids, state, chunk["accepted"])
         if log:
             print(f"chunk {number + 1}/{len(chunks)} {where} {time.perf_counter() - started:.1f}s", file=log, flush=True)
@@ -415,7 +487,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("capture_dir", type=Path)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--layers", default="0-23", help="range starting at 0, e.g. 0-23")
+    parser.add_argument("--layers", default="0-23", help="layer range, e.g. 0-23 or 24-47")
     parser.add_argument("--modes", default="chained,isolated")
     parser.add_argument("--output", type=Path, help="full JSON report")
     parser.add_argument("--envelope-output", type=Path, help="per-layer envelope JSON for layer0-run --replay")
@@ -428,8 +500,13 @@ def main(argv=None) -> int:
         with (args.checkpoint / "config.json").open() as f:
             eos = int(json.load(f)["text_config"]["eos_token_id"])
         decoders = [DecoderLayer.from_checkpoint(args.checkpoint, index) for index in layers]
+        head = None
+        if layers[-1] == 47:
+            from reference_rank1 import FinalHeadReference
+
+            head = FinalHeadReference.from_checkpoint(args.checkpoint)
         chunks, reports, rank_output, chained_reference_cut = replay(
-            args.capture_dir, decoders, eos, modes, log=sys.stderr,
+            args.capture_dir, decoders, eos, modes, log=sys.stderr, head=head,
         )
     except (OSError, ValueError, KeyError) as error:
         print(f"replay comparison failed: {error}", file=sys.stderr)

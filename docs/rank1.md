@@ -159,13 +159,12 @@ parity is ever gated on.
   fused `hc_combine_norm`; the math is identical, rounding may differ by
   the usual BF16 intermediate (both store BF16 between ops in the native
   path — flagged for the GPU gate).
-- **Blocker on main**: the executor accepts at most one QSA layer per
-  range (`runtime/src/executor/mod.rs`, "at most one QSA layer per range
-  is supported"). Layers 24-47 contain six. Unit BB
-  (`t3/rank0-merge-cuda-graph-refs`) removes that limit for rank 0; until
-  it merges, the device range step for 24-47 cannot load on this branch.
-  The final head itself is range-independent and mock-tested here on a
-  one-layer package; CPU references run the full head today.
+- **Range execution**: Unit BB (merged to main in `6bd6bb2`, merged into
+  this branch in `38482eb`) removed the one-QSA-layer limit with
+  per-QSA-layer caches, so the full 24-47 range (six QSA layers) loads
+  and steps: the mock-driver test
+  `rank1_range_24_47_with_final_head_runs_from_the_pp_payload` steps it
+  from the PP payload through the head with an exact footprint match.
 - **References**: `tools/reference_rank1.py` (NumPy) and
   `FinalHeadReference` in `runtime/src/reference/mod.rs` implement
   combine+mix+lm_head+argmax directly from checkpoint/package tensors.

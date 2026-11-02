@@ -200,5 +200,16 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(compare_range.capture_last_layer({"input_streams": None}), 0)
 
 
+
+class SampledRowsTest(unittest.TestCase):
+    def test_decode_rows_map_one_to_one_and_prefill_maps_the_last_token(self):
+        arrays = {"input_positions": np.arange(5), "logits_topk_ids": np.zeros((5, 3), np.int64)}
+        self.assertEqual(compare_range.sampled_rows(arrays, np.array([1, 2])), {1: 1, 2: 2})
+        prefill = {"layer24_input_positions": np.arange(27), "logits_topk_ids": np.zeros((1, 3), np.int64)}
+        self.assertEqual(compare_range.sampled_rows(prefill, np.array([25, 26])), {26: 0})
+        self.assertEqual(compare_range.sampled_rows(prefill, np.array([0, 1])), {})
+        self.assertEqual(compare_range.sampled_rows({}, np.array([0])), {})
+
+
 if __name__ == "__main__":
     unittest.main()

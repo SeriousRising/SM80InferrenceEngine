@@ -1521,6 +1521,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         &self.footprint
     }
 
+    pub fn has_final_head(&self) -> bool {
+        self.final_head
+    }
+
     /// Whether requests may omit streams and pass token ids for the executor to embed.
     pub fn has_embedding(&self) -> bool {
         self.embedding.is_some()
