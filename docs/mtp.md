@@ -179,10 +179,12 @@ step — accepted as a genuine near-tie.)
   per-layer format: `layers.48.*` QSA + HC + MoE tensors from
   `mtp.layers.0.*`, the MTP final mixer under the executor's head names
   (`hyper_connection_mixer.*`, from `mtp.hyper_connection_mixer.*`) —
-  mixer only, **no `lm_head.weight`**: at load the drafter installs
+  mixer only, **no `lm_head.weight`**: by default the drafter installs
   rank 1's uploaded BF16 lm_head buffer
   (`ExecutorOptions::external_lm_head` + `install_shared_lm_head`), the
-  same sharing vLLM does (eagle/utils.py:125) — the glue FCs as device
+  same sharing vLLM does (eagle/utils.py:125); `--draft-head w8a16`
+  instead installs a draft-only quantized copy as described below. The
+  glue FCs are device
   tensors (`mtp.fc_embedding.weight`, `mtp.fc_hidden.weight`, uploaded
   only for `mtp_head`), and host tensors for the embedding table and
   glue norms (`embed_tokens.weight`,
@@ -220,6 +222,20 @@ step — accepted as a genuine near-tie.)
   - `ExecutorOptions::mtp_head`: like `final_head` (final mixer + BF16
     lm_head + device `lm_argmax`) but for the single-layer 48 package;
     mutually exclusive with `final_head`/`pipeline_payload`.
+  - `ExecutorOptions::draft_head` / `--draft-head bf16|w8a16`: default
+    `bf16` keeps the shared head above. `w8a16` applies only to the MTP
+    executor: the target's `final_head` always runs its original BF16
+    `lm_head.weight` through cuBLAS/BF16 Triton, so verification and
+    greedy acceptance are unchanged. After the drafter's load-time
+    memory check has reserved the copy, rank 1's uploaded BF16 head is
+    downloaded once, quantized on the host per output row, and the
+    resulting row-major int8 `[248320,2560]` weights and FP32
+    `[248320]` scales are uploaded on the same context. The scale is
+    `max(max(abs(row)), 1e-8) / 127`; values are clipped to +/-127 and
+    rounded to nearest with ties to even (`np.rint`), exactly like the
+    existing exporter. Draft steps launch the existing `w8a16_gemm`
+    default build (not the QKVZ-specific tuning table) followed by the
+    unchanged `lm_argmax`.
   - `ExecutorOptions::head_multi`: generation/head outputs also download
     the per-token `multi_hidden` rows (the `hc_combine` output in
     `launch_final_head`, mod.rs) and every token's argmax. Rank 1 needs
@@ -573,3 +589,97 @@ the expected-readout list above. If `ple_gather_ms` is still
 multi-millisecond, also record `grep -c . /proc/vmstat` deltas or
 `ps -o majflt` for the process around the run if cheap — major faults
 confirm the page-cache story before building a hot-row cache.
+
+
+## Unit SS: draft-only W8A16 lm_head (CPU-side, not yet GPU-run)
+
+The draft head is the only lm_head that changes. Rank 1's verify head,
+its BF16 buffer and all target-side GEMMs are untouched; the acceptance
+argument above therefore still applies. The MTP JSON records
+`draft_head`, `verify_head: "bf16"` and `draft_head_additional_device_bytes` next
+to the existing `mean_emitted_per_round`, `decode_tokens_per_second`,
+per-step `draft_gpu_ms` and `phases_median_ms.draft_gpu_ms` fields.
+
+The additional device allocation is **636,692,480 bytes** (0.637 GB,
+0.593 GiB): 635,699,200 bytes of int8 weights plus 993,280 bytes of
+FP32 scales. It replaces no target allocation: the 1,271,398,400-byte
+(1.184 GiB) BF16 head remains for verification. The drafter's
+`DeviceFootprint.weights` includes the quantized copy before any
+quantized buffer is allocated, so the existing free-memory check
+covers it. Startup also does one BF16 D2H and one quantized H2D pass;
+this is load-time work, not steady-state host traffic.
+
+At four draft steps per round, BF16 rereads 5,085,593,600 bytes of head
+weights; W8A16 plus scales reads 2,546,769,920 bytes, saving
+2,538,823,680 bytes (2.539 GB, 2.364 GiB) per round. If the head read
+dominates as expected, its time should roughly halve. Against the 5.1
+ms drafter-GPU baseline, a reasonable unmeasured estimate is **3.0-3.6
+ms**, not the 2.55 ms bandwidth-only floor, because the layer, glue
+GEMMs, QSA and argmax remain. Acceptance can move either way and must
+be measured. The existing argmax scans only 0.497 MB per draft row
+(2.483 MB even at five rows), below 0.4% of the int8 head read, so a
+fused GEMM/argmax epilogue is not justified yet.
+
+CPU evidence: the Rust quantizer is checked against the NumPy
+`np.rint` reference (per-row scales, +/-127 clipping, ties to even and
+zero-row scale floor); the Triton interpreter runs `w8a16_gemm`
+against NumPy exactly; mock-driver tests check that the target still
+launches BF16 with its original head pointer while MTP launches W8A16
+with the quantized weight/scale pointers and budgets the additional
+bytes. No GPU timing or acceptance result is claimed.
+
+### Unit SS GPU gate (approved window, from `runtime/` on VM131)
+
+Run the same long-prompt MTP4 case with Marlin MoE, CUDA graphs and
+phase timing. These are timing runs, so do not add `--record-margins`.
+The two generated-id arrays must be **identical**, not merely
+`PASS_NEAR_TIE`: only the draft head changes.
+
+```sh
+CHECKPOINT=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+LONG='Explain in detail how a steam turbine converts heat into electricity, step by step.'
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep \
+  --checkpoint-dir $CHECKPOINT \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe \
+  --cuda-graph --max-context 4096 --pp-peer on \
+  --device0 0 --device1 1 --tokenizer-command ../tools/tokenize_image.sh"
+$GEN --max-tokens 256 --phase-timing --draft-head bf16 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/ss-mtp4-long-bf16.json || exit
+$GEN --max-tokens 256 --phase-timing --draft-head w8a16 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/ss-mtp4-long-w8a16.json || exit
+python3 - <<'EOF' || exit
+import json, sys
+runs = {}
+for mode in ("bf16", "w8a16"):
+    with open(f"../.local/generation/ss-mtp4-long-{mode}.json") as source:
+        d = json.load(source)
+    runs[mode] = d
+    mtp = d["mtp"]
+    phases = mtp["phases_median_ms"]
+    print(mode, {
+        "tok/s": mtp["decode_tokens_per_second"],
+        "mean_emitted_per_round": mtp["mean_emitted_per_round"],
+        "draft_gpu_ms": phases["draft_gpu_ms"],
+        "round_ms": phases["round_ms"],
+        "draft_head_additional_device_bytes": mtp["draft_head_additional_device_bytes"],
+    })
+ids_equal = all(
+    runs["bf16"][key] == runs["w8a16"][key]
+    for key in ("prompt_ids", "generated_ids")
+)
+print("w8a16 ids == bf16 ids:", ids_equal)
+sys.exit(0 if ids_equal else 1)
+EOF
+```
+
+Report both tok/s values, mean emitted tokens per round, median drafter
+GPU milliseconds and median round milliseconds. Keep the default BF16
+unless the W8A16 run passes the exact-id gate and improves end-to-end
+tok/s after any acceptance change; a faster drafter alone is not enough
+if acceptance falls enough to erase the gain.

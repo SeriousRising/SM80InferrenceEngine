@@ -1,8 +1,9 @@
-"""lm_argmax Triton kernel against NumPy torch-argmax semantics, in the interpreter.
+"""Final-head Triton kernels against NumPy references, in the interpreter or on a GPU.
 
-Cases cover ties across blocks, values that round to a BF16 tie, NaN placement
-(torch.argmax returns the first NaN index), an all -inf row, a maximum in the
-partial tail block and an +inf tie. Run on a GPU with --gpu (not part of CI).
+The argmax cases cover ties across blocks, values that round to a BF16 tie, NaN
+placement (torch.argmax returns the first NaN index), an all -inf row, a maximum
+in the partial tail block and an +inf tie. The W8A16 case checks per-row int8
+quantization and the GEMM layout. Run on a GPU with --gpu (not part of CI).
 """
 
 import importlib.util
@@ -19,16 +20,22 @@ HAS_TRITON = importlib.util.find_spec("triton") is not None
 
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
-class LmArgmaxInterpreterTest(unittest.TestCase):
-    def test_argmax_matches_torch_semantics(self):
+class HeadKernelInterpreterTest(unittest.TestCase):
+    def run_interpreter(self, *arguments):
         result = subprocess.run(
-            [sys.executable, __file__],
+            [sys.executable, __file__, *arguments],
             env={**os.environ, "TRITON_INTERPRET": "1"},
             capture_output=True,
             text=True,
             timeout=1800,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_argmax_matches_torch_semantics(self):
+        self.run_interpreter()
+
+    def test_w8a16_quantization_and_gemm_match_numpy(self):
+        self.run_interpreter("--w8a16")
 
 
 class _Dtype:
@@ -62,7 +69,12 @@ class _Storage:
 class Buffer:
     """The parts of torch.Tensor the interpreter touches, over a numpy array in host memory."""
 
-    NAMES = {np.dtype(np.float32): "float32", np.dtype(np.int32): "int32", np.dtype(np.uint16): "bfloat16"}
+    NAMES = {
+        np.dtype(np.float32): "float32",
+        np.dtype(np.int32): "int32",
+        np.dtype(np.int8): "int8",
+        np.dtype(np.uint16): "bfloat16",
+    }
 
     def __init__(self, array):
         self.array = array
@@ -110,6 +122,90 @@ def torch_argmax(row):
     return int(nans[0]) if nans.size else int(np.argmax(row))
 
 
+def patch_interpreter_bf16_dot():
+    from triton.runtime import interpreter
+
+    original = interpreter.InterpreterBuilder.create_dot
+    original_fp_to_fp = interpreter.InterpreterBuilder.create_fp_to_fp
+
+    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
+        def widen(handle):
+            if handle.dtype.scalar == interpreter.tl.bfloat16:
+                return interpreter.TensorHandle(from_bf16(handle.data), interpreter.tl.float32)
+            return handle
+
+        return original(self, widen(a), widen(b), d, input_precision, max_num_imprecise_acc)
+
+    def create_si_to_fp(self, src, dst_type):
+        if dst_type.scalar == interpreter.tl.bfloat16:
+            # The stock interpreter casts signed ints to raw uint16 bits, not BF16 values.
+            return interpreter.TensorHandle(
+                bf16_bits(src.data.astype(np.float32)), interpreter.tl.bfloat16
+            )
+        return self.cast_impl(src, dst_type)
+
+    def create_fp_to_fp(self, src, dst_type, rounding_mode):
+        if src.dtype.scalar == interpreter.tl.float32 and dst_type.scalar == interpreter.tl.bfloat16:
+            return interpreter.TensorHandle(bf16_bits(src.data), interpreter.tl.bfloat16)
+        return original_fp_to_fp(self, src, dst_type, rounding_mode)
+
+    def create_fp_trunc(self, src, dst_type):
+        if src.dtype.scalar == interpreter.tl.float32 and dst_type.scalar == interpreter.tl.bfloat16:
+            return interpreter.TensorHandle(bf16_bits(src.data), interpreter.tl.bfloat16)
+        return self.cast_impl(src, dst_type)
+
+    interpreter.InterpreterBuilder.create_dot = create_dot
+    interpreter.InterpreterBuilder.create_si_to_fp = create_si_to_fp
+    interpreter.InterpreterBuilder.create_fp_to_fp = create_fp_to_fp
+    interpreter.InterpreterBuilder.create_fp_trunc = create_fp_trunc
+
+
+def run_w8a16_checks(gpu=False):
+    if not gpu:
+        patch_interpreter_bf16_dot()
+    sys.path.insert(0, str(ROOT))
+    from kernels.layer0 import dense
+
+    rng = np.random.default_rng(20261102)
+    m, n, k = 2, 19, 32
+    weights = (rng.standard_normal((n, k)) * 0.25).astype(np.float32)
+    weights[0, :7] = [127.0, 0.5, 1.5, -0.5, -1.5, 63.5, -127.0]
+    weights[1] = 0.0
+    weight_bits = bf16_bits(weights)
+    weights = from_bf16(weight_bits)
+    scales = np.maximum(np.abs(weights).max(axis=1), np.float32(1e-8)) / np.float32(127.0)
+    quantized = np.clip(np.rint(weights / scales[:, None]), -127, 127).astype(np.int8)
+    np.testing.assert_array_equal(quantized[0, :7], [127, 0, 2, 0, -2, 64, -127])
+    np.testing.assert_array_equal(quantized[1], np.zeros(k, dtype=np.int8))
+
+    activations = (np.arange(m * k).reshape(m, k) % 7 - 3).astype(np.float32)
+    activation_bits = bf16_bits(activations)
+    expected = bf16_bits(
+        (from_bf16(activation_bits) @ quantized.astype(np.float32).T) * scales[None, :]
+    )
+    output = np.zeros((m, n), dtype=np.uint16)
+    if gpu:
+        import torch
+
+        activations_t = torch.from_numpy(from_bf16(activation_bits)).to(torch.bfloat16).cuda()
+        quantized_t = torch.from_numpy(quantized).cuda()
+        scales_t = torch.from_numpy(scales).cuda()
+        output_t = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+        dense.w8a16_gemm_kernel[(1, (n + 15) // 16)](
+            activations_t, quantized_t, scales_t, output_t, m, n, k,
+            BLOCK_M=16, BLOCK_N=16, BLOCK_K=32,
+        )
+        actual = output_t.cpu().view(torch.uint16).numpy()
+    else:
+        dense.w8a16_gemm_kernel[(1, (n + 15) // 16)](
+            Buffer(activation_bits), Buffer(quantized), Buffer(scales), Buffer(output), m, n, k,
+            BLOCK_M=16, BLOCK_N=16, BLOCK_K=32,
+        )
+        actual = output
+    np.testing.assert_array_equal(actual, expected)
+    print(f"w8a16_gemm: {m}x{k} by {n}x{k} matches NumPy; per-row int8 rounding matches np.rint")
+
+
 def run_checks(gpu=False):
     sys.path.insert(0, str(ROOT))
     from kernels.layer0 import hc
@@ -145,7 +241,9 @@ def run_checks(gpu=False):
 
 
 if __name__ == "__main__":
-    if "--gpu" in sys.argv:
+    if "--w8a16" in sys.argv:
+        run_w8a16_checks(gpu="--gpu" in sys.argv)
+    elif "--gpu" in sys.argv:
         run_checks(gpu=True)
     elif os.environ.get("TRITON_INTERPRET") == "1":
         run_checks()

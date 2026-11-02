@@ -1095,7 +1095,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "drafts_per_round": arguments.mtp,
                 "draft_head": arguments.options.draft_head.as_str(),
                 "verify_head": "bf16",
-                "draft_head_device_bytes": match arguments.options.draft_head {
+                "draft_head_additional_device_bytes": match arguments.options.draft_head {
                     DraftHead::Bf16 => 0,
                     DraftHead::W8a16 => W8A16_LM_HEAD_BYTES,
                 },

@@ -19,6 +19,10 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Draft-only W8A16 lm_head (Unit SS, CPU only; GPU A/B pending)
+
+`sm80-generate --draft-head w8a16` quantizes rank 1's BF16 lm_head once at load into a draft-only per-row int8 copy with FP32 scales and runs the existing W8A16 GEMM. The verify head remains BF16; default remains `--draft-head bf16`. Additional rank-1 device footprint is 636,692,480 bytes (0.593 GiB), included in the drafter's load-time memory check. Rust/NumPy quantization checks, the Triton interpreter GEMM check and mock-driver head-path tests pass. No GPU timing or acceptance has been measured; commands and the trade-off readout are in `docs/mtp.md` Unit SS.
+
 ## Rank-0 staging (Unit PP, merged 2026-11-02)
 
 Rank 0 spent 16.9 ms of every 49.7 ms MTP round in host `stage_inputs`; rank 1 spent 0.2 ms. PP hashes the PLE n-gram ids first and issues `madvise(MADV_WILLNEED)` on the needed PLE and embedding rows (memory-mapped host tables), marks those mappings `MADV_RANDOM` instead of `MADV_SEQUENTIAL`, prefetches the next round's rows while the drafter runs, and drops the staging fence. Ids are identical to the previous main build on the short MTP4, long greedy and long MTP4 runs. Long prompt, MTP4, `--phase-timing` medians: rank-0 staging 16.85 -> 0.43 ms (PLE gather 0.24 ms), round 49.7 -> 32.1 ms = rank 0 13.2 + rank 1 12.2 + drafter 6.3 ms, **87.4 tok/s** (from 58.1); greedy 20.4 ms/token; prefill ~450 ms. vLLM's retained config measured ~124-137 tok/s on the same kind of request.
