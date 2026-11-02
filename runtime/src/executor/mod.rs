@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError,
     StateBuffer, Tolerance, ValidatedPackage, sha256,
 };
-use crate::host_tensors::HostTensors;
+use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
 use abi::{KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
@@ -1261,6 +1262,31 @@ impl<'ctx> Layer0Executor<'ctx> {
                     }),
             )
             .collect();
+        let (device_total, device_largest) = package
+            .manifest()
+            .device_tensors
+            .iter()
+            .filter(|descriptor| selected(&descriptor.name))
+            .fold((0_u64, 0_u64), |(total, largest), descriptor| {
+                let bytes = descriptor.zero_tail_bytes
+                    + descriptor
+                        .ranges
+                        .iter()
+                        .map(|range| range.byte_length)
+                        .sum::<u64>();
+                (total + bytes, largest.max(bytes))
+            });
+        let mut device_staging = if device_total == 0 {
+            None
+        } else {
+            Some(
+                ctx.allocate_pinned::<u8>(
+                    (device_total
+                        .min(MAX_STAGED_BYTES as u64)
+                        .max(device_largest)) as usize,
+                )?,
+            )
+        };
         let mut tensors = HashMap::new();
         let mut staged_bytes = 0;
         let mut pending = Vec::new();
@@ -1274,6 +1300,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let (staged, hashed, uploaded) = upload_device_group(
                         ctx,
                         &stream,
+                        device_staging.as_mut().expect("device range staging"),
                         std::mem::take(&mut pending),
                         &mut tensors,
                     )?;
@@ -1302,8 +1329,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         if !pending.is_empty() {
-            let (staged, hashed, uploaded) =
-                upload_device_group(ctx, &stream, pending, &mut tensors)?;
+            let (staged, hashed, uploaded) = upload_device_group(
+                ctx,
+                &stream,
+                device_staging.as_mut().expect("device range staging"),
+                pending,
+                &mut tensors,
+            )?;
             timing.pinned_staging_seconds += staged.as_secs_f64();
             timing.device_range_hash_seconds += hashed.as_secs_f64();
             timing.h2d_upload_seconds += uploaded.as_secs_f64();
@@ -4234,68 +4266,53 @@ fn upload_tensor<'ctx>(
     Ok((staged, uploaded))
 }
 
-fn upload_staged_device_tensor<'ctx>(
-    ctx: &'ctx Context,
-    stream: &Stream<'ctx>,
-    name: &str,
-    dtype: DType,
-    bytes: &[u8],
-    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
-) -> Result<(Duration, Duration), ExecutorError> {
-    let mut staged = Duration::ZERO;
-    let mut uploaded = Duration::ZERO;
-    macro_rules! upload {
-        ($type:ty, $variant:ident) => {{
-            let device = ctx.allocate::<$type>(bytes.len() / std::mem::size_of::<$type>())?;
-            let started = Instant::now();
-            let mut host =
-                ctx.allocate_pinned::<$type>(bytes.len() / std::mem::size_of::<$type>())?;
-            host.as_mut_bytes()?.copy_from_slice(bytes);
-            staged += started.elapsed();
-            let started = Instant::now();
-            stream.copy_from_host_async(&host, &device)?;
-            uploaded += started.elapsed();
-            tensors.insert(name.to_owned(), TensorBuffer::$variant(device));
-        }};
-    }
-    match dtype {
-        DType::U8 | DType::Fp8E4m3 => upload!(u8, U8),
-        DType::I8 => upload!(i8, I8),
-        DType::I32 => upload!(i32, I32),
-        DType::I64 => upload!(i64, I64),
-        DType::Bf16 | DType::F16 => upload!(u16, Bf16),
-        DType::F32 => upload!(f32, F32),
-    }
-    Ok((staged, uploaded))
-}
-
 fn upload_device_group<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
-    group: Vec<(DeviceTensorDescriptor, Vec<&[u8]>)>,
+    staging: &mut PinnedBuffer<'ctx, u8>,
+    group: Vec<(DeviceTensorDescriptor, Vec<DeviceRangeSource>)>,
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
 ) -> Result<(Duration, Duration, Duration), ExecutorError> {
+    let staged_started = Instant::now();
+    let mut plans = Vec::with_capacity(group.len());
+    let mut remaining = staging.as_mut_bytes()?;
+    let mut staging_start = 0;
+    for (descriptor, sources) in group {
+        let byte_length = sources
+            .iter()
+            .map(|source| source.byte_length)
+            .sum::<usize>()
+            + descriptor.zero_tail_bytes as usize;
+        if byte_length > remaining.len() {
+            return Err(ExecutorError::InvalidPackage(
+                "device range group exceeds its pinned staging buffer".to_owned(),
+            ));
+        }
+        let rest = std::mem::take(&mut remaining);
+        let (target, rest) = rest.split_at_mut(byte_length);
+        remaining = rest;
+        plans.push((descriptor, sources, target, staging_start));
+        staging_start += byte_length;
+    }
     let prepared = std::thread::scope(|scope| {
-        let handles: Vec<_> = group
+        let handles: Vec<_> = plans
             .into_iter()
-            .map(|(descriptor, ranges)| {
+            .map(|(descriptor, sources, target, start)| {
                 scope.spawn(move || {
-                    let mut bytes = Vec::with_capacity(
-                        ranges.iter().map(|range| range.len()).sum::<usize>()
-                            + descriptor.zero_tail_bytes as usize,
-                    );
-                    let mut hashed = Duration::ZERO;
-                    for (range, source) in descriptor.ranges.iter().zip(ranges) {
-                        let start = bytes.len();
-                        bytes.extend_from_slice(source);
-                        let started = Instant::now();
-                        if sha256(&bytes[start..]) != range.sha256 {
-                            return Err(PackageError::HashMismatch(descriptor.name.clone()).into());
-                        }
-                        hashed += started.elapsed();
+                    let mut offset = 0;
+                    for source in sources {
+                        let end = offset + source.byte_length;
+                        source
+                            .file
+                            .read_exact_at(&mut target[offset..end], source.offset)
+                            .map_err(|source_error| ExecutorError::Io {
+                                path: source.path.to_owned(),
+                                source: source_error,
+                            })?;
+                        offset = end;
                     }
-                    bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
-                    Ok((descriptor, bytes, hashed))
+                    target[offset..].fill(0);
+                    Ok((descriptor, start, target.len()))
                 })
             })
             .collect();
@@ -4304,21 +4321,55 @@ fn upload_device_group<'ctx>(
             .map(|handle| handle.join().expect("device staging worker panicked"))
             .collect::<Result<Vec<_>, ExecutorError>>()
     })?;
-    let mut staged = Duration::ZERO;
-    let mut hashed = Duration::ZERO;
+    let staged = staged_started.elapsed();
+
+    let hash_started = Instant::now();
+    let staged_bytes = staging.as_slice()?;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .iter()
+            .map(|(descriptor, start, len)| {
+                let bytes = &staged_bytes[*start..*start + *len];
+                scope.spawn(move || {
+                    let mut offset = 0;
+                    for range in &descriptor.ranges {
+                        let end = offset + range.byte_length as usize;
+                        if sha256(&bytes[offset..end]) != range.sha256 {
+                            return Err(PackageError::HashMismatch(descriptor.name.clone()).into());
+                        }
+                        offset = end;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("device hash worker panicked"))
+            .collect::<Result<Vec<_>, ExecutorError>>()
+    })?;
+    let hashed = hash_started.elapsed();
+
     let mut uploaded = Duration::ZERO;
-    for (descriptor, bytes, hash_time) in prepared {
-        hashed += hash_time;
-        let (staged_one, uploaded_one) = upload_staged_device_tensor(
-            ctx,
-            stream,
-            &descriptor.name,
-            descriptor.dtype,
-            &bytes,
-            tensors,
-        )?;
-        staged += staged_one;
-        uploaded += uploaded_one;
+    for (descriptor, start, len) in prepared {
+        let name = &descriptor.name;
+        macro_rules! upload {
+            ($type:ty, $variant:ident) => {{
+                let device = ctx.allocate::<$type>(len / std::mem::size_of::<$type>())?;
+                let started = Instant::now();
+                stream.copy_from_host_bytes_async(staging, start, &device)?;
+                uploaded += started.elapsed();
+                tensors.insert(name.clone(), TensorBuffer::$variant(device));
+            }};
+        }
+        match descriptor.dtype {
+            DType::U8 | DType::Fp8E4m3 => upload!(u8, U8),
+            DType::I8 => upload!(i8, I8),
+            DType::I32 => upload!(i32, I32),
+            DType::I64 => upload!(i64, I64),
+            DType::Bf16 | DType::F16 => upload!(u16, Bf16),
+            DType::F32 => upload!(f32, F32),
+        }
     }
     let started = Instant::now();
     stream.record_event()?.synchronize()?;

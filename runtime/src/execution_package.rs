@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::os::unix::fs::FileExt;
 
 pub const FORMAT_VERSION: &str = "sm80-exec/v2";
 pub const TENSOR_ALIGNMENT: u64 = 256;
@@ -1063,11 +1064,16 @@ impl<'a> ValidatedPackage<'a> {
         }
         let (descriptor, ranges) = host.device(name)?;
         let mut bytes = Vec::with_capacity(
-            ranges.iter().map(|range| range.len()).sum::<usize>()
+            ranges.iter().map(|range| range.byte_length).sum::<usize>()
                 + descriptor.zero_tail_bytes as usize,
         );
         for range in ranges {
-            bytes.extend_from_slice(range);
+            let start = bytes.len();
+            bytes.resize(start + range.byte_length, 0);
+            range
+                .file
+                .read_exact_at(&mut bytes[start..], range.offset)
+                .ok()?;
         }
         bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
         Some((

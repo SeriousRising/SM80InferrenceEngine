@@ -44,4 +44,4 @@ Rules: one change per unit, verify before the next; every delegate branch gets a
 
 Unit CC Opus review follow-ups (low): allocate `inject_*` buffers lazily (~47 MB on the 24-layer executor); label or move capture `timing.step` (now the eager isolated step); hc_combine argument-pointer check in the isolated launch-list test.
 
-Unit BB final-review follow-ups (low): one reused pinned staging buffer (now heap Vec + fresh pinned per tensor, ~3.7 GB peak host); pread instead of mmap for device ranges (SIGBUS on truncation); `device_range_hash_ms` sums worker threads and mmap->Vec copy time is untracked; tests for non-width-multiple range lengths and multi-file prefill replay schedules.
+Unit BB final-review follow-ups (low): one reused pinned staging buffer, `pread` device ranges, and wall-clock hash/staging timings are implemented on `t3/rank0-replay-adjacent-bf16-ulp` and pass the full 0-23 real-package upload (90.27 s). Remaining: tests for non-width-multiple range lengths and multi-file prefill replay schedules.
