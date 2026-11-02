@@ -2,6 +2,23 @@ use std::time::Instant;
 
 use super::{DecodeRequest, ExecutorError, Layer0Executor, Request, StepTiming};
 
+/// `cuDeviceCanAccessPeer` result for the two PP devices, both directions.
+/// The payload still moves through pinned host staging either way (the
+/// executor stages rank inputs from host buffers); this probe tells the
+/// operator whether a future device-to-device staging bypass can work on
+/// this rig at all. Directions are independent on asymmetric PCIe topologies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerAccess {
+    pub rank0_to_rank1: bool,
+    pub rank1_to_rank0: bool,
+}
+
+impl PeerAccess {
+    pub fn both(self) -> bool {
+        self.rank0_to_rank1 && self.rank1_to_rank0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TwoRankStep {
     pub next_token: i32,
@@ -86,9 +103,9 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             layer_inputs: Vec::new(),
         };
         let rank0_started = Instant::now();
-        let (output0, timing0) = self.rank0.step_generation_timed(&[input0])?;
+        let (mut output0, timing0) = self.rank0.step_generation_timed(&[input0])?;
         let rank0_wall_seconds = rank0_started.elapsed().as_secs_f64();
-        let payload = output0.requests[0].payload_bf16.clone();
+        let payload = std::mem::take(&mut output0.requests[0].payload_bf16);
         let input1 = DecodeRequest {
             request: self.request1,
             tokens_bf16: payload,
@@ -110,6 +127,17 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             rank1: timing1,
             rank0_wall_seconds,
             rank1_wall_seconds,
+        })
+    }
+
+    /// Peer-access capability between the two rank devices (probe only; the
+    /// transfer stays on pinned host staging, see [`PeerAccess`]).
+    pub fn peer_access(&self) -> Result<PeerAccess, ExecutorError> {
+        let ordinal0 = self.rank0.context.device_info().ordinal;
+        let ordinal1 = self.rank1.context.device_info().ordinal;
+        Ok(PeerAccess {
+            rank0_to_rank1: self.rank0.context.can_access_peer(ordinal1)?,
+            rank1_to_rank0: self.rank1.context.can_access_peer(ordinal0)?,
         })
     }
 

@@ -401,6 +401,28 @@ fn run() -> Result<(), Box<dyn Error>> {
     )?;
     eprintln!("loaded rank 1 on device {}", arguments.device1);
     let mut generator = TwoRankGenerator::new(rank0, rank1)?;
+    // PP peer probe (docs/perf-step.md): the payload still uses pinned host
+    // staging; the probe records whether a peer bypass could work here.
+    let peer_access = match generator.peer_access() {
+        Ok(access) => {
+            eprintln!(
+                "pp peer access: device{}->device{}={} device{}->device{}={} (payload transfer stays pinned-host-staging)",
+                arguments.device0,
+                arguments.device1,
+                access.rank0_to_rank1,
+                arguments.device1,
+                arguments.device0,
+                access.rank1_to_rank0,
+            );
+            Some(access)
+        }
+        Err(error) => {
+            eprintln!(
+                "pp peer access probe failed: {error} (payload transfer stays pinned-host-staging)"
+            );
+            None
+        }
+    };
 
     let mut generated_ids = Vec::with_capacity(arguments.max_tokens);
     let mut steps = Vec::new();
@@ -508,6 +530,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         "decode_transfer": latency_summary(&decode_transfer_seconds),
         "prefill_chunk_tokens": MAX_TOKENS,
         "payload_transfer": "pinned-host-staging",
+        "pp_peer_access": peer_access.map(|access| json!({
+            "rank0_to_rank1": access.rank0_to_rank1,
+            "rank1_to_rank0": access.rank1_to_rank0,
+        })),
         "steps": steps,
     });
     let mut bytes = serde_json::to_vec_pretty(&report)?;

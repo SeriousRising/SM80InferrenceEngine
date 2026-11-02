@@ -254,6 +254,30 @@ impl Context {
         self.info
     }
 
+    /// `cuDeviceCanAccessPeer` from this context's device to `peer_ordinal`.
+    /// A probe only: `false` (or a driver error) keeps callers on host staging.
+    pub fn can_access_peer(&self, peer_ordinal: i32) -> Result<bool> {
+        let count = self.inner.driver.device_count()?;
+        if peer_ordinal < 0 || peer_ordinal >= count {
+            return Err(CudaError::InvalidDevice {
+                ordinal: peer_ordinal,
+                count,
+            });
+        }
+        let device = self.inner.driver.device_get(self.info.ordinal)?;
+        let peer = self.inner.driver.device_get(peer_ordinal)?;
+        self.inner.driver.device_can_access_peer(device, peer)
+    }
+
+    /// `cuCtxEnablePeerAccess` for `peer`'s context from this one. Call only
+    /// after [`Context::can_access_peer`] returned true in this direction.
+    pub fn enable_peer_access(&self, peer: &Context) -> Result<()> {
+        self.make_current()?;
+        self.inner
+            .driver
+            .context_enable_peer_access(peer.inner.handle.get())
+    }
+
     pub fn stream(&self) -> Result<Stream<'_>> {
         self.make_current()?;
         let handle = self.inner.driver.stream_create()?;
@@ -1113,6 +1137,42 @@ impl<'ctx> Stream<'ctx> {
             destination_pointer,
             source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
             source.byte_len(),
+            self.inner.handle.get(),
+        )?;
+        source.allocation.in_flight.set(true);
+        self.inner.submit([
+            Resource::Device(Rc::clone(&destination.allocation)),
+            Resource::Host(Rc::clone(&source.allocation)),
+        ]);
+        Ok(())
+    }
+
+    /// Uploads only the first `len` elements of `source` to the start of
+    /// `destination`; the rest of both buffers is untouched.
+    pub fn copy_from_host_prefix_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, T>,
+        destination: &DeviceBuffer<'ctx, T>,
+        len: usize,
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        if len == 0 || len > source.len || len > destination.len {
+            return Err(CudaError::InvalidLength {
+                what: "host prefix copy",
+                expected: source.len.min(destination.len),
+                actual: len,
+            });
+        }
+        if source.allocation.in_flight.get() {
+            return Err(CudaError::HostInFlight);
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(CudaError::SizeOverflow("host prefix copy"))?;
+        self.inner.context.driver.copy_host_to_device(
+            destination.allocation.pointer.get(),
+            source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+            bytes,
             self.inner.handle.get(),
         )?;
         source.allocation.in_flight.set(true);
