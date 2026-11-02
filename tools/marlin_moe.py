@@ -116,7 +116,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
     subprocess.run(
         [
             nvcc,
-            "-std=c++17",
+            "-std=c++17", "--expt-relaxed-constexpr",
             "-O3",
             "-arch=sm_80",
             "-cubin",
