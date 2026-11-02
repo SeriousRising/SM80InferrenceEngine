@@ -284,7 +284,8 @@ def _output_checks(actual, arrays, group, request, token_indices, positions, pre
     natural_matched = sum(natural_matches)
     cutoffs = {
         index: router_set_cutoff(
-            natural_ids[index], capture_ids[index], capture_logits[index], reference_ids.shape[1]
+            natural_ids[index], capture_ids[index], capture_logits[index], reference_ids.shape[1],
+            actual.router_logits[index],
         )
         for index, matches in enumerate(natural_matches)
         if not matches
@@ -378,6 +379,11 @@ def _output_checks(actual, arrays, group, request, token_indices, positions, pre
                 for i, cutoff in cutoffs.items()
                 if cutoff == "near_tie" and not set_matches[i]
             ],
+            "rounding_swap_tokens": [
+                i
+                for i, cutoff in cutoffs.items()
+                if cutoff == "rounding_swap" and not set_matches[i]
+            ],
             "mismatched_tokens": mismatched,
             "ordered_ids_match": bool(np.array_equal(reference_ids, capture_ids)),
         }
@@ -416,6 +422,9 @@ def _router_summary(checks):
         "router_tie_exceptions": sum(len(c["tie_tokens"]) for c in selections),
         "router_near_tie_exceptions": sum(
             len(c["near_tie_tokens"]) for c in selections
+        ),
+        "router_rounding_swap_exceptions": sum(
+            len(c["rounding_swap_tokens"]) for c in selections
         ),
         "router_mismatches": sum(len(c["mismatched_tokens"]) for c in selections),
         "bf16_ulp_allowed": sum(c.get("bf16_ulp_allowed", 0) for c in checks),

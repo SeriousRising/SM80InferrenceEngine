@@ -501,7 +501,7 @@ fn router_rounds_to_bf16_and_teacher_forces_only_an_allowed_tie_set() {
     layer.router[16] = 1.002;
     let mut router_input = vec![0.0; 16];
     router_input[0] = 1.0;
-    let (_, indices, _, probabilities) = layer.moe(&router_input, None);
+    let (_, indices, _, _, probabilities) = layer.moe(&router_input, None);
     assert_eq!(indices, [0]);
     assert_eq!(probabilities[0].to_bits(), probabilities[1].to_bits());
 

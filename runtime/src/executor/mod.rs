@@ -1626,6 +1626,55 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map(|directory| (directory, self.dump_worst_top))
     }
 
+    /// Native router rows for expert-set mismatches only. Each layer's GEMM already owns a
+    /// persistent buffer, so matching tokens cause no copies, synchronizations or timing changes.
+    pub(super) fn router_logits_for_mismatches(
+        &self,
+        layer: u32,
+        actual: &RequestOutput,
+        expected: &[i32],
+        top_k: usize,
+    ) -> Result<Vec<f32>, ExecutorError> {
+        let tokens = actual.snapshots.len();
+        if actual.router_logits.len() == tokens * 512 {
+            return Ok(actual.router_logits.clone());
+        }
+        let mut rows = vec![0.0; tokens * 512];
+        if actual.router_indices.len() != expected.len()
+            || actual.router_indices.len() != tokens * top_k
+        {
+            return Ok(rows);
+        }
+        let position = self
+            .layers
+            .iter()
+            .position(|&candidate| candidate == layer)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage(format!("layer {layer} is not executed"))
+            })?;
+        let slot = actual.request.slot_index();
+        for token in 0..tokens {
+            let native = &actual.router_indices[token * top_k..(token + 1) * top_k];
+            let captured = &expected[token * top_k..(token + 1) * top_k];
+            if native.iter().all(|expert| captured.contains(expert))
+                && captured.iter().all(|expert| native.contains(expert))
+            {
+                continue;
+            }
+            let compact = self.scratch.output_compact[slot][token];
+            let row = read_range(
+                &self.stream,
+                &self.scratch.router_logits[position],
+                compact * 512,
+                512,
+            )?;
+            for (target, value) in rows[token * 512..(token + 1) * 512].iter_mut().zip(row) {
+                *target = e1::bf16_to_f32(value);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Whether requests may omit streams and pass token ids for the executor to embed.
     pub fn has_embedding(&self) -> bool {
         self.embedding.is_some()
@@ -2983,23 +3032,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        let _ = position;
+        let router_logits = &self.scratch.router_logits[position];
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
-        self.gemm(
-            input,
-            &name("gate.weight"),
-            &self.scratch.router_logits,
-            batch,
-            512,
-            2560,
-        )?;
+        self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
         self.launch(
             "router_top10",
             batch,
             batch,
             1,
             &[
-                self.scratch.router_logits.as_arg(),
+                router_logits.as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.router_weights.as_arg(),
             ],
@@ -3639,8 +3681,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         router_logits.extend(
                             read_range(
                                 &self.stream,
-                                &self.scratch.router_logits_history,
-                                history * 512,
+                                &self.scratch.router_logits[position],
+                                self.scratch.output_compact[slot_index][token] * 512,
                                 512,
                             )?
                             .into_iter()
@@ -4220,7 +4262,9 @@ struct Scratch<'ctx> {
     core: DeviceBuffer<'ctx, u16>,
     gated: DeviceBuffer<'ctx, u16>,
     gdn_output: DeviceBuffer<'ctx, u16>,
-    router_logits: DeviceBuffer<'ctx, u16>,
+    /// One persistent BF16 row buffer per layer: no device copy is needed to inspect a
+    /// mismatching token after the range step.
+    router_logits: Vec<DeviceBuffer<'ctx, u16>>,
     router_ids: DeviceBuffer<'ctx, i32>,
     router_weights: DeviceBuffer<'ctx, f32>,
     sorted_expert_pairs: DeviceBuffer<'ctx, i32>,
@@ -4254,9 +4298,7 @@ struct Scratch<'ctx> {
     head_argmax: DeviceBuffer<'ctx, i32>,
     router_ids_history: DeviceBuffer<'ctx, i32>,
     router_weights_history: DeviceBuffer<'ctx, f32>,
-    /// `--dump-worst` only (one dummy element otherwise): per-output-row router
-    /// logits and MoE inputs, laid out like the router histories.
-    router_logits_history: DeviceBuffer<'ctx, u16>,
+    /// `--dump-worst` only (one dummy element otherwise): native MoE inputs.
     moe_input_history: DeviceBuffer<'ctx, u16>,
     diagnostics: bool,
     output_streams: DeviceBuffer<'ctx, u16>,
@@ -4276,9 +4318,8 @@ impl<'ctx> Scratch<'ctx> {
         } else {
             0
         };
-        // Router-logit and MoE-input histories exist only with --dump-worst.
         let diagnostics_bf16 = if diagnostics {
-            outputs * (512 + HIDDEN_SIZE)
+            outputs * HIDDEN_SIZE
         } else {
             0
         };
@@ -4295,14 +4336,13 @@ impl<'ctx> Scratch<'ctx> {
                 + CONV_DIM
                 + 2 * 2048
                 + 3 * 6144
-                + 512
                 + 10 * 640
                 + 10 * HIDDEN_SIZE
                 + 1280
                 + 640
                 + 1
                 + head_bf16)
-            + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS)
+            + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS + 512)
             + diagnostics_bf16;
         let four_byte = flat
             * (10 + 10 + 3 + 10 * 16 + 10 + head_i32 + MOE_SPLITS * 10 * HIDDEN_SIZE)
@@ -4314,12 +4354,12 @@ impl<'ctx> Scratch<'ctx> {
             * flat
             * (2 * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS) + 4);
         // The three dummy head elements (2 + 2 + 4 bytes) when the head is unused,
-        // and the two dummy diagnostics elements (2 + 2 bytes) without --dump-worst.
+        // and one dummy diagnostics element without --dump-worst.
         2 * bf16
             + 4 * four_byte
             + injections
             + if final_head { 0 } else { 8 }
-            + if diagnostics { 0 } else { 4 }
+            + if diagnostics { 0 } else { 2 }
     }
 
     /// Step-output snapshots are kept for every executed layer.
@@ -4357,7 +4397,9 @@ impl<'ctx> Scratch<'ctx> {
             core: ctx.allocate(flat * 6144)?,
             gated: ctx.allocate(flat * 6144)?,
             gdn_output: ctx.allocate(flat * HIDDEN_SIZE)?,
-            router_logits: ctx.allocate(flat * 512)?,
+            router_logits: (0..layers)
+                .map(|_| ctx.allocate(flat * 512))
+                .collect::<Result<_, _>>()?,
             router_ids: ctx.allocate(flat * 10)?,
             router_weights: ctx.allocate(flat * 10)?,
             sorted_expert_pairs: ctx.allocate(flat * 10 * 16)?,
@@ -4389,7 +4431,6 @@ impl<'ctx> Scratch<'ctx> {
             head_argmax: ctx.allocate(head_flat.max(1))?,
             router_ids_history: ctx.allocate(outputs * 10)?,
             router_weights_history: ctx.allocate(outputs * 10)?,
-            router_logits_history: ctx.allocate((diagnostics_rows * 512).max(1))?,
             moe_input_history: ctx.allocate((diagnostics_rows * HIDDEN_SIZE).max(1))?,
             diagnostics,
             output_streams: ctx.allocate(outputs * HC_WIDTH)?,
@@ -4435,15 +4476,7 @@ impl<'ctx> Scratch<'ctx> {
             tokens * 10,
         )?;
         if self.diagnostics {
-            // save_snapshots runs right after launch_moe, so router_logits and
-            // mlp_input still hold this layer's rows.
-            stream.copy_device_range(
-                &self.router_logits,
-                0,
-                &self.router_logits_history,
-                first * 512,
-                tokens * 512,
-            )?;
+            // save_snapshots runs right after launch_moe, while mlp_input holds this layer's rows.
             stream.copy_device_range(
                 &self.mlp_input,
                 0,

@@ -608,7 +608,7 @@ impl<'a> QsaLayerReference<'a> {
                 c.hc_count,
             );
             let (mlp_input, mlp_injection) = self.layer.mix(&self.layer.mlp, &combined);
-            let (block, indices, weights, _) = self.layer.moe(&mlp_input, None);
+            let (block, indices, weights, _, _) = self.layer.moe(&mlp_input, None);
             output.streams.extend(combined);
             output.pending_block.extend(block);
             output.pending_injection.extend(mlp_injection);

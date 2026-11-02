@@ -13,7 +13,7 @@
 //!
 //! Each (layer, mode) is gated over the whole replay against `ENVELOPE_SCALE` (1.5) times the envelope that
 //! `tools/compare_range.py --envelope-output` measured for the NumPy reference under the same
-//! schedule, with the usual BF16-ulp, router tie and p99 (>= 1,000 values) rules. QSA layers
+//! schedule, with the usual BF16-ulp, router-exception and p99 (>= 1,000 values) rules. QSA layers
 //! captured in full add reference-gated selection ties and the gated attention/K/V rows. The
 //! chained last layer is compared with `rank_output` only when it is also the capture's last layer.
 
@@ -1091,11 +1091,21 @@ pub(super) fn replay_with_executor(
             .map(|(position, prefix)| {
                 let request =
                     CaptureRequest::boundary(chunk.tokens.clone(), chunk.positions[0] - 1);
+                let native = &native.layers[position].requests[0];
+                let captured = capture.get(&format!("{prefix}router_indices"))?.i32()?;
+                let ids: Vec<i32> = chunk
+                    .tokens
+                    .iter()
+                    .flat_map(|&flat| captured[flat * 10..(flat + 1) * 10].to_vec())
+                    .collect();
+                let logits =
+                    executor.router_logits_for_mismatches(layers[position], native, &ids, 10)?;
                 Ok::<Vec<Vec<bool>>, ExecutorError>(vec![native_exceptions(
                     capture,
                     prefix,
                     &request,
-                    &native.layers[position].requests[0],
+                    native,
+                    &logits,
                     replay.envelope.and_then(|envelope| {
                         envelope
                             .selection_ties
