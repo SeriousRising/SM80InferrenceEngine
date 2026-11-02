@@ -19,6 +19,12 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Marlin align, GEMM routing (Unit RR, merged 2026-11-02)
+
+`marlin_moe_align8` is now block-parallel (scan + stable rank scatter): bit-identical to the serial kernel, 17 us per launch instead of ~62 us, so MoE at 5 tokens drops to 3.02 ms (rank 0) / 3.08 ms (rank 1) per 24 layers. Long prompt with ids identical to PP: greedy 18.9 ms/token, MTP4 29.3 ms/round, **95.4 tok/s** (round = rank 0 GPU 11.5 + rank 1 GPU 10.5 + drafter 5.8 ms).
+
+`--gemm-triton-ops hc,router,shared,qsa,gdn,ple,final|all` routes BF16 GEMM families to the Triton kernels under `--gemm cublas`; default off. Triton is ~3x slower at these M<=5 shapes (hc family 3.0 -> 9.1 ms/rank; everything 12.0 -> 22.0 ms/rank), but with the hc GEMMs on Triton the layers0-3 capture gate passes 8/8: the long-standing decode_000005 chained failure comes from cuBLAS rounding in the hc low-rank projections, not from a native-path bug. `--moe-backend marlin-hybrid` (Triton at M=1, Marlin at M>=2) needs both expert layouts and does not fit a 24-layer rank.
+
 ## Rank-0 staging (Unit PP, merged 2026-11-02)
 
 Rank 0 spent 16.9 ms of every 49.7 ms MTP round in host `stage_inputs`; rank 1 spent 0.2 ms. PP hashes the PLE n-gram ids first and issues `madvise(MADV_WILLNEED)` on the needed PLE and embedding rows (memory-mapped host tables), marks those mappings `MADV_RANDOM` instead of `MADV_SEQUENTIAL`, prefetches the next round's rows while the drafter runs, and drops the staging fence. Ids are identical to the previous main build on the short MTP4, long greedy and long MTP4 runs. Long prompt, MTP4, `--phase-timing` medians: rank-0 staging 16.85 -> 0.43 ms (PLE gather 0.24 ms), round 49.7 -> 32.1 ms = rank 0 13.2 + rank 1 12.2 + drafter 6.3 ms, **87.4 tok/s** (from 58.1); greedy 20.4 ms/token; prefill ~450 ms. vLLM's retained config measured ~124-137 tok/s on the same kind of request.
