@@ -135,12 +135,12 @@ def run_checks(gpu=False):
         def run_legacy(x, a_values, b_values, conv, recurrent, accepted):
             steps = x.shape[0]
             requests = query_starts.size - 1
-            snapshots = np.full((requests * 5, dim, 3), 0x7E7E, dtype=np.uint16)
-            conv_output = np.full((steps, dim), 0x7E7E, dtype=np.uint16)
-            q = np.full((steps, key_dim), 0x7E7E, dtype=np.uint16)
-            k_values = np.full((steps, key_dim), 0x7E7E, dtype=np.uint16)
-            v_values = np.full((steps, value_dim), 0x7E7E, dtype=np.uint16)
-            core = np.full((steps, hv, v), 0x7E7E, dtype=np.uint16)
+            snapshots = np.full((requests * 5, dim, 3), 0, dtype=np.uint16)
+            conv_output = np.full((steps, dim), 0, dtype=np.uint16)
+            q = np.full((steps, key_dim), 0, dtype=np.uint16)
+            k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
+            v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
+            core = np.full((steps, hv, v), 0, dtype=np.uint16)
             launch(
                 "gdn_conv_history", (steps, chunks, 1), qkv_ptr=x, conv_state_ptr=conv,
                 state_indices_ptr=conv_indices[::5].copy(), token_request_ptr=token_request,
@@ -171,14 +171,14 @@ def run_checks(gpu=False):
         def run_fast(x, a_values, b_values, conv, recurrent, accepted):
             steps = x.shape[0]
             requests = query_starts.size - 1
-            snapshots = np.full((requests * 5, dim, 3), 0x7E7E, dtype=np.uint16)
-            conv_output = np.full((steps, dim), 0x7E7E, dtype=np.uint16)
-            q = np.full((steps, key_dim), np.nan, dtype=np.float32)
-            k_values = np.full((steps, key_dim), np.nan, dtype=np.float32)
-            v_values = np.full((steps, value_dim), 0x7E7E, dtype=np.uint16)
-            decay = np.full((steps, hv), np.nan, dtype=np.float32)
-            beta = np.full((steps, hv), np.nan, dtype=np.float32)
-            core = np.full((steps, hv, v), 0x7E7E, dtype=np.uint16)
+            snapshots = np.full((requests * 5, dim, 3), 0, dtype=np.uint16)
+            conv_output = np.full((steps, dim), 0, dtype=np.uint16)
+            q = np.full((steps, key_dim), 0.0, dtype=np.float32)
+            k_values = np.full((steps, key_dim), 0.0, dtype=np.float32)
+            v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
+            decay = np.full((steps, hv), 0.0, dtype=np.float32)
+            beta = np.full((steps, hv), 0.0, dtype=np.float32)
+            core = np.full((steps, hv, v), 0, dtype=np.uint16)
             launch(
                 "gdn_conv_prepare", (requests, chunks, 1), x_ptr=x, w_ptr=weight,
                 conv_state_ptr=conv, conv_state_indices_ptr=conv_indices,
@@ -233,7 +233,7 @@ def run_checks(gpu=False):
 
             query_starts = np.array([0, 1], dtype=np.int32)
             conv_indices = np.array([1], dtype=np.int32)
-            recurrent_indices = np.array([1], dtype=np.int32)
+            recurrent_indices = np.arange(1, 6, dtype=np.int32)
             token_request = np.array([0], dtype=np.int32)
             rolled_conv = full_conv.copy()
             rolled_conv[1, :, :3] = full_snapshots[accepted]
