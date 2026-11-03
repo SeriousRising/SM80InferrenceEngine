@@ -79,9 +79,26 @@ pub enum WorkerCommand {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerEvent {
     Started(EventHeader),
-    Token { header: EventHeader, text: String },
+    Token {
+        header: EventHeader,
+        text: String,
+    },
     Completed(EventHeader),
-    Failed { header: EventHeader, error: String },
+    Failed {
+        header: EventHeader,
+        error: String,
+    },
+    /// The upstream answered with a client-visible HTTP error (4xx,
+    /// e.g. its own 400 validation body or a 429 shed) before any
+    /// generation started. Terminal like `Failed` (releases the
+    /// reservation), but the frontend passes status/body/`Retry-After`
+    /// through to the client unchanged instead of masking it as 502.
+    UpstreamError {
+        header: EventHeader,
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+    },
     CancellationAcknowledged(EventHeader),
 }
 
@@ -91,8 +108,18 @@ impl WorkerEvent {
             Self::Started(header)
             | Self::Completed(header)
             | Self::CancellationAcknowledged(header) => *header,
-            Self::Token { header, .. } | Self::Failed { header, .. } => *header,
+            Self::Token { header, .. }
+            | Self::Failed { header, .. }
+            | Self::UpstreamError { header, .. } => *header,
         }
+    }
+
+    /// Terminal events end the submission and release its reservation.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed(_) | Self::Failed { .. } | Self::UpstreamError { .. }
+        )
     }
 }
 

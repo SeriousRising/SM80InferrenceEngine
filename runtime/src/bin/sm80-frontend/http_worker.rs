@@ -134,7 +134,30 @@ async fn forward(
         .body(Full::new(prepared.body))?;
     let response = client.request(request).await?;
     if !response.status().is_success() {
-        return Err(format!("upstream returned HTTP {}", response.status()).into());
+        let status = response.status();
+        if status.is_client_error() {
+            // The upstream's own 4xx (its 400 validation body, a 429
+            // shed with Retry-After) is the client's answer, not a
+            // gateway failure: pass it through unchanged.
+            let retry_after = response
+                .headers()
+                .get(hyper::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = response.into_body().collect().await?.to_bytes();
+            send(
+                events,
+                wake,
+                WorkerEvent::UpstreamError {
+                    header,
+                    status: status.as_u16(),
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                    retry_after,
+                },
+            );
+            return Ok(());
+        }
+        return Err(format!("upstream returned HTTP {status}").into());
     }
     send(events, wake, WorkerEvent::Started(header));
 

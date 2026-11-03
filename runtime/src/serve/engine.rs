@@ -1024,10 +1024,7 @@ mod tests {
         assert_eq!(outcome, GenerateOutcome::Aborted);
         assert!(engine.generate(&[1], 99999, &[256], &mut |_| true).is_err());
         // Checked arithmetic (H1): a wrapping sum must not pass validate.
-        assert_eq!(
-            engine.validate(27, usize::MAX).unwrap_err().status,
-            400
-        );
+        assert_eq!(engine.validate(27, usize::MAX).unwrap_err().status, 400);
         // Injected mid-step failure emits its tokens, then errs.
         let mut engine = MockEngine {
             fail_after: Some(2),

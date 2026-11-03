@@ -15,7 +15,7 @@ and `tools/bench_suite.py` can measure both end to end identically.
 
 | Route | Behavior |
 |---|---|
-| `GET /health` | `{"status":"ok","busy":bool,"inflight":n}` once the engine is loaded |
+| `GET /health` | `{"status":"ok","busy":bool,"inflight":n}` once the engine is loaded; **503** `{"status":"engine_dead",...}` after a fatal engine error (below) |
 | `GET /v1/models` | one model, id from `--model` (default `qwen3.8-flash-next`) |
 | `POST /v1/chat/completions` | chat template via the checkpoint tokenizer; streaming SSE or one JSON body; `usage` always set |
 | anything else | 404 JSON error |
@@ -31,11 +31,15 @@ Generation stops on the checkpoint EOS ids (union of `config.json` and
 else `"length"` at the cap. `usage` counts templated prompt tokens and
 every generated token including a terminating EOS, which renders no text.
 Prompt + `max_tokens` + MTP drafts past `--max-context` is a 400 before
-any streaming starts.
+any streaming starts. A `max_tokens`/`max_completion_tokens` above
+`--max-context` at all (including huge values like `2^64-1`) is already
+a 400 at parse time, before allocation; oversized bodies (>8 MiB) are
+413.
 
 **Greedy only.** The engine has no sampler, so `temperature > 0`,
-`top_p < 1`, finite `top_k >= 1`, and nonzero presence/frequency
-penalties are a clear 400 — never silently greedified. Passing
+`top_p < 1`, finite `top_k >= 1`, nonzero presence/frequency penalties,
+`repetition_penalty != 1.0`, and `min_p != 0.0` are a clear 400 — never
+silently greedified. Passing
 `--allow-nongreedy-as-greedy` to the server is the explicit operator
 opt-in that accepts those requests and runs them greedily anyway.
 `n > 1`, `stop`, `tools`/`tool_choice`, `logprobs`, and `response_format`
@@ -66,6 +70,16 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   cancels at the next committed chunk/MTP round; the next request
   starts from a full engine reset (both rank slots and the drafter
   release + re-acquire + zeroed state).
+- **Fatal engine errors stop the worker (dead-engine policy).** An
+  executor error mid-step can leave a slot with an uncommitted step
+  (`pending_step`), after which `reset()` → `release()` fails with
+  `StepPending` forever — recovery in-process is not trusted. So: any
+  engine `Err` during generation, or a worker-thread panic, marks the
+  engine **dead**; that request gets its 500, the worker thread exits,
+  `/health` returns **503 `engine_dead`**, and later chat requests get
+  503. The process stays up only to report this; a supervisor (or the
+  operator) must restart `sm80-serve`. Health never says `ok` for an
+  engine that can only fail.
 - **Shared setup, no forked flags.** `serve::engine::EngineConfig` owns
   every engine flag and `load_engine` owns construction (package load
   order, draft vocab/head, peer-payload probe and fallback logging).
@@ -81,19 +95,26 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   It is spawned once at startup (before engine load, so a bad command
   fails fast); a dead helper is respawned once per failed call, while
   helper-level errors (bad template input) surface as 400s without a
-  respawn. Detokenization in `sm80-generate` was this helper's
-  one-shot `--decode-ids` at the end of the run; serve needs it
-  incrementally, per token below.
-- **Incremental detokenization.** Per generated token the worker
-  decodes all ids so far (special tokens skipped) and streams the
-  delta via `PrefixDetokenizer`: while a multi-byte UTF-8 character is
-  split across tokens the decode ends in U+FFFD, which is held back
-  until a later token completes the character (flushed at finish), so
-  SSE deltas are always valid UTF-8 — a hard requirement, since the
-  frontend's HTTP worker UTF-8-decodes every upstream frame. Cost is
-  one pipe round-trip per token and an O(n²) total decode for an
-  n-token reply (trivial at the bench's 256; revisit if multi-thousand
-  token streams ever matter).
+  respawn. Every call has a read deadline
+  (`--tokenizer-timeout-secs`, default 30 s): on expiry the helper is
+  killed and respawned, that request fails 500 (not 400), and an
+  unrecoverable helper (respawn/second failure) is 503.
+  Detokenization in `sm80-generate` was this helper's one-shot
+  `--decode-ids` at the end of the run; serve needs it incrementally.
+- **Incremental detokenization.** The engine emits committed batches
+  (one decode step or one MTP verify round), and the worker decodes
+  **once per batch** over a bounded window of at most 32 trailing ids
+  (`WindowDetokenizer`), not once per token over the whole prefix.
+  Text before the window is committed only when a segment decode
+  verifies as an exact prefix of the window decode (a character split
+  at the commit boundary defers the commit a few ids); deltas still go
+  through `PrefixDetokenizer`, so split multi-byte UTF-8 never leaks a
+  half-character into SSE (the frontend UTF-8-decodes every frame).
+  One authoritative whole-prefix decode at finish produces the final
+  text. Total decode work is O(n · window); the per-request server log
+  (`sm80-serve request: ... detokenize_ms= decode_calls=
+  generated_ids=[...]`) attributes detokenize wall time and records
+  the exact generated ids for the runbook's reset check.
 - **`--mock-engine`** swaps in a byte-level mock tokenizer (token id =
   byte, EOS 256) and a scripted engine, no GPU or checkpoint. It exists
   for CPU smoke tests of the wire shape (curl, bench harness, frontend);
@@ -107,16 +128,25 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   `PrefixDetokenizer` across split 2- and 4-byte characters.
 - `serve::tokenizer`: mock byte tokenizer split-UTF-8 behavior; the
   persistent client against a scripted fake helper (protocol, helper
-  errors without respawn, one respawn after a crash).
+  errors without respawn, one respawn after a crash, read-timeout
+  kill+respawn against a hanging helper).
   `tests/test_tokenize_prompt.py` covers the Python side of `--serve`.
-- `serve::engine`: shared flag parsing/cross-checks, draft-vocab and
-  EOS parsing (moved from `sm80-generate`'s tests), mock engine
-  EOS/cap/abort/context behavior.
+- `serve::engine`: shared flag parsing/cross-checks, draft-vocab
+  (incl. negative/non-integer id rejection) and EOS parsing (moved
+  from `sm80-generate`'s tests), mock engine EOS/cap/abort/context
+  behavior, checked-arithmetic validation, injected mid-step failure.
 - `serve::http`: mock-engine end-to-end HTTP — non-streaming JSON +
   usage, `length` finish, streaming SSE byte-exact reassembly of
   `café 😀` with usage chunk and `[DONE]`, error statuses (400 sampling
   / context / tokenizer, 500 engine), health/models/404, queue-full
-  429 + `Retry-After`, and recovery after a mid-stream disconnect.
+  429 + `Retry-After`, recovery after a mid-stream disconnect, huge
+  `max_completion_tokens` (2^64-1) as a survivable 400, mid-step
+  engine failure → 500 then `/health` 503 + chat 503 (dead-engine
+  policy), 413 oversized bodies, and bounded-window detokenize
+  exactness/total-decode bounds over split UTF-8.
+- `sm80-frontend`: upstream 400/429 pass through unchanged (status,
+  body, `Retry-After`) while 5xx stays 502; the reservation reads
+  `max_completion_tokens` with precedence over `max_tokens`.
 - `sm80-frontend` `frontend_in_front_of_native_serve_mock`: the real
   frontend (admission + HTTP worker) in front of the real serve HTTP
   layer with the native worker mocked — streaming and non-streaming
@@ -196,6 +226,55 @@ curl -sN -X POST http://127.0.0.1:18431/v1/chat/completions \
     "messages":[{"role":"user","content":"Explain how a hash table handles collisions."}],
     "max_tokens":256,"stream":true,"stream_options":{"include_usage":true}}'
 
+# 4. Reset check: prior requests must leave no trace in later output.
+#    Sequence: hash prompt -> long (>2048-position) prompt -> an MTP
+#    stream aborted mid-flight -> the hash prompt again. The two hash
+#    replies must be byte-identical AND their server-logged generated
+#    ids (the `generated_ids=[...]` field of the per-request log line)
+#    must be identical. Run from runtime/ against the step-1 server.
+GEN=../.local/generation
+python3 - <<'PY'
+import json, pathlib
+gen = pathlib.Path("../.local/generation")
+def body(text, max_tokens, stream=False):
+    return {"model": "qwen3.8-flash-next", "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "max_tokens": max_tokens, "stream": stream,
+            "messages": [{"role": "user", "content": text}]}
+hash_prompt = "Explain how a hash table handles collisions."
+long_prompt = ("alpha " * 2600) + "\nHow many times does the word alpha appear above? Answer with just the number."
+(gen / "ccc-hash.json").write_text(json.dumps(body(hash_prompt, 256)))
+(gen / "ccc-long.json").write_text(json.dumps(body(long_prompt, 32)))
+(gen / "ccc-hash-stream.json").write_text(json.dumps(body(hash_prompt, 256, stream=True)))
+PY
+curl -s -X POST http://127.0.0.1:18431/v1/chat/completions \
+  -H 'content-type: application/json' -d @$GEN/ccc-hash.json > $GEN/ccc-hash-1.out.json || exit
+#    Long prompt: expect prompt_tokens > 2048 in usage (check the file).
+curl -s -X POST http://127.0.0.1:18431/v1/chat/completions \
+  -H 'content-type: application/json' -d @$GEN/ccc-long.json > $GEN/ccc-long.out.json || exit
+#    Aborted MTP stream: client vanishes ~1 s in, mid-generation.
+curl -sN --max-time 1 -X POST http://127.0.0.1:18431/v1/chat/completions \
+  -H 'content-type: application/json' -d @$GEN/ccc-hash-stream.json > /dev/null || true
+curl -s -X POST http://127.0.0.1:18431/v1/chat/completions \
+  -H 'content-type: application/json' -d @$GEN/ccc-hash.json > $GEN/ccc-hash-2.out.json || exit
+python3 - <<'PY'
+import json, pathlib, re, sys
+gen = pathlib.Path("../.local/generation")
+def content(name):
+    data = json.loads((gen / name).read_text())
+    return data["choices"][0]["message"]["content"], data["usage"]
+first, _ = content("ccc-hash-1.out.json")
+second, _ = content("ccc-hash-2.out.json")
+_, long_usage = content("ccc-long.out.json")
+assert long_usage["prompt_tokens"] > 2048, f"long prompt only {long_usage} tokens"
+assert first == second, "hash reply changed after long/aborted requests (reset bug)"
+log = (gen / "ccc-serve.log").read_text()
+lines = [l for l in log.splitlines() if "generated_ids=[" in l][-4:]
+ids = [re.search(r"generated_ids=(\[[^]]*\])", l).group(1) for l in lines]
+assert ids[0] == ids[3], f"generated ids differ:\n{ids[0]}\n{ids[3]}"
+print("reset check OK: identical text and generated_ids; long prompt_tokens =", long_usage["prompt_tokens"])
+PY
+
 # 5. Frontend in front of the native server (Bend admission).
 #    --max-requests 16 lets the bench's concurrent warmup queue at the
 #    native server instead of shedding at the frontend; the native
@@ -227,6 +306,15 @@ Pass criteria:
   `temperature: 1.0`, second request independent of the first.
 - Step 0 vs 3: served text byte-identical to `ccc-generate-hash.json`'s
   `text` (read the streamed text from step 3 or re-ask non-streaming).
+- Step 4 (reset check): the script prints `reset check OK` — long
+  prompt actually exceeded 2048 prompt tokens, and the hash prompt
+  after the long request and the aborted MTP stream returns
+  byte-identical text with identical server-logged `generated_ids`
+  to its first run. Any difference is a reset/state-leak bug; capture
+  the four log lines and both reply files before restarting anything.
+  Also eyeball the four log lines' `detokenize_ms`: it should be a
+  small fraction of `total_ms` (one decode per MTP round over a
+  ≤32-id window, not per token over the whole prefix).
 - Step 6: `errors=0` both ways; `decode_c1_256` decode medians in the
   family of the 146.5 tok/s `sm80-generate` figure (±run spread), with
   the frontend number within noise of direct (the milestone-4 result
@@ -245,10 +333,15 @@ restore the paused workload per `docs/execution.md`.
   400, above). `reasoning_content` fields are never produced; turning
   `enable_thinking` on through `chat_template_kwargs` puts any thinking
   text in `content` as the template renders it — untested on GPU.
-- Tokenizer round-trip per generated token (O(n²) decode) and a worker
-  thread that also tokenizes: long-prompt tokenization delays the next
-  queued request's headers, and nothing is sent to the client until
-  tokenization + context validation pass (deliberate: those stay HTTP
-  errors, unlike vLLM's headers-first streaming).
+- A worker thread that also tokenizes: long-prompt tokenization
+  delays the next queued request's headers, and nothing is sent to the
+  client until tokenization + context validation pass (deliberate:
+  those stay HTTP errors, unlike vLLM's headers-first streaming).
+  Detokenization is one decode per committed batch over a ≤32-id
+  window (O(n · window) total; see Design), attributed per request in
+  the server log as `detokenize_ms`.
+- After a fatal engine error the process reports 503 on `/health`
+  and chat until restarted (dead-engine policy above); there is no
+  in-process engine reload.
 - `/health` reports this process only, not upstream liveness; there is
   no auth, matching the loopback vLLM baseline it replaces.

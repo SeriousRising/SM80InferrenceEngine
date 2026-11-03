@@ -255,8 +255,9 @@ impl Tokenizer for PersistentTokenizer {
             .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no prompt_ids"))?
             .iter()
             .map(|id| {
-                id.as_i64()
-                    .ok_or_else(|| TokenizerError::unavailable("tokenizer returned a non-integer id"))
+                id.as_i64().ok_or_else(|| {
+                    TokenizerError::unavailable("tokenizer returned a non-integer id")
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         if ids.is_empty() {

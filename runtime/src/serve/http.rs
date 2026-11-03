@@ -195,9 +195,7 @@ fn tokenizer_api_error(what: &str, error: TokenizerError) -> ApiError {
         TokenizerError::Helper(message) => {
             ApiError::bad_request(format!("{what} failed: {message}"))
         }
-        TokenizerError::Timeout(message) => {
-            ApiError::internal(format!("{what} failed: {message}"))
-        }
+        TokenizerError::Timeout(message) => ApiError::internal(format!("{what} failed: {message}")),
         TokenizerError::Unavailable(message) => {
             ApiError::unavailable(format!("{what} failed: {message}"))
         }
@@ -1035,10 +1033,7 @@ mod tests {
         let harness = make_harness(MockEngine::default(), ServeConfig::default());
         let big = Bytes::from(vec![b'x'; MAX_BODY_BYTES + 1]);
         let response = post(&harness, big).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::from_u16(413).unwrap()
-        );
+        assert_eq!(response.status(), StatusCode::from_u16(413).unwrap());
         text(response).await;
     }
 

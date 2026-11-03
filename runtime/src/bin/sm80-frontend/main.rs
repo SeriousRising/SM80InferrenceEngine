@@ -154,10 +154,7 @@ impl RuntimeHandle {
                     .poll();
                 for event in events {
                     let id = event.header().submission_id;
-                    let terminal = matches!(
-                        event,
-                        WorkerEvent::Completed(_) | WorkerEvent::Failed { .. }
-                    );
+                    let terminal = event.is_terminal();
                     let mut subscribers = dispatcher
                         .subscribers
                         .lock()
@@ -288,6 +285,18 @@ impl Body for ChannelBody {
                 self.lease.finish();
                 let event = serde_json::json!({
                     "error": {"message": error, "type": "upstream_error"}
+                });
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(format!(
+                    "data: {event}\n\n"
+                ))))))
+            }
+            // Only reachable if an upstream error somehow follows Started
+            // (headers already sent); surface its body as the SSE error.
+            Poll::Ready(Some(WorkerEvent::UpstreamError { body, .. })) => {
+                self.done = true;
+                self.lease.finish();
+                let event = serde_json::json!({
+                    "error": {"message": body, "type": "upstream_error"}
                 });
                 Poll::Ready(Some(Ok(Frame::data(Bytes::from(format!(
                     "data: {event}\n\n"
@@ -500,11 +509,19 @@ fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, St
             .ok_or_else(|| "stream must be a boolean".to_owned())?,
         None => false,
     };
-    let max_tokens = match object.get("max_tokens") {
-        Some(value) => value
+    // max_completion_tokens wins over the deprecated max_tokens, as at
+    // the upstream (OpenAI); the reservation must size what will run.
+    let max_tokens = match (
+        object.get("max_completion_tokens"),
+        object.get("max_tokens"),
+    ) {
+        (Some(value), _) if !value.is_null() => value
+            .as_u64()
+            .ok_or_else(|| "max_completion_tokens must be a nonnegative integer".to_owned())?,
+        (_, Some(value)) if !value.is_null() => value
             .as_u64()
             .ok_or_else(|| "max_tokens must be a nonnegative integer".to_owned())?,
-        None => default_max_tokens,
+        _ => default_max_tokens,
     };
     // shortcut: reserve requested output tokens plus a three-bytes-per-token prompt estimate.
     let reserved_tokens = max_tokens
@@ -526,6 +543,15 @@ async fn deliver_chat(
     let mut lease = RequestLease::new(runtime, submission);
     match events.recv().await {
         Some(WorkerEvent::Started(_)) => {}
+        Some(WorkerEvent::UpstreamError {
+            status,
+            body,
+            retry_after,
+            ..
+        }) => {
+            lease.finish();
+            return upstream_error(status, body, retry_after);
+        }
         Some(WorkerEvent::Failed { error, .. }) => {
             lease.finish();
             return bad_gateway(error);
@@ -561,6 +587,15 @@ async fn deliver_chat(
                 lease.finish();
                 return bad_gateway(error);
             }
+            WorkerEvent::UpstreamError {
+                status,
+                body,
+                retry_after,
+                ..
+            } => {
+                lease.finish();
+                return upstream_error(status, body, retry_after);
+            }
             _ => {}
         }
     }
@@ -587,6 +622,27 @@ fn bad_request(error: impl std::fmt::Display) -> Response<ResponseBody> {
         StatusCode::BAD_REQUEST,
         Bytes::from(serde_json::json!({"error": error.to_string()}).to_string()),
     )
+}
+
+/// Passes an upstream 4xx through unchanged: same status and body, plus
+/// its `Retry-After` when it sent one (a 429 shed).
+fn upstream_error(
+    status: u16,
+    body: String,
+    retry_after: Option<String>,
+) -> Response<ResponseBody> {
+    let mut response = json_response(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+        Bytes::from(body),
+    );
+    if let Some(retry_after) = retry_after
+        && let Ok(value) = retry_after.parse()
+    {
+        response
+            .headers_mut()
+            .insert(hyper::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 fn bad_gateway(error: impl std::fmt::Display) -> Response<ResponseBody> {

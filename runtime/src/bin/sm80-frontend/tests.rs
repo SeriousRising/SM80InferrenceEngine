@@ -29,6 +29,11 @@ enum FakeBehavior {
         fail: bool,
     },
     Json(Bytes),
+    Status {
+        status: StatusCode,
+        body: Bytes,
+        retry_after: Option<&'static str>,
+    },
 }
 
 struct FakeUpstream {
@@ -112,6 +117,19 @@ async fn fake_route(
     requests.lock().unwrap().push(body);
     match behavior {
         FakeBehavior::Json(body) => Ok(json_response(StatusCode::OK, body)),
+        FakeBehavior::Status {
+            status,
+            body,
+            retry_after,
+        } => {
+            let mut response = json_response(status, body);
+            if let Some(retry_after) = retry_after {
+                response
+                    .headers_mut()
+                    .insert(hyper::header::RETRY_AFTER, retry_after.parse().unwrap());
+            }
+            Ok(response)
+        }
         FakeBehavior::Stream {
             chunks,
             delay,
@@ -280,6 +298,80 @@ async fn non_streaming_passes_json_unchanged_and_releases() {
     assert_eq!(body, upstream_body);
     assert_eq!(fake.requests.lock().unwrap().as_slice(), &[request]);
     wait_clean(&frontend.runtime).await;
+}
+
+#[tokio::test]
+async fn upstream_4xx_passes_through_unchanged_and_5xx_stays_502() {
+    let body_400 = Bytes::from_static(
+        br#"{"error":{"message":"temperature 1.0 is not supported","type":"invalid_request_error"}}"#,
+    );
+    let fake = FakeUpstream::start(FakeBehavior::Status {
+        status: StatusCode::BAD_REQUEST,
+        body: body_400.clone(),
+        retry_after: None,
+    });
+    let frontend = frontend(&fake);
+    let client = client();
+    // Non-streaming and streaming requests alike get the real 400.
+    for streaming in [false, true] {
+        let response = client
+            .request(chat_request(frontend.address, request_body(streaming)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, body_400);
+        wait_clean(&frontend.runtime).await;
+    }
+    // A 429 shed keeps its status, body, and Retry-After.
+    fake.set(FakeBehavior::Status {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        body: Bytes::from_static(br#"{"error":{"message":"queue is full"}}"#),
+        retry_after: Some("7"),
+    });
+    let response = client
+        .request(chat_request(frontend.address, request_body(false)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response.headers().get(hyper::header::RETRY_AFTER).unwrap(),
+        "7"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.windows(11).any(|w| w == b"queue is fu"));
+    wait_clean(&frontend.runtime).await;
+    // A 5xx is a gateway failure, still masked as 502.
+    fake.set(FakeBehavior::Status {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        body: Bytes::from_static(b"boom"),
+        retry_after: None,
+    });
+    let response = client
+        .request(chat_request(frontend.address, request_body(false)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    response.into_body().collect().await.unwrap();
+    wait_clean(&frontend.runtime).await;
+}
+
+#[test]
+fn reservation_reads_max_completion_tokens_with_precedence() {
+    let body = Bytes::from(
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":9,"max_completion_tokens":40}"#,
+    );
+    let estimate = (body.len() / 3) as u64;
+    let prepared = prepare_chat(body, 128).unwrap();
+    assert_eq!(prepared.reserved_tokens, 40 + estimate);
+    let body = Bytes::from(r#"{"messages":[],"max_completion_tokens":null,"max_tokens":7}"#);
+    let estimate = (body.len() / 3) as u64;
+    let prepared = prepare_chat(body, 128).unwrap();
+    assert_eq!(prepared.reserved_tokens, 7 + estimate);
+    assert!(
+        prepare_chat(Bytes::from(r#"{"max_completion_tokens":"x"}"#), 128).is_err(),
+        "non-integer max_completion_tokens is rejected"
+    );
 }
 
 #[tokio::test]

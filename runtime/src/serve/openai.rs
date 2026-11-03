@@ -125,12 +125,9 @@ fn positive_tokens(
             // usize and added into a context check wraps in release and
             // later panics Vec::with_capacity. No completion can exceed
             // the context, so anything above it is a plain 400.
-            let count = value
-                .as_u64()
-                .filter(|count| *count > 0)
-                .ok_or_else(|| {
-                    ApiError::bad_request(format!("{key} must be a positive integer"))
-                })?;
+            let count = value.as_u64().filter(|count| *count > 0).ok_or_else(|| {
+                ApiError::bad_request(format!("{key} must be a positive integer"))
+            })?;
             if count > max_context as u64 {
                 return Err(ApiError::bad_request(format!(
                     "{key} ({count}) exceeds the {max_context}-position context"
