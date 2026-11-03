@@ -39,6 +39,7 @@ class Cell:
 
 CELLS = (
     Cell('decode_c1', 'short', 512, 1, 20),
+    Cell('decode_c1_256', 'short', 256, 1, 10),  # matches sm80-generate's 256-token native runs
     Cell('decode_c8', 'short', 256, 8, 16),
     Cell('decode_c16', 'short', 256, 16, 32),
     Cell('decode_c32', 'short', 256, 32, 64),
@@ -89,6 +90,9 @@ def summarize(values):
 SAMPLING = {
     'card': GENERATION,  # Qwen's recommended sampling, as production clients send it
     'greedy': {**GENERATION, 'temperature': 0, 'top_p': 1.0, 'top_k': -1},
+    # Same request as native sm80-generate: greedy, chat template with thinking disabled.
+    'greedy-nothink': {**GENERATION, 'temperature': 0, 'top_p': 1.0, 'top_k': -1,
+                       'chat_template_kwargs': {'enable_thinking': False}},
 }
 
 

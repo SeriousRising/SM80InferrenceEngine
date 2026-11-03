@@ -11,8 +11,8 @@ use sm80_runtime::executor::generate::{
 };
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_TOKENS, MoeBackend,
-    StepTiming, open_host_tensors,
+    DraftHead, ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_TOKENS,
+    MoeBackend, StepTiming, W8A16_LM_HEAD_BYTES, open_host_tensors,
 };
 
 struct Arguments {
@@ -97,6 +97,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
                  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
+                 --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
                  --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
                  --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
                  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
@@ -142,6 +143,13 @@ fn arguments() -> Result<Option<Arguments>, String> {
                     .ok()
                     .filter(|count| (1..=MAX_DRAFTS).contains(count))
                     .ok_or_else(|| format!("--mtp must be in 1..={MAX_DRAFTS}"))?
+            }
+            "--draft-head" => {
+                options.draft_head = match value.as_str() {
+                    "bf16" => DraftHead::Bf16,
+                    "w8a16" => DraftHead::W8a16,
+                    _ => return Err("--draft-head must be bf16 or w8a16".to_owned()),
+                }
             }
             "--kernels" => kernels = Some(PathBuf::from(value)),
             "--device0" => {
@@ -221,6 +229,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
     }
     if mtp == 0 && mtp_package.is_some() {
         return Err("--mtp-package without --mtp would never run".to_owned());
+    }
+    if mtp == 0 && options.draft_head != DraftHead::Bf16 {
+        return Err("--draft-head w8a16 requires --mtp".to_owned());
     }
     if options.kernel_timing && options.cuda_graph {
         return Err(
@@ -651,9 +662,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         &options1,
     )?;
     eprintln!("loaded rank 1 on device {}", arguments.device1);
-    // The MTP drafter shares rank 1's device, context and lm_head buffer
-    // (docs/mtp.md); take the shared handle before rank 1 moves.
-    let shared_lm_head = if arguments.mtp > 0 {
+    let shared_lm_head = if arguments.mtp > 0 && arguments.options.draft_head == DraftHead::Bf16 {
         Some(
             rank1
                 .shared_lm_head()
@@ -662,8 +671,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let mut generator = TwoRankGenerator::new(rank0, rank1)?;
-    generator.set_phase_timing(arguments.phase_timing);
     let mut drafter = match &arguments.mtp_package {
         Some(package) => {
             let bytes = std::fs::read(package)?;
@@ -683,14 +690,25 @@ fn run() -> Result<(), Box<dyn Error>> {
                 &arguments.kernels,
                 &options,
             )?;
-            executor.install_shared_lm_head(
-                shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
-            )?;
-            eprintln!("loaded MTP drafter on device {}", arguments.device1);
+            match arguments.options.draft_head {
+                DraftHead::Bf16 => executor.install_shared_lm_head(
+                    shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
+                )?,
+                DraftHead::W8a16 => {
+                    executor.install_quantized_lm_head(rank1.quantized_lm_head()?)?
+                }
+            }
+            eprintln!(
+                "loaded MTP drafter on device {} with {} lm_head",
+                arguments.device1,
+                arguments.options.draft_head.as_str()
+            );
             Some(MtpDrafter::new(executor, host)?)
         }
         None => None,
     };
+    let mut generator = TwoRankGenerator::new(rank0, rank1)?;
+    generator.set_phase_timing(arguments.phase_timing);
     // PP payload path (docs/perf-step.md): probe + enable peer access once,
     // after every executor has allocated (peer mappings tax later allocs).
     // Selection falls back to pinned host unless --pp-peer on demands peer.
@@ -1084,6 +1102,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             let decode_seconds: f64 = decode_wall_seconds.iter().sum();
             json!({
                 "drafts_per_round": arguments.mtp,
+                "draft_head": arguments.options.draft_head.as_str(),
+                "verify_head": "bf16",
+                "draft_head_additional_device_bytes": match arguments.options.draft_head {
+                    DraftHead::Bf16 => 0,
+                    DraftHead::W8a16 => W8A16_LM_HEAD_BYTES,
+                },
                 "rounds": rounds,
                 "accepted_counts": accepted_counts,
                 "emitted_counts": emitted_counts,
