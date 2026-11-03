@@ -260,6 +260,13 @@ impl WindowDetokenizer {
                 }
                 let segment =
                     self.decode_timed(tokenizer, &ids[self.start..self.start + commit])?;
+                // A segment ending in U+FFFD may be a split or invalid byte sequence whose
+                // lossy decode does not concatenate (lossy(F0 9F 41) != lossy(F0)+lossy(9F 41)).
+                // The prefix check assumes a ByteLevel decoder (Qwen2Tokenizer, no space clean-up).
+                if segment.ends_with('\u{fffd}') {
+                    commit -= 1;
+                    continue;
+                }
                 if let Some(rest) = window.strip_prefix(&segment) {
                     let rest = rest.to_owned();
                     self.head.push_str(&segment);
@@ -1061,6 +1068,34 @@ mod tests {
             tokenizer.decoded_ids,
             ids.len()
         );
+    }
+
+    #[test]
+    fn window_detokenizer_matches_the_final_decode_on_invalid_utf8() {
+        // F0 9F 41: a truncated 4-byte lead followed by 'A'. Lossy decoding does not
+        // concatenate across it, so a commit must never end on U+FFFD.
+        let mut bytes = Vec::new();
+        for index in 0..60 {
+            bytes.extend_from_slice(&[0xF0, 0x9F, 0x41]);
+            bytes.extend_from_slice(format!("x{index} ").as_bytes());
+        }
+        let mut ids: Vec<i32> = bytes.iter().map(|byte| i32::from(*byte)).collect();
+        ids.push(crate::serve::tokenizer::MOCK_EOS);
+        let expected = String::from_utf8_lossy(&bytes).into_owned();
+        for batch_size in [1, 3, 4, 5] {
+            let mut tokenizer = MockTokenizer::default();
+            let mut detokenizer = WindowDetokenizer::new();
+            let mut so_far: Vec<i32> = Vec::new();
+            let mut streamed = String::new();
+            for batch in ids.chunks(batch_size) {
+                so_far.extend_from_slice(batch);
+                streamed.push_str(&detokenizer.push_batch(&mut tokenizer, &so_far).unwrap());
+            }
+            let (text, tail) = detokenizer.finish(&mut tokenizer, &so_far).unwrap();
+            streamed.push_str(&tail);
+            assert_eq!(text, expected, "batch {batch_size}");
+            assert_eq!(streamed, expected, "batch {batch_size}");
+        }
     }
 
     #[tokio::test]

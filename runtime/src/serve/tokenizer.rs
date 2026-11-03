@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -78,11 +79,62 @@ pub struct TokenizerCommand {
 }
 
 type LineResult = Result<String, String>;
+type WriteResult = Result<(), String>;
+
+/// Write side of the helper: a thread owns the blocking stdin pipe so a wedged helper (full
+/// pipe buffer, never reading) cannot block the worker past the deadline.
+struct Writer {
+    lines: mpsc::Sender<String>,
+    acks: mpsc::Receiver<WriteResult>,
+}
+
+static CONTAINER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn spawn_writer(mut stdin: ChildStdin) -> Writer {
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let (ack_tx, ack_rx) = mpsc::channel::<WriteResult>();
+    std::thread::spawn(move || {
+        for line in line_rx {
+            let result = writeln!(stdin, "{line}")
+                .and_then(|()| stdin.flush())
+                .map_err(|e| format!("tokenizer write failed: {e}"));
+            let failed = result.is_err();
+            if ack_tx.send(result).is_err() || failed {
+                break;
+            }
+        }
+    });
+    Writer {
+        lines: line_tx,
+        acks: ack_rx,
+    }
+}
 
 impl TokenizerCommand {
-    fn spawn(&self) -> Result<(Child, ChildStdin, mpsc::Receiver<LineResult>), String> {
+    fn spawn(
+        &self,
+    ) -> Result<
+        (
+            Child,
+            ChildStdin,
+            mpsc::Receiver<LineResult>,
+            Option<String>,
+        ),
+        String,
+    > {
+        // tools/tokenize_image.sh names its container from this variable so a timed-out
+        // helper can be `docker kill`ed (SIGKILL to the wrapper would orphan sudo/docker).
+        let mut container = None;
         let mut command = if let Some(path) = &self.command {
-            Command::new(path)
+            let name = format!(
+                "sm80-tok-{}-{}",
+                std::process::id(),
+                CONTAINER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut command = Command::new(path);
+            command.env("SM80_TOKENIZER_CONTAINER", &name);
+            container = Some(name);
+            command
         } else {
             let mut command = Command::new(&self.python);
             command.arg(&self.helper);
@@ -123,7 +175,7 @@ impl TokenizerCommand {
                 }
             }
         });
-        Ok((child, stdin, rx))
+        Ok((child, stdin, rx, container))
     }
 }
 
@@ -135,8 +187,9 @@ impl TokenizerCommand {
 pub struct PersistentTokenizer {
     spec: TokenizerCommand,
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    writer: Option<Writer>,
     lines: Option<mpsc::Receiver<LineResult>>,
+    container: Option<String>,
 }
 
 impl PersistentTokenizer {
@@ -144,8 +197,9 @@ impl PersistentTokenizer {
         let mut tokenizer = Self {
             spec,
             child: None,
-            stdin: None,
+            writer: None,
             lines: None,
+            container: None,
         };
         tokenizer.respawn()?;
         Ok(tokenizer)
@@ -153,30 +207,58 @@ impl PersistentTokenizer {
 
     fn respawn(&mut self) -> Result<(), String> {
         self.kill();
-        let (child, stdin, lines) = self.spec.spawn()?;
+        let (child, stdin, lines, container) = self.spec.spawn()?;
         self.child = Some(child);
-        self.stdin = Some(stdin);
+        self.writer = Some(spawn_writer(stdin));
         self.lines = Some(lines);
+        self.container = container;
         Ok(())
     }
 
     fn kill(&mut self) {
-        self.stdin = None;
+        self.writer = None;
         self.lines = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let (Some(name), Some(path)) = (self.container.take(), &self.spec.command) {
+            let _ = Command::new(path)
+                .arg("--kill-container")
+                .arg(&name)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     fn call_once(&mut self, request: &Value) -> Result<Value, TokenizerError> {
-        let stdin = self
-            .stdin
-            .as_mut()
+        let writer = self
+            .writer
+            .as_ref()
             .ok_or_else(|| TokenizerError::unavailable("tokenizer helper is not running"))?;
-        writeln!(stdin, "{request}")
-            .and_then(|()| stdin.flush())
-            .map_err(|e| TokenizerError::unavailable(format!("tokenizer write failed: {e}")))?;
+        writer
+            .lines
+            .send(request.to_string())
+            .map_err(|_| TokenizerError::unavailable("tokenizer helper is not running"))?;
+        match writer.acks.recv_timeout(self.spec.read_timeout) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(TokenizerError::unavailable(error)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(TokenizerError::unavailable("tokenizer helper exited"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let timeout = self.spec.read_timeout;
+                return Err(match self.respawn() {
+                    Ok(()) => TokenizerError::Timeout(format!(
+                        "tokenizer helper did not accept the request within {timeout:?}; killed and respawned"
+                    )),
+                    Err(error) => TokenizerError::unavailable(format!(
+                        "tokenizer helper write timed out after {timeout:?}; respawn failed: {error}"
+                    )),
+                });
+            }
+        }
         let lines = self
             .lines
             .as_ref()
