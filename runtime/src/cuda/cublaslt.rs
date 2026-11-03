@@ -66,7 +66,8 @@ const _: () = assert!(size_of::<HeuristicResult>() == 96);
 type Create = unsafe extern "C" fn(*mut Handle) -> Status;
 type Destroy = unsafe extern "C" fn(Handle) -> Status;
 type StatusText = unsafe extern "C" fn(Status) -> *const c_char;
-type GetVersion = unsafe extern "C" fn(*mut usize) -> Status;
+// `size_t cublasLtGetVersion(void)`: returns the version itself, not a status.
+type GetVersion = unsafe extern "C" fn() -> usize;
 type DescCreate = unsafe extern "C" fn(*mut MatmulDesc, c_int, c_int) -> Status;
 type DescDestroy = unsafe extern "C" fn(MatmulDesc) -> Status;
 type SetAttribute = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize) -> Status;
@@ -253,11 +254,8 @@ impl CublasLt {
     }
 
     pub(crate) fn version(&self) -> Result<u64> {
-        let mut version = 0;
-        self.check(
-            unsafe { (self.api.get_version)(&mut version) },
-            "cublasLtGetVersion",
-        )?;
+        // SAFETY: cublasLtGetVersion takes no arguments and has no preconditions.
+        let version = unsafe { (self.api.get_version)() };
         u64::try_from(version)
             .map_err(|_| CudaError::Tuning("cuBLASLt version overflow".to_owned()))
     }
@@ -890,10 +888,8 @@ pub(crate) mod mock {
         c"mock cuBLASLt failure".as_ptr()
     }
 
-    unsafe extern "C" fn get_version(version: *mut usize) -> Status {
-        // SAFETY: the caller supplies a live version output pointer.
-        unsafe { *version = VERSION as usize };
-        0
+    unsafe extern "C" fn get_version() -> usize {
+        VERSION as usize
     }
 
     unsafe extern "C" fn desc_create(
