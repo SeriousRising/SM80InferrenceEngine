@@ -1721,6 +1721,13 @@ pub(crate) mod mock {
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),
                     "nvfp4_down_kernel" => (11, &[10]),
+                    // W8A16 builds and the MoE tail, for the shared-expert
+                    // buffer-flow checks.
+                    "w8a16_gemm_kernel" | "w8a16_gemv_kernel" | "w8a16_gemv_silu_kernel" => {
+                        (7, &[4, 5, 6])
+                    }
+                    "silu_and_mul_kernel" => (2, &[]),
+                    "moe_reduce_shared_gate_kernel" => (4, &[]),
                     _ => (0, &[]),
                 };
                 let mut arguments = Vec::with_capacity(count);
