@@ -683,3 +683,185 @@ GPU milliseconds and median round milliseconds. Keep the default BF16
 unless the W8A16 run passes the exact-id gate and improves end-to-end
 tok/s after any acceptance change; a faster drafter alone is not enough
 if acceptance falls enough to erase the gain.
+
+## Unit XX: pruned draft vocabulary (CPU-side, not yet GPU-run)
+
+`sm80-generate --draft-vocab FILE.json [--draft-vocab-size N]` builds
+the drafter's W8A16 head from only the listed lm_head rows. It
+requires `--draft-head w8a16`; there is no BF16 pruned variant (the
+BF16 head is rank 1's shared buffer and stays full-size). The file is
+a JSON list of token ids, **most frequent first**
+(`tools/draft_vocab.py`); `--draft-vocab-size` keeps the first N.
+Note: `draft_vocab.py rank` currently writes its ids sorted
+ascending, so files produced by it must be re-ranked into frequency
+order before `--draft-vocab-size` means "the N most frequent" —
+using a whole file (the 32k and 64k runs below) is unaffected by
+order except for argmax tie order among kept rows.
+
+Mechanics (`runtime/src/executor/mod.rs`, `kernels/layer0/hc.py`):
+
+- At load, rank 1's BF16 head is downloaded once (as in SS), the
+  kept rows are gathered and quantized with the same per-row
+  `quantize_w8a16_rows`, and the int8 rows, FP32 scales and an i32
+  id map (pruned row -> full token id) are uploaded. The full int8
+  draft head is not built when pruned.
+- **Row padding.** The `gemv_n32_k128_w4` build loads weight rows
+  unmasked in blocks of 32, so its N must be a multiple of 32. The
+  pruned row count is padded up to a multiple of 32 by repeating the
+  first kept row — weights, scale and mapped id alike. A pad row's
+  logit is therefore bit-identical to row 0's, and `lm_argmax` keeps
+  the first maximum (strict `>` update; the first NaN wins), so a
+  pad row at a later index can never win. 32768 and 65536 need no
+  padding; a ranked file whose length is not a multiple of 32 gets
+  at most 31 pad rows.
+- `lm_argmax` now takes the row count and an optional id map at run
+  time (`map_ptr`, `V`, `mapped` arguments; `V` was a 248320
+  constexpr). A pruned drafter scans its padded rows with
+  `mapped=1` and the kernel returns `map[argmax]` — the
+  full-vocabulary id — so the next draft step's full-vocabulary
+  embedding and the verify step only ever see full ids, exactly as
+  with the full head. The verify (final) head and the BF16 draft
+  head pass `mapped=0` at `V=248320`. **The layer-0 kernels must be
+  rebuilt for this unit** (the `lm_argmax` signature changed; see
+  the GPU gate). The checked-in `docs/kernels-layer0.manifest.json`
+  carries the new arguments but its `lm_argmax` SHA-256 is the old
+  build's until the rebuild refreshes it.
+- Logits scratch stays full-vocabulary sized; pruned rows pack at
+  the pruned stride from its start. `--record-margins` on the
+  drafter is rejected with a pruned vocabulary (margins download
+  full-width rows; rank 1's margins are unaffected).
+
+Memory (device, replacing the 636,692,480-byte full int8 head; the
+1,271,398,400-byte BF16 verify head is untouched in every mode):
+
+| draft head | rows | device bytes | GiB |
+|---|---:|---:|---:|
+| W8A16 full | 248320 | 636,692,480 | 0.593 |
+| pruned 64k | 65536 | 168,296,448 | 0.157 |
+| pruned 32k | 32768 | 84,148,224 | 0.078 |
+
+(Pruned bytes are rows x (2560 int8 + 4 scale + 4 id map), padded
+rows when the file length is not a multiple of 32.) The drafter's
+`DeviceFootprint.weights` budgets exactly the pruned bytes.
+
+Expected effect, unmeasured: each draft launch reads the head once
+— 0.636 GB full, 0.168 GB at 64k, 0.084 GB at 32k — over 4 head
+launches per round (one absorb step plus three decode steps at
+MTP4), saving ~1.87 GB/round at 64k and ~2.21 GB/round at 32k. If
+the head GEMV time scaled purely with bytes, the 4.17 ms SS drafter
+would shed up to ~1 ms; in practice the MTP layer, glue GEMMs, QSA
+and launches remain, so expect **drafter GPU ~3.2-3.7 ms at 64k**
+(round ~26.9 -> ~26.0-26.4 ms) and a little less at 32k, *if*
+acceptance holds. Acceptance is the real variable: held-out coverage
+of the model's own outputs measured 98.9 % at 64k and 97.1 % at 32k
+(docs/hillclimb-decisions.tsv, E10-draftvocab); a target token
+outside the kept set cannot be drafted, truncating acceptance at
+that slot. Emitted ids cannot change beyond the near-tie rule: the
+verify head is untouched, and a pruned drafter only changes which
+drafts are proposed (round splits can still shift near-ties in the
+target's own batch-shape numerics, as with any draft change).
+
+CPU evidence: `DraftVocab` validation/padding and the
+gather+quantize helper against exact expected values
+(`runtime/src/executor/tests.rs`); mock-driver tests that a pruned
+drafter budgets `device_bytes`, launches the GEMV at the padded N
+with the gathered buffers and the argmax with the id map on every
+draft step, rejects full/pruned head mismatches, and that the final
+head still launches BF16 at the full vocabulary with an unmapped
+argmax; Triton-interpreter checks of gathered-row W8A16 GEMM vs
+NumPy and of mapped `lm_argmax` (including the pad-row tie and the
+NaN rule) in `tests/test_head_kernels.py`; CLI parsing tests for
+the vocab file. No GPU timing or acceptance result is claimed.
+
+### Unit XX GPU gate (approved window, from `runtime/` on VM131)
+
+Paired MTP4 long-prompt runs, full vs 64k vs 32k, same binary and
+flags. The layer-0 kernels must be rebuilt first (`lm_argmax`
+changed signature); without the rebuild the executor rejects the
+stale manifest at load. Draft-id files: the ranked
+`../.local/draft-ids-*.json` on VM131 — substitute the actual 32k
+and 64k file names (`ls` first). Timing runs carry no
+`--record-margins`; the id comparison runs add it, so read ids from
+the margins pair and timings only from the timed runs. Emitted ids
+must pass `tools/compare_generation.py` native-vs-native: exact, or
+`PASS_NEAR_TIE` under the both-runs-gap/same-pair rule at the first
+divergence (a pruned drafter changes drafts, so round splits — and
+with them near-ties — can move; an exact-id failure with a wide gap
+is a bug).
+
+```sh
+cd .. && python3 tools/build_kernels.py --set layer0 --out build/kernels/layer0 || exit
+cp build/kernels/layer0/manifest.json docs/kernels-layer0.manifest.json
+ls .local/draft-ids-*.json   # note the 32k and 64k ranked files
+cd runtime
+CHECKPOINT=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+LONG='Explain in detail how a steam turbine converts heat into electricity, step by step.'
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep \
+  --checkpoint-dir $CHECKPOINT \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe \
+  --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json \
+  --cuda-graph --max-context 4096 --pp-peer on \
+  --device0 0 --device1 1 --tokenizer-command ../tools/tokenize_image.sh"
+IDS64=../.local/draft-ids-<64k>.json   # substitute from the ls above
+IDS32=../.local/draft-ids-<32k>.json
+# 1. Timing triplet (phase timing, no margins), interleaved order.
+$GEN --max-tokens 256 --phase-timing --draft-head w8a16 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/xx-mtp4-long-full.json || exit
+$GEN --max-tokens 256 --phase-timing --draft-head w8a16 --draft-vocab $IDS64 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/xx-mtp4-long-vocab64k.json || exit
+$GEN --max-tokens 256 --phase-timing --draft-head w8a16 --draft-vocab $IDS32 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/xx-mtp4-long-vocab32k.json || exit
+$GEN --max-tokens 256 --phase-timing --draft-head w8a16 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/xx-mtp4-long-full2.json || exit
+# 2. Margins pair for the id gate (full vs 64k; repeat for 32k if wanted).
+$GEN --max-tokens 256 --record-margins --draft-head w8a16 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/xx-mtp4-long-full-margins.json || exit
+$GEN --max-tokens 256 --record-margins --draft-head w8a16 --draft-vocab $IDS64 \
+  --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --prompt "$LONG" \
+  --output ../.local/generation/xx-mtp4-long-vocab64k-margins.json || exit
+python3 ../tools/compare_generation.py \
+  ../.local/generation/xx-mtp4-long-full-margins.json \
+  ../.local/generation/xx-mtp4-long-vocab64k-margins.json \
+  --output ../.local/generation/xx-comparison-64k.json || exit
+# 3. Readout: tok/s, acceptance, drafter GPU ms, round ms per variant.
+python3 - <<'EOF' || exit
+import json
+for name in ("full", "vocab64k", "vocab32k", "full2"):
+    d = json.load(open(f"../.local/generation/xx-mtp4-long-{name}.json"))
+    m, p = d["mtp"], d["mtp"]["phases_median_ms"]
+    print(name, {
+        "tok/s": m["decode_tokens_per_second"],
+        "mean_emitted_per_round": m["mean_emitted_per_round"],
+        "mean_accepted_drafts": m["mean_accepted_drafts"],
+        "draft_gpu_ms": p["draft_gpu_ms"],
+        "mean_draft_gpu_ms_per_round": m["mean_draft_gpu_ms_per_round"],
+        "round_ms": p["round_ms"],
+        "median_round_ms": m["median_round_ms"],
+        "draft_vocab": m["draft_vocab"],
+        "draft_head_bytes": m["draft_head_additional_device_bytes"],
+        "verify_head": m["verify_head"],
+    })
+EOF
+```
+
+Pass: step 2 is exact or `PASS_NEAR_TIE` with the known swapped-pair
+shape; every run reports `verify_head: "bf16"` and the pruned runs
+report `draft_vocab.ids`/`padded_rows` matching the files (padded
+rows a multiple of 32). Readout vs the full runs (two controls,
+SS-era reference: round ~26.9 ms, drafter GPU ~4.2 ms at the WW
+merge): adopt a pruned size only if its tok/s beats both full
+controls — i.e. the drafter saving survives its acceptance change
+(`mean_emitted_per_round`); report all four numbers per variant.
+If the 32k file's order is sorted rather than frequency-ranked,
+also try `--draft-vocab $IDS64 --draft-vocab-size 32768` only after
+confirming the 64k file is most-frequent-first; otherwise that run
+measures the wrong 32k subset.

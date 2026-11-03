@@ -2476,10 +2476,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// count for a pruned W8A16 drafter, else the full vocabulary. The
     /// verify head (`final_head`) always takes the full width.
     fn head_vocab_rows(&self) -> usize {
-        if self.mtp_head && self.draft_head == DraftHead::W8a16 {
-            if let Some(vocab) = &self.draft_vocab {
-                return vocab.padded_rows();
-            }
+        if self.mtp_head
+            && self.draft_head == DraftHead::W8a16
+            && let Some(vocab) = &self.draft_vocab
+        {
+            return vocab.padded_rows();
         }
         VOCAB_SIZE
     }
