@@ -66,7 +66,9 @@ def hc_lowrank_silu_kernel(
 def lm_argmax_kernel(
     logits_ptr,
     out_ptr,
-    V: tl.constexpr,
+    map_ptr,
+    V,
+    mapped,
     BLOCK_V: tl.constexpr,
 ):
     token = tl.program_id(0)
@@ -88,6 +90,11 @@ def lm_argmax_kernel(
             best = block_best
             best_index = block_index
     result = nan_index if nan_index >= 0 else best_index
+    # A pruned draft head (docs/mtp.md, Unit XX) scans only its kept rows;
+    # map the winning row back to the full-vocabulary token id. Unmapped
+    # callers pass mapped=0 and a dummy map pointer that is never loaded.
+    if mapped != 0:
+        result = tl.load(map_ptr + result)
     tl.store(out_ptr + token, result.to(tl.int32))
 
 

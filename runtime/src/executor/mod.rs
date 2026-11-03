@@ -270,6 +270,81 @@ impl DraftHead {
     }
 }
 
+/// Row block of the W8A16 GEMV build (`gemv_n32_k128_w4`, BLOCK_N=32).
+/// Its weight loads are unmasked, so a GEMV's N must be a multiple of it.
+const GEMV_BLOCK_N: usize = 32;
+
+/// A pruned draft vocabulary (docs/mtp.md, Unit XX): the token ids the
+/// MTP drafter's W8A16 head keeps, most frequent first, as ranked by
+/// `tools/draft_vocab.py`. The drafter's argmax maps its winning row
+/// back through these ids, so every token the drafter emits, embeds for
+/// the next draft step, or hands to verification is a full-vocabulary
+/// id; only acceptance length can change, never an emitted token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftVocab {
+    ids: Vec<i32>,
+}
+
+impl DraftVocab {
+    pub fn new(ids: Vec<i32>) -> Result<Self, ExecutorError> {
+        if ids.is_empty() || ids.len() > VOCAB_SIZE {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "a draft vocabulary holds 1..={VOCAB_SIZE} token ids, got {}",
+                ids.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in &ids {
+            if !(0..VOCAB_SIZE as i32).contains(&id) {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "draft vocabulary id {id} is outside 0..{VOCAB_SIZE}"
+                )));
+            }
+            if !seen.insert(id) {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "draft vocabulary repeats token id {id}"
+                )));
+            }
+        }
+        Ok(Self { ids })
+    }
+
+    pub fn ids(&self) -> &[i32] {
+        &self.ids
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Rows the pruned head allocates: `len` rounded up to the GEMV row
+    /// block. Pad rows repeat row 0 (weights, scale and mapped id), so
+    /// their logit is bit-identical to row 0's; the argmax keeps the
+    /// first maximum (strict `>` update, first NaN wins), hence a pad
+    /// row at a later index can never win.
+    pub fn padded_rows(&self) -> usize {
+        self.ids.len().next_multiple_of(GEMV_BLOCK_N)
+    }
+
+    /// The device id map: `ids` padded to [`Self::padded_rows`] by
+    /// repeating the first id.
+    pub fn padded_ids(&self) -> Vec<i32> {
+        let mut padded = self.ids.clone();
+        padded.resize(self.padded_rows(), self.ids[0]);
+        padded
+    }
+
+    /// Device bytes of the pruned W8A16 head: padded int8 rows, one FP32
+    /// scale and one i32 mapped id per padded row.
+    pub fn device_bytes(&self) -> usize {
+        self.padded_rows() * (HIDDEN_SIZE + std::mem::size_of::<f32>() + std::mem::size_of::<i32>())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ExecutorOptions {
     pub gemm: GemmBackend,
@@ -327,6 +402,13 @@ pub struct ExecutorOptions {
     pub mtp_head: bool,
     /// Weight format for the MTP draft head only. The target verify head always stays BF16.
     pub draft_head: DraftHead,
+    /// Pruned draft vocabulary for the MTP W8A16 draft head (Unit XX):
+    /// the drafter builds its int8 head from only these lm_head rows and
+    /// maps argmax rows back to full ids on device. None keeps the full
+    /// vocabulary. Only an `mtp_head` executor with
+    /// `draft_head == W8a16` consumes it; other ranks ignore it like
+    /// `draft_head` itself.
+    pub draft_vocab: Option<Arc<DraftVocab>>,
     /// Also download the head's per-token pre-mixer multi-stream rows
     /// (`multi_hidden`, docs/mtp.md) and every token's argmax in generation
     /// outputs. Implied by `mtp_head`; on rank 1 it feeds the drafter.
@@ -416,9 +498,14 @@ pub struct SharedLmHead<'ctx> {
 }
 
 /// Draft-only W8A16 lm_head: row-major int8 weights and one FP32 scale per output row.
+/// A pruned head (Unit XX) additionally carries the device id map from
+/// pruned rows back to full-vocabulary token ids; `rows` is then the
+/// padded pruned row count the GEMV runs at.
 pub struct QuantizedLmHead<'ctx> {
     quantized: DeviceBuffer<'ctx, i8>,
     scales: DeviceBuffer<'ctx, f32>,
+    id_map: Option<DeviceBuffer<'ctx, i32>>,
+    rows: usize,
 }
 
 impl<'ctx> QuantizedLmHead<'ctx> {
@@ -452,7 +539,66 @@ impl<'ctx> QuantizedLmHead<'ctx> {
         Ok(Self {
             quantized: device_quantized,
             scales: device_scales,
+            id_map: None,
+            rows,
         })
+    }
+
+    /// The pruned draft head: gathers only `vocab`'s rows (padded by
+    /// repeating the first, see [`DraftVocab::padded_rows`]) from the
+    /// BF16 head, quantizes them with the same per-row W8A16 quantizer
+    /// as the full head, and uploads the padded id map alongside. The
+    /// BF16 source is downloaded whole once, like the full copy; only
+    /// the gathered rows are quantized and uploaded.
+    fn from_bf16_pruned(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        source: &DeviceBuffer<'ctx, u16>,
+        columns: usize,
+        vocab: &DraftVocab,
+    ) -> Result<Self, ExecutorError> {
+        if columns == 0 || !source.len().is_multiple_of(columns) {
+            return Err(ExecutorError::InvalidPackage(
+                "BF16 lm_head does not fill whole rows".to_owned(),
+            ));
+        }
+        let rows = vocab.padded_rows();
+        let padded_ids = vocab.padded_ids();
+        let host = stream.allocate_pinned::<u16>(source.len())?;
+        stream.copy_to_host_range(source, 0, &host)?;
+        let mut quantized = stream.allocate_pinned::<i8>(rows * columns)?;
+        let mut scales = stream.allocate_pinned::<f32>(rows)?;
+        quantize_gathered_w8a16_rows(
+            host.as_slice()?,
+            columns,
+            &padded_ids,
+            quantized.as_mut_slice()?,
+            scales.as_mut_slice()?,
+        )?;
+        let mut id_map = stream.allocate_pinned::<i32>(rows)?;
+        id_map.as_mut_slice()?.copy_from_slice(&padded_ids);
+        let device_quantized = ctx.allocate::<i8>(rows * columns)?;
+        let device_scales = ctx.allocate::<f32>(rows)?;
+        let device_id_map = ctx.allocate::<i32>(rows)?;
+        stream.copy_from_host_async(&quantized, &device_quantized)?;
+        stream.copy_from_host_async(&scales, &device_scales)?;
+        stream.copy_from_host_async(&id_map, &device_id_map)?;
+        stream.record_event()?.synchronize()?;
+        Ok(Self {
+            quantized: device_quantized,
+            scales: device_scales,
+            id_map: Some(device_id_map),
+            rows,
+        })
+    }
+
+    /// Output rows the head GEMV runs at (padded when pruned).
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn is_pruned(&self) -> bool {
+        self.id_map.is_some()
     }
 }
 
@@ -1503,6 +1649,7 @@ pub struct Layer0Executor<'ctx> {
     final_head: bool,
     mtp_head: bool,
     draft_head: DraftHead,
+    draft_vocab: Option<Arc<DraftVocab>>,
     head_multi: bool,
     pipeline_payload: bool,
     dump_worst: Option<PathBuf>,
@@ -1627,6 +1774,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         if options.head_margins && !head {
             return Err(ExecutorError::InvalidPackage(
                 "head_margins needs a head (final_head or mtp_head)".to_owned(),
+            ));
+        }
+        // Margins download full-vocabulary logits rows; a pruned draft
+        // head's rows are pruned-width, so the two cannot combine. (The
+        // verify head is a different executor and keeps its margins.)
+        if options.mtp_head && options.head_margins && options.draft_vocab.is_some() {
+            return Err(ExecutorError::InvalidPackage(
+                "head_margins cannot combine with a pruned draft vocabulary".to_owned(),
             ));
         }
         if options.external_lm_head && !head {
@@ -1806,7 +1961,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     0
                 }
                 + if options.mtp_head && options.draft_head == DraftHead::W8a16 {
-                    W8A16_LM_HEAD_BYTES
+                    match &options.draft_vocab {
+                        Some(vocab) => vocab.device_bytes(),
+                        None => W8A16_LM_HEAD_BYTES,
+                    }
                 } else {
                     0
                 },
@@ -2223,6 +2381,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 final_head: options.final_head,
                 mtp_head: options.mtp_head,
                 draft_head: options.draft_head,
+                draft_vocab: options.draft_vocab.clone(),
                 head_multi: options.head_multi,
                 pipeline_payload: options.pipeline_payload,
                 dump_worst: options.dump_worst.clone(),
@@ -2291,6 +2450,40 @@ impl<'ctx> Layer0Executor<'ctx> {
         QuantizedLmHead::from_bf16(self.context, &self.stream, buffer, columns)
     }
 
+    /// The pruned variant of [`Self::quantized_lm_head`]: gathers and
+    /// quantizes only `vocab`'s rows of this executor's BF16 head.
+    pub fn quantized_lm_head_pruned(
+        &self,
+        vocab: &DraftVocab,
+    ) -> Result<QuantizedLmHead<'ctx>, ExecutorError> {
+        let Some(TensorBuffer::Bf16(buffer)) = self.tensors.get("lm_head.weight") else {
+            return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
+        };
+        if self.initialize_states && buffer.len() != VOCAB_SIZE * HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidPackage(
+                "lm_head has the wrong element count".to_owned(),
+            ));
+        }
+        let columns = if self.initialize_states {
+            HIDDEN_SIZE
+        } else {
+            buffer.len()
+        };
+        QuantizedLmHead::from_bf16_pruned(self.context, &self.stream, buffer, columns, vocab)
+    }
+
+    /// Logit rows this executor's head produces: the padded pruned row
+    /// count for a pruned W8A16 drafter, else the full vocabulary. The
+    /// verify head (`final_head`) always takes the full width.
+    fn head_vocab_rows(&self) -> usize {
+        if self.mtp_head && self.draft_head == DraftHead::W8a16 {
+            if let Some(vocab) = &self.draft_vocab {
+                return vocab.padded_rows();
+            }
+        }
+        VOCAB_SIZE
+    }
+
     /// Installs a shared `lm_head.weight` from another executor on this
     /// context. Only for a head executor whose package carried none
     /// (`external_lm_head`); steps before installation fail with
@@ -2337,8 +2530,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "only a W8A16 MTP drafter takes a quantized lm_head".to_owned(),
             ));
         }
+        // A pruned head and a pruned-vocabulary drafter must agree: a
+        // mismatch would either read a missing id map or silently run
+        // the full head the footprint never budgeted.
+        if self.draft_vocab.is_some() != head.id_map.is_some() {
+            return Err(ExecutorError::InvalidPackage(
+                "quantized lm_head pruning does not match the drafter's draft vocabulary"
+                    .to_owned(),
+            ));
+        }
+        let rows = self.head_vocab_rows();
         if self.initialize_states
-            && (head.quantized.len() != VOCAB_SIZE * HIDDEN_SIZE || head.scales.len() != VOCAB_SIZE)
+            && (head.quantized.len() != rows * HIDDEN_SIZE
+                || head.scales.len() != rows
+                || head.rows != rows
+                || head.id_map.as_ref().is_some_and(|map| map.len() != rows))
         {
             return Err(ExecutorError::InvalidPackage(
                 "quantized lm_head has the wrong shape".to_owned(),
@@ -2346,6 +2552,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if self.tensors.contains_key("lm_head.weight")
             || self.tensors.contains_key("lm_head.sm80_w8a16_q")
+            || self.tensors.contains_key("lm_head.sm80_w8a16_id_map")
         {
             return Err(ExecutorError::InvalidPackage(
                 "this executor already has an lm_head".to_owned(),
@@ -2359,6 +2566,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             "lm_head.sm80_w8a16_scale".to_owned(),
             TensorBuffer::F32(head.scales),
         );
+        if let Some(id_map) = head.id_map {
+            self.tensors.insert(
+                "lm_head.sm80_w8a16_id_map".to_owned(),
+                TensorBuffer::I32(id_map),
+            );
+        }
         Ok(())
     }
 
@@ -3866,6 +4079,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_sample.as_arg(),
             ],
         )?;
+        // Logit row width of this head: full vocabulary, or the padded
+        // pruned rows for a pruned W8A16 drafter (Unit XX). The logits
+        // scratch is full-vocabulary sized; pruned rows pack at the
+        // pruned stride from its start.
+        let head_rows = self.head_vocab_rows();
         if self.mtp_head && self.draft_head == DraftHead::W8a16 {
             // The draft head runs at M=1: UU's GEMV build beats the tiled default there.
             let spec = &self.kernels["w8a16_gemm"];
@@ -3882,14 +4100,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 build,
                 tokens,
                 tokens,
-                VOCAB_SIZE as u32,
+                head_rows as u32,
                 &[
                     self.scratch.head_sample.as_arg(),
                     self.tensor("lm_head.sm80_w8a16_q")?.as_arg(),
                     self.tensor("lm_head.sm80_w8a16_scale")?.as_arg(),
                     self.scratch.head_logits.as_arg(),
                     (tokens as i32).into(),
-                    (VOCAB_SIZE as i32).into(),
+                    (head_rows as i32).into(),
                     (HIDDEN_SIZE as i32).into(),
                 ],
             )?;
@@ -3903,6 +4121,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 HIDDEN_SIZE as u32,
             )?;
         }
+        // A pruned drafter's argmax scans the padded pruned rows and
+        // returns the mapped full-vocabulary id, so every downstream
+        // consumer (next draft step's embedding, verification) sees
+        // full ids. Unmapped heads pass the argmax buffer itself as a
+        // never-loaded dummy map.
+        let pruned =
+            self.mtp_head && self.draft_head == DraftHead::W8a16 && self.draft_vocab.is_some();
+        let (id_map, mapped) = if pruned {
+            (self.tensor("lm_head.sm80_w8a16_id_map")?.as_arg(), 1_i32)
+        } else {
+            (self.scratch.head_argmax.as_arg(), 0_i32)
+        };
         self.launch(
             "lm_argmax",
             tokens,
@@ -3911,6 +4141,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             &[
                 self.scratch.head_logits.as_arg(),
                 self.scratch.head_argmax.as_arg(),
+                id_map,
+                (head_rows as i32).into(),
+                mapped.into(),
             ],
         )
     }
@@ -5436,11 +5669,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let mut head = Vec::new();
         if self.head_active() {
+            // A pruned drafter's logits rows are pruned-width (Unit XX).
+            let head_rows = self.head_vocab_rows();
             for decode in batch {
                 let slot_index = decode.request.slot_index();
                 let token_count = decode.token_count();
                 let mut sample_bf16 = Vec::with_capacity(token_count * HIDDEN_SIZE);
-                let mut logits_bf16 = Vec::with_capacity(token_count * VOCAB_SIZE);
+                let mut logits_bf16 = Vec::with_capacity(token_count * head_rows);
                 let mut argmax = Vec::with_capacity(token_count);
                 let mut multi_bf16 = Vec::new();
                 for token in 0..token_count {
@@ -5454,8 +5689,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     logits_bf16.extend(read_range(
                         &self.stream,
                         &self.scratch.head_logits,
-                        compact * VOCAB_SIZE,
-                        VOCAB_SIZE,
+                        compact * head_rows,
+                        head_rows,
                     )?);
                     argmax.extend(read_range(
                         &self.stream,
@@ -5750,6 +5985,41 @@ fn quantize_w8a16_rows(
         }
     }
     Ok(())
+}
+
+/// Quantizes only the source rows named by `row_ids` (in order, repeats
+/// allowed for GEMV-block pads), with exactly [`quantize_w8a16_rows`]'s
+/// per-row formula applied to the gathered rows.
+fn quantize_gathered_w8a16_rows(
+    source: &[u16],
+    columns: usize,
+    row_ids: &[i32],
+    quantized: &mut [i8],
+    scales: &mut [f32],
+) -> Result<(), ExecutorError> {
+    if columns == 0
+        || !source.len().is_multiple_of(columns)
+        || quantized.len() != row_ids.len() * columns
+        || scales.len() != row_ids.len()
+    {
+        return Err(ExecutorError::InvalidPackage(
+            "invalid gathered W8A16 quantization shapes".to_owned(),
+        ));
+    }
+    let source_rows = source.len() / columns;
+    let mut gathered = Vec::with_capacity(row_ids.len() * columns);
+    for &id in row_ids {
+        let row = usize::try_from(id).map_err(|_| {
+            ExecutorError::InvalidPackage(format!("gathered lm_head row {id} is negative"))
+        })?;
+        if row >= source_rows {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "gathered lm_head row {id} is outside 0..{source_rows}"
+            )));
+        }
+        gathered.extend_from_slice(&source[row * columns..(row + 1) * columns]);
+    }
+    quantize_w8a16_rows(&gathered, columns, quantized, scales)
 }
 
 fn read_range<'ctx, T: crate::cuda::Element>(

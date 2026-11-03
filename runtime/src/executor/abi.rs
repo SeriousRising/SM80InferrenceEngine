@@ -224,7 +224,13 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "nvfp4_gate_up" => Some(NVFP4_GATE_UP),
         "nvfp4_down" => Some(NVFP4_DOWN),
         "moe_reduce_shared_gate" => Some(REDUCE),
-        "lm_argmax" => Some(&[("logits_ptr", "*bf16"), ("out_ptr", "*i32")]),
+        "lm_argmax" => Some(&[
+            ("logits_ptr", "*bf16"),
+            ("out_ptr", "*i32"),
+            ("map_ptr", "*i32"),
+            ("V", "i32"),
+            ("mapped", "i32"),
+        ]),
         _ => None,
     }
 }

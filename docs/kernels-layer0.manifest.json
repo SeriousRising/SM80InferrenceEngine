@@ -60,11 +60,22 @@
         {
           "name": "out_ptr",
           "type": "*i32"
+        },
+        {
+          "name": "map_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "V",
+          "type": "i32"
+        },
+        {
+          "name": "mapped",
+          "type": "i32"
         }
       ],
       "constexprs": {
-        "BLOCK_V": 8192,
-        "V": 248320
+        "BLOCK_V": 8192
       },
       "cubin": "lm_argmax.cubin",
       "entry_symbol": "lm_argmax_kernel",

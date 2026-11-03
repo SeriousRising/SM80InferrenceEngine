@@ -11,8 +11,8 @@ use sm80_runtime::executor::generate::{
 };
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use sm80_runtime::executor::{
-    DraftHead, ExecutorOptions, GemmBackend, GemmFamily, Layer0Executor, MAX_TOKENS, MoeBackend,
-    StepTiming, W8A16_LM_HEAD_BYTES, open_host_tensors,
+    DraftHead, DraftVocab, ExecutorOptions, GemmBackend, GemmFamily, Layer0Executor, MAX_TOKENS,
+    MoeBackend, StepTiming, W8A16_LM_HEAD_BYTES, open_host_tensors,
 };
 
 struct Arguments {
@@ -20,6 +20,8 @@ struct Arguments {
     rank1_package: PathBuf,
     mtp_package: Option<PathBuf>,
     mtp: usize,
+    draft_vocab_file: Option<PathBuf>,
+    draft_vocab_size: Option<usize>,
     record_margins: bool,
     pp_peer: PpPeerRequest,
     phase_timing: bool,
@@ -58,11 +60,45 @@ fn parse_ids(text: &str) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
+/// Reads a `--draft-vocab` file: a JSON list of token ids, most
+/// frequent first (`tools/draft_vocab.py`). `size` keeps the first
+/// `size` ids (the most frequent ones); asking for more ids than the
+/// file holds is an error, never a silent clamp.
+fn load_draft_vocab(path: &Path, size: Option<usize>) -> Result<DraftVocab, Box<dyn Error>> {
+    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let entries = value
+        .as_array()
+        .ok_or("--draft-vocab file must be a JSON list of token ids")?;
+    if let Some(size) = size
+        && size > entries.len()
+    {
+        return Err(format!(
+            "--draft-vocab-size {size} exceeds the {} ids in {}",
+            entries.len(),
+            path.display()
+        )
+        .into());
+    }
+    let keep = size.unwrap_or(entries.len());
+    let ids = entries[..keep]
+        .iter()
+        .map(|entry| {
+            entry
+                .as_i64()
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| "--draft-vocab entries must be integer token ids".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DraftVocab::new(ids)?)
+}
+
 fn arguments() -> Result<Option<Arguments>, String> {
     let mut rank0_package = None;
     let mut rank1_package = None;
     let mut mtp_package = None;
     let mut mtp = 0usize;
+    let mut draft_vocab_file = None;
+    let mut draft_vocab_size = None;
     let mut record_margins = false;
     let mut pp_peer = PpPeerRequest::Auto;
     let mut phase_timing = false;
@@ -97,6 +133,8 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
                  --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
+                 --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16; verify stays full BF16)\n\
+                 --draft-vocab-size N         keep only the first N ids of --draft-vocab (default: the whole file)\n\
                  --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
                  --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
                  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
@@ -154,6 +192,18 @@ fn arguments() -> Result<Option<Arguments>, String> {
                     "w8a16" => DraftHead::W8a16,
                     _ => return Err("--draft-head must be bf16 or w8a16".to_owned()),
                 }
+            }
+            "--draft-vocab" => draft_vocab_file = Some(PathBuf::from(value)),
+            "--draft-vocab-size" => {
+                draft_vocab_size = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|count| *count > 0)
+                        .ok_or_else(|| {
+                            "--draft-vocab-size must be a positive integer".to_owned()
+                        })?,
+                )
             }
             "--kernels" => kernels = Some(PathBuf::from(value)),
             "--device0" => {
@@ -236,6 +286,14 @@ fn arguments() -> Result<Option<Arguments>, String> {
     if mtp == 0 && options.draft_head != DraftHead::Bf16 {
         return Err("--draft-head w8a16 requires --mtp".to_owned());
     }
+    if draft_vocab_size.is_some() && draft_vocab_file.is_none() {
+        return Err("--draft-vocab-size requires --draft-vocab".to_owned());
+    }
+    if draft_vocab_file.is_some() && options.draft_head != DraftHead::W8a16 {
+        return Err(
+            "--draft-vocab requires --draft-head w8a16 (the pruned head is int8)".to_owned(),
+        );
+    }
     if options.kernel_timing && options.cuda_graph {
         return Err(
             "--kernel-timing needs eager steps; drop --cuda-graph for the timing run".to_owned(),
@@ -246,6 +304,8 @@ fn arguments() -> Result<Option<Arguments>, String> {
         rank1_package: rank1_package.ok_or_else(|| "--rank1-package is required".to_owned())?,
         mtp_package,
         mtp,
+        draft_vocab_file,
+        draft_vocab_size,
         record_margins,
         pp_peer,
         phase_timing,
@@ -632,6 +692,26 @@ fn run() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
+    let draft_vocab = match &arguments.draft_vocab_file {
+        Some(path) => {
+            let vocab = load_draft_vocab(path, arguments.draft_vocab_size)?;
+            eprintln!(
+                "draft vocabulary: {} ids ({} padded rows, {} device bytes) from {}",
+                vocab.len(),
+                vocab.padded_rows(),
+                vocab.device_bytes(),
+                path.display()
+            );
+            Some(std::sync::Arc::new(vocab))
+        }
+        None => None,
+    };
+    let draft_head_additional_device_bytes = match (&draft_vocab, arguments.options.draft_head) {
+        (_, DraftHead::Bf16) => 0,
+        (Some(vocab), DraftHead::W8a16) => vocab.device_bytes(),
+        (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
+    };
+
     // Load in this order: each new CUDA context is current on this thread, and weight allocation
     // uses that current context. Later work is explicitly submitted to each executor's own stream.
     let context0 = Context::new(arguments.device0)?;
@@ -680,6 +760,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let options = ExecutorOptions {
                 mtp_head: true,
                 external_lm_head: true,
+                draft_vocab: draft_vocab.clone(),
                 ..arguments.options.clone()
             };
             let (options, _) = open_host_tensors(&bytes, &options)?;
@@ -698,13 +779,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                     shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
                 )?,
                 DraftHead::W8a16 => {
-                    executor.install_quantized_lm_head(rank1.quantized_lm_head()?)?
+                    let head = match &draft_vocab {
+                        Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
+                        None => rank1.quantized_lm_head()?,
+                    };
+                    executor.install_quantized_lm_head(head)?;
                 }
             }
             eprintln!(
-                "loaded MTP drafter on device {} with {} lm_head",
+                "loaded MTP drafter on device {} with {} lm_head{}",
                 arguments.device1,
-                arguments.options.draft_head.as_str()
+                arguments.options.draft_head.as_str(),
+                draft_vocab.as_ref().map_or_else(String::new, |vocab| {
+                    format!(
+                        " pruned to {} ids ({} rows)",
+                        vocab.len(),
+                        vocab.padded_rows()
+                    )
+                })
             );
             Some(MtpDrafter::new(executor, host)?)
         }
@@ -1103,14 +1195,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             // round emits fewer than accepted + 1).
             let emitted: usize = emitted_counts.iter().sum();
             let decode_seconds: f64 = decode_wall_seconds.iter().sum();
+            // Per-spec-step drafter GPU times (present with or without
+            // --phase-timing) so the draft-vocab trade-off is measurable.
+            let draft_gpu_ms: Vec<f64> = steps
+                .iter()
+                .filter_map(|step| step["draft_gpu_ms"].as_f64())
+                .collect();
             json!({
                 "drafts_per_round": arguments.mtp,
                 "draft_head": arguments.options.draft_head.as_str(),
                 "verify_head": "bf16",
-                "draft_head_additional_device_bytes": match arguments.options.draft_head {
-                    DraftHead::Bf16 => 0,
-                    DraftHead::W8a16 => W8A16_LM_HEAD_BYTES,
-                },
+                "draft_vocab": draft_vocab.as_ref().map(|vocab| json!({
+                    "file": arguments.draft_vocab_file.as_ref().map(|path| path.display().to_string()),
+                    "ids": vocab.len(),
+                    "padded_rows": vocab.padded_rows(),
+                    "device_bytes": vocab.device_bytes(),
+                })),
+                "draft_head_additional_device_bytes": draft_head_additional_device_bytes,
                 "rounds": rounds,
                 "accepted_counts": accepted_counts,
                 "emitted_counts": emitted_counts,
@@ -1120,6 +1221,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "mean_emitted_per_round": (rounds > 0).then(|| emitted as f64 / rounds as f64),
                 "decode_tokens_per_second": (decode_seconds > 0.0)
                     .then(|| emitted as f64 / decode_seconds),
+                "mean_draft_gpu_ms_per_round": mean(&draft_gpu_ms),
+                "median_draft_gpu_ms_per_round": median(&draft_gpu_ms),
+                "mean_round_ms": mean(&decode_wall_seconds).map(milliseconds),
+                "median_round_ms": median(&decode_wall_seconds).map(milliseconds),
                 "draft_wall_ms_total_including_prefill_absorb": milliseconds(draft_seconds),
                 "draft_glue_ms_total_decode_rounds": milliseconds(glue_seconds),
                 // Median per-round phase times with --phase-timing, else null.

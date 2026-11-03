@@ -4834,6 +4834,78 @@ fn final_head_launch_tail_and_outputs() {
 }
 
 #[test]
+fn draft_vocab_validates_ids_and_pads_to_the_gemv_block() {
+    assert!(DraftVocab::new(vec![]).is_err());
+    assert!(DraftVocab::new(vec![-1]).is_err());
+    assert!(DraftVocab::new(vec![VOCAB_SIZE as i32]).is_err());
+    assert!(DraftVocab::new(vec![5, 9, 5]).is_err());
+    let ids: Vec<i32> = (0..40).map(|index| 1000 + index * 7).collect();
+    let vocab = DraftVocab::new(ids.clone()).unwrap();
+    assert_eq!(vocab.len(), 40);
+    assert_eq!(vocab.ids(), ids.as_slice());
+    // The GEMV build loads weight rows unmasked in blocks of 32, so the
+    // pruned head pads to a multiple of 32 rows; pads repeat row 0.
+    assert_eq!(vocab.padded_rows(), 64);
+    let padded = vocab.padded_ids();
+    assert_eq!(&padded[..40], ids.as_slice());
+    assert!(padded[40..].iter().all(|id| *id == ids[0]));
+    assert_eq!(
+        vocab.device_bytes(),
+        64 * HIDDEN_SIZE + 64 * 4 + 64 * 4,
+        "int8 rows + FP32 scales + i32 id map, all padded"
+    );
+    let exact = DraftVocab::new((0..32).collect()).unwrap();
+    assert_eq!(exact.padded_rows(), 32);
+    assert_eq!(exact.padded_ids().len(), 32);
+}
+
+#[test]
+fn gather_quantize_matches_quantizing_the_gathered_rows() {
+    // Six source rows x 4 columns; row scales are 1.0, 2.0 and the zero
+    // floor, so the expected int8 values are exact (np.rint semantics).
+    let rows: [[f32; 4]; 6] = [
+        [127.0, 0.5, -1.5, -127.0],
+        [0.0; 4],
+        [10.0, 20.0, 30.0, 40.0],
+        [254.0, -254.0, 3.0, -3.0],
+        [1.0, -1.0, 2.0, -2.0],
+        [64.0, -64.0, 32.0, -32.0],
+    ];
+    let source: Vec<u16> = rows
+        .iter()
+        .flatten()
+        .map(|value| e1::f32_to_bf16(*value))
+        .collect();
+    // Gather rows 3 and 0; the third entry is a pad repeating the first
+    // gathered row, exactly as DraftVocab::padded_ids produces.
+    let mut quantized = vec![1_i8; 3 * 4];
+    let mut scales = vec![0.0_f32; 3];
+    quantize_gathered_w8a16_rows(&source, 4, &[3, 0, 3], &mut quantized, &mut scales).unwrap();
+    assert_eq!(scales, [2.0, 1.0, 2.0]);
+    assert_eq!(
+        quantized,
+        [
+            127, -127, 2, -2, // 254/2, -254/2, rint(1.5)=2, rint(-1.5)=-2
+            127, 0, -2, -127, // row 0 at scale 1
+            127, -127, 2, -2, // pad == first gathered row
+        ]
+    );
+    // Out-of-range and shape errors are rejected, never clamped.
+    assert!(
+        quantize_gathered_w8a16_rows(&source, 4, &[6], &mut quantized[..4], &mut scales[..1])
+            .is_err()
+    );
+    assert!(
+        quantize_gathered_w8a16_rows(&source, 4, &[-1], &mut quantized[..4], &mut scales[..1])
+            .is_err()
+    );
+    assert!(
+        quantize_gathered_w8a16_rows(&source, 4, &[0, 1], &mut quantized[..4], &mut scales[..1])
+            .is_err()
+    );
+}
+
+#[test]
 fn final_head_requires_head_tensors() {
     let ctx = context();
     // Layer 47 without the head section: the range check passes, the tensor check fails.
