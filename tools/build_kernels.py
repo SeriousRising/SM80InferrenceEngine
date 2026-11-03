@@ -70,6 +70,26 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
+            "hc_wide_stage1", hc.hc_wide_stage1_kernel,
+            {"streams_ptr": "*bf16", "block_ptr": "*bf16", "injection_ptr": "*bf16", "has_pending_ptr": "*i32", "combined_out_ptr": "*bf16", "stats_out_ptr": "*fp32", "combine": "i32"},
+            {"H": 2560, "HC": 4, "NSPLIT_H": 4, "BLOCK": 1024}, 4, 2, "(M, 16, 1)",
+        ),
+        KernelSpec(
+            "hc_wide_down_partial", hc.hc_wide_down_partial_kernel,
+            {"combined_ptr": "*bf16", "norm_weight_ptr": "*bf16", "stats_ptr": "*fp32", "down_weight_ptr": "*bf16", "partial_out_ptr": "*fp32", "M": "i32", "down_n": "i32", "eps": "fp32"},
+            {"H": 2560, "HC": 4, "DOWN_STRIDE": 336, "MAX_M": 80, "NSPLIT_H": 4, "BLOCK_M": 8, "BLOCK_N": 16, "BLOCK_K": 32}, 4, 2, "(21, 16, 1)",
+        ),
+        KernelSpec(
+            "hc_wide_down_reduce", hc.hc_wide_down_reduce_kernel,
+            {"partial_ptr": "*fp32", "down_out_ptr": "*bf16", "lowrank_out_ptr": "*bf16", "injection_out_ptr": "*bf16", "down_n": "i32"},
+            {"HC": 4, "R": 320, "DOWN_STRIDE": 336, "MAX_M": 80, "SPLITS": 16, "BLOCK_N": 64}, 4, 2, "(M, 6, 1)",
+        ),
+        KernelSpec(
+            "hc_wide_up_mix", hc.hc_wide_up_mix_kernel,
+            {"combined_ptr": "*bf16", "norm_weight_ptr": "*bf16", "stats_ptr": "*fp32", "lowrank_ptr": "*bf16", "up_weight_ptr": "*bf16", "gates_out_ptr": "*bf16", "out_ptr": "*bf16", "M": "i32", "eps": "fp32"},
+            {"H": 2560, "HC": 4, "R": 320, "NSPLIT_H": 4, "BLOCK_M": 8, "BLOCK_N": 16, "BLOCK_K": 32}, 4, 2, "(160, 1, 1)",
+        ),
+        KernelSpec(
             "w8a16_gemm", dense.w8a16_gemm_kernel,
             {"x_ptr": "*bf16", "w_ptr": "*i8", "s_ptr": "*fp32", "out_ptr": "*bf16", "M": "i32", "N": "i32", "K": "i32"},
             {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, 4, 3,
