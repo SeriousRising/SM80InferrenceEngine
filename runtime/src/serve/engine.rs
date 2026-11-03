@@ -82,12 +82,12 @@ pub const ENGINE_USAGE: &str = "\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
- --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path at M<=5 (default legacy; projections unchanged)\n\
+ --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
  --gdn-kernels legacy|fused-exact  exact GDN history/conv/preprocessing fusion at M<=5 (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
- --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin at M<=16 (default triton)\n\
+ --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
  --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
  --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16; verify stays full BF16)\n\

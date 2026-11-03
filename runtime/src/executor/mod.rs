@@ -276,10 +276,12 @@ pub enum W8a16Backend {
     #[default]
     Triton,
     /// Dense Marlin (uint8b128, per-channel scales) for the W8A16
-    /// qkvz projection and the W8A16 draft head at M <= 16; repacked
+    /// qkvz projection and the W8A16 draft head; repacked
     /// copies stay next to the Triton-layout originals, which still
-    /// serve M > 16 and the W8A16 tuner (Unit ZZ, docs in
+    /// serve the W8A16 tuner (Unit ZZ, docs in
     /// kernels/marlin_dense and `marlin_dense::repacked_bytes`).
+    /// Calls are at most 16 rows; larger M (prefill chunks) splits
+    /// into 16-row calls (Unit EEE, `marlin_dense::split_m`).
     Marlin,
 }
 
@@ -293,7 +295,9 @@ impl W8a16Backend {
     }
 
     fn use_marlin_for(self, tokens: u32) -> bool {
-        matches!(self, Self::Marlin) && tokens <= marlin_dense::MAX_M
+        // Any M: launch_marlin_dense_gemm splits above the per-call
+        // 16-row tile (marlin_dense::MAX_M) into <=16-row calls.
+        matches!(self, Self::Marlin) && tokens > 0
     }
 }
 
@@ -428,7 +432,9 @@ pub struct ExecutorOptions {
     /// the global backend choice is unchanged until a GPU A/B says a
     /// family is faster on Triton at decode shapes (docs/perf-step.md).
     pub gemm_triton_families: Vec<GemmFamily>,
-    /// Elementwise-only HC fusion at flattened token counts up to [`MAX_TOKENS`].
+    /// Elementwise-only HC fusion. `FusedElementwise` applies up to
+    /// [`MAX_TOKENS`] flattened rows; the bit-exact `FusedExact` subset
+    /// applies at every step shape including 80-row prefill chunks.
     /// The default preserves the legacy sequence and both projection backends.
     pub hc_kernels: HcKernels,
     /// Exact GDN history/convolution/preprocessing fusion at flattened token counts up to
@@ -4567,10 +4573,17 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn hc_elementwise_active(&self, tokens: u32) -> bool {
-        matches!(
-            self.hc_kernels,
-            HcKernels::FusedElementwise | HcKernels::FusedExact
-        ) && tokens as usize <= MAX_TOKENS
+        match self.hc_kernels {
+            HcKernels::Legacy => false,
+            // The RMS-reordering variant stays validated-shape only.
+            HcKernels::FusedElementwise => tokens as usize <= MAX_TOKENS,
+            // FusedExact keeps legacy combine+RMS and per-element
+            // epilogue/mix math (bit-identical argument in
+            // docs/hc-elementwise.md); its kernels are row-parallel
+            // with flat-sized scratch, so prefill chunks to 80 rows
+            // take it too instead of the (M,1) legacy mix (Unit EEE).
+            HcKernels::FusedExact => tokens as usize <= MAX_FLAT_ROWS,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5502,40 +5515,49 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
-        let selected = dense.select(prob_m, prob_n, prob_k)?;
-        // No bias, activation scales, global scale or zero-points: the
-        // unused pointers repeat live buffers and are never loaded
-        // (has_bias = 0, BF16 activations, uint8b128 weights).
-        let arguments = [
-            input.as_arg(),
-            weight.as_arg(),
-            output.as_arg(),
-            dense.c_tmp_buffer().as_arg(),
-            weight.as_arg(),
-            dense.c_tmp_buffer().as_arg(),
-            scales.as_arg(),
-            dense.c_tmp_buffer().as_arg(),
-            weight.as_arg(),
-            (prob_m as i32).into(),
-            (prob_n as i32).into(),
-            (prob_k as i32).into(),
-            (prob_k as i32).into(),
-            dense.locks_buffer().as_arg(),
-            0i32.into(),
-            0i32.into(),
-            1i32.into(),
-            (selected.shared_memory as i32).into(),
-        ];
-        let config = LaunchConfig::new(
-            [selected.grid, 1, 1],
-            [selected.spec.num_warps * 32, 1, 1],
-            selected.shared_memory,
-        );
-        let name = selected.spec.name.clone();
-        self.timed(
-            || name,
-            || Ok(self.stream.launch(selected.function, config, &arguments)?),
-        )
+        // One <=16-row call per split block (marlin_dense::split_m);
+        // at prob_m <= 16 this is exactly the single Unit ZZ launch.
+        // Input rows stride by prob_k (the lda argument) and output
+        // rows by prob_n, so block b offsets both pointers by its
+        // first row. The blocks share c_tmp/locks on one stream, as
+        // consecutive per-layer Marlin launches already do.
+        for (row_offset, rows) in marlin_dense::split_m(prob_m) {
+            let selected = dense.select(rows, prob_n, prob_k)?;
+            // No bias, activation scales, global scale or zero-points: the
+            // unused pointers repeat live buffers and are never loaded
+            // (has_bias = 0, BF16 activations, uint8b128 weights).
+            let arguments = [
+                input.as_arg_at((row_offset * prob_k) as usize)?,
+                weight.as_arg(),
+                output.as_arg_at((row_offset * prob_n) as usize)?,
+                dense.c_tmp_buffer().as_arg(),
+                weight.as_arg(),
+                dense.c_tmp_buffer().as_arg(),
+                scales.as_arg(),
+                dense.c_tmp_buffer().as_arg(),
+                weight.as_arg(),
+                (rows as i32).into(),
+                (prob_n as i32).into(),
+                (prob_k as i32).into(),
+                (prob_k as i32).into(),
+                dense.locks_buffer().as_arg(),
+                0i32.into(),
+                0i32.into(),
+                1i32.into(),
+                (selected.shared_memory as i32).into(),
+            ];
+            let config = LaunchConfig::new(
+                [selected.grid, 1, 1],
+                [selected.spec.num_warps * 32, 1, 1],
+                selected.shared_memory,
+            );
+            let name = selected.spec.name.clone();
+            self.timed(
+                || name,
+                || Ok(self.stream.launch(selected.function, config, &arguments)?),
+            )?;
+        }
+        Ok(())
     }
 
     fn gemm(

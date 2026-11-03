@@ -960,15 +960,23 @@ fn fused_exact_step_keeps_legacy_combine_and_rms_with_fused_epilogues() {
 
 #[test]
 fn fused_hc_falls_back_to_legacy_above_five_tokens() {
-    for mode in [HcKernels::FusedElementwise, HcKernels::FusedExact] {
-        let (_, launches) = step_launches_hc(4, 5, mode);
-        let actual: Vec<_> = launches
-            .iter()
-            .map(|launch| (launch.name.clone(), launch.grid))
-            .collect();
-        assert_eq!(actual, golden(20, 4));
-        assert_eq!(mock::device_copies().len(), 11);
-    }
+    // The RMS-reordering variant keeps its M<=5 gate at flat M=20.
+    let (_, launches) = step_launches_hc(4, 5, HcKernels::FusedElementwise);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden(20, 4));
+    assert_eq!(mock::device_copies().len(), 11);
+
+    // The bit-exact subset stays active above five rows (Unit EEE):
+    // the flat M=20 step is exactly the fused-exact golden plan.
+    let (_, launches) = step_launches_hc(4, 5, HcKernels::FusedExact);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden_fused_exact(20, 4));
 }
 
 #[test]
@@ -7664,7 +7672,7 @@ fn gemm_family_parse_and_selection_rules() {
     assert!(MoeBackend::MarlinHybrid.use_marlin_for(80));
 }
 #[test]
-fn marlin_dense_repacks_qkvz_at_load_and_serves_m_up_to_16() {
+fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
@@ -7775,9 +7783,42 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_m_up_to_16() {
         assert_eq!(&gemm.arguments[14..], &[0, 0, 1, 163_900]);
     }
 
-    // Beyond M=16 the Triton W8A16 kernel keeps serving the projection.
-    let launch = w8a16_launch_flat(&mut executor, &[5, 5, 5, 5]);
-    assert!(launch.name.starts_with("w8a16_gem"));
+    // Beyond M=16 the projection splits into <=16-row Marlin calls
+    // (Unit EEE); M=20 here is 16 + 4, with offset input/output rows.
+    let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 5)).collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    for request in requests {
+        executor.commit(request, 0).unwrap();
+        executor.release(request).unwrap();
+    }
+    let launches = mock::launches();
+    assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name.starts_with("w8a16_gem")),
+        "M=20 must not fall back to the Triton W8A16 kernel"
+    );
+    let gemms: Vec<_> = launches
+        .iter()
+        .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert_eq!(gemms.len(), 2, "M=20 splits into two Marlin calls");
+    assert_eq!(gemms[0].name, "marlin_dense_u8_m16_k128_n128_t256");
+    assert_eq!(&gemms[0].arguments[9..13], &[16, 16_384, 2_560, 2_560]);
+    assert_eq!(gemms[1].name, "marlin_dense_u8_m8_k128_n128_t256");
+    assert_eq!(&gemms[1].arguments[9..13], &[4, 16_384, 2_560, 2_560]);
+    // Second call reads input row 16 (16*2560 BF16 = 81920 bytes on)
+    // and writes output row 16 (16*16384 BF16 elements on).
+    assert_eq!(
+        gemms[1].arguments[0] - gemms[0].arguments[0],
+        16 * 2_560 * 2
+    );
+    assert_eq!(
+        gemms[1].arguments[2] - gemms[0].arguments[2],
+        16 * 16_384 * 2
+    );
 }
 
 #[test]
@@ -7788,7 +7829,10 @@ fn w8a16_backend_parse_and_m_gate() {
     assert!(!W8a16Backend::Triton.use_marlin_for(5));
     assert!(W8a16Backend::Marlin.use_marlin_for(1));
     assert!(W8a16Backend::Marlin.use_marlin_for(16));
-    assert!(!W8a16Backend::Marlin.use_marlin_for(17));
+    // Above the 16-row tile the launch splits instead of falling back.
+    assert!(W8a16Backend::Marlin.use_marlin_for(17));
+    assert!(W8a16Backend::Marlin.use_marlin_for(80));
+    assert!(!W8a16Backend::Marlin.use_marlin_for(0));
 }
 
 #[test]
