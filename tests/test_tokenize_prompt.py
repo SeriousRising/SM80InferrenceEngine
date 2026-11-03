@@ -55,6 +55,49 @@ class TokenizeTests(unittest.TestCase):
             "enable_thinking": False,
         })
 
+    def test_serve_encode_chat_defaults_thinking_off(self):
+        tokenizer = Tokenizer()
+        result = tokenize.serve_one(tokenizer, json.dumps({
+            "op": "encode_chat",
+            "messages": [{"role": "system", "content": "Be terse"},
+                         {"role": "user", "content": "Hi"}],
+        }))
+        self.assertEqual(result, {"prompt_ids": [11, 12, 13]})
+        self.assertEqual(tokenizer.calls[0][2], {
+            "tokenize": True, "add_generation_prompt": True, "enable_thinking": False})
+
+    def test_serve_encode_chat_template_kwargs_override(self):
+        tokenizer = Tokenizer()
+        tokenize.serve_one(tokenizer, json.dumps({
+            "op": "encode_chat",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True},
+        }))
+        self.assertEqual(tokenizer.calls[0][2]["enable_thinking"], True)
+        self.assertEqual(tokenizer.calls[0][2]["preserve_thinking"], True)
+
+    def test_serve_decode_and_empty_decode(self):
+        tokenizer = Tokenizer()
+        result = tokenize.serve_one(tokenizer, '{"op": "decode", "ids": [11, 12]}')
+        self.assertEqual(result, {"text": "generated text"})
+        self.assertEqual(
+            tokenize.serve_one(tokenizer, '{"op": "decode", "ids": []}'), {"text": ""})
+
+    def test_serve_bad_requests_return_error_and_survive(self):
+        tokenizer = Tokenizer()
+        for line in ("not json", '{"op": "nope"}',
+                     '{"op": "decode", "ids": [-1]}',
+                     '{"op": "decode", "ids": [true]}',
+                     '{"op": "encode_chat", "messages": []}',
+                     '{"op": "encode_chat", "messages": [{"role": 1, "content": "x"}]}'):
+            self.assertIn("error", tokenize.serve_one(tokenizer, line), line)
+        # The process keeps serving after errors.
+        stdout = io.StringIO()
+        tokenize.serve(tokenizer, io.StringIO('bad\n{"op": "decode", "ids": [11]}\n'), stdout)
+        lines = stdout.getvalue().splitlines()
+        self.assertIn("error", json.loads(lines[0]))
+        self.assertEqual(json.loads(lines[1]), {"text": "generated text"})
+
     def test_decode_skips_special_tokens(self):
         result, calls = self.run_helper("--decode-ids", "11, 12 13")
         self.assertEqual(result, {"text": "generated text"})

@@ -14,6 +14,11 @@ def arguments():
     source.add_argument("--prompt", help="user text; apply the capture's chat template")
     source.add_argument("--decode-ids", help="comma/space-separated generated token ids")
     source.add_argument("--raw-ids", help="comma/space-separated pre-templated ids; validate only")
+    source.add_argument(
+        "--serve",
+        action="store_true",
+        help="persistent line protocol on stdin/stdout for sm80-serve (docs/native-serve.md)",
+    )
     return parser.parse_args()
 
 
@@ -27,6 +32,71 @@ def parse_ids(text):
     return ids
 
 
+def encode_chat(tokenizer, messages, chat_template_kwargs):
+    kwargs = {"enable_thinking": False}
+    if chat_template_kwargs is not None:
+        if not isinstance(chat_template_kwargs, dict):
+            raise ValueError("chat_template_kwargs must be an object")
+        kwargs.update(chat_template_kwargs)
+    ids = tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True, **kwargs
+    )
+    ids = ids["input_ids"] if hasattr(ids, "keys") else ids
+    return [int(item) for item in ids]
+
+
+def valid_ids(value, allow_empty=False):
+    if not isinstance(value, list) or (not allow_empty and not value):
+        raise ValueError("ids must be a nonempty list of nonnegative integers")
+    if any(not isinstance(item, int) or isinstance(item, bool) or item < 0 for item in value):
+        raise ValueError("ids must be a list of nonnegative integers")
+    return value
+
+
+def valid_messages(value):
+    if not isinstance(value, list) or not value:
+        raise ValueError("messages must be a nonempty list")
+    for message in value:
+        if not isinstance(message, dict):
+            raise ValueError("each message must be an object")
+        if not isinstance(message.get("role"), str) or not isinstance(
+            message.get("content"), str
+        ):
+            raise ValueError("each message needs string role and content")
+    return value
+
+
+def serve_one(tokenizer, line):
+    """One request line -> one response object (never raises)."""
+    try:
+        request = json.loads(line)
+        if not isinstance(request, dict):
+            raise ValueError("request must be a JSON object")
+        op = request.get("op")
+        if op == "encode_chat":
+            ids = encode_chat(
+                tokenizer,
+                valid_messages(request.get("messages")),
+                request.get("chat_template_kwargs"),
+            )
+            if not ids:
+                raise ValueError("the templated prompt is empty")
+            return {"prompt_ids": ids}
+        if op == "decode":
+            ids = valid_ids(request.get("ids"), allow_empty=True)
+            return {"text": tokenizer.decode(ids, skip_special_tokens=True) if ids else ""}
+        raise ValueError(f"unknown op: {op!r}")
+    except Exception as error:  # one bad request must not kill the server
+        return {"error": str(error)}
+
+
+def serve(tokenizer, stdin, stdout):
+    for line in stdin:
+        if not line.strip():
+            continue
+        print(json.dumps(serve_one(tokenizer, line), ensure_ascii=False), file=stdout, flush=True)
+
+
 def main():
     args = arguments()
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -34,7 +104,11 @@ def main():
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint_dir, local_files_only=True)
-    if args.prompt is not None:
+    if args.serve:
+        import sys
+
+        serve(tokenizer, sys.stdin, sys.stdout)
+    elif args.prompt is not None:
         ids = tokenizer.apply_chat_template(
             [{"role": "user", "content": args.prompt}],
             tokenize=True,

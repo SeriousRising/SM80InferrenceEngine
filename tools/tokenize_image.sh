@@ -9,7 +9,10 @@ CHECKPOINT=$(readlink -f "$2")
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 shift 2
 IMAGE=${SM80_TOKENIZER_IMAGE:-qwen38-pp2:rebuilt}
-${DOCKER:-sudo docker} run --rm --network none \
+# --serve speaks the line protocol on stdin/stdout; docker needs -i to forward stdin.
+INTERACTIVE=()
+for arg in "$@"; do [[ $arg == --serve ]] && INTERACTIVE=(-i); done
+${DOCKER:-sudo docker} run --rm --network none "${INTERACTIVE[@]}" \
   -v "$REPO:/repo:ro" -v "$CHECKPOINT:$CHECKPOINT:ro" \
   --entrypoint /opt/v/bin/python "$IMAGE" \
   /repo/tools/tokenize_prompt.py --checkpoint-dir "$CHECKPOINT" "$@"
