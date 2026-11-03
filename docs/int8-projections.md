@@ -86,6 +86,14 @@ At executor load, for each selected tensor present in the package
 3. Drop the int8 intermediates. Only the repacked copy and the BF16
    original stay resident.
 
+Load-time cost, by construction: each plan tensor round-trips
+device -> host -> device once and quantizes on one CPU thread, so
+`all` adds roughly the time to download, scan and re-upload ~1 GiB
+per rank on top of the existing ~70-90 s weight upload. Measure it
+in the load timing when the GPU gates run; chunking the quantize
+(the Unit SS follow-up) would cut the pinned-memory peak, not the
+total work.
+
 At step time, `gemm()` routes a selected family's GEMM to Marlin
 when M <= 16 and the call-site (N, K) matches the static table; at
 M > 16 — and for every non-selected weight — the existing
