@@ -224,6 +224,76 @@ def run_checks(gpu=False, splitk_only=False):
 
     check_e2m1_lut()
 
+    def check_tail():
+        # Router, tiled silu_and_mul and tiled moe_reduce_shared_gate at the
+        # real widths, M=1..5, including router ties (first expert wins).
+        sigmoid = lambda v: 1.0 / (1.0 + np.exp(-v))
+        for tokens in range(1, 6):
+            rng_tail = np.random.default_rng(20261103 + tokens)
+            logits = rng_tail.normal(0, 1.0, (tokens, 512)).astype(np.float32)
+            if tokens > 1:
+                logits[1, 7] = logits[1, 3] = 5.0
+            logits_bf = to_bf16(logits)
+            actual_ids = np.full((tokens, 10), -7, dtype=np.int32)
+            actual_weights = np.full((tokens, 10), np.nan, dtype=np.float32)
+            arrays = [logits_bf, actual_ids, actual_weights]
+            tensors = device_arrays(arrays)
+            kwargs = {"E": 512, "TOPK": 10, "BLOCK_E": 512, "BLOCK_RANK": 16}
+            if gpu:
+                moe.router_top10_kernel[(tokens,)](*tensors, **kwargs, num_warps=4, num_stages=2)
+            else:
+                moe.router_top10_kernel[(tokens,)](*tensors, **kwargs)
+            copy_back(tensors, arrays)
+            values = from_bf16(logits_bf)
+            probs = np.exp(values - values.max(axis=1, keepdims=True))
+            probs /= probs.sum(axis=1, keepdims=True)
+            expected_ids = np.argsort(-probs, axis=1, kind="stable")[:, :10]
+            expected_weights = np.take_along_axis(probs, expected_ids, axis=1)
+            expected_weights /= expected_weights.sum(axis=1, keepdims=True)
+            np.testing.assert_array_equal(actual_ids, expected_ids, err_msg=f"router/m{tokens}")
+            np.testing.assert_allclose(
+                actual_weights, expected_weights, rtol=1e-5, atol=1e-6, err_msg=f"router/m{tokens}"
+            )
+            print(f"PASS router/m{tokens}", flush=True)
+
+            gate_up = to_bf16(rng_tail.normal(0, 0.5, (tokens, 1280)).astype(np.float32))
+            hidden = np.full((tokens, 640), 0x7E7E, dtype=np.uint16)
+            arrays = [gate_up, hidden]
+            tensors = device_arrays(arrays)
+            kwargs = {"N": 640, "BLOCK_N": 128}
+            if gpu:
+                moe.silu_and_mul_kernel[(tokens, 5)](*tensors, **kwargs, num_warps=4, num_stages=2)
+            else:
+                moe.silu_and_mul_kernel[(tokens, 5)](*tensors, **kwargs)
+            copy_back(tensors, arrays)
+            gate, up = np.split(from_bf16(gate_up), 2, axis=1)
+            expected_hidden = to_bf16(gate * sigmoid(gate) * up)
+            np.testing.assert_array_equal(hidden, expected_hidden, err_msg=f"silu/m{tokens}")
+            print(f"PASS silu/m{tokens}", flush=True)
+
+            partials = to_bf16(rng_tail.normal(0, 0.2, (tokens * 10, 2560)).astype(np.float32))
+            shared = to_bf16(rng_tail.normal(0, 0.2, (tokens, 2560)).astype(np.float32))
+            shared_gate = to_bf16(rng_tail.normal(0, 1.0, tokens).astype(np.float32))
+            out = np.full((tokens, 2560), 0x7E7E, dtype=np.uint16)
+            arrays = [partials, shared, shared_gate, out]
+            tensors = device_arrays(arrays)
+            kwargs = {"H": 2560, "TOPK": 10, "BLOCK_H": 256}
+            if gpu:
+                moe.moe_reduce_shared_gate_kernel[(tokens, 10)](
+                    *tensors, **kwargs, num_warps=4, num_stages=2
+                )
+            else:
+                moe.moe_reduce_shared_gate_kernel[(tokens, 10)](*tensors, **kwargs)
+            copy_back(tensors, arrays)
+            summed = from_bf16(partials).reshape(tokens, 10, 2560).sum(axis=1)
+            expected_out = to_bf16(
+                summed + from_bf16(shared) * sigmoid(from_bf16(shared_gate))[:, None]
+            )
+            np.testing.assert_array_equal(out, expected_out, err_msg=f"reduce/m{tokens}")
+            print(f"PASS reduce/m{tokens}", flush=True)
+
+    check_tail()
+
     def launch(spec, grid, arrays, constants, tokens=None):
         tokens = m if tokens is None else tokens
         tensors = device_arrays(arrays)

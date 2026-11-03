@@ -13,7 +13,12 @@ def router_top10_kernel(
     E: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK_E: tl.constexpr,
+    BLOCK_RANK: tl.constexpr,
 ):
+    # One program per token: E=512 fits in a single tile, so the grid is M
+    # programs and the TOPK argmax rounds are sequential reductions in one
+    # CTA. The selected ids/probabilities stay in registers and are stored
+    # once, already renormalized, instead of round-tripping global memory.
     token = tl.program_id(0)
     offs = tl.arange(0, BLOCK_E)
     mask = offs < E
@@ -21,6 +26,9 @@ def router_top10_kernel(
     probabilities = tl.exp(logits - tl.max(logits, axis=0))
     probabilities /= tl.sum(probabilities, axis=0)
     selected = tl.zeros((BLOCK_E,), dtype=tl.int32)
+    ranks = tl.arange(0, BLOCK_RANK)
+    topk_ids = tl.zeros((BLOCK_RANK,), dtype=tl.int32)
+    topk_probs = tl.zeros((BLOCK_RANK,), dtype=tl.float32)
     selected_sum = 0.0
     for rank in tl.static_range(TOPK):
         candidates = tl.where(selected == 0, probabilities, -1.0)
@@ -29,11 +37,10 @@ def router_top10_kernel(
         selected += tl.where(offs == expert, 1, 0)
         probability = tl.sum(tl.where(offs == expert, probabilities, 0.0), axis=0)
         selected_sum += probability
-        tl.store(ids_ptr + token * TOPK + rank, expert)
-        tl.store(weights_ptr + token * TOPK + rank, probability)
-    for rank in tl.static_range(TOPK):
-        weight = tl.load(weights_ptr + token * TOPK + rank)
-        tl.store(weights_ptr + token * TOPK + rank, weight / selected_sum)
+        topk_ids = tl.where(ranks == rank, expert, topk_ids)
+        topk_probs = tl.where(ranks == rank, probability, topk_probs)
+    tl.store(ids_ptr + token * TOPK + ranks, topk_ids, mask=ranks < TOPK)
+    tl.store(weights_ptr + token * TOPK + ranks, topk_probs / selected_sum, mask=ranks < TOPK)
 
 
 @triton.jit
@@ -44,7 +51,7 @@ def silu_and_mul_kernel(
     BLOCK_N: tl.constexpr,
 ):
     token = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_N)
+    offs = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = offs < N
     gate = tl.load(x_ptr + token * 2 * N + offs, mask=mask, other=0.0).to(tl.float32)
     up = tl.load(x_ptr + token * 2 * N + N + offs, mask=mask, other=0.0).to(tl.float32)
@@ -357,7 +364,7 @@ def moe_reduce_shared_gate_kernel(
     BLOCK_H: tl.constexpr,
 ):
     token = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_H)
+    offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = offs < H
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for rank in tl.static_range(TOPK):

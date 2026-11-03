@@ -469,10 +469,10 @@ fn golden(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
         ("nvfp4_gate_up_kernel", [m * 200, 1, 1]),
         ("nvfp4_down_kernel", [m * 800, 1, 1]),
         ("bf16_gemm_kernel", [tiles, 40, 1]),
-        ("silu_and_mul_kernel", [m, 1, 1]),
+        ("silu_and_mul_kernel", [m, 5, 1]),
         ("bf16_gemm_kernel", [tiles, 80, 1]),
         ("bf16_gemm_kernel", [tiles, 1, 1]),
-        ("moe_reduce_shared_gate_kernel", [m, 1, 1]),
+        ("moe_reduce_shared_gate_kernel", [m, 10, 1]),
     ]
     .iter()
     .map(|(name, grid)| ((*name).to_owned(), *grid))
@@ -2014,8 +2014,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
     // 22 kernels (16 + two PLE + MoE alignment + lm_argmax + two BF16 GEMV stages),
-    // 21 dense variants (18 W8A16 and three BF16), and 2 x 11 MoE variants.
-    assert_eq!(resolved, 22 + 21 + 22);
+    // 22 dense variants (19 W8A16 and three BF16), and 2 x 11 MoE variants.
+    assert_eq!(resolved, 22 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -2053,7 +2053,7 @@ fn manifest_variants_are_validated() {
             .unwrap()
             .variants
             .len(),
-        18
+        19
     );
     let changes: [&dyn Fn(&mut serde_json::Value); 5] = [
         &|variants| variants[1]["name"] = variants[0]["name"].clone(),
@@ -5994,7 +5994,7 @@ fn marlin_backend_repacks_then_launches_all_decode_shapes() {
             launches
                 .iter()
                 .any(|launch| launch.name == "silu_and_mul_kernel"
-                    && launch.grid == [tokens as u32 * 10, 1, 1])
+                    && launch.grid == [tokens as u32 * 10, 5, 1])
         );
     }
 }

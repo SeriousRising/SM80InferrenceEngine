@@ -149,6 +149,45 @@ def run_checks(gpu=False):
         expected = bf16_round((from_bf16(x) @ w8.astype(np.float32).T) * scales)
         check_close(f"w8a16_qkvz/m{m}", out, expected)
 
+        # Shared-expert shapes (Unit WW): gate_up through the plain GEMV and
+        # down through the silu-fused GEMV (x rows are gate||up).
+        gate_w = rng.integers(-128, 128, (1280, 2560), dtype=np.int8)
+        gate_s = rng.uniform(0.001, 0.01, 1280).astype(np.float32)
+        gate_out = np.full((m, 1280), 0x7E7E, dtype=np.uint16)
+        launch(
+            dense.w8a16_gemv_kernel,
+            (40,),
+            [x, gate_w, gate_s, gate_out],
+            3,
+            M=m,
+            N=1280,
+            K=2560,
+            BLOCK_N=32,
+            BLOCK_K=128,
+        )
+        expected = bf16_round((from_bf16(x) @ gate_w.astype(np.float32).T) * gate_s)
+        check_close(f"w8a16_shared_gate_up/m{m}", gate_out, expected)
+
+        gate_up = to_bf16(rng.normal(0, 0.5, (m, 1280)).astype(np.float32))
+        down_w = rng.integers(-128, 128, (2560, 640), dtype=np.int8)
+        down_s = rng.uniform(0.001, 0.01, 2560).astype(np.float32)
+        down_out = np.full((m, 2560), 0x7E7E, dtype=np.uint16)
+        launch(
+            dense.w8a16_gemv_silu_kernel,
+            (80,),
+            [gate_up, down_w, down_s, down_out],
+            3,
+            M=m,
+            N=2560,
+            K=640,
+            BLOCK_N=32,
+            BLOCK_K=128,
+        )
+        gate, up = np.split(from_bf16(gate_up), 2, axis=1)
+        hidden = bf16_round(gate / (1.0 + np.exp(-gate)) * up)
+        expected = bf16_round((hidden @ down_w.astype(np.float32).T) * down_s)
+        check_close(f"w8a16_shared_down_silu/m{m}", down_out, expected)
+
         ba = to_bf16(rng.normal(0, 0.02, (96, 2560)).astype(np.float32))
         check_splitk(f"bf16_ba/m{m}", x, ba, m, 96, 2560, True)
 

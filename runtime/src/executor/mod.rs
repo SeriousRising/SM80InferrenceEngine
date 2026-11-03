@@ -81,6 +81,19 @@ pub const W8A16_TUNE_M: [u32; 10] = [1, 2, 4, 5, 8, 16, 32, 48, 64, 80];
 /// M values `--tune-moe` measures on both real NVFP4 expert projections.
 pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
 const GEMV_MAX_M: u32 = 5;
+/// Shared-expert projections (docs/kernels-moe.md, Unit WW): gate_up is
+/// [1280, 2560], down is [2560, 640]. The opt-in int8 copy costs one byte
+/// per weight plus an FP32 scale per output row, per layer.
+const SHARED_GATE_UP_N: usize = 1280;
+const SHARED_DOWN_K: usize = 640;
+pub const SHARED_INT8_LAYER_BYTES: usize =
+    SHARED_GATE_UP_N * HIDDEN_SIZE + SHARED_GATE_UP_N * 4 + HIDDEN_SIZE * SHARED_DOWN_K + HIDDEN_SIZE * 4;
+const SHARED_GATE_UP_Q: &str = "shared_expert.gate_up_proj.sm80_w8a16_q";
+const SHARED_GATE_UP_SCALE: &str = "shared_expert.gate_up_proj.sm80_w8a16_scale";
+const SHARED_DOWN_Q: &str = "shared_expert.down_proj.sm80_w8a16_q";
+const SHARED_DOWN_SCALE: &str = "shared_expert.down_proj.sm80_w8a16_scale";
+const W8A16_GEMV_VARIANT: &str = "gemv_n32_k128_w4";
+const W8A16_GEMV_SILU_VARIANT: &str = "gemv_silu_n32_k128_w4";
 /// K slices of the `splitk*` MoE builds; the FP32 partials scratch is sized for it and
 /// kernel builds are checked against it at load (`MOE_SPLITS` in `KERNEL_CONSTANTS`).
 pub(crate) const MOE_SPLITS: usize = 5;
@@ -255,6 +268,12 @@ pub struct ExecutorOptions {
     pub w8a16_tuning: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
     pub moe_tuning: Option<PathBuf>,
+    /// Build int8 per-row copies of the shared-expert gate_up/down weights
+    /// at load and run them through the W8A16 GEMV builds at M <= 5
+    /// (Unit WW, docs/kernels-moe.md). Off by default: this changes
+    /// numerics versus the BF16 shared expert like the int8 qkvz copy
+    /// does, and costs [`SHARED_INT8_LAYER_BYTES`] per executed layer.
+    pub shared_int8: bool,
     /// Inclusive sub-range of the package's layers to execute; None runs all of them.
     pub layers: Option<(u32, u32)>,
     /// Directory holding checkpoint files for PLE and by-reference device weights.
@@ -1388,6 +1407,7 @@ pub struct Layer0Executor<'ctx> {
     gemm_triton_families: Vec<GemmFamily>,
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
+    shared_int8: bool,
     moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
@@ -1714,7 +1734,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 .sum::<usize>()
                     })
                     .sum::<usize>()
-                + marlin_repack,
+                + marlin_repack
+                + if options.shared_int8 {
+                    layers.len() * SHARED_INT8_LAYER_BYTES
+                } else {
+                    0
+                },
             gdn_state: (layers.len() - qsa_count) * StatePools::DEVICE_BYTES,
             qsa_cache: qsa_count * QsaCaches::device_bytes(max_context),
             qsa_scratch: if qsa_count > 0 {
@@ -2046,6 +2071,22 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        if options.shared_int8 {
+            for variant in [W8A16_GEMV_VARIANT, W8A16_GEMV_SILU_VARIANT] {
+                if !kernels["w8a16_gemm"]
+                    .variants
+                    .iter()
+                    .any(|build| build.name == variant)
+                {
+                    return Err(ExecutorError::Manifest(format!(
+                        "--shared-int8 needs the w8a16_gemm/{variant} build"
+                    )));
+                }
+            }
+            for &layer in &layers {
+                quantize_shared_expert(ctx, &stream, &mut tensors, layer)?;
+            }
+        }
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
         let layers_len = layers.len();
@@ -2065,6 +2106,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gemm_triton_families: options.gemm_triton_families.clone(),
                 w8a16_tuning,
                 moe_tuning,
+                shared_int8: options.shared_int8,
                 moe_backend: options.moe_backend,
                 marlin,
                 tensors,
@@ -4227,32 +4269,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         }
-        self.gemm(
-            input,
-            &name("shared_expert.gate_up_proj.weight"),
-            &self.scratch.shared_gate_up,
-            batch,
-            1280,
-            2560,
-        )?;
-        self.launch(
-            "silu_and_mul",
-            batch,
-            batch,
-            1,
-            &[
-                self.scratch.shared_gate_up.as_arg(),
-                self.scratch.shared_hidden.as_arg(),
-            ],
-        )?;
-        self.gemm(
-            &self.scratch.shared_hidden,
-            &name("shared_expert.down_proj.weight"),
-            &self.scratch.shared_output,
-            batch,
-            2560,
-            640,
-        )?;
+        self.launch_shared_expert(layer, batch, input)?;
         self.gemm(
             input,
             &name("shared_expert_gate.weight"),
@@ -4274,6 +4291,120 @@ impl<'ctx> Layer0Executor<'ctx> {
             ],
         )?;
         Ok(())
+    }
+
+    /// Shared expert: gate_up -> SiLU*mul -> down into `shared_output`.
+    /// With `shared_int8` at M <= 5 both projections run as W8A16 GEMVs
+    /// over the load-time int8 copies and the down build fuses the
+    /// silu_and_mul launch away (a tuning-table entry for (2560, 640)
+    /// naming a plain build restores the separate silu launch for A/B).
+    /// Everything else keeps the BF16 GEMM path. The N=1 shared-gate
+    /// projection stays on `gemm` in the caller: a GEMV tile would
+    /// serialize its K=2560 dot into one program.
+    fn launch_shared_expert(
+        &self,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
+        if !self.shared_int8 || batch > GEMV_MAX_M {
+            self.gemm(
+                input,
+                &name("shared_expert.gate_up_proj.weight"),
+                &self.scratch.shared_gate_up,
+                batch,
+                SHARED_GATE_UP_N as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+            self.launch(
+                "silu_and_mul",
+                batch,
+                batch,
+                1,
+                &[
+                    self.scratch.shared_gate_up.as_arg(),
+                    self.scratch.shared_hidden.as_arg(),
+                ],
+            )?;
+            return self.gemm(
+                &self.scratch.shared_hidden,
+                &name("shared_expert.down_proj.weight"),
+                &self.scratch.shared_output,
+                batch,
+                HIDDEN_SIZE as u32,
+                SHARED_DOWN_K as u32,
+            );
+        }
+        let gate_up_build = match self.w8a16_build_for(
+            SHARED_GATE_UP_N as u32,
+            HIDDEN_SIZE as u32,
+            batch,
+        ) {
+            Some(build) => build,
+            None => self.kernel_variant("w8a16_gemm", W8A16_GEMV_VARIANT)?,
+        };
+        self.launch_spec(
+            "w8a16_gemm",
+            gate_up_build,
+            batch,
+            batch,
+            SHARED_GATE_UP_N as u32,
+            &[
+                input.as_arg(),
+                self.tensor(&name(SHARED_GATE_UP_Q))?.as_arg(),
+                self.tensor(&name(SHARED_GATE_UP_SCALE))?.as_arg(),
+                self.scratch.shared_gate_up.as_arg(),
+                (batch as i32).into(),
+                (SHARED_GATE_UP_N as i32).into(),
+                (HIDDEN_SIZE as i32).into(),
+            ],
+        )?;
+        let (down_build, fused_silu) = match self.w8a16_build_for(
+            HIDDEN_SIZE as u32,
+            SHARED_DOWN_K as u32,
+            batch,
+        ) {
+            Some(build) => {
+                let fused = build.name == W8A16_GEMV_SILU_VARIANT;
+                (build, fused)
+            }
+            None => (
+                self.kernel_variant("w8a16_gemm", W8A16_GEMV_SILU_VARIANT)?,
+                true,
+            ),
+        };
+        let down_input = if fused_silu {
+            &self.scratch.shared_gate_up
+        } else {
+            self.launch(
+                "silu_and_mul",
+                batch,
+                batch,
+                1,
+                &[
+                    self.scratch.shared_gate_up.as_arg(),
+                    self.scratch.shared_hidden.as_arg(),
+                ],
+            )?;
+            &self.scratch.shared_hidden
+        };
+        self.launch_spec(
+            "w8a16_gemm",
+            down_build,
+            batch,
+            batch,
+            HIDDEN_SIZE as u32,
+            &[
+                down_input.as_arg(),
+                self.tensor(&name(SHARED_DOWN_Q))?.as_arg(),
+                self.tensor(&name(SHARED_DOWN_SCALE))?.as_arg(),
+                self.scratch.shared_output.as_arg(),
+                (batch as i32).into(),
+                (HIDDEN_SIZE as i32).into(),
+                (SHARED_DOWN_K as i32).into(),
+            ],
+        )
     }
 
     fn launch_marlin_experts(
@@ -4530,12 +4661,20 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// The W8A16 build the tuning table picks for this M, or the manifest default.
     fn w8a16_build(&self, m: u32) -> &KernelSpec {
+        self.w8a16_build_for(QKVZ_WIDTH as u32, HIDDEN_SIZE as u32, m)
+            .unwrap_or(&self.kernels["w8a16_gemm"])
+    }
+
+    /// The W8A16 build the tuning table picks for shape (n, k) at this M:
+    /// the named variant, the manifest default for a `default` entry, or
+    /// None when the table has no bucket for the shape.
+    fn w8a16_build_for(&self, n: u32, k: u32, m: u32) -> Option<&KernelSpec> {
         let spec = &self.kernels["w8a16_gemm"];
-        self.w8a16_tuning
-            .as_ref()
-            .and_then(|tuning| tuning.select(QKVZ_WIDTH as u32, HIDDEN_SIZE as u32, m))
-            .and_then(|name| spec.variants.iter().find(|variant| variant.name == name))
-            .unwrap_or(spec)
+        let name = self.w8a16_tuning.as_ref()?.select(n, k, m)?;
+        if name == DEFAULT_VARIANT {
+            return Some(spec);
+        }
+        spec.variants.iter().find(|variant| variant.name == name)
     }
 
     fn moe_build(&self, name: &str, m: u32) -> &KernelSpec {
@@ -4592,15 +4731,95 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "tuning needs repetitions and M values in 1..=80".to_owned(),
             ));
         }
-        let spec = &self.kernels["w8a16_gemm"];
-        let (n, k) = (QKVZ_WIDTH as u32, HIDDEN_SIZE as u32);
         let mut tuning = W8a16Tuning::default();
+        self.tune_w8a16_shape(
+            &mut tuning,
+            m_values,
+            repetitions,
+            QKVZ_WIDTH as u32,
+            HIDDEN_SIZE as u32,
+            &format!(
+                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_q",
+                self.layers[0]
+            ),
+            &format!(
+                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_scale",
+                self.layers[0]
+            ),
+            &self.scratch.attn_input,
+            None,
+            &self.scratch.qkvz,
+        )?;
+        if self.shared_int8 {
+            // Only M <= GEMV_MAX_M ever dispatches to these shapes.
+            let small: Vec<u32> = m_values
+                .iter()
+                .copied()
+                .filter(|m| *m <= GEMV_MAX_M)
+                .collect();
+            let layer = self.layers[0];
+            self.tune_w8a16_shape(
+                &mut tuning,
+                &small,
+                repetitions,
+                SHARED_GATE_UP_N as u32,
+                HIDDEN_SIZE as u32,
+                &format!("layers.{layer}.mlp.{SHARED_GATE_UP_Q}"),
+                &format!("layers.{layer}.mlp.{SHARED_GATE_UP_SCALE}"),
+                &self.scratch.attn_input,
+                None,
+                &self.scratch.shared_gate_up,
+            )?;
+            self.tune_w8a16_shape(
+                &mut tuning,
+                &small,
+                repetitions,
+                HIDDEN_SIZE as u32,
+                SHARED_DOWN_K as u32,
+                &format!("layers.{layer}.mlp.{SHARED_DOWN_Q}"),
+                &format!("layers.{layer}.mlp.{SHARED_DOWN_SCALE}"),
+                &self.scratch.shared_hidden,
+                Some(&self.scratch.shared_gate_up),
+                &self.scratch.shared_output,
+            )?;
+        }
+        Ok(tuning)
+    }
+
+    /// One shape of `tune_w8a16`. The silu-fused build is only a candidate
+    /// when `silu_input` is given (the shared-expert down shape, whose
+    /// plain-build measurements exclude the silu_and_mul launch the
+    /// executor adds for them; see docs/kernels-moe.md Unit WW).
+    #[allow(clippy::too_many_arguments)]
+    fn tune_w8a16_shape(
+        &self,
+        tuning: &mut W8a16Tuning,
+        m_values: &[u32],
+        repetitions: usize,
+        n: u32,
+        k: u32,
+        q_name: &str,
+        scale_name: &str,
+        input: &DeviceBuffer<'ctx, u16>,
+        silu_input: Option<&DeviceBuffer<'ctx, u16>>,
+        output: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let spec = &self.kernels["w8a16_gemm"];
         for &m in m_values {
             let mut best: Option<(f64, &str)> = None;
             for build in std::iter::once(spec).chain(&spec.variants) {
                 if m > GEMV_MAX_M && build.name.starts_with("gemv_") {
                     continue;
                 }
+                let fused_silu = build.name == W8A16_GEMV_SILU_VARIANT;
+                if fused_silu && silu_input.is_none() {
+                    continue;
+                }
+                let build_input = if fused_silu {
+                    silu_input.expect("checked above")
+                } else {
+                    input
+                };
                 let launch = || {
                     self.launch_spec(
                         "w8a16_gemm",
@@ -4609,18 +4828,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                         1,
                         n,
                         &[
-                            self.scratch.attn_input.as_arg(),
-                            self.tensor(&format!(
-                                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_q",
-                                self.layers[0]
-                            ))?
-                            .as_arg(),
-                            self.tensor(&format!(
-                                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_scale",
-                                self.layers[0]
-                            ))?
-                            .as_arg(),
-                            self.scratch.qkvz.as_arg(),
+                            build_input.as_arg(),
+                            self.tensor(q_name)?.as_arg(),
+                            self.tensor(scale_name)?.as_arg(),
+                            output.as_arg(),
                             (m as i32).into(),
                             (n as i32).into(),
                             (k as i32).into(),
@@ -4667,7 +4878,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 variant: variant.to_owned(),
             });
         }
-        Ok(tuning)
+        Ok(())
     }
 
     /// Times both expert projections with capture-derived routing on the first layer's real
@@ -5294,6 +5505,15 @@ fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorEr
                 entry.variant
             )));
         }
+        if entry.variant == W8A16_GEMV_SILU_VARIANT
+            && (entry.n, entry.k) != (HIDDEN_SIZE as u32, SHARED_DOWN_K as u32)
+        {
+            return Err(ExecutorError::Tuning(format!(
+                "w8a16_gemm variant {W8A16_GEMV_SILU_VARIANT} applies silu_and_mul to its \
+                 input; only the shared-expert down shape ({}, {}) may select it",
+                HIDDEN_SIZE, SHARED_DOWN_K
+            )));
+        }
         if entry.variant != DEFAULT_VARIANT
             && !spec
                 .variants
@@ -5360,6 +5580,93 @@ fn read_range<'ctx, T: crate::cuda::Element>(
     let host = stream.allocate_pinned::<T>(len)?;
     stream.copy_to_host_range(source, offset, &host)?;
     Ok(host.as_slice()?.to_vec())
+}
+
+/// Symmetric per-row int8 quantization of BF16 weights, byte-identical to
+/// `tools/export_package.py::w8a16`: scale = max(|row|, 1e-8) / 127,
+/// q = clip(round-half-even(w / scale), -127, 127).
+fn quantize_bf16_rows(bits: &[u16], rows: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
+    let mut quantized = vec![0_i8; rows * k];
+    let mut scales = vec![0.0_f32; rows];
+    for row in 0..rows {
+        let source = &bits[row * k..(row + 1) * k];
+        let max = source
+            .iter()
+            .map(|&value| e1::bf16_to_f32(value).abs())
+            .fold(0.0_f32, f32::max);
+        let scale = max.max(1e-8) / 127.0;
+        scales[row] = scale;
+        for (target, &value) in quantized[row * k..(row + 1) * k].iter_mut().zip(source) {
+            let scaled = (e1::bf16_to_f32(value) / scale).round_ties_even();
+            *target = scaled.clamp(-127.0, 127.0) as i8;
+        }
+    }
+    (quantized, scales)
+}
+
+/// Builds the int8 shared-expert copies for one layer from its uploaded
+/// BF16 weights (Unit WW). The BF16 tensors stay resident: steps above
+/// the GEMV M bound and the default path keep using them.
+fn quantize_shared_expert<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+    layer: u32,
+) -> Result<(), ExecutorError> {
+    for (weight, q_name, scale_name, rows, k) in [
+        (
+            "shared_expert.gate_up_proj.weight",
+            SHARED_GATE_UP_Q,
+            SHARED_GATE_UP_SCALE,
+            SHARED_GATE_UP_N,
+            HIDDEN_SIZE,
+        ),
+        (
+            "shared_expert.down_proj.weight",
+            SHARED_DOWN_Q,
+            SHARED_DOWN_SCALE,
+            HIDDEN_SIZE,
+            SHARED_DOWN_K,
+        ),
+    ] {
+        let name = format!("layers.{layer}.mlp.{weight}");
+        let Some(TensorBuffer::Bf16(buffer)) = tensors.get(&name) else {
+            return Err(ExecutorError::MissingTensor(name));
+        };
+        if buffer.len() > rows * k {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "{name} has {} elements, expected {}",
+                buffer.len(),
+                rows * k
+            )));
+        }
+        let mut bits = read_range(stream, buffer, 0, buffer.len())?;
+        bits.resize(rows * k, 0);
+        let (quantized, scales) = quantize_bf16_rows(&bits, rows, k);
+        let q_bytes: Vec<u8> = quantized.iter().map(|value| *value as u8).collect();
+        upload_tensor(
+            ctx,
+            stream,
+            &format!("layers.{layer}.mlp.{q_name}"),
+            DType::I8,
+            &q_bytes,
+            tensors,
+        )?;
+        let scale_bytes: Vec<u8> = scales
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        upload_tensor(
+            ctx,
+            stream,
+            &format!("layers.{layer}.mlp.{scale_name}"),
+            DType::F32,
+            &scale_bytes,
+            tensors,
+        )?;
+    }
+    stream.record_event()?.synchronize()?;
+    Ok(())
 }
 
 enum TensorBuffer<'ctx> {
