@@ -218,6 +218,7 @@ pub enum HcKernels {
     #[default]
     Legacy,
     FusedElementwise,
+    FusedExact,
 }
 
 impl HcKernels {
@@ -225,7 +226,8 @@ impl HcKernels {
         match text {
             "legacy" => Ok(Self::Legacy),
             "fused-elementwise" => Ok(Self::FusedElementwise),
-            _ => Err("--hc-kernels must be legacy or fused-elementwise".to_owned()),
+            "fused-exact" => Ok(Self::FusedExact),
+            _ => Err("--hc-kernels must be legacy, fused-elementwise, or fused-exact".to_owned()),
         }
     }
 }
@@ -2063,10 +2065,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             &[]
         };
         let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
-        let fused_hc_kernels: &[&str] = if options.hc_kernels == HcKernels::FusedElementwise {
-            &FUSED_HC_KERNEL_NAMES
-        } else {
-            &[]
+        let fused_hc_kernels: &[&str] = match options.hc_kernels {
+            HcKernels::FusedElementwise => &FUSED_HC_KERNEL_NAMES,
+            HcKernels::FusedExact => &FUSED_HC_KERNEL_NAMES[2..],
+            HcKernels::Legacy => &[],
         };
         if KERNEL_NAMES
             .iter()
@@ -4034,7 +4036,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn hc_elementwise_active(&self, tokens: u32) -> bool {
-        self.hc_kernels == HcKernels::FusedElementwise && tokens as usize <= MAX_TOKENS
+        matches!(
+            self.hc_kernels,
+            HcKernels::FusedElementwise | HcKernels::FusedExact
+        ) && tokens as usize <= MAX_TOKENS
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4053,39 +4058,65 @@ impl<'ctx> Layer0Executor<'ctx> {
         down_n: u32,
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        let combined_out = if combine {
-            combined.as_arg()
+        if self.hc_kernels == HcKernels::FusedExact {
+            if combine {
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    tokens,
+                    1,
+                    &[streams, block, injection, has_pending, combined.as_arg()],
+                )?;
+            }
+            self.launch(
+                "hc_gemma_rms_norm",
+                tokens,
+                tokens,
+                1,
+                &[
+                    combined.as_arg(),
+                    self.tensor(norm_weight)?.as_arg(),
+                    self.scratch.normed.as_arg(),
+                    RMS_EPS.into(),
+                ],
+            )?;
         } else {
-            self.scratch.normed.as_arg()
-        };
-        self.launch(
-            "hc_combine_norm_partial",
-            tokens,
-            tokens,
-            1,
-            &[
-                streams,
-                block,
-                injection,
-                has_pending,
-                combined_out,
-                self.scratch.moe_splitk_partials.as_arg(),
-                i32::from(combine).into(),
-            ],
-        )?;
-        self.launch(
-            "hc_combine_norm_finish",
-            tokens,
-            tokens,
-            1,
-            &[
-                combined.as_arg(),
-                self.tensor(norm_weight)?.as_arg(),
-                self.scratch.moe_splitk_partials.as_arg(),
-                self.scratch.normed.as_arg(),
-                RMS_EPS.into(),
-            ],
-        )?;
+            let combined_out = if combine {
+                combined.as_arg()
+            } else {
+                self.scratch.normed.as_arg()
+            };
+            // Both RMS launches borrow MoE's split-K allocation as FP32 scratch. Stream order
+            // makes finish consume the partials before a later MoE/GDN launch reuses the allocation.
+            self.launch(
+                "hc_combine_norm_partial",
+                tokens,
+                tokens,
+                1,
+                &[
+                    streams,
+                    block,
+                    injection,
+                    has_pending,
+                    combined_out,
+                    self.scratch.moe_splitk_partials.as_arg(),
+                    i32::from(combine).into(),
+                ],
+            )?;
+            self.launch(
+                "hc_combine_norm_finish",
+                tokens,
+                tokens,
+                1,
+                &[
+                    combined.as_arg(),
+                    self.tensor(norm_weight)?.as_arg(),
+                    self.scratch.moe_splitk_partials.as_arg(),
+                    self.scratch.normed.as_arg(),
+                    RMS_EPS.into(),
+                ],
+            )?;
+        }
         self.gemm(
             &self.scratch.normed,
             down_weight,
@@ -6051,8 +6082,9 @@ struct Scratch<'ctx> {
     router_ids: DeviceBuffer<'ctx, i32>,
     router_weights: DeviceBuffer<'ctx, f32>,
     sorted_expert_pairs: DeviceBuffer<'ctx, i32>,
-    /// FP32 partials of split-K MoE and GDN GEMV builds. Their stream-ordered launches
-    /// share this allocation, sized for the wider MoE down projection.
+    /// FP32 partials of split-K MoE/GDN GEMV builds and fused-elementwise HC RMS.
+    /// Stream-ordered producers and consumers share this allocation, sized for the wider
+    /// MoE down projection; fused-exact does not borrow it.
     moe_splitk_partials: DeviceBuffer<'ctx, f32>,
     expert_block_ids: DeviceBuffer<'ctx, i32>,
     expert_block_count: DeviceBuffer<'ctx, i32>,

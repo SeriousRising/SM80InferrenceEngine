@@ -526,15 +526,41 @@ fn golden_fused(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
     expected
 }
 
-fn step_launches_fused(batch: usize, tokens: usize) -> Vec<crate::cuda::ffi::mock::LaunchRecord> {
+fn golden_fused_exact(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
+    let legacy = golden(m, batch);
+    let tiles = m.div_ceil(16);
+    let fused_mix: Vec<(String, [u32; 3])> = [
+        ("hc_combine_kernel", [m, 4, 1]),
+        ("hc_gemma_rms_norm_kernel", [m, 4, 1]),
+        ("bf16_gemm_kernel", [tiles, 11, 1]),
+        ("hc_down_epilogue_kernel", [m, 1, 1]),
+        ("bf16_gemm_kernel", [tiles, 320, 1]),
+        ("hc_gated_mix_chunks_kernel", [m, 16, 1]),
+    ]
+    .iter()
+    .map(|(name, grid)| ((*name).to_owned(), *grid))
+    .collect();
+    let mut expected = fused_mix.clone();
+    expected.extend(legacy[6..14].iter().cloned());
+    expected.extend(fused_mix);
+    expected.extend(legacy[20..].iter().cloned());
+    expected
+}
+
+fn step_launches_hc(
+    batch: usize,
+    tokens: usize,
+    hc_kernels: HcKernels,
+) -> (FusedBuffers, Vec<crate::cuda::ffi::mock::LaunchRecord>) {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
     let options = ExecutorOptions {
-        hc_kernels: HcKernels::FusedElementwise,
+        hc_kernels,
         ..ExecutorOptions::default()
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let buffers = FusedBuffers::of(&executor);
     let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
     let decodes: Vec<_> = requests
         .iter()
@@ -543,10 +569,54 @@ fn step_launches_fused(batch: usize, tokens: usize) -> Vec<crate::cuda::ffi::moc
     mock::clear_launches();
     mock::clear_device_copies();
     executor.step(&decodes).unwrap();
-    mock::launches()
+    (buffers, mock::launches())
 }
 
-fn assert_fused_disjoint(launches: &[crate::cuda::ffi::mock::LaunchRecord], expected: usize) {
+struct FusedBuffers {
+    streams_a: u64,
+    streams_b: u64,
+    normed: u64,
+    down_projection: u64,
+    lowrank: u64,
+    pending_injection: u64,
+    gates: u64,
+    attn_input: u64,
+    mlp_input: u64,
+    head_sample: u64,
+    partials: u64,
+}
+
+impl FusedBuffers {
+    fn of(executor: &Layer0Executor<'_>) -> Self {
+        Self {
+            streams_a: executor.scratch.streams_a.address(),
+            streams_b: executor.scratch.streams_b.address(),
+            normed: executor.scratch.normed.address(),
+            down_projection: executor.scratch.down_projection.address(),
+            lowrank: executor.scratch.lowrank.address(),
+            pending_injection: executor.scratch.pending_injection.address(),
+            gates: executor.scratch.gates.address(),
+            attn_input: executor.scratch.attn_input.address(),
+            mlp_input: executor.scratch.mlp_input.address(),
+            head_sample: executor.scratch.head_sample.address(),
+            partials: executor.scratch.moe_splitk_partials.address(),
+        }
+    }
+
+    fn is_combined(&self, address: u64) -> bool {
+        address == self.streams_a || address == self.streams_b
+    }
+
+    fn is_mix_output(&self, address: u64) -> bool {
+        [self.attn_input, self.mlp_input, self.head_sample].contains(&address)
+    }
+}
+
+fn assert_fused_buffers(
+    buffers: &FusedBuffers,
+    launches: &[crate::cuda::ffi::mock::LaunchRecord],
+    expected: usize,
+) {
     let shape = |name: &str| -> Option<(&'static [usize], &'static [usize])> {
         match name {
             "hc_combine_norm_partial_kernel" => Some((&[0, 1, 2, 3], &[4, 5])),
@@ -556,12 +626,72 @@ fn assert_fused_disjoint(launches: &[crate::cuda::ffi::mock::LaunchRecord], expe
             _ => None,
         }
     };
+    let exact = launches
+        .iter()
+        .any(|launch| launch.name == "hc_down_epilogue_kernel")
+        && launches
+            .iter()
+            .all(|launch| launch.name != "hc_combine_norm_partial_kernel");
     let mut fused = 0;
-    for launch in launches {
+    let mut last_combine_output = None;
+    for (launch_index, launch) in launches.iter().enumerate() {
+        if launch.name == "hc_combine_kernel" {
+            assert!(buffers.is_combined(launch.arguments[4]));
+            last_combine_output = Some(launch.arguments[4]);
+            fused += usize::from(exact);
+        }
+        if launch.name == "hc_gemma_rms_norm_kernel" {
+            assert!(buffers.is_combined(launch.arguments[0]));
+            assert_eq!(launch.arguments[2], buffers.normed);
+            assert_eq!(Some(launch.arguments[0]), last_combine_output);
+            fused += usize::from(exact);
+        }
         let Some((inputs, outputs)) = shape(&launch.name) else {
             continue;
         };
         fused += 1;
+        match launch.name.as_str() {
+            "hc_combine_norm_partial_kernel" => {
+                assert_eq!(launch.arguments[5], buffers.partials);
+                if launch.arguments[6] == 0 {
+                    assert_eq!(launch.arguments[4], buffers.normed);
+                } else {
+                    assert!(buffers.is_combined(launch.arguments[4]));
+                }
+            }
+            "hc_combine_norm_finish_kernel" => {
+                assert!(buffers.is_combined(launch.arguments[0]));
+                assert_eq!(launch.arguments[2], buffers.partials);
+                assert_eq!(launch.arguments[3], buffers.normed);
+                let producer = &launches[launch_index - 1];
+                assert_eq!(producer.name, "hc_combine_norm_partial_kernel");
+                let expected_input = if producer.arguments[6] == 0 {
+                    last_combine_output.unwrap()
+                } else {
+                    producer.arguments[4]
+                };
+                assert_eq!(launch.arguments[0], expected_input);
+            }
+            "hc_down_epilogue_kernel" => {
+                assert_eq!(launch.arguments[0], buffers.down_projection);
+                assert_eq!(launch.arguments[1], buffers.lowrank);
+                assert_eq!(launch.arguments[2], buffers.pending_injection);
+                let producer = &launches[launch_index - 1];
+                assert_eq!(producer.name, "bf16_gemm_kernel");
+                assert_eq!(producer.arguments[0], buffers.normed);
+                assert_eq!(producer.arguments[2], launch.arguments[0]);
+            }
+            "hc_gated_mix_chunks_kernel" => {
+                assert_eq!(launch.arguments[0], buffers.normed);
+                assert_eq!(launch.arguments[1], buffers.gates);
+                assert!(buffers.is_mix_output(launch.arguments[2]));
+                let producer = &launches[launch_index - 1];
+                assert_eq!(producer.name, "bf16_gemm_kernel");
+                assert_eq!(producer.arguments[0], buffers.lowrank);
+                assert_eq!(producer.arguments[2], launch.arguments[1]);
+            }
+            _ => unreachable!(),
+        }
         for &output in outputs {
             for &input in inputs {
                 assert_ne!(
@@ -587,7 +717,7 @@ fn assert_fused_disjoint(launches: &[crate::cuda::ffi::mock::LaunchRecord], expe
 #[test]
 fn fused_hc_step_preserves_kernel_count_and_removes_split_copies() {
     for tokens in [1, 5] {
-        let launches = step_launches_fused(1, tokens);
+        let (buffers, launches) = step_launches_hc(1, tokens, HcKernels::FusedElementwise);
         let actual: Vec<_> = launches
             .iter()
             .map(|launch| (launch.name.clone(), launch.grid))
@@ -595,19 +725,43 @@ fn fused_hc_step_preserves_kernel_count_and_removes_split_copies() {
         assert_eq!(actual, golden_fused(tokens as u32, 1));
         assert_eq!(actual.len(), 29);
         assert_eq!(mock::device_copies().len(), 7);
-        assert_fused_disjoint(&launches, 8);
+        assert_fused_buffers(&buffers, &launches, 8);
+    }
+}
+
+#[test]
+fn fused_exact_step_keeps_legacy_combine_and_rms_with_fused_epilogues() {
+    for tokens in [1, 5] {
+        let (buffers, launches) = step_launches_hc(1, tokens, HcKernels::FusedExact);
+        let actual: Vec<_> = launches
+            .iter()
+            .map(|launch| (launch.name.clone(), launch.grid))
+            .collect();
+        assert_eq!(actual, golden_fused_exact(tokens as u32, 1));
+        assert_eq!(actual.len(), 29);
+        assert_eq!(mock::device_copies().len(), 7);
+        assert!(launches.iter().all(|launch| !matches!(
+            launch.name.as_str(),
+            "hc_combine_norm_partial_kernel"
+                | "hc_combine_norm_finish_kernel"
+                | "hc_lowrank_silu_kernel"
+                | "hc_gated_mix_kernel"
+        )));
+        assert_fused_buffers(&buffers, &launches, 8);
     }
 }
 
 #[test]
 fn fused_hc_falls_back_to_legacy_above_five_tokens() {
-    let launches = step_launches_fused(4, 5);
-    let actual: Vec<_> = launches
-        .iter()
-        .map(|launch| (launch.name.clone(), launch.grid))
-        .collect();
-    assert_eq!(actual, golden(20, 4));
-    assert_eq!(mock::device_copies().len(), 11);
+    for mode in [HcKernels::FusedElementwise, HcKernels::FusedExact] {
+        let (_, launches) = step_launches_hc(4, 5, mode);
+        let actual: Vec<_> = launches
+            .iter()
+            .map(|launch| (launch.name.clone(), launch.grid))
+            .collect();
+        assert_eq!(actual, golden(20, 4));
+        assert_eq!(mock::device_copies().len(), 11);
+    }
 }
 
 #[test]
@@ -617,6 +771,10 @@ fn hc_kernel_selection_is_legacy_by_default_and_validates_the_flag() {
     assert_eq!(
         HcKernels::parse("fused-elementwise").unwrap(),
         HcKernels::FusedElementwise
+    );
+    assert_eq!(
+        HcKernels::parse("fused-exact").unwrap(),
+        HcKernels::FusedExact
     );
     assert!(HcKernels::parse("wide").is_err());
 }
@@ -656,7 +814,41 @@ fn fused_hc_ple_keeps_the_materialized_entry_combine() {
         "hc_gemma_rms_norm_kernel" | "hc_lowrank_silu_kernel" | "hc_gated_mix_kernel"
     )));
     assert_eq!(mock::device_copies().len(), 14);
-    assert_fused_disjoint(&launches, 16);
+    assert_fused_buffers(&FusedBuffers::of(&executor), &launches, 16);
+}
+
+#[test]
+fn fused_exact_ple_reuses_the_materialized_combine_for_legacy_rms() {
+    let ctx = context();
+    let package = range_package(1, true);
+    let directory = kernels();
+    let ple = ple_directory();
+    let options = ExecutorOptions {
+        hc_kernels: HcKernels::FusedExact,
+        ..ple_options(&package, &ple)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    mock::clear_device_copies();
+    executor.step(&[decode(request, 5)]).unwrap();
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 61);
+    for name in ["hc_combine_kernel", "hc_gemma_rms_norm_kernel"] {
+        assert_eq!(
+            launches.iter().filter(|launch| launch.name == name).count(),
+            4
+        );
+    }
+    assert!(launches.iter().all(|launch| !matches!(
+        launch.name.as_str(),
+        "hc_combine_norm_partial_kernel"
+            | "hc_combine_norm_finish_kernel"
+            | "hc_lowrank_silu_kernel"
+            | "hc_gated_mix_kernel"
+    )));
+    assert_eq!(mock::device_copies().len(), 14);
+    assert_fused_buffers(&FusedBuffers::of(&executor), &launches, 16);
 }
 
 #[test]
@@ -4875,47 +5067,60 @@ fn final_head_launch_tail_and_outputs() {
 }
 
 #[test]
-fn fused_hc_final_head_uses_the_320_column_mixer_and_disjoint_buffers() {
-    let ctx = context();
-    let package = head_package();
-    let directory = kernels();
-    let options = ExecutorOptions {
-        final_head: true,
-        hc_kernels: HcKernels::FusedElementwise,
-        ..ExecutorOptions::default()
-    };
-    let (mut executor, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&package).unwrap(),
-        &directory.0,
-        false,
-        &options,
-    )
-    .unwrap();
-    let request = executor.acquire().unwrap();
-    mock::clear_launches();
-    let output = executor.step(&[decode(request, 2)]).unwrap();
-    let launches = mock::launches();
-    let tail = &launches[launches.len() - 8..];
-    let names: Vec<&str> = tail.iter().map(|launch| launch.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
+fn fused_hc_final_head_uses_the_320_column_mixer_and_proven_buffers() {
+    for (hc_kernels, combine, norm) in [
+        (
+            HcKernels::FusedElementwise,
             "hc_combine_norm_partial_kernel",
             "hc_combine_norm_finish_kernel",
-            "bf16_gemm_kernel",
-            "hc_down_epilogue_kernel",
-            "bf16_gemm_kernel",
-            "hc_gated_mix_chunks_kernel",
-            "bf16_gemm_kernel",
-            "lm_argmax_kernel",
-        ]
-    );
-    assert_eq!(tail[2].grid, [1, 10, 1]);
-    assert_eq!(tail[3].arguments[3], 320);
-    assert_fused_disjoint(tail, 4);
-    assert_eq!(output.head[0].sample_bf16.len(), 2 * HIDDEN_SIZE);
-    assert_eq!(output.head[0].argmax.len(), 2);
+        ),
+        (
+            HcKernels::FusedExact,
+            "hc_combine_kernel",
+            "hc_gemma_rms_norm_kernel",
+        ),
+    ] {
+        let ctx = context();
+        let package = head_package();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            final_head: true,
+            hc_kernels,
+            ..ExecutorOptions::default()
+        };
+        let (mut executor, _) = Layer0Executor::load_timed_impl(
+            &ctx,
+            ExecutionPackage::parse(&package).unwrap(),
+            &directory.0,
+            false,
+            &options,
+        )
+        .unwrap();
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        let output = executor.step(&[decode(request, 2)]).unwrap();
+        let launches = mock::launches();
+        let tail = &launches[launches.len() - 8..];
+        let names: Vec<&str> = tail.iter().map(|launch| launch.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                combine,
+                norm,
+                "bf16_gemm_kernel",
+                "hc_down_epilogue_kernel",
+                "bf16_gemm_kernel",
+                "hc_gated_mix_chunks_kernel",
+                "bf16_gemm_kernel",
+                "lm_argmax_kernel",
+            ]
+        );
+        assert_eq!(tail[2].grid, [1, 10, 1]);
+        assert_eq!(tail[3].arguments[3], 320);
+        assert_fused_buffers(&FusedBuffers::of(&executor), tail, 4);
+        assert_eq!(output.head[0].sample_bf16.len(), 2 * HIDDEN_SIZE);
+        assert_eq!(output.head[0].argmax.len(), 2);
+    }
 }
 
 #[test]
@@ -5500,6 +5705,7 @@ fn fused_hc_mtp_drafter_covers_glue_prefill_and_single_token_drafts() {
     let shared = donor_lm_head(&ctx, &directory);
     let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
     executor.install_shared_lm_head(shared).unwrap();
+    let buffers = FusedBuffers::of(&executor);
     let mut drafter = MtpDrafter::new(executor, host).unwrap();
     let multi = |rows: usize| vec![0u16; rows * HC_WIDTH];
 
@@ -5536,7 +5742,7 @@ fn fused_hc_mtp_drafter_covers_glue_prefill_and_single_token_drafts() {
             "lm_argmax_kernel",
         ]
     );
-    assert_fused_disjoint(&launches, 12);
+    assert_fused_buffers(&buffers, &launches, 12);
 
     mock::clear_launches();
     let round = drafter.draft_after_target(&[3], &multi(1), 2).unwrap();
@@ -5549,7 +5755,7 @@ fn fused_hc_mtp_drafter_covers_glue_prefill_and_single_token_drafts() {
             | "hc_lowrank_silu_kernel"
             | "hc_gated_mix_kernel"
     )));
-    assert_fused_disjoint(&launches, 24);
+    assert_fused_buffers(&buffers, &launches, 24);
     drafter.release().unwrap();
 }
 

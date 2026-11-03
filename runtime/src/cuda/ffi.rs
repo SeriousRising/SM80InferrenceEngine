@@ -1725,9 +1725,12 @@ pub(crate) mod mock {
                     "nvfp4_gate_up_kernel" => (10, &[9]),
                     "nvfp4_down_kernel" => (11, &[10]),
                     "hc_combine_kernel" => (5, &[]),
+                    "hc_gemma_rms_norm_kernel" => (4, &[3]),
                     "hc_combine_norm_partial_kernel" => (7, &[6]),
                     "hc_combine_norm_finish_kernel" => (5, &[4]),
+                    "hc_lowrank_silu_kernel" => (2, &[]),
                     "hc_down_epilogue_kernel" => (4, &[3]),
+                    "hc_gated_mix_kernel" => (3, &[]),
                     "hc_gated_mix_chunks_kernel" => (3, &[]),
                     _ => (0, &[]),
                 };

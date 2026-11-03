@@ -92,7 +92,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --prompt-ids IDS             pre-templated comma/space-separated ids\n\
                  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
-                 --hc-kernels legacy|fused-elementwise  HC elementwise path at M<=5 (default legacy; projections unchanged)\n\
+                 --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path at M<=5 (default legacy; projections unchanged)\n\
                  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
                  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\

@@ -66,6 +66,15 @@ def run_checks(gpu=False):
     def check_close(label, actual, expected):
         np.testing.assert_allclose(from_bf16(actual), from_bf16(expected), rtol=3e-2, atol=3e-2, err_msg=label)
 
+    def check_norm_steps(label, actual, expected):
+        def ordered(bits):
+            value = bits.astype(np.uint16).astype(np.int32)
+            value = np.where(value & 0x7FFF == 0, 0, value)
+            return np.where(value & 0x8000 != 0, 0x8000 - (value & 0x7FFF), 0x8000 + value)
+
+        distance = np.abs(ordered(actual) - ordered(expected))
+        assert np.max(distance) <= 2, f"{label}: {np.max(distance)} BF16 steps"
+
     def check_case(m, combine, down_n, seed):
         h, hc, r, splits = 2560, 4, 320, 16
         rng = np.random.default_rng(seed)
@@ -152,8 +161,54 @@ def run_checks(gpu=False):
         launch("hc_gated_mix", m, m, 1, normed_ptr=fused_normed, gates_ptr=fused_gates, out_ptr=direct_output)
         np.testing.assert_array_equal(actual, direct_output, "chunked gated mix on identical input")
 
+        exact_combined = np.zeros_like(streams)
+        if combine:
+            launch(
+                "hc_combine", m, m, 1, streams_ptr=streams, block_ptr=block,
+                injection_ptr=injection, has_pending_ptr=has_pending, out_ptr=exact_combined,
+            )
+        else:
+            exact_combined[...] = streams
+        exact_normed = np.zeros_like(streams)
+        launch(
+            "hc_gemma_rms_norm", m, m, 1, x_ptr=exact_combined, weight_ptr=norm,
+            out_ptr=exact_normed, eps=1e-6,
+        )
+        exact_projected = np.zeros((m, down_n), np.uint16)
+        launch(
+            "bf16_gemm", m, m, down_n, x_ptr=exact_normed, w_ptr=down,
+            out_ptr=exact_projected, M=m, N=down_n, K=hc * h,
+        )
+        exact_lowrank = np.full((m, r), 0x7E7E, dtype=np.uint16)
+        exact_pending = np.full((m, hc), 0x7E7E, dtype=np.uint16)
+        launch(
+            "hc_down_epilogue", m, m, 1, x_ptr=exact_projected,
+            lowrank_out_ptr=exact_lowrank, injection_out_ptr=exact_pending, down_n=down_n,
+        )
+        exact_gates = np.zeros_like(streams)
+        launch(
+            "bf16_gemm", m, m, hc * h, x_ptr=exact_lowrank, w_ptr=up,
+            out_ptr=exact_gates, M=m, N=hc * h, K=r,
+        )
+        exact_output = np.zeros((m, h), np.uint16)
+        launch(
+            "hc_gated_mix_chunks", m, m, 1, normed_ptr=exact_normed,
+            gates_ptr=exact_gates, out_ptr=exact_output,
+        )
+        for stage, exact, legacy in [
+            ("combined", exact_combined, combined),
+            ("normed", exact_normed, normed),
+            ("projection", exact_projected, projected),
+            ("lowrank", exact_lowrank, lowrank),
+            ("gates", exact_gates, gates),
+            ("output", exact_output, expected),
+        ]:
+            np.testing.assert_array_equal(exact, legacy, f"fused-exact {stage}")
+        if down_n == 336:
+            np.testing.assert_array_equal(exact_pending, pending, "fused-exact injection")
+
         label = f"hc_elementwise/m{m}/combine{int(combine)}/down{down_n}"
-        check_close(label + " norm", fused_normed, normed)
+        check_norm_steps(label + " norm", fused_normed, normed)
         check_close(label + " projection", fused_projected, projected)
         check_close(label + " output", actual, expected)
         norm_error = np.max(np.abs(from_bf16(fused_normed) - from_bf16(normed)))
@@ -161,7 +216,8 @@ def run_checks(gpu=False):
         output_error = np.max(np.abs(from_bf16(actual) - from_bf16(expected)))
         print(
             f"PASS {label} max_norm={norm_error:.7g} "
-            f"max_projection={projection_error:.7g} max_output={output_error:.7g}",
+            f"max_projection={projection_error:.7g} max_output={output_error:.7g} "
+            "fused_exact=bit-identical",
             flush=True,
         )
 

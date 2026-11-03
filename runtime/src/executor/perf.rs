@@ -85,7 +85,14 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_attention"
         | "qsa_attention_split"
         | "qsa_attention_merge" => "qsa_attention",
-        "hc_combine" | "hc_gemma_rms_norm" | "hc_lowrank_silu" | "hc_gated_mix" => "hc",
+        "hc_combine"
+        | "hc_gemma_rms_norm"
+        | "hc_combine_norm_partial"
+        | "hc_combine_norm_finish"
+        | "hc_lowrank_silu"
+        | "hc_down_epilogue"
+        | "hc_gated_mix"
+        | "hc_gated_mix_chunks" => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
         "lm_argmax" => "final_head",
         _ => "other",
@@ -357,6 +364,14 @@ mod tests {
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
         assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
         assert_eq!(classify_kernel("hc_gated_mix"), "hc");
+        for name in [
+            "hc_combine_norm_partial",
+            "hc_combine_norm_finish",
+            "hc_down_epilogue",
+            "hc_gated_mix_chunks",
+        ] {
+            assert_eq!(classify_kernel(name), "hc");
+        }
         assert_eq!(classify_kernel("ple_short_conv"), "ple");
         assert_eq!(classify_kernel("lm_argmax"), "final_head");
         assert_eq!(classify_kernel("bf16_gemm"), "other");

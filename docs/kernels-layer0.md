@@ -61,9 +61,9 @@ Compilation and manifest checks do not establish numerical correctness. On an ap
 
 Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argument order and widths, grid bounds, shared-memory limits, and BF16 intermediate layouts. The default tiles are correctness-oriented; the executor can replace `bf16_gemm` with cuBLASLt and pick W8A16 tiles from a measured table (`docs/execution.md`).
 
-## Unit VV: elementwise-only HC fusion at M<=5
+## Units VV/VV2: elementwise-only HC fusion at M<=5
 
-`--hc-kernels fused-elementwise` keeps both HC projections on the selected GEMM backend and changes only the small kernels around them. `hc_combine_norm_partial` and `hc_combine_norm_finish` use `(M,64)` grids for a deterministic 16-part RMS reduction, `hc_down_epilogue` replaces the low-rank SiLU and two strided split copies, and `hc_gated_mix_chunks` uses `(M,16)` instead of `(M,1)`. The default remains `--hc-kernels legacy`; PLE, the rank-0 boundary, final head, and MTP drafter retain their special dataflow. The RMS reduction order differs from the legacy single sum. Launch accounting, numerics, CPU evidence, expected gain, and exact GPU gates are in `docs/hc-elementwise.md`. No GPU result exists yet.
+`--hc-kernels fused-elementwise` keeps both HC projections on the selected GEMM backend and changes only the small kernels around them. `hc_combine_norm_partial` and `hc_combine_norm_finish` use `(M,64)` grids for a deterministic 16-part RMS reduction, `hc_down_epilogue` replaces the low-rank SiLU and two strided split copies, and `hc_gated_mix_chunks` uses `(M,16)` instead of `(M,1)`. VV measured HC 2.96 -> 2.74 ms/rank, but its changed RMS reduction order added a layers0-3 capture failure. `--hc-kernels fused-exact` therefore keeps legacy `hc_combine` and `hc_gemma_rms_norm` unchanged while retaining the down epilogue and wide gated mix. The default remains `--hc-kernels legacy`; PLE, the rank-0 boundary, final head, and MTP drafter retain their special dataflow. Launch accounting, the exact-mode bit-identity argument, CPU evidence, and GPU gates are in `docs/hc-elementwise.md`. Exact-mode GPU results are pending.
 
 ## W8A16 tile variants
 
