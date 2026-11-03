@@ -2274,9 +2274,9 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 22 kernels (16 + two PLE + MoE alignment + lm_argmax + two BF16 GEMV stages),
-    // 21 dense variants (18 W8A16 and three BF16), and 2 x 11 MoE variants.
-    assert_eq!(resolved, 22 + 21 + 22);
+    // 26 kernels (16 + two PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
+    // + four fused-HC stages), 21 dense variants (18 W8A16 and three BF16), and 2 x 11 MoE variants.
+    assert_eq!(resolved, 26 + 21 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(

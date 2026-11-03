@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 22 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, and two BF16 GEMV split-K stages), plus 18 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 26 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, and four opt-in HC elementwise stages), plus 18 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -60,6 +60,10 @@ The recovered root is `/home/charrison/Projects/SM80InferrenceEngine/.local/reco
 Compilation and manifest checks do not establish numerical correctness. On an approved GPU window, compare every entry first, then the complete Rust launch sequence against `tools/reference_layer0.py` and a recovered-vLLM capture. Cover B=1/16, every token count 1..5, absent layer-entry HC pending and same-token pending outputs, zero and nonzero recurrent/convolution state, and rollback after every acceptance count. Check exact router expert sets and cutoff ties, router weights, FP8 subnormal scales, W8A16 saturation, and both profiles in `docs/execution-package.md`. Verify recurrent and convolution snapshots independently before accepting layer output.
 
 Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argument order and widths, grid bounds, shared-memory limits, and BF16 intermediate layouts. The default tiles are correctness-oriented; the executor can replace `bf16_gemm` with cuBLASLt and pick W8A16 tiles from a measured table (`docs/execution.md`).
+
+## Unit VV: elementwise-only HC fusion at M<=5
+
+`--hc-kernels fused-elementwise` keeps both HC projections on the selected GEMM backend and changes only the small kernels around them. `hc_combine_norm_partial` and `hc_combine_norm_finish` use `(M,64)` grids for a deterministic 16-part RMS reduction, `hc_down_epilogue` replaces the low-rank SiLU and two strided split copies, and `hc_gated_mix_chunks` uses `(M,16)` instead of `(M,1)`. The default remains `--hc-kernels legacy`; PLE, the rank-0 boundary, final head, and MTP drafter retain their special dataflow. The RMS reduction order differs from the legacy single sum. Launch accounting, numerics, CPU evidence, expected gain, and exact GPU gates are in `docs/hc-elementwise.md`. No GPU result exists yet.
 
 ## W8A16 tile variants
 
