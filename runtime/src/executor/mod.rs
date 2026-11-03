@@ -36,7 +36,8 @@ use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
 use abi::{
-    FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments,
+    FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES, KERNEL_NAMES,
+    PLE_KERNEL_NAMES, expected_arguments,
 };
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
@@ -249,6 +250,23 @@ impl HcKernels {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdnKernels {
+    #[default]
+    Legacy,
+    FusedExact,
+}
+
+impl GdnKernels {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "legacy" => Ok(Self::Legacy),
+            "fused-exact" => Ok(Self::FusedExact),
+            _ => Err("--gdn-kernels must be legacy or fused-exact".to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum W8a16Backend {
     #[default]
     Triton,
@@ -408,6 +426,9 @@ pub struct ExecutorOptions {
     /// Elementwise-only HC fusion at flattened token counts up to [`MAX_TOKENS`].
     /// The default preserves the legacy sequence and both projection backends.
     pub hc_kernels: HcKernels,
+    /// Exact GDN history/convolution/preprocessing fusion at flattened token counts up to
+    /// [`MAX_TOKENS`]. The default preserves all five legacy conv/recurrent launches.
+    pub gdn_kernels: GdnKernels,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
@@ -1671,6 +1692,7 @@ pub struct Layer0Executor<'ctx> {
     eager_only: HashSet<GraphKey>,
     cuda_graph: bool,
     hc_kernels: HcKernels,
+    gdn_kernels: GdnKernels,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
@@ -2070,8 +2092,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some())
-                + marlin_scratch
+            step_scratch: Scratch::device_bytes(
+                layers.len(),
+                head,
+                options.dump_worst.is_some(),
+                options.gdn_kernels == GdnKernels::FusedExact,
+            ) + marlin_scratch
                 + marlin_dense_scratch,
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
@@ -2319,11 +2345,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             HcKernels::FusedExact => &FUSED_HC_KERNEL_NAMES[2..],
             HcKernels::Legacy => &[],
         };
+        let fused_gdn_kernels: &[&str] = match options.gdn_kernels {
+            GdnKernels::FusedExact => &FUSED_GDN_KERNEL_NAMES,
+            GdnKernels::Legacy => &[],
+        };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
             .chain(head_kernels)
             .chain(fused_hc_kernels)
+            .chain(fused_gdn_kernels)
             .any(|name| !kernels.contains_key(*name))
         {
             return Err(ExecutorError::Manifest(
@@ -2453,6 +2484,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 eager_only: HashSet::new(),
                 cuda_graph: options.cuda_graph,
                 hc_kernels: options.hc_kernels,
+                gdn_kernels: options.gdn_kernels,
                 qkvz_bf16: options
                     .qkvz_bf16
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
@@ -2469,7 +2501,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 functions,
                 kernels,
-                scratch: Scratch::new(ctx, layers.len(), head, options.dump_worst.is_some())?,
+                scratch: Scratch::new(
+                    ctx,
+                    layers.len(),
+                    head,
+                    options.dump_worst.is_some(),
+                    options.gdn_kernels == GdnKernels::FusedExact,
+                )?,
                 layers,
                 states,
                 ple,
@@ -4739,80 +4777,136 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
-        self.launch(
-            "gdn_conv_history",
-            tokens,
-            batch,
-            1,
-            &[
-                self.scratch.qkvz.as_arg(),
-                states.conv.as_arg(),
-                self.scratch.conv_indices.as_arg(),
-                self.scratch.token_request.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                states.conv_snapshots.as_arg(),
-            ],
-        )?;
-        self.launch(
-            "causal_conv1d_update",
-            tokens,
-            batch,
-            1,
-            &[
-                self.scratch.qkvz.as_arg(),
-                self.tensor(&name("conv1d.weight"))?.as_arg(),
-                self.tensor(&name("conv1d.weight"))?.as_arg(),
-                states.conv.as_arg(),
-                self.scratch.causal_conv_indices.as_arg(),
-                self.scratch.conv_accepted.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                self.scratch.token_request.as_arg(),
-                self.scratch.token_request.as_arg(),
-                self.scratch.conv_output.as_arg(),
-                (batch as i32).into(),
-                ((MAX_REQUESTS + 1) as i32).into(),
-                (QKVZ_WIDTH as i64).into(),
-                (CONV_DIM as i64).into(),
-            ],
-        )?;
-        self.launch(
-            "gdn_unpack_qkv",
-            tokens,
-            batch,
-            1,
-            &[
-                self.scratch.conv_output.as_arg(),
-                self.scratch.q.as_arg(),
-                self.scratch.k.as_arg(),
-                self.scratch.v.as_arg(),
-            ],
-        )?;
-        self.launch(
-            "fused_sigmoid_gating_delta_rule_update",
-            tokens,
-            batch,
-            1,
-            &[
-                self.tensor(&name("A_log"))?.as_arg(),
-                self.scratch.a.as_arg(),
-                self.scratch.b.as_arg(),
-                self.tensor(&name("dt_bias"))?.as_arg(),
-                1.0_f32.into(),
-                20.0_f32.into(),
-                self.scratch.q.as_arg(),
-                self.scratch.k.as_arg(),
-                self.scratch.v.as_arg(),
-                self.scratch.core.as_arg(),
-                states.recurrent.as_arg(),
-                states.recurrent.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                self.scratch.recurrent_indices.as_arg(),
-                self.scratch.recurrent_accepted.as_arg(),
-                Q_SCALE.into(),
-                (batch as i64).into(),
-                (tokens as i64).into(),
-            ],
-        )?;
+        if self.gdn_kernels == GdnKernels::FusedExact && tokens as usize <= MAX_TOKENS {
+            self.launch(
+                "gdn_conv_prepare",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.qkvz.as_arg(),
+                    self.tensor(&name("conv1d.weight"))?.as_arg(),
+                    states.conv.as_arg(),
+                    self.scratch.causal_conv_indices.as_arg(),
+                    self.scratch.conv_accepted.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    states.conv_snapshots.as_arg(),
+                    self.scratch.conv_output.as_arg(),
+                    self.scratch.prepared_q.as_arg(),
+                    self.scratch.prepared_k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.tensor(&name("A_log"))?.as_arg(),
+                    self.scratch.a.as_arg(),
+                    self.scratch.b.as_arg(),
+                    self.tensor(&name("dt_bias"))?.as_arg(),
+                    self.scratch.decay.as_arg(),
+                    self.scratch.beta.as_arg(),
+                    Q_SCALE.into(),
+                    1.0_f32.into(),
+                    20.0_f32.into(),
+                    (batch as i32).into(),
+                    ((MAX_REQUESTS + 1) as i32).into(),
+                    (QKVZ_WIDTH as i64).into(),
+                    (CONV_DIM as i64).into(),
+                ],
+            )?;
+            self.launch(
+                "gdn_recurrent_prepared",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.decay.as_arg(),
+                    self.scratch.beta.as_arg(),
+                    self.scratch.prepared_q.as_arg(),
+                    self.scratch.prepared_k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.scratch.core.as_arg(),
+                    states.recurrent.as_arg(),
+                    states.recurrent.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.recurrent_indices.as_arg(),
+                    self.scratch.recurrent_accepted.as_arg(),
+                    (batch as i64).into(),
+                    (tokens as i64).into(),
+                ],
+            )?;
+        } else {
+            self.launch(
+                "gdn_conv_history",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.qkvz.as_arg(),
+                    states.conv.as_arg(),
+                    self.scratch.conv_indices.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    states.conv_snapshots.as_arg(),
+                ],
+            )?;
+            self.launch(
+                "causal_conv1d_update",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.qkvz.as_arg(),
+                    self.tensor(&name("conv1d.weight"))?.as_arg(),
+                    self.tensor(&name("conv1d.weight"))?.as_arg(),
+                    states.conv.as_arg(),
+                    self.scratch.causal_conv_indices.as_arg(),
+                    self.scratch.conv_accepted.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    self.scratch.conv_output.as_arg(),
+                    (batch as i32).into(),
+                    ((MAX_REQUESTS + 1) as i32).into(),
+                    (QKVZ_WIDTH as i64).into(),
+                    (CONV_DIM as i64).into(),
+                ],
+            )?;
+            self.launch(
+                "gdn_unpack_qkv",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.conv_output.as_arg(),
+                    self.scratch.q.as_arg(),
+                    self.scratch.k.as_arg(),
+                    self.scratch.v.as_arg(),
+                ],
+            )?;
+            self.launch(
+                "fused_sigmoid_gating_delta_rule_update",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.tensor(&name("A_log"))?.as_arg(),
+                    self.scratch.a.as_arg(),
+                    self.scratch.b.as_arg(),
+                    self.tensor(&name("dt_bias"))?.as_arg(),
+                    1.0_f32.into(),
+                    20.0_f32.into(),
+                    self.scratch.q.as_arg(),
+                    self.scratch.k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.scratch.core.as_arg(),
+                    states.recurrent.as_arg(),
+                    states.recurrent.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.recurrent_indices.as_arg(),
+                    self.scratch.recurrent_accepted.as_arg(),
+                    Q_SCALE.into(),
+                    (batch as i64).into(),
+                    (tokens as i64).into(),
+                ],
+            )?;
+        }
         self.launch(
             "gdn_gated_rms_norm",
             tokens,
@@ -6837,6 +6931,10 @@ struct Scratch<'ctx> {
     q: DeviceBuffer<'ctx, u16>,
     k: DeviceBuffer<'ctx, u16>,
     v: DeviceBuffer<'ctx, u16>,
+    prepared_q: DeviceBuffer<'ctx, f32>,
+    prepared_k: DeviceBuffer<'ctx, f32>,
+    decay: DeviceBuffer<'ctx, f32>,
+    beta: DeviceBuffer<'ctx, f32>,
     core: DeviceBuffer<'ctx, u16>,
     gated: DeviceBuffer<'ctx, u16>,
     gdn_output: DeviceBuffer<'ctx, u16>,
@@ -6888,7 +6986,7 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
-    fn device_bytes(layers: usize, final_head: bool, diagnostics: bool) -> usize {
+    fn device_bytes(layers: usize, final_head: bool, diagnostics: bool, fused_gdn: bool) -> usize {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
         // Head scratch exists only with --final-head (rank 0 never allocates the logits row).
@@ -6923,12 +7021,18 @@ impl<'ctx> Scratch<'ctx> {
                 + head_bf16)
             + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS + 512)
             + diagnostics_bf16;
+        let prepared = if fused_gdn {
+            flat * (2 * 2048 + 2 * 48)
+        } else {
+            0
+        };
         let four_byte = flat
             * (10 + 10 + 3 + 10 * 16 + 10 + head_i32 + MOE_SPLITS * 10 * HIDDEN_SIZE)
             + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2)
             + 1
             + 1
-            + outputs * 20;
+            + outputs * 20
+            + prepared;
         // Scratch::new allocates `max((layers-1) * flat, 1)` injection rows:
         // a one-layer range keeps a single dummy row, not a full flat slab.
         let injections = (layers.saturating_sub(1) * flat).max(1)
@@ -6940,6 +7044,7 @@ impl<'ctx> Scratch<'ctx> {
             + injections
             + if final_head { 0 } else { 8 }
             + if diagnostics { 0 } else { 2 }
+            + if fused_gdn { 0 } else { 16 }
     }
 
     /// Step-output snapshots are kept for every executed layer.
@@ -6948,6 +7053,7 @@ impl<'ctx> Scratch<'ctx> {
         layers: usize,
         final_head: bool,
         diagnostics: bool,
+        fused_gdn: bool,
     ) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
@@ -6974,6 +7080,10 @@ impl<'ctx> Scratch<'ctx> {
             q: ctx.allocate(flat * 2048)?,
             k: ctx.allocate(flat * 2048)?,
             v: ctx.allocate(flat * 6144)?,
+            prepared_q: ctx.allocate(if fused_gdn { flat * 2048 } else { 1 })?,
+            prepared_k: ctx.allocate(if fused_gdn { flat * 2048 } else { 1 })?,
+            decay: ctx.allocate(if fused_gdn { flat * 48 } else { 1 })?,
+            beta: ctx.allocate(if fused_gdn { flat * 48 } else { 1 })?,
             core: ctx.allocate(flat * 6144)?,
             gated: ctx.allocate(flat * 6144)?,
             gdn_output: ctx.allocate(flat * HIDDEN_SIZE)?,

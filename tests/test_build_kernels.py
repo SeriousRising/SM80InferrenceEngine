@@ -51,7 +51,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 26)
+        self.assertEqual(len(self.manifest["kernels"]), 28)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -209,6 +209,21 @@ class KernelManifestTest(unittest.TestCase):
         for name in ("hc_combine_norm_partial", "hc_combine_norm_finish", "hc_gated_mix_chunks"):
             self.assertEqual(kernels[name]["constexprs"]["NSPLIT_H"], 16)
             self.assertEqual(kernels[name]["constexprs"]["BLOCK_H"], 256)
+
+    def test_fused_gdn_builds_preserve_the_state_grid_and_snapshot_depth(self):
+        kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
+        conv = kernels["gdn_conv_prepare"]
+        recurrent = kernels["gdn_recurrent_prepared"]
+        self.assertEqual(conv["grid"], "(B, cdiv(10240, 128), 1)")
+        self.assertEqual(conv["constexprs"]["SNAPSHOT_TOKENS"], 5)
+        self.assertEqual(recurrent["grid"], "(1, 4, B * 48)")
+        self.assertEqual(recurrent["constexprs"]["stride_final_state_token"], 786432)
+        self.assertEqual(
+            [(arg["name"], arg["type"]) for arg in recurrent["arguments"][:4]],
+            [("decay", "*fp32"), ("beta", "*fp32"), ("q", "*fp32"), ("k", "*fp32")],
+        )
+        for kernel in (conv, recurrent):
+            self.assertNotIn("mma.sync", (self.out / kernel["ptx"]).read_text())
 
     def test_reference_steps_have_kernels(self):
         names = {kernel["name"] for kernel in self.manifest["kernels"]}

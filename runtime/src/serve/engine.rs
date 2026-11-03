@@ -15,9 +15,9 @@ use crate::execution_package::ExecutionPackage;
 use crate::executor::generate::{PeerAccess, PpPayloadMode, PpPeerRequest, TwoRankGenerator};
 use crate::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use crate::executor::{
-    DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GemmBackend, GemmFamily,
-    HcKernels, Layer0Executor, MAX_TOKENS, MoeBackend, W8A16_LM_HEAD_BYTES, W8a16Backend,
-    open_host_tensors,
+    DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
+    GemmFamily, HcKernels, Layer0Executor, MAX_TOKENS, MoeBackend, W8A16_LM_HEAD_BYTES,
+    W8a16Backend, open_host_tensors,
 };
 
 use super::openai::ApiError;
@@ -81,6 +81,7 @@ pub const ENGINE_USAGE: &str = "\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path at M<=5 (default legacy; projections unchanged)\n\
+ --gdn-kernels legacy|fused-exact  exact GDN history/conv/preprocessing fusion at M<=5 (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
@@ -127,6 +128,7 @@ impl EngineConfig {
             | "--tokenizer-timeout-secs"
             | "--gemm"
             | "--hc-kernels"
+            | "--gdn-kernels"
             | "--gemm-triton-ops"
             | "--cublaslt"
             | "--w8a16-tuning"
@@ -222,6 +224,7 @@ impl EngineConfig {
             }
             "--gemm" => self.gemm = value,
             "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value)?,
+            "--gdn-kernels" => self.options.gdn_kernels = GdnKernels::parse(&value)?,
             "--gemm-triton-ops" => {
                 self.options.gemm_triton_families = GemmFamily::parse_list(&value)?
             }

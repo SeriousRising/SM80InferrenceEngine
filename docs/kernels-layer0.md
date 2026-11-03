@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 26 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, and four opt-in HC elementwise stages), plus 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 28 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, four opt-in HC elementwise stages, and two opt-in GDN stages), plus 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -60,6 +60,10 @@ The recovered root is `/home/charrison/Projects/SM80InferrenceEngine/.local/reco
 Compilation and manifest checks do not establish numerical correctness. On an approved GPU window, compare every entry first, then the complete Rust launch sequence against `tools/reference_layer0.py` and a recovered-vLLM capture. Cover B=1/16, every token count 1..5, absent layer-entry HC pending and same-token pending outputs, zero and nonzero recurrent/convolution state, and rollback after every acceptance count. Check exact router expert sets and cutoff ties, router weights, FP8 subnormal scales, W8A16 saturation, and both profiles in `docs/execution-package.md`. Verify recurrent and convolution snapshots independently before accepting layer output.
 
 Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argument order and widths, grid bounds, shared-memory limits, and BF16 intermediate layouts. The default tiles are correctness-oriented; the executor can replace `bf16_gemm` with cuBLASLt and pick W8A16 tiles from a measured table (`docs/execution.md`).
+
+## Unit BBB: exact GDN preprocessing fusion at M<=5
+
+`--gdn-kernels fused-exact` replaces `gdn_conv_history`, `causal_conv1d_update`, and `gdn_unpack_qkv` with `gdn_conv_prepare` on the same `(B,80)` convolution grid. The new kernel writes every legacy history and convolution output plus FP32-prepared Q/K, decay, and beta. `gdn_recurrent_prepared` retains the `(1,4,B*48)` grid and per-token FP32 state snapshots while removing repeated preprocessing. The gated RMS norm is unchanged. The default remains `--gdn-kernels legacy`, with fallback above five flattened tokens. See `docs/gdn-recurrent.md` for the state-traffic analysis, bit-identity evidence, expected gain, and GPU commands.
 
 ## Units VV/VV2: elementwise-only HC fusion at M<=5
 
