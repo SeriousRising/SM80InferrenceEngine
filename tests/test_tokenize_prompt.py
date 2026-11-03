@@ -57,6 +57,7 @@ class TokenizeTests(unittest.TestCase):
 
     def test_serve_encode_chat_defaults_thinking_off(self):
         tokenizer = Tokenizer()
+        tokenizer.calls = []
         result = tokenize.serve_one(tokenizer, json.dumps({
             "op": "encode_chat",
             "messages": [{"role": "system", "content": "Be terse"},
@@ -68,6 +69,7 @@ class TokenizeTests(unittest.TestCase):
 
     def test_serve_encode_chat_template_kwargs_override(self):
         tokenizer = Tokenizer()
+        tokenizer.calls = []
         tokenize.serve_one(tokenizer, json.dumps({
             "op": "encode_chat",
             "messages": [{"role": "user", "content": "Hi"}],
@@ -78,6 +80,7 @@ class TokenizeTests(unittest.TestCase):
 
     def test_serve_decode_and_empty_decode(self):
         tokenizer = Tokenizer()
+        tokenizer.calls = []
         result = tokenize.serve_one(tokenizer, '{"op": "decode", "ids": [11, 12]}')
         self.assertEqual(result, {"text": "generated text"})
         self.assertEqual(
