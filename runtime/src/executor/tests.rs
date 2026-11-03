@@ -2151,6 +2151,18 @@ fn shared_step_launches(
 }
 
 #[test]
+fn quantize_w8a16_rows_matches_the_export_formula() {
+    // BF16 bits for [0.5, -1.0, 0.25, 0.0] and an all-zero row.
+    let bits = [0x3F00, 0xBF80, 0x3E80, 0, 0, 0, 0, 0];
+    let (mut quantized, mut scales) = ([0_i8; 8], [0.0_f32; 2]);
+    quantize_w8a16_rows(&bits, 4, &mut quantized, &mut scales).unwrap();
+    assert_eq!(scales[0], 1.0 / 127.0);
+    assert_eq!(&quantized[..4], &[64, -127, 32, 0]);
+    assert_eq!(scales[1], 1e-8 / 127.0);
+    assert_eq!(&quantized[4..], &[0, 0, 0, 0]);
+}
+
+#[test]
 fn shared_int8_launches_gemvs_in_order_at_m_up_to_5() {
     let ctx = context();
     let package = tiny_package();
