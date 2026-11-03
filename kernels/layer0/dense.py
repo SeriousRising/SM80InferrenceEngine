@@ -247,3 +247,65 @@ def w8a16_gemv_kernel(
         acc.to(tl.bfloat16),
         mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
     )
+
+
+@triton.jit
+def _silu_mul(gate_ptr, K):
+    gate = tl.load(gate_ptr).to(tl.float32)
+    up = tl.load(gate_ptr + K).to(tl.float32)
+    return (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _w8a16_silu_word(word, gate_ptr, K):
+    b0 = ((word << 24).to(tl.int32, bitcast=True) >> 24).to(tl.float32)
+    b1 = ((word << 16).to(tl.int32, bitcast=True) >> 24).to(tl.float32)
+    b2 = ((word << 8).to(tl.int32, bitcast=True) >> 24).to(tl.float32)
+    b3 = word.to(tl.int32, bitcast=True) >> 24
+    return (
+        b0 * _silu_mul(gate_ptr, K)[None, :]
+        + b1 * _silu_mul(gate_ptr + 1, K)[None, :]
+        + b2 * _silu_mul(gate_ptr + 2, K)[None, :]
+        + b3 * _silu_mul(gate_ptr + 3, K)[None, :]
+    )
+
+
+@triton.jit
+def w8a16_gemv_silu_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    # Shared-expert down projection with silu_and_mul fused into the
+    # activation loads: x rows are [M, 2*K] gate||up, the same layout
+    # silu_and_mul reads, and the BF16 round-trip keeps the activation
+    # values bit-identical to the two-launch path.
+    offs_m = tl.arange(0, 8)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_w = tl.arange(0, BLOCK_K // 16)
+    acc = tl.zeros((8, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        w0, w1, w2, w3 = _weight_words(w_ptr + offs_n[:, None] * K + k0 + 16 * offs_w[None, :])
+        for m in tl.static_range(5):
+            if m < M:
+                gate_x = x_ptr + m * 2 * K + k0 + 16 * offs_w
+                row = (
+                    _w8a16_silu_word(w0, gate_x, K)
+                    + _w8a16_silu_word(w1, gate_x + 4, K)
+                    + _w8a16_silu_word(w2, gate_x + 8, K)
+                    + _w8a16_silu_word(w3, gate_x + 12, K)
+                )
+                row_sum = tl.sum(row, axis=1)
+                acc += tl.where(offs_m[:, None] == m, row_sum[None, :], 0.0)
+    acc *= tl.load(s_ptr + offs_n, mask=offs_n < N, other=0.0)[None, :]
+    tl.store(
+        out_ptr + offs_m[:, None] * N + offs_n[None, :],
+        acc.to(tl.bfloat16),
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )

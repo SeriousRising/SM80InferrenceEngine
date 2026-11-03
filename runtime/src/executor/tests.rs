@@ -469,10 +469,10 @@ fn golden(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
         ("nvfp4_gate_up_kernel", [m * 200, 1, 1]),
         ("nvfp4_down_kernel", [m * 800, 1, 1]),
         ("bf16_gemm_kernel", [tiles, 40, 1]),
-        ("silu_and_mul_kernel", [m, 1, 1]),
+        ("silu_and_mul_kernel", [m, 5, 1]),
         ("bf16_gemm_kernel", [tiles, 80, 1]),
         ("bf16_gemm_kernel", [tiles, 1, 1]),
-        ("moe_reduce_shared_gate_kernel", [m, 1, 1]),
+        ("moe_reduce_shared_gate_kernel", [m, 10, 1]),
     ]
     .iter()
     .map(|(name, grid)| ((*name).to_owned(), *grid))
@@ -2467,8 +2467,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
     // 26 kernels (16 + two PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + four fused-HC stages), 21 dense variants (18 W8A16 and three BF16), and 2 x 11 MoE variants.
-    assert_eq!(resolved, 26 + 21 + 22);
+    // + four fused-HC stages), 22 dense variants (19 W8A16 and three BF16), and 2 x 11 MoE variants.
+    assert_eq!(resolved, 26 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -2506,7 +2506,7 @@ fn manifest_variants_are_validated() {
             .unwrap()
             .variants
             .len(),
-        18
+        19
     );
     let changes: [&dyn Fn(&mut serde_json::Value); 5] = [
         &|variants| variants[1]["name"] = variants[0]["name"].clone(),
@@ -2580,6 +2580,226 @@ fn w8a16_gemv_tuning_is_limited_to_m5() {
         load_with(&ctx, &package, &directory, &bad),
         Err(ExecutorError::Tuning(message)) if message.contains("m_max <= 5")
     ));
+}
+
+fn shared_step_launches(
+    executor: &mut Layer0Executor<'_>,
+    tokens: &[usize],
+) -> Vec<mock::LaunchRecord> {
+    let requests: Vec<_> = (0..tokens.len())
+        .map(|_| executor.acquire().unwrap())
+        .collect();
+    let decodes: Vec<_> = requests
+        .iter()
+        .zip(tokens)
+        .map(|(request, tokens)| decode(*request, *tokens))
+        .collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    for request in requests {
+        executor.commit(request, 0).unwrap();
+        executor.release(request).unwrap();
+    }
+    mock::launches()
+}
+
+#[test]
+fn quantize_w8a16_rows_matches_the_export_formula() {
+    // BF16 bits for [0.5, -1.0, 0.25, 0.0] and an all-zero row.
+    let bits = [0x3F00, 0xBF80, 0x3E80, 0, 0, 0, 0, 0];
+    let (mut quantized, mut scales) = ([0_i8; 8], [0.0_f32; 2]);
+    quantize_w8a16_rows(&bits, 4, &mut quantized, &mut scales).unwrap();
+    assert_eq!(scales[0], 1.0 / 127.0);
+    assert_eq!(&quantized[..4], &[64, -127, 32, 0]);
+    assert_eq!(scales[1], 1e-8 / 127.0);
+    assert_eq!(&quantized[4..], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn shared_int8_launches_gemvs_in_order_at_m_up_to_5() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        shared_int8: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    for suffix in [
+        SHARED_GATE_UP_Q,
+        SHARED_GATE_UP_SCALE,
+        SHARED_DOWN_Q,
+        SHARED_DOWN_SCALE,
+    ] {
+        assert!(
+            executor
+                .tensors
+                .contains_key(&format!("layers.0.mlp.{suffix}")),
+            "missing {suffix}"
+        );
+    }
+    assert_eq!(
+        executor.footprint.weights,
+        load(&ctx, &package, &directory).footprint.weights + SHARED_INT8_LAYER_BYTES
+    );
+
+    for tokens in [1_usize, 5] {
+        let launches = shared_step_launches(&mut executor, &[tokens]);
+        let position = |name: &str| {
+            launches
+                .iter()
+                .position(|launch| launch.name == name)
+                .unwrap_or_else(|| panic!("missing {name} at {tokens} tokens"))
+        };
+        // Routed experts, then shared gate_up GEMV, fused down GEMV, reduce:
+        // the shared expert is complete before its only consumer runs, and
+        // the fused build drops the standalone silu_and_mul launch.
+        assert!(position("nvfp4_down_kernel") < position("w8a16_gemv_kernel"));
+        assert!(position("w8a16_gemv_kernel") < position("w8a16_gemv_silu_kernel"));
+        assert!(position("w8a16_gemv_silu_kernel") < position("moe_reduce_shared_gate_kernel"));
+        assert!(
+            launches
+                .iter()
+                .all(|launch| launch.name != "silu_and_mul_kernel")
+        );
+        let gate_up = &launches[position("w8a16_gemv_kernel")];
+        assert_eq!(gate_up.grid, [40, 1, 1]);
+        assert_eq!(&gate_up.arguments[4..], &[tokens as u64, 1280, 2560]);
+        let down = &launches[position("w8a16_gemv_silu_kernel")];
+        assert_eq!(down.grid, [80, 1, 1]);
+        assert_eq!(&down.arguments[4..], &[tokens as u64, 2560, 640]);
+        // Buffer flow: down reads gate_up's output buffer (gate||up rows),
+        // writes the shared output the reduce consumes, and the int8
+        // weights/scales are distinct allocations from every activation.
+        assert_eq!(down.arguments[0], gate_up.arguments[3]);
+        assert_eq!(
+            gate_up.arguments[3],
+            executor.scratch.shared_gate_up.address()
+        );
+        assert_eq!(down.arguments[3], executor.scratch.shared_output.address());
+        let reduce = &launches[position("moe_reduce_shared_gate_kernel")];
+        assert_eq!(reduce.arguments[1], down.arguments[3]);
+        let TensorBuffer::I8(gate_q) =
+            &executor.tensors["layers.0.mlp.shared_expert.gate_up_proj.sm80_w8a16_q"]
+        else {
+            panic!("gate_up int8 copy has the wrong buffer type")
+        };
+        assert_eq!(gate_up.arguments[1], gate_q.address());
+        assert_ne!(gate_up.arguments[1], gate_up.arguments[2]);
+        assert_ne!(down.arguments[1], gate_up.arguments[1]);
+        for launch in [gate_up, down] {
+            assert!(![launch.arguments[0], launch.arguments[3]].contains(&launch.arguments[1]));
+        }
+    }
+
+    // Above the GEMV bound the BF16 sequence (GEMM, silu, GEMM) returns.
+    let launches = shared_step_launches(&mut executor, &[3, 3]);
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == "silu_and_mul_kernel")
+    );
+    assert!(
+        launches
+            .iter()
+            .all(|launch| launch.name != "w8a16_gemv_silu_kernel")
+    );
+}
+
+#[test]
+fn shared_int8_tuning_entry_can_restore_the_plain_down_gemv() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let tuning = W8a16Tuning {
+        entries: vec![TuningEntry {
+            n: HIDDEN_SIZE as u32,
+            k: SHARED_DOWN_K as u32,
+            m_max: 5,
+            variant: "gemv_n32_k128_w4".to_owned(),
+        }],
+        measurements: Vec::new(),
+    };
+    let path = directory.0.join("tuning.json");
+    std::fs::write(&path, tuning.to_json()).unwrap();
+    let options = ExecutorOptions {
+        shared_int8: true,
+        w8a16_tuning: Some(path),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let launches = shared_step_launches(&mut executor, &[5]);
+    let names: Vec<_> = launches.iter().map(|launch| launch.name.as_str()).collect();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| **name == "w8a16_gemv_kernel")
+            .count(),
+        2
+    );
+    assert!(!names.contains(&"w8a16_gemv_silu_kernel"));
+    let silu = names
+        .iter()
+        .position(|name| *name == "silu_and_mul_kernel")
+        .unwrap();
+    let gemvs: Vec<_> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| **name == "w8a16_gemv_kernel")
+        .map(|(index, _)| index)
+        .collect();
+    assert!(gemvs[0] < silu && silu < gemvs[1]);
+
+    // The silu-fused build must never be selected for a plain GEMM shape.
+    let bad = write_tuning(&directory, &[(5, "gemv_silu_n32_k128_w4")]);
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &bad),
+        Err(ExecutorError::Tuning(message)) if message.contains("applies silu_and_mul")
+    ));
+}
+
+#[test]
+fn tune_w8a16_covers_the_shared_shapes_only_with_shared_int8() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        shared_int8: true,
+        ..ExecutorOptions::default()
+    };
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let tuning = executor.tune_w8a16(&[1, 48], 1).unwrap();
+    let shapes: Vec<_> = tuning
+        .entries
+        .iter()
+        .map(|entry| (entry.n, entry.k, entry.m_max))
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            (16384, 2560, 1),
+            (16384, 2560, 48),
+            (1280, 2560, 1),
+            (2560, 640, 1),
+        ]
+    );
+    assert!(tuning.measurements.iter().any(|measurement| {
+        (measurement.n, measurement.k) == (2560, 640)
+            && measurement.variant == "gemv_silu_n32_k128_w4"
+    }));
+    assert!(tuning.measurements.iter().all(|measurement| {
+        measurement.variant != "gemv_silu_n32_k128_w4"
+            || (measurement.n, measurement.k) == (2560, 640)
+    }));
+
+    let plain = load(&ctx, &package, &directory);
+    let tuning = plain.tune_w8a16(&[1], 1).unwrap();
+    assert!(
+        tuning
+            .entries
+            .iter()
+            .all(|entry| (entry.n, entry.k) == (16384, 2560))
+    );
 }
 
 #[test]
@@ -6692,7 +6912,7 @@ fn marlin_backend_repacks_then_launches_all_decode_shapes() {
             launches
                 .iter()
                 .any(|launch| launch.name == "silu_and_mul_kernel"
-                    && launch.grid == [tokens as u32 * 10, 1, 1])
+                    && launch.grid == [tokens as u32 * 10, 5, 1])
         );
     }
 }

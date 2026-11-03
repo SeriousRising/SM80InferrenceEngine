@@ -1718,8 +1718,6 @@ pub(crate) mod mock {
                     }
                     "marlin_moe_align8" => (7, &[4, 5, 6]),
                     "bf16_gemm_kernel" => (6, &[3, 4, 5]),
-                    "w8a16_gemm_kernel" => (7, &[4, 5, 6]),
-                    "w8a16_gemv_kernel" => (7, &[4, 5, 6]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),
@@ -1732,6 +1730,13 @@ pub(crate) mod mock {
                     "hc_down_epilogue_kernel" => (4, &[3]),
                     "hc_gated_mix_kernel" => (3, &[]),
                     "hc_gated_mix_chunks_kernel" => (3, &[]),
+                    // W8A16 builds and the MoE tail, for the shared-expert
+                    // buffer-flow checks.
+                    "w8a16_gemm_kernel" | "w8a16_gemv_kernel" | "w8a16_gemv_silu_kernel" => {
+                        (7, &[4, 5, 6])
+                    }
+                    "silu_and_mul_kernel" => (2, &[]),
+                    "moe_reduce_shared_gate_kernel" => (4, &[]),
                     _ => (0, &[]),
                 };
                 let mut arguments = Vec::with_capacity(count);

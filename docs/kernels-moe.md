@@ -291,3 +291,111 @@ python3 ../tools/compare_generation.py \
 ```
 
 Also record the pure-Marlin greedy ms/token and MTP4 tok/s against the Unit OO figures (23.3 ms/token, 58.1 tok/s) in timing-only runs without `--record-margins`: the align change alone should remove roughly 2 x 1.26 ms from each 5-token verify step and the same from each greedy token.
+
+## Unit WW: shared-expert int8 GEMV and the MoE tail at M <= 5
+
+Status: implemented and CPU-tested on `t3/moe-tail-ww` (interpreter vs NumPy at M=1..5, mock-driver launch/buffer tests); **no GPU run yet**. Everything numerics-changing is behind the new `--shared-int8` flag (both runners); the BF16 cuBLAS shared expert remains the default. Starting point per 24-layer rank at 5 tokens (`--perf-step`, Marlin, after Unit RR's parallel align): MoE ~3.0 ms = Marlin GEMMs ~1.2 + shared expert cuBLAS 0.90 + `moe_reduce_shared_gate` 0.36 + align ~0.4 + `silu_and_mul` ~0.16, plus router 0.63 (GEMM 0.33 + `router_top10` 0.31). Target: MoE+router <= 2.6 ms/rank.
+
+### What changed
+
+**Grid finding first:** three of the four tail kernels launched exactly M programs — `router_top10` (M CTAs, one 512-wide tile each, 10 sequential argmax reductions), `silu_and_mul` (M CTAs, `BLOCK_N=1024` over N=640; the Marlin call site passes M*10 rows), and `moe_reduce_shared_gate` (M CTAs, `BLOCK_H=4096` over H=2560, each CTA serially loading 11 rows). At M=5 that is 5 CTAs on 74 SMs for two of the measured 0.36/0.16 ms items.
+
+1. **Shared expert on int8 W8A16 GEMVs (opt-in, numerics change).** `--shared-int8` quantizes `shared_expert.gate_up_proj.weight` [1280,2560] and `shared_expert.down_proj.weight` [2560,640] at executor load: symmetric per-output-row int8 plus FP32 scales, byte-identical formula to the package-time qkvz copy (`tools/export_package.py::w8a16`; `quantize_w8a16_rows` in `runtime/src/executor/mod.rs`, shared with Unit SS's draft head), so existing packages need no re-export and the BF16 tensors stay resident for M > 5 and the default path. At M <= 5, gate_up runs the Unit UU `gemv_n32_k128_w4` build (all M rows per program, 128-bit weight loads) and down runs a new `gemv_silu_n32_k128_w4` build (below). The tuning table is keyed (N, K, M) and now actually used that way for every W8A16 shape: a (1280, 2560) entry retunes gate_up, a (2560, 640) entry naming a plain build restores the separate `silu_and_mul` launch before down (the A/B knob), and `layer0-run --tune --shared-int8` measures both shared shapes at M <= 5 alongside qkvz. Load rejects a table that selects the silu-fused build for any other shape. The N=1 `shared_expert_gate` projection deliberately stays on the GEMM path: a GEMV tile for one output row serializes the whole K=2560 dot into a single program, and its bytes are 5 KB/layer.
+2. **Fused silu down (part of the flag).** `w8a16_gemv_silu_kernel` (`kernels/layer0/dense.py`) has the `w8a16_gemm` ABI; its input rows are the [M, 1280] gate||up buffer `silu_and_mul` would read, and each activation load computes `bf16(gate * sigmoid(gate) * up)` in FP32 — the BF16 round-trip makes the values bit-identical to the two-launch int8 path (interpreter-checked); only the launch and the [M,640] global round-trip disappear. The routed-expert `silu_and_mul` (Marlin gate/up → act) cannot fuse the same way without changing Marlin's output rounding, so it stays a launch but is tiled (next item).
+3. **Bit-identical tail tiling (default on, all backends).** `silu_and_mul` now tiles N over `program_id(1)` (`BLOCK_N=128`, grid `(M, 5)`; Marlin call site `(M*10, 5)`) and `moe_reduce_shared_gate` tiles H (`BLOCK_H=256`, grid `(M, 10)`). Per-element arithmetic, the top-10 summation order and the sigmoid gate are unchanged, so outputs are bit-identical by construction; the layers 0-3 gate below proves it. `moe_reduce_shared_gate` already was the one launch reading the 10 routed partials + shared output + gate scalar, so no further fusion was available there; the win is 5 → 50 CTAs at M=5.
+4. **Router register top-10 (bit-identical).** `router_top10`'s grid stays M programs (512 experts fit one tile; splitting experts across CTAs would need a cross-CTA merge for 10 sequential argmax rounds). The selected ids/probabilities now stay in registers across the rounds and are stored once, already renormalized, replacing 20 scalar global stores plus a reload-and-divide loop per token. Same softmax, same first-index tie rule, same division.
+
+**Launches per layer (Marlin, M=5):** 11 before (router GEMM, top10, align, 2 Marlin GEMMs, expert silu, 3 shared GEMMs, shared silu, reduce) → 11 with only the default tiling (same launches, wider grids: silu 50→250 and 5→25 CTAs, reduce 5→50) → 10 with `--shared-int8` (shared silu gone; 2 cuBLAS GEMMs become 40- and 80-CTA GEMVs).
+
+**Memory cost of `--shared-int8`:** `SHARED_INT8_LAYER_BYTES` = 4,930,560 B/layer (gate_up q 3,276,800 + scales 5,120; down q 1,638,400 + scales 10,240) = 4.70 MiB/layer, **112.9 MiB (0.110 GiB) per 24-layer rank**, 18.8 MiB for layers 0-3, 4.7 MiB for the 1-layer MTP package. Counted in `DeviceFootprint.weights`, so load fails cleanly instead of OOMing.
+
+**Numerics statement.** Default path: bit-identical (tiling + register router only). With `--shared-int8`: shared gate_up/down read int8-quantized weights (per-row symmetric, ~0.3% rel err class like the qkvz copy generation already defaults to) and accumulate in the GEMV's FP32 order instead of cuBLAS's; everything downstream (reduce order, gate sigmoid, Marlin experts, router) is unchanged. Expect capture results inside the established envelopes, not bit equality, and generation acceptance under the comparator's near-tie rule.
+
+**Expected gain (reasoning, unmeasured).** Shared cuBLAS 0.90 ms reads 9.83 MB BF16/layer at M=5 for 5 useful rows; int8 halves the bytes and Unit UU's GEMV beat tiled kernels at M <= 4 on this card, so 0.90 → ~0.5-0.65 is the plausible band (the N=1 gate GEMM inside that 0.90 stays). Reduce 0.36 is pure latency at 5 CTAs (281 KB/layer of traffic), so 10x CTAs should land it near 0.10-0.18. Silu 0.16 loses one of two launches and widens the other 5x: ~0.08-0.10. Router top10 keeps its sequential reductions: ~0.22-0.28 of 0.31. Sum: MoE+router ~3.63 → **~2.7-3.0**, with <= 2.6 needing the optimistic end of the shared-GEMV band. Measure before believing any of this.
+
+### GPU commands (approved window, VM131)
+
+Rebuild the layer0 set (kernels changed; Marlin set unchanged) and run the Marlin device test:
+
+```sh
+docker run --rm --network none --env NVCC=/usr/local/cuda/bin/nvcc --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/build_kernels.py --set layer0 --out build/kernels/layer0
+docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/test_marlin_moe.py --kernels build/kernels/marlin_moe --device 0
+```
+
+Tune (writes qkvz + shared entries; the down-shape plain-build numbers exclude the silu launch, so prefer the recorded `gemv_silu_n32_k128_w4` measurement unless a plain build beats it by more than a launch):
+
+```sh
+cd runtime
+cargo run --release --bin layer0-run -- --package ../.local/packages/layers0-23.ref.qep \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --shared-int8 --tune ../.local/timing/w8a16-tuning-ww.json
+```
+
+Perf, both ranks, t1/t5 — baseline (UU table, no flag: measures the bit-identical tiling/router alone), then `--shared-int8` with the UU table (fallback GEMV builds), then with the WW table:
+
+```sh
+COMMON="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json"
+for t in 1 5; do
+  for cfg in "base:" "int8:--shared-int8" "int8tuned:--shared-int8 --w8a16-tuning ../.local/timing/w8a16-tuning-ww.json"; do
+    tag=${cfg%%:*}; extra=${cfg#*:}
+    cargo run --release --bin layer0-run -- --package ../.local/packages/layers0-23.ref.qep $COMMON $extra \
+      --layers 0-23 --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/ww-$tag-perf-rank0-t$t.json || exit
+    cargo run --release --bin layer0-run -- --package ../.local/packages/layers24-47.ref.qep $COMMON $extra \
+      --layers 24-47 --final-head --device 1 --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/ww-$tag-perf-rank1-t$t.json || exit
+  done
+done
+```
+
+Read `benchmark.families.moe` + `.router` and the per-kernel `moe_reduce_shared_gate`, `silu_and_mul`, `router_top10`, `cublas_bf16_gemm`, `w8a16_gemm/gemv*` entries per config; keep the zero-input caveat and cross-check one capture step. (The `int8tuned` row passes `--w8a16-tuning` twice; the runner keeps the last value, so the WW table wins there.)
+
+Layers 0-3 capture gates: expected isolated 8/8 both configs. The no-flag config is bit-identical by construction, so its chained result must match the pre-WW record exactly (7/8, known `decode_000005`); `--shared-int8` may move values inside the envelope but must not produce a different failure:
+
+```sh
+BASE03="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe --w8a16-tuning ../.local/timing/w8a16-tuning-ww.json"
+for cfg in "base:" "int8:--shared-int8"; do
+  tag=${cfg%%:*}; extra=${cfg#*:}
+  for step in decode_00000{0..7}; do
+    SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers0-3.ref.qep $BASE03 $extra \
+      --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+      --bench 10 --kernel-timing --timing-json "../.local/timing/ww-$tag-gate-$step.json"
+  done
+done
+```
+
+Long-prompt greedy + MTP4 with `--shared-int8`, compared against an existing no-flag Marlin run (`marlin-{greedy,mtp4}-long.json` from Unit OO/RR; near-tie rules apply because the shared numerics changed). Also run the greedy once without the flag: ids must be identical to the earlier Marlin run, or the bit-identical tiling claim is false:
+
+```sh
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep $COMMON \
+  --cuda-graph --max-context 4096 --device0 0 --device1 1 \
+  --tokenizer-command ../tools/tokenize_image.sh"
+$GEN --max-tokens 256 --record-margins \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/ww-base-greedy-long.json
+$GEN --shared-int8 --max-tokens 256 --record-margins \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/ww-int8-greedy-long.json
+$GEN --shared-int8 --max-tokens 256 --record-margins --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/ww-int8-mtp4-long.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/marlin-greedy-long.json ../.local/generation/ww-base-greedy-long.json \
+  --output ../.local/generation/ww-base-vs-oo.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/ww-base-greedy-long.json ../.local/generation/ww-int8-greedy-long.json \
+  --output ../.local/generation/ww-int8-vs-base.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/ww-int8-greedy-long.json ../.local/generation/ww-int8-mtp4-long.json \
+  --output ../.local/generation/ww-int8-long-comparison.json
+```
+
+Record greedy ms/token, MTP acceptance and tok/s in timing-only runs without `--record-margins`. The flag graduates to a recommendation only if perf wins on both ranks at t1 and t5 and the generation comparisons pass; until then it stays opt-in.

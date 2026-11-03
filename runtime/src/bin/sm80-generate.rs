@@ -102,6 +102,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
                  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
                  --phase-timing               per-round wall-clock phase breakdown in steps[] and log lines (no extra syncs)\n\
+                 --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
                  Prefill and decode both use chunks of at most 5 tokens."
             );
             return Ok(None);
@@ -120,6 +121,10 @@ fn arguments() -> Result<Option<Arguments>, String> {
         }
         if argument == "--phase-timing" {
             phase_timing = true;
+            continue;
+        }
+        if argument == "--shared-int8" {
+            options.shared_int8 = true;
             continue;
         }
         let value = args

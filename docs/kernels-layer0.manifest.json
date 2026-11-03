@@ -1214,6 +1214,33 @@
           "ptx": "w8a16_gemm.gemv_n32_k128_w4.ptx",
           "sha256": "63d2634228ee3980be2881a4606e5e03cd2ded501815b300d3bbb91c817ad8b4",
           "shared_memory_bytes": 128
+        },
+        {
+          "constexprs": {
+            "BLOCK_K": 128,
+            "BLOCK_N": 32
+          },
+          "cubin": "w8a16_gemm.gemv_silu_n32_k128_w4.cubin",
+          "entry_symbol": "w8a16_gemv_silu_kernel",
+          "grid": "(cdiv(N, 32), 1, 1)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "gemv_silu_n32_k128_w4",
+          "num_stages": 3,
+          "num_warps": 4,
+          "ptx": "w8a16_gemm.gemv_silu_n32_k128_w4.ptx",
+          "sha256": "63d2634228ee3980be2881a4606e5e03cd2ded501815b300d3bbb91c817ad8b4",
+          "shared_memory_bytes": 128
         }
       ]
     },
@@ -1611,6 +1638,7 @@
       ],
       "constexprs": {
         "BLOCK_E": 512,
+        "BLOCK_RANK": 16,
         "E": 512,
         "TOPK": 10
       },
@@ -1648,12 +1676,12 @@
         }
       ],
       "constexprs": {
-        "BLOCK_N": 1024,
+        "BLOCK_N": 128,
         "N": 640
       },
       "cubin": "silu_and_mul.cubin",
       "entry_symbol": "silu_and_mul_kernel",
-      "grid": "(M, 1, 1)",
+      "grid": "(M, cdiv(640, 128), 1)",
       "hidden_arguments": [
         {
           "bytes": 0,
@@ -2580,13 +2608,13 @@
         }
       ],
       "constexprs": {
-        "BLOCK_H": 4096,
+        "BLOCK_H": 256,
         "H": 2560,
         "TOPK": 10
       },
       "cubin": "moe_reduce_shared_gate.cubin",
       "entry_symbol": "moe_reduce_shared_gate_kernel",
-      "grid": "(M, 1, 1)",
+      "grid": "(M, cdiv(2560, 256), 1)",
       "hidden_arguments": [
         {
           "bytes": 0,

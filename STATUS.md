@@ -19,6 +19,14 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Exact hc elementwise fusion (Unit VV2, merged 2026-11-03)
+
+`--hc-kernels fused-exact` keeps the legacy hc combine + RMS kernels and the cuBLASLt projections, and replaces the low-rank SiLU plus two strided copies with one down epilogue and widens the gated mix. On SM80 it is bit-identical to the legacy path (device test 8/8, layers0-3 capture 7/8 as before, long-prompt greedy ids identical) and saves ~0.2 ms of hc per rank: greedy 16.0 -> 15.4 ms/token, paired MTP4 round 27.6 -> 26.4-26.7 ms. (Unit VV's `fused-elementwise`, which also reordered the RMS sum, saved a little more but lost capture step decode_000004 by one element and stays opt-in only.)
+
+## MoE tail tiling and register router (Unit WW, merged 2026-11-03)
+
+`silu_and_mul` and `moe_reduce_shared_gate` now tile over the hidden dimension (5 -> 25 and 5 -> 50 programs at 5 tokens) and `router_top10` keeps its top-10 in registers. On SM80: MoE at 5 tokens 3.02 -> 2.82 ms (rank 0) and 3.08 -> 2.92 ms (rank 1); long-prompt greedy ids identical to the previous main; layers0-3 capture 7/8 (decode_000005, as before); paired MTP4 round ~27.8 -> ~26.9 ms. The device test found the tiled reduce one BF16 step off the old kernel in 1 of 10,240 elements at 4 tokens, so it is not strictly bit-identical. The opt-in `--shared-int8` (int8 shared expert on the W8A16 GEMV) is slower on this card (MoE 4.49 ms at 5 tokens, round 30.4 ms).
+
 ## Native vs vLLM, matched single-stream benchmark (2026-11-03)
 
 Same five `tools/bench_suite.py` SHORT_PROMPTS, greedy, chat template with thinking off, 256-token cap, MTP4, one request at a time, both on VM131's two CMP 170HX.

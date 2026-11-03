@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 26 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, and four opt-in HC elementwise stages), plus 18 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 26 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, and four opt-in HC elementwise stages), plus 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -25,9 +25,9 @@
 | Selected experts: gate/up projection and SiLU-and-mul | `nvfp4_gate_up` | `(M*200,1)` |
 | Selected experts: down projection and router weighting | `nvfp4_down` | `(M*800,1)` |
 | Shared expert: fused gate/up projection | `bf16_gemm` (`N=1280,K=2560`) | `(cdiv(M,16),40)` |
-| Shared expert: SiLU-and-mul | `silu_and_mul` | `(M,1)` |
+| Shared expert: SiLU-and-mul | `silu_and_mul` | `(M,5)` |
 | Shared expert: down and scalar-gate projections | `bf16_gemm` (`N=2560,K=640`; `N=1,K=2560`) | `(cdiv(M,16),80)`; `(cdiv(M,16),1)` |
-| `_moe`: routed sum plus sigmoid-gated shared output | `moe_reduce_shared_gate` | `(M,1)` |
+| `_moe`: routed sum plus sigmoid-gated shared output | `moe_reduce_shared_gate` | `(M,10)` |
 
 PLE layer only (layer 1), between the entry `hc_combine` and the attention mix (`kernels/layer0/ple.py`):
 
@@ -67,7 +67,7 @@ Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argume
 
 ## W8A16 tile variants
 
-The `w8a16_gemm` entry keeps its default build (`BLOCK_N=64`, `BLOCK_K=128`, 4 warps) at top level and lists the other 17 points of `BLOCK_N` {16, 32, 64} x `BLOCK_K` {128, 256, 512} x `num_warps` {2, 4} under `variants`, followed by the M<=5 `gemv_n32_k128_w4` build. The tile space is the autotune space of `patches/vllm/w8a16/low_latency_gemm.py:239-248` without `num_stages`: Triton 3.7.1 does not pipeline this loop, and stages 2, 3 and 4 produce byte-identical cubins, so every variant uses 3. Tiled `BLOCK_M` stays 16 with grid `(cdiv(M,16), cdiv(N,BLOCK_N))`. Each tile variant is named `n<BLOCK_N>_k<BLOCK_K>_w<warps>`; every variant has its own `w8a16_gemm.<name>.cubin`/`.ptx`, SHA-256, entry symbol, shared-memory size and the same `hidden_arguments`, and passes the same PTX parameter-count check at build time. Shared memory peaks at exactly 48 KiB (`n64_k512_*`); the executor rejects any build above 48 KiB because it does not set the opt-in launch attribute. At load the executor hash-checks and resolves every variant, not only the one a table selects. The tuner measures M=1, 2, 4, 5, 8, ... explicitly, skips GEMV above M=5, and rejects a table that assigns GEMV to a larger bucket.
+The `w8a16_gemm` entry keeps its default build (`BLOCK_N=64`, `BLOCK_K=128`, 4 warps) at top level and lists the other 17 points of `BLOCK_N` {16, 32, 64} x `BLOCK_K` {128, 256, 512} x `num_warps` {2, 4} under `variants`, followed by the M<=5 `gemv_n32_k128_w4` build and the shared-expert `gemv_silu_n32_k128_w4` build (Unit WW, `docs/kernels-moe.md`). The tile space is the autotune space of `patches/vllm/w8a16/low_latency_gemm.py:239-248` without `num_stages`: Triton 3.7.1 does not pipeline this loop, and stages 2, 3 and 4 produce byte-identical cubins, so every variant uses 3. Tiled `BLOCK_M` stays 16 with grid `(cdiv(M,16), cdiv(N,BLOCK_N))`. Each tile variant is named `n<BLOCK_N>_k<BLOCK_K>_w<warps>`; every variant has its own `w8a16_gemm.<name>.cubin`/`.ptx`, SHA-256, entry symbol, shared-memory size and the same `hidden_arguments`, and passes the same PTX parameter-count check at build time. Shared memory peaks at exactly 48 KiB (`n64_k512_*`); the executor rejects any build above 48 KiB because it does not set the opt-in launch attribute. At load the executor hash-checks and resolves every variant, not only the one a table selects. The tuner measures M=1, 2, 4, 5, 8, ... explicitly, skips GEMV above M=5, and rejects a table that assigns GEMV to a larger bucket.
 
 Cubin hashes depend on the build path (PTX line info embeds source and site-packages paths). The committed `docs/kernels-layer0.manifest.json` is a local Triton 3.7.1 metadata and test fixture. Rebuild in the image before a window; the executor checks hashes against whatever manifest sits beside the cubins.
 

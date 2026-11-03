@@ -109,7 +109,12 @@ class KernelManifestTest(unittest.TestCase):
 
     def test_dense_gemv_builds_have_wide_grids_and_vector_loads(self):
         kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
-        w8 = kernels["w8a16_gemm"]["variants"][-1]
+        w8 = next(v for v in kernels["w8a16_gemm"]["variants"] if v["name"] == "gemv_n32_k128_w4")
+        w8_silu = next(
+            v for v in kernels["w8a16_gemm"]["variants"] if v["name"] == "gemv_silu_n32_k128_w4"
+        )
+        self.assertEqual(w8_silu["entry_symbol"], "w8a16_gemv_silu_kernel")
+        self.assertEqual(w8_silu["grid"], "(cdiv(N, 32), 1, 1)")
         bf16 = kernels["bf16_gemm"]["variants"][0]
         for kernel, build, symbol in (
             (kernels["w8a16_gemm"], w8, "w8a16_gemv_kernel"),
@@ -130,7 +135,7 @@ class KernelManifestTest(unittest.TestCase):
         self.assertEqual(reduce["grid"], "(cdiv(M * N, 256), 1, 1)")
         self.assertEqual(reduce["constexprs"]["SPLIT_K"], 5)
         self.assertEqual(reduce["variants"][0]["constexprs"]["SPLIT_K"], 8)
-        for build in (w8, bf16, split, narrow):
+        for build in (w8, w8_silu, bf16, split, narrow):
             with self.subTest(build=build["cubin"]):
                 ptx = (self.out / build["ptx"]).read_text()
                 self.assertIn("ld.global.nc.v4.u32", ptx)

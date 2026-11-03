@@ -174,12 +174,12 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
         KernelSpec(
             "router_top10", moe.router_top10_kernel,
             {"logits_ptr": "*bf16", "ids_ptr": "*i32", "weights_ptr": "*fp32"},
-            {"E": 512, "TOPK": 10, "BLOCK_E": 512}, 4, 2, "(M, 1, 1)",
+            {"E": 512, "TOPK": 10, "BLOCK_E": 512, "BLOCK_RANK": 16}, 4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
             "silu_and_mul", moe.silu_and_mul_kernel,
             {"x_ptr": "*bf16", "out_ptr": "*bf16"},
-            {"N": 640, "BLOCK_N": 1024}, 4, 2, "(M, 1, 1)",
+            {"N": 640, "BLOCK_N": 128}, 4, 2, "(M, cdiv(640, 128), 1)",
         ),
         KernelSpec(
             "moe_align_block_size", moe.moe_align_block_size_kernel,
@@ -201,7 +201,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
         KernelSpec(
             "moe_reduce_shared_gate", moe.moe_reduce_shared_gate_kernel,
             {"partial_ptr": "*bf16", "shared_ptr": "*bf16", "shared_gate_ptr": "*bf16", "out_ptr": "*bf16"},
-            {"H": 2560, "TOPK": 10, "BLOCK_H": 4096}, 4, 2, "(M, 1, 1)",
+            {"H": 2560, "TOPK": 10, "BLOCK_H": 256}, 4, 2, "(M, cdiv(2560, 256), 1)",
         ),
         KernelSpec(
             "ple_gate", ple.ple_gate_kernel,
@@ -255,6 +255,12 @@ def w8a16_variants(default: KernelSpec) -> list[tuple[str, KernelSpec]]:
     variants.append((
         "gemv_n32_k128_w4",
         replace(default, function=dense.w8a16_gemv_kernel,
+                constants={"BLOCK_N": 32, "BLOCK_K": 128},
+                grid="(cdiv(N, 32), 1, 1)"),
+    ))
+    variants.append((
+        "gemv_silu_n32_k128_w4",
+        replace(default, function=dense.w8a16_gemv_silu_kernel,
                 constants={"BLOCK_N": 32, "BLOCK_K": 128},
                 grid="(cdiv(N, 32), 1, 1)"),
     ))
