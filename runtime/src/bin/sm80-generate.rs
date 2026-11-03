@@ -94,6 +94,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
                  --moe-backend triton|marlin --marlin-kernels DIR  routed experts (default triton)\n\
+                 --hc-kernels legacy|wide     hyper-connection kernels (default legacy; wide = GEMV at <=5 tokens, docs/hc-wide.md)\n\
                  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
                  --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
                  --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
@@ -184,6 +185,13 @@ fn arguments() -> Result<Option<Arguments>, String> {
                 }
             }
             "--marlin-kernels" => options.marlin_kernels = Some(PathBuf::from(value)),
+            "--hc-kernels" => {
+                options.hc_wide = match value.as_str() {
+                    "legacy" => false,
+                    "wide" => true,
+                    _ => return Err("--hc-kernels must be legacy or wide".to_owned()),
+                }
+            }
             "--checkpoint-dir" | "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
             "--max-context" => {

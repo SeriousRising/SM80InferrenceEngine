@@ -226,7 +226,7 @@ def hc_wide_down_reduce_kernel(
     tl.store(
         injection_out_ptr + token * HC + offs_n - R,
         projected,
-        mask=(offs_n >= R) & (offs_n < R + HC),
+        mask=(offs_n >= R) & (offs_n < R + HC) & (offs_n < down_n),
     )
 
 
@@ -275,13 +275,13 @@ def hc_wide_up_mix_kernel(
             mask=mask_m[:, None],
         )
         scale = _hc_wide_scale(stats_ptr, offs_m, stream, eps, H, HC, NSPLIT_H)
-        x = tl.load(
+        xc = tl.load(
             combined_ptr + ((offs_m[:, None] * HC + stream) * H + offs_h[None, :]),
             mask=mask_m[:, None],
             other=0.0,
         ).to(tl.float32)
         weight = tl.load(norm_weight_ptr + stream * H + offs_h).to(tl.float32)
-        normed = (x * scale[:, None] * (1.0 + weight[None, :])).to(tl.bfloat16).to(tl.float32)
+        normed = (xc * scale[:, None] * (1.0 + weight[None, :])).to(tl.bfloat16).to(tl.float32)
         mixed += tl.sigmoid(gates.to(tl.float32)) * normed
     tl.store(
         out_ptr + offs_m[:, None] * H + offs_h[None, :],

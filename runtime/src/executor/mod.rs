@@ -34,7 +34,9 @@ use crate::execution_package::{
 use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
-use abi::{HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
+use abi::{
+    HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, WIDE_HC_KERNEL_NAMES, expected_arguments,
+};
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 use qsa::{
@@ -83,6 +85,11 @@ pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
 /// K slices of the `splitk*` MoE builds; the FP32 partials scratch is sized for it and
 /// kernel builds are checked against it at load (`MOE_SPLITS` in `KERNEL_CONSTANTS`).
 pub(crate) const MOE_SPLITS: usize = 5;
+/// Wide HC kernel geometry (docs/hc-wide.md); builds are checked against
+/// these at load through `KERNEL_CONSTANTS`.
+const HC_WIDE_NSPLIT_H: usize = 4;
+const HC_WIDE_SPLITS: usize = HC_STREAMS * HC_WIDE_NSPLIT_H;
+const HC_WIDE_DOWN_STRIDE: usize = 336;
 /// Captured step buckets kept per executor. Past 2,048 QSA positions the bucket key
 /// changes every few steps, so without a cap a long decode would accumulate graphs
 /// that never replay; at the cap new buckets simply stay eager.
@@ -172,6 +179,10 @@ pub struct ExecutorOptions {
     /// Worst elements kept per (mode, layer, output) in the dump; 0 means
     /// [`dump::DEFAULT_TOP`].
     pub dump_worst_top: usize,
+    /// Wide GEMV hyper-connection kernels (`hc_wide_*`, docs/hc-wide.md) at
+    /// flattened token counts up to [`MAX_TOKENS`]; larger steps and the
+    /// default (`false`) run the legacy HC sequence unchanged.
+    pub hc_wide: bool,
 }
 
 /// One head row's top-2 margin: the largest and second-largest logits
@@ -1243,6 +1254,7 @@ pub struct Layer0Executor<'ctx> {
     graph_nodes: HashMap<GraphKey, usize>,
     eager_only: HashSet<GraphKey>,
     cuda_graph: bool,
+    hc_wide: bool,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
@@ -1579,7 +1591,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some())
+            step_scratch: Scratch::device_bytes(
+                layers.len(),
+                head,
+                options.dump_worst.is_some(),
+                options.hc_wide,
+            )
                 + marlin_scratch,
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
@@ -1822,10 +1839,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             &[]
         };
         let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
+        let wide_kernels: &[&str] = if options.hc_wide {
+            &WIDE_HC_KERNEL_NAMES
+        } else {
+            &[]
+        };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
             .chain(head_kernels)
+            .chain(wide_kernels)
             .any(|name| !kernels.contains_key(*name))
         {
             return Err(ExecutorError::Manifest(
@@ -1907,6 +1930,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 graph_nodes: HashMap::new(),
                 eager_only: HashSet::new(),
                 cuda_graph: options.cuda_graph,
+                hc_wide: options.hc_wide,
                 qkvz_bf16: options
                     .qkvz_bf16
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
@@ -1918,7 +1942,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 functions,
                 kernels,
-                scratch: Scratch::new(ctx, layers.len(), head, options.dump_worst.is_some())?,
+                scratch: Scratch::new(
+                    ctx,
+                    layers.len(),
+                    head,
+                    options.dump_worst.is_some(),
+                    options.hc_wide,
+                )?,
                 layers,
                 states,
                 ple,
@@ -3395,55 +3425,106 @@ impl<'ctx> Layer0Executor<'ctx> {
             {
                 inputs.apply(&self.stream, &self.scratch, position)?;
             }
-            self.launch(
-                "hc_combine",
-                tokens,
-                batch,
-                1,
-                &[
-                    streams,
-                    block,
-                    injection,
-                    has_pending,
-                    self.scratch.streams_a.as_arg(),
-                ],
-            )?;
+            // Wide HC fuses this combine into the mix's stage 1, except on
+            // the PLE layer, where PLE needs the materialized streams first.
+            let wide = self.hc_wide_active(tokens);
+            let ple_here = self
+                .ple
+                .as_ref()
+                .is_some_and(|ple| ple.position == position);
+            if !wide || ple_here {
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        streams.clone(),
+                        block.clone(),
+                        injection.clone(),
+                        has_pending.clone(),
+                        self.scratch.streams_a.as_arg(),
+                    ],
+                )?;
+            }
             if let Some(ple) = self.ple.as_ref().filter(|ple| ple.position == position) {
                 self.launch_ple(ple, layer, tokens, batch)?;
             }
-            self.launch_mix(
-                layer,
-                "attn",
-                tokens,
-                &self.scratch.streams_a,
-                &self.scratch.attn_input,
-            )?;
+            if wide {
+                self.set_timing_section(perf::TimingSection::Hc);
+                let prefix = format!("layers.{layer}.attn_hyper_connection.");
+                let source = if ple_here {
+                    self.scratch.streams_a.as_arg()
+                } else {
+                    streams
+                };
+                self.launch_mix_wide(
+                    &(prefix.clone() + "hc_norm.weight"),
+                    &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
+                    &(prefix + "input_mix_weight_up.weight"),
+                    tokens,
+                    source,
+                    block,
+                    injection,
+                    has_pending,
+                    &self.scratch.streams_a,
+                    !ple_here,
+                    336,
+                    &self.scratch.attn_input,
+                )?;
+            } else {
+                self.launch_mix(
+                    layer,
+                    "attn",
+                    tokens,
+                    &self.scratch.streams_a,
+                    &self.scratch.attn_input,
+                )?;
+            }
             if self.states[position].qsa().is_some() {
                 self.launch_qsa(position, layer, tokens, batch)?;
             } else {
                 self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
             }
             self.set_timing_section(perf::TimingSection::Hc);
-            self.launch(
-                "hc_combine",
-                tokens,
-                batch,
-                1,
-                &[
+            if wide {
+                let prefix = format!("layers.{layer}.mlp_hyper_connection.");
+                self.launch_mix_wide(
+                    &(prefix.clone() + "hc_norm.weight"),
+                    &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
+                    &(prefix + "input_mix_weight_up.weight"),
+                    tokens,
                     self.scratch.streams_a.as_arg(),
                     self.scratch.gdn_output.as_arg(),
                     self.scratch.pending_injection.as_arg(),
                     self.scratch.ones.as_arg(),
-                    self.scratch.streams_b.as_arg(),
-                ],
-            )?;
-            self.launch_mix(
-                layer,
-                "mlp",
-                tokens,
-                &self.scratch.streams_b,
-                &self.scratch.mlp_input,
-            )?;
+                    &self.scratch.streams_b,
+                    true,
+                    336,
+                    &self.scratch.mlp_input,
+                )?;
+            } else {
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.streams_a.as_arg(),
+                        self.scratch.gdn_output.as_arg(),
+                        self.scratch.pending_injection.as_arg(),
+                        self.scratch.ones.as_arg(),
+                        self.scratch.streams_b.as_arg(),
+                    ],
+                )?;
+                self.launch_mix(
+                    layer,
+                    "mlp",
+                    tokens,
+                    &self.scratch.streams_b,
+                    &self.scratch.mlp_input,
+                )?;
+            }
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
             // Generation steps never read the per-layer step outputs
             // (payload/head come straight from scratch), so the five
@@ -3484,6 +3565,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             layer: self.layers.last().copied(),
             layer_kind: "head",
         });
+        if self.hc_wide_active(tokens) {
+            self.launch_mix_wide(
+                "hyper_connection_mixer.hc_norm.weight",
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                tokens,
+                self.scratch.streams_b.as_arg(),
+                self.scratch.pending_block.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                self.scratch.ones.as_arg(),
+                &self.scratch.streams_a,
+                true,
+                320,
+                &self.scratch.head_sample,
+            )?;
+            return self.launch_lm_head(tokens);
+        }
         self.launch(
             "hc_combine",
             tokens,
@@ -3544,6 +3642,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_sample.as_arg(),
             ],
         )?;
+        self.launch_lm_head(tokens)
+    }
+
+    fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
         self.gemm(
             &self.scratch.head_sample,
             "lm_head.weight",
@@ -3620,6 +3722,108 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.conv_indices.as_arg(),
                 self.scratch.token_request.as_arg(),
                 self.scratch.query_starts.as_arg(),
+            ],
+        )
+    }
+
+    /// The wide HC path (docs/hc-wide.md) applies at flattened token
+    /// counts the GEMV kernels cover in one program row block.
+    fn hc_wide_active(&self, tokens: u32) -> bool {
+        self.hc_wide && tokens as usize <= MAX_TOKENS
+    }
+
+    /// One HC mix (and its combine, unless `combine` is false because the
+    /// caller already materialized `combined`) in four wide launches:
+    /// combine + RMS statistics, split-K down GEMV, deterministic reduce
+    /// with the SiLU and injection split, up GEMV with the gated-mix
+    /// epilogue. Writes the same scratch buffers the legacy sequence
+    /// writes (`down_projection`, `lowrank`, `pending_injection`, `gates`),
+    /// except `normed`, which both GEMVs recompute in-register from
+    /// `combined` and the shared statistics. No launch reads and writes
+    /// the same buffer: with `combine == false` the stage-1 combined
+    /// output is never stored, so it is pointed at the unused `normed`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mix_wide(
+        &self,
+        norm_weight: &str,
+        down_weight: &str,
+        up_weight: &str,
+        tokens: u32,
+        streams: KernelArg<'ctx, '_>,
+        block: KernelArg<'ctx, '_>,
+        injection: KernelArg<'ctx, '_>,
+        has_pending: KernelArg<'ctx, '_>,
+        combined: &DeviceBuffer<'ctx, u16>,
+        combine: bool,
+        down_n: u32,
+        output: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        // The caller owns the timing section (Hc in layers, FinalHead in
+        // the head), matching the legacy launches this replaces.
+        let combined_out = if combine {
+            combined.as_arg()
+        } else {
+            self.scratch.normed.as_arg()
+        };
+        self.launch(
+            "hc_wide_stage1",
+            tokens,
+            tokens,
+            1,
+            &[
+                streams,
+                block,
+                injection,
+                has_pending,
+                combined_out,
+                self.scratch.hc_stats.as_arg(),
+                i32::from(combine).into(),
+            ],
+        )?;
+        self.launch(
+            "hc_wide_down_partial",
+            tokens,
+            tokens,
+            1,
+            &[
+                combined.as_arg(),
+                self.tensor(norm_weight)?.as_arg(),
+                self.scratch.hc_stats.as_arg(),
+                self.tensor(down_weight)?.as_arg(),
+                self.scratch.hc_down_partials.as_arg(),
+                (tokens as i32).into(),
+                (down_n as i32).into(),
+                RMS_EPS.into(),
+            ],
+        )?;
+        self.launch(
+            "hc_wide_down_reduce",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.hc_down_partials.as_arg(),
+                self.scratch.down_projection.as_arg(),
+                self.scratch.lowrank.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                (down_n as i32).into(),
+            ],
+        )?;
+        self.launch(
+            "hc_wide_up_mix",
+            tokens,
+            tokens,
+            1,
+            &[
+                combined.as_arg(),
+                self.tensor(norm_weight)?.as_arg(),
+                self.scratch.hc_stats.as_arg(),
+                self.scratch.lowrank.as_arg(),
+                self.tensor(up_weight)?.as_arg(),
+                self.scratch.gates.as_arg(),
+                output.as_arg(),
+                (tokens as i32).into(),
+                RMS_EPS.into(),
             ],
         )
     }
@@ -4960,6 +5164,10 @@ const KERNEL_CONSTANTS: &[(&str, usize)] = &[
     ("HEADS", qsa::NUM_HEADS),
     ("KV_HEADS", KV_HEADS),
     ("INDEX_HEADS", qsa::INDEX_HEADS),
+    ("NSPLIT_H", HC_WIDE_NSPLIT_H),
+    ("SPLITS", HC_WIDE_SPLITS),
+    ("DOWN_STRIDE", HC_WIDE_DOWN_STRIDE),
+    ("MAX_M", MAX_TOKENS * MAX_REQUESTS),
 ];
 
 fn check_constexprs(spec: &KernelSpec) -> Result<(), ExecutorError> {
@@ -5383,6 +5591,12 @@ struct Scratch<'ctx> {
     streams_b: DeviceBuffer<'ctx, u16>,
     normed: DeviceBuffer<'ctx, u16>,
     down_projection: DeviceBuffer<'ctx, u16>,
+    /// Wide HC only (one dummy element otherwise): per-(token, stream)
+    /// partial sums of squares `[flat, HC_STREAMS * HC_WIDE_NSPLIT_H]`.
+    hc_stats: DeviceBuffer<'ctx, f32>,
+    /// Wide HC only (one dummy element otherwise): split-K down-projection
+    /// partials `[HC_WIDE_SPLITS, flat, HC_WIDE_DOWN_STRIDE]`.
+    hc_down_partials: DeviceBuffer<'ctx, f32>,
     lowrank: DeviceBuffer<'ctx, u16>,
     gates: DeviceBuffer<'ctx, u16>,
     pending_block: DeviceBuffer<'ctx, u16>,
@@ -5447,7 +5661,7 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
-    fn device_bytes(layers: usize, final_head: bool, diagnostics: bool) -> usize {
+    fn device_bytes(layers: usize, final_head: bool, diagnostics: bool, hc_wide: bool) -> usize {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
         // Head scratch exists only with --final-head (rank 0 never allocates the logits row).
@@ -5482,8 +5696,13 @@ impl<'ctx> Scratch<'ctx> {
                 + head_bf16)
             + outputs * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS + 512)
             + diagnostics_bf16;
+        let wide_f32 = if hc_wide {
+            HC_WIDE_SPLITS + HC_WIDE_SPLITS * HC_WIDE_DOWN_STRIDE
+        } else {
+            0
+        };
         let four_byte = flat
-            * (10 + 10 + 3 + 10 * 16 + 10 + head_i32 + MOE_SPLITS * 10 * HIDDEN_SIZE)
+            * (10 + 10 + 3 + 10 * 16 + 10 + head_i32 + MOE_SPLITS * 10 * HIDDEN_SIZE + wide_f32)
             + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2)
             + 1
             + 1
@@ -5499,6 +5718,7 @@ impl<'ctx> Scratch<'ctx> {
             + injections
             + if final_head { 0 } else { 8 }
             + if diagnostics { 0 } else { 2 }
+            + if hc_wide { 0 } else { 8 }
     }
 
     /// Step-output snapshots are kept for every executed layer.
@@ -5507,6 +5727,7 @@ impl<'ctx> Scratch<'ctx> {
         layers: usize,
         final_head: bool,
         diagnostics: bool,
+        hc_wide: bool,
     ) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
@@ -5519,6 +5740,12 @@ impl<'ctx> Scratch<'ctx> {
             streams_b: ctx.allocate(flat * HC_WIDTH)?,
             normed: ctx.allocate(flat * HC_WIDTH)?,
             down_projection: ctx.allocate(flat * 336)?,
+            hc_stats: ctx.allocate(
+                (usize::from(hc_wide) * flat * HC_WIDE_SPLITS).max(1),
+            )?,
+            hc_down_partials: ctx.allocate(
+                (usize::from(hc_wide) * HC_WIDE_SPLITS * flat * HC_WIDE_DOWN_STRIDE).max(1),
+            )?,
             lowrank: ctx.allocate(flat * 320)?,
             gates: ctx.allocate(flat * HC_WIDTH)?,
             pending_block: ctx.allocate(flat * HIDDEN_SIZE)?,

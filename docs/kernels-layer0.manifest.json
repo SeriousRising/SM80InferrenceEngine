@@ -271,6 +271,255 @@
     {
       "arguments": [
         {
+          "name": "streams_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "block_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "injection_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "has_pending_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "combined_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "stats_out_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "combine",
+          "type": "i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK": 1024,
+        "H": 2560,
+        "HC": 4,
+        "NSPLIT_H": 4
+      },
+      "cubin": "hc_wide_stage1.cubin",
+      "entry_symbol": "hc_wide_stage1_kernel",
+      "grid": "(M, 16, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_wide_stage1",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_wide_stage1.ptx",
+      "sha256": "9fa00ef29159f8b80e56b55c378698d089269953391a9e7afb3cb8a0af01e078",
+      "shared_memory_bytes": 16
+    },
+    {
+      "arguments": [
+        {
+          "name": "combined_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "norm_weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "stats_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "down_weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "partial_out_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "M",
+          "type": "i32"
+        },
+        {
+          "name": "down_n",
+          "type": "i32"
+        },
+        {
+          "name": "eps",
+          "type": "fp32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_K": 32,
+        "BLOCK_M": 8,
+        "BLOCK_N": 16,
+        "DOWN_STRIDE": 336,
+        "H": 2560,
+        "HC": 4,
+        "MAX_M": 80,
+        "NSPLIT_H": 4
+      },
+      "cubin": "hc_wide_down_partial.cubin",
+      "entry_symbol": "hc_wide_down_partial_kernel",
+      "grid": "(21, 16, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_wide_down_partial",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_wide_down_partial.ptx",
+      "sha256": "0cc9817818e76089ef18c65b57487b4fc07eab174e0067744ae97b6f8705d162",
+      "shared_memory_bytes": 2048
+    },
+    {
+      "arguments": [
+        {
+          "name": "partial_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "down_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "lowrank_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "injection_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "down_n",
+          "type": "i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_N": 64,
+        "DOWN_STRIDE": 336,
+        "HC": 4,
+        "MAX_M": 80,
+        "R": 320,
+        "SPLITS": 16
+      },
+      "cubin": "hc_wide_down_reduce.cubin",
+      "entry_symbol": "hc_wide_down_reduce_kernel",
+      "grid": "(M, 6, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_wide_down_reduce",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_wide_down_reduce.ptx",
+      "sha256": "4e961ef979ffcde596574e2251125529fa4bc991540865d7793ae19d39be1162",
+      "shared_memory_bytes": 0
+    },
+    {
+      "arguments": [
+        {
+          "name": "combined_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "norm_weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "stats_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "lowrank_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "up_weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "gates_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "M",
+          "type": "i32"
+        },
+        {
+          "name": "eps",
+          "type": "fp32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_K": 32,
+        "BLOCK_M": 8,
+        "BLOCK_N": 16,
+        "H": 2560,
+        "HC": 4,
+        "NSPLIT_H": 4,
+        "R": 320
+      },
+      "cubin": "hc_wide_up_mix.cubin",
+      "entry_symbol": "hc_wide_up_mix_kernel",
+      "grid": "(160, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_wide_up_mix",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_wide_up_mix.ptx",
+      "sha256": "cc6623373133e0b8b09562ae38fb65e28a42557a7427be0acd35b0abdeec3538",
+      "shared_memory_bytes": 2048
+    },
+    {
+      "arguments": [
+        {
           "name": "x_ptr",
           "type": "*bf16"
         },

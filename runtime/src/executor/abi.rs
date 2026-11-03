@@ -24,6 +24,14 @@ pub(crate) const PLE_KERNEL_NAMES: [&str; 2] = ["ple_gate", "ple_short_conv"];
 /// Required only when the final head (docs/rank1.md) is enabled.
 pub(crate) const HEAD_KERNEL_NAMES: [&str; 1] = ["lm_argmax"];
 
+/// Required only with `ExecutorOptions::hc_wide` (docs/hc-wide.md).
+pub(crate) const WIDE_HC_KERNEL_NAMES: [&str; 4] = [
+    "hc_wide_stage1",
+    "hc_wide_down_partial",
+    "hc_wide_down_reduce",
+    "hc_wide_up_mix",
+];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),
@@ -161,6 +169,43 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("shared_gate_ptr", "*bf16"),
         ("out_ptr", "*bf16"),
     ];
+    const HC_WIDE_STAGE1: &[(&str, &str)] = &[
+        ("streams_ptr", "*bf16"),
+        ("block_ptr", "*bf16"),
+        ("injection_ptr", "*bf16"),
+        ("has_pending_ptr", "*i32"),
+        ("combined_out_ptr", "*bf16"),
+        ("stats_out_ptr", "*fp32"),
+        ("combine", "i32"),
+    ];
+    const HC_WIDE_DOWN_PARTIAL: &[(&str, &str)] = &[
+        ("combined_ptr", "*bf16"),
+        ("norm_weight_ptr", "*bf16"),
+        ("stats_ptr", "*fp32"),
+        ("down_weight_ptr", "*bf16"),
+        ("partial_out_ptr", "*fp32"),
+        ("M", "i32"),
+        ("down_n", "i32"),
+        ("eps", "fp32"),
+    ];
+    const HC_WIDE_DOWN_REDUCE: &[(&str, &str)] = &[
+        ("partial_ptr", "*fp32"),
+        ("down_out_ptr", "*bf16"),
+        ("lowrank_out_ptr", "*bf16"),
+        ("injection_out_ptr", "*bf16"),
+        ("down_n", "i32"),
+    ];
+    const HC_WIDE_UP_MIX: &[(&str, &str)] = &[
+        ("combined_ptr", "*bf16"),
+        ("norm_weight_ptr", "*bf16"),
+        ("stats_ptr", "*fp32"),
+        ("lowrank_ptr", "*bf16"),
+        ("up_weight_ptr", "*bf16"),
+        ("gates_out_ptr", "*bf16"),
+        ("out_ptr", "*bf16"),
+        ("M", "i32"),
+        ("eps", "fp32"),
+    ];
     const PLE_GATE: &[(&str, &str)] = &[
         ("key_ptr", "*bf16"),
         ("value_ptr", "*bf16"),
@@ -194,6 +239,10 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "bf16_gemm" => Some(BF16_GEMM),
         "hc_lowrank_silu" => Some(LOWRANK),
         "hc_gated_mix" => Some(GATED_MIX),
+        "hc_wide_stage1" => Some(HC_WIDE_STAGE1),
+        "hc_wide_down_partial" => Some(HC_WIDE_DOWN_PARTIAL),
+        "hc_wide_down_reduce" => Some(HC_WIDE_DOWN_REDUCE),
+        "hc_wide_up_mix" => Some(HC_WIDE_UP_MIX),
         "w8a16_gemm" => Some(W8A16),
         "causal_conv1d_update" => Some(CONV),
         "gdn_conv_history" => Some(HISTORY),
