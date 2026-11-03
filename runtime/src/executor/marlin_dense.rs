@@ -186,14 +186,20 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<MarlinDenseLaunch<'_, 'ctx>, ExecutorError> {
-        select_config(&self.gemms, self.sms, self.max_shared, prob_m, prob_n, prob_k).map(
-            |spec| MarlinDenseLaunch {
-                spec,
-                function: &self.functions[&spec.name],
-                grid: self.sms as u32,
-                shared_memory: self.max_shared as u32,
-            },
+        select_config(
+            &self.gemms,
+            self.sms,
+            self.max_shared,
+            prob_m,
+            prob_n,
+            prob_k,
         )
+        .map(|spec| MarlinDenseLaunch {
+            spec,
+            function: &self.functions[&spec.name],
+            grid: self.sms as u32,
+            shared_memory: self.max_shared as u32,
+        })
     }
 
     pub fn c_tmp_buffer(&self) -> &DeviceBuffer<'ctx, f32> {
@@ -311,14 +317,14 @@ fn c_tmp_elements(sms: i32) -> usize {
     sms as usize * 16 * 256
 }
 
-fn select_config<'a>(
-    gemms: &'a [KernelSpec],
+fn select_config(
+    gemms: &[KernelSpec],
     sms: i32,
     max_shared: i32,
     prob_m: u32,
     prob_n: u32,
     prob_k: u32,
-) -> Result<&'a KernelSpec, ExecutorError> {
+) -> Result<&KernelSpec, ExecutorError> {
     if !(1..=MAX_M).contains(&prob_m) {
         return Err(ExecutorError::Manifest(format!(
             "Marlin dense covers M=1..={MAX_M}, got M={prob_m}"
@@ -334,13 +340,12 @@ fn select_config<'a>(
     let mut selected = gemms.iter().find(|spec| valid(spec));
     if let Some(spec) = selected {
         let work = prob_n / spec.constexprs["THREAD_N"] * prob_m.div_ceil(16) * 4;
-        if work <= sms as u32 {
-            if let Some(narrow) = gemms
+        if work <= sms as u32
+            && let Some(narrow) = gemms
                 .iter()
                 .find(|spec| valid(spec) && spec.constexprs["THREAD_N"] == 64)
-            {
-                selected = Some(narrow);
-            }
+        {
+            selected = Some(narrow);
         }
     }
     selected.ok_or_else(|| {
@@ -486,7 +491,10 @@ mod tests {
     #[test]
     fn workspace_and_repack_bytes_are_the_upstream_bounds() {
         // sms=74 (the mock device): locks 74*4 i32 fully counted.
-        assert_eq!(MarlinDenseBackend::device_bytes(74), 74 * 16 + 74 * 16 * 256 * 4);
+        assert_eq!(
+            MarlinDenseBackend::device_bytes(74),
+            74 * 16 + 74 * 16 * 256 * 4
+        );
         assert_eq!(c_tmp_elements(74), 303_104);
         // qkvz: [16384, 2560] needs no padding.
         assert_eq!(repacked_bytes(16_384, 2_560), 16_384 * 2_562);
@@ -530,7 +538,13 @@ mod tests {
                 } else {
                     (128, 64, 128)
                 };
-                spec(name, u32::from(name.contains("_m8_")), thread_k, thread_n, threads)
+                spec(
+                    name,
+                    u32::from(name.contains("_m8_")),
+                    thread_k,
+                    thread_n,
+                    threads,
+                )
             })
             .collect()
     }

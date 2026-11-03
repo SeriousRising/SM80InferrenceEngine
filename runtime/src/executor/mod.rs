@@ -1993,8 +1993,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let marlin_dense_repack = if marlin_dense_sms.is_some() {
             let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
-            let mut bytes =
-                gdn_layers * marlin_dense::repacked_bytes(QKVZ_WIDTH, HIDDEN_SIZE);
+            let mut bytes = gdn_layers * marlin_dense::repacked_bytes(QKVZ_WIDTH, HIDDEN_SIZE);
             if options.mtp_head && options.draft_head == DraftHead::W8a16 {
                 let rows = match &options.draft_vocab {
                     Some(vocab) => vocab.padded_rows(),
@@ -2407,8 +2406,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if is_qsa(layer) {
                     continue;
                 }
-                let weight_name =
-                    format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_q");
+                let weight_name = format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_q");
                 if !tensors.contains_key(&weight_name) {
                     continue;
                 }
@@ -2707,17 +2705,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         // and the 65536-row pruned head both are): the repacked copy
         // then has exactly `rows` rows, so the argmax's logit stride
         // and id map stay valid. Padded shapes keep the Triton GEMV.
-        if let Some(dense) = &self.marlin_dense {
-            if rows == marlin_dense::padded_n(rows) {
-                dense.repack_tensor(
-                    &self.stream,
-                    &mut self.tensors,
-                    "lm_head.sm80_w8a16_q",
-                    "lm_head.sm80_w8a16_scale",
-                    rows,
-                    HIDDEN_SIZE,
-                )?;
-            }
+        if let Some(dense) = &self.marlin_dense
+            && rows == marlin_dense::padded_n(rows)
+        {
+            dense.repack_tensor(
+                &self.stream,
+                &mut self.tensors,
+                "lm_head.sm80_w8a16_q",
+                "lm_head.sm80_w8a16_scale",
+                rows,
+                HIDDEN_SIZE,
+            )?;
         }
         Ok(())
     }

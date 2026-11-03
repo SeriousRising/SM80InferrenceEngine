@@ -1710,6 +1710,11 @@ pub(crate) mod mock {
                     value if value.starts_with("marlin_nvfp4_m8_") => {
                         (22, &[13, 14, 15, 16, 17, 19, 20, 21])
                     }
+                    value if value.starts_with("marlin_dense_u8_") => {
+                        (18, &[9, 10, 11, 12, 14, 15, 16, 17])
+                    }
+                    "marlin_dense_pack_u8" => (5, &[2, 3, 4]),
+                    "marlin_dense_repack_u8" | "marlin_dense_permute_scales" => (4, &[2, 3]),
                     "marlin_repack_nvfp4" => (6, &[2, 3, 4, 5]),
                     "marlin_zero_i32" => (2, &[1]),
                     "marlin_nvfp4_scale_reduce" => (3, &[2]),

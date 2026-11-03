@@ -15,8 +15,8 @@ use sm80_runtime::executor::perf::{
 };
 use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MOE_TUNE_M, MoeBackend, W8a16Backend,
-    MoeTuningRouting, StepTiming, W8A16_TUNE_M, compare::verdict, open_host_tensors,
+    ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MOE_TUNE_M, MoeBackend,
+    MoeTuningRouting, StepTiming, W8A16_TUNE_M, W8a16Backend, compare::verdict, open_host_tensors,
 };
 
 enum Mode {

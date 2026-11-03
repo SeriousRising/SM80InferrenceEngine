@@ -277,6 +277,55 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
                     self.assertNotIn("#include <torch", source.read_text())
 
+    def test_marlin_dense_set_has_raw_cuda_abi_and_hashed_cubins(self):
+        from tools.marlin_dense import (
+            GEMM_CONFIGS,
+            PREPROCESS_CONFIGS,
+            build_marlin_dense,
+            kernel_cache_size,
+        )
+
+        self.assertEqual(kernel_cache_size(128, 128), 82_944)
+        self.assertEqual(kernel_cache_size(64, 128), 41_984)
+        self.assertEqual(kernel_cache_size(128, 64), 49_664)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = root / "nvcc"
+            compiler.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                "source = pathlib.Path(sys.argv[-1])\n"
+                "out.write_bytes(b'mock cubin: ' + source.name.encode())\n"
+            )
+            compiler.chmod(0o755)
+            manifest = build_marlin_dense(root / "out", str(compiler))
+            self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
+            self.assertEqual(
+                len(manifest["kernels"]), len(GEMM_CONFIGS) + len(PREPROCESS_CONFIGS)
+            )
+            self.assertEqual(len(GEMM_CONFIGS), 6)
+            for kernel in manifest["kernels"]:
+                self.assertEqual(kernel["entry_symbol"], kernel["name"])
+                self.assertEqual(kernel["hidden_arguments"], [])
+                cubin = (root / "out" / kernel["cubin"]).read_bytes()
+                self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+                self.assertTrue(all("torch" not in argument["type"] for argument in kernel["arguments"]))
+            gemms = [k for k in manifest["kernels"] if k["name"].startswith("marlin_dense_u8_")]
+            self.assertEqual(len(gemms), 6)
+            for gemm in gemms:
+                self.assertEqual(len(gemm["arguments"]), 18)
+                self.assertEqual(gemm["constexprs"]["PER_CHANNEL"], 1)
+                self.assertEqual(
+                    gemm["shared_memory_bytes"],
+                    kernel_cache_size(gemm["constexprs"]["THREAD_K"], gemm["constexprs"]["THREAD_N"]),
+                )
+                self.assertEqual(gemm["num_warps"] * 32, gemm["constexprs"]["THREADS"])
+            self.assertEqual({g["constexprs"]["M_BLOCK_8"] for g in gemms}, {0, 1})
+            for source in (Path(__file__).resolve().parents[1] / "kernels" / "marlin_dense").glob("*"):
+                if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
+                    self.assertNotIn("#include <torch", source.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

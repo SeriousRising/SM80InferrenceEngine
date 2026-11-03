@@ -416,6 +416,119 @@ fn marlin_kernels() -> Directory {
     directory
 }
 
+fn marlin_dense_kernels() -> Directory {
+    let directory = Directory::new();
+    let gemm_arguments = serde_json::json!([
+        {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},
+        {"name":"C","type":"*bf16"}, {"name":"C_tmp","type":"*fp32"},
+        {"name":"b_bias","type":"*bf16"}, {"name":"a_scales","type":"*fp32"},
+        {"name":"scales","type":"*bf16"}, {"name":"global_scale","type":"*fp32"},
+        {"name":"zp","type":"*u8"}, {"name":"prob_m","type":"i32"},
+        {"name":"prob_n","type":"i32"}, {"name":"prob_k","type":"i32"},
+        {"name":"lda","type":"i32"}, {"name":"locks","type":"*i32"},
+        {"name":"has_bias","type":"i32"}, {"name":"use_atomic_add","type":"i32"},
+        {"name":"use_fp32_reduce","type":"i32"}, {"name":"max_shared_mem","type":"i32"}
+    ]);
+    let mut entries = Vec::new();
+    let dense_digest = digest_hex(sha256(b"marlin dense mock cubin").as_bytes());
+    for (name, m8, k, n, threads, shared) in [
+        (
+            "marlin_dense_u8_m8_k128_n128_t256",
+            1,
+            128,
+            128,
+            256,
+            82_944,
+        ),
+        ("marlin_dense_u8_m8_k64_n128_t128", 1, 64, 128, 128, 41_984),
+        ("marlin_dense_u8_m8_k128_n64_t128", 1, 128, 64, 128, 49_664),
+        (
+            "marlin_dense_u8_m16_k128_n128_t256",
+            0,
+            128,
+            128,
+            256,
+            82_944,
+        ),
+        ("marlin_dense_u8_m16_k64_n128_t128", 0, 64, 128, 128, 41_984),
+        ("marlin_dense_u8_m16_k128_n64_t128", 0, 128, 64, 128, 49_664),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
+            "hidden_arguments": [], "constexprs": {
+                "M_BLOCK_8": m8, "THREAD_K": k, "THREAD_N": n,
+                "THREADS": threads, "STAGES": 4, "PER_CHANNEL": 1
+            },
+            "num_warps": threads / 32, "num_stages": 4,
+            "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
+            "cubin": "marlin_dense.cubin", "sha256": dense_digest.clone()
+        }));
+    }
+    let repack_digest = digest_hex(sha256(b"dense repack mock cubin").as_bytes());
+    for (name, arguments, warps, shared) in [
+        (
+            "marlin_dense_pack_u8",
+            serde_json::json!([
+                {"name":"input","type":"*i8"}, {"name":"output","type":"*u32"},
+                {"name":"size_n","type":"i32"}, {"name":"size_k","type":"i32"},
+                {"name":"size_n_padded","type":"i32"}
+            ]),
+            8,
+            0,
+        ),
+        (
+            "marlin_dense_repack_u8",
+            serde_json::json!([
+                {"name":"input","type":"*u32"}, {"name":"output","type":"*u32"},
+                {"name":"size_k","type":"i32"}, {"name":"size_n","type":"i32"}
+            ]),
+            8,
+            8192,
+        ),
+        (
+            "marlin_dense_permute_scales",
+            serde_json::json!([
+                {"name":"input","type":"*fp32"}, {"name":"output","type":"*bf16"},
+                {"name":"size_n","type":"i32"}, {"name":"size_n_padded","type":"i32"}
+            ]),
+            8,
+            0,
+        ),
+        (
+            "marlin_zero_i32",
+            serde_json::json!([
+                {"name":"values","type":"*i32"}, {"name":"count","type":"i32"}
+            ]),
+            4,
+            0,
+        ),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name, "entry_symbol": name, "arguments": arguments,
+            "hidden_arguments": [], "constexprs": {}, "num_warps": warps,
+            "num_stages": 4, "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
+            "cubin": "repack.cubin", "sha256": repack_digest.clone()
+        }));
+    }
+    std::fs::write(
+        directory.0.join("marlin_dense.cubin"),
+        b"marlin dense mock cubin",
+    )
+    .unwrap();
+    std::fs::write(directory.0.join("repack.cubin"), b"dense repack mock cubin").unwrap();
+    std::fs::write(
+        directory.0.join("manifest.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "format": "sm80-cuda-kernels/v1",
+            "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+            "kernels": entries
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    directory
+}
+
 fn load<'ctx>(ctx: &'ctx Context, package: &[u8], directory: &Directory) -> Layer0Executor<'ctx> {
     Layer0Executor::load_impl(
         ctx,
@@ -7202,6 +7315,133 @@ fn gemm_family_parse_and_selection_rules() {
     assert!(!MoeBackend::MarlinHybrid.use_marlin_for(1));
     assert!(MoeBackend::MarlinHybrid.use_marlin_for(2));
     assert!(MoeBackend::MarlinHybrid.use_marlin_for(80));
+}
+#[test]
+fn marlin_dense_repacks_qkvz_at_load_and_serves_m_up_to_16() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let dense_directory = marlin_dense_kernels();
+    let options = ExecutorOptions {
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    assert!(executor.footprint.weights >= marlin_dense::repacked_bytes(16_384, 2_560));
+    assert!(executor.footprint.step_scratch >= marlin_dense::MarlinDenseBackend::device_bytes(74));
+    // The Triton-layout originals stay resident for M > 16 and the tuner.
+    assert!(
+        executor
+            .tensors
+            .contains_key("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")
+    );
+    assert!(
+        executor
+            .tensors
+            .contains_key("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q.marlin")
+    );
+
+    let load_launches = mock::launches();
+    let load_names: Vec<&str> = load_launches
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        load_names,
+        [
+            "marlin_zero_i32",
+            "marlin_dense_pack_u8",
+            "marlin_dense_repack_u8",
+            "marlin_dense_permute_scales",
+        ]
+    );
+    // All sms*4 lock entries are zeroed (74 SMs on the mock device).
+    assert_eq!(load_launches[0].arguments[1], 74 * 4);
+    assert_eq!(&load_launches[1].arguments[2..], &[16_384, 2_560, 16_384]);
+    let repack = &load_launches[2];
+    assert_eq!(repack.grid, [74, 1, 1]);
+    assert_eq!(repack.block, [256, 1, 1]);
+    assert_eq!(repack.shared_memory_bytes, 8192);
+    assert_eq!(&repack.arguments[2..], &[2_560, 16_384]);
+    assert_eq!(&load_launches[3].arguments[2..], &[16_384, 16_384]);
+
+    // Steps flatten requests (at most 5 tokens each), so M=16 is
+    // four 4-token requests.
+    for (per_request, expected) in [
+        (vec![1_usize], "marlin_dense_u8_m8_k128_n128_t256"),
+        (vec![5], "marlin_dense_u8_m8_k128_n128_t256"),
+        (vec![4, 4, 4, 4], "marlin_dense_u8_m16_k128_n128_t256"),
+    ] {
+        let tokens: usize = per_request.iter().sum();
+        let requests: Vec<_> = (0..per_request.len())
+            .map(|_| executor.acquire().unwrap())
+            .collect();
+        let decodes: Vec<_> = requests
+            .iter()
+            .zip(&per_request)
+            .map(|(request, count)| decode(*request, *count))
+            .collect();
+        mock::clear_launches();
+        executor.step(&decodes).unwrap();
+        for request in requests {
+            executor.commit(request, 0).unwrap();
+            executor.release(request).unwrap();
+        }
+        let launches = mock::launches();
+        assert!(
+            !launches
+                .iter()
+                .any(|launch| launch.name.starts_with("w8a16_gem")),
+            "M={tokens} must not use the Triton W8A16 kernel"
+        );
+        let gemm = launches
+            .iter()
+            .find(|launch| launch.name == expected)
+            .unwrap_or_else(|| panic!("M={tokens} must launch {expected}"));
+        assert_eq!(gemm.grid, [74, 1, 1]);
+        assert_eq!(gemm.block, [256, 1, 1]);
+        assert_eq!(gemm.shared_memory_bytes, 163_900);
+        assert_eq!(gemm.arguments.len(), 18);
+        assert_eq!(
+            gemm.arguments[3],
+            executor
+                .marlin_dense
+                .as_ref()
+                .unwrap()
+                .c_tmp_buffer()
+                .address()
+        );
+        assert_eq!(
+            &gemm.arguments[9..13],
+            &[tokens as u64, 16_384, 2_560, 2_560]
+        );
+        assert_eq!(
+            gemm.arguments[13],
+            executor
+                .marlin_dense
+                .as_ref()
+                .unwrap()
+                .locks_buffer()
+                .address()
+        );
+        assert_eq!(&gemm.arguments[14..], &[0, 0, 1, 163_900]);
+    }
+
+    // Beyond M=16 the Triton W8A16 kernel keeps serving the projection.
+    let launch = w8a16_launch_flat(&mut executor, &[5, 5, 5, 5]);
+    assert!(launch.name.starts_with("w8a16_gem"));
+}
+
+#[test]
+fn w8a16_backend_parse_and_m_gate() {
+    assert_eq!(W8a16Backend::parse("triton"), Ok(W8a16Backend::Triton));
+    assert_eq!(W8a16Backend::parse("marlin"), Ok(W8a16Backend::Marlin));
+    assert!(W8a16Backend::parse("cublas").is_err());
+    assert!(!W8a16Backend::Triton.use_marlin_for(5));
+    assert!(W8a16Backend::Marlin.use_marlin_for(1));
+    assert!(W8a16Backend::Marlin.use_marlin_for(16));
+    assert!(!W8a16Backend::Marlin.use_marlin_for(17));
 }
 
 #[test]
