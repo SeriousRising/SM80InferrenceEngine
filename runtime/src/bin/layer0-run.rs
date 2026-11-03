@@ -696,9 +696,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             let measured = executor.tune_cublas(&CUBLAS_TUNE_M, repetitions)?;
             let mut tuning = match &arguments.options.cublas_tuning {
                 Some(path) => CublasTuning::parse(&std::fs::read_to_string(path)?)?,
-                None => CublasTuning::default(),
+                None => CublasTuning::new(measured.metadata.clone()),
             };
-            tuning.merge(measured);
+            tuning.merge(measured)?;
             for entry in &tuning.entries {
                 println!(
                     "cublas m={} n={} k={} algo={} split_k={} reduction={} median_ms={:.4}",

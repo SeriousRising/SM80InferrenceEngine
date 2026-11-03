@@ -6,13 +6,13 @@ Status: CPU-side implementation and mock-driver validation are complete. No GPU 
 
 `layer0-run --tune-cublas OUT.json` discovers the loaded package's distinct BF16 projection `(N,K)` pairs and measures them at exact M values `1,2,3,4,5,8,12,16,20,32,48,64,80`. This covers decode, MTP verify, the larger prefill buckets, and the MTP four-stream glue shapes. Final-head mode adds the 320-column final mixer and full `lm_head`; `--mtp-head` adds the layer-48 and MTP glue shapes. Use `--external-lm-head` for the headless MTP package. The target rank's full BF16 head supplies the shared head entry.
 
-For each exact `(M,N,K)`, the tuner requests 32 results from `cublasLtMatmulAlgoGetHeuristic` using the real row-major BF16 layout, FP32 accumulation, transposes, and the executor's existing 32 MiB workspace. It reads each algorithm's id, tile, stages, split-K count, reduction scheme, and workspace requirement. Every candidate gets three warmups followed by `--bench` CUDA-event measurements (default 50). The table retains every candidate median and selects the fastest. Ties keep heuristic order.
+For each exact `(M,N,K)`, the tuner requests 32 results from `cublasLtMatmulAlgoGetHeuristic` using the real row-major BF16 layout, FP32 accumulation, transposes, and the executor's existing 32 MiB workspace. It reads each algorithm's id, tile, stages, split-K count, reduction scheme, and workspace requirement. Every candidate gets three warmups followed by `--bench` timed batches (default 50). Each batch starts with a 64 MiB async memset, larger than the CMP 170HX's 40 MiB L2, so small weights do not stay L2-warm as they would in back-to-back microbenchmarks. The memset is outside the measured interval. One CUDA-event pair surrounds 16 back-to-back matmuls, followed by one synchronization; the elapsed time is divided by 16, and the table retains the median per candidate. This keeps host launch overhead small relative to the GPU work being selected for CUDA-graph replay. Ties keep heuristic order.
 
 Only `CUBLASLT_REDUCTION_SCHEME_NONE` (0) and `CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE` (2) are accepted. These avoid atomic/in-place and output-type reductions. Split-K therefore reduces through FP32 workspace in a separate deterministic step. The tuner does not enumerate arbitrary algorithm ids or split-K overrides in this version; it measures the deterministic candidates returned by the 32-result heuristic query.
 
-The JSON format is `sm80-cublaslt-tuning/v1`. Each selected entry keys the full `(M,N,K)`, transposes, input/output dtypes, compute type, and scale type, and stores the 64-byte opaque `cublasLtMatmulAlgo_t` as 128 hexadecimal characters plus its descriptive attributes and median. Load calls `cublasLtMatmulAlgoCheck` and re-reads the attributes. A blob that is invalid for the current library/device/layout, has different metadata, needs more than 32 MiB, or uses a nondeterministic reduction is rejected. Tables are device/library specific and must not be reused across a cuBLASLt or GPU change without revalidation.
+The JSON format is `sm80-cublaslt-tuning/v1`. The table records `cublasLtGetVersion()`, compute capability, and device name; load and merge reject any mismatch with a clear re-tuning error. Each selected entry keys the full `(M,N,K)`, transposes, input/output dtypes, compute type, and scale type, and stores the 64-byte opaque `cublasLtMatmulAlgo_t` as 128 hexadecimal characters plus its descriptive attributes and median. Load calls `cublasLtMatmulAlgoCheck` and re-reads the attributes. AlgoCheck's workspace size is authoritative and may differ from the recorded heuristic size when it is at most 32 MiB. A blob that is invalid for the current library/device/layout, has different non-workspace metadata, needs more than 32 MiB, or uses a nondeterministic reduction fails loudly. Every tuning winner round-trips through this same `plan_tuned`/AlgoCheck path before the output file is written; a rejected winner aborts the run rather than writing a table that cannot load.
 
-`layer0-run` and `sm80-generate` accept `--cublas-tuning FILE`. Exact shape matches use the stored algorithm. Any missing M or `(N,K)` keeps the original one-result heuristic fallback. Omitting the flag preserves the old path. Plans are created and validated at executor load, before graph capture. The existing stable workspace allocation is reused, so eager and captured execution use the same algorithm and workspace pointer. Passing an existing table to a later `--tune-cublas` run merges new entries and preserves the old measurements, allowing one table for both ranks and MTP.
+`layer0-run` and `sm80-generate` accept `--cublas-tuning FILE`. Exact shape matches use the stored algorithm. Any missing M or `(N,K)` keeps the original one-result heuristic fallback. Omitting the flag preserves the old path. Plans are created and validated at executor load, before graph capture. The existing stable workspace allocation is reused, so eager and captured execution use the same algorithm and workspace pointer. Passing an existing table to a later `--tune-cublas` run merges new entries and preserves the old measurements, allowing one table for both ranks and MTP only when all environment metadata matches.
 
 ## Numerics and expected gain
 
@@ -48,7 +48,24 @@ SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
   --cublas-tuning "$TABLE" --tune-cublas "$TABLE" --bench 50 || exit
 ```
 
-Inspect the selected split-K and reduction fields. Every entry must have reduction 0, or reduction 2 with split-K greater than 1. Keep the JSON and all four perf-step A/B artifacts with the run record.
+Inspect the selected split-K and reduction fields. Every entry must have reduction 0, or reduction 2 with split-K greater than 1. Also require the raw measurements for every selected shape to include at least one `split_k=1` candidate; otherwise the timing comparison is incomplete and the tuning run fails this check. Keep the JSON and all four perf-step A/B artifacts with the run record.
+
+```sh
+python3 - "$TABLE" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    table = json.load(source)
+shapes = {(entry["m"], entry["n"], entry["k"]) for entry in table["entries"]}
+missing = [shape for shape in shapes if not any(
+    (m["m"], m["n"], m["k"]) == shape and m["split_k"] == 1
+    for m in table["measurements"]
+)]
+assert not missing, f"shapes without a measured split_k=1 candidate: {missing}"
+assert all(e["reduction_scheme"] == 0 or
+           (e["reduction_scheme"] == 2 and e["split_k"] > 1)
+           for e in table["entries"])
+PY
+```
 
 ## 2. Paired perf-step A/B, t1 and t5 on both ranks
 
@@ -73,7 +90,7 @@ done
 
 ## 3. Layers0-3 capture and graph-parity gates
 
-Run baseline and tuned capture steps with BF16 qkvz. Tuned isolated must pass 8/8 and chained must remain 7/8 with only `decode_000005` failing for the established reason. Then repeat tuned with graph/eager comparison. Eager and replayed outputs must be bit-identical within each tuned step; this checks capture, not equivalence to the baseline algorithm.
+Run baseline and tuned capture steps with BF16 qkvz. Tuned isolated must pass 8/8 and chained must remain 7/8 with only `decode_000005` failing for the established reason. Then repeat tuned with graph/eager comparison. Eager and replayed outputs must be bit-identical within each tuned step; this checks capture, not equivalence to the baseline algorithm. Finally run the full layers0-3 replay envelope with the table. Throughput alone is not an acceptance gate.
 
 ```sh
 for mode in baseline tuned; do
@@ -95,6 +112,12 @@ for step in decode_00000{0..7}; do
     --cuda-graph --compare-eager --bench 2 \
     --timing-json "../.local/timing/yy-tuned-graph-$step.json" || exit
 done
+
+SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
+  --package ../.local/packages/layers0-3.ref.qep $COMMON --cublas-tuning "$TABLE" \
+  --layers 0-3 --capture ../.local/captures/layers0-3-20261101 \
+  --replay ../.local/replay/layers0-3.envelope.json \
+  --timing-json ../.local/timing/yy-tuned-replay0-3.json || exit
 ```
 
 ## 4. Long-prompt greedy and MTP4 near-tie gates

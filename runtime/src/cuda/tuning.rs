@@ -143,13 +143,78 @@ pub struct CublasMeasurement {
     pub median_seconds: f64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CublasTuningMetadata {
+    pub cublaslt_version: u64,
+    pub compute_capability_major: u32,
+    pub compute_capability_minor: u32,
+    pub device_name: String,
+}
+
+impl CublasTuningMetadata {
+    fn parse(root: &Value) -> Result<Self> {
+        let unsigned = |key: &str, positive: bool| -> Result<u64> {
+            root.get(key)
+                .and_then(Value::as_u64)
+                .filter(|value| !positive || *value > 0)
+                .ok_or_else(|| {
+                    tuning_error(&format!(
+                        "{key} must be a {}u64",
+                        if positive { "positive " } else { "" }
+                    ))
+                })
+        };
+        Ok(Self {
+            cublaslt_version: unsigned("cublaslt_version", true)?,
+            compute_capability_major: u32::try_from(unsigned("compute_capability_major", true)?)
+                .map_err(|_| tuning_error("compute_capability_major must be a positive u32"))?,
+            compute_capability_minor: u32::try_from(unsigned("compute_capability_minor", false)?)
+                .map_err(|_| {
+                tuning_error("compute_capability_minor must be a u32")
+            })?,
+            device_name: root
+                .get("device_name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| tuning_error("device_name must be a nonempty string"))?
+                .to_owned(),
+        })
+    }
+
+    fn validate(&self, current: &Self) -> Result<()> {
+        if self == current {
+            return Ok(());
+        }
+        Err(tuning_error(&format!(
+            "environment mismatch: table used cuBLASLt {}, SM {}.{}, {:?}; current environment is cuBLASLt {}, SM {}.{}, {:?}; re-tune for this library and GPU",
+            self.cublaslt_version,
+            self.compute_capability_major,
+            self.compute_capability_minor,
+            self.device_name,
+            current.cublaslt_version,
+            current.compute_capability_major,
+            current.compute_capability_minor,
+            current.device_name,
+        )))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct CublasTuning {
+    pub metadata: CublasTuningMetadata,
     pub entries: Vec<CublasTuningEntry>,
     pub measurements: Vec<CublasMeasurement>,
 }
 
 impl CublasTuning {
+    pub fn new(metadata: CublasTuningMetadata) -> Self {
+        Self {
+            metadata,
+            entries: Vec::new(),
+            measurements: Vec::new(),
+        }
+    }
+
     pub fn select(&self, shape: CublasShape) -> Option<&CublasAlgorithm> {
         self.entries
             .iter()
@@ -157,7 +222,12 @@ impl CublasTuning {
             .map(|entry| &entry.algorithm)
     }
 
-    pub fn merge(&mut self, other: Self) {
+    pub fn validate_metadata(&self, current: &CublasTuningMetadata) -> Result<()> {
+        self.metadata.validate(current)
+    }
+
+    pub fn merge(&mut self, other: Self) -> Result<()> {
+        self.metadata.validate(&other.metadata)?;
         for entry in other.entries {
             self.entries.retain(|current| current.shape != entry.shape);
             self.entries.push(entry);
@@ -165,6 +235,7 @@ impl CublasTuning {
         self.entries
             .sort_by_key(|entry| (entry.shape.n, entry.shape.k, entry.shape.m));
         self.measurements.extend(other.measurements);
+        Ok(())
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -173,6 +244,7 @@ impl CublasTuning {
         if root.get("format").and_then(Value::as_str) != Some(CUBLAS_TUNING_FORMAT) {
             return Err(tuning_error("unsupported cuBLASLt tuning table format"));
         }
+        let metadata = CublasTuningMetadata::parse(&root)?;
         let entries = root
             .get("entries")
             .and_then(Value::as_array)
@@ -256,6 +328,7 @@ impl CublasTuning {
             }
         }
         Ok(Self {
+            metadata,
             entries: parsed,
             measurements,
         })
@@ -306,6 +379,10 @@ impl CublasTuning {
         };
         serde_json::to_string_pretty(&json!({
             "format": CUBLAS_TUNING_FORMAT,
+            "cublaslt_version": self.metadata.cublaslt_version,
+            "compute_capability_major": self.metadata.compute_capability_major,
+            "compute_capability_minor": self.metadata.compute_capability_minor,
+            "device_name": self.metadata.device_name,
             "layout": "row-major Y[M,N] = X[M,K] * W[N,K]^T; FP32 accumulation",
             "deterministic_reductions": [REDUCTION_NONE, REDUCTION_COMPUTE_TYPE],
             "entries": self.entries.iter().map(entry).collect::<Vec<_>>(),

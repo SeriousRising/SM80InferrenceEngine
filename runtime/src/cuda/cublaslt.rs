@@ -66,6 +66,7 @@ const _: () = assert!(size_of::<HeuristicResult>() == 96);
 type Create = unsafe extern "C" fn(*mut Handle) -> Status;
 type Destroy = unsafe extern "C" fn(Handle) -> Status;
 type StatusText = unsafe extern "C" fn(Status) -> *const c_char;
+type GetVersion = unsafe extern "C" fn(*mut usize) -> Status;
 type DescCreate = unsafe extern "C" fn(*mut MatmulDesc, c_int, c_int) -> Status;
 type DescDestroy = unsafe extern "C" fn(MatmulDesc) -> Status;
 type SetAttribute = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize) -> Status;
@@ -122,6 +123,7 @@ pub(crate) struct CublasLtApi {
     destroy: Destroy,
     status_name: StatusText,
     status_string: StatusText,
+    get_version: GetVersion,
     desc_create: DescCreate,
     desc_destroy: DescDestroy,
     desc_set_attribute: SetAttribute,
@@ -204,6 +206,7 @@ impl CublasLt {
             destroy = "cublasLtDestroy",
             status_name = "cublasLtGetStatusName",
             status_string = "cublasLtGetStatusString",
+            get_version = "cublasLtGetVersion",
             desc_create = "cublasLtMatmulDescCreate",
             desc_destroy = "cublasLtMatmulDescDestroy",
             desc_set_attribute = "cublasLtMatmulDescSetAttribute",
@@ -249,6 +252,16 @@ impl CublasLt {
             .into_owned()
     }
 
+    pub(crate) fn version(&self) -> Result<u64> {
+        let mut version = 0;
+        self.check(
+            unsafe { (self.api.get_version)(&mut version) },
+            "cublasLtGetVersion",
+        )?;
+        u64::try_from(version)
+            .map_err(|_| CudaError::Tuning("cuBLASLt version overflow".to_owned()))
+    }
+
     pub(crate) fn create(&self) -> Result<Handle> {
         let mut handle = ptr::null_mut();
         // SAFETY: handle is a valid output pointer; a CUDA context is current on this thread.
@@ -290,13 +303,15 @@ impl CublasLt {
         workspace_limit: usize,
     ) -> Result<Plan> {
         let mut plan = self.descriptors(m, n, k)?;
-        let result = self.validate_tuned(handle, &plan, tuned, workspace_limit);
-        if let Err(error) = result {
-            let _ = self.destroy_plan(&plan);
-            return Err(error);
-        }
+        let workspace_bytes = match self.validate_tuned(handle, &plan, tuned, workspace_limit) {
+            Ok(workspace_bytes) => workspace_bytes,
+            Err(error) => {
+                let _ = self.destroy_plan(&plan);
+                return Err(error);
+            }
+        };
         plan.algorithm = Algorithm::from_bytes(&tuned.bytes);
-        plan.workspace_bytes = tuned.workspace_bytes;
+        plan.workspace_bytes = workspace_bytes;
         Ok(plan)
     }
 
@@ -392,30 +407,30 @@ impl CublasLt {
             "cublasLtMatmulPreferenceCreate",
         )?;
         let result = (|| {
-            for (attribute, value, bytes) in [
-                (
-                    PREF_MAX_WORKSPACE_BYTES,
-                    workspace_limit as u64,
-                    size_of::<u64>(),
-                ),
-                (
-                    PREF_REDUCTION_SCHEME_MASK,
-                    u64::from(REDUCTION_COMPUTE_TYPE),
-                    size_of::<u32>(),
-                ),
-            ] {
-                self.check(
-                    unsafe {
-                        (self.api.preference_set_attribute)(
-                            preference,
-                            attribute,
-                            (&value as *const u64).cast(),
-                            bytes,
-                        )
-                    },
-                    "cublasLtMatmulPreferenceSetAttribute",
-                )?;
-            }
+            let workspace_limit_u64 = workspace_limit as u64;
+            self.check(
+                unsafe {
+                    (self.api.preference_set_attribute)(
+                        preference,
+                        PREF_MAX_WORKSPACE_BYTES,
+                        (&workspace_limit_u64 as *const u64).cast(),
+                        size_of::<u64>(),
+                    )
+                },
+                "cublasLtMatmulPreferenceSetAttribute",
+            )?;
+            let reduction_mask = REDUCTION_COMPUTE_TYPE;
+            self.check(
+                unsafe {
+                    (self.api.preference_set_attribute)(
+                        preference,
+                        PREF_REDUCTION_SCHEME_MASK,
+                        (&reduction_mask as *const u32).cast(),
+                        size_of::<u32>(),
+                    )
+                },
+                "cublasLtMatmulPreferenceSetAttribute",
+            )?;
             let mut results = vec![HeuristicResult::default(); 32];
             let mut count = 0;
             self.check(
@@ -525,7 +540,7 @@ impl CublasLt {
         plan: &Plan,
         tuned: &CublasAlgorithm,
         workspace_limit: usize,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let algorithm = Algorithm::from_bytes(&tuned.bytes);
         let mut result = HeuristicResult {
             algorithm,
@@ -547,12 +562,6 @@ impl CublasLt {
             "cublasLtMatmulAlgoCheck",
         )?;
         self.check(result.state, "cublasLtMatmulAlgoCheck")?;
-        let actual = self.algorithm_metadata(&result, tuned.heuristic_index)?;
-        if actual != *tuned {
-            return Err(CudaError::Tuning(format!(
-                "algorithm metadata changed since it was measured (expected {tuned:?}, got {actual:?})"
-            )));
-        }
         if result.workspace_bytes > workspace_limit {
             return Err(CudaError::InvalidLength {
                 what: "cuBLASLt workspace",
@@ -560,7 +569,15 @@ impl CublasLt {
                 actual: workspace_limit,
             });
         }
-        Ok(())
+        let actual = self.algorithm_metadata(&result, tuned.heuristic_index)?;
+        let mut expected = tuned.clone();
+        expected.workspace_bytes = actual.workspace_bytes;
+        if actual != expected {
+            return Err(CudaError::Tuning(format!(
+                "algorithm metadata changed since it was measured (expected {tuned:?}, got {actual:?})"
+            )));
+        }
+        Ok(actual.workspace_bytes)
     }
 
     fn select(
@@ -783,14 +800,17 @@ pub(crate) mod mock {
 
     pub(crate) const ALGORITHM: u64 = 0xA160;
     pub(crate) const HEURISTIC_WORKSPACE: usize = 4096;
+    pub(crate) const VERSION: u64 = 130800;
 
     #[derive(Default)]
     struct State {
         calls: Vec<Call>,
         failures: HashMap<Operation, Status>,
         no_algorithm: bool,
+        algo_check_workspace: Option<usize>,
         next_handle: usize,
         layouts: Vec<usize>,
+        matmul_event_records: Vec<usize>,
     }
 
     thread_local! {
@@ -814,6 +834,10 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow().layouts.clone())
     }
 
+    pub(crate) fn matmul_event_records() -> Vec<usize> {
+        STATE.with(|state| state.borrow().matmul_event_records.clone())
+    }
+
     pub(crate) fn fail_once(operation: Operation) {
         STATE.with(|state| {
             state.borrow_mut().failures.insert(operation, 7);
@@ -822,6 +846,10 @@ pub(crate) mod mock {
 
     pub(crate) fn return_no_algorithm() {
         STATE.with(|state| state.borrow_mut().no_algorithm = true);
+    }
+
+    pub(crate) fn set_algo_check_workspace(bytes: usize) {
+        STATE.with(|state| state.borrow_mut().algo_check_workspace = Some(bytes));
     }
 
     fn record(call: Call) -> Status {
@@ -860,6 +888,12 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn status_string(_: Status) -> *const c_char {
         c"mock cuBLASLt failure".as_ptr()
+    }
+
+    unsafe extern "C" fn get_version(version: *mut usize) -> Status {
+        // SAFETY: the caller supplies a live version output pointer.
+        unsafe { *version = VERSION as usize };
+        0
     }
 
     unsafe extern "C" fn desc_create(
@@ -1004,9 +1038,15 @@ pub(crate) mod mock {
             algorithm: algorithm_value,
         });
         if status == 0 {
+            let workspace = STATE.with(|state| {
+                state
+                    .borrow()
+                    .algo_check_workspace
+                    .unwrap_or(HEURISTIC_WORKSPACE)
+            });
             // SAFETY: result is a valid output pointer and its algo field is left unchanged.
             unsafe {
-                (*result).workspace_bytes = HEURISTIC_WORKSPACE;
+                (*result).workspace_bytes = workspace;
                 (*result).state = 0;
             }
         }
@@ -1071,6 +1111,13 @@ pub(crate) mod mock {
                 (*algorithm).data[0],
             )
         };
+        let event_records = crate::cuda::ffi::mock::calls()
+            .iter()
+            .filter(|operation| **operation == crate::cuda::ffi::mock::Operation::EventRecord)
+            .count();
+        STATE.with(|state| {
+            state.borrow_mut().matmul_event_records.push(event_records);
+        });
         record(Call::Matmul {
             a: a as u64,
             b: b as u64,
@@ -1094,6 +1141,7 @@ pub(crate) mod mock {
             destroy,
             status_name,
             status_string,
+            get_version,
             desc_create,
             desc_destroy,
             desc_set_attribute,

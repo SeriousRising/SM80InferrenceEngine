@@ -506,7 +506,7 @@ mod blas {
     use super::super::cublaslt::{self, CublasLt};
     use super::super::{
         Blas, CaptureMode, Context, CublasAlgorithm, CublasMeasurement, CublasShape, CublasTuning,
-        CublasTuningEntry, CudaError, DeviceBuffer, Stream,
+        CublasTuningEntry, CublasTuningMetadata, CudaError, DeviceBuffer, Stream,
     };
     use super::{Operation, context, mock};
 
@@ -548,8 +548,18 @@ mod blas {
         }
     }
 
+    fn metadata() -> CublasTuningMetadata {
+        CublasTuningMetadata {
+            cublaslt_version: blas_mock::VERSION,
+            compute_capability_major: 8,
+            compute_capability_minor: 0,
+            device_name: "Mock SM80".to_owned(),
+        }
+    }
+
     fn tuning(shape: CublasShape) -> CublasTuning {
         CublasTuning {
+            metadata: metadata(),
             entries: vec![CublasTuningEntry {
                 shape,
                 algorithm: algorithm(1),
@@ -878,6 +888,94 @@ mod blas {
     }
 
     #[test]
+    fn tuning_rejects_environment_mismatches_on_load_and_merge() {
+        let context = context();
+        let table = tuning(CublasShape::new(5, 336, 10240));
+        for field in 0..3 {
+            let mut mismatched = table.clone();
+            match field {
+                0 => mismatched.metadata.cublaslt_version += 1,
+                1 => mismatched.metadata.compute_capability_major = 9,
+                _ => mismatched.metadata.device_name = "Other GPU".to_owned(),
+            }
+            blas_mock::reset();
+            let result = Blas::with_library_tuned(
+                &context,
+                blas_mock::library(),
+                Some(&mismatched),
+                WORKSPACE,
+            );
+            assert!(matches!(
+                result,
+                Err(CudaError::Tuning(message)) if message.contains("environment mismatch")
+            ));
+        }
+
+        let mut left = table.clone();
+        let mut right = table;
+        right.metadata.cublaslt_version += 1;
+        let error = left.merge(right).unwrap_err();
+        assert!(error.to_string().contains("environment mismatch"));
+    }
+
+    #[test]
+    fn tuning_rejects_duplicate_entries_and_inconsistent_reductions() {
+        let text = tuning(CublasShape::new(5, 336, 10240)).to_json();
+        let mut duplicate: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry = duplicate["entries"][0].clone();
+        duplicate["entries"].as_array_mut().unwrap().push(entry);
+        let error = CublasTuning::parse(&duplicate.to_string()).unwrap_err();
+        assert!(error.to_string().contains("duplicate (m, n, k) entry"));
+
+        for (split_k, reduction_scheme) in [(1, 2), (4, 0)] {
+            let mut invalid: serde_json::Value = serde_json::from_str(&text).unwrap();
+            invalid["entries"][0]["split_k"] = serde_json::json!(split_k);
+            invalid["entries"][0]["reduction_scheme"] = serde_json::json!(reduction_scheme);
+            assert!(CublasTuning::parse(&invalid.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn tuned_plan_accepts_valid_algo_check_workspace_and_rejects_over_limit() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let table = tuning(CublasShape::new(5, 336, 10240));
+        let actual_workspace = HEURISTIC_WORKSPACE * 2;
+        blas_mock::reset();
+        blas_mock::set_algo_check_workspace(actual_workspace);
+        let blas =
+            Blas::with_library_tuned(&context, blas_mock::library(), Some(&table), WORKSPACE)
+                .unwrap();
+        let buffers = buffers(&context, 5, 336, 10240);
+        let small = context.allocate::<u8>(actual_workspace - 1).unwrap();
+        let result = blas.gemm_bf16(
+            &stream, &small, &buffers.x, &buffers.w, &buffers.y, 5, 336, 10240,
+        );
+        assert!(matches!(
+            result,
+            Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected,
+                ..
+            }) if expected == actual_workspace
+        ));
+        gemm(&blas, &stream, &buffers, [5, 336, 10240]).unwrap();
+
+        blas_mock::reset();
+        blas_mock::set_algo_check_workspace(WORKSPACE + 1);
+        let result =
+            Blas::with_library_tuned(&context, blas_mock::library(), Some(&table), WORKSPACE);
+        assert!(matches!(
+            result,
+            Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected,
+                actual: WORKSPACE,
+            }) if expected == WORKSPACE + 1
+        ));
+    }
+
+    #[test]
     fn tuned_plan_is_validated_at_load_and_captured_with_stable_workspace() {
         let context = context();
         let stream = context.stream().unwrap();
@@ -925,16 +1023,19 @@ mod blas {
                 2,
             )
             .unwrap();
+        let batch = super::super::blas::TUNING_BATCH_REPETITIONS;
         assert_eq!(measurements.len(), 2);
         assert_eq!(measurements[0].algorithm, algorithm(0));
         assert_eq!(measurements[1].algorithm, algorithm(1));
-        assert!(
-            measurements
-                .iter()
-                .all(|measurement| { (measurement.median_seconds - 0.00125).abs() < f64::EPSILON })
-        );
+        assert!(measurements.iter().all(|measurement| {
+            (measurement.median_seconds - 0.00125 / batch as f64).abs() < f64::EPSILON
+        }));
         let calls = blas_mock::calls();
         assert!(calls.contains(&Call::Heuristic { requested: 32 }));
+        assert!(calls.contains(&Call::PreferenceSetAttribute {
+            attribute: 3,
+            value: 2,
+        }));
         let matmuls: Vec<_> = calls
             .iter()
             .filter_map(|call| match call {
@@ -942,10 +1043,56 @@ mod blas {
                 _ => None,
             })
             .collect();
-        assert_eq!(matmuls.len(), 10);
+        assert_eq!(matmuls.len(), 2 * (3 + 2 * batch));
         assert!(matmuls.contains(&ALGORITHM));
         assert!(matmuls.contains(&(ALGORITHM + 1)));
         assert!(!matmuls.contains(&(ALGORITHM + 2)));
+
+        let event_records = blas_mock::matmul_event_records();
+        for candidate in 0..2 {
+            let per_candidate =
+                &event_records[candidate * (3 + 2 * batch)..(candidate + 1) * (3 + 2 * batch)];
+            assert!(
+                per_candidate[..3]
+                    .iter()
+                    .all(|count| *count == candidate * 4)
+            );
+            for sample in 0..2 {
+                let begin = 3 + sample * batch;
+                let expected = candidate * 4 + sample * 2 + 1;
+                assert!(
+                    per_candidate[begin..begin + batch]
+                        .iter()
+                        .all(|count| *count == expected),
+                    "batch must contain {batch} matmuls between one event pair"
+                );
+            }
+        }
+        let driver_timing: Vec<_> = mock::calls()
+            .into_iter()
+            .filter(|operation| {
+                matches!(
+                    operation,
+                    Operation::MemorySet8
+                        | Operation::EventRecord
+                        | Operation::EventSynchronize
+                        | Operation::EventElapsedTime
+                )
+            })
+            .collect();
+        assert_eq!(driver_timing.len(), 4 * 5);
+        for batch in driver_timing.chunks_exact(5) {
+            assert_eq!(
+                batch,
+                [
+                    Operation::MemorySet8,
+                    Operation::EventRecord,
+                    Operation::EventRecord,
+                    Operation::EventSynchronize,
+                    Operation::EventElapsedTime,
+                ]
+            );
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 type Init = unsafe extern "C" fn(c_uint) -> DriverResult;
 type DeviceGetCount = unsafe extern "C" fn(*mut c_int) -> DriverResult;
 type DeviceGet = unsafe extern "C" fn(*mut DeviceHandle, c_int) -> DriverResult;
+type DeviceGetName = unsafe extern "C" fn(*mut c_char, c_int, DeviceHandle) -> DriverResult;
 type DeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, DeviceHandle) -> DriverResult;
 type ContextCreate = unsafe extern "C" fn(*mut ContextHandle, c_uint, DeviceHandle) -> DriverResult;
 type ContextDestroy = unsafe extern "C" fn(ContextHandle) -> DriverResult;
@@ -46,6 +47,7 @@ type MemoryFree = unsafe extern "C" fn(DevicePointer) -> DriverResult;
 type MemoryAllocateHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> DriverResult;
 type MemoryFreeHost = unsafe extern "C" fn(*mut c_void) -> DriverResult;
 type MemoryGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> DriverResult;
+type MemorySet8 = unsafe extern "C" fn(DevicePointer, u8, usize, StreamHandle) -> DriverResult;
 type CopyHostToDevice =
     unsafe extern "C" fn(DevicePointer, *const c_void, usize, StreamHandle) -> DriverResult;
 type CopyDeviceToHost =
@@ -166,6 +168,7 @@ pub(crate) struct DriverApi {
     init: Init,
     device_get_count: DeviceGetCount,
     device_get: DeviceGet,
+    device_get_name: DeviceGetName,
     device_get_attribute: DeviceGetAttribute,
     context_create: ContextCreate,
     context_destroy: ContextDestroy,
@@ -185,6 +188,7 @@ pub(crate) struct DriverApi {
     memory_allocate_host: MemoryAllocateHost,
     memory_free_host: MemoryFreeHost,
     memory_get_info: MemoryGetInfo,
+    memory_set_8: MemorySet8,
     copy_host_to_device: CopyHostToDevice,
     copy_device_to_host: CopyDeviceToHost,
     copy_device_to_device: CopyDeviceToDevice,
@@ -233,6 +237,7 @@ impl Driver {
             init: Init = "cuInit" / "cuInit",
             device_get_count: DeviceGetCount = "cuDeviceGetCount" / "cuDeviceGetCount",
             device_get: DeviceGet = "cuDeviceGet" / "cuDeviceGet",
+            device_get_name: DeviceGetName = "cuDeviceGetName" / "cuDeviceGetName",
             device_get_attribute: DeviceGetAttribute = "cuDeviceGetAttribute" / "cuDeviceGetAttribute",
             context_create: ContextCreate = "cuCtxCreate" / "cuCtxCreate_v2",
             context_destroy: ContextDestroy = "cuCtxDestroy" / "cuCtxDestroy_v2",
@@ -252,6 +257,7 @@ impl Driver {
             memory_allocate_host: MemoryAllocateHost = "cuMemAllocHost" / "cuMemAllocHost_v2",
             memory_free_host: MemoryFreeHost = "cuMemFreeHost" / "cuMemFreeHost",
             memory_get_info: MemoryGetInfo = "cuMemGetInfo" / "cuMemGetInfo_v2",
+            memory_set_8: MemorySet8 = "cuMemsetD8Async" / "cuMemsetD8Async",
             copy_host_to_device: CopyHostToDevice = "cuMemcpyHtoDAsync" / "cuMemcpyHtoDAsync_v2",
             copy_device_to_host: CopyDeviceToHost = "cuMemcpyDtoHAsync" / "cuMemcpyDtoHAsync_v2",
             copy_device_to_device: CopyDeviceToDevice = "cuMemcpyDtoDAsync" / "cuMemcpyDtoDAsync_v2",
@@ -328,6 +334,19 @@ impl Driver {
             "cuDeviceGet",
         )?;
         Ok(device)
+    }
+
+    pub(crate) fn device_name(&self, device: DeviceHandle) -> Result<String> {
+        let mut name = [0 as c_char; 256];
+        // SAFETY: name is a writable 256-byte buffer and device is valid.
+        self.check(
+            unsafe { (self.api.device_get_name)(name.as_mut_ptr(), name.len() as c_int, device) },
+            "cuDeviceGetName",
+        )?;
+        // SAFETY: cuDeviceGetName NUL terminates the supplied buffer on success.
+        Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned())
     }
 
     pub(crate) fn device_attribute(&self, device: DeviceHandle, attribute: c_int) -> Result<c_int> {
@@ -501,6 +520,20 @@ impl Driver {
             "cuMemGetInfo",
         )?;
         Ok((free, total))
+    }
+
+    pub(crate) fn memory_set_8(
+        &self,
+        destination: DevicePointer,
+        value: u8,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: the buffer is live for at least bytes and remains owned until stream completion.
+        self.check(
+            unsafe { (self.api.memory_set_8)(destination, value, bytes, stream) },
+            "cuMemsetD8Async",
+        )
     }
 
     pub(crate) fn copy_host_to_device(
@@ -943,6 +976,7 @@ pub(crate) mod mock {
         Init,
         DeviceGetCount,
         DeviceGet,
+        DeviceGetName,
         DeviceGetAttribute,
         ContextCreate,
         ContextDestroy,
@@ -962,6 +996,7 @@ pub(crate) mod mock {
         MemoryAllocateHost,
         MemoryFreeHost,
         MemoryGetInfo,
+        MemorySet8,
         CopyHostToDevice,
         CopyDeviceToHost,
         CopyDeviceToDevice,
@@ -1257,6 +1292,25 @@ pub(crate) mod mock {
         result
     }
 
+    unsafe extern "C" fn device_get_name(
+        name: *mut c_char,
+        bytes: c_int,
+        _: DeviceHandle,
+    ) -> DriverResult {
+        let result = record(Operation::DeviceGetName);
+        if result == 0 {
+            let expected = c"Mock SM80";
+            if bytes < expected.count_bytes() as c_int + 1 {
+                return 7;
+            }
+            // SAFETY: the wrapper supplies a buffer of at least the checked length.
+            unsafe {
+                std::ptr::copy_nonoverlapping(expected.as_ptr(), name, expected.count_bytes() + 1);
+            }
+        }
+        result
+    }
+
     unsafe extern "C" fn device_can_access_peer(
         can_access: *mut c_int,
         device: DeviceHandle,
@@ -1483,6 +1537,20 @@ pub(crate) mod mock {
             }
         }
         result
+    }
+
+    unsafe extern "C" fn memory_set_8(
+        _: DevicePointer,
+        _: u8,
+        _: usize,
+        stream: StreamHandle,
+    ) -> DriverResult {
+        let result = record(Operation::MemorySet8);
+        if result == 0 {
+            check_resource(stream as usize)
+        } else {
+            result
+        }
     }
 
     unsafe extern "C" fn copy_host_to_device(
@@ -2030,6 +2098,7 @@ pub(crate) mod mock {
             init,
             device_get_count,
             device_get,
+            device_get_name,
             device_get_attribute,
             context_create,
             context_destroy,
@@ -2049,6 +2118,7 @@ pub(crate) mod mock {
             memory_allocate_host,
             memory_free_host,
             memory_get_info,
+            memory_set_8,
             copy_host_to_device,
             copy_device_to_host,
             copy_device_to_device,

@@ -5,14 +5,18 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::cublaslt::{CublasLt, Handle, Plan};
-use super::tuning::{CublasMeasurement, CublasShape, CublasTuning};
+use super::tuning::{CublasMeasurement, CublasShape, CublasTuning, CublasTuningMetadata};
 use super::{Context, CudaError, DeviceBuffer, Resource, Result, Stream};
+
+pub(crate) const TUNING_BATCH_REPETITIONS: usize = 16;
+pub(crate) const TUNING_L2_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
 pub struct Blas<'ctx> {
     context: &'ctx Context,
     library: Rc<CublasLt>,
     handle: Handle,
+    metadata: CublasTuningMetadata,
     plans: RefCell<HashMap<[u32; 3], Plan>>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
@@ -45,14 +49,25 @@ impl<'ctx> Blas<'ctx> {
     ) -> Result<Self> {
         ctx.make_current()?;
         let handle = library.create()?;
+        let info = ctx.device_info();
+        let metadata = CublasTuningMetadata {
+            cublaslt_version: library.version()?,
+            compute_capability_major: u32::try_from(info.compute_capability_major)
+                .map_err(|_| CudaError::Tuning("negative compute capability major".to_owned()))?,
+            compute_capability_minor: u32::try_from(info.compute_capability_minor)
+                .map_err(|_| CudaError::Tuning("negative compute capability minor".to_owned()))?,
+            device_name: info.name,
+        };
         let blas = Self {
             context: ctx,
             library,
             handle,
+            metadata,
             plans: RefCell::new(HashMap::new()),
             brand: PhantomData,
         };
         if let Some(tuning) = tuning {
+            tuning.validate_metadata(&blas.metadata)?;
             for entry in &tuning.entries {
                 let shape = entry.shape;
                 let plan = blas.library.plan_tuned(
@@ -69,6 +84,27 @@ impl<'ctx> Blas<'ctx> {
             }
         }
         Ok(blas)
+    }
+
+    pub fn tuning_metadata(&self) -> &CublasTuningMetadata {
+        &self.metadata
+    }
+
+    pub fn validate_tuned(
+        &self,
+        shape: CublasShape,
+        algorithm: &super::CublasAlgorithm,
+        workspace_bytes: usize,
+    ) -> Result<()> {
+        let plan = self.library.plan_tuned(
+            self.handle,
+            shape.m,
+            shape.n,
+            shape.k,
+            algorithm,
+            workspace_bytes,
+        )?;
+        self.library.destroy_plan(&plan)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -191,6 +227,7 @@ impl<'ctx> Blas<'ctx> {
             shape.k,
             workspace.byte_len(),
         )?;
+        let l2_scratch = self.context.allocate::<u8>(TUNING_L2_SCRATCH_BYTES)?;
         let measured = (|| {
             let mut measurements = Vec::with_capacity(candidates.len());
             for candidate in candidates {
@@ -200,11 +237,18 @@ impl<'ctx> Blas<'ctx> {
                 }
                 let mut samples = Vec::with_capacity(repetitions);
                 for _ in 0..repetitions {
+                    stream.memset(&l2_scratch, 0)?;
                     let start = stream.record_event()?;
-                    self.matmul(stream, workspace, x, w, y, &plan)?;
+                    for _ in 0..TUNING_BATCH_REPETITIONS {
+                        self.matmul(stream, workspace, x, w, y, &plan)?;
+                    }
                     let end = stream.record_event()?;
                     end.synchronize()?;
-                    samples.push(f64::from(start.elapsed_time(&end)?) / 1000.0);
+                    samples.push(
+                        f64::from(start.elapsed_time(&end)?)
+                            / 1000.0
+                            / TUNING_BATCH_REPETITIONS as f64,
+                    );
                 }
                 samples.sort_by(f64::total_cmp);
                 measurements.push(CublasMeasurement {

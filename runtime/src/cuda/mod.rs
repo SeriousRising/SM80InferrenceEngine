@@ -20,7 +20,7 @@ mod tuning;
 pub use blas::Blas;
 pub use tuning::{
     CUBLAS_ALGORITHM_BYTES, CUBLAS_TUNING_FORMAT, CublasAlgorithm, CublasMeasurement, CublasShape,
-    CublasTuning, CublasTuningEntry,
+    CublasTuning, CublasTuningEntry, CublasTuningMetadata,
 };
 
 #[cfg(test)]
@@ -129,9 +129,10 @@ macro_rules! elements {
 
 elements!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceInfo {
     pub ordinal: i32,
+    pub name: String,
     pub compute_capability_major: i32,
     pub compute_capability_minor: i32,
 }
@@ -234,6 +235,7 @@ impl Context {
             return Err(CudaError::InvalidDevice { ordinal, count });
         }
         let device = driver.device_get(ordinal)?;
+        let name = driver.device_name(device)?;
         let compute_capability_major =
             driver.device_attribute(device, ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let compute_capability_minor =
@@ -247,6 +249,7 @@ impl Context {
             }),
             info: DeviceInfo {
                 ordinal,
+                name,
                 compute_capability_major,
                 compute_capability_minor,
             },
@@ -258,7 +261,7 @@ impl Context {
     }
 
     pub fn device_info(&self) -> DeviceInfo {
-        self.info
+        self.info.clone()
     }
 
     pub fn multi_processor_count(&self) -> Result<i32> {
@@ -1377,6 +1380,18 @@ impl<'ctx> Stream<'ctx> {
             Resource::Device(Rc::clone(&device.allocation)),
             Resource::Host(Rc::clone(&host.allocation)),
         ]);
+        Ok(())
+    }
+
+    pub(crate) fn memset(&self, destination: &DeviceBuffer<'ctx, u8>, value: u8) -> Result<()> {
+        self.inner.context.driver.memory_set_8(
+            destination.allocation.pointer.get(),
+            value,
+            destination.byte_len(),
+            self.inner.handle.get(),
+        )?;
+        self.inner
+            .submit([Resource::Device(Rc::clone(&destination.allocation))]);
         Ok(())
     }
 

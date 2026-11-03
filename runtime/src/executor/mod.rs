@@ -5373,7 +5373,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "cuBLASLt tuning needs repetitions and M values in 1..=80".to_owned(),
             ));
         }
-        let mut tuning = CublasTuning::default();
+        let mut tuning = CublasTuning::new(blas.tuning_metadata().clone());
         let shapes = self.cublas_gemm_shapes();
         for (weight_name, n, k) in shapes {
             let TensorBuffer::Bf16(weight) = self.tensor(&weight_name)? else {
@@ -5398,6 +5398,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .iter()
                     .min_by(|left, right| left.median_seconds.total_cmp(&right.median_seconds))
                     .expect("at least one deterministic candidate");
+                blas.validate_tuned(shape, &best.algorithm, workspace.byte_len())?;
                 tuning.entries.push(CublasTuningEntry {
                     shape,
                     algorithm: best.algorithm.clone(),

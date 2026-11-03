@@ -1928,12 +1928,18 @@ fn write_moe_tuning(directory: &Directory, entries: &[(&str, u32, &str)]) -> Exe
 }
 
 fn write_cublas_tuning(directory: &Directory, shape: CublasShape) -> PathBuf {
-    use crate::cuda::CublasAlgorithm;
-    use crate::cuda::cublaslt::mock::{ALGORITHM, HEURISTIC_WORKSPACE};
+    use crate::cuda::cublaslt::mock::{ALGORITHM, HEURISTIC_WORKSPACE, VERSION};
+    use crate::cuda::{CublasAlgorithm, CublasTuningMetadata};
 
     let mut bytes = [0; 64];
     bytes[..8].copy_from_slice(&(ALGORITHM + 1).to_ne_bytes());
     let tuning = CublasTuning {
+        metadata: CublasTuningMetadata {
+            cublaslt_version: VERSION,
+            compute_capability_major: 8,
+            compute_capability_minor: 0,
+            device_name: "Mock SM80".to_owned(),
+        },
         entries: vec![CublasTuningEntry {
             shape,
             algorithm: CublasAlgorithm {
@@ -2264,6 +2270,14 @@ fn cublas_tuner_covers_the_packages_distinct_bf16_shapes() {
             .entries
             .iter()
             .all(|entry| entry.algorithm.reduction_scheme == 0)
+    );
+    assert_eq!(
+        crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .filter(|call| { matches!(call, crate::cuda::cublaslt::mock::Call::AlgoCheck { .. }) })
+            .count(),
+        8,
+        "every winner must round-trip through plan_tuned before being written"
     );
 }
 
