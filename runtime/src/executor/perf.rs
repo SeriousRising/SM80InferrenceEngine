@@ -78,6 +78,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "fused_sigmoid_gating_delta_rule_update"
         | "gdn_conv_prepare"
         | "gdn_recurrent_prepared"
+        | "gdn_conv_prefill"
+        | "gdn_conv_final_state"
+        | "gdn_chunk_prefill"
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm"
         | "marlin_dense_u8_m8_k128_n128_t256"

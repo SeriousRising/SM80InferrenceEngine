@@ -1908,6 +1908,260 @@
     {
       "arguments": [
         {
+          "name": "x_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "w_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "bias_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "conv_state_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "conv_state_indices_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "num_accepted_tokens_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "query_start_loc_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "block_idx_last_scheduled_token",
+          "type": "*i32"
+        },
+        {
+          "name": "initial_state_idx",
+          "type": "*i32"
+        },
+        {
+          "name": "o_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "batch",
+          "type": "i32"
+        },
+        {
+          "name": "num_cache_lines",
+          "type": "i32"
+        },
+        {
+          "name": "stride_x_token",
+          "type": "i64"
+        },
+        {
+          "name": "stride_o_token",
+          "type": "i64"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_N": 128,
+        "dim": 10240,
+        "stride_conv_state_seq": 71680,
+        "stride_state_indices": 5
+      },
+      "cubin": "gdn_conv_prefill.cubin",
+      "entry_symbol": "gdn_conv_prefill_kernel",
+      "grid": "(M, cdiv(10240, 128), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "gdn_conv_prefill",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "gdn_conv_prefill.ptx",
+      "sha256": "4abf7e8cbc4e704a2613d0bd50c25a2bd2746c890964e169d867f21dcee43ba1",
+      "shared_memory_bytes": 0
+    },
+    {
+      "arguments": [
+        {
+          "name": "x_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "conv_state_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "conv_state_indices_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "num_accepted_tokens_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "query_start_loc_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "stride_x_token",
+          "type": "i64"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_N": 128,
+        "dim": 10240,
+        "stride_conv_state_seq": 71680,
+        "stride_state_indices": 5
+      },
+      "cubin": "gdn_conv_final_state.cubin",
+      "entry_symbol": "gdn_conv_final_state_kernel",
+      "grid": "(B, cdiv(10240, 128), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "gdn_conv_final_state",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "gdn_conv_final_state.ptx",
+      "sha256": "05bacbf48e2c1dadf7a584862b51e5b9a775fb257a6b5e5dd5da689c6e7a79b6",
+      "shared_memory_bytes": 0
+    },
+    {
+      "arguments": [
+        {
+          "name": "A_log",
+          "type": "*fp32"
+        },
+        {
+          "name": "a",
+          "type": "*bf16"
+        },
+        {
+          "name": "b",
+          "type": "*bf16"
+        },
+        {
+          "name": "dt_bias",
+          "type": "*bf16"
+        },
+        {
+          "name": "beta",
+          "type": "fp32"
+        },
+        {
+          "name": "threshold",
+          "type": "fp32"
+        },
+        {
+          "name": "q",
+          "type": "*bf16"
+        },
+        {
+          "name": "k",
+          "type": "*bf16"
+        },
+        {
+          "name": "v",
+          "type": "*bf16"
+        },
+        {
+          "name": "o",
+          "type": "*bf16"
+        },
+        {
+          "name": "h0",
+          "type": "*fp32"
+        },
+        {
+          "name": "ht",
+          "type": "*fp32"
+        },
+        {
+          "name": "cu_seqlens",
+          "type": "*i32"
+        },
+        {
+          "name": "ssm_state_indices",
+          "type": "*i32"
+        },
+        {
+          "name": "num_accepted_tokens",
+          "type": "*i32"
+        },
+        {
+          "name": "scale",
+          "type": "fp32"
+        },
+        {
+          "name": "N",
+          "type": "i64"
+        },
+        {
+          "name": "T",
+          "type": "i64"
+        }
+      ],
+      "constexprs": {
+        "B": 1,
+        "BK": 128,
+        "BT": 16,
+        "BV": 32,
+        "H": 16,
+        "HV": 48,
+        "INV_STEPS": 3,
+        "K": 128,
+        "V": 128,
+        "stride_final_state_token": 786432,
+        "stride_indices_seq": 5,
+        "stride_indices_tok": 1,
+        "stride_init_state_token": 786432
+      },
+      "cubin": "gdn_chunk_prefill.cubin",
+      "entry_symbol": "gdn_chunk_prefill_kernel",
+      "grid": "(1, 4, B * 48)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "gdn_chunk_prefill",
+      "num_stages": 3,
+      "num_warps": 4,
+      "ptx": "gdn_chunk_prefill.ptx",
+      "sha256": "e6d894e33d59cb9511cc71f62b4ab2c208b1531034d7204a84f7fef911ba0ace",
+      "shared_memory_bytes": 32768
+    },
+    {
+      "arguments": [
+        {
           "name": "core_ptr",
           "type": "*bf16"
         },

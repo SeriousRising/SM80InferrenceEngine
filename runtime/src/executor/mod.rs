@@ -36,8 +36,8 @@ use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
 use abi::{
-    FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES, KERNEL_NAMES,
-    PLE_KERNEL_NAMES, expected_arguments,
+    CHUNK_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES,
+    KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments,
 };
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
@@ -259,6 +259,12 @@ pub enum GdnKernels {
     #[default]
     Legacy,
     FusedExact,
+    /// Chunked WY prefill (Unit EEE): decode/MTP steps keep the
+    /// legacy sequence; single-request prefill chunks above
+    /// [`MAX_TOKENS`] use the token-parallel conv and the chunked
+    /// delta-rule recurrence (final state only, tolerance-level
+    /// numerics vs the sequential kernel).
+    ChunkPrefill,
 }
 
 impl GdnKernels {
@@ -266,7 +272,10 @@ impl GdnKernels {
         match text {
             "legacy" => Ok(Self::Legacy),
             "fused-exact" => Ok(Self::FusedExact),
-            _ => Err("--gdn-kernels must be legacy or fused-exact".to_owned()),
+            "chunk-prefill" => Ok(Self::ChunkPrefill),
+            _ => Err(
+                "--gdn-kernels must be legacy, fused-exact, or chunk-prefill".to_owned(),
+            ),
         }
     }
 }
@@ -437,8 +446,10 @@ pub struct ExecutorOptions {
     /// applies at every step shape including 80-row prefill chunks.
     /// The default preserves the legacy sequence and both projection backends.
     pub hc_kernels: HcKernels,
-    /// Exact GDN history/convolution/preprocessing fusion at flattened token counts up to
-    /// [`MAX_TOKENS`]. The default preserves all five legacy conv/recurrent launches.
+    /// GDN conv/recurrent kernel selection: exact fusion at flattened
+    /// token counts up to [`MAX_TOKENS`] (`FusedExact`), or the chunked
+    /// WY recurrence for long prefill chunks (`ChunkPrefill`, decode
+    /// unchanged). The default preserves all five legacy launches.
     pub gdn_kernels: GdnKernels,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
@@ -2362,6 +2373,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let fused_gdn_kernels: &[&str] = match options.gdn_kernels {
             GdnKernels::FusedExact => &FUSED_GDN_KERNEL_NAMES,
+            GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
         if KERNEL_NAMES
@@ -4932,34 +4944,58 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ],
                 )?;
             }
-            let conv_build = if prefill {
-                self.prefill_spec("causal_conv1d_update")?
+            let chunk_prefill =
+                prefill && self.gdn_kernels == GdnKernels::ChunkPrefill;
+            let conv_args = [
+                self.scratch.qkvz.as_arg(),
+                self.tensor(&name("conv1d.weight"))?.as_arg(),
+                self.tensor(&name("conv1d.weight"))?.as_arg(),
+                states.conv.as_arg(),
+                self.scratch.causal_conv_indices.as_arg(),
+                self.scratch.conv_accepted.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.conv_output.as_arg(),
+                (batch as i32).into(),
+                ((MAX_REQUESTS + 1) as i32).into(),
+                (QKVZ_WIDTH as i64).into(),
+                (CONV_DIM as i64).into(),
+            ];
+            if chunk_prefill {
+                // Token-parallel conv (same ABI) + final-window
+                // gather; the sequential conv's in-kernel state store
+                // would race the early tokens' state reads here.
+                self.launch("gdn_conv_prefill", tokens, batch, 1, &conv_args)?;
+                self.launch(
+                    "gdn_conv_final_state",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.qkvz.as_arg(),
+                        states.conv.as_arg(),
+                        self.scratch.causal_conv_indices.as_arg(),
+                        self.scratch.conv_accepted.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        (QKVZ_WIDTH as i64).into(),
+                    ],
+                )?;
             } else {
-                &self.kernels["causal_conv1d_update"]
-            };
-            self.launch_spec(
-                "causal_conv1d_update",
-                conv_build,
-                tokens,
-                batch,
-                1,
-                &[
-                    self.scratch.qkvz.as_arg(),
-                    self.tensor(&name("conv1d.weight"))?.as_arg(),
-                    self.tensor(&name("conv1d.weight"))?.as_arg(),
-                    states.conv.as_arg(),
-                    self.scratch.causal_conv_indices.as_arg(),
-                    self.scratch.conv_accepted.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    self.scratch.token_request.as_arg(),
-                    self.scratch.token_request.as_arg(),
-                    self.scratch.conv_output.as_arg(),
-                    (batch as i32).into(),
-                    ((MAX_REQUESTS + 1) as i32).into(),
-                    (QKVZ_WIDTH as i64).into(),
-                    (CONV_DIM as i64).into(),
-                ],
-            )?;
+                let conv_build = if prefill {
+                    self.prefill_spec("causal_conv1d_update")?
+                } else {
+                    &self.kernels["causal_conv1d_update"]
+                };
+                self.launch_spec(
+                    "causal_conv1d_update",
+                    conv_build,
+                    tokens,
+                    batch,
+                    1,
+                    &conv_args,
+                )?;
+            }
             self.launch(
                 "gdn_unpack_qkv",
                 tokens,
@@ -4972,38 +5008,43 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.v.as_arg(),
                 ],
             )?;
-            let recurrent_build = if prefill {
-                self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
+            let recurrent_args = [
+                self.tensor(&name("A_log"))?.as_arg(),
+                self.scratch.a.as_arg(),
+                self.scratch.b.as_arg(),
+                self.tensor(&name("dt_bias"))?.as_arg(),
+                1.0_f32.into(),
+                20.0_f32.into(),
+                self.scratch.q.as_arg(),
+                self.scratch.k.as_arg(),
+                self.scratch.v.as_arg(),
+                self.scratch.core.as_arg(),
+                states.recurrent.as_arg(),
+                states.recurrent.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                self.scratch.recurrent_indices.as_arg(),
+                self.scratch.recurrent_accepted.as_arg(),
+                Q_SCALE.into(),
+                (batch as i64).into(),
+                (tokens as i64).into(),
+            ];
+            if chunk_prefill {
+                self.launch("gdn_chunk_prefill", tokens, batch, 1, &recurrent_args)?;
             } else {
-                &self.kernels["fused_sigmoid_gating_delta_rule_update"]
-            };
-            self.launch_spec(
-                "fused_sigmoid_gating_delta_rule_update",
-                recurrent_build,
-                tokens,
-                batch,
-                1,
-                &[
-                    self.tensor(&name("A_log"))?.as_arg(),
-                    self.scratch.a.as_arg(),
-                    self.scratch.b.as_arg(),
-                    self.tensor(&name("dt_bias"))?.as_arg(),
-                    1.0_f32.into(),
-                    20.0_f32.into(),
-                    self.scratch.q.as_arg(),
-                    self.scratch.k.as_arg(),
-                    self.scratch.v.as_arg(),
-                    self.scratch.core.as_arg(),
-                    states.recurrent.as_arg(),
-                    states.recurrent.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    self.scratch.recurrent_indices.as_arg(),
-                    self.scratch.recurrent_accepted.as_arg(),
-                    Q_SCALE.into(),
-                    (batch as i64).into(),
-                    (tokens as i64).into(),
-                ],
-            )?;
+                let recurrent_build = if prefill {
+                    self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
+                } else {
+                    &self.kernels["fused_sigmoid_gating_delta_rule_update"]
+                };
+                self.launch_spec(
+                    "fused_sigmoid_gating_delta_rule_update",
+                    recurrent_build,
+                    tokens,
+                    batch,
+                    1,
+                    &recurrent_args,
+                )?;
+            }
         }
         self.launch(
             "gdn_gated_rms_norm",

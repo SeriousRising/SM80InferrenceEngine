@@ -77,6 +77,20 @@ def run_checks(gpu=False):
             "stride_init_state_token": state_elements, "stride_final_state_token": state_elements,
             "stride_indices_seq": 5, "stride_indices_tok": 1,
         },
+        "gdn_conv_prefill": {
+            "dim": dim, "stride_conv_state_seq": conv_state_stride,
+            "stride_state_indices": 5, "BLOCK_N": 32,
+        },
+        "gdn_conv_final_state": {
+            "dim": dim, "stride_conv_state_seq": conv_state_stride,
+            "stride_state_indices": 5, "BLOCK_N": 32,
+        },
+        "gdn_chunk_prefill": {
+            "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": v,
+            "BT": 16, "INV_STEPS": 3,
+            "stride_init_state_token": state_elements, "stride_final_state_token": state_elements,
+            "stride_indices_seq": 5, "stride_indices_tok": 1,
+        },
     }
     specs = {name: replace(base[name], constants=values) for name, values in constants.items()}
     prefill_specs = {
@@ -369,11 +383,87 @@ def run_checks(gpu=False):
         np.testing.assert_array_equal(recurrent[2:], initial_recurrent[2:])
         print(f"PASS gdn_prefill/t{length} exact final state+outputs vs 5-token chunks", flush=True)
 
+        # Token-parallel prefill conv (Unit EEE) is exact against the
+        # sequential chunks, final window included. The WY chunk
+        # recurrence is checked separately below: this case's conv
+        # outputs drive the sequential recurrence to NaN, so they are
+        # not a tolerance oracle.
+        conv = initial_conv.copy()
+        conv_output = np.full((length, dim), 0, dtype=np.uint16)
+        launch(
+            "gdn_conv_prefill", (length, chunks, 1), x_ptr=qkvz,
+            w_ptr=weight, bias_ptr=weight, conv_state_ptr=conv,
+            conv_state_indices_ptr=conv_indices, num_accepted_tokens_ptr=np.ones(1, dtype=np.int32),
+            query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
+            initial_state_idx=token_request, o_ptr=conv_output, batch=1,
+            num_cache_lines=2, stride_x_token=int(qkvz_stride), stride_o_token=int(dim),
+        )
+        launch(
+            "gdn_conv_final_state", (1, chunks, 1), x_ptr=qkvz,
+            conv_state_ptr=conv, conv_state_indices_ptr=conv_indices,
+            num_accepted_tokens_ptr=np.ones(1, dtype=np.int32),
+            query_start_loc_ptr=query_starts, stride_x_token=int(qkvz_stride),
+        )
+        np.testing.assert_array_equal(conv_output, np.concatenate(reference_outputs))
+        np.testing.assert_array_equal(conv[1, :, :3], reference_conv[1, :, :3])
+        print(f"PASS gdn_conv_prefill/t{length} exact outputs+final window vs sequential conv", flush=True)
+
+    def check_chunk_recurrent(length, seed):
+        # WY chunk recurrence vs the sequential prefill kernel on
+        # direct, well-conditioned q/k/v inputs. Core outputs are
+        # BF16; the FP32 final state must match to matmul-order
+        # tolerance and non-final slots stay untouched.
+        rng = np.random.default_rng(seed)
+        bits = lambda shape, scale=0.1: bf16_bits(rng.standard_normal(shape, dtype=np.float32) * scale)  # noqa: E731
+        q = bits((length, key_dim))
+        k_values = bits((length, key_dim))
+        v_values = bits((length, value_dim), 0.05)
+        a = bits((length, hv), 0.2)
+        b = bits((length, hv), 0.3)
+        a_log = rng.uniform(0.01, 0.5, size=hv).astype(np.float32)
+        dt_bias = bits((hv,), 0.1)
+        initial_recurrent = rng.standard_normal((6, hv, v, k), dtype=np.float32) * 0.02
+        initial_recurrent[0] = 0
+        query_starts = np.array([0, length], dtype=np.int32)
+        recurrent_indices = np.arange(1, 6, dtype=np.int32)
+
+        def run(name, prefill):
+            core = np.full((length, hv, v), 0, dtype=np.uint16)
+            recurrent = initial_recurrent.copy()
+            launch(
+                name, (1, 1, hv), prefill=prefill,
+                A_log=a_log, a=a, b=b, dt_bias=dt_bias, beta=1.0, threshold=20.0,
+                q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
+                cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
+                num_accepted_tokens=np.ones(1, dtype=np.int32), scale=0.25, N=1, T=length,
+            )
+            return core, recurrent
+
+        ref_core, ref_recurrent = run("fused_sigmoid_gating_delta_rule_update", True)
+        core, recurrent = run("gdn_chunk_prefill", False)
+
+        def as_float(bits_array):
+            return (bits_array.astype(np.uint32) << 16).view(np.float32)
+
+        assert np.isfinite(as_float(ref_core)).all(), "sequential oracle must stay finite"
+        assert np.isfinite(ref_recurrent[1]).all(), "sequential oracle state must stay finite"
+        core_err = np.abs(as_float(core) - as_float(ref_core)).max()
+        state_err = np.abs(recurrent[1] - ref_recurrent[1]).max()
+        print(
+            f"gdn_chunk/t{length} core_max_err={core_err:.3e} state_max_err={state_err:.3e}",
+            flush=True,
+        )
+        np.testing.assert_allclose(as_float(core), as_float(ref_core), rtol=0, atol=1e-3)
+        np.testing.assert_allclose(recurrent[1], ref_recurrent[1], rtol=1e-4, atol=1e-5)
+        np.testing.assert_array_equal(recurrent[2:], initial_recurrent[2:])
+        print(f"PASS gdn_chunk/t{length} recurrent within tolerance vs sequential", flush=True)
+
     for m in range(1, 6):
         check_case([m], 20261103 + m)
     check_case([2, 3], 20261113)
     for m in (6, 64, 80):
         check_long_prefill(m, 20261130 + m)
+        check_chunk_recurrent(m, 20261200 + m)
 
 
 if __name__ == "__main__":

@@ -751,6 +751,10 @@ fn gdn_kernel_selection_is_legacy_by_default_and_validates_the_flag() {
         GdnKernels::parse("fused-exact").unwrap(),
         GdnKernels::FusedExact
     );
+    assert_eq!(
+        GdnKernels::parse("chunk-prefill").unwrap(),
+        GdnKernels::ChunkPrefill
+    );
     assert!(GdnKernels::parse("fast").is_err());
 }
 
@@ -2681,10 +2685,10 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 29 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + four fused-HC stages + two fused-GDN stages), three prefill variants,
-    // 22 dense variants, and 2 x 11 MoE variants.
-    assert_eq!(resolved, 29 + 3 + 22 + 22);
+    // 32 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
+    // + four fused-HC stages + two fused-GDN stages + three chunk-GDN stages),
+    // three prefill variants, 22 dense variants, and 2 x 11 MoE variants.
+    assert_eq!(resolved, 32 + 3 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -7482,6 +7486,54 @@ fn perf_step_prefill_runs_an_80_token_generation_chunk() {
         device_inputs: false,
     };
     assert!(executor.bench_step_prefill(&[decode]).is_err());
+}
+
+#[test]
+fn chunk_prefill_selects_chunk_kernels_at_80_and_legacy_at_5() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gdn_kernels: GdnKernels::ChunkPrefill,
+        kernel_timing: true,
+        ..ExecutorOptions::default()
+    };
+    for (tokens, chunk) in [(80_usize, true), (5, false)] {
+        let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let report = perf::run_perf_with_executor(
+            executor,
+            tokens,
+            0,
+            1,
+            crate::executor::e1::PhaseTiming::default(),
+        )
+        .unwrap_or_else(|error| panic!("perf step at {tokens} tokens: {error}"));
+        let names: Vec<&str> = report.benchmark.steps[0]
+            .kernels
+            .iter()
+            .map(|kernel| kernel.name.as_str())
+            .collect();
+        assert_eq!(report.prefill, chunk);
+        for name in ["gdn_conv_prefill", "gdn_conv_final_state", "gdn_chunk_prefill"] {
+            assert_eq!(
+                names.contains(&name),
+                chunk,
+                "{name} at {tokens} tokens in {names:?}"
+            );
+        }
+        for name in [
+            "causal_conv1d_update",
+            "fused_sigmoid_gating_delta_rule_update",
+        ] {
+            assert_eq!(
+                names.contains(&name),
+                !chunk,
+                "{name} at {tokens} tokens in {names:?}"
+            );
+        }
+        // Prefill swaps 2 launches (conv, recurrent) for 3.
+        assert_eq!(names.len(), if chunk { 29 } else { 29 });
+    }
 }
 
 #[test]
