@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 26 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, and four opt-in HC elementwise stages), plus 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 28 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, four opt-in HC elementwise stages, and two opt-in GDN stages), plus 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 

@@ -35,7 +35,7 @@ class KernelSpec:
 
 
 def kernel_specs() -> tuple[KernelSpec, ...]:
-    from kernels.layer0 import dense, gdn, hc, moe, ple
+    from kernels.layer0 import dense, gdn, gdn_fast, hc, moe, ple
     from kernels.layer0 import vllm_causal_conv1d as conv
     from kernels.layer0 import vllm_fused_sigmoid_gating as recurrent
 
@@ -163,6 +163,39 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "USE_INITIAL_STATE": True, "INPLACE_FINAL_STATE": True,
                 "USE_QK_L2NORM_IN_KERNEL": True, "IS_VARLEN": True,
                 "IS_CONTINUOUS_BATCHING": True, "IS_SPEC_DECODING": True, "IS_KDA": False,
+            }, 4, 3, "(1, 4, B * 48)",
+        ),
+        KernelSpec(
+            "gdn_conv_prepare", gdn_fast.gdn_conv_prepare_kernel,
+            {
+                "x_ptr": "*bf16", "w_ptr": "*bf16", "conv_state_ptr": "*bf16",
+                "conv_state_indices_ptr": "*i32", "num_accepted_tokens_ptr": "*i32",
+                "query_start_loc_ptr": "*i32", "snapshot_ptr": "*bf16", "o_ptr": "*bf16",
+                "q_ptr": "*fp32", "k_ptr": "*fp32", "v_ptr": "*bf16",
+                "A_log": "*fp32", "a_ptr": "*bf16", "b_ptr": "*bf16", "dt_bias_ptr": "*bf16",
+                "decay_ptr": "*fp32", "beta_ptr": "*fp32", "scale": "fp32",
+                "softplus_beta": "fp32", "softplus_threshold": "fp32", "batch": "i32",
+                "num_cache_lines": "i32", "stride_x_token": "i64", "stride_o_token": "i64",
+            },
+            {
+                "dim": 10240, "seqlen": 5, "state_len": 7, "H": 16, "HV": 48,
+                "K": 128, "V": 128, "stride_conv_state_seq": 71680,
+                "stride_state_indices": 5, "SNAPSHOT_TOKENS": 5,
+                "NP2_STATELEN": 8, "BLOCK_N": 128,
+            }, 4, 2, "(B, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
+            "gdn_recurrent_prepared", gdn_fast.gdn_recurrent_prepared_kernel,
+            {
+                "decay": "*fp32", "beta": "*fp32", "q": "*fp32", "k": "*fp32",
+                "v": "*bf16", "o": "*bf16", "h0": "*fp32", "ht": "*fp32",
+                "cu_seqlens": "*i32", "ssm_state_indices": "*i32",
+                "num_accepted_tokens": "*i32", "N": "i64", "T": "i64",
+            },
+            {
+                "B": 1, "H": 16, "HV": 48, "K": 128, "V": 128, "BK": 128, "BV": 32,
+                "stride_init_state_token": 786432, "stride_final_state_token": 786432,
+                "stride_indices_seq": 5, "stride_indices_tok": 1,
             }, 4, 3, "(1, 4, B * 48)",
         ),
         KernelSpec(

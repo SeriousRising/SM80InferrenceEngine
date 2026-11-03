@@ -660,6 +660,100 @@ fn golden_fused_exact(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
     expected
 }
 
+fn golden_fused_gdn(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
+    let legacy = golden(m, batch);
+    let mut expected = legacy[..8].to_vec();
+    expected.extend([
+        ("gdn_conv_prepare_kernel".to_owned(), [batch, 80, 1]),
+        (
+            "gdn_recurrent_prepared_kernel".to_owned(),
+            [1, 4, batch * 48],
+        ),
+    ]);
+    expected.extend(legacy[12..].iter().cloned());
+    expected
+}
+
+fn step_launches_gdn(
+    batch: usize,
+    tokens: usize,
+    gdn_kernels: GdnKernels,
+) -> Vec<crate::cuda::ffi::mock::LaunchRecord> {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gdn_kernels,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests
+        .iter()
+        .map(|request| decode(*request, tokens))
+        .collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    mock::launches()
+}
+
+#[test]
+fn fused_gdn_removes_two_launches_and_preserves_prepared_buffer_flow() {
+    for tokens in [1, 5] {
+        let launches = step_launches_gdn(1, tokens, GdnKernels::FusedExact);
+        let actual: Vec<_> = launches
+            .iter()
+            .map(|launch| (launch.name.clone(), launch.grid))
+            .collect();
+        assert_eq!(actual, golden_fused_gdn(tokens as u32, 1));
+        assert_eq!(actual.len(), 27);
+        assert!(launches.iter().all(|launch| !matches!(
+            launch.name.as_str(),
+            "gdn_conv_history_kernel"
+                | "causal_conv1d_update_kernel"
+                | "gdn_unpack_qkv_kernel"
+                | "fused_sigmoid_gating_delta_rule_update_kernel"
+        )));
+        let conv = launches
+            .iter()
+            .find(|launch| launch.name == "gdn_conv_prepare_kernel")
+            .unwrap();
+        let recurrent = launches
+            .iter()
+            .find(|launch| launch.name == "gdn_recurrent_prepared_kernel")
+            .unwrap();
+        for (recurrent_arg, conv_arg) in [(0, 15), (1, 16), (2, 8), (3, 9), (4, 10)] {
+            assert_eq!(recurrent.arguments[recurrent_arg], conv.arguments[conv_arg]);
+        }
+        for output in [6, 7, 8, 9, 10, 15, 16] {
+            assert_ne!(conv.arguments[output], conv.arguments[0]);
+            assert_ne!(conv.arguments[output], conv.arguments[2]);
+        }
+        assert_eq!(recurrent.arguments[6], recurrent.arguments[7]);
+    }
+}
+
+#[test]
+fn fused_gdn_falls_back_to_legacy_above_five_flattened_tokens() {
+    let launches = step_launches_gdn(4, 5, GdnKernels::FusedExact);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden(20, 4));
+}
+
+#[test]
+fn gdn_kernel_selection_is_legacy_by_default_and_validates_the_flag() {
+    assert_eq!(GdnKernels::default(), GdnKernels::Legacy);
+    assert_eq!(GdnKernels::parse("legacy").unwrap(), GdnKernels::Legacy);
+    assert_eq!(
+        GdnKernels::parse("fused-exact").unwrap(),
+        GdnKernels::FusedExact
+    );
+    assert!(GdnKernels::parse("fast").is_err());
+}
+
 fn step_launches_hc(
     batch: usize,
     tokens: usize,

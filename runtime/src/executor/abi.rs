@@ -33,6 +33,8 @@ pub(crate) const FUSED_HC_KERNEL_NAMES: [&str; 4] = [
     "hc_gated_mix_chunks",
 ];
 
+pub(crate) const FUSED_GDN_KERNEL_NAMES: [&str; 2] = ["gdn_conv_prepare", "gdn_recurrent_prepared"];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),
@@ -156,6 +158,47 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("N", "i64"),
         ("T", "i64"),
     ];
+    const GDN_CONV_PREPARE: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("w_ptr", "*bf16"),
+        ("conv_state_ptr", "*bf16"),
+        ("conv_state_indices_ptr", "*i32"),
+        ("num_accepted_tokens_ptr", "*i32"),
+        ("query_start_loc_ptr", "*i32"),
+        ("snapshot_ptr", "*bf16"),
+        ("o_ptr", "*bf16"),
+        ("q_ptr", "*fp32"),
+        ("k_ptr", "*fp32"),
+        ("v_ptr", "*bf16"),
+        ("A_log", "*fp32"),
+        ("a_ptr", "*bf16"),
+        ("b_ptr", "*bf16"),
+        ("dt_bias_ptr", "*bf16"),
+        ("decay_ptr", "*fp32"),
+        ("beta_ptr", "*fp32"),
+        ("scale", "fp32"),
+        ("softplus_beta", "fp32"),
+        ("softplus_threshold", "fp32"),
+        ("batch", "i32"),
+        ("num_cache_lines", "i32"),
+        ("stride_x_token", "i64"),
+        ("stride_o_token", "i64"),
+    ];
+    const GDN_RECURRENT_PREPARED: &[(&str, &str)] = &[
+        ("decay", "*fp32"),
+        ("beta", "*fp32"),
+        ("q", "*fp32"),
+        ("k", "*fp32"),
+        ("v", "*bf16"),
+        ("o", "*bf16"),
+        ("h0", "*fp32"),
+        ("ht", "*fp32"),
+        ("cu_seqlens", "*i32"),
+        ("ssm_state_indices", "*i32"),
+        ("num_accepted_tokens", "*i32"),
+        ("N", "i64"),
+        ("T", "i64"),
+    ];
     const GDN_NORM: &[(&str, &str)] = &[
         ("core_ptr", "*bf16"),
         ("z_ptr", "*bf16"),
@@ -250,6 +293,8 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "gdn_conv_history" => Some(HISTORY),
         "gdn_unpack_qkv" => Some(UNPACK),
         "fused_sigmoid_gating_delta_rule_update" => Some(RECURRENT),
+        "gdn_conv_prepare" => Some(GDN_CONV_PREPARE),
+        "gdn_recurrent_prepared" => Some(GDN_RECURRENT_PREPARED),
         "gdn_gated_rms_norm" => Some(GDN_NORM),
         "router_top10" => Some(ROUTER),
         "silu_and_mul" => Some(LOWRANK),
