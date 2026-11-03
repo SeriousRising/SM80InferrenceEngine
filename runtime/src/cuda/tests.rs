@@ -1081,10 +1081,10 @@ mod blas {
             })
             .collect();
         assert_eq!(driver_timing.len(), 4 * 5);
-        for batch in driver_timing.chunks_exact(5) {
+        for batch in driver_timing.as_chunks::<5>().0 {
             assert_eq!(
                 batch,
-                [
+                &[
                     Operation::MemorySet8,
                     Operation::EventRecord,
                     Operation::EventRecord,
