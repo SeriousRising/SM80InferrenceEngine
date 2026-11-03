@@ -151,7 +151,6 @@ def gdn_chunk_prefill_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     BT: tl.constexpr,
-    INV_STEPS: tl.constexpr,
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
@@ -165,8 +164,8 @@ def gdn_chunk_prefill_kernel(
     #   (I + S) W = beta (V - e^G K h^T),  S strict-lower beta KK^T e^{G_t-G_s}
     #   O = e^G Q h^T + tril(QK^T e^{G_t-G_s}) W
     #   h <- e^{G_last} h + (W e^{G_last-G})^T K
-    # (I+S)^-1 by Neumann doubling (S nilpotent, BT=16: 3 squarings
-    # past I-S). All decay factors are exp of nonpositive
+    # (I+S)^-1 by exact forward substitution, one row per step.
+    # All decay factors are exp of nonpositive
     # differences, so nothing exceeds 1. Final state only.
     i_v, i_nh = tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV

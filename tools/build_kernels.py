@@ -236,7 +236,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             },
             {
                 "B": 1, "H": 16, "HV": 48, "K": 128, "V": 128, "BK": 128, "BV": 32,
-                "BT": 16, "INV_STEPS": 3,
+                "BT": 16,
                 "stride_init_state_token": 786432, "stride_final_state_token": 786432,
                 "stride_indices_seq": 5, "stride_indices_tok": 1,
             }, 4, 3, "(1, 4, B * 48)",

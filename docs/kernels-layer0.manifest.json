@@ -2129,7 +2129,6 @@
         "BV": 32,
         "H": 16,
         "HV": 48,
-        "INV_STEPS": 3,
         "K": 128,
         "V": 128,
         "stride_final_state_token": 786432,
@@ -2156,7 +2155,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "gdn_chunk_prefill.ptx",
-      "sha256": "8108873bfd1e61ef2f33704828d04a595acc17bc1a7638a4bee9718ef543c607",
+      "sha256": "488869345384be38f5b97c06282f1c7c1da813ae131be3c79bf4c815bda61ee8",
       "shared_memory_bytes": 32768
     },
     {

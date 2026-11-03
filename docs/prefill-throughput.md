@@ -47,8 +47,7 @@ launches, from `kernels/layer0/gdn_chunk.py`:
   `(I+S) W = beta (V - e^G K h^T)` with S strict-lower
   `beta K K^T e^{G_t-G_s}`; `O = e^G Q h^T + tril(QK^T e^{G_t-G_s}) W`;
   `h <- e^{G_last} h + (W e^{G_last-G})^T K`. The unit-lower solve is
-  a Neumann-doubling inverse (S is nilpotent; BT=16 needs the
-  M^2/M^4/M^8 factors). All pairwise decay factors are
+  exact forward substitution, one row per step. All pairwise decay factors are
   `exp(G_t - G_s) <= 1` for s<=t, so no rescaling can overflow —
   this is the FLA `chunk_gated_delta_rule` formulation vLLM uses for
   GDN prefill (`patches/vllm/capture/.../gdn/qwen_gdn_linear_attn.py`),
@@ -78,8 +77,9 @@ the generation near-tie gate below, not bit-identity.
 
 ## 3. Dense Marlin W8A16 above M=16
 
-`--w8a16-backend marlin` no longer falls back to the tiled Triton
-W8A16 kernel above M=16. `launch_marlin_dense_gemm` splits the GEMM
+On prefill steps, `--w8a16-backend marlin` no longer falls back to the
+tiled Triton W8A16 kernel above M=16; decode batches above M=16 still
+use Triton. `launch_marlin_dense_gemm` splits the GEMM
 into `marlin_dense::split_m` row blocks of at most 16 (80 -> 5 calls,
 27 -> 16+11) with offset input/output pointers — the row split
 upstream `marlin_mm` performs before its per-call tiles. Every
@@ -291,12 +291,9 @@ Also rerun one default-flag control (no `--gdn-kernels`, chunk 5)
 short generation and the layers0-3 capture steps from
 `docs/long-prefill.md` §3: decode is untouched, so capture must
 stay 7/8 with only the known `decode_000005` chained failure, and
-the default-path ids must match the pre-EEE outputs. Note the
-Marlin split also changes flattened decode batches above M=16
-(e.g. 4x5 capture/E1 shapes under `--w8a16-backend marlin`, which
-previously fell back to Triton); capture runs use BF16 qkvz
-(`SM80_QKVZ_BF16=1`) and are unaffected, but say so explicitly in
-the run log if a W8A16 capture comparison is attempted.
+the default-path ids must match the pre-EEE outputs. The
+Marlin split applies to prefill steps only, so flattened decode
+batches above M=16 keep the Triton kernel.
 
 Do not recommend `--gdn-kernels chunk-prefill` (or keep the Marlin
 split) until 6.1 shows the family win on both ranks, 6.2 improves

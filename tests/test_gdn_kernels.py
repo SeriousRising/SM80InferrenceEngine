@@ -87,7 +87,7 @@ def run_checks(gpu=False):
         },
         "gdn_chunk_prefill": {
             "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": v,
-            "BT": 16, "INV_STEPS": 3,
+            "BT": 16,
             "stride_init_state_token": state_elements, "stride_final_state_token": state_elements,
             "stride_indices_seq": 5, "stride_indices_tok": 1,
         },
@@ -461,6 +461,9 @@ def run_checks(gpu=False):
         )
         np.testing.assert_allclose(as_float(core), as_float(ref_core), rtol=0, atol=1e-3)
         np.testing.assert_allclose(recurrent[1], ref_recurrent[1], rtol=1e-4, atol=1e-5)
+        if identical_keys and not gpu:
+            # The truncated Neumann inverse reached 1.0e-5 here; the exact solve is ~3e-7.
+            assert state_err < 3e-6, f"identical-keys state error {state_err:.3e}"
         np.testing.assert_array_equal(recurrent[2:], initial_recurrent[2:])
         print(f"PASS gdn_chunk/t{length} recurrent within tolerance vs sequential", flush=True)
 
