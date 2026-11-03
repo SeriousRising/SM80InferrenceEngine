@@ -51,7 +51,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 20)
+        self.assertEqual(len(self.manifest["kernels"]), 22)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -59,6 +59,7 @@ class KernelManifestTest(unittest.TestCase):
         }
         for kernel in self.manifest["kernels"]:
             extra = {"variants"} if kernel["name"] in {
+                "bf16_gemm", "bf16_gemv_splitk", "bf16_gemv_reduce",
                 "w8a16_gemm", "nvfp4_gate_up", "nvfp4_down",
             } else set()
             self.assertEqual(set(kernel), build | {"arguments"} | extra)
@@ -89,13 +90,15 @@ class KernelManifestTest(unittest.TestCase):
 
     def test_w8a16_variants_cover_the_tile_space_once(self):
         kernel = next(k for k in self.manifest["kernels"] if k["name"] == "w8a16_gemm")
+        builds = [kernel, *kernel["variants"]]
+        tile_builds = [build for build in builds if not build["name"].startswith("gemv_")]
         tiles = {
             (build["constexprs"]["BLOCK_N"], build["constexprs"]["BLOCK_K"], build["num_warps"])
-            for build in [kernel, *kernel["variants"]]
+            for build in tile_builds
         }
-        self.assertEqual(len(tiles), len(kernel["variants"]) + 1)
+        self.assertEqual(len(tiles), len(tile_builds))
         self.assertEqual(len(tiles), 18)
-        for variant in kernel["variants"]:
+        for variant in tile_builds[1:]:
             block_n = variant["constexprs"]["BLOCK_N"]
             self.assertEqual(
                 variant["name"],
@@ -103,6 +106,35 @@ class KernelManifestTest(unittest.TestCase):
             )
             self.assertEqual(variant["grid"], f"(cdiv(M, 16), cdiv(N, {block_n}), 1)")
             self.assertEqual(variant["cubin"], f"w8a16_gemm.{variant['name']}.cubin")
+
+    def test_dense_gemv_builds_have_wide_grids_and_vector_loads(self):
+        kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
+        w8 = kernels["w8a16_gemm"]["variants"][-1]
+        bf16 = kernels["bf16_gemm"]["variants"][0]
+        for kernel, build, symbol in (
+            (kernels["w8a16_gemm"], w8, "w8a16_gemv_kernel"),
+            (kernels["bf16_gemm"], bf16, "bf16_gemv_kernel"),
+        ):
+            self.assertEqual(build["name"], "gemv_n32_k128_w4")
+            self.assertEqual(build["entry_symbol"], symbol)
+            self.assertEqual(build["grid"], "(cdiv(N, 32), 1, 1)")
+            self.assertEqual(build["cubin"], f"{kernel['name']}.gemv_n32_k128_w4.cubin")
+        split = kernels["bf16_gemv_splitk"]
+        self.assertEqual(split["grid"], "(cdiv(N, 32), 5, 1)")
+        self.assertEqual(split["constexprs"]["SPLIT_K"], 5)
+        narrow = split["variants"][0]
+        self.assertEqual(narrow["name"], "splitk8_n16_k128_w4")
+        self.assertEqual(narrow["grid"], "(cdiv(N, 16), 8, 1)")
+        self.assertEqual(narrow["constexprs"]["SPLIT_K"], 8)
+        reduce = kernels["bf16_gemv_reduce"]
+        self.assertEqual(reduce["grid"], "(cdiv(M * N, 256), 1, 1)")
+        self.assertEqual(reduce["constexprs"]["SPLIT_K"], 5)
+        self.assertEqual(reduce["variants"][0]["constexprs"]["SPLIT_K"], 8)
+        for build in (w8, bf16, split, narrow):
+            with self.subTest(build=build["cubin"]):
+                ptx = (self.out / build["ptx"]).read_text()
+                self.assertIn("ld.global.nc.v4.u32", ptx)
+                self.assertNotIn("mma.sync", ptx)
 
     def test_moe_variants_have_pair_and_grouped_builds(self):
         gate_labels = [

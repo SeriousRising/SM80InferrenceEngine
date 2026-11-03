@@ -77,9 +77,10 @@ const PLE_KV_WIDTH: usize = HC_WIDTH + HIDDEN_SIZE;
 pub const DEFAULT_MAX_CONTEXT: usize = 4096;
 const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
 /// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
-pub const W8A16_TUNE_M: [u32; 9] = [1, 2, 4, 8, 16, 32, 48, 64, 80];
+pub const W8A16_TUNE_M: [u32; 10] = [1, 2, 4, 5, 8, 16, 32, 48, 64, 80];
 /// M values `--tune-moe` measures on both real NVFP4 expert projections.
 pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
+const GEMV_MAX_M: u32 = 5;
 /// K slices of the `splitk*` MoE builds; the FP32 partials scratch is sized for it and
 /// kernel builds are checked against it at load (`MOE_SPLITS` in `KERNEL_CONSTANTS`).
 pub(crate) const MOE_SPLITS: usize = 5;
@@ -4415,6 +4416,32 @@ impl<'ctx> Layer0Executor<'ctx> {
         // choice as eager steps.
         let family = gemm_family(weight, self.timing_stamp.get().section);
         if gemm_use_triton(self.blas.is_some(), family, &self.gemm_triton_families) {
+            let gdn_gemv =
+                self.blas.is_some() && family == Some(GemmFamily::Gdn) && m <= GEMV_MAX_M;
+            if gdn_gemv && (n, k) == (QKVZ_WIDTH as u32, HIDDEN_SIZE as u32) {
+                let build = self.kernel_variant("bf16_gemm", "gemv_n32_k128_w4")?;
+                return self.launch_spec(
+                    "bf16_gemm",
+                    build,
+                    m,
+                    m,
+                    n,
+                    &[
+                        input.as_arg(),
+                        self.tensor(weight)?.as_arg(),
+                        output.as_arg(),
+                        (m as i32).into(),
+                        (n as i32).into(),
+                        (k as i32).into(),
+                    ],
+                );
+            }
+            if gdn_gemv && (n, k) == (96, HIDDEN_SIZE as u32) {
+                return self.launch_gdn_bf16_splitk(input, weight, output, m, n, k, true);
+            }
+            if gdn_gemv && (n, k) == (HIDDEN_SIZE as u32, 6144) {
+                return self.launch_gdn_bf16_splitk(input, weight, output, m, n, k, false);
+            }
             return self.launch(
                 "bf16_gemm",
                 m,
@@ -4439,6 +4466,65 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.timed(
             || "cublas_bf16_gemm".to_owned(),
             || Ok(blas.gemm_bf16(&self.stream, workspace, input, weight, output, m, n, k)?),
+        )
+    }
+
+    fn kernel_variant(&self, kernel: &str, label: &str) -> Result<&KernelSpec, ExecutorError> {
+        self.kernels[kernel]
+            .variants
+            .iter()
+            .find(|variant| variant.name == label)
+            .ok_or_else(|| ExecutorError::Manifest(format!("missing {kernel}/{label}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gdn_bf16_splitk(
+        &self,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &str,
+        output: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+        narrow: bool,
+    ) -> Result<(), ExecutorError> {
+        let partial = &self.kernels["bf16_gemv_splitk"];
+        let reduce = &self.kernels["bf16_gemv_reduce"];
+        let (partial, reduce) = if narrow {
+            (
+                self.kernel_variant("bf16_gemv_splitk", "splitk8_n16_k128_w4")?,
+                self.kernel_variant("bf16_gemv_reduce", "splitk8")?,
+            )
+        } else {
+            (partial, reduce)
+        };
+        self.launch_spec(
+            "bf16_gemv_splitk",
+            partial,
+            m,
+            1,
+            n,
+            &[
+                input.as_arg(),
+                self.tensor(weight)?.as_arg(),
+                self.scratch.moe_splitk_partials.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+            ],
+        )?;
+        self.launch_spec(
+            "bf16_gemv_reduce",
+            reduce,
+            m,
+            1,
+            n,
+            &[
+                self.scratch.moe_splitk_partials.as_arg(),
+                output.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+            ],
         )
     }
 
@@ -4512,6 +4598,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         for &m in m_values {
             let mut best: Option<(f64, &str)> = None;
             for build in std::iter::once(spec).chain(&spec.variants) {
+                if m > GEMV_MAX_M && build.name.starts_with("gemv_") {
+                    continue;
+                }
                 let launch = || {
                     self.launch_spec(
                         "w8a16_gemm",
@@ -5199,6 +5288,12 @@ fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorEr
     })?;
     let tuning = W8a16Tuning::parse(&text)?;
     for entry in &tuning.entries {
+        if entry.variant.starts_with("gemv_") && entry.m_max > GEMV_MAX_M {
+            return Err(ExecutorError::Tuning(format!(
+                "w8a16_gemm GEMV variant {} needs m_max <= {GEMV_MAX_M}",
+                entry.variant
+            )));
+        }
         if entry.variant != DEFAULT_VARIANT
             && !spec
                 .variants
@@ -5574,8 +5669,8 @@ struct Scratch<'ctx> {
     router_ids: DeviceBuffer<'ctx, i32>,
     router_weights: DeviceBuffer<'ctx, f32>,
     sorted_expert_pairs: DeviceBuffer<'ctx, i32>,
-    /// FP32 `[MOE_SPLITS, pairs, width]` partials of the split-K MoE builds, passed in
-    /// the sorted-pairs argument slot; sized for the wider down projection.
+    /// FP32 partials of split-K MoE and GDN GEMV builds. Their stream-ordered launches
+    /// share this allocation, sized for the wider MoE down projection.
     moe_splitk_partials: DeviceBuffer<'ctx, f32>,
     expert_block_ids: DeviceBuffer<'ctx, i32>,
     expert_block_count: DeviceBuffer<'ctx, i32>,

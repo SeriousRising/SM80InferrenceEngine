@@ -81,3 +81,169 @@ def w8a16_gemm_kernel(
         acc.to(tl.bfloat16),
         mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
     )
+
+
+@triton.jit
+def _weight_words(ptr):
+    return tl.inline_asm_elementwise(
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        [ptr],
+        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _w8a16_word(word, x_ptr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    b0 = ((word << 24).to(tl.int32, bitcast=True) >> 24).to(tl.float32)
+    b1 = ((word << 16).to(tl.int32, bitcast=True) >> 24).to(tl.float32)
+    b2 = ((word << 8).to(tl.int32, bitcast=True) >> 24).to(tl.float32)
+    b3 = word.to(tl.int32, bitcast=True) >> 24
+    x0 = tl.load(x_ptr).to(tl.float32)
+    x1 = tl.load(x_ptr + 1).to(tl.float32)
+    x2 = tl.load(x_ptr + 2).to(tl.float32)
+    x3 = tl.load(x_ptr + 3).to(tl.float32)
+    return b0 * x0[None, :] + b1 * x1[None, :] + b2 * x2[None, :] + b3 * x3[None, :]
+
+
+@triton.jit
+def _bf16_word(word, x_ptr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    lo = (word << 16).to(tl.float32, bitcast=True)
+    hi = (word & 0xFFFF0000).to(tl.float32, bitcast=True)
+    x0 = tl.load(x_ptr).to(tl.float32)
+    x1 = tl.load(x_ptr + 1).to(tl.float32)
+    return lo * x0[None, :] + hi * x1[None, :]
+
+
+@triton.jit
+def _gemv_tile(
+    x_ptr,
+    w_ptr,
+    M,
+    N,
+    K,
+    k_start,
+    k_end,
+    W8A16: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    offs_m = tl.arange(0, 8)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    weight_stride: tl.constexpr = 16 if W8A16 else 8
+    offs_w = tl.arange(0, BLOCK_K // weight_stride)
+    acc = tl.zeros((8, BLOCK_N), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        w0, w1, w2, w3 = _weight_words(
+            w_ptr + offs_n[:, None] * K + k0 + weight_stride * offs_w[None, :]
+        )
+        for m in tl.static_range(5):
+            if m < M:
+                row_x = x_ptr + m * K + k0 + weight_stride * offs_w
+                if W8A16:
+                    row = (
+                        _w8a16_word(w0, row_x, BLOCK_N, BLOCK_K)
+                        + _w8a16_word(w1, row_x + 4, BLOCK_N, BLOCK_K)
+                        + _w8a16_word(w2, row_x + 8, BLOCK_N, BLOCK_K)
+                        + _w8a16_word(w3, row_x + 12, BLOCK_N, BLOCK_K)
+                    )
+                else:
+                    row = (
+                        _bf16_word(w0, row_x, BLOCK_N, BLOCK_K)
+                        + _bf16_word(w1, row_x + 2, BLOCK_N, BLOCK_K)
+                        + _bf16_word(w2, row_x + 4, BLOCK_N, BLOCK_K)
+                        + _bf16_word(w3, row_x + 6, BLOCK_N, BLOCK_K)
+                    )
+                row_sum = tl.sum(row, axis=1)
+                acc += tl.where(offs_m[:, None] == m, row_sum[None, :], 0.0)
+    return acc
+
+
+@triton.jit
+def bf16_gemv_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    acc = _gemv_tile(x_ptr, w_ptr, M, N, K, 0, K, False, BLOCK_N, BLOCK_K)
+    offs_m = tl.arange(0, 8)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    tl.store(
+        out_ptr + offs_m[:, None] * N + offs_n[None, :],
+        acc.to(tl.bfloat16),
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )
+
+
+@triton.jit
+def bf16_gemv_splitk_kernel(
+    x_ptr,
+    w_ptr,
+    partial_ptr,
+    M,
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    split = tl.program_id(1)
+    k_tiles = tl.cdiv(K, BLOCK_K)
+    tiles_per_split = tl.cdiv(k_tiles, SPLIT_K)
+    k_start = split * tiles_per_split * BLOCK_K
+    k_end = tl.minimum(k_start + tiles_per_split * BLOCK_K, K)
+    acc = _gemv_tile(x_ptr, w_ptr, M, N, K, k_start, k_end, False, BLOCK_N, BLOCK_K)
+    offs_m = tl.arange(0, 8)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    tl.store(
+        partial_ptr + (split * M + offs_m[:, None]) * N + offs_n[None, :],
+        acc,
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )
+
+
+@triton.jit
+def bf16_gemv_reduce_kernel(
+    partial_ptr,
+    out_ptr,
+    M,
+    N,
+    BLOCK_OUT: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    live = offs < M * N
+    acc = tl.zeros((BLOCK_OUT,), dtype=tl.float32)
+    for split in tl.static_range(SPLIT_K):
+        acc += tl.load(partial_ptr + split * M * N + offs, mask=live, other=0.0)
+    tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=live)
+
+
+@triton.jit
+def w8a16_gemv_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    acc = _gemv_tile(x_ptr, w_ptr, M, N, K, 0, K, True, BLOCK_N, BLOCK_K)
+    offs_m = tl.arange(0, 8)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc *= tl.load(s_ptr + offs_n, mask=offs_n < N, other=0.0)[None, :]
+    tl.store(
+        out_ptr + offs_m[:, None] * N + offs_n[None, :],
+        acc.to(tl.bfloat16),
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )
