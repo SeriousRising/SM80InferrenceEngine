@@ -16,7 +16,7 @@ use crate::executor::generate::{PeerAccess, PpPayloadMode, PpPeerRequest, TwoRan
 use crate::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
-    GemmFamily, HcKernels, Layer0Executor, MAX_TOKENS, MoeBackend, W8A16_LM_HEAD_BYTES,
+    GemmFamily, HcKernels, Layer0Executor, MAX_STEP_TOKENS, MoeBackend, W8A16_LM_HEAD_BYTES,
     W8a16Backend, open_host_tensors,
 };
 
@@ -34,6 +34,7 @@ pub struct EngineConfig {
     pub draft_vocab_size: Option<usize>,
     pub pp_peer: PpPeerRequest,
     pub phase_timing: bool,
+    pub prefill_chunk: usize,
     pub kernels: Option<PathBuf>,
     pub device0: i32,
     pub device1: i32,
@@ -58,6 +59,7 @@ impl Default for EngineConfig {
             draft_vocab_size: None,
             pp_peer: PpPeerRequest::Auto,
             phase_timing: false,
+            prefill_chunk: 5,
             kernels: None,
             device0: 0,
             device1: 1,
@@ -93,8 +95,8 @@ pub const ENGINE_USAGE: &str = "\
  --kernel-timing              per-kernel GPU times (eager only; refuses --cuda-graph)\n\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
- --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
- Prefill and decode both use chunks of at most 5 tokens.";
+ --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
+ --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
 
 impl EngineConfig {
     /// Consumes one engine flag (and its value, if any) from `args`.
@@ -114,6 +116,7 @@ impl EngineConfig {
             | "--rank1-package"
             | "--mtp-package"
             | "--pp-peer"
+            | "--prefill-chunk"
             | "--mtp"
             | "--draft-head"
             | "--draft-vocab"
@@ -163,6 +166,15 @@ impl EngineConfig {
                     "off" => PpPeerRequest::Off,
                     _ => return Err("--pp-peer must be auto, on or off".to_owned()),
                 }
+            }
+            "--prefill-chunk" => {
+                self.prefill_chunk = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=MAX_STEP_TOKENS).contains(count))
+                    .ok_or_else(|| {
+                        format!("--prefill-chunk must be in 1..={MAX_STEP_TOKENS}")
+                    })?
             }
             "--mtp" => {
                 self.mtp = value
@@ -654,6 +666,7 @@ pub struct NativeEngine {
     generator: TwoRankGenerator<'static, 'static>,
     drafter: Option<MtpDrafter<'static>>,
     mtp: usize,
+    prefill_chunk: usize,
     max_context: usize,
     dirty: bool,
 }
@@ -664,6 +677,7 @@ impl NativeEngine {
             generator: loaded.generator,
             drafter: loaded.drafter,
             mtp: config.mtp,
+            prefill_chunk: config.prefill_chunk,
             max_context: config.max_context(),
             dirty: false,
         }
@@ -690,7 +704,7 @@ impl NativeEngine {
         let mut generated = 0usize;
         let mut stopped = false;
         let mut drafts: Vec<i32> = Vec::new();
-        let chunks: Vec<&[i64]> = prompt_ids.chunks(MAX_TOKENS).collect();
+        let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
         let mut last_token = 0i32;
         for (index, chunk) in chunks.iter().enumerate() {
             let step = self

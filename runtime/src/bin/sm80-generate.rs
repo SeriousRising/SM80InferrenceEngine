@@ -6,7 +6,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
 use sm80_runtime::executor::mtp::draft_next_round_with_hook;
-use sm80_runtime::executor::{MAX_TOKENS, StepTiming};
+use sm80_runtime::executor::StepTiming;
 use sm80_runtime::serve::engine::{ENGINE_USAGE, EngineConfig, eos_ids, load_engine};
 
 struct Arguments {
@@ -420,7 +420,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // MTP: drafts for the first decode round, produced by the last chunk.
     let mut drafts: Vec<i32> = Vec::new();
     let mut draft_seconds = 0.0f64;
-    let chunks: Vec<&[i64]> = prompt_ids.chunks(MAX_TOKENS).collect();
+    let chunks: Vec<&[i64]> = prompt_ids.chunks(arguments.engine.prefill_chunk).collect();
     for (index, chunk) in chunks.iter().enumerate() {
         let started = Instant::now();
         let step = generator.run_chunk(chunk.to_vec(), Vec::new())?;
@@ -750,7 +750,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "decode_rank0": latency_summary(&decode_rank0_seconds),
         "decode_rank1": latency_summary(&decode_rank1_seconds),
         "decode_transfer": latency_summary(&decode_transfer_seconds),
-        "prefill_chunk_tokens": MAX_TOKENS,
+        "prefill_chunk_tokens": arguments.engine.prefill_chunk,
         "payload_transfer": if payload_mode == PpPayloadMode::Peer {
             "peer-device-copy"
         } else {

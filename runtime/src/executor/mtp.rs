@@ -10,8 +10,8 @@ use crate::host_tensors::HostTensors;
 
 use super::e1::{bf16_to_f32, f32_to_bf16};
 use super::{
-    DecodeRequest, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE, Layer0Executor, MAX_TOKENS,
-    MTP_LAYER, MtpGlueInput, RMS_EPS, Request, StepTiming,
+    DecodeRequest, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE, Layer0Executor,
+    MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER, MtpGlueInput, RMS_EPS, Request, StepTiming,
 };
 
 /// Draft tokens per round at most: a verify step holds `MAX_TOKENS` rows.
@@ -344,9 +344,9 @@ impl<'ctx> MtpDrafter<'ctx> {
         token_ids: &[i64],
         multi_bf16: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
-        if token_ids.is_empty() || token_ids.len() > MAX_TOKENS {
+        if token_ids.is_empty() || token_ids.len() > MAX_STEP_TOKENS {
             return Err(ExecutorError::InvalidBatch(format!(
-                "a draft step takes 1..={MAX_TOKENS} rows"
+                "a draft prefill step takes 1..={MAX_STEP_TOKENS} rows"
             )));
         }
         let started = Instant::now();

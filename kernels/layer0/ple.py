@@ -82,6 +82,7 @@ def ple_short_conv_kernel(
     DILATION: tl.constexpr,
     KERNEL_SIZE: tl.constexpr,
     MAX_TOKENS: tl.constexpr,
+    FINAL_STATE_ONLY: tl.constexpr,
 ):
     t = tl.program_id(0)
     c_offs = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -119,14 +120,18 @@ def ple_short_conv_kernel(
     tl.store(out_ptr + t * C + c_offs, ple_output.to(out_ptr.dtype.element_ty), mask=c_mask)
 
     # History after this token: inputs j+1 .. j+STATE_LEN of [state ; step inputs].
-    snapshot = history_ptr + ((sid - 1) * MAX_TOKENS + j) * C * STATE_LEN + c_offs * STATE_LEN
-    for i in tl.static_range(0, STATE_LEN):
-        m = j + 1 + i
-        from_state = m <= STATE_LEN - 1
-        state_value = tl.load(base_state + m, mask=c_mask & from_state, other=0.0)
-        input_value = tl.load(
-            x_ptr + (q_start + m - STATE_LEN).to(tl.int64) * C + c_offs,
-            mask=c_mask & (~from_state),
-            other=0.0,
-        )
-        tl.store(snapshot + i, tl.where(from_state, state_value, input_value), mask=c_mask)
+    # Prefill keeps only the final row in snapshot slot zero; commit copies it to state.
+    last = tl.load(query_start_ptr + r + 1) - q_start - 1
+    if (not FINAL_STATE_ONLY) or j == last:
+        snapshot_token = 0 if FINAL_STATE_ONLY else j
+        snapshot = history_ptr + ((sid - 1) * MAX_TOKENS + snapshot_token) * C * STATE_LEN + c_offs * STATE_LEN
+        for i in tl.static_range(0, STATE_LEN):
+            m = j + 1 + i
+            from_state = m <= STATE_LEN - 1
+            state_value = tl.load(base_state + m, mask=c_mask & from_state, other=0.0)
+            input_value = tl.load(
+                x_ptr + (q_start + m - STATE_LEN).to(tl.int64) * C + c_offs,
+                mask=c_mask & (~from_state),
+                other=0.0,
+            )
+            tl.store(snapshot + i, tl.where(from_state, state_value, input_value), mask=c_mask)

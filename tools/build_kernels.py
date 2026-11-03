@@ -130,7 +130,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "stride_o_seq": 0, "stride_o_dim": 1, "null_block_id": 0,
                 "HAS_BIAS": False, "KERNEL_WIDTH": 4, "SILU_ACTIVATION": True,
                 "IS_VARLEN": True, "IS_APC_ENABLED": False,
-                "IS_SPEC_DECODING": True, "NP2_STATELEN": 8,
+                "IS_SPEC_DECODING": True, "FINAL_STATE_ONLY": False, "NP2_STATELEN": 8,
                 "HAS_NULL_BLOCK": True, "BLOCK_N": 128,
             }, 4, 2, "(B, cdiv(10240, 128), 1)",
         ),
@@ -162,7 +162,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "stride_indices_seq": 5, "stride_indices_tok": 1,
                 "USE_INITIAL_STATE": True, "INPLACE_FINAL_STATE": True,
                 "USE_QK_L2NORM_IN_KERNEL": True, "IS_VARLEN": True,
-                "IS_CONTINUOUS_BATCHING": True, "IS_SPEC_DECODING": True, "IS_KDA": False,
+                "IS_CONTINUOUS_BATCHING": True, "IS_SPEC_DECODING": True, "FINAL_STATE_ONLY": False, "IS_KDA": False,
             }, 4, 3, "(1, 4, B * 48)",
         ),
         KernelSpec(
@@ -254,7 +254,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "history_ptr": "*bf16", "state_indices_ptr": "*i32",
                 "token_request_ptr": "*i32", "query_start_ptr": "*i32",
             },
-            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "DILATION": 3, "KERNEL_SIZE": 4, "MAX_TOKENS": 5},
+            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "DILATION": 3, "KERNEL_SIZE": 4, "MAX_TOKENS": 5, "FINAL_STATE_ONLY": False},
             8, 2, "(M, cdiv(10240, 512), 1)",
         ),
     )
@@ -541,6 +541,15 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
             variants = [(
                 "splitk8",
                 replace(spec, constants={**spec.constants, "SPLIT_K": 8}),
+            )]
+        elif spec.name in (
+            "causal_conv1d_update",
+            "fused_sigmoid_gating_delta_rule_update",
+            "ple_short_conv",
+        ):
+            variants = [(
+                "prefill",
+                replace(spec, constants={**spec.constants, "FINAL_STATE_ONLY": True}),
             )]
         elif spec.name in ("nvfp4_gate_up", "nvfp4_down"):
             from kernels.layer0 import moe

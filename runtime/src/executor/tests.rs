@@ -282,8 +282,34 @@ fn digest_hex(digest: &[u8; 32]) -> String {
 
 fn kernels() -> Directory {
     let directory = Directory::new();
-    let parsed = KernelManifest::parse(REAL_MANIFEST).unwrap();
-    let mut text = REAL_MANIFEST.to_owned();
+    // The mock reuses each base cubin for its prefill variant; the GPU build
+    // compiles the same variant from tools/build_kernels.py.
+    let mut manifest: serde_json::Value = serde_json::from_str(REAL_MANIFEST).unwrap();
+    for entry in manifest["kernels"].as_array_mut().unwrap() {
+        if matches!(
+            entry["name"].as_str(),
+            Some(
+                "causal_conv1d_update"
+                    | "fused_sigmoid_gating_delta_rule_update"
+                    | "ple_short_conv"
+            )
+        ) {
+            let mut variant = entry.clone();
+            variant.as_object_mut().unwrap().remove("variants");
+            variant["name"] = serde_json::json!("prefill");
+            variant["constexprs"]["FINAL_STATE_ONLY"] = serde_json::json!(true);
+            entry
+                .as_object_mut()
+                .unwrap()
+                .entry("variants")
+                .or_insert_with(|| serde_json::json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(variant);
+        }
+    }
+    let mut text = serde_json::to_string_pretty(&manifest).unwrap();
+    let parsed = KernelManifest::parse(&text).unwrap();
     for spec in parsed.kernels {
         for build in std::iter::once(&spec).chain(&spec.variants) {
             let image = format!("mock cubin for {}", build.cubin);
@@ -1418,7 +1444,7 @@ fn variable_length_batches_keep_output_request_order() {
     assert_eq!(output.layers[0].requests[1].request, second);
     assert_eq!(output.layers[0].requests[1].snapshots.len(), 3);
     assert_eq!(
-        executor.scratch.output_compact[second.slot_index()],
+        &executor.scratch.output_compact[second.slot_index()][..5],
         [1, 2, 3, 0, 0]
     );
     let actual: Vec<_> = mock::launches()

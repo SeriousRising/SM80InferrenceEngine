@@ -51,7 +51,12 @@ pub use tuning::{
 };
 
 pub const MAX_REQUESTS: usize = 16;
+/// Decode/MTP rollback positions per request and per step.
 pub const MAX_TOKENS: usize = 5;
+/// Largest single-request prefill chunk; decode batches still use [`MAX_TOKENS`].
+pub const MAX_STEP_TOKENS: usize = 80;
+/// Existing flat-row scratch capacity (16 decode requests x 5 rows).
+pub const MAX_FLAT_ROWS: usize = MAX_REQUESTS * MAX_TOKENS;
 pub const HC_STREAMS: usize = 4;
 pub const HIDDEN_SIZE: usize = 2560;
 /// Checkpoint vocab size (docs/rank1.md); the lm_head tensor shape is checked against it.
@@ -1084,7 +1089,7 @@ pub(crate) fn flatten_injections(
             injections.len()
         )));
     }
-    let flat = MAX_TOKENS * MAX_REQUESTS;
+    let flat = MAX_FLAT_ROWS;
     let mut result = FlattenedInjections {
         streams: vec![0; slots * flat * HC_WIDTH],
         block: vec![0; slots * flat * HIDDEN_SIZE],
@@ -1613,20 +1618,22 @@ struct TimedKernel<'ctx> {
 struct Slot {
     active: bool,
     pending_step: bool,
+    prefill_step: bool,
     recurrent_index: usize,
     position: i64,
     ngram_context: [i64; 2],
-    step_tokens: [i64; MAX_TOKENS],
+    step_tokens: [i64; MAX_STEP_TOKENS],
 }
 
 impl Slot {
     const FREE: Self = Self {
         active: false,
         pending_step: false,
+        prefill_step: false,
         recurrent_index: 0,
         position: 0,
         ngram_context: [0; 2],
-        step_tokens: [0; MAX_TOKENS],
+        step_tokens: [0; MAX_STEP_TOKENS],
     };
 }
 
@@ -1655,7 +1662,7 @@ impl<'ctx> PleState<'ctx> {
         * ((MAX_REQUESTS + 1) * PLE_STATE_ELEMENTS
             + MAX_REQUESTS * MAX_TOKENS * PLE_STATE_ELEMENTS
             + PLE_STATE_ELEMENTS
-            + MAX_TOKENS * MAX_REQUESTS * (PLE_EMBED + PLE_KV_WIDTH + 2 * HC_WIDTH));
+            + MAX_FLAT_ROWS * (PLE_EMBED + PLE_KV_WIDTH + 2 * HC_WIDTH));
 
     fn new(ctx: &'ctx Context, position: usize, host: PleHost) -> Result<Self, ExecutorError> {
         if host.hash.context_len() != 2 || host.hash.heads() * host.row_bytes() != PLE_EMBED {
@@ -1663,7 +1670,7 @@ impl<'ctx> PleState<'ctx> {
                 "PLE must hash 2 context tokens into 2560 embedding values".to_owned(),
             ));
         }
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         Ok(Self {
             position,
             host,
@@ -1746,6 +1753,8 @@ pub struct Layer0Executor<'ctx> {
     /// it reads only the payload/head buffers, never `collect_outputs`, so
     /// `launch_step` skips the per-layer `save_snapshots` copies.
     generation_step: Cell<bool>,
+    /// Single-request generation above five rows: final-state-only prefill kernels.
+    prefill_step: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
     timing_stamp: Cell<TimingStamp>,
     /// Latest `stage_inputs` breakdown, copied into each `StepTiming`.
@@ -2556,6 +2565,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 record_kernel_timing: Cell::new(false),
                 mtp_step: Cell::new(false),
                 generation_step: Cell::new(false),
+                prefill_step: Cell::new(false),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
                 stage_timing: StageTiming::default(),
@@ -2792,9 +2802,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         token_ids: &[i64],
     ) -> Result<(), ExecutorError> {
         let index = self.validate_request(request)?;
-        if token_ids.is_empty() || token_ids.len() > MAX_TOKENS {
+        if token_ids.is_empty() || token_ids.len() > MAX_STEP_TOKENS {
             return Err(ExecutorError::InvalidBatch(format!(
-                "prefetch takes 1..={MAX_TOKENS} token ids"
+                "prefetch takes 1..={MAX_STEP_TOKENS} token ids"
             )));
         }
         if let Some(ple) = &self.ple {
@@ -3373,10 +3383,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         tokens: usize,
         timed: bool,
     ) -> Result<Option<PeerCopyEvents<'ctx>>, ExecutorError> {
-        if !source.pipeline_payload || !(1..=MAX_TOKENS).contains(&tokens) {
-            return Err(ExecutorError::InvalidBatch(
-                "peer payload staging needs a pipeline_payload source and 1..=5 tokens".to_owned(),
-            ));
+        if !source.pipeline_payload || !(1..=MAX_STEP_TOKENS).contains(&tokens) {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "peer payload staging needs a pipeline_payload source and 1..={MAX_STEP_TOKENS} tokens"
+            )));
         }
         let slot = source_request.slot_index();
         let first = source.scratch.output_compact[slot][0];
@@ -3430,9 +3440,13 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<StepTiming, ExecutorError> {
         self.context.make_current()?;
         self.validate_batch(batch)?;
+        self.prefill_step.set(
+            self.generation_step.get() && batch.len() == 1 && batch[0].token_count() > MAX_TOKENS,
+        );
         for decode in batch {
             let index = decode.request.slot_index();
             self.slots[index].pending_step = true;
+            self.slots[index].prefill_step = self.prefill_step.get();
         }
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
@@ -3487,6 +3501,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         })();
         self.record_kernel_timing.set(false);
         self.mtp_step.set(false);
+        self.prefill_step.set(false);
         if let Err(error) = result {
             self.timed_kernels.borrow_mut().clear();
             for decode in batch {
@@ -3503,6 +3518,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "batch must contain 1..=16 requests".to_owned(),
             ));
         }
+        let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        if total > MAX_FLAT_ROWS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a step needs at most {MAX_FLAT_ROWS} flattened rows, got {total}"
+            )));
+        }
         let mut requests = HashSet::new();
         for decode in batch {
             let index = self.validate_request(decode.request)?;
@@ -3515,12 +3536,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
             let token_count = decode.token_count();
-            if !(1..=MAX_TOKENS).contains(&token_count)
+            let prefill =
+                self.generation_step.get() && batch.len() == 1 && token_count > MAX_TOKENS;
+            if token_count == 0
+                || token_count > if prefill { MAX_STEP_TOKENS } else { MAX_TOKENS }
                 || !decode.tokens_bf16.is_empty()
                     && decode.tokens_bf16.len() != token_count * HC_WIDTH
             {
                 return Err(ExecutorError::InvalidBatch(format!(
-                    "request {index} must contain 1..=5 complete HC tokens"
+                    "request {index} has {token_count} rows; decode needs 1..={MAX_TOKENS}, \
+                     single-request generation prefill needs 1..={MAX_STEP_TOKENS}"
                 )));
             }
             if let Some(glue) = &decode.mtp_glue {
@@ -3622,7 +3647,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// not all carry the same token count (those steps stay eager). `stage_inputs` has
     /// already run, so the QSA host scalars match what `launch_step` recomputes.
     fn graph_key(&self, batch: &[DecodeRequest], tokens: u32) -> Option<GraphKey> {
-        if !self.cuda_graph {
+        if !self.cuda_graph || self.prefill_step.get() {
             return None;
         }
         let tokens_per_request = batch[0].token_count();
@@ -4098,7 +4123,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // The first layer takes the staged inputs and entry pending; later layers take the
             // previous layer's streams and same-token pending block/injection (model.py:535-543),
             // or the capture-mode injections staged for this layer.
-            let slot = position.saturating_sub(1) * MAX_TOKENS * MAX_REQUESTS;
+            let slot = position.saturating_sub(1) * MAX_FLAT_ROWS;
             let (streams, block, injection, has_pending) = if position == 0 {
                 (
                     self.scratch.inputs.as_arg(),
@@ -4476,8 +4501,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 RMS_EPS.into(),
             ],
         )?;
-        self.launch(
+        let build = if self.prefill_step.get() {
+            self.prefill_spec("ple_short_conv")?
+        } else {
+            &self.kernels["ple_short_conv"]
+        };
+        self.launch_spec(
             "ple_short_conv",
+            build,
             tokens,
             batch,
             1,
@@ -4832,22 +4863,31 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         } else {
-            self.launch(
-                "gdn_conv_history",
-                tokens,
-                batch,
-                1,
-                &[
-                    self.scratch.qkvz.as_arg(),
-                    states.conv.as_arg(),
-                    self.scratch.conv_indices.as_arg(),
-                    self.scratch.token_request.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    states.conv_snapshots.as_arg(),
-                ],
-            )?;
-            self.launch(
+            let prefill = self.prefill_step.get();
+            if !prefill {
+                self.launch(
+                    "gdn_conv_history",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.qkvz.as_arg(),
+                        states.conv.as_arg(),
+                        self.scratch.conv_indices.as_arg(),
+                        self.scratch.token_request.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        states.conv_snapshots.as_arg(),
+                    ],
+                )?;
+            }
+            let conv_build = if prefill {
+                self.prefill_spec("causal_conv1d_update")?
+            } else {
+                &self.kernels["causal_conv1d_update"]
+            };
+            self.launch_spec(
                 "causal_conv1d_update",
+                conv_build,
                 tokens,
                 batch,
                 1,
@@ -4880,8 +4920,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.v.as_arg(),
                 ],
             )?;
-            self.launch(
+            let recurrent_build = if prefill {
+                self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
+            } else {
+                &self.kernels["fused_sigmoid_gating_delta_rule_update"]
+            };
+            self.launch_spec(
                 "fused_sigmoid_gating_delta_rule_update",
+                recurrent_build,
                 tokens,
                 batch,
                 1,
@@ -5966,6 +6012,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.launch_spec(name, &self.kernels[name], m, b, n, arguments)
     }
 
+    fn prefill_spec(&self, name: &str) -> Result<&KernelSpec, ExecutorError> {
+        self.kernels[name]
+            .variants
+            .iter()
+            .find(|variant| variant.name == "prefill")
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "{name} has no prefill build; rebuild the layer-0 kernels with this source"
+                ))
+            })
+    }
+
     fn launch_spec(
         &self,
         name: &str,
@@ -6261,14 +6319,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 maximum: token_count - 1,
             });
         }
+        let prefill = self.slots[index].prefill_step;
         // QSA caches are position-indexed and need no restore (see QsaCaches).
-        for pool in self.states.iter().filter_map(LayerPools::gdn) {
-            pool.restore_conv(&self.stream, index, accepted)?;
+        // Prefill's causal-convolution build already wrote the final committed state.
+        if !prefill {
+            for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                pool.restore_conv(&self.stream, index, accepted)?;
+            }
         }
         if let Some(ple) = &self.ple {
+            let snapshot = if prefill { 0 } else { accepted };
             self.stream.copy_device_range(
                 &ple.snapshots,
-                (index * MAX_TOKENS + accepted) * PLE_STATE_ELEMENTS,
+                (index * MAX_TOKENS + snapshot) * PLE_STATE_ELEMENTS,
                 &ple.state,
                 (index + 1) * PLE_STATE_ELEMENTS,
                 PLE_STATE_ELEMENTS,
@@ -6281,7 +6344,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot.ngram_context.copy_from_slice(&context);
         }
         let slot = &mut self.slots[index];
-        slot.recurrent_index = accepted;
+        slot.recurrent_index = if prefill { 0 } else { accepted };
         slot.position += accepted as i64 + 1;
         slot.pending_step = false;
         for (target, slot) in self
@@ -6696,7 +6759,7 @@ struct QsaCaches<'ctx> {
 
 impl<'ctx> QsaCaches<'ctx> {
     fn device_bytes(max_context: usize) -> usize {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         2 * (2 * MAX_REQUESTS * max_context * QSA_ROW
             + MAX_REQUESTS * max_context / COMPRESS_RATIO * INDEX_DIM
             + MAX_REQUESTS * RING * INDEX_DIM
@@ -6705,7 +6768,7 @@ impl<'ctx> QsaCaches<'ctx> {
     }
 
     fn new(ctx: &'ctx Context, max_context: usize) -> Result<Self, ExecutorError> {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         Ok(Self {
             key: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
             value: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
@@ -6739,7 +6802,7 @@ struct QsaScratch<'ctx> {
 
 impl<'ctx> QsaScratch<'ctx> {
     fn device_bytes(max_context: usize) -> usize {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         let splits = qsa::MAX_SPLITS as usize;
         2 * (flat * (qsa::QKV_INDEX_ROWS + qsa::ATTENTION_WIDTH + qsa::INDEX_HEADS * INDEX_DIM)
             + max_context * crate::reference::qsa::ROTARY_DIM)
@@ -6754,7 +6817,7 @@ impl<'ctx> QsaScratch<'ctx> {
         stream: &Stream<'ctx>,
         max_context: usize,
     ) -> Result<Self, ExecutorError> {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         let rotary = crate::reference::qsa::ROTARY_DIM;
         let scratch = Self {
             max_context,
@@ -6981,13 +7044,13 @@ struct Scratch<'ctx> {
     output_streams: DeviceBuffer<'ctx, u16>,
     output_pending_block: DeviceBuffer<'ctx, u16>,
     output_pending_injection: DeviceBuffer<'ctx, u16>,
-    output_compact: [[usize; MAX_TOKENS]; MAX_REQUESTS],
+    output_compact: [[usize; MAX_STEP_TOKENS]; MAX_REQUESTS],
     output_tokens: [usize; MAX_REQUESTS],
 }
 
 impl<'ctx> Scratch<'ctx> {
     fn device_bytes(layers: usize, final_head: bool, diagnostics: bool, fused_gdn: bool) -> usize {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         let outputs = flat * layers;
         // Head scratch exists only with --final-head (rank 0 never allocates the logits row).
         let head_bf16 = if final_head {
@@ -7055,7 +7118,7 @@ impl<'ctx> Scratch<'ctx> {
         diagnostics: bool,
         fused_gdn: bool,
     ) -> Result<Self, ExecutorError> {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         let outputs = flat * layers;
         let head_flat = if final_head { flat } else { 0 };
         let diagnostics_rows = if diagnostics { outputs } else { 0 };
@@ -7126,7 +7189,7 @@ impl<'ctx> Scratch<'ctx> {
             output_streams: ctx.allocate(outputs * HC_WIDTH)?,
             output_pending_block: ctx.allocate(outputs * HIDDEN_SIZE)?,
             output_pending_injection: ctx.allocate(outputs * HC_STREAMS)?,
-            output_compact: [[0; MAX_TOKENS]; MAX_REQUESTS],
+            output_compact: [[0; MAX_STEP_TOKENS]; MAX_REQUESTS],
             output_tokens: [0; MAX_REQUESTS],
         })
     }
@@ -7198,11 +7261,11 @@ impl<'ctx> LayerInputs<'ctx> {
     const TOKEN_ELEMENTS: usize = HC_WIDTH + HIDDEN_SIZE + HC_STREAMS;
 
     fn device_bytes(layers: usize) -> usize {
-        2 * layers.saturating_sub(1).max(1) * MAX_TOKENS * MAX_REQUESTS * Self::TOKEN_ELEMENTS
+        2 * layers.saturating_sub(1).max(1) * MAX_FLAT_ROWS * Self::TOKEN_ELEMENTS
     }
 
     fn new(ctx: &'ctx Context, layers: usize) -> Result<Self, ExecutorError> {
-        let rows = layers.saturating_sub(1).max(1) * MAX_TOKENS * MAX_REQUESTS;
+        let rows = layers.saturating_sub(1).max(1) * MAX_FLAT_ROWS;
         Ok(Self {
             used: false,
             rows: Vec::new(),
@@ -7218,9 +7281,9 @@ impl<'ctx> LayerInputs<'ctx> {
     fn stage(
         &mut self,
         batch: &[DecodeRequest],
-        compact: &[[usize; MAX_TOKENS]; MAX_REQUESTS],
+        compact: &[[usize; MAX_STEP_TOKENS]; MAX_REQUESTS],
     ) -> Result<(), ExecutorError> {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         self.rows.clear();
         for decode in batch
             .iter()
@@ -7257,7 +7320,7 @@ impl<'ctx> LayerInputs<'ctx> {
         scratch: &Scratch<'ctx>,
         position: usize,
     ) -> Result<(), ExecutorError> {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         for &(first, tokens) in &self.rows {
             let row = (position - 1) * flat + first;
             for (source, target, width) in [
@@ -7324,7 +7387,7 @@ pub(crate) fn staging_lengths(batch: usize, total_tokens: usize) -> StagingLengt
 
 impl<'ctx> Staging<'ctx> {
     fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
-        let flat = MAX_TOKENS * MAX_REQUESTS;
+        let flat = MAX_FLAT_ROWS;
         Ok(Self {
             inputs: ctx.allocate_pinned(flat * HC_WIDTH)?,
             pending_block: ctx.allocate_pinned(flat * HIDDEN_SIZE)?,

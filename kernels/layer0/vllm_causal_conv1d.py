@@ -44,6 +44,7 @@ def causal_conv1d_update_kernel(
     IS_VARLEN: tl.constexpr,
     IS_APC_ENABLED: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
+    FINAL_STATE_ONLY: tl.constexpr,
     NP2_STATELEN: tl.constexpr,
     HAS_NULL_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -97,41 +98,42 @@ def causal_conv1d_update_kernel(
     col1 = tl.load(prior_tokens + stride_conv_state_tok, mask_w, 0.0)
     col2 = tl.load(prior_tokens + 2 * stride_conv_state_tok, mask_w, 0.0)
 
-    idx_tokens = tl.arange(0, NP2_STATELEN)
-    conv_state_ptrs_source = (
-        conv_state_ptr
-        + conv_states_input_coord * stride_conv_state_seq
-        + conv_state_token_offset * stride_conv_state_tok
-        + (idx_feats * stride_conv_state_dim)[None, :]
-        + ((idx_tokens + (1 if IS_SPEC_DECODING else seqlen)) * stride_conv_state_tok)[:, None]
-    )
-    mask = (
-        (conv_states_input_coord < num_cache_lines)
-        & ((idx_tokens + seqlen) < state_len)[:, None]
-        & (idx_feats < dim)[None, :]
-    )
-    conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
-
-    VAL = state_len - seqlen
     x_base = x_ptr + x_offset + idx_feats * stride_x_dim
-    x_ptrs = x_base[None, :] + ((idx_tokens - VAL) * stride_x_token)[:, None]
-    mask_x = (
-        (idx_tokens - VAL >= 0)[:, None]
-        & (idx_tokens - VAL < seqlen)[:, None]
-        & (idx_feats < dim)[None, :]
-    )
-    loaded_x = tl.load(x_ptrs, mask_x, 0.0)
-    tl.debug_barrier()
-    new_conv_state = tl.where(mask, conv_state, loaded_x)
+    if not FINAL_STATE_ONLY:
+        idx_tokens = tl.arange(0, NP2_STATELEN)
+        conv_state_ptrs_source = (
+            conv_state_ptr
+            + conv_states_input_coord * stride_conv_state_seq
+            + conv_state_token_offset * stride_conv_state_tok
+            + (idx_feats * stride_conv_state_dim)[None, :]
+            + ((idx_tokens + (1 if IS_SPEC_DECODING else seqlen)) * stride_conv_state_tok)[:, None]
+        )
+        mask = (
+            (conv_states_input_coord < num_cache_lines)
+            & ((idx_tokens + seqlen) < state_len)[:, None]
+            & (idx_feats < dim)[None, :]
+        )
+        conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
 
-    conv_states_offset = tl.load(
-        conv_state_indices_ptr + idx_seq * stride_state_indices + current_last_index
-    ).to(tl.int64)
-    conv_state_ptrs_target = (
-        conv_state_ptr + conv_states_offset * stride_conv_state_seq + idx_feats * stride_conv_state_dim
-    )[None, :] + (idx_tokens * stride_conv_state_tok)[:, None]
-    mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
-    tl.store(conv_state_ptrs_target, new_conv_state, mask)
+        VAL = state_len - seqlen
+        x_ptrs = x_base[None, :] + ((idx_tokens - VAL) * stride_x_token)[:, None]
+        mask_x = (
+            (idx_tokens - VAL >= 0)[:, None]
+            & (idx_tokens - VAL < seqlen)[:, None]
+            & (idx_feats < dim)[None, :]
+        )
+        loaded_x = tl.load(x_ptrs, mask_x, 0.0)
+        tl.debug_barrier()
+        new_conv_state = tl.where(mask, conv_state, loaded_x)
+
+        conv_states_offset = tl.load(
+            conv_state_indices_ptr + idx_seq * stride_state_indices + current_last_index
+        ).to(tl.int64)
+        conv_state_ptrs_target = (
+            conv_state_ptr + conv_states_offset * stride_conv_state_seq + idx_feats * stride_conv_state_dim
+        )[None, :] + (idx_tokens * stride_conv_state_tok)[:, None]
+        mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
+        tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     if HAS_BIAS:
         acc_preload = tl.load(bias_ptr + idx_feats, mask=mask_w, other=0.0).to(tl.float32)
@@ -167,3 +169,8 @@ def causal_conv1d_update_kernel(
         mask_1d = (idx_token < seqlen) & (idx_feats < dim)
         o_ptrs = o_ptr + o_offset + idx_token * stride_o_token + idx_feats * stride_o_dim
         tl.store(o_ptrs, acc, mask=mask_1d)
+
+    if FINAL_STATE_ONLY:
+        tl.store(prior_tokens, col0, mask=mask_w)
+        tl.store(prior_tokens + stride_conv_state_tok, col1, mask=mask_w)
+        tl.store(prior_tokens + 2 * stride_conv_state_tok, col2, mask=mask_w)
