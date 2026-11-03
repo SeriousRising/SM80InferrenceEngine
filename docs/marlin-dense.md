@@ -43,6 +43,9 @@ measurement to check.
   kernels from `--marlin-dense-kernels` (default: sibling
   `marlin_dense` of `--kernels`). Marlin serves the qkvz projection
   and the W8A16 draft head at M<=16; everything else is unchanged.
+  Unit AAA (`docs/int8-projections.md`) optionally extends the same
+  backend to BF16 projections quantized at load
+  (`--int8-projections`), reusing this kernel set and repack.
 
 ## Weight mapping and memory
 
