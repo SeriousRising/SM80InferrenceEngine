@@ -505,8 +505,8 @@ mod blas {
     use super::super::cublaslt::mock::{self as blas_mock, ALGORITHM, Call, HEURISTIC_WORKSPACE};
     use super::super::cublaslt::{self, CublasLt};
     use super::super::{
-        Blas, CaptureMode, Context, CublasAlgorithm, CublasShape, CublasTuning, CublasTuningEntry,
-        CudaError, DeviceBuffer, Stream,
+        Blas, CaptureMode, Context, CublasAlgorithm, CublasMeasurement, CublasShape, CublasTuning,
+        CublasTuningEntry, CudaError, DeviceBuffer, Stream,
     };
     use super::{Operation, context, mock};
 
@@ -555,7 +555,11 @@ mod blas {
                 algorithm: algorithm(1),
                 median_seconds: 0.00001,
             }],
-            measurements: Vec::new(),
+            measurements: vec![CublasMeasurement {
+                shape,
+                algorithm: algorithm(0),
+                median_seconds: 0.00002,
+            }],
         }
     }
 
@@ -832,6 +836,7 @@ mod blas {
         let table = tuning(shape);
         let text = table.to_json();
         let parsed = CublasTuning::parse(&text).unwrap();
+        assert_eq!(parsed.measurements, table.measurements);
         assert_eq!(parsed.select(shape), Some(&algorithm(1)));
         assert_eq!(parsed.select(CublasShape::new(1, 336, 10240)), None);
         assert!(

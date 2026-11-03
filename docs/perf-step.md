@@ -91,6 +91,9 @@ kernels. Rank totals at 5 tokens should land near 20 ms per rank in replay
    graduation rule are in `docs/kernels-moe.md`, "Unit RR". Default is no
    family moved. The `hc` run doubles as the `decode_000005` chained-gate
    experiment (that step was observed to pass with hc on Triton).
+   Unit YY adds exact-shape measured cuBLASLt selection through `--tune-cublas`
+   and `--cublas-tuning`; its deterministic-candidate design and paired GPU
+   commands are in `docs/cublas-tuning.md`.
 6. **Untimed D2D copies inside the step.** Per layer: 2 strided split copies
    per HC mix (x2 mixes), the GDN B/A split (2), and `save_snapshots`
    (5 copies) — ~11 copies/layer, ~260/rank step, none of them timed before

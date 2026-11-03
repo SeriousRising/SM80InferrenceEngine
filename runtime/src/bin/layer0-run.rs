@@ -115,6 +115,10 @@ fn arguments() -> Result<Option<Arguments>, String> {
             options.mtp_head = true;
             continue;
         }
+        if argument == "--external-lm-head" {
+            options.external_lm_head = true;
+            continue;
+        }
         if argument == "--shared-int8" {
             options.shared_int8 = true;
             continue;

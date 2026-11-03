@@ -221,9 +221,43 @@ impl CublasTuning {
                 median_seconds,
             });
         }
+        let mut measurements = Vec::new();
+        if let Some(value) = root.get("measurements") {
+            let values = value
+                .as_array()
+                .ok_or_else(|| tuning_error("measurements must be an array"))?;
+            measurements.reserve(values.len());
+            for measurement in values {
+                let dimension = |key: &str| -> Result<u32> {
+                    measurement
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .and_then(|number| u32::try_from(number).ok())
+                        .filter(|number| *number > 0)
+                        .ok_or_else(|| {
+                            tuning_error(&format!("measurement {key} must be a positive u32"))
+                        })
+                };
+                let shape = CublasShape::new(dimension("m")?, dimension("n")?, dimension("k")?);
+                let algorithm = CublasAlgorithm::parse(measurement)?;
+                let median_seconds = measurement
+                    .get("median_ms")
+                    .and_then(Value::as_f64)
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                    .map(|milliseconds| milliseconds / 1000.0)
+                    .ok_or_else(|| {
+                        tuning_error("measurement median_ms must be finite and positive")
+                    })?;
+                measurements.push(CublasMeasurement {
+                    shape,
+                    algorithm,
+                    median_seconds,
+                });
+            }
+        }
         Ok(Self {
             entries: parsed,
-            measurements: Vec::new(),
+            measurements,
         })
     }
 
