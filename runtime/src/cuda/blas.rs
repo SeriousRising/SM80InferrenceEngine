@@ -5,6 +5,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::cublaslt::{CublasLt, Handle, Plan};
+use super::tuning::{CublasMeasurement, CublasShape, CublasTuning};
 use super::{Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
 /// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
@@ -19,31 +20,58 @@ pub struct Blas<'ctx> {
 impl<'ctx> Blas<'ctx> {
     /// Loads libcublasLt from `library`, or through the dynamic loader (LD_LIBRARY_PATH) when None.
     pub fn new(ctx: &'ctx Context, library: Option<&Path>) -> Result<Self> {
-        Self::with_library(ctx, CublasLt::load(library)?)
+        Self::with_library_tuned(ctx, CublasLt::load(library)?, None, 0)
+    }
+
+    pub fn new_tuned(
+        ctx: &'ctx Context,
+        library: Option<&Path>,
+        tuning: &CublasTuning,
+        workspace_bytes: usize,
+    ) -> Result<Self> {
+        Self::with_library_tuned(ctx, CublasLt::load(library)?, Some(tuning), workspace_bytes)
     }
 
     pub(crate) fn with_library(ctx: &'ctx Context, library: Rc<CublasLt>) -> Result<Self> {
+        Self::with_library_tuned(ctx, library, None, 0)
+    }
+
+    pub(crate) fn with_library_tuned(
+        ctx: &'ctx Context,
+        library: Rc<CublasLt>,
+        tuning: Option<&CublasTuning>,
+        workspace_bytes: usize,
+    ) -> Result<Self> {
         ctx.make_current()?;
         let handle = library.create()?;
-        Ok(Self {
+        let blas = Self {
             context: ctx,
             library,
             handle,
             plans: RefCell::new(HashMap::new()),
             brand: PhantomData,
-        })
+        };
+        if let Some(tuning) = tuning {
+            for entry in &tuning.entries {
+                let shape = entry.shape;
+                let plan = blas.library.plan_tuned(
+                    blas.handle,
+                    shape.m,
+                    shape.n,
+                    shape.k,
+                    &entry.algorithm,
+                    workspace_bytes,
+                )?;
+                blas.plans
+                    .borrow_mut()
+                    .insert([shape.m, shape.n, shape.k], plan);
+            }
+        }
+        Ok(blas)
     }
 
-    /// Enqueues row-major `y[m,n] = x[m,k] * w[n,k]^T` on `stream`. Descriptors and the heuristic's
-    /// algorithm are cached per shape, so only the first call for a shape queries the heuristic.
-    /// Capture safety: that first call (descriptor creation plus heuristic query) is illegal
-    /// during stream capture, so a shape must run eagerly once before it is captured; with a
-    /// cached plan and the caller's fixed workspace the matmul enqueue itself is capturable.
     #[allow(clippy::too_many_arguments)]
-    pub fn gemm_bf16(
-        &self,
-        stream: &Stream<'ctx>,
-        workspace: &DeviceBuffer<'ctx, u8>,
+    fn validate_gemm(
         x: &DeviceBuffer<'ctx, u16>,
         w: &DeviceBuffer<'ctx, u16>,
         y: &DeviceBuffer<'ctx, u16>,
@@ -51,7 +79,6 @@ impl<'ctx> Blas<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<()> {
-        self.context.make_current()?;
         if m == 0 || n == 0 || k == 0 {
             return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero"));
         }
@@ -71,6 +98,26 @@ impl<'ctx> Blas<'ctx> {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Enqueues row-major `y[m,n] = x[m,k] * w[n,k]^T` on `stream`. Descriptors and the selected
+    /// algorithm are cached per shape. Tuned plans are validated when `Blas` is constructed;
+    /// unmatched shapes retain the original one-result heuristic fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        Self::validate_gemm(x, w, y, m, n, k)?;
         let key = [m, n, k];
         if !self.plans.borrow().contains_key(&key) {
             let plan = self
@@ -80,6 +127,25 @@ impl<'ctx> Blas<'ctx> {
         }
         let plans = self.plans.borrow();
         let plan = &plans[&key];
+        self.matmul(stream, workspace, x, w, y, plan)?;
+        stream.inner.submit([
+            Resource::Device(Rc::clone(&x.allocation)),
+            Resource::Device(Rc::clone(&w.allocation)),
+            Resource::Device(Rc::clone(&y.allocation)),
+            Resource::Device(Rc::clone(&workspace.allocation)),
+        ]);
+        Ok(())
+    }
+
+    fn matmul(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        plan: &Plan,
+    ) -> Result<()> {
         if plan.workspace_bytes > workspace.byte_len() {
             return Err(CudaError::InvalidLength {
                 what: "cuBLASLt workspace",
@@ -96,14 +162,62 @@ impl<'ctx> Blas<'ctx> {
             workspace.allocation.pointer.get(),
             workspace.byte_len(),
             stream.inner.handle.get(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tune_bf16(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        shape: CublasShape,
+        repetitions: usize,
+    ) -> Result<Vec<CublasMeasurement>> {
+        self.context.make_current()?;
+        if repetitions == 0 {
+            return Err(CudaError::InvalidLaunch(
+                "cuBLASLt tuning needs repetitions",
+            ));
+        }
+        Self::validate_gemm(x, w, y, shape.m, shape.n, shape.k)?;
+        let (mut plan, candidates) = self.library.candidates(
+            self.handle,
+            shape.m,
+            shape.n,
+            shape.k,
+            workspace.byte_len(),
         )?;
-        stream.inner.submit([
-            Resource::Device(Rc::clone(&x.allocation)),
-            Resource::Device(Rc::clone(&w.allocation)),
-            Resource::Device(Rc::clone(&y.allocation)),
-            Resource::Device(Rc::clone(&workspace.allocation)),
-        ]);
-        Ok(())
+        let measured = (|| {
+            let mut measurements = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                plan.use_candidate(&candidate);
+                for _ in 0..3 {
+                    self.matmul(stream, workspace, x, w, y, &plan)?;
+                }
+                let mut samples = Vec::with_capacity(repetitions);
+                for _ in 0..repetitions {
+                    let start = stream.record_event()?;
+                    self.matmul(stream, workspace, x, w, y, &plan)?;
+                    let end = stream.record_event()?;
+                    end.synchronize()?;
+                    samples.push(f64::from(start.elapsed_time(&end)?) / 1000.0);
+                }
+                samples.sort_by(f64::total_cmp);
+                measurements.push(CublasMeasurement {
+                    shape,
+                    algorithm: candidate,
+                    median_seconds: samples[samples.len() / 2],
+                });
+            }
+            Ok(measurements)
+        })();
+        let destroyed = self.library.destroy_plan(&plan);
+        let measurements = measured?;
+        destroyed?;
+        Ok(measurements)
     }
 }
 

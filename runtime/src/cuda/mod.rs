@@ -15,8 +15,13 @@ pub(crate) mod cublaslt;
 mod ffi;
 #[cfg(test)]
 pub(crate) mod ffi;
+mod tuning;
 
 pub use blas::Blas;
+pub use tuning::{
+    CUBLAS_ALGORITHM_BYTES, CUBLAS_TUNING_FORMAT, CublasAlgorithm, CublasMeasurement, CublasShape,
+    CublasTuning, CublasTuningEntry,
+};
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +61,7 @@ pub enum CudaError {
     InvalidLaunch(&'static str),
     InteriorNul(&'static str),
     SizeOverflow(&'static str),
+    Tuning(String),
     HostInFlight,
     ContextBusy,
 }
@@ -99,6 +105,7 @@ impl fmt::Display for CudaError {
             }
             Self::InteriorNul(what) => write!(formatter, "{what} contains an interior NUL"),
             Self::SizeOverflow(what) => write!(formatter, "{what} size overflow"),
+            Self::Tuning(message) => write!(formatter, "invalid cuBLASLt tuning table: {message}"),
             Self::HostInFlight => write!(formatter, "pinned host buffer is in flight"),
             Self::ContextBusy => write!(formatter, "CUDA context still has owned streams"),
         }
