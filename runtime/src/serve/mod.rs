@@ -13,4 +13,6 @@ pub use engine::{
     Engine, EngineConfig, GenerateOutcome, MockEngine, NativeEngine, eos_ids, load_engine,
 };
 pub use http::{ServeConfig, Server, WorkerHandle, spawn_worker};
-pub use tokenizer::{MockTokenizer, PersistentTokenizer, Tokenizer, TokenizerCommand};
+pub use tokenizer::{
+    MockTokenizer, PersistentTokenizer, Tokenizer, TokenizerCommand, TokenizerError,
+};

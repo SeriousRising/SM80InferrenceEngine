@@ -113,13 +113,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     // The engine (and tokenizer) are constructed on the worker thread:
     // the native executors are not Send and never leave that thread.
+    let mut arguments = arguments;
+    arguments.serve.max_context = arguments.engine.max_context();
+    let max_context = arguments.serve.max_context;
     let (worker, mode) = if arguments.mock_engine {
         eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode)");
         let eos = arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS));
         (
-            spawn_worker(vec![eos], || {
+            spawn_worker(vec![eos], move || {
                 Ok((
-                    Box::new(MockEngine::default()) as Box<dyn sm80_runtime::serve::Engine>,
+                    Box::new(MockEngine {
+                        max_context,
+                        ..MockEngine::default()
+                    }) as Box<dyn sm80_runtime::serve::Engine>,
                     Box::new(MockTokenizer::default()) as Box<dyn sm80_runtime::serve::Tokenizer>,
                 ))
             })

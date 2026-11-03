@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -31,7 +31,8 @@ use super::openai::{
     ApiError, ChatRequest, PrefixDetokenizer, chunk_json, completion_json, models_json,
     parse_chat_request, sse_done, sse_event, usage_chunk_json,
 };
-use super::tokenizer::Tokenizer;
+use super::tokenizer::{Tokenizer, TokenizerError};
+use crate::executor::DEFAULT_MAX_CONTEXT;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
@@ -42,6 +43,8 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub struct ServeConfig {
     pub model: String,
     pub default_max_tokens: usize,
+    /// Engine context cap; `max_tokens` above it is a 400 at parse time.
+    pub max_context: usize,
     pub allow_nongreedy_as_greedy: bool,
     /// Requests waiting behind the running one; beyond this, 429.
     pub max_queued: usize,
@@ -52,6 +55,7 @@ impl Default for ServeConfig {
         Self {
             model: "qwen3.8-flash-next".to_owned(),
             default_max_tokens: 256,
+            max_context: DEFAULT_MAX_CONTEXT,
             allow_nongreedy_as_greedy: false,
             max_queued: 16,
         }
@@ -93,12 +97,22 @@ struct Job {
 pub struct WorkerHandle {
     jobs: std_mpsc::Sender<Job>,
     inflight: Arc<AtomicUsize>,
+    /// Set once the engine has failed fatally (executor error or worker
+    /// panic). A mid-step executor error can leave a slot with an
+    /// uncommitted step, so `reset()` is not trusted afterwards: the
+    /// worker stops, `/health` reports 503, and the operator/supervisor
+    /// restarts the process (docs/native-serve.md).
+    dead: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WorkerHandle {
     pub fn inflight(&self) -> usize {
         self.inflight.load(Ordering::Relaxed)
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
     }
 }
 
@@ -127,25 +141,46 @@ where
     let (tx, rx) = std_mpsc::channel::<Job>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
     let inflight = Arc::new(AtomicUsize::new(0));
-    let thread = std::thread::spawn(move || {
-        let (mut engine, mut tokenizer) = match factory() {
-            Ok(pair) => {
-                let _ = ready_tx.send(Ok(()));
-                pair
+    let dead = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let dead = Arc::clone(&dead);
+        std::thread::spawn(move || {
+            let (mut engine, mut tokenizer) = match factory() {
+                Ok(pair) => {
+                    let _ = ready_tx.send(Ok(()));
+                    pair
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            while let Ok(job) = rx.recv() {
+                // A panic (e.g. capacity overflow) or a fatal engine
+                // error stops the worker instead of wedging it: health
+                // goes 503 and later requests get 503, never a process
+                // that looks alive but can only 500.
+                let fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_job(job, engine.as_mut(), tokenizer.as_mut(), &eos_ids)
+                })) {
+                    Ok(fatal) => fatal,
+                    Err(_) => {
+                        eprintln!("sm80-serve: engine worker panicked; marking engine dead");
+                        true
+                    }
+                };
+                if fatal {
+                    dead.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
-            Err(error) => {
-                let _ = ready_tx.send(Err(error));
-                return;
-            }
-        };
-        while let Ok(job) = rx.recv() {
-            run_job(job, engine.as_mut(), tokenizer.as_mut(), &eos_ids);
-        }
-    });
+        })
+    };
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(WorkerHandle {
             jobs: tx,
             inflight,
+            dead,
             thread: Some(thread),
         }),
         Ok(Err(error)) => Err(error),
@@ -153,7 +188,114 @@ where
     }
 }
 
-fn run_job(job: Job, engine: &mut dyn Engine, tokenizer: &mut dyn Tokenizer, eos_ids: &[i64]) {
+/// Helper input errors stay 400; timeouts are 500 and an unrecoverable
+/// helper is 503 (never a 400 the client could "fix" by resending).
+fn tokenizer_api_error(what: &str, error: TokenizerError) -> ApiError {
+    match error {
+        TokenizerError::Helper(message) => {
+            ApiError::bad_request(format!("{what} failed: {message}"))
+        }
+        TokenizerError::Timeout(message) => {
+            ApiError::internal(format!("{what} failed: {message}"))
+        }
+        TokenizerError::Unavailable(message) => {
+            ApiError::unavailable(format!("{what} failed: {message}"))
+        }
+    }
+}
+
+/// Bounded-window incremental detokenization: one decode per committed
+/// batch (MTP round / decode step) over at most the last
+/// `DETOK_WINDOW_MAX` ids, instead of one whole-prefix decode per token.
+/// Text for ids before the window (`head`) is committed only after a
+/// segment decode verifies as an exact prefix of the window decode, so
+/// a character split across the commit boundary just defers the commit.
+/// `finish` does one authoritative whole-prefix decode.
+struct WindowDetokenizer {
+    head: String,
+    start: usize,
+    prefix: PrefixDetokenizer,
+    decode_time: Duration,
+    decode_calls: usize,
+}
+
+const DETOK_WINDOW_KEEP: usize = 16;
+const DETOK_WINDOW_MAX: usize = 32;
+
+impl WindowDetokenizer {
+    fn new() -> Self {
+        Self {
+            head: String::new(),
+            start: 0,
+            prefix: PrefixDetokenizer::default(),
+            decode_time: Duration::ZERO,
+            decode_calls: 0,
+        }
+    }
+
+    fn decode_timed(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        ids: &[i32],
+    ) -> Result<String, TokenizerError> {
+        let started = Instant::now();
+        let result = tokenizer.decode(ids);
+        self.decode_time += started.elapsed();
+        self.decode_calls += 1;
+        result
+    }
+
+    fn push_batch(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        ids: &[i32],
+    ) -> Result<String, TokenizerError> {
+        let mut window = self.decode_timed(tokenizer, &ids[self.start..])?;
+        if ids.len() - self.start > DETOK_WINDOW_MAX {
+            let mut commit = ids.len() - self.start - DETOK_WINDOW_KEEP;
+            // A split multi-byte character at the commit point makes the
+            // segment decode end in U+FFFD and fail the prefix check;
+            // backing off a few ids finds a clean boundary.
+            for _ in 0..4 {
+                if commit == 0 {
+                    break;
+                }
+                let segment =
+                    self.decode_timed(tokenizer, &ids[self.start..self.start + commit])?;
+                if let Some(rest) = window.strip_prefix(&segment) {
+                    let rest = rest.to_owned();
+                    self.head.push_str(&segment);
+                    self.start += commit;
+                    window = rest;
+                    break;
+                }
+                commit -= 1;
+            }
+        }
+        let full = format!("{}{window}", self.head);
+        Ok(self.prefix.push(&full, false))
+    }
+
+    /// Final whole-prefix decode; returns (full text, unstreamed tail).
+    fn finish(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        ids: &[i32],
+    ) -> Result<(String, String), TokenizerError> {
+        let text = self.decode_timed(tokenizer, ids)?;
+        let tail = self.prefix.push(&text, true);
+        Ok((text, tail))
+    }
+}
+
+/// Returns true when the engine must be marked dead (executor error:
+/// state may hold an uncommitted step and `reset()` cannot be trusted).
+fn run_job(
+    job: Job,
+    engine: &mut dyn Engine,
+    tokenizer: &mut dyn Tokenizer,
+    eos_ids: &[i64],
+) -> bool {
     let Job {
         request,
         events,
@@ -163,63 +305,70 @@ fn run_job(job: Job, engine: &mut dyn Engine, tokenizer: &mut dyn Tokenizer, eos
     let send = |event: Event| events.send(event).is_ok();
     if cancel.load(Ordering::Relaxed) {
         let _ = send(Event::Aborted);
-        return;
+        return false;
     }
+    let started = Instant::now();
     let prompt_ids =
         match tokenizer.encode_chat(&request.messages, request.chat_template_kwargs.as_ref()) {
             Ok(ids) => ids,
             Err(error) => {
-                let _ = send(Event::Failed(ApiError::bad_request(format!(
-                    "tokenization failed: {error}"
-                ))));
-                return;
+                let _ = send(Event::Failed(tokenizer_api_error("tokenization", error)));
+                return false;
             }
         };
     let prompt_tokens = prompt_ids.len();
     if let Err(error) = engine.validate(prompt_tokens, request.max_tokens) {
         let _ = send(Event::Failed(error));
-        return;
+        return false;
     }
     if !send(Event::Started { prompt_tokens }) {
-        return;
+        return false;
     }
-    let mut ids: Vec<i32> = Vec::with_capacity(request.max_tokens);
-    let mut detokenizer = PrefixDetokenizer::default();
+    // Capped upfront allocation: max_tokens is parse-bounded by the
+    // context, but never trust it with a raw with_capacity again.
+    let mut ids: Vec<i32> = Vec::with_capacity(request.max_tokens.min(1024));
+    let mut detokenizer = WindowDetokenizer::new();
     let mut completion_tokens = 0usize;
-    let mut decode_error: Option<String> = None;
+    let mut decode_error: Option<TokenizerError> = None;
     let mut cancelled = false;
-    let outcome = engine.generate(&prompt_ids, request.max_tokens, eos_ids, &mut |token| {
+    let outcome = engine.generate(&prompt_ids, request.max_tokens, eos_ids, &mut |batch| {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             return false;
         }
-        ids.push(token);
-        completion_tokens += 1;
-        match tokenizer.decode(&ids) {
-            Ok(decoded) => {
-                let delta = detokenizer.push(&decoded, false);
-                delta.is_empty() || events.send(Event::Delta(delta)).is_ok()
-            }
+        ids.extend_from_slice(batch);
+        completion_tokens += batch.len();
+        match detokenizer.push_batch(&mut *tokenizer, &ids) {
+            Ok(delta) => delta.is_empty() || events.send(Event::Delta(delta)).is_ok(),
             Err(error) => {
                 decode_error = Some(error);
                 false
             }
         }
     });
+    let log = |status: &str, detokenizer: &WindowDetokenizer| {
+        eprintln!(
+            "sm80-serve request: status={status} prompt_tokens={prompt_tokens} \
+             completion_tokens={completion_tokens} generated_ids={ids:?} \
+             detokenize_ms={:.3} decode_calls={} total_ms={:.3}",
+            detokenizer.decode_time.as_secs_f64() * 1e3,
+            detokenizer.decode_calls,
+            started.elapsed().as_secs_f64() * 1e3,
+        );
+    };
     match outcome {
         Ok(GenerateOutcome::Finished { stop }) => {
-            let text = match tokenizer.decode(&ids) {
-                Ok(text) => text,
+            let (text, tail) = match detokenizer.finish(tokenizer, &ids) {
+                Ok(pair) => pair,
                 Err(error) => {
-                    let _ = send(Event::Failed(ApiError::internal(format!(
-                        "detokenization failed: {error}"
-                    ))));
-                    return;
+                    log("detokenize_failed", &detokenizer);
+                    let _ = send(Event::Failed(tokenizer_api_error("detokenization", error)));
+                    return false;
                 }
             };
-            let tail = detokenizer.push(&text, true);
+            log(if stop { "stop" } else { "length" }, &detokenizer);
             if !tail.is_empty() && !send(Event::Delta(tail)) {
-                return;
+                return false;
             }
             let _ = send(Event::Finished {
                 finish_reason: if stop { "stop" } else { "length" },
@@ -227,19 +376,24 @@ fn run_job(job: Job, engine: &mut dyn Engine, tokenizer: &mut dyn Tokenizer, eos
                 completion_tokens,
                 text,
             });
+            false
         }
         Ok(GenerateOutcome::Aborted) => {
             if let Some(error) = decode_error {
-                let _ = send(Event::Failed(ApiError::internal(format!(
-                    "detokenization failed: {error}"
-                ))));
+                log("detokenize_failed", &detokenizer);
+                let _ = send(Event::Failed(tokenizer_api_error("detokenization", error)));
             } else {
                 let _ = cancelled;
+                log("aborted", &detokenizer);
                 let _ = send(Event::Aborted);
             }
+            false
         }
         Err(error) => {
+            log("engine_failed", &detokenizer);
+            eprintln!("sm80-serve: engine failed mid-request ({error}); marking engine dead");
             let _ = send(Event::Failed(error));
+            true
         }
     }
 }
@@ -255,6 +409,7 @@ struct AppState {
     config: Arc<ServeConfig>,
     jobs: std_mpsc::Sender<Job>,
     inflight: Arc<AtomicUsize>,
+    dead: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -280,6 +435,7 @@ impl Server {
             config: Arc::new(config),
             jobs: worker.jobs.clone(),
             inflight: Arc::clone(&worker.inflight),
+            dead: Arc::clone(&worker.dead),
             next_id: Arc::new(AtomicU64::new(1)),
         };
         let task = tokio::spawn(async move {
@@ -322,10 +478,19 @@ async fn route(
         ),
         (&Method::GET, "/health") => {
             let inflight = state.inflight.load(Ordering::Relaxed);
-            json_response(
-                StatusCode::OK,
-                json!({"status": "ok", "busy": inflight > 0, "inflight": inflight}),
-            )
+            if state.dead.load(Ordering::Relaxed) {
+                // Fatal engine failure: report unhealthy so a supervisor
+                // restarts the process instead of routing to a zombie.
+                json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"status": "engine_dead", "busy": inflight > 0, "inflight": inflight}),
+                )
+            } else {
+                json_response(
+                    StatusCode::OK,
+                    json!({"status": "ok", "busy": inflight > 0, "inflight": inflight}),
+                )
+            }
         }
         _ => api_error_response(&ApiError::not_found("not found")),
     };
@@ -366,12 +531,36 @@ async fn chat(
     request: HttpRequest<hyper::body::Incoming>,
     state: AppState,
 ) -> Response<ResponseBody> {
+    if state.dead.load(Ordering::Relaxed) {
+        return api_error_response(&ApiError::unavailable(
+            "engine worker died after a fatal error; restart sm80-serve",
+        ));
+    }
+    let oversized = request
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|len| len > MAX_BODY_BYTES);
+    if oversized {
+        return api_error_response(&ApiError::payload_too_large(format!(
+            "request body exceeds {MAX_BODY_BYTES} bytes"
+        )));
+    }
     let body = match http_body_util::Limited::new(request.into_body(), MAX_BODY_BYTES)
         .collect()
         .await
     {
         Ok(body) => body.to_bytes(),
         Err(error) => {
+            if error
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return api_error_response(&ApiError::payload_too_large(format!(
+                    "request body exceeds {MAX_BODY_BYTES} bytes"
+                )));
+            }
             return api_error_response(&ApiError::bad_request(format!(
                 "could not read request body: {error}"
             )));
@@ -381,6 +570,7 @@ async fn chat(
         &body,
         &state.config.model,
         state.config.default_max_tokens,
+        state.config.max_context,
         state.config.allow_nongreedy_as_greedy,
     ) {
         Ok(prepared) => prepared,
@@ -411,7 +601,9 @@ async fn chat(
         _inflight: InFlight(Arc::clone(&state.inflight)),
     };
     if state.jobs.send(job).is_err() {
-        return api_error_response(&ApiError::internal("engine worker is not running"));
+        return api_error_response(&ApiError::unavailable(
+            "engine worker is not running; restart sm80-serve",
+        ));
     }
     let lease = CancelLease(cancel);
     let id = format!("chatcmpl-{}", state.next_id.fetch_add(1, Ordering::Relaxed));
@@ -775,6 +967,105 @@ mod tests {
         let response = post(&harness3, chat_body("")).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         text(response).await;
+    }
+
+    #[tokio::test]
+    async fn huge_max_completion_tokens_is_400_and_engine_survives() {
+        // Regression (H1): this body used to panic the worker thread
+        // (capacity overflow) and wedge every later request at 500
+        // while /health kept saying ok.
+        let harness = make_harness(MockEngine::default(), ServeConfig::default());
+        let response = post(
+            &harness,
+            chat_body(r#","max_completion_tokens":18446744073709551615"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        text(response).await;
+        let client = client();
+        let health = client
+            .request(
+                HttpRequest::get(format!("http://{}/health", harness.server.address))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        text(health).await;
+        let response = post(&harness, chat_body(r#","max_tokens":16"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        text(response).await;
+    }
+
+    #[tokio::test]
+    async fn mid_step_engine_failure_marks_engine_dead_503() {
+        // An executor Err mid-step can leave uncommitted state, so the
+        // worker stops: this request 500s, /health and later chats 503.
+        let harness = make_harness(
+            MockEngine {
+                fail_after: Some(2),
+                ..MockEngine::default()
+            },
+            ServeConfig::default(),
+        );
+        let response = post(&harness, chat_body(r#","max_tokens":16"#)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        text(response).await;
+        let client = client();
+        let health = client
+            .request(
+                HttpRequest::get(format!("http://{}/health", harness.server.address))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let value: serde_json::Value = serde_json::from_str(&text(health).await).unwrap();
+        assert_eq!(value["status"], "engine_dead");
+        let response = post(&harness, chat_body("")).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        text(response).await;
+        assert!(harness._worker.is_dead());
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_413() {
+        let harness = make_harness(MockEngine::default(), ServeConfig::default());
+        let big = Bytes::from(vec![b'x'; MAX_BODY_BYTES + 1]);
+        let response = post(&harness, big).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::from_u16(413).unwrap()
+        );
+        text(response).await;
+    }
+
+    #[test]
+    fn window_detokenizer_is_bounded_and_exact_across_split_utf8() {
+        let mut tokenizer = MockTokenizer::default();
+        let mut detokenizer = WindowDetokenizer::new();
+        let expected = "café 😀 ".repeat(40); // 400 byte-tokens + EOS
+        let ids = mock_reply_ids(&expected);
+        let mut so_far: Vec<i32> = Vec::new();
+        let mut streamed = String::new();
+        for batch in ids.chunks(4) {
+            so_far.extend_from_slice(batch);
+            streamed.push_str(&detokenizer.push_batch(&mut tokenizer, &so_far).unwrap());
+        }
+        let (text, tail) = detokenizer.finish(&mut tokenizer, &so_far).unwrap();
+        streamed.push_str(&tail);
+        assert_eq!(streamed, expected);
+        assert_eq!(text, expected);
+        // Whole-prefix per token would decode ~80k ids in total; the
+        // bounded window stays near n * window, plus the final decode.
+        assert!(
+            tokenizer.decoded_ids < ids.len() * 50,
+            "decoded {} ids for {} tokens",
+            tokenizer.decoded_ids,
+            ids.len()
+        );
     }
 
     #[tokio::test]

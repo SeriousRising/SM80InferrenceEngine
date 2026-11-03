@@ -21,7 +21,7 @@ use crate::executor::{
 };
 
 use super::openai::ApiError;
-use super::tokenizer::TokenizerCommand;
+use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
 
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
 #[derive(Clone)]
@@ -41,6 +41,7 @@ pub struct EngineConfig {
     pub python: PathBuf,
     pub tokenizer_helper: PathBuf,
     pub tokenizer_command: Option<PathBuf>,
+    pub tokenizer_timeout: std::time::Duration,
     pub options: ExecutorOptions,
     gemm: String,
     cublaslt: Option<PathBuf>,
@@ -64,6 +65,7 @@ impl Default for EngineConfig {
             python: PathBuf::from("python3"),
             tokenizer_helper: PathBuf::from("../tools/tokenize_prompt.py"),
             tokenizer_command: None,
+            tokenizer_timeout: DEFAULT_READ_TIMEOUT,
             options: ExecutorOptions::default(),
             gemm: "triton".to_owned(),
             cublaslt: None,
@@ -76,6 +78,7 @@ pub const ENGINE_USAGE: &str = "\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
  --eos-id N                   override checkpoint text_config.eos_token_id\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
+ --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path at M<=5 (default legacy; projections unchanged)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
@@ -121,6 +124,7 @@ impl EngineConfig {
             | "--python"
             | "--tokenizer-helper"
             | "--tokenizer-command"
+            | "--tokenizer-timeout-secs"
             | "--gemm"
             | "--hc-kernels"
             | "--gemm-triton-ops"
@@ -205,6 +209,17 @@ impl EngineConfig {
             "--python" => self.python = PathBuf::from(value),
             "--tokenizer-helper" => self.tokenizer_helper = PathBuf::from(value),
             "--tokenizer-command" => self.tokenizer_command = Some(PathBuf::from(value)),
+            "--tokenizer-timeout-secs" => {
+                self.tokenizer_timeout = std::time::Duration::from_secs(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|secs| *secs > 0)
+                        .ok_or_else(|| {
+                            "--tokenizer-timeout-secs must be a positive integer".to_owned()
+                        })?,
+                )
+            }
             "--gemm" => self.gemm = value,
             "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value)?,
             "--gemm-triton-ops" => {
@@ -307,6 +322,7 @@ impl EngineConfig {
             python: self.python.clone(),
             helper: self.tokenizer_helper.clone(),
             command: self.tokenizer_command.clone(),
+            read_timeout: self.tokenizer_timeout,
             checkpoint_dir: self
                 .options
                 .host_dir
@@ -601,10 +617,12 @@ pub enum GenerateOutcome {
     Aborted,
 }
 
-/// One greedy generation at a time. `emit` receives every generated id
-/// (including a terminating EOS) and returns false to abort; aborting is
-/// only observed between committed chunks/rounds, so engine state stays
-/// releasable and the next request starts from a reset.
+/// One greedy generation at a time. `emit` receives each committed
+/// batch of generated ids (one prefill/decode step, or one MTP verify
+/// round including a terminating EOS) and returns false to abort;
+/// aborting is only observed between committed chunks/rounds, so engine
+/// state stays releasable and the next request starts from a reset.
+/// Batching lets the caller detokenize once per round, not per token.
 ///
 /// Not `Send`: the native executor owns `Rc`/`RefCell` CUDA bookkeeping.
 /// Engines are constructed on, and only ever used by, the worker thread
@@ -622,7 +640,7 @@ pub trait Engine {
         prompt_ids: &[i64],
         max_tokens: usize,
         eos_ids: &[i64],
-        emit: &mut dyn FnMut(i32) -> bool,
+        emit: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<GenerateOutcome, ApiError>;
 }
 
@@ -653,7 +671,7 @@ impl NativeEngine {
         prompt_ids: &[i64],
         max_tokens: usize,
         eos_ids: &[i64],
-        emit: &mut dyn FnMut(i32) -> bool,
+        emit: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         self.validate(prompt_ids.len(), max_tokens)?;
@@ -707,7 +725,7 @@ impl NativeEngine {
             if is_last {
                 last_token = step.next_token;
                 generated += 1;
-                if !emit(last_token) {
+                if !emit(&[last_token]) {
                     return Ok(GenerateOutcome::Aborted);
                 }
                 stopped = eos_ids.contains(&i64::from(last_token));
@@ -722,16 +740,20 @@ impl NativeEngine {
                     .verify_round(current, &drafts, Vec::new())
                     .map_err(internal)?;
                 let remaining = max_tokens - generated;
+                // One emit per verify round, truncated at the cap and at
+                // (and including) the first EOS, as the per-token loop did.
+                let mut batch: Vec<i32> = Vec::new();
                 for token in accepted.emitted.iter().take(remaining) {
+                    batch.push(*token);
                     last_token = *token;
                     generated += 1;
-                    if !emit(last_token) {
-                        return Ok(GenerateOutcome::Aborted);
-                    }
                     if eos_ids.contains(&i64::from(last_token)) {
                         stopped = true;
                         break;
                     }
+                }
+                if !batch.is_empty() && !emit(&batch) {
+                    return Ok(GenerateOutcome::Aborted);
                 }
                 if !stopped && generated < max_tokens {
                     self.generator
@@ -762,7 +784,7 @@ impl NativeEngine {
                 .map_err(internal)?;
             last_token = step.next_token;
             generated += 1;
-            if !emit(last_token) {
+            if !emit(&[last_token]) {
                 return Ok(GenerateOutcome::Aborted);
             }
             stopped = eos_ids.contains(&i64::from(last_token));
@@ -775,7 +797,11 @@ impl Engine for NativeEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
         // MTP verify/draft steps touch up to `mtp` speculative positions
         // past the last emitted token (sm80-generate reserves them too).
-        if prompt_tokens + max_tokens + self.mtp > self.max_context {
+        // Checked: an unchecked sum wraps in release for huge max_tokens.
+        let needed = prompt_tokens
+            .checked_add(max_tokens)
+            .and_then(|sum| sum.checked_add(self.mtp));
+        if needed.is_none_or(|needed| needed > self.max_context) {
             return Err(ApiError::bad_request(format!(
                 "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus drafts ({}) \
                  exceeds the {}-position context",
@@ -790,7 +816,7 @@ impl Engine for NativeEngine {
         prompt_ids: &[i64],
         max_tokens: usize,
         eos_ids: &[i64],
-        emit: &mut dyn FnMut(i32) -> bool,
+        emit: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
         self.run(prompt_ids, max_tokens, eos_ids, emit)
     }
@@ -804,6 +830,9 @@ pub struct MockEngine {
     pub replies: std::collections::VecDeque<Vec<i32>>,
     pub max_context: usize,
     pub fail: bool,
+    /// Emit this many tokens, then fail mid-generation (injected
+    /// executor error; exercises the dead-engine path).
+    pub fail_after: Option<usize>,
     /// Sleep per emitted token (exercises queueing/disconnect paths).
     pub token_delay: std::time::Duration,
     pub calls: usize,
@@ -817,6 +846,7 @@ impl Default for MockEngine {
             replies: std::collections::VecDeque::new(),
             max_context: DEFAULT_MAX_CONTEXT,
             fail: false,
+            fail_after: None,
             token_delay: std::time::Duration::ZERO,
             calls: 0,
         }
@@ -825,7 +855,8 @@ impl Default for MockEngine {
 
 impl Engine for MockEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        if prompt_tokens + max_tokens > self.max_context {
+        let needed = prompt_tokens.checked_add(max_tokens);
+        if needed.is_none_or(|needed| needed > self.max_context) {
             return Err(ApiError::bad_request(format!(
                 "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) exceeds the {}-position context",
                 self.max_context
@@ -839,7 +870,7 @@ impl Engine for MockEngine {
         prompt_ids: &[i64],
         max_tokens: usize,
         eos_ids: &[i64],
-        emit: &mut dyn FnMut(i32) -> bool,
+        emit: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
         self.calls += 1;
         self.validate(prompt_ids.len(), max_tokens)?;
@@ -850,18 +881,30 @@ impl Engine for MockEngine {
             .replies
             .pop_front()
             .unwrap_or_else(|| self.reply.clone());
+        // Tokens this call would emit, truncated at the cap, EOS, and
+        // the injected mid-step failure point; sent in batches of up to
+        // four, like an MTP verify round.
+        let limit = max_tokens.min(self.fail_after.unwrap_or(usize::MAX));
+        let mut tokens: Vec<i32> = Vec::new();
         let mut stop = false;
-        for token in reply.iter().take(max_tokens) {
-            if !self.token_delay.is_zero() {
-                std::thread::sleep(self.token_delay);
-            }
-            if !emit(*token) {
-                return Ok(GenerateOutcome::Aborted);
-            }
+        for token in reply.iter().take(limit) {
+            tokens.push(*token);
             if eos_ids.contains(&i64::from(*token)) {
                 stop = true;
                 break;
             }
+        }
+        let failed = self.fail_after == Some(tokens.len()) && !stop;
+        for batch in tokens.chunks(4) {
+            if !self.token_delay.is_zero() {
+                std::thread::sleep(self.token_delay * batch.len() as u32);
+            }
+            if !emit(batch) {
+                return Ok(GenerateOutcome::Aborted);
+            }
+        }
+        if failed {
+            return Err(ApiError::internal("mock engine failure mid-step"));
         }
         Ok(GenerateOutcome::Finished { stop })
     }
@@ -938,6 +981,12 @@ mod tests {
         );
         std::fs::write(&file, "[1, 2, 2]").unwrap();
         assert!(load_draft_vocab(&file, None).is_err(), "duplicate id");
+        std::fs::write(&file, "[-1, 5]").unwrap();
+        assert!(load_draft_vocab(&file, None).is_err(), "negative id");
+        std::fs::write(&file, "[7, 1.5]").unwrap();
+        assert!(load_draft_vocab(&file, None).is_err(), "non-integer id");
+        std::fs::write(&file, "[7, \"11\"]").unwrap();
+        assert!(load_draft_vocab(&file, None).is_err(), "string id");
         std::fs::write(&file, "{\"ids\": [1]}").unwrap();
         assert!(load_draft_vocab(&file, None).is_err(), "not a list");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -962,8 +1011,8 @@ mod tests {
         };
         let mut emitted = Vec::new();
         let outcome = engine
-            .generate(&[1, 2], 10, &[256], &mut |token| {
-                emitted.push(token);
+            .generate(&[1, 2], 10, &[256], &mut |batch| {
+                emitted.extend_from_slice(batch);
                 true
             })
             .unwrap();
@@ -974,5 +1023,24 @@ mod tests {
         let outcome = engine.generate(&[1], 4, &[256], &mut |_| false).unwrap();
         assert_eq!(outcome, GenerateOutcome::Aborted);
         assert!(engine.generate(&[1], 99999, &[256], &mut |_| true).is_err());
+        // Checked arithmetic (H1): a wrapping sum must not pass validate.
+        assert_eq!(
+            engine.validate(27, usize::MAX).unwrap_err().status,
+            400
+        );
+        // Injected mid-step failure emits its tokens, then errs.
+        let mut engine = MockEngine {
+            fail_after: Some(2),
+            ..MockEngine::default()
+        };
+        let mut emitted = Vec::new();
+        let error = engine
+            .generate(&[1], 10, &[256], &mut |batch| {
+                emitted.extend_from_slice(batch);
+                true
+            })
+            .unwrap_err();
+        assert_eq!(error.status, 500);
+        assert_eq!(emitted.len(), 2);
     }
 }

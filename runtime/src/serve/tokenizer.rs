@@ -8,10 +8,45 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::openai::Message;
+
+/// How a tokenizer call failed, so the HTTP layer can keep helper-level
+/// input errors as 400 while timeouts/unavailable helpers are 500/503.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TokenizerError {
+    /// The helper rejected the input (bad messages/template): HTTP 400.
+    Helper(String),
+    /// No reply within the read timeout; helper killed + respawned: 500.
+    Timeout(String),
+    /// Helper unreachable even after a respawn: HTTP 503.
+    Unavailable(String),
+}
+
+impl TokenizerError {
+    pub fn helper(message: impl Into<String>) -> Self {
+        Self::Helper(message.into())
+    }
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self::Unavailable(message.into())
+    }
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Helper(message) | Self::Timeout(message) | Self::Unavailable(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for TokenizerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+impl std::error::Error for TokenizerError {}
 
 pub trait Tokenizer {
     /// Applies the checkpoint chat template. `chat_template_kwargs` is the
@@ -21,24 +56,31 @@ pub trait Tokenizer {
         &mut self,
         messages: &[Message],
         chat_template_kwargs: Option<&Value>,
-    ) -> Result<Vec<i64>, String>;
+    ) -> Result<Vec<i64>, TokenizerError>;
     /// Decodes ids with special tokens skipped (EOS renders as nothing).
-    fn decode(&mut self, ids: &[i32]) -> Result<String, String>;
+    fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError>;
 }
 
 /// How to spawn the persistent helper: either an explicit command
 /// (`--tokenizer-command`, e.g. tools/tokenize_image.sh) or
 /// `python tools/tokenize_prompt.py` (`--python` / `--tokenizer-helper`).
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 pub struct TokenizerCommand {
     pub python: PathBuf,
     pub helper: PathBuf,
     pub command: Option<PathBuf>,
     pub checkpoint_dir: PathBuf,
+    /// Per-call reply deadline; on expiry the helper is killed and
+    /// respawned and the call fails (see `PersistentTokenizer`).
+    pub read_timeout: Duration,
 }
 
+type LineResult = Result<String, String>;
+
 impl TokenizerCommand {
-    fn spawn(&self) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), String> {
+    fn spawn(&self) -> Result<(Child, ChildStdin, mpsc::Receiver<LineResult>), String> {
         let mut command = if let Some(path) = &self.command {
             Command::new(path)
         } else {
@@ -59,24 +101,42 @@ impl TokenizerCommand {
             .stdin
             .take()
             .ok_or_else(|| "tokenizer helper has no stdin".to_owned())?;
-        let stdout = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| "tokenizer helper has no stdout".to_owned())?,
-        );
-        Ok((child, stdin, stdout))
+        let stdout: ChildStdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "tokenizer helper has no stdout".to_owned())?;
+        // A reader thread owns the blocking pipe so callers can bound
+        // every reply with recv_timeout; it exits on EOF/kill.
+        let (tx, rx) = mpsc::channel::<LineResult>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                let result = match reader.read_line(&mut line) {
+                    Ok(0) => Err("tokenizer helper exited".to_owned()),
+                    Ok(_) => Ok(line),
+                    Err(error) => Err(format!("tokenizer read failed: {error}")),
+                };
+                let done = result.is_err();
+                if tx.send(result).is_err() || done {
+                    break;
+                }
+            }
+        });
+        Ok((child, stdin, rx))
     }
 }
 
-/// One long-lived helper process; a failed call is retried once against a
-/// freshly spawned helper (the request that killed it is not replayed
-/// beyond that single retry, and a second failure surfaces as an error).
+/// One long-lived helper process; a transport-failed call is retried
+/// once against a freshly spawned helper. A call that exceeds
+/// `spec.read_timeout` is not retried (it would likely time out again):
+/// the helper is killed and respawned so the next request starts clean,
+/// and this call fails with [`TokenizerError::Timeout`].
 pub struct PersistentTokenizer {
     spec: TokenizerCommand,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
+    lines: Option<mpsc::Receiver<LineResult>>,
 }
 
 impl PersistentTokenizer {
@@ -85,7 +145,7 @@ impl PersistentTokenizer {
             spec,
             child: None,
             stdin: None,
-            stdout: None,
+            lines: None,
         };
         tokenizer.respawn()?;
         Ok(tokenizer)
@@ -93,65 +153,76 @@ impl PersistentTokenizer {
 
     fn respawn(&mut self) -> Result<(), String> {
         self.kill();
-        let (child, stdin, stdout) = self.spec.spawn()?;
+        let (child, stdin, lines) = self.spec.spawn()?;
         self.child = Some(child);
         self.stdin = Some(stdin);
-        self.stdout = Some(stdout);
+        self.lines = Some(lines);
         Ok(())
     }
 
     fn kill(&mut self) {
         self.stdin = None;
-        self.stdout = None;
+        self.lines = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
 
-    fn call_once(&mut self, request: &Value) -> Result<Value, String> {
+    fn call_once(&mut self, request: &Value) -> Result<Value, TokenizerError> {
         let stdin = self
             .stdin
             .as_mut()
-            .ok_or_else(|| "tokenizer helper is not running".to_owned())?;
-        writeln!(stdin, "{request}").map_err(|e| format!("tokenizer write failed: {e}"))?;
-        stdin
-            .flush()
-            .map_err(|e| format!("tokenizer write failed: {e}"))?;
-        let stdout = self
-            .stdout
-            .as_mut()
-            .ok_or_else(|| "tokenizer helper is not running".to_owned())?;
-        let mut line = String::new();
-        let read = stdout
-            .read_line(&mut line)
-            .map_err(|e| format!("tokenizer read failed: {e}"))?;
-        if read == 0 {
-            return Err("tokenizer helper exited".to_owned());
-        }
-        let response: Value = serde_json::from_str(line.trim())
-            .map_err(|e| format!("tokenizer returned invalid JSON: {e}"))?;
+            .ok_or_else(|| TokenizerError::unavailable("tokenizer helper is not running"))?;
+        writeln!(stdin, "{request}")
+            .and_then(|()| stdin.flush())
+            .map_err(|e| TokenizerError::unavailable(format!("tokenizer write failed: {e}")))?;
+        let lines = self
+            .lines
+            .as_ref()
+            .ok_or_else(|| TokenizerError::unavailable("tokenizer helper is not running"))?;
+        let line = match lines.recv_timeout(self.spec.read_timeout) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => return Err(TokenizerError::unavailable(error)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(TokenizerError::unavailable("tokenizer helper exited"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let timeout = self.spec.read_timeout;
+                // Kill + respawn for the next request; this one fails.
+                match self.respawn() {
+                    Ok(()) => {
+                        return Err(TokenizerError::Timeout(format!(
+                            "tokenizer helper did not reply within {timeout:?}; killed and respawned"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(TokenizerError::unavailable(format!(
+                            "tokenizer helper timed out after {timeout:?}; respawn failed: {error}"
+                        )));
+                    }
+                }
+            }
+        };
+        let response: Value = serde_json::from_str(line.trim()).map_err(|e| {
+            TokenizerError::unavailable(format!("tokenizer returned invalid JSON: {e}"))
+        })?;
         if let Some(error) = response.get("error").and_then(Value::as_str) {
-            return Err(format!("tokenizer helper: {error}"));
+            return Err(TokenizerError::helper(format!("tokenizer helper: {error}")));
         }
         Ok(response)
     }
 
-    fn call(&mut self, request: &Value) -> Result<Value, String> {
+    fn call(&mut self, request: &Value) -> Result<Value, TokenizerError> {
         match self.call_once(request) {
             Ok(response) => Ok(response),
+            // Helper-level errors are input problems on a live process;
+            // timeouts already respawned inside call_once. Neither retries.
+            Err(error @ (TokenizerError::Helper(_) | TokenizerError::Timeout(_))) => Err(error),
             Err(first) => {
-                // Helper-level errors (bad messages, template failures) come
-                // back on a live process; only transport deaths respawn.
-                let alive = self
-                    .child
-                    .as_mut()
-                    .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                if alive && first.starts_with("tokenizer helper:") {
-                    return Err(first);
-                }
-                self.respawn()
-                    .map_err(|e| format!("{first}; respawn failed: {e}"))?;
+                self.respawn().map_err(|e| {
+                    TokenizerError::unavailable(format!("{first}; respawn failed: {e}"))
+                })?;
                 self.call_once(request)
             }
         }
@@ -169,7 +240,7 @@ impl Tokenizer for PersistentTokenizer {
         &mut self,
         messages: &[Message],
         chat_template_kwargs: Option<&Value>,
-    ) -> Result<Vec<i64>, String> {
+    ) -> Result<Vec<i64>, TokenizerError> {
         let messages: Vec<Value> = messages
             .iter()
             .map(|m| json!({"role": m.role, "content": m.content}))
@@ -181,20 +252,20 @@ impl Tokenizer for PersistentTokenizer {
         }))?;
         let ids = response["prompt_ids"]
             .as_array()
-            .ok_or_else(|| "tokenizer helper returned no prompt_ids".to_owned())?
+            .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no prompt_ids"))?
             .iter()
             .map(|id| {
                 id.as_i64()
-                    .ok_or_else(|| "tokenizer returned a non-integer id".to_owned())
+                    .ok_or_else(|| TokenizerError::unavailable("tokenizer returned a non-integer id"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if ids.is_empty() {
-            return Err("the templated prompt is empty".to_owned());
+            return Err(TokenizerError::helper("the templated prompt is empty"));
         }
         Ok(ids)
     }
 
-    fn decode(&mut self, ids: &[i32]) -> Result<String, String> {
+    fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
         if ids.is_empty() {
             return Ok(String::new());
         }
@@ -202,7 +273,7 @@ impl Tokenizer for PersistentTokenizer {
         response["text"]
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| "tokenizer helper returned no text".to_owned())
+            .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no text"))
     }
 }
 
@@ -215,6 +286,9 @@ pub struct MockTokenizer {
     /// Pre-programmed encode result; overrides the byte encoding.
     pub encoded: Option<Vec<i64>>,
     pub fail_encode: bool,
+    /// Total ids passed to `decode` across calls (bounded-window checks).
+    pub decoded_ids: usize,
+    pub decode_calls: usize,
 }
 
 pub const MOCK_EOS: i32 = 256;
@@ -225,6 +299,8 @@ impl Default for MockTokenizer {
             specials: HashMap::from([(MOCK_EOS, "<|im_end|>".to_owned())]),
             encoded: None,
             fail_encode: false,
+            decoded_ids: 0,
+            decode_calls: 0,
         }
     }
 }
@@ -234,9 +310,9 @@ impl Tokenizer for MockTokenizer {
         &mut self,
         messages: &[Message],
         _chat_template_kwargs: Option<&Value>,
-    ) -> Result<Vec<i64>, String> {
+    ) -> Result<Vec<i64>, TokenizerError> {
         if self.fail_encode {
-            return Err("mock tokenizer encode failure".to_owned());
+            return Err(TokenizerError::helper("mock tokenizer encode failure"));
         }
         if let Some(ids) = &self.encoded {
             return Ok(ids.clone());
@@ -249,12 +325,14 @@ impl Tokenizer for MockTokenizer {
             ids.extend(message.content.bytes().map(i64::from));
         }
         if ids.is_empty() {
-            return Err("the templated prompt is empty".to_owned());
+            return Err(TokenizerError::helper("the templated prompt is empty"));
         }
         Ok(ids)
     }
 
-    fn decode(&mut self, ids: &[i32]) -> Result<String, String> {
+    fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+        self.decode_calls += 1;
+        self.decoded_ids += ids.len();
         let bytes: Vec<u8> = ids
             .iter()
             .filter(|id| (0..=255).contains(*id))
@@ -319,6 +397,7 @@ mod tests {
             helper: script.clone(),
             command: None,
             checkpoint_dir: dir.clone(),
+            read_timeout: Duration::from_secs(5),
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let messages = [Message {
@@ -330,9 +409,45 @@ mod tests {
         let error = tokenizer
             .call(&json!({"op": "decode", "ids": [1], "bad": true}))
             .unwrap_err();
-        assert!(error.contains("template blew up"), "{error}");
+        assert!(error.message().contains("template blew up"), "{error}");
+        assert!(matches!(error, TokenizerError::Helper(_)));
         // A crashed helper respawns once and the retry succeeds.
         let _ = tokenizer.call(&json!({"op": "decode", "ids": [1], "explode": true}));
+        assert_eq!(tokenizer.decode(&[1]).unwrap(), "ok");
+        drop(tokenizer);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persistent_tokenizer_times_out_kills_and_respawns() {
+        let dir =
+            std::env::temp_dir().join(format!("sm80-serve-tok-hang-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hanging_tokenizer.py");
+        std::fs::write(
+            &script,
+            "import json,sys,time\n\
+             for line in sys.stdin:\n\
+             \x20   r=json.loads(line)\n\
+             \x20   if r.get('hang'): time.sleep(60)\n\
+             \x20   print(json.dumps({'text':'ok'}),flush=True)\n",
+        )
+        .unwrap();
+        let spec = TokenizerCommand {
+            python: PathBuf::from("python3"),
+            helper: script,
+            command: None,
+            checkpoint_dir: dir.clone(),
+            read_timeout: Duration::from_millis(300),
+        };
+        let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
+        let started = std::time::Instant::now();
+        let error = tokenizer
+            .call(&json!({"op": "decode", "ids": [1], "hang": true}))
+            .unwrap_err();
+        assert!(matches!(error, TokenizerError::Timeout(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5), "timeout fired");
+        // Killed + respawned: the next call succeeds on the fresh helper.
         assert_eq!(tokenizer.decode(&[1]).unwrap(), "ok");
         drop(tokenizer);
         std::fs::remove_dir_all(&dir).unwrap();

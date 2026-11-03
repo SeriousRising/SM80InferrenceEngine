@@ -57,6 +57,20 @@ impl ApiError {
             code: "internal_error",
         }
     }
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: 413,
+            message: message.into(),
+            code: "invalid_request_error",
+        }
+    }
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: 503,
+            message: message.into(),
+            code: "service_unavailable",
+        }
+    }
     pub fn body(&self) -> Value {
         json!({"error": {"message": self.message, "type": self.code, "code": self.code}})
     }
@@ -102,14 +116,28 @@ fn content_text(content: &Value) -> Result<String, ApiError> {
 fn positive_tokens(
     obj: &serde_json::Map<String, Value>,
     key: &str,
+    max_context: usize,
 ) -> Result<Option<usize>, ApiError> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .filter(|count| *count > 0)
-            .map(|count| Some(count as usize))
-            .ok_or_else(|| ApiError::bad_request(format!("{key} must be a positive integer"))),
+        Some(value) => {
+            // Reject before any cast/allocation: a u64::MAX cap cast to
+            // usize and added into a context check wraps in release and
+            // later panics Vec::with_capacity. No completion can exceed
+            // the context, so anything above it is a plain 400.
+            let count = value
+                .as_u64()
+                .filter(|count| *count > 0)
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!("{key} must be a positive integer"))
+                })?;
+            if count > max_context as u64 {
+                return Err(ApiError::bad_request(format!(
+                    "{key} ({count}) exceeds the {max_context}-position context"
+                )));
+            }
+            Ok(Some(count as usize))
+        }
     }
 }
 
@@ -131,6 +159,7 @@ pub fn parse_chat_request(
     body: &[u8],
     served_model: &str,
     default_max_tokens: usize,
+    max_context: usize,
     allow_nongreedy_as_greedy: bool,
 ) -> Result<ChatRequest, ApiError> {
     let value: Value = serde_json::from_slice(body)
@@ -179,9 +208,9 @@ pub fn parse_chat_request(
     }
 
     // max_completion_tokens wins over the deprecated max_tokens (OpenAI).
-    let max_tokens = positive_tokens(obj, "max_completion_tokens")?
-        .or(positive_tokens(obj, "max_tokens")?)
-        .unwrap_or(default_max_tokens);
+    let max_tokens = positive_tokens(obj, "max_completion_tokens", max_context)?
+        .or(positive_tokens(obj, "max_tokens", max_context)?)
+        .unwrap_or(default_max_tokens.min(max_context));
 
     let stream = match obj.get("stream") {
         None | Some(Value::Null) => false,
@@ -291,6 +320,21 @@ fn reject_sampling(obj: &serde_json::Map<String, Value>) -> Result<(), ApiError>
                 "{key} is not supported: {GREEDY}"
             )));
         }
+    }
+    // Neutral values: repetition_penalty 1.0 (no scaling), min_p 0.0 (off).
+    if let Some(penalty) = number(obj, "repetition_penalty")?
+        && penalty != 1.0
+    {
+        return Err(ApiError::bad_request(format!(
+            "repetition_penalty is not supported: {GREEDY}"
+        )));
+    }
+    if let Some(min_p) = number(obj, "min_p")?
+        && min_p != 0.0
+    {
+        return Err(ApiError::bad_request(format!(
+            "min_p is not supported: {GREEDY}"
+        )));
     }
     Ok(())
 }
@@ -435,7 +479,7 @@ mod tests {
     use super::*;
 
     fn parse(body: &str) -> Result<ChatRequest, ApiError> {
-        parse_chat_request(body.as_bytes(), "qwen3.8-flash-next", 128, false)
+        parse_chat_request(body.as_bytes(), "qwen3.8-flash-next", 128, 4096, false)
     }
 
     #[test]
@@ -470,6 +514,28 @@ mod tests {
     }
 
     #[test]
+    fn huge_max_tokens_is_400_at_parse_time() {
+        // Regression (H1): u64::MAX used to wrap the context check in
+        // release and then panic Vec::with_capacity on the worker.
+        for body in [
+            r#"{"messages":[{"role":"user","content":"x"}],"max_completion_tokens":18446744073709551615}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":18446744073709551615}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"max_completion_tokens":4097}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":99999}"#,
+        ] {
+            assert_eq!(parse(body).unwrap_err().status, 400, "{body}");
+        }
+        // Exactly the context is parseable (the worker still applies the
+        // prompt + drafts check), and neutral sampling values pass.
+        let req = parse(
+            r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":4096,
+                "repetition_penalty":1.0,"min_p":0.0}"#,
+        )
+        .unwrap();
+        assert_eq!(req.max_tokens, 4096);
+    }
+
+    #[test]
     fn text_parts_flatten_and_roles_pass_through() {
         let req = parse(
             r#"{"messages":[{"role":"system","content":"sys"},
@@ -488,6 +554,9 @@ mod tests {
             r#"{"messages":[{"role":"user","content":"x"}],"top_p":0.95}"#,
             r#"{"messages":[{"role":"user","content":"x"}],"top_k":20}"#,
             r#"{"messages":[{"role":"user","content":"x"}],"presence_penalty":0.5}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"repetition_penalty":1.05}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"repetition_penalty":0.9}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"min_p":0.05}"#,
         ] {
             let error = parse(body).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
@@ -498,6 +567,7 @@ mod tests {
             br#"{"messages":[{"role":"user","content":"x"}],"temperature":1.0}"#,
             "qwen3.8-flash-next",
             128,
+            4096,
             true,
         )
         .unwrap();
