@@ -86,8 +86,10 @@ const GEMV_MAX_M: u32 = 5;
 /// per weight plus an FP32 scale per output row, per layer.
 const SHARED_GATE_UP_N: usize = 1280;
 const SHARED_DOWN_K: usize = 640;
-pub const SHARED_INT8_LAYER_BYTES: usize =
-    SHARED_GATE_UP_N * HIDDEN_SIZE + SHARED_GATE_UP_N * 4 + HIDDEN_SIZE * SHARED_DOWN_K + HIDDEN_SIZE * 4;
+pub const SHARED_INT8_LAYER_BYTES: usize = SHARED_GATE_UP_N * HIDDEN_SIZE
+    + SHARED_GATE_UP_N * 4
+    + HIDDEN_SIZE * SHARED_DOWN_K
+    + HIDDEN_SIZE * 4;
 const SHARED_GATE_UP_Q: &str = "shared_expert.gate_up_proj.sm80_w8a16_q";
 const SHARED_GATE_UP_SCALE: &str = "shared_expert.gate_up_proj.sm80_w8a16_scale";
 const SHARED_DOWN_Q: &str = "shared_expert.down_proj.sm80_w8a16_q";
@@ -4336,14 +4338,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 SHARED_DOWN_K as u32,
             );
         }
-        let gate_up_build = match self.w8a16_build_for(
-            SHARED_GATE_UP_N as u32,
-            HIDDEN_SIZE as u32,
-            batch,
-        ) {
-            Some(build) => build,
-            None => self.kernel_variant("w8a16_gemm", W8A16_GEMV_VARIANT)?,
-        };
+        let gate_up_build =
+            match self.w8a16_build_for(SHARED_GATE_UP_N as u32, HIDDEN_SIZE as u32, batch) {
+                Some(build) => build,
+                None => self.kernel_variant("w8a16_gemm", W8A16_GEMV_VARIANT)?,
+            };
         self.launch_spec(
             "w8a16_gemm",
             gate_up_build,
@@ -4360,20 +4359,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (HIDDEN_SIZE as i32).into(),
             ],
         )?;
-        let (down_build, fused_silu) = match self.w8a16_build_for(
-            HIDDEN_SIZE as u32,
-            SHARED_DOWN_K as u32,
-            batch,
-        ) {
-            Some(build) => {
-                let fused = build.name == W8A16_GEMV_SILU_VARIANT;
-                (build, fused)
-            }
-            None => (
-                self.kernel_variant("w8a16_gemm", W8A16_GEMV_SILU_VARIANT)?,
-                true,
-            ),
-        };
+        let (down_build, fused_silu) =
+            match self.w8a16_build_for(HIDDEN_SIZE as u32, SHARED_DOWN_K as u32, batch) {
+                Some(build) => {
+                    let fused = build.name == W8A16_GEMV_SILU_VARIANT;
+                    (build, fused)
+                }
+                None => (
+                    self.kernel_variant("w8a16_gemm", W8A16_GEMV_SILU_VARIANT)?,
+                    true,
+                ),
+            };
         let down_input = if fused_silu {
             &self.scratch.shared_gate_up
         } else {

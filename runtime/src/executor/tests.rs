@@ -2218,7 +2218,10 @@ fn shared_int8_launches_gemvs_in_order_at_m_up_to_5() {
         // writes the shared output the reduce consumes, and the int8
         // weights/scales are distinct allocations from every activation.
         assert_eq!(down.arguments[0], gate_up.arguments[3]);
-        assert_eq!(gate_up.arguments[3], executor.scratch.shared_gate_up.address());
+        assert_eq!(
+            gate_up.arguments[3],
+            executor.scratch.shared_gate_up.address()
+        );
         assert_eq!(down.arguments[3], executor.scratch.shared_output.address());
         let reduce = &launches[position("moe_reduce_shared_gate_kernel")];
         assert_eq!(reduce.arguments[1], down.arguments[3]);
@@ -2231,8 +2234,7 @@ fn shared_int8_launches_gemvs_in_order_at_m_up_to_5() {
         assert_ne!(gate_up.arguments[1], gate_up.arguments[2]);
         assert_ne!(down.arguments[1], gate_up.arguments[1]);
         for launch in [gate_up, down] {
-            assert!(![launch.arguments[0], launch.arguments[3]]
-                .contains(&launch.arguments[1]));
+            assert!(![launch.arguments[0], launch.arguments[3]].contains(&launch.arguments[1]));
         }
     }
 
