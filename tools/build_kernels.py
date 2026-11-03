@@ -378,7 +378,7 @@ def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
         KernelSpec(
             "qsa_select", qsa.qsa_select_kernel,
             {"scores_ptr": "*fp32", "scores_stride": "i32", "positions_ptr": "*i32", "selection_ptr": "*i32"},
-            {"BLOCK_RANK": 512, "RATIO": 4, "SEL_STRIDE": 2052, "BLOCK": 1024}, 4, 2, "(M, 1, 1)",
+            {"BLOCK_TOPK": 512, "RATIO": 4, "SEL_STRIDE": 2052, "BLOCK": 1024}, 4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
             "qsa_attention", qsa.qsa_attention_kernel, attention_types,
