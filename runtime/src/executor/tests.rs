@@ -282,34 +282,8 @@ fn digest_hex(digest: &[u8; 32]) -> String {
 
 fn kernels() -> Directory {
     let directory = Directory::new();
-    // The mock reuses each base cubin for its prefill variant; the GPU build
-    // compiles the same variant from tools/build_kernels.py.
-    let mut manifest: serde_json::Value = serde_json::from_str(REAL_MANIFEST).unwrap();
-    for entry in manifest["kernels"].as_array_mut().unwrap() {
-        if matches!(
-            entry["name"].as_str(),
-            Some(
-                "causal_conv1d_update"
-                    | "fused_sigmoid_gating_delta_rule_update"
-                    | "ple_short_conv"
-            )
-        ) {
-            let mut variant = entry.clone();
-            variant.as_object_mut().unwrap().remove("variants");
-            variant["name"] = serde_json::json!("prefill");
-            variant["constexprs"]["FINAL_STATE_ONLY"] = serde_json::json!(true);
-            entry
-                .as_object_mut()
-                .unwrap()
-                .entry("variants")
-                .or_insert_with(|| serde_json::json!([]))
-                .as_array_mut()
-                .unwrap()
-                .push(variant);
-        }
-    }
-    let mut text = serde_json::to_string_pretty(&manifest).unwrap();
-    let parsed = KernelManifest::parse(&text).unwrap();
+    let parsed = KernelManifest::parse(REAL_MANIFEST).unwrap();
+    let mut text = REAL_MANIFEST.to_owned();
     for spec in parsed.kernels {
         for build in std::iter::once(&spec).chain(&spec.variants) {
             let image = format!("mock cubin for {}", build.cubin);
@@ -2699,9 +2673,10 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 28 kernels (16 + two PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + four fused-HC stages + two fused-GDN stages), 22 dense variants, and 2 x 11 MoE variants.
-    assert_eq!(resolved, 28 + 22 + 22);
+    // 29 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
+    // + four fused-HC stages + two fused-GDN stages), three prefill variants,
+    // 22 dense variants, and 2 x 11 MoE variants.
+    assert_eq!(resolved, 29 + 3 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -3356,6 +3331,67 @@ fn range_commit_restores_every_layer_and_the_ple_state() {
 }
 
 #[test]
+fn long_prefill_with_ple_hashes_all_rows_and_commits_only_final_history() {
+    let ctx = context();
+    let package = range_package(2, true);
+    let directory = kernels();
+    let table = ple_directory();
+    let options = ExecutorOptions {
+        pipeline_payload: true,
+        cuda_graph: true,
+        ..ple_options(&package, &table)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    mock::clear_launches();
+    let (output, timing) = executor
+        .step_generation_timed(&[decode(request, 80)])
+        .unwrap();
+    assert_eq!(output.requests[0].payload_bf16.len(), 80 * HC_WIDTH);
+    assert!(!timing.graph.replay);
+    assert_eq!(timing.graph.instantiate_seconds, None);
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|launch| launch.name != "gdn_conv_history_kernel")
+    );
+    assert!(
+        mock::launches()
+            .iter()
+            .any(|launch| launch.name == "ple_short_conv_prefill_kernel"
+                && launch.grid == [80, 20, 1])
+    );
+    assert!(
+        mock::launches()
+            .iter()
+            .any(|launch| launch.name == "ple_final_history_kernel" && launch.grid == [1, 20, 1])
+    );
+    assert_eq!(executor.scratch.output_tokens[0], 80);
+    mock::clear_device_copies();
+    executor.commit(request, 79).unwrap();
+    assert_eq!(executor.committed_position(request).unwrap(), 79);
+    assert_eq!(executor.slots[0].ngram_context, [178, 179]);
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+    let ple = executor.ple.as_ref().unwrap();
+    let copies = mock::device_copies();
+    let state_copy = copies
+        .iter()
+        .find(|copy| copy.destination == ple.state.address() + (PLE_STATE_ELEMENTS * 2) as u64)
+        .unwrap();
+    assert_eq!(state_copy.source, ple.snapshots.address());
+    assert_eq!(state_copy.bytes, PLE_STATE_ELEMENTS * 2);
+    for pool in executor.states.iter().filter_map(LayerPools::gdn) {
+        assert!(
+            copies
+                .iter()
+                .all(|copy| copy.destination != pool.conv.address())
+        );
+    }
+    executor.release(request).unwrap();
+}
+
+#[test]
 fn stage_breakdown_accounts_for_staging_and_prefetch_is_state_free() {
     // Unit PP: the stage breakdown names every part of stage_inputs, the
     // early prefetch touches no executor state and stages bit-identical
@@ -3384,11 +3420,8 @@ fn stage_breakdown_accounts_for_staging_and_prefetch_is_state_free() {
             assert_eq!(slot.step_tokens, step_tokens);
             assert!(!slot.pending_step);
             assert!(executor.prefetch_token_inputs(request, &[]).is_err());
-            assert!(
-                executor
-                    .prefetch_token_inputs(request, &[1, 2, 3, 4, 5, 6])
-                    .is_err()
-            );
+            executor.prefetch_token_inputs(request, &[1; 80]).unwrap();
+            assert!(executor.prefetch_token_inputs(request, &[1; 81]).is_err());
         }
         mock::clear_calls();
         let timing = executor.bench_step(&[decode(request, 3)]).unwrap();
@@ -3829,12 +3862,15 @@ fn qsa_kernels() -> Directory {
     let directory = Directory::new();
     let mut text = QSA_MANIFEST.to_owned();
     for spec in KernelManifest::parse_any(QSA_MANIFEST).unwrap().kernels {
-        let image = format!("mock qsa cubin for {}", spec.cubin);
-        text = text.replace(
-            &digest_hex(&spec.sha256),
-            &digest_hex(sha256(image.as_bytes()).as_bytes()),
-        );
-        std::fs::write(directory.0.join(&spec.cubin), image).unwrap();
+        for build in std::iter::once(&spec).chain(&spec.variants) {
+            let image = format!("mock qsa cubin for {}", build.cubin);
+            text = text.replacen(
+                &digest_hex(&build.sha256),
+                &digest_hex(sha256(image.as_bytes()).as_bytes()),
+                1,
+            );
+            std::fs::write(directory.0.join(&build.cubin), image).unwrap();
+        }
     }
     std::fs::write(directory.0.join("manifest.json"), text).unwrap();
     directory
@@ -3960,6 +3996,7 @@ fn every_qsa_operand_resolves_to_a_buffer_of_its_kernel_argument_type() {
         max_position,
         max_context: DEFAULT_MAX_CONTEXT as u32,
         splits,
+        prefill: false,
     };
     for case in [step(5, 1, 46, 2), step(80, 16, 3000, 1)] {
         for op in qsa::attention_ops(&case).unwrap() {
@@ -6500,6 +6537,44 @@ fn mtp_drafter_steps_rewind_and_commit_counts_on_the_mock() {
 }
 
 #[test]
+fn mtp_drafter_absorbs_an_80_row_prompt_before_single_row_drafts() {
+    use super::mtp::MtpDrafter;
+
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        cuda_graph: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx, &directory);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let mut drafter = MtpDrafter::new(executor, host).unwrap();
+    mock::clear_launches();
+    let round = drafter
+        .draft_after_target(&vec![1; 80], &vec![0; 80 * HC_WIDTH], 2)
+        .unwrap();
+    assert_eq!(round.steps.len(), 2);
+    assert_eq!(round.steps[0].argmax.len(), 80);
+    assert_eq!(round.steps[0].multi_bf16.len(), 80 * HC_WIDTH);
+    assert_eq!(round.steps[1].argmax.len(), 1);
+    assert_eq!(round.drafts.len(), 2);
+    assert_eq!(drafter.base_position(), 79);
+    assert_eq!(drafter.committed_position().unwrap(), 80);
+    assert!(mock::launches().iter().any(|launch| {
+        launch.name == "qsa_qk_norm_rope_cache_kernel" && launch.grid == [80, 28, 1]
+    }));
+    assert!(round.steps.iter().all(|step| !step.timing.graph.replay));
+    drafter.release().unwrap();
+}
+
+#[test]
 fn drafter_hook_reports_each_draft_prefix_as_it_is_produced() {
     // Unit PP: the hook sees [d1], [d1, d2], ... while later draft steps
     // are still ahead (that's what lets rank-0 prefetch overlap them),
@@ -6959,6 +7034,103 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
             (expected_position, expected_position)
         );
     }
+    generator.release().unwrap();
+}
+
+#[test]
+fn two_rank_long_prefill_commits_final_state_without_snapshot_launches() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = range_package(23, false);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            cuda_graph: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            cuda_graph: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let mut generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
+
+    for (tokens, expected) in [(80usize, 79i64), (7, 86)] {
+        mock::clear_launches();
+        mock::clear_device_copies();
+        let step = generator
+            .run_chunk(vec![100; tokens], vec![0; tokens * HC_WIDTH])
+            .unwrap();
+        assert_eq!(step.next_token, 0);
+        assert_eq!(
+            generator.committed_positions().unwrap(),
+            (expected, expected)
+        );
+        assert!(!step.rank0.graph.replay && !step.rank1.graph.replay);
+        assert_eq!(step.rank0.graph.instantiate_seconds, None);
+        assert_eq!(step.rank1.graph.instantiate_seconds, None);
+        let launches = mock::launches();
+        assert!(
+            launches
+                .iter()
+                .all(|launch| launch.name != "gdn_conv_history_kernel"),
+            "prefill must not write per-token GDN history snapshots"
+        );
+        assert!(
+            launches.iter().any(|launch| {
+                launch.name == "qsa_qk_norm_rope_cache_kernel"
+                    && launch.grid == [tokens as u32, 28, 1]
+            }),
+            "QSA must process every query row in the chunk"
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|launch| launch.name == "qsa_index_ring_write_kernel")
+                .count(),
+            6,
+            "one deferred ring write per QSA layer in the hybrid rank package"
+        );
+        assert!(launches.iter().any(|launch| {
+            launch.name == "lm_argmax_kernel" && launch.grid == [tokens as u32, 1, 1]
+        }));
+        for executor in [generator.rank0_executor(), generator.rank1_executor()] {
+            for pool in executor.states.iter().filter_map(LayerPools::gdn) {
+                assert_eq!(
+                    pool.recurrent.len(),
+                    (1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
+                    "prefill must not grow the rollback pool"
+                );
+                assert!(mock::device_copies().iter().all(|copy| {
+                    copy.source != pool.conv_snapshots.address()
+                        || copy.destination != pool.conv.address()
+                }));
+            }
+        }
+    }
+    assert_eq!(generator.rank0_executor().graph_bucket_count(), 0);
+    assert_eq!(generator.rank1_executor().graph_bucket_count(), 0);
+    assert!(
+        generator
+            .run_chunk(vec![100; 81], vec![0; 81 * HC_WIDTH])
+            .is_err()
+    );
     generator.release().unwrap();
 }
 

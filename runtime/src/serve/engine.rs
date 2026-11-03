@@ -172,9 +172,7 @@ impl EngineConfig {
                     .parse::<usize>()
                     .ok()
                     .filter(|count| (1..=MAX_STEP_TOKENS).contains(count))
-                    .ok_or_else(|| {
-                        format!("--prefill-chunk must be in 1..={MAX_STEP_TOKENS}")
-                    })?
+                    .ok_or_else(|| format!("--prefill-chunk must be in 1..={MAX_STEP_TOKENS}"))?
             }
             "--mtp" => {
                 self.mtp = value
@@ -942,6 +940,8 @@ mod tests {
             "cublas",
             "--moe-backend",
             "marlin",
+            "--prefill-chunk",
+            "80",
             "--mtp",
             "4",
         ]
@@ -960,6 +960,12 @@ mod tests {
         assert!(matches!(config.options.gemm, GemmBackend::Cublas { .. }));
         assert!(config.options.cuda_graph);
         assert_eq!(config.mtp, 4);
+        assert_eq!(config.prefill_chunk, 80);
+        for invalid in ["0", "81", "many"] {
+            let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
+            let flag = args.next().unwrap();
+            assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
+        }
         // Unknown flags are the caller's business.
         let mut empty = std::iter::empty();
         assert!(

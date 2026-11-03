@@ -87,6 +87,10 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   the same function, keeping only its reporting loop; `sm80-serve` adds
   listen/model/queue flags on top. CUDA contexts are leaked to
   `'static` in both binaries: the engine lives for the process lifetime.
+- **Configurable prefill chunks.** `--prefill-chunk N` is shared with
+  `sm80-generate`, accepts 1..=80 and defaults to 5. Larger chunks are eager,
+  use final-state-only GDN/PLE kernels and leave decode/MTP at five rows. See
+  [docs/long-prefill.md](long-prefill.md) for numerics and the GPU gate.
 - **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
   which now passes `-i` to docker in this mode) speaks JSON lines:

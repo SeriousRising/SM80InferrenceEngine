@@ -6,6 +6,7 @@ control flow but not sm_80 MMA rounding; `python tests/test_qsa_kernels.py --gpu
 e.g. inside the serving image) runs the same checks through JIT-compiled kernels on device 0.
 """
 
+from dataclasses import replace
 import importlib.util
 import os
 import subprocess
@@ -135,9 +136,13 @@ def run_checks(gpu=False):
     from reference_qsa import QSAAttention, QSACache, QSAConfig, packed_selection, rope_cos_sin, select_blocks
 
     specs = {spec.name: spec for spec in qsa_kernel_specs()}
+    prefill_index_spec = replace(
+        specs["qsa_index_prep"],
+        constants={**specs["qsa_index_prep"].constants, "WRITE_RING": False},
+    )
 
-    def launch(name, m, b, n, **arguments):
-        spec = specs[name]
+    def launch(name, m, b, n, prefill=False, **arguments):
+        spec = prefill_index_spec if prefill else specs[name]
         if list(arguments) != list(spec.types):
             raise AssertionError(f"{name}: arguments {list(arguments)} != {list(spec.types)}")
         if not gpu:
@@ -173,7 +178,7 @@ def run_checks(gpu=False):
     reference = QSAAttention(c, norms)
     page_table = rng.permutation(pages).astype(np.int32)[: 2 * max_pages].reshape(2, max_pages)
     request_slot = np.array([1, 0], np.int32)
-    positions_table = np.arange(70)
+    positions_table = np.arange(80)
     cos, sin = rope_cos_sin(positions_table, 64, c.rope_theta)
     cos_sin = to_bf16(np.concatenate([cos, sin], axis=1))
     k_cache = np.zeros((pages, page, 2, 256), np.uint16)
@@ -251,6 +256,46 @@ def run_checks(gpu=False):
             blocks = np.arange(end // 4)
             block_rows = page_table[r][blocks // 16] * 16 + blocks % 16
             close("compressed", from_bf16(compressed.reshape(-1, 128)[block_rows]), caches[r].compressed[: end // 4], 0.05)
+
+    tokens = 80
+    positions = np.arange(tokens, dtype=np.int32)
+    token_request = np.zeros(tokens, dtype=np.int32)
+    query_start = np.array([0, tokens], np.int32)
+    one_slot = np.array([1], np.int32)
+    one_page_table = page_table[:1].copy()
+    qkv = to_bf16(rng.standard_normal((tokens, qkv_stride)).astype(np.float32))
+    initial_ring = to_bf16(rng.standard_normal((2, 8, 128)).astype(np.float32))
+    prefill_ring = initial_ring.copy()
+    prefill_compressed = np.zeros((pages, page // 4, 128), np.uint16)
+    prefill_index_q = np.zeros((tokens, 4, 128), np.uint16)
+    common = dict(page_table_ptr=one_page_table, page_table_stride=max_pages)
+    launch("qsa_index_prep", tokens, 1, 1, prefill=True, qkv_ptr=qkv,
+           q_norm_ptr=to_bf16(norms["index_q_norm"]), k_norm_ptr=to_bf16(norms["index_k_norm"]),
+           cos_sin_ptr=cos_sin, positions_ptr=positions, token_request_ptr=token_request,
+           query_start_ptr=query_start, request_slot_ptr=one_slot, **common,
+           index_q_ptr=prefill_index_q, ring_ptr=prefill_ring, compressed_ptr=prefill_compressed, eps=1e-6)
+    np.testing.assert_array_equal(prefill_ring, initial_ring)
+    launch("qsa_index_ring_write", tokens, 1, 1, qkv_ptr=qkv, positions_ptr=positions,
+           token_request_ptr=token_request, request_slot_ptr=one_slot, ring_ptr=prefill_ring)
+
+    reference_ring = initial_ring.copy()
+    reference_compressed = np.zeros_like(prefill_compressed)
+    reference_index_rows = []
+    for start in range(0, tokens, 5):
+        end = min(start + 5, tokens)
+        count = end - start
+        index_q = np.zeros((count, 4, 128), np.uint16)
+        launch("qsa_index_prep", count, 1, 1, qkv_ptr=qkv[start:end],
+               q_norm_ptr=to_bf16(norms["index_q_norm"]), k_norm_ptr=to_bf16(norms["index_k_norm"]),
+               cos_sin_ptr=cos_sin, positions_ptr=positions[start:end],
+               token_request_ptr=np.zeros(count, dtype=np.int32),
+               query_start_ptr=np.array([0, count], np.int32), request_slot_ptr=one_slot, **common,
+               index_q_ptr=index_q, ring_ptr=reference_ring, compressed_ptr=reference_compressed, eps=1e-6)
+        reference_index_rows.append(index_q)
+    np.testing.assert_array_equal(prefill_index_q, np.concatenate(reference_index_rows))
+    np.testing.assert_array_equal(prefill_ring, reference_ring)
+    np.testing.assert_array_equal(prefill_compressed, reference_compressed)
+    print("PASS qsa_prefill/t80 deferred ring write matches 5-token chunks", flush=True)
 
     # Over-budget selection (contexts beyond 2,048 tokens), with many exact ties at the cutoff.
     rows = 3

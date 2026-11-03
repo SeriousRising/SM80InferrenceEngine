@@ -27,9 +27,10 @@ const EXPERTS: usize = 512;
 const INTERMEDIATE: usize = 640;
 const ATTENTION_TILE: usize = 32;
 
-pub(crate) const QSA_KERNEL_NAMES: [&str; 7] = [
+pub(crate) const QSA_KERNEL_NAMES: [&str; 8] = [
     "qsa_qk_norm_rope_cache",
     "qsa_index_prep",
+    "qsa_index_ring_write",
     "qsa_index_scores",
     "qsa_select",
     "qsa_attention",
@@ -69,6 +70,13 @@ pub(crate) fn qsa_expected_arguments(
         ("ring_ptr", "*bf16"),
         ("compressed_ptr", "*bf16"),
         ("eps", "fp32"),
+    ];
+    const RING_WRITE: &[(&str, &str)] = &[
+        ("qkv_ptr", "*bf16"),
+        ("positions_ptr", "*i32"),
+        ("token_request_ptr", "*i32"),
+        ("request_slot_ptr", "*i32"),
+        ("ring_ptr", "*bf16"),
     ];
     const SCORES: &[(&str, &str)] = &[
         ("index_q_ptr", "*bf16"),
@@ -111,6 +119,7 @@ pub(crate) fn qsa_expected_arguments(
     match name {
         "qsa_qk_norm_rope_cache" => Some(QK),
         "qsa_index_prep" => Some(INDEX_PREP),
+        "qsa_index_ring_write" => Some(RING_WRITE),
         "qsa_index_scores" => Some(SCORES),
         "qsa_select" => Some(SELECT),
         "qsa_attention" | "qsa_attention_split" => Some(ATTENTION),
@@ -206,6 +215,8 @@ pub struct QsaStep {
     pub max_context: u32,
     /// Attention split-K factor; [`default_splits`] picks one.
     pub splits: u32,
+    /// Fully committed long prefill: defer all index-ring writes until pooling completes.
+    pub prefill: bool,
 }
 
 /// Split the attention so a small batch still fills the GPU; untuned heuristic (docs/kernels-qsa.md).
@@ -226,7 +237,9 @@ fn invalid(reason: &str) -> ExecutorError {
 pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
     let (m, b) = (step.tokens, step.requests);
     if !(1..=MAX_REQUESTS as u32).contains(&b) || m < b || m > MAX_FLAT_ROWS as u32 {
-        return Err(invalid("a QSA step needs 1..=16 requests and at most 80 flattened rows"));
+        return Err(invalid(
+            "a QSA step needs 1..=16 requests and at most 80 flattened rows",
+        ));
     }
     if step.max_context == 0
         || !(step.max_context as usize).is_multiple_of(PAGE)
@@ -313,6 +326,16 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
         F32(RMS_EPS),
     ]);
     launch(&mut ops, "qsa_index_prep", 1, args);
+    if step.prefill {
+        let args = vec![
+            Buf(B::Qkv),
+            Buf(B::Positions),
+            Buf(B::TokenRequest),
+            Buf(B::RequestSlot),
+            Buf(B::Ring),
+        ];
+        launch(&mut ops, "qsa_index_ring_write", 1, args);
+    }
     let max_visible = (step.max_position + 1) / COMPRESS_RATIO as u32;
     // Rows within the budget select every block without reading scores.
     if max_visible as usize > BLOCK_TOPK {

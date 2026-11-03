@@ -254,8 +254,17 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "history_ptr": "*bf16", "state_indices_ptr": "*i32",
                 "token_request_ptr": "*i32", "query_start_ptr": "*i32",
             },
-            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "DILATION": 3, "KERNEL_SIZE": 4, "MAX_TOKENS": 5, "FINAL_STATE_ONLY": False},
+            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "DILATION": 3, "KERNEL_SIZE": 4, "MAX_TOKENS": 5},
             8, 2, "(M, cdiv(10240, 512), 1)",
+        ),
+        KernelSpec(
+            "ple_final_history", ple.ple_final_history_kernel,
+            {
+                "x_ptr": "*bf16", "state_ptr": "*bf16", "history_ptr": "*bf16",
+                "state_indices_ptr": "*i32", "query_start_ptr": "*i32",
+            },
+            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "MAX_TOKENS": 5},
+            4, 2, "(1, cdiv(10240, 512), 1)",
         ),
     )
 
@@ -419,8 +428,17 @@ def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
                 "request_slot_ptr": "*i32", "page_table_ptr": "*i32", "page_table_stride": "i32",
                 "index_q_ptr": "*bf16", "ring_ptr": "*bf16", "compressed_ptr": "*bf16", "eps": "fp32",
             },
-            {"INDEX_HEADS": 4, "D": 128, "ROT": 64, "Q_OFFSET": 13312, "RATIO": 4, "RING": 8, "PAGE": 64, **qkv},
+            {"INDEX_HEADS": 4, "D": 128, "ROT": 64, "Q_OFFSET": 13312, "RATIO": 4, "RING": 8, "PAGE": 64, **qkv, "WRITE_RING": True},
             2, 2, "(M, 5, 1)",
+        ),
+        KernelSpec(
+            "qsa_index_ring_write", qsa.qsa_index_ring_write_kernel,
+            {
+                "qkv_ptr": "*bf16", "positions_ptr": "*i32", "token_request_ptr": "*i32",
+                "request_slot_ptr": "*i32", "ring_ptr": "*bf16",
+            },
+            {"INDEX_HEADS": 4, "D": 128, "Q_OFFSET": 13312, "RING": 8, **qkv},
+            2, 2, "(M, 1, 1)",
         ),
         KernelSpec(
             "qsa_index_scores", qsa.qsa_index_scores_kernel,
@@ -542,14 +560,19 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
                 "splitk8",
                 replace(spec, constants={**spec.constants, "SPLIT_K": 8}),
             )]
-        elif spec.name in (
-            "causal_conv1d_update",
-            "fused_sigmoid_gating_delta_rule_update",
-            "ple_short_conv",
-        ):
+        elif spec.name in ("causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update"):
             variants = [(
                 "prefill",
                 replace(spec, constants={**spec.constants, "FINAL_STATE_ONLY": True}),
+            )]
+        elif spec.name == "ple_short_conv":
+            from kernels.layer0 import ple
+
+            variants = [("prefill", replace(spec, function=ple.ple_short_conv_prefill_kernel))]
+        elif spec.name == "qsa_index_prep":
+            variants = [(
+                "prefill",
+                replace(spec, constants={**spec.constants, "WRITE_RING": False}),
             )]
         elif spec.name in ("nvfp4_gate_up", "nvfp4_down"):
             from kernels.layer0 import moe

@@ -7,6 +7,7 @@ fn step(tokens: u32, requests: u32, max_position: u32, splits: u32) -> QsaStep {
         max_position,
         max_context: 4096,
         splits,
+        prefill: false,
     }
 }
 
@@ -89,8 +90,9 @@ fn over_budget_context_scores_every_visible_block() {
 
 #[test]
 fn plan_rejects_shapes_outside_the_package_bounds() {
+    assert!(plan(&step(80, 1, 79, 1)).is_ok());
     for bad in [
-        step(6, 1, 10, 1),
+        step(81, 1, 10, 1),
         step(0, 1, 10, 1),
         step(81, 17, 10, 1),
         step(5, 1, 4096, 1),
@@ -106,6 +108,39 @@ fn plan_rejects_shapes_outside_the_package_bounds() {
             "{bad:?}"
         );
     }
+}
+
+#[test]
+fn long_prefill_defers_ring_writes_until_after_index_preparation() {
+    let ops = attention_ops(&QsaStep {
+        prefill: true,
+        ..step(80, 1, 79, 1)
+    })
+    .unwrap();
+    let names: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Launch { kernel, .. } => Some(*kernel),
+            Op::Copy { .. } => None,
+        })
+        .collect();
+    let prep = names
+        .iter()
+        .position(|name| *name == "qsa_index_prep")
+        .unwrap();
+    let write = names
+        .iter()
+        .position(|name| *name == "qsa_index_ring_write")
+        .unwrap();
+    let select = names.iter().position(|name| *name == "qsa_select").unwrap();
+    assert!(prep < write && write < select, "{names:?}");
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| **name == "qsa_index_ring_write")
+            .count(),
+        1
+    );
 }
 
 #[test]

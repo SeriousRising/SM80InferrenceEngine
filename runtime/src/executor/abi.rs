@@ -21,7 +21,7 @@ pub(crate) const KERNEL_NAMES: [&str; 19] = [
     "moe_reduce_shared_gate",
 ];
 
-pub(crate) const PLE_KERNEL_NAMES: [&str; 2] = ["ple_gate", "ple_short_conv"];
+pub(crate) const PLE_KERNEL_NAMES: [&str; 3] = ["ple_gate", "ple_short_conv", "ple_final_history"];
 
 /// Required only when the final head (docs/rank1.md) is enabled.
 pub(crate) const HEAD_KERNEL_NAMES: [&str; 1] = ["lm_argmax"];
@@ -274,9 +274,17 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("token_request_ptr", "*i32"),
         ("query_start_ptr", "*i32"),
     ];
+    const PLE_FINAL_HISTORY: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("state_ptr", "*bf16"),
+        ("history_ptr", "*bf16"),
+        ("state_indices_ptr", "*i32"),
+        ("query_start_ptr", "*i32"),
+    ];
     match name {
         "ple_gate" => Some(PLE_GATE),
         "ple_short_conv" => Some(PLE_SHORT_CONV),
+        "ple_final_history" => Some(PLE_FINAL_HISTORY),
         "hc_combine" => Some(HC_COMBINE),
         "hc_gemma_rms_norm" => Some(HC_NORM),
         "hc_combine_norm_partial" => Some(HC_COMBINE_NORM_PARTIAL),

@@ -388,7 +388,7 @@ impl<'ctx> MtpDrafter<'ctx> {
     /// the next `drafts` tokens. `next_token_ids[k]` is the final token at
     /// position `base_position + 2 + k` (the token after the position whose
     /// target multi row is `target_multi` row k); the pair has one entry per
-    /// newly committed position (1..=MAX_TOKENS).
+    /// newly committed position (1..=MAX_STEP_TOKENS for prompt absorb).
     pub fn draft_after_target(
         &mut self,
         next_token_ids: &[i64],

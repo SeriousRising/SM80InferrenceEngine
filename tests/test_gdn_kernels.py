@@ -49,7 +49,7 @@ def run_checks(gpu=False):
             "stride_conv_state_tok": 1, "stride_state_indices": 5,
             "stride_o_seq": 0, "stride_o_dim": 1, "null_block_id": 0,
             "HAS_BIAS": False, "KERNEL_WIDTH": 4, "SILU_ACTIVATION": True,
-            "IS_VARLEN": True, "IS_APC_ENABLED": False, "IS_SPEC_DECODING": True,
+            "IS_VARLEN": True, "IS_APC_ENABLED": False, "IS_SPEC_DECODING": True, "FINAL_STATE_ONLY": False,
             "NP2_STATELEN": 8, "HAS_NULL_BLOCK": True, "BLOCK_N": 32,
         },
         "gdn_conv_history": {
@@ -65,7 +65,7 @@ def run_checks(gpu=False):
             "stride_indices_seq": 5, "stride_indices_tok": 1,
             "USE_INITIAL_STATE": True, "INPLACE_FINAL_STATE": True,
             "USE_QK_L2NORM_IN_KERNEL": True, "IS_VARLEN": True,
-            "IS_CONTINUOUS_BATCHING": True, "IS_SPEC_DECODING": True, "IS_KDA": False,
+            "IS_CONTINUOUS_BATCHING": True, "IS_SPEC_DECODING": True, "FINAL_STATE_ONLY": False, "IS_KDA": False,
         },
         "gdn_conv_prepare": {
             "dim": dim, "seqlen": 5, "state_len": 7, "H": h, "HV": hv, "K": k, "V": v,
@@ -79,9 +79,13 @@ def run_checks(gpu=False):
         },
     }
     specs = {name: replace(base[name], constants=values) for name, values in constants.items()}
+    prefill_specs = {
+        name: replace(specs[name], constants={**specs[name].constants, "FINAL_STATE_ONLY": True})
+        for name in ("causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update")
+    }
 
-    def launch(name, grid, **arguments):
-        spec = specs[name]
+    def launch(name, grid, prefill=False, **arguments):
+        spec = prefill_specs[name] if prefill else specs[name]
         if list(arguments) != list(spec.types):
             raise AssertionError(f"{name}: arguments {list(arguments)} != {list(spec.types)}")
         if not gpu:
@@ -259,9 +263,117 @@ def run_checks(gpu=False):
                 np.testing.assert_array_equal(actual, expected, f"accept {accepted} next {label}")
             print(f"PASS gdn_rollback/accept{accepted} exact next step", flush=True)
 
+    def check_long_prefill(length, seed):
+        rng = np.random.default_rng(seed)
+        bits = lambda shape, scale=0.1: bf16_bits(rng.standard_normal(shape, dtype=np.float32) * scale)  # noqa: E731
+        qkvz = bits((length, qkvz_stride))
+        weight = bits((dim, 4), 0.2)
+        a = bits((length, hv), 0.2)
+        b = bits((length, hv), 0.3)
+        a_log = rng.uniform(0.01, 0.5, size=hv).astype(np.float32)
+        dt_bias = bits((hv,), 0.1)
+        initial_conv = bits((2, dim, 7), 0.15)
+        initial_conv[0] = 0
+        initial_recurrent = rng.standard_normal((6, hv, v, k), dtype=np.float32) * 0.02
+        initial_recurrent[0] = 0
+
+        reference_conv = initial_conv.copy()
+        reference_recurrent = initial_recurrent.copy()
+        reference_outputs = []
+        reference_cores = []
+        for start in range(0, length, 5):
+            end = min(start + 5, length)
+            steps = end - start
+            query_starts = np.array([0, steps], dtype=np.int32)
+            token_request = np.zeros(steps, dtype=np.int32)
+            conv_indices = np.array([1], dtype=np.int32)
+            recurrent_indices = np.arange(1, 6, dtype=np.int32)
+            snapshots = np.full((5, dim, 3), 0, dtype=np.uint16)
+            conv_output = np.full((steps, dim), 0, dtype=np.uint16)
+            q = np.full((steps, key_dim), 0, dtype=np.uint16)
+            k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
+            v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
+            core = np.full((steps, hv, v), 0, dtype=np.uint16)
+            launch(
+                "gdn_conv_history", (steps, chunks, 1), qkv_ptr=qkvz[start:end],
+                conv_state_ptr=reference_conv, state_indices_ptr=conv_indices,
+                token_request_ptr=token_request, query_start_ptr=query_starts,
+                snapshot_ptr=snapshots,
+            )
+            launch(
+                "causal_conv1d_update", (1, chunks, 1), x_ptr=qkvz[start:end],
+                w_ptr=weight, bias_ptr=weight, conv_state_ptr=reference_conv,
+                conv_state_indices_ptr=conv_indices, num_accepted_tokens_ptr=np.ones(1, dtype=np.int32),
+                query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
+                initial_state_idx=token_request, o_ptr=conv_output, batch=1,
+                num_cache_lines=2, stride_x_token=int(qkvz_stride), stride_o_token=int(dim),
+            )
+            launch(
+                "gdn_unpack_qkv", (steps, chunks, 1), conv_ptr=conv_output,
+                q_ptr=q, k_ptr=k_values, v_ptr=v_values,
+            )
+            launch(
+                "fused_sigmoid_gating_delta_rule_update", (1, 1, hv),
+                A_log=a_log, a=a[start:end], b=b[start:end], dt_bias=dt_bias,
+                beta=1.0, threshold=20.0, q=q, k=k_values, v=v_values, o=core,
+                h0=reference_recurrent, ht=reference_recurrent, cu_seqlens=query_starts,
+                ssm_state_indices=recurrent_indices, num_accepted_tokens=np.ones(1, dtype=np.int32),
+                scale=0.25, N=1, T=steps,
+            )
+            reference_outputs.append(conv_output)
+            reference_cores.append(core)
+            # The legacy commit restores the post-token snapshot, not the
+            # convolution kernel's seven-column speculative work area.
+            reference_conv[1, :, :3] = snapshots[steps - 1]
+            if end < length:
+                next_recurrent = np.zeros_like(reference_recurrent)
+                next_recurrent[1] = reference_recurrent[steps]
+                reference_recurrent = next_recurrent
+            elif steps != 1:
+                reference_recurrent[1] = reference_recurrent[steps]
+
+        conv = initial_conv.copy()
+        recurrent = initial_recurrent.copy()
+        query_starts = np.array([0, length], dtype=np.int32)
+        token_request = np.zeros(length, dtype=np.int32)
+        conv_indices = np.array([1], dtype=np.int32)
+        recurrent_indices = np.arange(1, 6, dtype=np.int32)
+        conv_output = np.full((length, dim), 0, dtype=np.uint16)
+        q = np.full((length, key_dim), 0, dtype=np.uint16)
+        k_values = np.full((length, key_dim), 0, dtype=np.uint16)
+        v_values = np.full((length, value_dim), 0, dtype=np.uint16)
+        core = np.full((length, hv, v), 0, dtype=np.uint16)
+        launch(
+            "causal_conv1d_update", (1, chunks, 1), prefill=True, x_ptr=qkvz,
+            w_ptr=weight, bias_ptr=weight, conv_state_ptr=conv,
+            conv_state_indices_ptr=conv_indices, num_accepted_tokens_ptr=np.ones(1, dtype=np.int32),
+            query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
+            initial_state_idx=token_request, o_ptr=conv_output, batch=1,
+            num_cache_lines=2, stride_x_token=int(qkvz_stride), stride_o_token=int(dim),
+        )
+        launch(
+            "gdn_unpack_qkv", (length, chunks, 1), conv_ptr=conv_output,
+            q_ptr=q, k_ptr=k_values, v_ptr=v_values,
+        )
+        launch(
+            "fused_sigmoid_gating_delta_rule_update", (1, 1, hv), prefill=True,
+            A_log=a_log, a=a, b=b, dt_bias=dt_bias, beta=1.0, threshold=20.0,
+            q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
+            cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
+            num_accepted_tokens=np.ones(1, dtype=np.int32), scale=0.25, N=1, T=length,
+        )
+        np.testing.assert_array_equal(conv_output, np.concatenate(reference_outputs))
+        np.testing.assert_array_equal(core, np.concatenate(reference_cores))
+        np.testing.assert_array_equal(conv[1, :, :3], reference_conv[1, :, :3])
+        np.testing.assert_array_equal(recurrent[1], reference_recurrent[1])
+        np.testing.assert_array_equal(recurrent[2:], initial_recurrent[2:])
+        print(f"PASS gdn_prefill/t{length} exact final state+outputs vs 5-token chunks", flush=True)
+
     for m in range(1, 6):
         check_case([m], 20261103 + m)
     check_case([2, 3], 20261113)
+    for m in (6, 64, 80):
+        check_long_prefill(m, 20261130 + m)
 
 
 if __name__ == "__main__":

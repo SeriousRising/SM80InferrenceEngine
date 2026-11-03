@@ -51,7 +51,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 28)
+        self.assertEqual(len(self.manifest["kernels"]), 29)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -61,6 +61,7 @@ class KernelManifestTest(unittest.TestCase):
             extra = {"variants"} if kernel["name"] in {
                 "bf16_gemm", "bf16_gemv_splitk", "bf16_gemv_reduce",
                 "w8a16_gemm", "nvfp4_gate_up", "nvfp4_down",
+                "causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update", "ple_short_conv",
             } else set()
             self.assertEqual(set(kernel), build | {"arguments"} | extra)
             for argument in kernel["arguments"]:
@@ -225,6 +226,24 @@ class KernelManifestTest(unittest.TestCase):
         for kernel in (conv, recurrent):
             self.assertNotIn("mma.sync", (self.out / kernel["ptx"]).read_text())
 
+    def test_stateful_prefill_variants_keep_decode_builds_unchanged(self):
+        kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
+        for name in (
+            "causal_conv1d_update",
+            "fused_sigmoid_gating_delta_rule_update",
+            "ple_short_conv",
+        ):
+            kernel = kernels[name]
+            self.assertEqual([variant["name"] for variant in kernel["variants"]], ["prefill"])
+            variant = kernel["variants"][0]
+            if name == "ple_short_conv":
+                self.assertEqual(variant["entry_symbol"], "ple_short_conv_prefill_kernel")
+            else:
+                self.assertFalse(kernel["constexprs"]["FINAL_STATE_ONLY"])
+                self.assertTrue(variant["constexprs"]["FINAL_STATE_ONLY"])
+            self.assertEqual(variant["grid"], kernel["grid"])
+            self.assertEqual(variant["cubin"], f"{name}.prefill.cubin")
+
     def test_reference_steps_have_kernels(self):
         names = {kernel["name"] for kernel in self.manifest["kernels"]}
         for step, kernel in REFERENCE_STEPS.items():
@@ -241,7 +260,7 @@ class QsaKernelManifestTest(unittest.TestCase):
             self.assertEqual(
                 [kernel["name"] for kernel in manifest["kernels"]],
                 [
-                    "qsa_qk_norm_rope_cache", "qsa_index_prep", "qsa_index_scores", "qsa_select",
+                    "qsa_qk_norm_rope_cache", "qsa_index_prep", "qsa_index_ring_write", "qsa_index_scores", "qsa_select",
                     "qsa_attention", "qsa_attention_split", "qsa_attention_merge",
                 ],
             )

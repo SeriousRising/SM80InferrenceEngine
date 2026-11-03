@@ -119,13 +119,14 @@ def qsa_index_prep_kernel(
     RATIO: tl.constexpr,
     RING: tl.constexpr,
     PAGE: tl.constexpr,
+    WRITE_RING: tl.constexpr,
 ):
     """Program (token, w): w < INDEX_HEADS normalizes one indexer Q head; w == INDEX_HEADS pools the
     compressed key the token completes and stores its raw key in the ring (indexer_qsa.py:258-345).
 
-    Group members inside the step come from qkv, earlier ones from the ring. The ring writes of this
-    step cannot hit rows another token reads: with at most RING - RATIO + 1 tokens per request, a
-    written position and a read position differ by less than RING."""
+    Group members inside the step come from qkv, earlier ones from the ring. Decode writes cannot
+    alias a row another token reads. Long prefill sets WRITE_RING=False and defers all raw-key
+    writes to qsa_index_ring_write after every compression group has finished."""
     token = tl.program_id(0)
     work = tl.program_id(1)
     CPAGE: tl.constexpr = PAGE // RATIO
@@ -166,7 +167,30 @@ def qsa_index_prep_kernel(
             block = position // RATIO
             page = tl.load(page_table_ptr + request * page_table_stride + block // CPAGE).to(tl.int64)
             tl.store(compressed_ptr + (page * CPAGE + block % CPAGE) * D + dims, y)
-        tl.store(ring_ptr + (slot * RING + position % RING) * D + dims, tl.load(row + K_OFFSET + dims))
+        if WRITE_RING:
+            tl.store(ring_ptr + (slot * RING + position % RING) * D + dims, tl.load(row + K_OFFSET + dims))
+
+
+@triton.jit
+def qsa_index_ring_write_kernel(
+    qkv_ptr,
+    positions_ptr,
+    token_request_ptr,
+    request_slot_ptr,
+    ring_ptr,
+    QKV_STRIDE: tl.constexpr,
+    Q_OFFSET: tl.constexpr,
+    INDEX_HEADS: tl.constexpr,
+    D: tl.constexpr,
+    RING: tl.constexpr,
+):
+    token = tl.program_id(0)
+    position = tl.load(positions_ptr + token)
+    request = tl.load(token_request_ptr + token)
+    slot = tl.load(request_slot_ptr + request).to(tl.int64)
+    dims = tl.arange(0, D)
+    row = qkv_ptr + token * QKV_STRIDE + Q_OFFSET + INDEX_HEADS * D
+    tl.store(ring_ptr + (slot * RING + position % RING) * D + dims, tl.load(row + dims))
 
 
 @triton.jit

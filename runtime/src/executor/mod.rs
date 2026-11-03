@@ -4524,7 +4524,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.token_request.as_arg(),
                 self.scratch.query_starts.as_arg(),
             ],
-        )
+        )?;
+        if self.prefill_step.get() {
+            self.launch(
+                "ple_final_history",
+                1,
+                batch,
+                1,
+                &[
+                    ple.normed.as_arg(),
+                    ple.state.as_arg(),
+                    ple.snapshots.as_arg(),
+                    self.scratch.conv_indices.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     fn hc_elementwise_active(&self, tokens: u32) -> bool {
@@ -4995,6 +5011,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             max_position: scratch.max_position,
             max_context: scratch.max_context as u32,
             splits: qsa::default_splits(tokens, scratch.max_position),
+            prefill: self.prefill_step.get(),
         };
         for op in qsa::attention_ops(&step)? {
             let qsa::Op::Launch {
@@ -5046,7 +5063,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa::Operand::F32(value) => (*value).into(),
                 });
             }
-            self.launch(kernel, m, b, n, &values)?;
+            if kernel == "qsa_index_prep" && self.prefill_step.get() {
+                let build = self.prefill_spec(kernel)?;
+                self.launch_spec(kernel, build, m, b, n, &values)?;
+            } else {
+                self.launch(kernel, m, b, n, &values)?;
+            }
         }
         Ok(())
     }
@@ -6019,7 +6041,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .find(|variant| variant.name == "prefill")
             .ok_or_else(|| {
                 ExecutorError::Manifest(format!(
-                    "{name} has no prefill build; rebuild the layer-0 kernels with this source"
+                    "{name} has no prefill build; rebuild the layer-0 and QSA kernel sets"
                 ))
             })
     }
@@ -6454,18 +6476,30 @@ fn load_qsa_kernels<'ctx>(
             return Err(ExecutorError::KernelArgumentMismatch(spec.name));
         }
         check_constexprs(&spec)?;
-        let cubin = directory.join(&spec.cubin);
-        let image = std::fs::read(&cubin).map_err(|source| ExecutorError::Io {
-            path: cubin.clone(),
-            source,
-        })?;
-        if sha256(&image).as_bytes() != &spec.sha256 {
-            return Err(ExecutorError::KernelHashMismatch(spec.name));
+        for build in std::iter::once(&spec).chain(&spec.variants) {
+            check_constexprs(build)?;
+            let cubin = directory.join(&build.cubin);
+            let image = std::fs::read(&cubin).map_err(|source| ExecutorError::Io {
+                path: cubin.clone(),
+                source,
+            })?;
+            if sha256(&image).as_bytes() != &build.sha256 {
+                let identity = if std::ptr::eq(build, &spec) {
+                    name.to_owned()
+                } else {
+                    format!("{name}/{}", build.name)
+                };
+                return Err(ExecutorError::KernelHashMismatch(identity));
+            }
+            let key = format!("qsa/{}", build.cubin);
+            if let std::collections::hash_map::Entry::Vacant(entry) = functions.entry(key) {
+                let function = ctx.load_module(&image)?.get_function(&build.entry_symbol)?;
+                entry.insert(function);
+            }
         }
         spec.cubin = format!("qsa/{}", spec.cubin);
-        if !functions.contains_key(&spec.cubin) {
-            let function = ctx.load_module(&image)?.get_function(&spec.entry_symbol)?;
-            functions.insert(spec.cubin.clone(), function);
+        for variant in &mut spec.variants {
+            variant.cubin = format!("qsa/{}", variant.cubin);
         }
         kernels.insert(spec.name.clone(), spec);
     }

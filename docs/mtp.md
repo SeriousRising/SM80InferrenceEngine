@@ -284,6 +284,9 @@ step — accepted as a genuine near-tie.)
   Prefill chunks run step 3 per chunk instead (row `P` embeds prompt
   token `P+1`, or the first generated token after the last chunk), so
   draft KV covers the prompt exactly as vLLM's per-chunk `propose` does.
+  With `--prefill-chunk N` (up to 80) the absorb step processes all N target
+  rows before returning to the same one-token draft chain and 5-token verify
+  rounds; see [docs/long-prefill.md](long-prefill.md).
 - **Round overhead cuts (Unit NN, CPU-side only, not yet GPU-run)**. The
   computation is unchanged — only data movement and scheduling — so
   generated ids must be bit-identical to the pre-NN binary for the same

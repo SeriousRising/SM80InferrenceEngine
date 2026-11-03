@@ -59,21 +59,22 @@ Required states are `qsa_key`/`qsa_value` BF16 `[262144,2,256]`, `qsa_index_ring
 |---|---|---|---|
 | `qsa_qk_norm_rope_cache` | `(M, 28)` | Q norm+RoPE → `Query`; K norm+RoPE and V → paged KV cache | 25 / 16 B |
 | `qsa_index_prep` | `(M, 5)` | 4 indexer Q heads norm+RoPE; per token: ring write, and the compressed key when it closes a group | 32 / 8 B |
+| `qsa_index_ring_write` | `(M)` | long-prefill-only deferred raw-key ring write after every index-prep program completes | 25 / 0 |
 | `qsa_index_scores` | `(M, cdiv(maxvisible, 64))` | block scores; launched only when some row sees more than 512 blocks | 80 / 20 KiB |
 | `qsa_select` | `(M)` | packed selection; dense fast path, else a 32-pass radix search for the 512th key, then compaction in block order (ties go to the lower block) | 72 / 128 B |
 | `qsa_attention` | `(M, 2)` | split-free GQA, writes the gated BF16 output | 255 / 40 KiB |
 | `qsa_attention_split` + `qsa_attention_merge` | `(M, 2, splits)`, `(M, 24)` | split-K partials (float32 + log2-sum-exp), then merge + gate | 255 / 40 KiB, 64 / 0 |
 
-Rounding follows vLLM: BF16 after RMSNorm, per-op BF16 rounding in the indexer RoPE, a BF16 pooled mean, BF16 P for the PV MMA, and BF16 attention output before the float32 gate. The index-prep program for a group-closing token reads group members inside the step from `qkv` and older members from the ring. With at most 5 tokens per request, a ring row written this step never aliases one being read. All builds have zero Triton scratch and ≤ 48 KiB shared memory, and pass the PTX parameter-count check. The attention kernels sit at 255 registers with no spills.
+Rounding follows vLLM: BF16 after RMSNorm, per-op BF16 rounding in the indexer RoPE, a BF16 pooled mean, BF16 P for the PV MMA, and BF16 attention output before the float32 gate. The index-prep program for a group-closing token reads group members inside the step from `qkv` and older members from the ring. With at most 5 tokens per request, a ring row written this step never aliases one being read. Long prefill uses the `prefill` index-prep build with ring writes disabled and launches `qsa_index_ring_write` afterward, so older groups finish before any ring row is replaced. All builds have zero Triton scratch and ≤ 48 KiB shared memory, and pass the PTX parameter-count check. The attention kernels sit at 255 registers with no spills.
 
-`tests/test_qsa_kernels.py` runs these specializations under `TRITON_INTERPRET=1` with a numpy-backed tensor shim. It patches the 3.7.1 interpreter's BF16 `tl.dot`, which multiplies raw bits. The test uses two requests, shuffled physical pages and uneven steps (5/3, 5/5, 2/5, …). It checks K/V cache rows, the ring (exact), compressed rows, Q, the selection (exact) and the gated attention against the reference (max 0.03, about 2 BF16 ulps). It also checks split+merge against direct (identical) and the over-budget select with heavy ties against `select_blocks` (exact). It needs Triton; run it with `.local/triton-venv/bin/python -m unittest tests.test_qsa_kernels` (Triton 3.7.1, matching the image).
+`tests/test_qsa_kernels.py` runs these specializations under `TRITON_INTERPRET=1` with a numpy-backed tensor shim. It patches the 3.7.1 interpreter's BF16 `tl.dot`, which multiplies raw bits. The test uses two requests, shuffled physical pages and uneven steps (5/3, 5/5, 2/5, …). It checks K/V cache rows, the ring (exact), compressed rows, Q, the selection (exact) and the gated attention against the reference (max 0.03, about 2 BF16 ulps). It also checks split+merge against direct (identical) and the over-budget select with heavy ties against `select_blocks` (exact). The T=80 prefill case checks that index prep leaves the ring unchanged and the deferred write matches sequential 5-token chunks exactly. It needs Triton; run it with `.local/triton-venv/bin/python -m unittest tests.test_qsa_kernels` (Triton 3.7.1, matching the image).
 
 ## Launch plan (`runtime/src/executor/qsa.rs`)
 
 `plan(&QsaStep)` returns the ordered ops for one layer step. Short contexts get 28 launches; contexts over 2,048 positions add `qsa_index_scores`; a step without splits drops the merge.
 
 1. HC combine, then the attention mix (norm, down/inject GEMM, 2 copies per token, low-rank SiLU, up GEMM, gated mix).
-2. `qkv_index_proj` GEMM (N=13952), then `qsa_qk_norm_rope_cache`, `qsa_index_prep`, optionally `qsa_index_scores`, then `qsa_select`.
+2. `qkv_index_proj` GEMM (N=13952), then `qsa_qk_norm_rope_cache`, `qsa_index_prep`, `qsa_index_ring_write` (long prefill only), optionally `qsa_index_scores`, then `qsa_select`.
 3. `qsa_attention`, or `qsa_attention_split` + `qsa_attention_merge`, then the `o_proj` GEMM.
 4. HC combine, the MLP mix, and the layer-0 MoE sequence.
 
