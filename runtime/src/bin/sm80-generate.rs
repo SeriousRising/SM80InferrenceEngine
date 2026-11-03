@@ -1385,8 +1385,14 @@ mod tests {
         assert_eq!(sized.ids(), [248046, 11, 7]);
         assert!(load_draft_vocab(&file, Some(6)).is_err(), "size above file");
         std::fs::write(&file, "[3, 7, 11, 248046]").unwrap();
-        assert!(load_draft_vocab(&file, None).is_ok(), "whole id-sorted file");
-        assert!(load_draft_vocab(&file, Some(2)).is_err(), "truncating an id-sorted file");
+        assert!(
+            load_draft_vocab(&file, None).is_ok(),
+            "whole id-sorted file"
+        );
+        assert!(
+            load_draft_vocab(&file, Some(2)).is_err(),
+            "truncating an id-sorted file"
+        );
         std::fs::write(&file, "[1, 2, 2]").unwrap();
         assert!(load_draft_vocab(&file, None).is_err(), "duplicate id");
         std::fs::write(&file, "[1, -5]").unwrap();
