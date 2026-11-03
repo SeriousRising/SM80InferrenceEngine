@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 19 fixed model-shape specializations (16 for every layer, two PLE kernels, and MoE alignment), plus 17 tile variants of `w8a16_gemm` and seven variants of each NVFP4 expert projection, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 22 top-level kernels (16 for every layer, two PLE kernels, MoE alignment, the final-head argmax, and two BF16 GEMV split-K stages), plus 18 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -63,9 +63,140 @@ Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argume
 
 ## W8A16 tile variants
 
-The `w8a16_gemm` entry keeps its default build (`BLOCK_N=64`, `BLOCK_K=128`, 4 warps) at top level and lists the other 17 points of `BLOCK_N` {16, 32, 64} x `BLOCK_K` {128, 256, 512} x `num_warps` {2, 4} under `variants`. That is the autotune space of `patches/vllm/w8a16/low_latency_gemm.py:239-248` without `num_stages`: Triton 3.7.1 does not pipeline this loop, and stages 2, 3 and 4 produce byte-identical cubins, so every variant uses 3. `BLOCK_M` stays 16 with grid `(cdiv(M,16), cdiv(N,BLOCK_N))`. Each variant is named `n<BLOCK_N>_k<BLOCK_K>_w<warps>`, has its own `w8a16_gemm.<name>.cubin`/`.ptx`, SHA-256, entry symbol, shared-memory size and the same `hidden_arguments`, and passes the same PTX parameter-count check at build time. Shared memory peaks at exactly 48 KiB (`n64_k512_*`); the executor rejects any build above 48 KiB because it does not set the opt-in launch attribute. At load the executor hash-checks and resolves every variant, not only the one a table selects.
+The `w8a16_gemm` entry keeps its default build (`BLOCK_N=64`, `BLOCK_K=128`, 4 warps) at top level and lists the other 17 points of `BLOCK_N` {16, 32, 64} x `BLOCK_K` {128, 256, 512} x `num_warps` {2, 4} under `variants`, followed by the M<=5 `gemv_n32_k128_w4` build. The tile space is the autotune space of `patches/vllm/w8a16/low_latency_gemm.py:239-248` without `num_stages`: Triton 3.7.1 does not pipeline this loop, and stages 2, 3 and 4 produce byte-identical cubins, so every variant uses 3. Tiled `BLOCK_M` stays 16 with grid `(cdiv(M,16), cdiv(N,BLOCK_N))`. Each tile variant is named `n<BLOCK_N>_k<BLOCK_K>_w<warps>`; every variant has its own `w8a16_gemm.<name>.cubin`/`.ptx`, SHA-256, entry symbol, shared-memory size and the same `hidden_arguments`, and passes the same PTX parameter-count check at build time. Shared memory peaks at exactly 48 KiB (`n64_k512_*`); the executor rejects any build above 48 KiB because it does not set the opt-in launch attribute. At load the executor hash-checks and resolves every variant, not only the one a table selects. The tuner measures M=1, 2, 4, 5, 8, ... explicitly, skips GEMV above M=5, and rejects a table that assigns GEMV to a larger bucket.
 
 Cubin hashes depend on the build path (PTX line info embeds source and site-packages paths). The committed `docs/kernels-layer0.manifest.json` is a local Triton 3.7.1 metadata and test fixture. Rebuild in the image before a window; the executor checks hashes against whatever manifest sits beside the cubins.
+
+## Unit UU: GDN GEMV at M<=5 (CPU implemented, GPU validation pending)
+
+The 5-token `--perf-step --moe-backend marlin` measurement is 3.16 ms per 24-layer rank for GDN projections: 2.13 ms of W8A16 qkvz and 1.03 ms of cuBLAS BF16 B/A + out. At 1 token the family is still 2.92 ms. The following floors use only weight bytes divided by 1.2 TB/s; inputs, outputs, the 65,536-byte qkvz scale vector and launch/reduce overhead are excluded. Per-layer measured time is the rank median divided by 18. B/A and out have only a combined measurement, not invented per-op medians.
+
+| projection | N x K, weight dtype | weight bytes/layer | 1.2 TB/s floor us/layer | measured us/layer | floor ms/18 layers | measured ms/18 layers |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| qkvz | 16384 x 2560, int8 | 41,943,040 | 34.953 | 118.333 | 0.629 | 2.130 |
+| B/A | 96 x 2560, BF16 | 491,520 | 0.410 | not split | 0.007 | not split |
+| out | 2560 x 6144, BF16 | 31,457,280 | 26.214 | not split | 0.472 | not split |
+| B/A + out | BF16 | 31,948,800 | 26.624 | 57.222 | 0.479 | 1.030 |
+| all GDN | mixed | 73,891,840 | 61.577 | 175.556 | 1.108 | 3.160 |
+
+Thus the weight-bandwidth target is 1.11 ms/rank (1.109 ms including qkvz scales), versus 3.16 ms measured. Current effective weight bandwidth is about 354 GB/s for qkvz and 558 GB/s for B/A + out. A planning range of 60-80% of the 1.2 TB/s effective-bandwidth assumption gives 1.39-1.85 ms/rank before accounting for extra split-K launches, or a 1.3-1.8 ms/rank saving. This is an expected range to test, **not a GPU result**.
+
+The GEMV builds keep every real M row in one program (at most five active rows), accumulate in FP32, apply the W8A16 per-channel FP32 scale after accumulation, and round once to BF16 on output. `_weight_words` uses explicit `ld.global.nc.v4.u32` instructions, so each weight operation loads 128 bits; manifest tests reject builds that lose this instruction or reintroduce `mma.sync`. The real GDN N/K dimensions are exact multiples of the selected tiles.
+
+- W8A16 qkvz `gemv_n32_k128_w4`: `(cdiv(16384,32),1,1)` = 512 programs, enough N parallelism for one stage. It is an ordinary W8A16 tuning variant; default remains the old tiled kernel until a measured table selects it.
+- BF16 qkvz diagnostic: the same single-stage design and 512-program grid, selected only at M<=5 under `--gemm cublas --gemm-triton-ops gdn` when qkvz BF16 mode is active.
+- BF16 B/A: split-8, 16-wide N tiles, grid `(6,8,1)` = 48 partial programs, then a deterministic split-0..7 reduce over FP32 partials.
+- BF16 out: split-5, 32-wide N tiles, grid `(80,5,1)` = 400 partial programs, then a deterministic split-0..4 reduce. Reduce grids are `(cdiv(M*N,256),1,1)`.
+- The split partials reuse the larger MoE FP32 scratch allocation. All uses are ordered on the executor stream, including graph replays, so scratch footprint does not grow.
+
+`--gemm-triton-ops gdn` is the BF16 opt-in. Plain `--gemm triton` and M>5 retain the tiled BF16 kernel; plain cuBLAS and untuned W8A16 are unchanged. Accumulation order differs from both MMA and cuBLAS, so correctness gates are mandatory.
+
+### CPU and device tests
+
+On the desktop, the interpreter test uses the pinned Triton environment and NumPy at every real W8A16 qkvz and BF16 B/A/out shape for M=1..5, plus BF16 qkvz at M=1 and 5. Split partials start as NaNs and must be completely written before the ordered reduce.
+
+```sh
+TRITON_INTERPRET=1 /home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python \
+  tests/test_dense_kernels.py
+python3 -m unittest tests.test_build_kernels -v
+```
+
+In an approved VM131 window, rebuild and run the same checks on the GPU (from the repository root):
+
+```sh
+docker run --rm --network none --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/build_kernels.py --set layer0 --out build/kernels/layer0
+docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tests/test_dense_kernels.py --gpu
+```
+
+Require every `PASS w8a16_qkvz/m*`, `PASS bf16_ba/m*`, `PASS bf16_out/m*`, and `PASS bf16_qkvz/m{1,5}` line. Then tune W8A16 (from `runtime/`; the M=5 bucket is explicit):
+
+```sh
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+COMMON="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe"
+cargo run --release --bin layer0-run -- \
+  --package ../.local/packages/layers0-23.ref.qep $COMMON --layers 0-23 \
+  --tune ../.local/timing/uu-w8a16-tuning.json --bench 50
+```
+
+### Perf-step A/B on both ranks
+
+Run all four modes at t1 and t5. `baseline` is RR behavior, `w8` changes only qkvz, `bf16` changes only B/A + out, and `both` is the candidate full GDN path. Use medians from `benchmark.families` and per-kernel entries; keep the zero-input MoE caveat from `docs/perf-step.md`.
+
+```sh
+for mode in baseline w8 bf16 both; do
+  case $mode in
+    baseline) EXTRA="" ;;
+    w8) EXTRA="--w8a16-tuning ../.local/timing/uu-w8a16-tuning.json" ;;
+    bf16) EXTRA="--gemm-triton-ops gdn" ;;
+    both) EXTRA="--w8a16-tuning ../.local/timing/uu-w8a16-tuning.json --gemm-triton-ops gdn" ;;
+  esac
+  for t in 1 5; do
+    cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers0-23.ref.qep $COMMON $EXTRA \
+      --layers 0-23 --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/uu-$mode-perf-rank0-t$t.json || exit
+    cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers24-47.ref.qep $COMMON $EXTRA \
+      --layers 24-47 --final-head --device 1 --perf-step --perf-tokens $t --bench 50 \
+      --timing-json ../.local/timing/uu-$mode-perf-rank1-t$t.json || exit
+  done
+done
+```
+
+The candidate must win on both ranks at both token counts before becoming a recommendation. Compare qkvz against its 0.629 ms/rank floor and B/A + out against 0.479 ms/rank, not only against the old kernel.
+
+### Layers 0-3 capture gates
+
+Run the actual W8A16 qkvz path and the BF16-qkvz diagnostic. Both use GEMV B/A + out; the BF16 diagnostic additionally exercises single-stage BF16 qkvz. Expected: isolated 8/8 and chained 7/8, with only the known `decode_000005` cuBLAS-hc rounding case. Inspect every `capture-range` verdict rather than relying on loop exit status; no new failure is waived.
+
+```sh
+for qkvz in w8 bf16; do
+  if [ "$qkvz" = bf16 ]; then export SM80_QKVZ_BF16=1; else unset SM80_QKVZ_BF16; fi
+  for step in decode_00000{0..7}; do
+    cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers0-3.ref.qep $COMMON \
+      --w8a16-tuning ../.local/timing/uu-w8a16-tuning.json --gemm-triton-ops gdn \
+      --layers 0-3 --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+      --bench 10 --kernel-timing \
+      --timing-json "../.local/timing/uu-$qkvz-gate-$step.json"
+  done
+done
+unset SM80_QKVZ_BF16
+```
+
+For CUDA-graph parity, repeat with `--cuda-graph --compare-eager` and without `--kernel-timing`; graph and eager outputs must be bit-identical per step.
+
+### Long-prompt generation and near-tie gate
+
+Use the tuned W8A16 table and BF16 GDN route for both runs. Compare against the existing Unit RR outputs, and compare UU greedy directly with UU MTP4. Accept exact ids or the comparator's `PASS_NEAR_TIE` only when both recorded margins and the swapped pair satisfy its rule. `--record-margins` perturbs timing; use separate non-margins runs for speed measurements.
+
+```sh
+GEN="cargo run --release --bin sm80-generate -- \
+  --rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep $COMMON \
+  --w8a16-tuning ../.local/timing/uu-w8a16-tuning.json --gemm-triton-ops gdn \
+  --cuda-graph --max-context 4096 --device0 0 --device1 1 \
+  --tokenizer-command ../tools/tokenize_image.sh"
+$GEN --max-tokens 256 --record-margins \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/uu-greedy-long.json
+$GEN --max-tokens 256 --record-margins --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --prompt 'Explain in detail how a steam turbine converts heat into electricity, step by step.' \
+  --output ../.local/generation/uu-mtp4-long.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/rr-greedy-long.json ../.local/generation/uu-greedy-long.json \
+  --output ../.local/generation/uu-vs-rr-greedy.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/rr-mtp4-long.json ../.local/generation/uu-mtp4-long.json \
+  --output ../.local/generation/uu-vs-rr-mtp4.json
+python3 ../tools/compare_generation.py \
+  ../.local/generation/uu-greedy-long.json ../.local/generation/uu-mtp4-long.json \
+  --output ../.local/generation/uu-greedy-vs-mtp4.json
+```
 
 ## Reproducible build
 
