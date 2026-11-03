@@ -397,6 +397,123 @@ async fn models_health_and_missing_routes_work() {
     assert_eq!(frontend.runtime.usage(), Usage::default());
 }
 
+fn frontend_for_upstream(address: SocketAddr, max_requests: usize) -> Frontend {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: Upstream::new(&format!("http://{address}/v1")).unwrap(),
+        capacities: WorkerCapacities {
+            max_requests,
+            ..Config::default().capacities
+        },
+        ..Config::default()
+    };
+    Frontend::start(config).unwrap()
+}
+
+/// Milestone 6 shape: the Bend-admission frontend in front of the native
+/// engine's own OpenAI server (`sm80-serve`, here with its mock engine and
+/// mock tokenizer so the test stays on CPU). The frontend must pass the
+/// native worker's SSE and JSON through unchanged and release the
+/// reservation after each shape. Native is single-sequence, so the
+/// frontend runs with one admission slot (docs/native-serve.md).
+#[tokio::test]
+async fn frontend_in_front_of_native_serve_mock() {
+    use sm80_runtime::serve::engine::MockEngine as NativeMock;
+    use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer, mock_reply_ids};
+    use sm80_runtime::serve::{ServeConfig, Server as NativeServer, spawn_worker};
+
+    let worker = spawn_worker(vec![i64::from(MOCK_EOS)], || {
+        Ok((
+            Box::new(NativeMock {
+                reply: mock_reply_ids("native mock café"),
+                ..NativeMock::default()
+            }) as Box<dyn sm80_runtime::serve::Engine>,
+            Box::new(MockTokenizer::default()) as Box<dyn sm80_runtime::serve::Tokenizer>,
+        ))
+    })
+    .unwrap();
+    let native = NativeServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        ServeConfig::default(),
+        &worker,
+    )
+    .unwrap();
+    let frontend = frontend_for_upstream(native.address, 1);
+    let client = client();
+
+    // Streaming through both hops reassembles the mock reply exactly.
+    let response = client
+        .request(chat_request(
+            frontend.address,
+            Bytes::from(
+                r#"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}],
+                    "max_tokens":32,"temperature":0,"stream":true,
+                    "stream_options":{"include_usage":true}}"#,
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = std::str::from_utf8(&body).unwrap();
+    let mut streamed = String::new();
+    let mut usage = None;
+    for event in body.split("\n\n").filter(|event| !event.is_empty()) {
+        let payload = event.strip_prefix("data: ").unwrap();
+        if payload == "[DONE]" {
+            continue;
+        }
+        let chunk: serde_json::Value = serde_json::from_str(payload).unwrap();
+        if let Some(content) = chunk["choices"][0]["delta"]["content"].as_str() {
+            streamed.push_str(content);
+        }
+        if !chunk["usage"].is_null() {
+            usage = Some(chunk["usage"].clone());
+        }
+    }
+    assert_eq!(streamed, "native mock café");
+    let usage = usage.expect("usage chunk survives both hops");
+    assert_eq!(usage["prompt_tokens"], 3);
+    assert!(usage["completion_tokens"].as_u64().unwrap() > 0);
+    wait_clean(&frontend.runtime).await;
+
+    // Non-streaming passes the native completion JSON through unchanged.
+    let response = client
+        .request(chat_request(
+            frontend.address,
+            Bytes::from(
+                r#"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hello"}],"max_tokens":32,"stream":false}"#,
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["object"], "chat.completion");
+    assert_eq!(
+        value["choices"][0]["message"]["content"],
+        "native mock café"
+    );
+    assert_eq!(value["choices"][0]["finish_reason"], "stop");
+    wait_clean(&frontend.runtime).await;
+
+    // /v1/models is proxied from the native worker without admission.
+    let models = client
+        .request(
+            HttpRequest::get(format!("http://{}/v1/models", frontend.address))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&models.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["data"][0]["id"], "qwen3.8-flash-next");
+    assert_eq!(frontend.runtime.usage(), Usage::default());
+}
+
 #[tokio::test]
 async fn bend_policy_flag_selects_bend_runtime_policy() {
     assert_eq!(
