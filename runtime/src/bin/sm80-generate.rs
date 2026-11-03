@@ -1258,7 +1258,9 @@ mod tests {
     use sm80_runtime::executor::StepTiming;
     use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
 
-    use super::{eos_ids_from_configs, mean, median, parse_ids, phase_summary, step_json};
+    use super::{
+        eos_ids_from_configs, load_draft_vocab, mean, median, parse_ids, phase_summary, step_json,
+    };
 
     #[test]
     fn prompt_ids_and_latency_statistics_are_well_defined() {
@@ -1356,6 +1358,32 @@ mod tests {
         assert_eq!(summary["rank0_stage_detail"]["ple_gather_ms"], 0.3);
         assert_eq!(summary["rank0_stage_detail"]["embed_ms"], 0.2);
         assert!(phase_summary(&[]).is_null());
+    }
+
+    #[test]
+    fn draft_vocab_file_parses_truncates_and_rejects_bad_lists() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-generate-draft-vocab-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ids.json");
+        std::fs::write(&file, "[248046, 11, 7, 42, 1000]").unwrap();
+        let whole = load_draft_vocab(&file, None).unwrap();
+        assert_eq!(whole.ids(), [248046, 11, 7, 42, 1000]);
+        // Size keeps the first (most frequent) ids, in file order.
+        let sized = load_draft_vocab(&file, Some(3)).unwrap();
+        assert_eq!(sized.ids(), [248046, 11, 7]);
+        assert!(load_draft_vocab(&file, Some(6)).is_err(), "size above file");
+        std::fs::write(&file, "[1, 2, 2]").unwrap();
+        assert!(load_draft_vocab(&file, None).is_err(), "duplicate id");
+        std::fs::write(&file, "[1, -5]").unwrap();
+        assert!(load_draft_vocab(&file, None).is_err(), "negative id");
+        std::fs::write(&file, "{\"ids\": [1]}").unwrap();
+        assert!(load_draft_vocab(&file, None).is_err(), "not a list");
+        std::fs::write(&file, "[1.5]").unwrap();
+        assert!(load_draft_vocab(&file, None).is_err(), "non-integer id");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -4827,6 +4827,11 @@ fn final_head_launch_tail_and_outputs() {
         &head_gemm.arguments[3..],
         &[2, VOCAB_SIZE as u64, HIDDEN_SIZE as u64]
     );
+    // The verify argmax stays unmapped over the full vocabulary, whatever
+    // draft-side options are set (Unit XX prunes only the drafter).
+    let argmax = &launches[launches.len() - 1];
+    assert_eq!(argmax.arguments[3], VOCAB_SIZE as u64);
+    assert_eq!(argmax.arguments[4], 0, "verify argmax is never mapped");
     assert_eq!(output.head.len(), 1);
     assert_eq!(output.head[0].sample_bf16.len(), 2 * HIDDEN_SIZE);
     assert_eq!(output.head[0].logits_bf16.len(), 2 * VOCAB_SIZE);
@@ -5391,6 +5396,140 @@ fn mtp_w8a16_head_is_budgeted_and_uses_quantized_buffers() {
         &head_gemm.arguments[4..],
         &[1, VOCAB_SIZE as u64, HIDDEN_SIZE as u64]
     );
+    let argmax = &launches[launches.len() - 1];
+    assert_eq!(argmax.arguments[3], VOCAB_SIZE as u64);
+    assert_eq!(
+        argmax.arguments[4], 0,
+        "full W8A16 draft argmax is unmapped"
+    );
+}
+
+/// A pruned head built directly on the mock context. The donor path
+/// (`quantized_lm_head_pruned`) gathers from a real BF16 head, which the
+/// mock's 1-element dummy tensors cannot supply; the gather+quantize
+/// math is covered by `gather_quantize_matches_quantizing_the_gathered_rows`.
+fn pruned_quantized_lm_head<'ctx>(ctx: &'ctx Context, rows: usize) -> QuantizedLmHead<'ctx> {
+    QuantizedLmHead {
+        quantized: ctx.allocate(rows * HIDDEN_SIZE).unwrap(),
+        scales: ctx.allocate(rows).unwrap(),
+        id_map: Some(ctx.allocate(rows).unwrap()),
+        rows,
+    }
+}
+
+#[test]
+fn mtp_pruned_w8a16_head_is_budgeted_and_maps_argmax_on_the_mock() {
+    use super::mtp::MtpDrafter;
+    use std::sync::Arc;
+
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let base = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = base.host_tensors.clone().expect("glue hosts");
+    let bf16 = load_range(&ctx, &package, &directory, &base).unwrap();
+    let full_options = ExecutorOptions {
+        draft_head: DraftHead::W8a16,
+        ..base.clone()
+    };
+    let mut full = load_range(&ctx, &package, &directory, &full_options).unwrap();
+
+    // 40 kept ids pad to 64 GEMV rows; the footprint budgets exactly the
+    // pruned head (int8 rows + scales + id map), not the full copy.
+    let vocab = Arc::new(DraftVocab::new((0..40).map(|index| 100 + index).collect()).unwrap());
+    assert_eq!(vocab.padded_rows(), 64);
+    let options = ExecutorOptions {
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab.clone()),
+        ..base
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert_eq!(
+        executor.footprint().weights - bf16.footprint().weights,
+        vocab.device_bytes()
+    );
+    assert_eq!(
+        full.footprint().weights - executor.footprint().weights,
+        W8A16_LM_HEAD_BYTES - vocab.device_bytes()
+    );
+
+    // Pruned and full heads are not interchangeable between drafters.
+    assert!(matches!(
+        executor.install_quantized_lm_head(donor_quantized_lm_head(&ctx, &directory)),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
+    assert!(matches!(
+        full.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 64)),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
+    let head = pruned_quantized_lm_head(&ctx, 64);
+    let quantized_address = head.quantized.address();
+    let scales_address = head.scales.address();
+    let map_address = head.id_map.as_ref().expect("map").address();
+    executor.install_quantized_lm_head(head).unwrap();
+    assert!(executor.tensor("lm_head.weight").is_err());
+
+    // One plain step: GEMV at N=64 (grid cdiv(64, 32) = 2 programs),
+    // argmax mapped through the id map, pruned-width logits downloaded.
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    let output = executor.step(&[decode(request, 1)]).unwrap();
+    assert_eq!(output.head[0].logits_bf16.len(), 64);
+    let launches = mock::launches();
+    let head_gemm = &launches[launches.len() - 2];
+    assert_eq!(head_gemm.name, "w8a16_gemv_kernel");
+    assert_eq!(head_gemm.grid[0], 2);
+    assert_eq!(head_gemm.arguments[1], quantized_address);
+    assert_eq!(head_gemm.arguments[2], scales_address);
+    assert_eq!(&head_gemm.arguments[4..], &[1, 64, HIDDEN_SIZE as u64]);
+    let argmax = &launches[launches.len() - 1];
+    assert_eq!(argmax.name, "lm_argmax_kernel");
+    assert_eq!(argmax.arguments[2], map_address);
+    assert_eq!(argmax.arguments[3], 64);
+    assert_eq!(
+        argmax.arguments[4], 1,
+        "pruned argmax maps back to full ids"
+    );
+    executor.commit(request, 0).unwrap();
+    executor.release(request).unwrap();
+
+    // The full drafter chain: every draft step (absorb + decode chain)
+    // runs the pruned GEMV and the mapped argmax, so the token fed into
+    // the next step's full-vocabulary embedding is already a full id.
+    let mut drafter = MtpDrafter::new(executor, host).unwrap();
+    mock::clear_launches();
+    let round = drafter
+        .draft_after_target(&[1, 2], &vec![0u16; 2 * HC_WIDTH], 3)
+        .unwrap();
+    assert_eq!(round.drafts.len(), 3);
+    let launches = mock::launches();
+    let gemvs: Vec<_> = launches
+        .iter()
+        .filter(|launch| launch.name == "w8a16_gemv_kernel")
+        .collect();
+    assert_eq!(gemvs.len(), 3, "one pruned head GEMV per draft step");
+    for gemv in &gemvs {
+        assert_eq!(gemv.grid[0], 2);
+        assert_eq!(gemv.arguments[1], quantized_address);
+        assert_eq!(gemv.arguments[5], 64, "GEMV N is the padded pruned rows");
+    }
+    let argmaxes: Vec<_> = launches
+        .iter()
+        .filter(|launch| launch.name == "lm_argmax_kernel")
+        .collect();
+    assert_eq!(argmaxes.len(), 3);
+    for argmax in &argmaxes {
+        assert_eq!(argmax.arguments[2], map_address);
+        assert_eq!(argmax.arguments[3], 64);
+        assert_eq!(argmax.arguments[4], 1);
+    }
+    drafter.release().unwrap();
 }
 
 /// The device-glue staging layout, byte-exact: normed hidden rows land in

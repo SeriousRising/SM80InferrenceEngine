@@ -1727,6 +1727,8 @@ pub(crate) mod mock {
                     "w8a16_gemm_kernel" | "w8a16_gemv_kernel" | "w8a16_gemv_silu_kernel" => {
                         (7, &[4, 5, 6])
                     }
+                    // Head argmax, for the pruned draft head's map/V checks.
+                    "lm_argmax_kernel" => (5, &[3, 4]),
                     "silu_and_mul_kernel" => (2, &[]),
                     "moe_reduce_shared_gate_kernel" => (4, &[]),
                     _ => (0, &[]),

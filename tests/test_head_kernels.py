@@ -205,6 +205,39 @@ def run_w8a16_checks(gpu=False):
     np.testing.assert_array_equal(actual, expected)
     print(f"w8a16_gemm: {m}x{k} by {n}x{k} matches NumPy; per-row int8 rounding matches np.rint")
 
+    # Gathered (pruned) rows, Unit XX: quantizing only the gathered rows
+    # (the last id repeats the first, the GEMV-block pad) and running the
+    # GEMM at the pruned N matches the NumPy reference over weights[ids].
+    ids = np.array([18, 0, 5, 18])
+    gathered = weights[ids]
+    g_scales = np.maximum(np.abs(gathered).max(axis=1), np.float32(1e-8)) / np.float32(127.0)
+    g_quantized = np.clip(np.rint(gathered / g_scales[:, None]), -127, 127).astype(np.int8)
+    np.testing.assert_array_equal(g_quantized[3], g_quantized[0], "pad repeats the first row")
+    g_expected = bf16_bits(
+        (from_bf16(activation_bits) @ g_quantized.astype(np.float32).T) * g_scales[None, :]
+    )
+    g_output = np.zeros((m, len(ids)), dtype=np.uint16)
+    if gpu:
+        import torch
+
+        activations_t = torch.from_numpy(from_bf16(activation_bits)).to(torch.bfloat16).cuda()
+        quantized_t = torch.from_numpy(g_quantized).cuda()
+        scales_t = torch.from_numpy(g_scales).cuda()
+        output_t = torch.empty((m, len(ids)), dtype=torch.bfloat16, device="cuda")
+        dense.w8a16_gemm_kernel[(1, 1)](
+            activations_t, quantized_t, scales_t, output_t, m, len(ids), k,
+            BLOCK_M=16, BLOCK_N=16, BLOCK_K=32,
+        )
+        g_actual = output_t.cpu().view(torch.uint16).numpy()
+    else:
+        dense.w8a16_gemm_kernel[(1, 1)](
+            Buffer(activation_bits), Buffer(g_quantized), Buffer(g_scales), Buffer(g_output),
+            m, len(ids), k, BLOCK_M=16, BLOCK_N=16, BLOCK_K=32,
+        )
+        g_actual = g_output
+    np.testing.assert_array_equal(g_actual, g_expected)
+    print(f"w8a16_gemm (gathered): rows {ids.tolist()} of {n} match NumPy over the gathered rows")
+
 
 def run_checks(gpu=False):
     sys.path.insert(0, str(ROOT))
@@ -226,18 +259,54 @@ def run_checks(gpu=False):
     expected = [torch_argmax(from_bf16(bf16_bits(row))) for row in rows]
     logits = Buffer(np.ascontiguousarray(bf16_bits(rows)))
     out = np.full(len(rows), -1, dtype=np.int32)
+    dummy_map = Buffer(np.zeros(1, dtype=np.int32))
     if gpu:
         import torch
 
         logits_t = torch.from_numpy(from_bf16(bf16_bits(rows))).to(torch.bfloat16).cuda()
         out_t = torch.empty(len(rows), dtype=torch.int32, device="cuda")
-        hc.lm_argmax_kernel[(len(rows),)](logits_t, out_t, V=vocab, BLOCK_V=block)
+        map_t = torch.zeros(1, dtype=torch.int32, device="cuda")
+        hc.lm_argmax_kernel[(len(rows),)](logits_t, out_t, map_t, vocab, 0, BLOCK_V=block)
         actual = out_t.cpu().numpy().tolist()
     else:
-        hc.lm_argmax_kernel[(len(rows),)](logits, Buffer(out), V=vocab, BLOCK_V=block)
+        hc.lm_argmax_kernel[(len(rows),)](logits, Buffer(out), dummy_map, vocab, 0, BLOCK_V=block)
         actual = out.tolist()
     assert actual == expected, f"lm_argmax {actual} != torch semantics {expected}"
     print(f"lm_argmax: {len(rows)} rows match torch argmax semantics: {actual}")
+
+    # Mapped (pruned draft vocabulary, Unit XX): the kernel scans only the
+    # kept rows and returns the full-vocabulary id through the map. The
+    # last row is a pad repeating kept row 0 with the same mapped id; it
+    # has the same logit as row 0, so the first-maximum rule keeps row 0.
+    kept = np.array([197, 5, 88, 123456 % vocab, 3, 42], dtype=np.int32)
+    pruned_rows = np.full((3, 7), -4.0, dtype=np.float32)
+    pruned_rows[0, 2] = 6.0  # kept row 2 -> id 88
+    pruned_rows[1, 0] = pruned_rows[1, 6] = 9.0  # pad row 6 ties row 0 -> id 197
+    pruned_rows[2, 4] = np.nan  # first NaN -> kept row 4 -> id 3
+    pruned_rows[2, 1] = 9.0
+    id_map = np.append(kept, kept[0]).astype(np.int32)
+    expected = [88, 197, 3]
+    out = np.full(3, -1, dtype=np.int32)
+    if gpu:
+        import torch
+
+        logits_t = torch.from_numpy(from_bf16(bf16_bits(pruned_rows))).to(torch.bfloat16).cuda()
+        out_t = torch.empty(3, dtype=torch.int32, device="cuda")
+        map_t = torch.from_numpy(id_map).cuda()
+        hc.lm_argmax_kernel[(3,)](logits_t, out_t, map_t, 7, 1, BLOCK_V=block)
+        actual = out_t.cpu().numpy().tolist()
+    else:
+        hc.lm_argmax_kernel[(3,)](
+            Buffer(np.ascontiguousarray(bf16_bits(pruned_rows))),
+            Buffer(out),
+            Buffer(np.ascontiguousarray(id_map)),
+            7,
+            1,
+            BLOCK_V=block,
+        )
+        actual = out.tolist()
+    assert actual == expected, f"mapped lm_argmax {actual} != mapped ids {expected}"
+    print(f"lm_argmax (mapped): pruned rows return full-vocabulary ids: {actual}")
 
 
 if __name__ == "__main__":
