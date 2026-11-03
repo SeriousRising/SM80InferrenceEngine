@@ -36,6 +36,7 @@ No cold-prefill, long-context, concurrency or quality evaluation has run yet. Th
 Same five `tools/bench_suite.py` SHORT_PROMPTS, greedy, chat template with thinking off, 256-token cap, MTP4, one request at a time, both on VM131's two CMP 170HX.
 - **Native** (main 97fee80: `--cuda-graph --moe-backend marlin --w8a16-tuning --draft-head w8a16`, peer PP): decode **115.6 tok/s** mean (108.0 / 139.4 / 133.4 / 94.6 / 102.5 per prompt), 3.55 tokens/round mean, prefill 395-510 ms. Round ~27-30 ms.
 - **vLLM retained baseline** (`decode_c1_256`, `--sampling greedy-nothink`, 2 requests per prompt): decode-only **174.4 tok/s** mean (first-text to end; per prompt ~160 / 223 / 212 / 135 / 141), end-to-end 146.8 tok/s aggregate, spec acceptance 3.4 per draft step, prefill median 164 ms.
+- **Re-run on main d28e13d (2026-11-03 11:20Z)** with every merged improvement (`--hc-kernels fused-exact --draft-head w8a16 --draft-vocab .local/draft-ids-65536.json` on top of the flags above): decode **134.2 tok/s** mean (125.4 / 158.8 / 161.8 / 104.2 / 121.0), generated ids identical to the earlier native run on all five prompts; native/vLLM ≈ **0.77**.
 - Ratio native/vLLM ≈ 0.66 on every prompt, i.e. a vLLM verify round is ~20 ms vs native ~28 ms. The gap is GPU kernel time (native round = rank 0 ~11 + rank 1 ~10 + drafter ~5 ms, host overhead ~1.5 ms). Earlier 137-151 tok/s vLLM figures used temperature-1 sampling with thinking on and are not comparable.
 
 ## Bit-exact HC elementwise subset (Unit VV2, CPU complete)
