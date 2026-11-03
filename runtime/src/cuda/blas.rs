@@ -32,6 +32,7 @@ impl<'ctx> Blas<'ctx> {
         Self::with_library_tuned(ctx, CublasLt::load(library)?, Some(tuning), workspace_bytes)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_library(ctx: &'ctx Context, library: Rc<CublasLt>) -> Result<Self> {
         Self::with_library_tuned(ctx, library, None, 0)
     }
@@ -127,14 +128,7 @@ impl<'ctx> Blas<'ctx> {
         }
         let plans = self.plans.borrow();
         let plan = &plans[&key];
-        self.matmul(stream, workspace, x, w, y, plan)?;
-        stream.inner.submit([
-            Resource::Device(Rc::clone(&x.allocation)),
-            Resource::Device(Rc::clone(&w.allocation)),
-            Resource::Device(Rc::clone(&y.allocation)),
-            Resource::Device(Rc::clone(&workspace.allocation)),
-        ]);
-        Ok(())
+        self.matmul(stream, workspace, x, w, y, plan)
     }
 
     fn matmul(
@@ -162,7 +156,14 @@ impl<'ctx> Blas<'ctx> {
             workspace.allocation.pointer.get(),
             workspace.byte_len(),
             stream.inner.handle.get(),
-        )
+        )?;
+        stream.inner.submit([
+            Resource::Device(Rc::clone(&x.allocation)),
+            Resource::Device(Rc::clone(&w.allocation)),
+            Resource::Device(Rc::clone(&y.allocation)),
+            Resource::Device(Rc::clone(&workspace.allocation)),
+        ]);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

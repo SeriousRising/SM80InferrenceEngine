@@ -504,7 +504,10 @@ mod blas {
 
     use super::super::cublaslt::mock::{self as blas_mock, ALGORITHM, Call, HEURISTIC_WORKSPACE};
     use super::super::cublaslt::{self, CublasLt};
-    use super::super::{Blas, Context, CudaError, DeviceBuffer, Stream};
+    use super::super::{
+        Blas, CaptureMode, Context, CublasAlgorithm, CublasShape, CublasTuning, CublasTuningEntry,
+        CudaError, DeviceBuffer, Stream,
+    };
     use super::{Operation, context, mock};
 
     const WORKSPACE: usize = 1 << 20;
@@ -528,6 +531,32 @@ mod blas {
     fn blas(context: &Context) -> Blas<'_> {
         blas_mock::reset();
         Blas::with_library(context, blas_mock::library()).unwrap()
+    }
+
+    fn algorithm(index: u64) -> CublasAlgorithm {
+        let mut bytes = [0; 64];
+        bytes[..8].copy_from_slice(&(ALGORITHM + index).to_ne_bytes());
+        CublasAlgorithm {
+            bytes,
+            heuristic_index: index as u32,
+            id: (ALGORITHM + index) as i32,
+            tile_id: 0x10 + index as u32,
+            stages_id: 0x20 + index as u32,
+            split_k: if index == 1 { 4 } else { 1 },
+            reduction_scheme: if index == 1 { 2 } else { 0 },
+            workspace_bytes: HEURISTIC_WORKSPACE,
+        }
+    }
+
+    fn tuning(shape: CublasShape) -> CublasTuning {
+        CublasTuning {
+            entries: vec![CublasTuningEntry {
+                shape,
+                algorithm: algorithm(1),
+                median_seconds: 0.00001,
+            }],
+            measurements: Vec::new(),
+        }
     }
 
     fn gemm<'ctx>(
@@ -793,6 +822,125 @@ mod blas {
         mock::clear_calls();
         expect_blas_error(gemm(&blas, &stream, &buffers, shape), "cublasLtMatmul", 7);
         assert!(!mock::calls().contains(&Operation::EventRecord));
+    }
+
+    #[test]
+    fn tuning_table_roundtrips_and_selects_only_an_exact_shape() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let shape = CublasShape::new(5, 336, 10240);
+        let table = tuning(shape);
+        let text = table.to_json();
+        let parsed = CublasTuning::parse(&text).unwrap();
+        assert_eq!(parsed.select(shape), Some(&algorithm(1)));
+        assert_eq!(parsed.select(CublasShape::new(1, 336, 10240)), None);
+        assert!(
+            CublasTuning::parse(
+                &text.replace("\"reduction_scheme\": 2", "\"reduction_scheme\": 1")
+            )
+            .is_err()
+        );
+        assert!(
+            CublasTuning::parse(&text.replace(
+                &format!("\"algo\": \"{}\"", algorithm(1).blob_hex()),
+                "\"algo\": \"00\""
+            ))
+            .is_err()
+        );
+
+        blas_mock::reset();
+        let blas =
+            Blas::with_library_tuned(&context, blas_mock::library(), Some(&parsed), WORKSPACE)
+                .unwrap();
+        let buffers = buffers(&context, 5, 336, 10240);
+        blas_mock::clear_calls();
+        gemm(&blas, &stream, &buffers, [5, 336, 10240]).unwrap();
+        let calls = blas_mock::calls();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(
+            calls[0],
+            Call::Matmul { algorithm, .. } if algorithm == ALGORITHM + 1
+        ));
+
+        blas_mock::clear_calls();
+        gemm(&blas, &stream, &buffers, [1, 336, 10240]).unwrap();
+        let calls = blas_mock::calls();
+        assert!(calls.contains(&Call::Heuristic { requested: 1 }));
+        assert!(matches!(
+            calls.last(),
+            Some(Call::Matmul { algorithm, .. }) if *algorithm == ALGORITHM
+        ));
+    }
+
+    #[test]
+    fn tuned_plan_is_validated_at_load_and_captured_with_stable_workspace() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let buffers = buffers(&context, 5, 336, 10240);
+        let table = tuning(CublasShape::new(5, 336, 10240));
+        blas_mock::reset();
+        blas_mock::fail_once(blas_mock::Operation::AlgoCheck);
+        expect_blas_error(
+            Blas::with_library_tuned(&context, blas_mock::library(), Some(&table), WORKSPACE),
+            "cublasLtMatmulAlgoCheck",
+            7,
+        );
+
+        let blas =
+            Blas::with_library_tuned(&context, blas_mock::library(), Some(&table), WORKSPACE)
+                .unwrap();
+        blas_mock::clear_calls();
+        stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
+        gemm(&blas, &stream, &buffers, [5, 336, 10240]).unwrap();
+        let _graph = stream.end_capture().unwrap();
+        let calls = blas_mock::calls();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(
+            calls[0],
+            Call::Matmul { algorithm, workspace, .. }
+                if algorithm == ALGORITHM + 1 && workspace == buffers.workspace.address()
+        ));
+    }
+
+    #[test]
+    fn tuner_requests_32_and_measures_only_deterministic_candidates() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let buffers = buffers(&context, 5, 336, 10240);
+        blas_mock::clear_calls();
+        let measurements = blas
+            .tune_bf16(
+                &stream,
+                &buffers.workspace,
+                &buffers.x,
+                &buffers.w,
+                &buffers.y,
+                CublasShape::new(5, 336, 10240),
+                2,
+            )
+            .unwrap();
+        assert_eq!(measurements.len(), 2);
+        assert_eq!(measurements[0].algorithm, algorithm(0));
+        assert_eq!(measurements[1].algorithm, algorithm(1));
+        assert!(
+            measurements
+                .iter()
+                .all(|measurement| { (measurement.median_seconds - 0.00125).abs() < f64::EPSILON })
+        );
+        let calls = blas_mock::calls();
+        assert!(calls.contains(&Call::Heuristic { requested: 32 }));
+        let matmuls: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Matmul { algorithm, .. } => Some(*algorithm),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(matmuls.len(), 10);
+        assert!(matmuls.contains(&ALGORITHM));
+        assert!(matmuls.contains(&(ALGORITHM + 1)));
+        assert!(!matmuls.contains(&(ALGORITHM + 2)));
     }
 
     #[test]

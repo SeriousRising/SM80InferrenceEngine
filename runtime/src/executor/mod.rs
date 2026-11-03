@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CudaError, DeviceBuffer, Event, Function, GraphExec, KernelArg,
-    LaunchConfig, PinnedBuffer, Stream,
+    Blas, CaptureMode, Context, CublasShape, CublasTuning, CublasTuningEntry, CudaError,
+    DeviceBuffer, Event, Function, GraphExec, KernelArg, LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError,
@@ -82,6 +82,8 @@ const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
 pub const W8A16_TUNE_M: [u32; 10] = [1, 2, 4, 5, 8, 16, 32, 48, 64, 80];
 /// M values `--tune-moe` measures on both real NVFP4 expert projections.
 pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
+/// Exact M values `--tune-cublas` measures, including MTP's four-stream glue shapes.
+pub const CUBLAS_TUNE_M: [u32; 13] = [1, 2, 3, 4, 5, 8, 12, 16, 20, 32, 48, 64, 80];
 const GEMV_MAX_M: u32 = 5;
 /// Shared-expert projections (docs/kernels-moe.md, Unit WW): gate_up is
 /// [1280, 2560], down is [2560, 640]. The opt-in int8 copy costs one byte
@@ -387,6 +389,8 @@ pub struct ExecutorOptions {
     pub w8a16_tuning: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
     pub moe_tuning: Option<PathBuf>,
+    /// Exact-shape cuBLASLt algorithms written by `layer0-run --tune-cublas`.
+    pub cublas_tuning: Option<PathBuf>,
     /// Build int8 per-row copies of the shared-expert gate_up/down weights
     /// at load and run them through the W8A16 GEMV builds at M <= 5
     /// (Unit WW, docs/kernels-moe.md). Off by default: this changes
@@ -2298,13 +2302,32 @@ impl<'ctx> Layer0Executor<'ctx> {
             .as_deref()
             .map(|path| load_moe_tuning(path, &kernels["nvfp4_gate_up"], &kernels["nvfp4_down"]))
             .transpose()?;
+        let cublas_tuning = options
+            .cublas_tuning
+            .as_deref()
+            .map(load_cublas_tuning)
+            .transpose()?;
         let blas = match &options.gemm {
-            GemmBackend::Triton => None,
-            GemmBackend::Cublas { library } => Some(Blas::new(ctx, library.as_deref())?),
+            GemmBackend::Triton => {
+                if cublas_tuning.is_some() {
+                    return Err(ExecutorError::Tuning(
+                        "--cublas-tuning requires --gemm cublas".to_owned(),
+                    ));
+                }
+                None
+            }
+            GemmBackend::Cublas { library } => Some(match &cublas_tuning {
+                Some(tuning) => {
+                    Blas::new_tuned(ctx, library.as_deref(), tuning, CUBLAS_WORKSPACE_BYTES)?
+                }
+                None => Blas::new(ctx, library.as_deref())?,
+            }),
             #[cfg(test)]
-            GemmBackend::MockCublas => Some(Blas::with_library(
+            GemmBackend::MockCublas => Some(Blas::with_library_tuned(
                 ctx,
                 crate::cuda::cublaslt::mock::library(),
+                cublas_tuning.as_ref(),
+                CUBLAS_WORKSPACE_BYTES,
             )?),
         };
         let blas = blas
@@ -5330,6 +5353,138 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
+    /// Measures up to 32 deterministic cuBLASLt algorithms for every distinct BF16 projection
+    /// shape in the loaded package. The table selects by exact M, N and K; other shapes keep the
+    /// original heuristic fallback. Only timing is measured, so scratch input contents are irrelevant.
+    pub fn tune_cublas(
+        &self,
+        m_values: &[u32],
+        repetitions: usize,
+    ) -> Result<CublasTuning, ExecutorError> {
+        self.context.make_current()?;
+        let Some((blas, workspace)) = self.blas.as_ref() else {
+            return Err(ExecutorError::Tuning(
+                "cuBLASLt tuning requires --gemm cublas".to_owned(),
+            ));
+        };
+        if repetitions == 0 || m_values.is_empty() || m_values.iter().any(|m| !(1..=80).contains(m))
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "cuBLASLt tuning needs repetitions and M values in 1..=80".to_owned(),
+            ));
+        }
+        let mut tuning = CublasTuning::default();
+        let shapes = self.cublas_gemm_shapes();
+        for (weight_name, n, k) in shapes {
+            let TensorBuffer::Bf16(weight) = self.tensor(&weight_name)? else {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "{weight_name} is not a BF16 tensor"
+                )));
+            };
+            for &m in m_values {
+                let shape = CublasShape::new(m, n, k);
+                let input = self.context.allocate::<u16>(m as usize * k as usize)?;
+                let output = self.context.allocate::<u16>(m as usize * n as usize)?;
+                let measurements = blas.tune_bf16(
+                    &self.stream,
+                    workspace,
+                    &input,
+                    weight,
+                    &output,
+                    shape,
+                    repetitions,
+                )?;
+                let best = measurements
+                    .iter()
+                    .min_by(|left, right| left.median_seconds.total_cmp(&right.median_seconds))
+                    .expect("at least one deterministic candidate");
+                tuning.entries.push(CublasTuningEntry {
+                    shape,
+                    algorithm: best.algorithm.clone(),
+                    median_seconds: best.median_seconds,
+                });
+                tuning.measurements.extend(measurements);
+            }
+        }
+        tuning
+            .entries
+            .sort_by_key(|entry| (entry.shape.n, entry.shape.k, entry.shape.m));
+        Ok(tuning)
+    }
+
+    fn cublas_gemm_shapes(&self) -> Vec<(String, u32, u32)> {
+        let mut shapes: Vec<(String, u32, u32)> = Vec::new();
+        let mut add = |name: String, n: u32, k: u32| {
+            if self.tensors.contains_key(&name)
+                && !shapes
+                    .iter()
+                    .any(|(_, other_n, other_k)| (*other_n, *other_k) == (n, k))
+            {
+                shapes.push((name, n, k));
+            }
+        };
+        for spec in TENSOR_SPECS {
+            let projection = spec.name.contains("input_mix_weight_")
+                || matches!(
+                    spec.name,
+                    "linear_attn.in_proj_qkvz.weight"
+                        | "linear_attn.in_proj_ba.weight"
+                        | "linear_attn.out_proj.weight"
+                        | "mlp.gate.weight"
+                        | "mlp.shared_expert_gate.weight"
+                        | "mlp.shared_expert.gate_up_proj.weight"
+                        | "mlp.shared_expert.down_proj.weight"
+                );
+            if !projection || (spec.name == "linear_attn.in_proj_qkvz.weight" && !self.qkvz_bf16) {
+                continue;
+            }
+            for &layer in &self.layers {
+                add(
+                    format!("layers.{layer}.{}", spec.name),
+                    spec.shape[0] as u32,
+                    spec.shape[1] as u32,
+                );
+            }
+        }
+        for spec in QSA_TENSOR_SPECS.iter().filter(|spec| spec.shape.len() == 2) {
+            for &layer in &self.layers {
+                add(
+                    format!("layers.{layer}.{}", spec.name),
+                    spec.shape[0] as u32,
+                    spec.shape[1] as u32,
+                );
+            }
+        }
+        if self.ple.is_some() {
+            for &layer in &self.layers {
+                let spec = &PLE_TENSOR_SPECS[0];
+                add(
+                    format!("layers.{layer}.ple.{}", spec.name),
+                    spec.shape[0] as u32,
+                    spec.shape[1] as u32,
+                );
+            }
+        }
+        if self.final_head || self.mtp_head {
+            for spec in HEAD_TENSOR_SPECS
+                .iter()
+                .filter(|spec| spec.shape.len() == 2)
+            {
+                add(
+                    spec.name.to_owned(),
+                    spec.shape[0] as u32,
+                    spec.shape[1] as u32,
+                );
+            }
+        }
+        if self.mtp_head {
+            for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"] {
+                add(name.to_owned(), HIDDEN_SIZE as u32, HIDDEN_SIZE as u32);
+            }
+        }
+        shapes
+    }
+
     /// Times every W8A16 build at each M on the real in_proj_qkvz shape and picks the fastest
     /// per M. Inputs are whatever the scratch buffers hold; only timing is measured.
     pub fn tune_w8a16(
@@ -6105,6 +6260,14 @@ fn load_qsa_kernels<'ctx>(
         kernels.insert(spec.name.clone(), spec);
     }
     Ok(())
+}
+
+fn load_cublas_tuning(path: &Path) -> Result<CublasTuning, ExecutorError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(CublasTuning::parse(&text)?)
 }
 
 fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorError> {

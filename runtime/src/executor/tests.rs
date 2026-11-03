@@ -1927,6 +1927,34 @@ fn write_moe_tuning(directory: &Directory, entries: &[(&str, u32, &str)]) -> Exe
     }
 }
 
+fn write_cublas_tuning(directory: &Directory, shape: CublasShape) -> PathBuf {
+    use crate::cuda::CublasAlgorithm;
+    use crate::cuda::cublaslt::mock::{ALGORITHM, HEURISTIC_WORKSPACE};
+
+    let mut bytes = [0; 64];
+    bytes[..8].copy_from_slice(&(ALGORITHM + 1).to_ne_bytes());
+    let tuning = CublasTuning {
+        entries: vec![CublasTuningEntry {
+            shape,
+            algorithm: CublasAlgorithm {
+                bytes,
+                heuristic_index: 1,
+                id: (ALGORITHM + 1) as i32,
+                tile_id: 0x11,
+                stages_id: 0x21,
+                split_k: 4,
+                reduction_scheme: 2,
+                workspace_bytes: HEURISTIC_WORKSPACE,
+            },
+            median_seconds: 0.00001,
+        }],
+        measurements: Vec::new(),
+    };
+    let path = directory.0.join("cublas-tuning.json");
+    std::fs::write(&path, tuning.to_json()).unwrap();
+    path
+}
+
 fn tuning_routing() -> MoeTuningRouting {
     let ids: Vec<i32> = (0..800).map(|index| index % 512).collect();
     MoeTuningRouting {
@@ -2162,6 +2190,105 @@ fn cuda_graph_capture_adds_no_cublas_heuristic_calls() {
     cublas_mock::clear_calls();
     graph.step(&decodes).unwrap();
     assert!(cublas_mock::calls().is_empty());
+}
+
+#[test]
+fn cublas_tuning_file_drives_graph_capture_and_replay() {
+    use crate::cuda::cublaslt::mock::{self as cublas_mock, ALGORITHM, Call};
+
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let path = write_cublas_tuning(&directory, CublasShape::new(2, 336, 10240));
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        cublas_tuning: Some(path),
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    let decodes = [decode(request, 2)];
+    cublas_mock::clear_calls();
+    executor.step(&decodes).unwrap();
+    let algorithms: Vec<_> = cublas_mock::calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Matmul { algorithm, .. } => Some(algorithm),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(algorithms.len(), 20);
+    assert_eq!(algorithms.first(), Some(&(ALGORITHM + 1)));
+    assert_eq!(algorithms.get(10), Some(&(ALGORITHM + 1)));
+    assert!(algorithms[1..10].contains(&ALGORITHM));
+    executor.commit(request, 1).unwrap();
+
+    cublas_mock::clear_calls();
+    executor.step(&decodes).unwrap();
+    assert!(cublas_mock::calls().is_empty());
+}
+
+#[test]
+fn cublas_tuner_covers_the_packages_distinct_bf16_shapes() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        ..ExecutorOptions::default()
+    };
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let tuning = executor.tune_cublas(&[1], 1).unwrap();
+    let shapes: Vec<_> = tuning
+        .entries
+        .iter()
+        .map(|entry| (entry.shape.n, entry.shape.k))
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            (1, 2560),
+            (96, 2560),
+            (336, 10240),
+            (512, 2560),
+            (1280, 2560),
+            (2560, 640),
+            (2560, 6144),
+            (10240, 320),
+        ]
+    );
+    assert_eq!(tuning.measurements.len(), 16);
+    assert!(
+        tuning
+            .entries
+            .iter()
+            .all(|entry| entry.algorithm.reduction_scheme == 0)
+    );
+}
+
+#[test]
+fn cublas_tuner_includes_final_head_projections() {
+    let ctx = context();
+    let package = head_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let (executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    let shapes = executor.cublas_gemm_shapes();
+    for shape in [(320, 10240), (248320, 2560)] {
+        assert!(shapes.iter().any(|(_, n, k)| (*n, *k) == shape));
+    }
 }
 
 #[test]
@@ -5847,6 +5974,28 @@ fn mtp_head_requires_the_layer_48_package() {
         executor.install_shared_lm_head(donor_lm_head(&ctx, &directory)),
         Err(ExecutorError::InvalidPackage(_))
     ));
+}
+
+#[test]
+fn cublas_shape_discovery_includes_mtp_glue() {
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let shapes = executor.cublas_gemm_shapes();
+    assert!(
+        shapes
+            .iter()
+            .any(|(weight, n, k)| { weight.starts_with("mtp.fc_") && (*n, *k) == (2560, 2560) })
+    );
 }
 
 #[test]

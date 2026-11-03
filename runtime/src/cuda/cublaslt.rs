@@ -43,8 +43,8 @@ pub(crate) struct Algorithm {
 impl Algorithm {
     fn from_bytes(bytes: &[u8; 64]) -> Self {
         let mut data = [0; 8];
-        for (word, chunk) in data.iter_mut().zip(bytes.chunks_exact(8)) {
-            *word = u64::from_ne_bytes(chunk.try_into().expect("eight-byte chunk"));
+        for (word, chunk) in data.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_ne_bytes(*chunk);
         }
         Self { data }
     }

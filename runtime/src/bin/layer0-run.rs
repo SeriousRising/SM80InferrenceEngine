@@ -2,7 +2,7 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use sm80_runtime::cuda::Context;
+use sm80_runtime::cuda::{Context, CublasTuning};
 use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::capture::{
     run_capture_comparison_with_bench, run_capture_graph_parity,
@@ -15,8 +15,8 @@ use sm80_runtime::executor::perf::{
 };
 use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MOE_TUNE_M, MoeBackend,
-    MoeTuningRouting, StepTiming, W8A16_TUNE_M, compare::verdict, open_host_tensors,
+    CUBLAS_TUNE_M, ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MOE_TUNE_M,
+    MoeBackend, MoeTuningRouting, StepTiming, W8A16_TUNE_M, compare::verdict, open_host_tensors,
 };
 
 enum Mode {
@@ -40,6 +40,9 @@ enum Mode {
         output: PathBuf,
         directory: PathBuf,
         step: String,
+    },
+    TuneCublas {
+        output: PathBuf,
     },
     /// Synthetic timing-only steps (docs/perf-step.md): no reference compare.
     PerfStep {
@@ -74,6 +77,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut cublaslt = None;
     let mut tune = None;
     let mut tune_moe = None;
+    let mut tune_cublas = None;
     let mut compare_eager = false;
     let mut perf_step = false;
     let mut perf_tokens = 5usize;
@@ -83,7 +87,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-tokens 1..5] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic timing-only steps with per-family GPU breakdown (docs/perf-step.md); forces --kernel-timing, no reference compare\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] selects the HC elementwise sequence at M<=5 (default legacy; projections unchanged; fused-exact keeps legacy combine+RMS).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--gemm-triton-ops LIST] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--marlin-kernels DIR] [--shared-int8]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-tokens 1..5] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic timing-only steps with per-family GPU breakdown (docs/perf-step.md); forces --kernel-timing, no reference compare\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-cublas OUT.json [--device N] [--bench REPS] [--final-head|--mtp-head] [RANGE] [GEMM]\n    times up to 32 deterministic cuBLASLt algorithms per exact shape; an existing --cublas-tuning table is extended.\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] selects the HC elementwise sequence at M<=5 (default legacy; projections unchanged; fused-exact keeps legacy combine+RMS).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--gemm-triton-ops LIST] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--cublas-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--marlin-kernels DIR] [--shared-int8]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-cublas times up to 32 deterministic algorithms at M in {CUBLAS_TUNE_M:?}; --cublas-tuning loads a table and merges new entries in tuner mode.\n  --mtp-head includes the MTP glue and BF16 draft-head shapes in --tune-cublas."
             );
             return Ok(None);
         }
@@ -105,6 +109,10 @@ fn arguments() -> Result<Option<Arguments>, String> {
         }
         if argument == "--final-head" {
             options.final_head = true;
+            continue;
+        }
+        if argument == "--mtp-head" {
+            options.mtp_head = true;
             continue;
         }
         if argument == "--shared-int8" {
@@ -139,6 +147,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
             "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
+            "--cublas-tuning" => options.cublas_tuning = Some(PathBuf::from(value)),
             "--moe-backend" => {
                 options.moe_backend = match value.as_str() {
                     "triton" => MoeBackend::Triton,
@@ -172,6 +181,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
             }
             "--tune" => tune = Some(PathBuf::from(value)),
             "--tune-moe" => tune_moe = Some(PathBuf::from(value)),
+            "--tune-cublas" => tune_cublas = Some(PathBuf::from(value)),
             "--layers" => options.layers = Some(parse_layers(&value)?),
             "--ple-dir" | "--checkpoint-dir" => options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
@@ -220,31 +230,46 @@ fn arguments() -> Result<Option<Arguments>, String> {
         options.kernel_timing = true;
     }
     let mode = match (
-        input, expected, capture, step, replay, tune, tune_moe, perf_step,
+        input,
+        expected,
+        capture,
+        step,
+        replay,
+        tune,
+        tune_moe,
+        tune_cublas,
+        perf_step,
     ) {
-        (Some(input), Some(expected), None, None, None, None, None, false) => {
+        (Some(input), Some(expected), None, None, None, None, None, None, false) => {
             Mode::E1 { input, expected }
         }
-        (None, None, Some(directory), Some(step), None, None, None, false) => {
+        (None, None, Some(directory), Some(step), None, None, None, None, false) => {
             Mode::Capture { directory, step }
         }
-        (None, None, Some(directory), None, Some(envelope), None, None, false) => Mode::Replay {
-            directory,
-            envelope,
-        },
-        (None, None, None, None, None, Some(output), None, false) => Mode::Tune { output },
-        (None, None, Some(directory), step, None, None, Some(output), false) => Mode::TuneMoe {
-            output,
-            directory,
-            step: step.unwrap_or_else(|| "decode_000003".to_owned()),
-        },
-        (None, None, None, None, None, None, None, true) => Mode::PerfStep {
+        (None, None, Some(directory), None, Some(envelope), None, None, None, false) => {
+            Mode::Replay {
+                directory,
+                envelope,
+            }
+        }
+        (None, None, None, None, None, Some(output), None, None, false) => Mode::Tune { output },
+        (None, None, Some(directory), step, None, None, Some(output), None, false) => {
+            Mode::TuneMoe {
+                output,
+                directory,
+                step: step.unwrap_or_else(|| "decode_000003".to_owned()),
+            }
+        }
+        (None, None, None, None, None, None, None, Some(output), false) => {
+            Mode::TuneCublas { output }
+        }
+        (None, None, None, None, None, None, None, None, true) => Mode::PerfStep {
             tokens: perf_tokens,
             warmup: perf_warmup,
         },
         _ => {
             return Err(
-                "use exactly one of --input with --expected, --capture with --step or --replay, --tune, --tune-moe with --capture, or --perf-step"
+                "use exactly one of --input with --expected, --capture with --step or --replay, --tune, --tune-moe with --capture, --tune-cublas, or --perf-step"
                     .to_owned(),
             );
         }
@@ -649,6 +674,40 @@ fn run() -> Result<(), Box<dyn Error>> {
                 milliseconds(report.benchmark.gpu.median_seconds),
             );
             finish(true, &[]);
+        }
+        Mode::TuneCublas { output } => {
+            let mapped = sm80_runtime::host_tensors::MappedFile::open(&arguments.package)?;
+            let (options, _) = open_host_tensors(mapped.bytes(), &arguments.options)?;
+            let (executor, _) = Layer0Executor::load_with_options(
+                &context,
+                ExecutionPackage::parse(mapped.bytes())?,
+                &arguments.kernels,
+                &options,
+            )?;
+            let repetitions = if arguments.bench == 0 {
+                50
+            } else {
+                arguments.bench
+            };
+            let measured = executor.tune_cublas(&CUBLAS_TUNE_M, repetitions)?;
+            let mut tuning = match &arguments.options.cublas_tuning {
+                Some(path) => CublasTuning::parse(&std::fs::read_to_string(path)?)?,
+                None => CublasTuning::default(),
+            };
+            tuning.merge(measured);
+            for entry in &tuning.entries {
+                println!(
+                    "cublas m={} n={} k={} algo={} split_k={} reduction={} median_ms={:.4}",
+                    entry.shape.m,
+                    entry.shape.n,
+                    entry.shape.k,
+                    entry.algorithm.id,
+                    entry.algorithm.split_k,
+                    entry.algorithm.reduction_scheme,
+                    entry.median_seconds * 1000.0
+                );
+            }
+            std::fs::write(output, tuning.to_json())?;
         }
         Mode::Tune { output } => {
             let mapped = sm80_runtime::host_tensors::MappedFile::open(&arguments.package)?;
