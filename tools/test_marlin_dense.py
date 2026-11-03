@@ -152,29 +152,32 @@ def check_preprocessing(driver, functions, sms, stream, device):
             f"N={size_n}: pack differs from the upstream GPTQ packing"
         assert torch.equal(permuted, reference_permute_scales(scales, padded)), \
             f"N={size_n}: permuted scales differ from marlin_permute_scales"
+        # Only the import and the custom-op lookup may be unavailable; a mismatch must fail.
         try:
             from vllm.model_executor.layers.quantization.utils.marlin_utils import (
                 marlin_permute_scales,
             )
 
-            upstream_repacked = torch.ops._C.gptq_marlin_repack(
-                reference_pack(weight, padded).view(torch.int32), K, padded, 8, False
-            )
-            upstream_scales = marlin_permute_scales(
-                scales.to(torch.bfloat16).view(1, size_n) if padded == size_n
-                else torch.cat([scales, torch.zeros(padded - size_n, device=device)]).to(torch.bfloat16).view(1, padded),
-                K, padded, -1,
-            )
-            torch.cuda.synchronize()
-            assert torch.equal(repacked.view(torch.int32).flatten(), upstream_repacked.flatten()), \
-                f"N={size_n}: repack differs from torch.ops._C.gptq_marlin_repack"
-            assert torch.equal(permuted, upstream_scales.flatten()), \
-                f"N={size_n}: scales differ from vllm marlin_permute_scales"
-            print(f"PASS preprocessing N={size_n}: byte-exact vs upstream repack + scale permute",
-                  flush=True)
-        except Exception as error:  # vLLM not importable in this image
+            upstream_repack = torch.ops._C.gptq_marlin_repack
+        except (ImportError, AttributeError, RuntimeError) as error:
             print(f"SKIP upstream byte-exact check N={size_n} ({error}); "
                   "local transcriptions of the packing and permutation passed", flush=True)
+            continue
+        upstream_repacked = upstream_repack(
+            reference_pack(weight, padded).view(torch.int32), K, padded, 8, False
+        )
+        upstream_scales = marlin_permute_scales(
+            scales.to(torch.bfloat16).view(1, size_n) if padded == size_n
+            else torch.cat([scales, torch.zeros(padded - size_n, device=device)]).to(torch.bfloat16).view(1, padded),
+            K, padded, -1,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(repacked.view(torch.int32).flatten(), upstream_repacked.flatten()), \
+            f"N={size_n}: repack differs from torch.ops._C.gptq_marlin_repack"
+        assert torch.equal(permuted, upstream_scales.flatten()), \
+            f"N={size_n}: scales differ from vllm marlin_permute_scales"
+        print(f"PASS preprocessing N={size_n}: byte-exact vs upstream repack + scale permute",
+              flush=True)
 
 
 GEMM_CONFIGS = [

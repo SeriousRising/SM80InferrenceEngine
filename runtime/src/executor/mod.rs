@@ -322,7 +322,9 @@ impl DraftHead {
 
 /// Row block of the W8A16 GEMV build (`gemv_n32_k128_w4`, BLOCK_N=32).
 /// Its weight loads are unmasked, so a GEMV's N must be a multiple of it.
-const GEMV_BLOCK_N: usize = 32;
+/// Pruned draft-head row alignment: a multiple of the GEMV's 32-row block and of dense Marlin's
+/// 128-row N tile.
+const DRAFT_VOCAB_ROW_ALIGN: usize = 128;
 
 /// A pruned draft vocabulary (docs/mtp.md, Unit XX): the token ids the
 /// MTP drafter's W8A16 head keeps, most frequent first, as ranked by
@@ -371,13 +373,13 @@ impl DraftVocab {
         self.ids.is_empty()
     }
 
-    /// Rows the pruned head allocates: `len` rounded up to the GEMV row
-    /// block. Pad rows repeat row 0 (weights, scale and mapped id), so
+    /// Rows the pruned head allocates: `len` rounded up to 128 rows (a multiple of the GEMV
+    /// row block and of dense Marlin's N tile, so either backend serves it). Pad rows repeat row 0 (weights, scale and mapped id), so
     /// their logit is bit-identical to row 0's; the argmax keeps the
     /// first maximum (strict `>` update, first NaN wins), hence a pad
     /// row at a later index can never win.
     pub fn padded_rows(&self) -> usize {
-        self.ids.len().next_multiple_of(GEMV_BLOCK_N)
+        self.ids.len().next_multiple_of(DRAFT_VOCAB_ROW_ALIGN)
     }
 
     /// The device id map: `ids` padded to [`Self::padded_rows`] by
@@ -2705,8 +2707,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         // and the 65536-row pruned head both are): the repacked copy
         // then has exactly `rows` rows, so the argmax's logit stride
         // and id map stay valid. Padded shapes keep the Triton GEMV.
+        let marlin_head = self.marlin_dense.is_some() && rows == marlin_dense::padded_n(rows);
+        if self.marlin_dense.is_some() {
+            eprintln!(
+                "draft head: {rows} rows served by {}",
+                if marlin_head {
+                    "dense Marlin"
+                } else {
+                    "the Triton GEMV (rows not a multiple of 128)"
+                }
+            );
+        }
         if let Some(dense) = &self.marlin_dense
-            && rows == marlin_dense::padded_n(rows)
+            && marlin_head
         {
             dense.repack_tensor(
                 &self.stream,

@@ -79,12 +79,16 @@ repack. The executor footprint budgets all of the resident part.
 **Draft-head restriction:** the head is repacked only when its
 padded rows are already a multiple of 128. Padding inside the
 executor would change the logit stride the argmax scans and read
-past the pruned id map; padded shapes keep the Triton path. The
+past the pruned id map. Pruned draft heads now pad to a multiple of 128 rows, so the 65,545-id file (65,664 rows) is served by Marlin; the load log names the backend. The
 device test still covers a padded shape at kernel level.
 
 **Numerics:** Marlin accumulates in FP32 in a different order and
-its scales are BF16 (one rounding of each FP32 scale, relative
-error <= 2^-9). Outputs are within the existing W8A16 tolerance,
+its scales are BF16: each FP32 per-row scale is rounded once, a fixed
+per-output-channel gain error of up to 2^-8 (0.39 %; Opus review measured max
+3.89e-3, mean 1.4e-3 over 1M random scales). Upstream has no FP32-scale path for
+8-bit per-channel weights with BF16 activations. Accepted for qkvz (int8 noise is
+~1 % and q/k are L2-normalised); on the draft head it can only change acceptance,
+so record acceptance in the MTP A/B. Outputs are within the existing W8A16 tolerance,
 not bit-identical. The layers0-3 capture gates run with
 `SM80_QKVZ_BF16=1`, which bypasses int8 qkvz entirely, so they do
 not cover this backend; the device test's W8A16-vs-W8A16 comparison

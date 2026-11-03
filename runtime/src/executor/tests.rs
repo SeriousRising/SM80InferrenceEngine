@@ -5414,20 +5414,20 @@ fn draft_vocab_validates_ids_and_pads_to_the_gemv_block() {
     let vocab = DraftVocab::new(ids.clone()).unwrap();
     assert_eq!(vocab.len(), 40);
     assert_eq!(vocab.ids(), ids.as_slice());
-    // The GEMV build loads weight rows unmasked in blocks of 32, so the
-    // pruned head pads to a multiple of 32 rows; pads repeat row 0.
-    assert_eq!(vocab.padded_rows(), 64);
+    // The pruned head pads to a multiple of 128 rows (GEMV block 32, Marlin N tile 128);
+    // pads repeat row 0.
+    assert_eq!(vocab.padded_rows(), 128);
     let padded = vocab.padded_ids();
     assert_eq!(&padded[..40], ids.as_slice());
     assert!(padded[40..].iter().all(|id| *id == ids[0]));
     assert_eq!(
         vocab.device_bytes(),
-        64 * HIDDEN_SIZE + 64 * 4 + 64 * 4,
+        128 * HIDDEN_SIZE + 128 * 4 + 128 * 4,
         "int8 rows + FP32 scales + i32 id map, all padded"
     );
-    let exact = DraftVocab::new((0..32).collect()).unwrap();
-    assert_eq!(exact.padded_rows(), 32);
-    assert_eq!(exact.padded_ids().len(), 32);
+    let exact = DraftVocab::new((0..128).collect()).unwrap();
+    assert_eq!(exact.padded_rows(), 128);
+    assert_eq!(exact.padded_ids().len(), 128);
 }
 
 #[test]
@@ -6063,10 +6063,10 @@ fn mtp_pruned_w8a16_head_is_budgeted_and_maps_argmax_on_the_mock() {
     };
     let mut full = load_range(&ctx, &package, &directory, &full_options).unwrap();
 
-    // 40 kept ids pad to 64 GEMV rows; the footprint budgets exactly the
+    // 40 kept ids pad to 128 rows; the footprint budgets exactly the
     // pruned head (int8 rows + scales + id map), not the full copy.
     let vocab = Arc::new(DraftVocab::new((0..40).map(|index| 100 + index).collect()).unwrap());
-    assert_eq!(vocab.padded_rows(), 64);
+    assert_eq!(vocab.padded_rows(), 128);
     let options = ExecutorOptions {
         draft_head: DraftHead::W8a16,
         draft_vocab: Some(vocab.clone()),
@@ -6088,33 +6088,33 @@ fn mtp_pruned_w8a16_head_is_budgeted_and_maps_argmax_on_the_mock() {
         Err(ExecutorError::InvalidPackage(_))
     ));
     assert!(matches!(
-        full.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 64)),
+        full.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128)),
         Err(ExecutorError::InvalidPackage(_))
     ));
-    let head = pruned_quantized_lm_head(&ctx, 64);
+    let head = pruned_quantized_lm_head(&ctx, 128);
     let quantized_address = head.quantized.address();
     let scales_address = head.scales.address();
     let map_address = head.id_map.as_ref().expect("map").address();
     executor.install_quantized_lm_head(head).unwrap();
     assert!(executor.tensor("lm_head.weight").is_err());
 
-    // One plain step: GEMV at N=64 (grid cdiv(64, 32) = 2 programs),
+    // One plain step: GEMV at N=128 (grid cdiv(128, 32) = 4 programs),
     // argmax mapped through the id map, pruned-width logits downloaded.
     let request = executor.acquire().unwrap();
     mock::clear_launches();
     let output = executor.step(&[decode(request, 1)]).unwrap();
-    assert_eq!(output.head[0].logits_bf16.len(), 64);
+    assert_eq!(output.head[0].logits_bf16.len(), 128);
     let launches = mock::launches();
     let head_gemm = &launches[launches.len() - 2];
     assert_eq!(head_gemm.name, "w8a16_gemv_kernel");
-    assert_eq!(head_gemm.grid[0], 2);
+    assert_eq!(head_gemm.grid[0], 4);
     assert_eq!(head_gemm.arguments[1], quantized_address);
     assert_eq!(head_gemm.arguments[2], scales_address);
-    assert_eq!(&head_gemm.arguments[4..], &[1, 64, HIDDEN_SIZE as u64]);
+    assert_eq!(&head_gemm.arguments[4..], &[1, 128, HIDDEN_SIZE as u64]);
     let argmax = &launches[launches.len() - 1];
     assert_eq!(argmax.name, "lm_argmax_kernel");
     assert_eq!(argmax.arguments[2], map_address);
-    assert_eq!(argmax.arguments[3], 64);
+    assert_eq!(argmax.arguments[3], 128);
     assert_eq!(
         argmax.arguments[4], 1,
         "pruned argmax maps back to full ids"
@@ -6138,9 +6138,9 @@ fn mtp_pruned_w8a16_head_is_budgeted_and_maps_argmax_on_the_mock() {
         .collect();
     assert_eq!(gemvs.len(), 3, "one pruned head GEMV per draft step");
     for gemv in &gemvs {
-        assert_eq!(gemv.grid[0], 2);
+        assert_eq!(gemv.grid[0], 4);
         assert_eq!(gemv.arguments[1], quantized_address);
-        assert_eq!(gemv.arguments[5], 64, "GEMV N is the padded pruned rows");
+        assert_eq!(gemv.arguments[5], 128, "GEMV N is the padded pruned rows");
     }
     let argmaxes: Vec<_> = launches
         .iter()
@@ -6149,7 +6149,7 @@ fn mtp_pruned_w8a16_head_is_budgeted_and_maps_argmax_on_the_mock() {
     assert_eq!(argmaxes.len(), 3);
     for argmax in &argmaxes {
         assert_eq!(argmax.arguments[2], map_address);
-        assert_eq!(argmax.arguments[3], 64);
+        assert_eq!(argmax.arguments[3], 128);
         assert_eq!(argmax.arguments[4], 1);
     }
     drafter.release().unwrap();
