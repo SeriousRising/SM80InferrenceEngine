@@ -1,42 +1,21 @@
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use sm80_runtime::cuda::Context;
-use sm80_runtime::execution_package::ExecutionPackage;
-use sm80_runtime::executor::generate::{
-    PpPayloadMode, PpPeerRequest, TwoRankGenerator, TwoRankStep,
-};
-use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
-use sm80_runtime::executor::{
-    DraftHead, DraftVocab, ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor,
-    MAX_TOKENS, MoeBackend, StepTiming, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
-};
+use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
+use sm80_runtime::executor::mtp::draft_next_round_with_hook;
+use sm80_runtime::executor::{MAX_TOKENS, StepTiming};
+use sm80_runtime::serve::engine::{ENGINE_USAGE, EngineConfig, eos_ids, load_engine};
 
 struct Arguments {
-    rank0_package: PathBuf,
-    rank1_package: PathBuf,
-    mtp_package: Option<PathBuf>,
-    mtp: usize,
-    draft_vocab_file: Option<PathBuf>,
-    draft_vocab_size: Option<usize>,
     record_margins: bool,
-    pp_peer: PpPeerRequest,
-    phase_timing: bool,
-    kernels: PathBuf,
-    device0: i32,
-    device1: i32,
     prompt: Option<String>,
     prompt_ids: Option<Vec<i64>>,
     max_tokens: usize,
-    eos_id: Option<i64>,
     output: PathBuf,
-    python: PathBuf,
-    tokenizer_helper: PathBuf,
-    tokenizer_command: Option<PathBuf>,
-    options: ExecutorOptions,
+    engine: EngineConfig,
 }
 
 fn parse_ids(text: &str) -> Result<Vec<i64>, String> {
@@ -60,295 +39,80 @@ fn parse_ids(text: &str) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
-/// Reads a `--draft-vocab` file: a JSON list of token ids, most
-/// frequent first (`tools/draft_vocab.py`). `size` keeps the first
-/// `size` ids (the most frequent ones); asking for more ids than the
-/// file holds is an error, never a silent clamp.
-fn load_draft_vocab(path: &Path, size: Option<usize>) -> Result<DraftVocab, Box<dyn Error>> {
-    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let entries = value
-        .as_array()
-        .ok_or("--draft-vocab file must be a JSON list of token ids")?;
-    if let Some(size) = size
-        && size > entries.len()
-    {
-        return Err(format!(
-            "--draft-vocab-size {size} exceeds the {} ids in {}",
-            entries.len(),
-            path.display()
-        )
-        .into());
-    }
-    let all = entries
-        .iter()
-        .map(|entry| {
-            entry
-                .as_i64()
-                .and_then(|id| i32::try_from(id).ok())
-                .ok_or_else(|| "--draft-vocab entries must be integer token ids".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let keep = size.unwrap_or(all.len());
-    // tools/draft_vocab.py writes ids sorted ascending, not by frequency: truncating such a
-    // file keeps the lowest ids (dropping EOS near 248044), so only whole files are allowed.
-    if keep < all.len() && all.windows(2).all(|pair| pair[0] < pair[1]) {
-        return Err(
-            "--draft-vocab-size needs a frequency-ordered id file; this one is sorted by id \
-                    (use the whole file or re-rank it most frequent first)"
-                .into(),
-        );
-    }
-    Ok(DraftVocab::new(all[..keep].to_vec())?)
-}
-
 fn arguments() -> Result<Option<Arguments>, String> {
-    let mut rank0_package = None;
-    let mut rank1_package = None;
-    let mut mtp_package = None;
-    let mut mtp = 0usize;
-    let mut draft_vocab_file = None;
-    let mut draft_vocab_size = None;
     let mut record_margins = false;
-    let mut pp_peer = PpPeerRequest::Auto;
-    let mut phase_timing = false;
-    let mut kernels = None;
-    let mut device0 = 0;
-    let mut device1 = 1;
     let mut prompt = None;
     let mut prompt_ids = None;
     let mut max_tokens = 64;
-    let mut eos_id = None;
     let mut output = None;
-    let mut python = PathBuf::from("python3");
-    let mut tokenizer_helper = PathBuf::from("../tools/tokenize_prompt.py");
-    let mut tokenizer_command = None;
-    let mut gemm = "triton".to_owned();
-    let mut cublaslt = None;
-    let mut options = ExecutorOptions::default();
+    let mut engine = EngineConfig::default();
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
-        if argument == "--help" {
-            println!(
-                "usage: sm80-generate --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR --output FILE (--prompt TEXT | --prompt-ids IDS) [OPTIONS]\n\
-                 --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
-                 --max-tokens N               maximum greedy output tokens (default 64)\n\
-                 --eos-id N                   override checkpoint text_config.eos_token_id\n\
-                 --prompt TEXT                apply chat template with enable_thinking=false\n\
-                 --prompt-ids IDS             pre-templated comma/space-separated ids\n\
-                 --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
-                 --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
-                 --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path at M<=5 (default legacy; projections unchanged)\n\
-                 --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
-                 --moe-tuning TABLE.json --cuda-graph --max-context N\n\
-                 --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
-                 --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin at M<=16 (default triton)\n\
-                 --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
-                 --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
-                 --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16; verify stays full BF16)\n\
-                 --draft-vocab-size N         keep only the first N ids of --draft-vocab (default: the whole file)\n\
-                 --kernel-timing              per-kernel GPU times in the report (eager only; refuses --cuda-graph)\n\
-                 --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
-                 --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
-                 --phase-timing               per-round wall-clock phase breakdown in steps[] and log lines (no extra syncs)\n\
-                 --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
-                 Prefill and decode both use chunks of at most 5 tokens."
-            );
-            return Ok(None);
-        }
-        if argument == "--cuda-graph" {
-            options.cuda_graph = true;
-            continue;
-        }
-        if argument == "--kernel-timing" {
-            options.kernel_timing = true;
-            continue;
-        }
-        if argument == "--record-margins" {
-            record_margins = true;
-            continue;
-        }
-        if argument == "--phase-timing" {
-            phase_timing = true;
-            continue;
-        }
-        if argument == "--shared-int8" {
-            options.shared_int8 = true;
-            continue;
-        }
-        let value = args
-            .next()
-            .ok_or_else(|| format!("missing value for {argument}"))?;
         match argument.as_str() {
-            "--rank0-package" => rank0_package = Some(PathBuf::from(value)),
-            "--rank1-package" => rank1_package = Some(PathBuf::from(value)),
-            "--mtp-package" => mtp_package = Some(PathBuf::from(value)),
-            "--pp-peer" => {
-                pp_peer = match value.as_str() {
-                    "auto" => PpPeerRequest::Auto,
-                    "on" => PpPeerRequest::On,
-                    "off" => PpPeerRequest::Off,
-                    _ => return Err("--pp-peer must be auto, on or off".to_owned()),
-                }
+            "--help" => {
+                println!(
+                    "usage: sm80-generate --output FILE (--prompt TEXT | --prompt-ids IDS) [OPTIONS]\n\
+                     --prompt TEXT                apply chat template with enable_thinking=false\n\
+                     --prompt-ids IDS             pre-templated comma/space-separated ids\n\
+                     --max-tokens N               maximum greedy output tokens (default 64)\n\
+                     --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
+                     Engine flags (shared with sm80-serve):\n{ENGINE_USAGE}"
+                );
+                return Ok(None);
             }
-            "--mtp" => {
-                mtp = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|count| (1..=MAX_DRAFTS).contains(count))
-                    .ok_or_else(|| format!("--mtp must be in 1..={MAX_DRAFTS}"))?
-            }
-            "--draft-head" => {
-                options.draft_head = match value.as_str() {
-                    "bf16" => DraftHead::Bf16,
-                    "w8a16" => DraftHead::W8a16,
-                    _ => return Err("--draft-head must be bf16 or w8a16".to_owned()),
-                }
-            }
-            "--draft-vocab" => draft_vocab_file = Some(PathBuf::from(value)),
-            "--draft-vocab-size" => {
-                draft_vocab_size = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|count| *count > 0)
-                        .ok_or_else(|| {
-                            "--draft-vocab-size must be a positive integer".to_owned()
-                        })?,
-                )
-            }
-            "--kernels" => kernels = Some(PathBuf::from(value)),
-            "--device0" => {
-                device0 = value
-                    .parse()
-                    .map_err(|_| "--device0 must be an integer".to_owned())?
-            }
-            "--device1" => {
-                device1 = value
-                    .parse()
-                    .map_err(|_| "--device1 must be an integer".to_owned())?
-            }
-            "--prompt" => prompt = Some(value),
-            "--prompt-ids" => prompt_ids = Some(parse_ids(&value)?),
-            "--max-tokens" => {
-                max_tokens = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|count| *count > 0)
-                    .ok_or_else(|| "--max-tokens must be a positive integer".to_owned())?
-            }
-            "--eos-id" => {
-                eos_id = Some(
-                    value
-                        .parse()
-                        .map_err(|_| "--eos-id must be an integer".to_owned())?,
-                )
-            }
-            "--output" => output = Some(PathBuf::from(value)),
-            "--python" => python = PathBuf::from(value),
-            "--tokenizer-helper" => tokenizer_helper = PathBuf::from(value),
-            "--tokenizer-command" => tokenizer_command = Some(PathBuf::from(value)),
-            "--gemm" => gemm = value,
-            "--hc-kernels" => options.hc_kernels = HcKernels::parse(&value)?,
-            "--gemm-triton-ops" => options.gemm_triton_families = GemmFamily::parse_list(&value)?,
-            "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
-            "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),
-            "--moe-tuning" => options.moe_tuning = Some(PathBuf::from(value)),
-            "--moe-backend" => {
-                options.moe_backend = match value.as_str() {
-                    "triton" => MoeBackend::Triton,
-                    "marlin" => MoeBackend::Marlin,
-                    "marlin-hybrid" => MoeBackend::MarlinHybrid,
-                    _ => {
-                        return Err(
-                            "--moe-backend must be triton, marlin or marlin-hybrid".to_owned()
-                        );
+            "--record-margins" => record_margins = true,
+            "--prompt" | "--prompt-ids" | "--max-tokens" | "--output" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {argument}"))?;
+                match argument.as_str() {
+                    "--prompt" => prompt = Some(value),
+                    "--prompt-ids" => prompt_ids = Some(parse_ids(&value)?),
+                    "--max-tokens" => {
+                        max_tokens = value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|count| *count > 0)
+                            .ok_or_else(|| "--max-tokens must be a positive integer".to_owned())?
                     }
+                    "--output" => output = Some(PathBuf::from(value)),
+                    _ => unreachable!(),
                 }
             }
-            "--marlin-kernels" => options.marlin_kernels = Some(PathBuf::from(value)),
-            "--w8a16-backend" => options.w8a16_backend = W8a16Backend::parse(&value)?,
-            "--marlin-dense-kernels" => options.marlin_dense_kernels = Some(PathBuf::from(value)),
-            "--checkpoint-dir" | "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
-            "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
-            "--max-context" => {
-                options.max_context = Some(
-                    value
-                        .parse()
-                        .map_err(|_| "--max-context must be a positive integer".to_owned())?,
-                )
+            _ => {
+                if !engine.apply(&argument, &mut args)? {
+                    return Err(format!("unknown argument {argument}"));
+                }
             }
-            _ => return Err(format!("unknown argument {argument}")),
         }
     }
-    options.gemm = match gemm.as_str() {
-        "triton" => GemmBackend::Triton,
-        "cublas" => GemmBackend::Cublas { library: cublaslt },
-        _ => return Err("--gemm must be triton or cublas".to_owned()),
-    };
-    if matches!(options.moe_backend, MoeBackend::Triton) && options.marlin_kernels.is_some() {
-        return Err("--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned());
-    }
+    engine.finish()?;
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());
     }
-    if mtp > 0 && mtp_package.is_none() {
-        return Err("--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned());
-    }
-    if mtp == 0 && mtp_package.is_some() {
-        return Err("--mtp-package without --mtp would never run".to_owned());
-    }
-    if mtp == 0 && options.draft_head != DraftHead::Bf16 {
-        return Err("--draft-head w8a16 requires --mtp".to_owned());
-    }
-    if draft_vocab_size.is_some() && draft_vocab_file.is_none() {
-        return Err("--draft-vocab-size requires --draft-vocab".to_owned());
-    }
-    if draft_vocab_file.is_some() && options.draft_head != DraftHead::W8a16 {
-        return Err(
-            "--draft-vocab requires --draft-head w8a16 (the pruned head is int8)".to_owned(),
-        );
-    }
-    if options.kernel_timing && options.cuda_graph {
-        return Err(
-            "--kernel-timing needs eager steps; drop --cuda-graph for the timing run".to_owned(),
-        );
-    }
+    engine.require_packages()?;
     Ok(Some(Arguments {
-        rank0_package: rank0_package.ok_or_else(|| "--rank0-package is required".to_owned())?,
-        rank1_package: rank1_package.ok_or_else(|| "--rank1-package is required".to_owned())?,
-        mtp_package,
-        mtp,
-        draft_vocab_file,
-        draft_vocab_size,
         record_margins,
-        pp_peer,
-        phase_timing,
-        kernels: kernels.ok_or_else(|| "--kernels is required".to_owned())?,
-        device0,
-        device1,
         prompt,
         prompt_ids,
         max_tokens,
-        eos_id,
         output: output.ok_or_else(|| "--output is required".to_owned())?,
-        python,
-        tokenizer_helper,
-        tokenizer_command,
-        options,
+        engine,
     }))
 }
 
 fn tokenizer_call(arguments: &Arguments, flag: &str, value: &str) -> Result<Value, Box<dyn Error>> {
     let checkpoint = arguments
+        .engine
         .options
         .host_dir
         .as_ref()
         .ok_or("--checkpoint-dir is required for tokenization and referenced weights")?;
-    let mut command = if let Some(path) = &arguments.tokenizer_command {
+    let mut command = if let Some(path) = &arguments.engine.tokenizer_command {
         Command::new(path)
     } else {
-        let mut command = Command::new(&arguments.python);
-        command.arg(&arguments.tokenizer_helper);
+        let mut command = Command::new(&arguments.engine.python);
+        command.arg(&arguments.engine.tokenizer_helper);
         command
     };
     let output = command
@@ -387,75 +151,6 @@ fn prompt_ids(arguments: &Arguments) -> Result<Vec<i64>, Box<dyn Error>> {
         return Err("the templated prompt is empty".into());
     }
     Ok(ids)
-}
-
-fn append_eos_ids(ids: &mut Vec<i64>, value: &Value) {
-    if let Some(id) = value.as_i64() {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    } else if let Some(values) = value.as_array() {
-        for value in values {
-            append_eos_ids(ids, value);
-        }
-    }
-}
-
-fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i64> {
-    let mut ids = Vec::new();
-    append_eos_ids(&mut ids, &config["text_config"]["eos_token_id"]);
-    append_eos_ids(&mut ids, &config["eos_token_id"]);
-    if let Some(generation) = generation {
-        append_eos_ids(&mut ids, &generation["eos_token_id"]);
-    }
-    ids
-}
-
-fn eos_ids(arguments: &Arguments) -> Result<Vec<i64>, Box<dyn Error>> {
-    if let Some(id) = arguments.eos_id {
-        return Ok(vec![id]);
-    }
-    let checkpoint = arguments
-        .options
-        .host_dir
-        .as_ref()
-        .ok_or("--checkpoint-dir is required")?;
-    let config: Value = serde_json::from_slice(&std::fs::read(checkpoint.join("config.json"))?)?;
-    let generation = match std::fs::read(checkpoint.join("generation_config.json")) {
-        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let ids = eos_ids_from_configs(&config, generation.as_ref());
-    if ids.is_empty() {
-        return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
-    }
-    Ok(ids)
-}
-
-fn require_sm80(context: &Context) -> Result<(), Box<dyn Error>> {
-    let info = context.device_info();
-    if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
-        return Err(format!("device {} is not SM80", info.ordinal).into());
-    }
-    Ok(())
-}
-
-fn load_rank<'ctx>(
-    context: &'ctx Context,
-    package: &Path,
-    kernels: &Path,
-    options: &ExecutorOptions,
-) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
-    let bytes = std::fs::read(package)?;
-    let (options, _) = open_host_tensors(&bytes, options)?;
-    let (executor, _) = Layer0Executor::load_with_options(
-        context,
-        ExecutionPackage::parse(&bytes)?,
-        kernels,
-        &options,
-    )?;
-    Ok(executor)
 }
 
 fn milliseconds(seconds: f64) -> f64 {
@@ -691,165 +386,30 @@ fn run() -> Result<(), Box<dyn Error>> {
         std::fs::create_dir_all(parent)?;
     }
     let prompt_ids = prompt_ids(&arguments)?;
-    let eos = eos_ids(&arguments)?;
+    let eos = eos_ids(&arguments.engine)?;
     // MTP verify/draft steps also touch up to `mtp` speculative positions
     // past the last emitted token, so reserve them in the context too.
-    if let Some(max_context) = arguments.options.max_context
-        && prompt_ids.len() + arguments.max_tokens + arguments.mtp > max_context
+    if let Some(max_context) = arguments.engine.options.max_context
+        && prompt_ids.len() + arguments.max_tokens + arguments.engine.mtp > max_context
     {
         return Err(format!(
             "prompt ({}) plus max tokens ({}) plus drafts ({}) exceeds --max-context {max_context}",
             prompt_ids.len(),
             arguments.max_tokens,
-            arguments.mtp
+            arguments.engine.mtp
         )
         .into());
     }
 
-    let draft_vocab = match &arguments.draft_vocab_file {
-        Some(path) => {
-            let vocab = load_draft_vocab(path, arguments.draft_vocab_size)?;
-            eprintln!(
-                "draft vocabulary: {} ids ({} padded rows, {} device bytes) from {}",
-                vocab.len(),
-                vocab.padded_rows(),
-                vocab.device_bytes(),
-                path.display()
-            );
-            Some(std::sync::Arc::new(vocab))
-        }
-        None => None,
-    };
-    let draft_head_additional_device_bytes = match (&draft_vocab, arguments.options.draft_head) {
-        (_, DraftHead::Bf16) => 0,
-        (Some(vocab), DraftHead::W8a16) => vocab.device_bytes(),
-        (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
-    };
-
-    // Load in this order: each new CUDA context is current on this thread, and weight allocation
-    // uses that current context. Later work is explicitly submitted to each executor's own stream.
-    let context0 = Context::new(arguments.device0)?;
-    require_sm80(&context0)?;
-    let options0 = ExecutorOptions {
-        pipeline_payload: true,
-        ..arguments.options.clone()
-    };
-    let rank0 = load_rank(
-        &context0,
-        &arguments.rank0_package,
-        &arguments.kernels,
-        &options0,
-    )?;
-    if !rank0.has_embedding() {
-        return Err("rank-0 package has no embed_tokens.weight".into());
-    }
-    eprintln!("loaded rank 0 on device {}", arguments.device0);
-    let context1 = Context::new(arguments.device1)?;
-    require_sm80(&context1)?;
-    let options1 = ExecutorOptions {
-        final_head: true,
-        head_multi: arguments.mtp > 0,
-        head_margins: arguments.record_margins,
-        ..arguments.options.clone()
-    };
-    let rank1 = load_rank(
-        &context1,
-        &arguments.rank1_package,
-        &arguments.kernels,
-        &options1,
-    )?;
-    eprintln!("loaded rank 1 on device {}", arguments.device1);
-    let shared_lm_head = if arguments.mtp > 0 && arguments.options.draft_head == DraftHead::Bf16 {
-        Some(
-            rank1
-                .shared_lm_head()
-                .ok_or("rank 1 has no lm_head to share with the drafter")?,
-        )
-    } else {
-        None
-    };
-    let mut drafter = match &arguments.mtp_package {
-        Some(package) => {
-            let bytes = std::fs::read(package)?;
-            let options = ExecutorOptions {
-                mtp_head: true,
-                external_lm_head: true,
-                draft_vocab: draft_vocab.clone(),
-                ..arguments.options.clone()
-            };
-            let (options, _) = open_host_tensors(&bytes, &options)?;
-            let host = options
-                .host_tensors
-                .clone()
-                .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
-            let (mut executor, _) = Layer0Executor::load_with_options(
-                &context1,
-                ExecutionPackage::parse(&bytes)?,
-                &arguments.kernels,
-                &options,
-            )?;
-            match arguments.options.draft_head {
-                DraftHead::Bf16 => executor.install_shared_lm_head(
-                    shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
-                )?,
-                DraftHead::W8a16 => {
-                    let head = match &draft_vocab {
-                        Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
-                        None => rank1.quantized_lm_head()?,
-                    };
-                    executor.install_quantized_lm_head(head)?;
-                }
-            }
-            eprintln!(
-                "loaded MTP drafter on device {} with {} lm_head{}",
-                arguments.device1,
-                arguments.options.draft_head.as_str(),
-                draft_vocab.as_ref().map_or_else(String::new, |vocab| {
-                    format!(
-                        " pruned to {} ids ({} rows)",
-                        vocab.len(),
-                        vocab.padded_rows()
-                    )
-                })
-            );
-            Some(MtpDrafter::new(executor, host)?)
-        }
-        None => None,
-    };
-    let mut generator = TwoRankGenerator::new(rank0, rank1)?;
-    generator.set_phase_timing(arguments.phase_timing);
-    // PP payload path (docs/perf-step.md): probe + enable peer access once,
-    // after every executor has allocated (peer mappings tax later allocs).
-    // Selection falls back to pinned host unless --pp-peer on demands peer.
-    let probe = match generator.peer_access() {
-        Ok(access) => Some(access),
-        Err(error) => {
-            if arguments.pp_peer == PpPeerRequest::On {
-                return Err(error.into());
-            }
-            eprintln!("pp peer access probe failed: {error} (pinned-host fallback)");
-            None
-        }
-    };
-    let (payload_mode, fallback) = generator.configure_payload(arguments.pp_peer, probe)?;
-    let peer_access = probe;
-    if let Some(access) = &peer_access {
-        eprintln!(
-            "pp peer access: device{}->device{}={} device{}->device{}={}",
-            arguments.device0,
-            arguments.device1,
-            access.rank0_to_rank1,
-            arguments.device1,
-            arguments.device0,
-            access.rank1_to_rank0,
-        );
-    }
-    eprintln!(
-        "pp payload: {} (--pp-peer {}){}",
-        payload_mode.as_str(),
-        arguments.pp_peer.as_str(),
-        fallback.map_or_else(String::new, |reason| format!(" (fallback: {reason})")),
-    );
+    // Shared with sm80-serve (serve::engine::load_engine): ranks, drafter,
+    // draft vocabulary/head, and the PP payload path load in the same order.
+    let loaded = load_engine(&arguments.engine, arguments.record_margins)?;
+    let mut generator = loaded.generator;
+    let mut drafter = loaded.drafter;
+    let draft_vocab = loaded.draft_vocab;
+    let draft_head_additional_device_bytes = loaded.draft_head_additional_device_bytes;
+    let payload_mode = loaded.payload_mode;
+    let peer_access = loaded.peer_access;
 
     let mut generated_ids = Vec::with_capacity(arguments.max_tokens);
     // Aligned with generated_ids when --record-margins (docs/mtp.md).
@@ -884,7 +444,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let round = drafter.draft_after_target_with_hook(
                     &next_ids,
                     &step.multi_bf16,
-                    arguments.mtp,
+                    arguments.engine.mtp,
                     &mut |drafts_so_far| {
                         generator.prefetch_rank0_verify(i64::from(step.next_token), drafts_so_far)
                     },
@@ -944,7 +504,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     generated_ids.len() - 1,
                     token,
                     accepted.count,
-                    arguments.mtp
+                    arguments.engine.mtp
                 );
                 if eos.contains(&(i64::from(*token))) {
                     stopped_on_eos = true;
@@ -952,7 +512,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             emitted_counts.push(emitted_now);
-            let mut entry = step_json("spec", 1 + arguments.mtp, verify_seconds, &step);
+            let mut entry = step_json("spec", 1 + arguments.engine.mtp, verify_seconds, &step);
             entry["drafts"] = json!(drafts);
             entry["accepted"] = json!(accepted.count);
             entry["emitted"] = json!(accepted.emitted);
@@ -971,7 +531,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     &accepted,
                     &drafts,
                     &step.multi_bf16,
-                    arguments.mtp,
+                    arguments.engine.mtp,
                     &mut |drafts_so_far| {
                         generator.prefetch_rank0_verify(i64::from(accepted.bonus), drafts_so_far)
                     },
@@ -1197,13 +757,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             "pinned-host-staging"
         },
         "payload_mode": payload_mode.as_str(),
-        "pp_peer_request": arguments.pp_peer.as_str(),
-        "phase_timing": arguments.phase_timing,
+        "pp_peer_request": arguments.engine.pp_peer.as_str(),
+        "phase_timing": arguments.engine.phase_timing,
         "pp_peer_access": peer_access.map(|access| json!({
             "rank0_to_rank1": access.rank0_to_rank1,
             "rank1_to_rank0": access.rank1_to_rank0,
         })),
-        "mtp": if arguments.mtp == 0 { Value::Null } else {
+        "mtp": if arguments.engine.mtp == 0 { Value::Null } else {
             let rounds = accepted_counts.len();
             // Tokens actually emitted (an EOS or --max-tokens truncated
             // round emits fewer than accepted + 1).
@@ -1216,11 +776,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .filter_map(|step| step["draft_gpu_ms"].as_f64())
                 .collect();
             json!({
-                "drafts_per_round": arguments.mtp,
-                "draft_head": arguments.options.draft_head.as_str(),
+                "drafts_per_round": arguments.engine.mtp,
+                "draft_head": arguments.engine.options.draft_head.as_str(),
                 "verify_head": "bf16",
                 "draft_vocab": draft_vocab.as_ref().map(|vocab| json!({
-                    "file": arguments.draft_vocab_file.as_ref().map(|path| path.display().to_string()),
+                    "file": arguments.engine.draft_vocab_file.as_ref().map(|path| path.display().to_string()),
                     "ids": vocab.len(),
                     "padded_rows": vocab.padded_rows(),
                     "device_bytes": vocab.device_bytes(),
@@ -1268,13 +828,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use sm80_runtime::executor::StepTiming;
     use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
 
-    use super::{
-        eos_ids_from_configs, load_draft_vocab, mean, median, parse_ids, phase_summary, step_json,
-    };
+    use super::{mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
     fn prompt_ids_and_latency_statistics_are_well_defined() {
@@ -1372,51 +929,5 @@ mod tests {
         assert_eq!(summary["rank0_stage_detail"]["ple_gather_ms"], 0.3);
         assert_eq!(summary["rank0_stage_detail"]["embed_ms"], 0.2);
         assert!(phase_summary(&[]).is_null());
-    }
-
-    #[test]
-    fn draft_vocab_file_parses_truncates_and_rejects_bad_lists() {
-        let dir = std::env::temp_dir().join(format!(
-            "sm80-generate-draft-vocab-test-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("ids.json");
-        std::fs::write(&file, "[248046, 11, 7, 42, 1000]").unwrap();
-        let whole = load_draft_vocab(&file, None).unwrap();
-        assert_eq!(whole.ids(), [248046, 11, 7, 42, 1000]);
-        // Size keeps the first (most frequent) ids, in file order.
-        let sized = load_draft_vocab(&file, Some(3)).unwrap();
-        assert_eq!(sized.ids(), [248046, 11, 7]);
-        assert!(load_draft_vocab(&file, Some(6)).is_err(), "size above file");
-        std::fs::write(&file, "[3, 7, 11, 248046]").unwrap();
-        assert!(
-            load_draft_vocab(&file, None).is_ok(),
-            "whole id-sorted file"
-        );
-        assert!(
-            load_draft_vocab(&file, Some(2)).is_err(),
-            "truncating an id-sorted file"
-        );
-        std::fs::write(&file, "[1, 2, 2]").unwrap();
-        assert!(load_draft_vocab(&file, None).is_err(), "duplicate id");
-        std::fs::write(&file, "[1, -5]").unwrap();
-        assert!(load_draft_vocab(&file, None).is_err(), "negative id");
-        std::fs::write(&file, "{\"ids\": [1]}").unwrap();
-        assert!(load_draft_vocab(&file, None).is_err(), "not a list");
-        std::fs::write(&file, "[1.5]").unwrap();
-        assert!(load_draft_vocab(&file, None).is_err(), "non-integer id");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn eos_stops_on_the_union_of_both_checkpoint_configs() {
-        let config = json!({"text_config": {"eos_token_id": 248044}});
-        let generation = json!({"eos_token_id": [248046, 248044]});
-        assert_eq!(
-            eos_ids_from_configs(&config, Some(&generation)),
-            [248044, 248046]
-        );
-        assert_eq!(eos_ids_from_configs(&config, None), [248044]);
     }
 }

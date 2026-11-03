@@ -450,6 +450,19 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         self.rank0.release(self.request0)?;
         self.rank1.release(self.request1)
     }
+
+    /// Releases both rank requests and acquires fresh zeroed ones, so one
+    /// loaded generator can serve the next request (sm80-serve). Requires
+    /// no pending step, exactly the state after a committed chunk/round.
+    /// The payload mode (and its peer-access enable) is kept.
+    pub fn reset(&mut self) -> Result<(), ExecutorError> {
+        self.rank0.release(self.request0)?;
+        self.rank1.release(self.request1)?;
+        self.request0 = self.rank0.acquire()?;
+        self.rank0.initialize_fresh(self.request0)?;
+        self.request1 = self.rank1.acquire()?;
+        self.rank1.initialize_fresh(self.request1)
+    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ pub mod ple;
 pub mod policy;
 pub mod reference;
 pub mod runtime;
+pub mod serve;
 
 pub use bend_policy::{BendPolicy, BendPolicyError};
 pub use contract::*;

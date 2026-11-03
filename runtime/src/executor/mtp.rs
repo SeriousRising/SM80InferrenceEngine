@@ -448,6 +448,16 @@ impl<'ctx> MtpDrafter<'ctx> {
     pub fn release(mut self) -> Result<(), ExecutorError> {
         self.executor.release(self.request)
     }
+
+    /// Releases the draft request and acquires a fresh one for the next
+    /// served request (sm80-serve); speculative rows are gone with the slot.
+    pub fn reset(&mut self) -> Result<(), ExecutorError> {
+        self.executor.release(self.request)?;
+        self.request = self.executor.acquire()?;
+        self.executor.initialize_fresh(self.request)?;
+        self.base_position = -1;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
