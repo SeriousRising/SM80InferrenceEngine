@@ -726,6 +726,126 @@ fn step_batch_16_spec_2_matches_golden_launches() {
     assert_golden(16, 3);
 }
 
+/// The legacy golden list with each 6-launch HC mix (combine, norm, down
+/// GEMM, SiLU, up GEMM, gated mix) replaced by the 4 wide launches.
+fn golden_wide(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
+    let legacy = golden(m, batch);
+    let wide_mix: Vec<(String, [u32; 3])> = [
+        ("hc_wide_stage1_kernel", [m, 16, 1]),
+        ("hc_wide_down_partial_kernel", [21, 16, 1]),
+        ("hc_wide_down_reduce_kernel", [m, 6, 1]),
+        ("hc_wide_up_mix_kernel", [160, 1, 1]),
+    ]
+    .iter()
+    .map(|(name, grid)| ((*name).to_owned(), *grid))
+    .collect();
+    let mut expected = wide_mix.clone();
+    expected.extend(legacy[6..14].iter().cloned());
+    expected.extend(wide_mix);
+    expected.extend(legacy[20..].iter().cloned());
+    expected
+}
+
+fn step_launches_wide(batch: usize, tokens: usize) -> Vec<crate::cuda::ffi::mock::LaunchRecord> {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        hc_wide: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests
+        .iter()
+        .map(|request| decode(*request, tokens))
+        .collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    mock::launches()
+}
+
+#[test]
+fn wide_hc_step_at_five_tokens_uses_four_launches_per_mix() {
+    let launches = step_launches_wide(1, 5);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual.len(), 25);
+    assert_eq!(actual, golden_wide(5, 1));
+    assert!(
+        launches
+            .iter()
+            .all(|launch| !launch.name.starts_with("hc_combine")
+                && !launch.name.starts_with("hc_gemma_rms_norm")
+                && !launch.name.starts_with("hc_lowrank_silu")
+                && !launch.name.starts_with("hc_gated_mix"))
+    );
+}
+
+#[test]
+fn wide_hc_step_at_one_token_keeps_the_wide_grids() {
+    let launches = step_launches_wide(1, 1);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden_wide(1, 1));
+}
+
+#[test]
+fn wide_hc_falls_back_to_the_legacy_sequence_above_five_tokens() {
+    let launches = step_launches_wide(4, 5);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden(20, 4));
+}
+
+#[test]
+fn wide_hc_launches_never_read_and_write_the_same_buffer() {
+    // Pointer-argument indices (inputs, outputs) per wide kernel; scalar
+    // arguments and the two hidden scratch pointers are excluded.
+    let shape = |name: &str| -> Option<(&'static [usize], &'static [usize])> {
+        match name {
+            "hc_wide_stage1_kernel" => Some((&[0, 1, 2, 3], &[4, 5])),
+            "hc_wide_down_partial_kernel" => Some((&[0, 1, 2, 3], &[4])),
+            "hc_wide_down_reduce_kernel" => Some((&[0], &[1, 2, 3])),
+            "hc_wide_up_mix_kernel" => Some((&[0, 1, 2, 3, 4], &[5, 6])),
+            _ => None,
+        }
+    };
+    let launches = step_launches_wide(1, 5);
+    let mut wide = 0;
+    for launch in &launches {
+        let Some((inputs, outputs)) = shape(&launch.name) else {
+            continue;
+        };
+        wide += 1;
+        for &output in outputs {
+            for &input in inputs {
+                assert_ne!(
+                    launch.arguments[output], launch.arguments[input],
+                    "{} output arg {output} aliases input arg {input}",
+                    launch.name
+                );
+            }
+        }
+        for (index, &output) in outputs.iter().enumerate() {
+            for &other in &outputs[index + 1..] {
+                assert_ne!(
+                    launch.arguments[output], launch.arguments[other],
+                    "{} output args {output} and {other} alias",
+                    launch.name
+                );
+            }
+        }
+    }
+    assert_eq!(wide, 8, "two mixes of four wide launches");
+}
+
 #[test]
 fn in_flight_launch_buffer_is_freed_after_the_stream_fence() {
     let ctx = context();
@@ -2000,8 +2120,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 20 kernels (16 + two PLE kernels + MoE alignment + lm_argmax), 17 W8A16 and 2 x 11 MoE variants.
-    assert_eq!(resolved, 20 + 17 + 22);
+    // 24 kernels (16 + two PLE kernels + MoE alignment + lm_argmax + four wide HC), 17 W8A16 and 2 x 11 MoE variants.
+    assert_eq!(resolved, 24 + 17 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(

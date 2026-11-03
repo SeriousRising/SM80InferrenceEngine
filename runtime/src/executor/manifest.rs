@@ -37,11 +37,11 @@ pub(crate) struct KernelArgument {
 impl KernelManifest {
     pub(crate) fn parse(text: &str) -> Result<Self, ExecutorError> {
         let manifest = Self::parse_any(text)?;
-        // Layer-0 builds have 16 kernels, PLE and MoE alignment add up to three; the executor
-        // checks the set it needs.
-        if manifest.native_cuda || !(16..=20).contains(&manifest.kernels.len()) {
+        // Layer-0 builds have 16 kernels, PLE and MoE alignment add up to three, and the
+        // wide HC set adds four; the executor checks the set it needs.
+        if manifest.native_cuda || !(16..=24).contains(&manifest.kernels.len()) {
             return Err(ExecutorError::Manifest(format!(
-                "expected 16..=20 kernels, found {}",
+                "expected 16..=24 kernels, found {}",
                 manifest.kernels.len()
             )));
         }

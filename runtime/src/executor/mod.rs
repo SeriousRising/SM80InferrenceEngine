@@ -1596,8 +1596,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 head,
                 options.dump_worst.is_some(),
                 options.hc_wide,
-            )
-                + marlin_scratch,
+            ) + marlin_scratch,
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
             } else {
@@ -5740,9 +5739,7 @@ impl<'ctx> Scratch<'ctx> {
             streams_b: ctx.allocate(flat * HC_WIDTH)?,
             normed: ctx.allocate(flat * HC_WIDTH)?,
             down_projection: ctx.allocate(flat * 336)?,
-            hc_stats: ctx.allocate(
-                (usize::from(hc_wide) * flat * HC_WIDE_SPLITS).max(1),
-            )?,
+            hc_stats: ctx.allocate((usize::from(hc_wide) * flat * HC_WIDE_SPLITS).max(1))?,
             hc_down_partials: ctx.allocate(
                 (usize::from(hc_wide) * HC_WIDE_SPLITS * flat * HC_WIDE_DOWN_STRIDE).max(1),
             )?,

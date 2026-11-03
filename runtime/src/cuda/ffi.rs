@@ -1717,6 +1717,12 @@ pub(crate) mod mock {
                         (5, &[3, 4])
                     }
                     "marlin_moe_align8" => (7, &[4, 5, 6]),
+                    // Wide HC kernels: declared arguments plus Triton's two
+                    // hidden scratch pointers (read as u64 zeros).
+                    "hc_wide_stage1_kernel" => (9, &[6]),
+                    "hc_wide_down_partial_kernel" => (10, &[5, 6, 7]),
+                    "hc_wide_down_reduce_kernel" => (7, &[4]),
+                    "hc_wide_up_mix_kernel" => (11, &[7, 8]),
                     _ => (0, &[]),
                 };
                 let mut arguments = Vec::with_capacity(count);
