@@ -7445,6 +7445,417 @@ fn w8a16_backend_parse_and_m_gate() {
 }
 
 #[test]
+fn int8_projection_parse_and_shape_table() {
+    use Int8ProjectionFamily::{GdnOut, Hc, Qsa, Shared};
+    assert_eq!(
+        Int8ProjectionFamily::parse_list("gdn_out,shared,qsa"),
+        Ok(vec![GdnOut, Shared, Qsa])
+    );
+    assert_eq!(
+        Int8ProjectionFamily::parse_list("all"),
+        Ok(Int8ProjectionFamily::ALL.to_vec())
+    );
+    assert_eq!(
+        Int8ProjectionFamily::parse_list("hc,hc, shared"),
+        Ok(vec![Hc, Shared])
+    );
+    assert!(Int8ProjectionFamily::parse_list("router").is_err());
+    assert!(Int8ProjectionFamily::parse_list("").is_err());
+    assert!(Int8ProjectionFamily::parse_list("gdn").is_err());
+
+    // (weight, family, N, K, padded N) for every int8 projection.
+    let shapes = [
+        (
+            "layers.0.linear_attn.out_proj.weight",
+            GdnOut,
+            2560,
+            6144,
+            2560,
+        ),
+        (
+            "layers.0.linear_attn.in_proj_ba.weight",
+            GdnOut,
+            96,
+            2560,
+            128,
+        ),
+        (
+            "layers.0.mlp.shared_expert.gate_up_proj.weight",
+            Shared,
+            1280,
+            2560,
+            1280,
+        ),
+        (
+            "layers.0.mlp.shared_expert.down_proj.weight",
+            Shared,
+            2560,
+            640,
+            2560,
+        ),
+        (
+            "layers.3.self_attn.qkv_index_proj.weight",
+            Qsa,
+            13952,
+            2560,
+            13952,
+        ),
+        ("layers.3.self_attn.o_proj.weight", Qsa, 2560, 6144, 2560),
+        (
+            "layers.0.attn_hyper_connection.input_mix_weight_down_block_inject.weight",
+            Hc,
+            336,
+            10240,
+            384,
+        ),
+        (
+            "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+            Hc,
+            10240,
+            320,
+            10240,
+        ),
+        (
+            "hyper_connection_mixer.input_mix_weight_down.weight",
+            Hc,
+            320,
+            10240,
+            384,
+        ),
+        (
+            "hyper_connection_mixer.input_mix_weight_up.weight",
+            Hc,
+            10240,
+            320,
+            10240,
+        ),
+    ];
+    for (weight, family, n, k, padded) in shapes {
+        assert_eq!(
+            int8_projection_shape(weight),
+            Some((family, n, k)),
+            "{weight}"
+        );
+        assert_eq!(marlin_dense::padded_n(n), padded, "{weight}");
+        assert!(padded <= INT8_PADDED_N || padded == n, "{weight}");
+        assert!(
+            k.is_multiple_of(64),
+            "{weight}: a THREAD_K=64 config must exist"
+        );
+    }
+    // Never quantized: router, verify head, shared gate, PLE, MTP
+    // glue, the already-int8 qkvz copy and its BF16 diagnostic twin.
+    for weight in [
+        "layers.0.mlp.gate.weight",
+        "lm_head.weight",
+        "layers.0.mlp.shared_expert_gate.weight",
+        "layers.1.ple.kv_proj.weight",
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+        "layers.0.linear_attn.in_proj_qkvz.weight",
+        "layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q",
+        "layers.0.attn_hyper_connection.hc_norm.weight",
+    ] {
+        assert_eq!(int8_projection_shape(weight), None, "{weight}");
+    }
+
+    let (q, scale) = w8a16_copy_names("layers.0.mlp.shared_expert.gate_up_proj.weight");
+    assert_eq!(q, format!("layers.0.mlp.{SHARED_GATE_UP_Q}"));
+    assert_eq!(scale, format!("layers.0.mlp.{SHARED_GATE_UP_SCALE}"));
+
+    // The plan names only selected families and present tensors; a
+    // GDN layer contributes no QSA weights and vice versa.
+    let plan = int8_projection_plan(&[0, 3], true, &[GdnOut, Qsa], |name| {
+        // Layer 0 is GDN (no self_attn), layer 3 is QSA (no linear_attn).
+        (name.starts_with("layers.0.") && !name.contains("self_attn"))
+            || (name.starts_with("layers.3.") && !name.contains("linear_attn"))
+    });
+    let names: Vec<&str> = plan.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "layers.0.linear_attn.out_proj.weight",
+            "layers.0.linear_attn.in_proj_ba.weight",
+            "layers.3.self_attn.qkv_index_proj.weight",
+            "layers.3.self_attn.o_proj.weight",
+        ]
+    );
+    // Resident bytes per 24-layer rank (18 GDN + 6 QSA layers) and
+    // the largest transient, as stated in docs/int8-projections.md.
+    let gdn_layers: Vec<u32> = (0..24).filter(|layer| layer % 4 != 3).collect();
+    let rank_plan = int8_projection_plan(&gdn_layers, false, &[GdnOut], |name| {
+        !name.contains("self_attn")
+    });
+    assert_eq!(int8_projection_resident_bytes(&rank_plan), 289_110_528);
+    let qsa_plan = int8_projection_plan(&[3, 7, 11, 15, 19, 23], false, &[Qsa], |_| true);
+    assert_eq!(int8_projection_resident_bytes(&qsa_plan), 308_872_704);
+    assert_eq!(int8_projection_transient_bytes(&qsa_plan), 71_490_048);
+}
+
+/// (prob_n, prob_k) of every dense-Marlin GEMM launch, in order.
+fn marlin_dense_shapes(launches: &[mock::LaunchRecord]) -> Vec<(u64, u64)> {
+    launches
+        .iter()
+        .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+        .map(|launch| (launch.arguments[10], launch.arguments[11]))
+        .collect()
+}
+
+fn int8_options(dense_directory: &Directory, families: &[Int8ProjectionFamily]) -> ExecutorOptions {
+    ExecutorOptions {
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_directory.0.clone()),
+        int8_projections: families.to_vec(),
+        ..ExecutorOptions::default()
+    }
+}
+
+#[test]
+fn int8_projections_repack_at_load_and_serve_m_up_to_16() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let dense_directory = marlin_dense_kernels();
+    let options = int8_options(&dense_directory, &Int8ProjectionFamily::ALL);
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+
+    // Load schedule: lock zeroing, then pack/repack/permute for qkvz
+    // and each of the 8 plan tensors of this GDN layer (QSA absent).
+    let load_launches = mock::launches();
+    let packs: Vec<&mock::LaunchRecord> = load_launches
+        .iter()
+        .filter(|launch| launch.name == "marlin_dense_pack_u8")
+        .collect();
+    assert_eq!(load_launches.len(), 1 + 9 * 3);
+    let pack_shapes: Vec<[u64; 3]> = packs
+        .iter()
+        .map(|launch| launch.arguments[2..5].try_into().unwrap())
+        .collect();
+    for expected in [
+        [96, 2560, 128],
+        [336, 10240, 384],
+        [10240, 320, 10240],
+        [2560, 6144, 2560],
+    ] {
+        assert!(pack_shapes.contains(&expected), "pack {expected:?} missing");
+    }
+
+    // Repacked copies resident, int8 intermediates dropped, BF16 kept.
+    for weight in [
+        "layers.0.linear_attn.out_proj.weight",
+        "layers.0.linear_attn.in_proj_ba.weight",
+        "layers.0.mlp.shared_expert.gate_up_proj.weight",
+        "layers.0.mlp.shared_expert.down_proj.weight",
+        "layers.0.attn_hyper_connection.input_mix_weight_down_block_inject.weight",
+        "layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        "layers.0.mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
+        "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+    ] {
+        let (q, scale) = w8a16_copy_names(weight);
+        assert!(executor.tensors.contains_key(weight), "BF16 {weight} kept");
+        assert!(
+            executor.tensors.contains_key(&format!("{q}.marlin")),
+            "repacked {q}.marlin"
+        );
+        assert!(
+            executor.tensors.contains_key(&format!("{scale}.marlin")),
+            "repacked {scale}.marlin"
+        );
+        assert!(
+            !executor.tensors.contains_key(&q),
+            "intermediate {q} dropped"
+        );
+        assert!(
+            !executor.tensors.contains_key(&scale),
+            "intermediate {scale} dropped"
+        );
+    }
+    // Footprint: Marlin-only weights + resident plan bytes + the
+    // largest tensor's transient peak (out_proj here).
+    let baseline = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &int8_options(&dense_directory, &[]),
+    )
+    .unwrap();
+    assert_eq!(
+        executor.footprint.weights,
+        baseline.footprint.weights + 35_444_992 + 31_467_520
+    );
+    assert_eq!(
+        executor.footprint.step_scratch,
+        baseline.footprint.step_scratch + 2 * MAX_TOKENS * MAX_REQUESTS * INT8_PADDED_N - 2
+    );
+
+    // M=5 step: every selected projection on Marlin, router and the
+    // shared gate never.
+    mock::clear_device_copies();
+    let launches = shared_step_launches(&mut executor, &[5]);
+    let shapes = marlin_dense_shapes(&launches);
+    let count = |shape: (u64, u64)| shapes.iter().filter(|entry| **entry == shape).count();
+    assert_eq!(count((16_384, 2_560)), 1, "qkvz (Unit ZZ)");
+    assert_eq!(count((2_560, 6_144)), 1, "gdn out_proj");
+    assert_eq!(count((128, 2_560)), 1, "gdn in_proj_ba padded");
+    assert_eq!(count((1_280, 2_560)), 1, "shared gate_up");
+    assert_eq!(count((2_560, 640)), 1, "shared down");
+    assert_eq!(count((384, 10_240)), 2, "hc down x2 padded");
+    assert_eq!(count((10_240, 320)), 2, "hc up x2");
+    assert_eq!(count((512, 2_560)), 0, "router stays BF16");
+    assert_eq!(count((1, 2_560)), 0, "shared gate stays BF16");
+    assert_eq!(shapes.len(), 9);
+
+    // Padded shapes write scratch, never the consumer buffer; the
+    // strided copy then moves exactly the real columns' bytes.
+    let padded_outputs: Vec<u64> = launches
+        .iter()
+        .filter(|launch| {
+            launch.name.starts_with("marlin_dense_u8_")
+                && [(128, 2_560), (384, 10_240)]
+                    .contains(&(launch.arguments[10], launch.arguments[11]))
+        })
+        .map(|launch| launch.arguments[2])
+        .collect();
+    assert_eq!(padded_outputs.len(), 3);
+    assert!(
+        padded_outputs
+            .iter()
+            .all(|output| *output == executor.scratch.int8_padded.address())
+    );
+    let copies = mock::device_copies();
+    let from_padded: Vec<&mock::DeviceCopy> = copies
+        .iter()
+        .filter(|copy| copy.source == executor.scratch.int8_padded.address())
+        .collect();
+    assert_eq!(from_padded.len(), 3);
+    let ba_copy = from_padded
+        .iter()
+        .find(|copy| copy.destination == executor.scratch.ba.address())
+        .expect("ba unpad copy");
+    assert_eq!(ba_copy.bytes, 5 * 96 * 2, "only real ba columns move");
+    let down_copies: Vec<&&mock::DeviceCopy> = from_padded
+        .iter()
+        .filter(|copy| copy.destination == executor.scratch.down_projection.address())
+        .collect();
+    assert_eq!(down_copies.len(), 2);
+    assert!(
+        down_copies.iter().all(|copy| copy.bytes == 5 * 336 * 2),
+        "only real hc-down columns move"
+    );
+
+    // M=16 still Marlin; M=20 falls back to the BF16/Triton paths for
+    // every int8 projection (and qkvz, as in Unit ZZ).
+    let launches = shared_step_launches(&mut executor, &[4, 4, 4, 4]);
+    assert_eq!(marlin_dense_shapes(&launches).len(), 9);
+    let launches = shared_step_launches(&mut executor, &[5, 5, 5, 5]);
+    assert!(
+        marlin_dense_shapes(&launches).is_empty(),
+        "M=20 must not launch dense Marlin"
+    );
+}
+
+#[test]
+fn int8_projections_select_only_named_families() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let dense_directory = marlin_dense_kernels();
+    let options = int8_options(&dense_directory, &[Int8ProjectionFamily::Shared]);
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    // Only qkvz + the two shared tensors repack at load.
+    assert_eq!(mock::launches().len(), 1 + 3 * 3);
+    assert!(
+        !executor
+            .tensors
+            .contains_key("layers.0.linear_attn.out_proj.sm80_w8a16_q.marlin")
+    );
+    let launches = shared_step_launches(&mut executor, &[5]);
+    let shapes = marlin_dense_shapes(&launches);
+    assert_eq!(
+        shapes,
+        [(16_384, 2_560), (1_280, 2_560), (2_560, 640)],
+        "qkvz plus shared only, in step order"
+    );
+    // No padded shape selected: the padded scratch stays a dummy.
+    assert_eq!(executor.scratch.int8_padded.len(), 1);
+}
+
+#[test]
+fn int8_projections_qsa_family_serves_only_qsa_layers() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let dense_directory = marlin_dense_kernels();
+    let mut options = hybrid_options(&package, &table, &qsa);
+    options.w8a16_backend = W8a16Backend::Marlin;
+    options.marlin_dense_kernels = Some(dense_directory.0.clone());
+    options.int8_projections = vec![Int8ProjectionFamily::Qsa];
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    // Load repacks qkvz for the three GDN layers plus layer 3's two
+    // QSA projections — and no GDN out_proj (same shape as o_proj).
+    let packs: Vec<[u64; 3]> = mock::launches()
+        .iter()
+        .filter(|launch| launch.name == "marlin_dense_pack_u8")
+        .map(|launch| launch.arguments[2..5].try_into().unwrap())
+        .collect();
+    assert_eq!(
+        packs
+            .iter()
+            .filter(|shape| **shape == [13_952, 2_560, 13_952])
+            .count(),
+        1
+    );
+    assert_eq!(
+        packs
+            .iter()
+            .filter(|shape| **shape == [2_560, 6_144, 2_560])
+            .count(),
+        1,
+        "only layer 3's o_proj, not the GDN out_projs"
+    );
+
+    let requests: Vec<_> = (0..2).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor.initialize(request, &fresh_state()).unwrap();
+    }
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 3)).collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    let shapes = marlin_dense_shapes(&mock::launches());
+    let count = |shape: (u64, u64)| shapes.iter().filter(|entry| **entry == shape).count();
+    assert_eq!(count((13_952, 2_560)), 1, "qkv_index_proj");
+    assert_eq!(count((2_560, 6_144)), 1, "o_proj only");
+    assert_eq!(count((16_384, 2_560)), 3, "qkvz on the three GDN layers");
+}
+
+#[test]
+fn int8_projections_reject_conflicting_options() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let dense_directory = marlin_dense_kernels();
+    // Without the Marlin W8A16 backend there is nothing to route to.
+    let options = ExecutorOptions {
+        int8_projections: vec![Int8ProjectionFamily::GdnOut],
+        ..ExecutorOptions::default()
+    };
+    assert!(load_with(&ctx, &package, &directory, &options).is_err());
+    // Two int8 paths for the shared expert.
+    let mut options = int8_options(&dense_directory, &[Int8ProjectionFamily::Shared]);
+    options.shared_int8 = true;
+    assert!(load_with(&ctx, &package, &directory, &options).is_err());
+    // Triton routing for the same call sites.
+    let mut options = int8_options(&dense_directory, &[Int8ProjectionFamily::Hc]);
+    options.gemm_triton_families = vec![GemmFamily::Hc];
+    assert!(load_with(&ctx, &package, &directory, &options).is_err());
+    // Non-overlapping combinations stay legal.
+    let mut options = int8_options(&dense_directory, &[Int8ProjectionFamily::GdnOut]);
+    options.shared_int8 = true;
+    options.gemm_triton_families = vec![GemmFamily::Router];
+    load_with(&ctx, &package, &directory, &options).unwrap();
+}
+
+#[test]
 fn gemm_triton_ops_moves_only_the_named_families() {
     // (override, Triton bf16 grids in step order, remaining cuBLAS GEMMs)
     // at 4 requests x 5 tokens = M 20, tiles = 2 (see `golden`).
