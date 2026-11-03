@@ -7427,6 +7427,56 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
 }
 
 #[test]
+fn perf_step_prefill_runs_an_80_token_generation_chunk() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    executor.kernel_timing = true;
+    let report = perf::run_perf_with_executor(
+        executor,
+        80,
+        1,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .expect("synthetic 80-token prefill perf steps on the mock driver");
+    assert_eq!(report.tokens, 80);
+    assert!(report.prefill, "80 tokens must take the prefill path");
+    assert_eq!(report.benchmark.steps.len(), 2);
+    let kernels = &report.benchmark.steps[0].kernels;
+    // The decode step has 29 launches; prefill drops gdn_conv_history
+    // (final-state-only) and keeps every other family.
+    assert_eq!(kernels.len(), 28, "{kernels:?}");
+    assert!(
+        kernels.iter().all(|kernel| kernel.name != "gdn_conv_history"),
+        "prefill writes no per-token conv history"
+    );
+    let families: Vec<&str> = kernels.iter().map(|kernel| kernel.family).collect();
+    for expected in ["hc", "gdn_projection", "gdn_conv_recurrent", "router", "moe"] {
+        assert!(
+            families.contains(&expected),
+            "missing {expected} in {families:?}"
+        );
+    }
+    assert!(!families.contains(&"other"), "{families:?}");
+    // A decode-shaped request cannot masquerade as a prefill bench step.
+    let mut executor = load(&ctx, &package, &directory);
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let decode = DecodeRequest {
+        request,
+        tokens_bf16: vec![0; 5 * HC_WIDTH],
+        token_ids: vec![1; 5],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+    assert!(executor.bench_step_prefill(&[decode]).is_err());
+}
+
+#[test]
 fn marlin_backend_repacks_then_launches_all_decode_shapes() {
     let ctx = context();
     let package = tiny_package();

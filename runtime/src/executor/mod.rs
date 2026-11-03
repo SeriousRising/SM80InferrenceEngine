@@ -3413,6 +3413,29 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.run_timed(batch)
     }
 
+    /// Timing-only generation prefill step: one request of
+    /// `MAX_TOKENS + 1..=MAX_STEP_TOKENS` rows through the same
+    /// `prefill_step` path `sm80-generate` uses (eager, final-state-only
+    /// GDN/PLE writes, deferred QSA ring write, no snapshot copies), but
+    /// without the payload/argmax downloads of
+    /// [`Self::step_generation_timed`]. The caller commits the whole
+    /// chunk (`commit(request, tokens - 1)`), as generation prefill does.
+    pub fn bench_step_prefill(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<StepTiming, ExecutorError> {
+        if batch.len() != 1 || batch[0].token_count() <= MAX_TOKENS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "prefill bench steps need one request of {}..={MAX_STEP_TOKENS} rows",
+                MAX_TOKENS + 1
+            )));
+        }
+        self.generation_step.set(true);
+        let result = self.run_timed(batch);
+        self.generation_step.set(false);
+        result
+    }
+
     /// Capture-only step where every layer after the first takes `injections`
     /// (streams and per-token pending) instead of the previous layer's outputs.
     /// Always eager: never captured into or replayed from a CUDA graph, so the
