@@ -6852,6 +6852,18 @@ fn head_margins_download_one_margin_per_generation_token() {
     // The download is the full logits slab for the request's rows.
     assert!(mock::downloads().contains(&(3 * VOCAB_SIZE * 2)));
     executor.commit(request, 2).unwrap();
+
+    // A prefill step emits only its last row: one margin, one logits row.
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    mock::clear_uploads();
+    let (output, _) = executor
+        .step_generation_timed(&[decode(request, 20)])
+        .unwrap();
+    assert_eq!(output.requests[0].margins.len(), 1);
+    assert!(mock::downloads().contains(&(VOCAB_SIZE * 2)));
+    assert!(!mock::downloads().contains(&(20 * VOCAB_SIZE * 2)));
+    executor.commit(request, 19).unwrap();
 }
 
 #[test]

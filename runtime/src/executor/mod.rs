@@ -3340,8 +3340,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             // top-2 scan, only with head_margins (diagnostic mode).
             let mut margins = Vec::new();
             if let Some(logits) = &self.generation_logits {
-                let first = self.scratch.output_compact[slot][0];
-                let len = token_count * VOCAB_SIZE;
+                // Prefill emits only its last row, so only that row's logits
+                // come down (80 full rows cost ~70 ms per chunk).
+                let rows = if self.slots[slot].prefill_step {
+                    1
+                } else {
+                    token_count
+                };
+                let first = self.scratch.output_compact[slot][token_count - rows];
+                let len = rows * VOCAB_SIZE;
                 self.stream.copy_to_host_range_len(
                     &self.scratch.head_logits,
                     first * VOCAB_SIZE,
