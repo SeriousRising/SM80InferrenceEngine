@@ -12,8 +12,7 @@ use sm80_runtime::executor::generate::{
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use sm80_runtime::executor::{
     ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_TOKENS, MoeBackend,
-    StepTiming,
-    open_host_tensors,
+    StepTiming, open_host_tensors,
 };
 
 struct Arguments {

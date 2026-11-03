@@ -189,6 +189,22 @@ class KernelManifestTest(unittest.TestCase):
                     self.assertNotIn("mma.sync", ptx)
                 self.assertEqual(variant["cubin"], f"{name}.{label}.cubin")
 
+    def test_fused_hc_builds_are_elementwise_and_wide(self):
+        kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
+        for name, grid in (
+            ("hc_combine_norm_partial", "(M, 64, 1)"),
+            ("hc_combine_norm_finish", "(M, 64, 1)"),
+            ("hc_down_epilogue", "(M, 1, 1)"),
+            ("hc_gated_mix_chunks", "(M, 16, 1)"),
+        ):
+            kernel = kernels[name]
+            self.assertEqual(kernel["grid"], grid)
+            self.assertEqual(kernel["entry_symbol"], f"{name}_kernel")
+            self.assertNotIn("mma.sync", (self.out / kernel["ptx"]).read_text())
+        for name in ("hc_combine_norm_partial", "hc_combine_norm_finish", "hc_gated_mix_chunks"):
+            self.assertEqual(kernels[name]["constexprs"]["NSPLIT_H"], 16)
+            self.assertEqual(kernels[name]["constexprs"]["BLOCK_H"], 256)
+
     def test_reference_steps_have_kernels(self):
         names = {kernel["name"] for kernel in self.manifest["kernels"]}
         for step, kernel in REFERENCE_STEPS.items():

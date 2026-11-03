@@ -991,7 +991,7 @@ pub(crate) mod mock {
         pub grid: [u32; 3],
         pub block: [u32; 3],
         pub shared_memory_bytes: u32,
-        /// Raw pointer values and zero-extended i32 arguments for the Marlin test ABI.
+        /// Raw pointer values and zero-extended 32-bit scalar arguments for selected test ABIs.
         pub arguments: Vec<u64>,
     }
 
@@ -1721,11 +1721,16 @@ pub(crate) mod mock {
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),
                     "nvfp4_down_kernel" => (11, &[10]),
+                    "hc_combine_kernel" => (5, &[]),
+                    "hc_combine_norm_partial_kernel" => (7, &[6]),
+                    "hc_combine_norm_finish_kernel" => (5, &[4]),
+                    "hc_down_epilogue_kernel" => (4, &[3]),
+                    "hc_gated_mix_chunks_kernel" => (3, &[]),
                     _ => (0, &[]),
                 };
                 let mut arguments = Vec::with_capacity(count);
                 for (index, _) in (0..count).enumerate() {
-                    // SAFETY: the mock's Marlin ABI table matches the test launch signatures.
+                    // SAFETY: the mock's ABI table matches the selected test launch signatures.
                     let pointer = unsafe { *argument_values.add(index) };
                     // SAFETY: each entry points at its live Rust launch value for this call.
                     arguments.push(if scalars.contains(&index) {
