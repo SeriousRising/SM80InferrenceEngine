@@ -41,7 +41,7 @@ impl KernelManifest {
         // BF16 GEMV split-K stages, four fused-HC stages and two fused-GDN stages.
         if manifest.native_cuda || !(18..=29).contains(&manifest.kernels.len()) {
             return Err(ExecutorError::Manifest(format!(
-                "expected 18..=28 kernels, found {}",
+                "expected 18..=29 kernels, found {}",
                 manifest.kernels.len()
             )));
         }

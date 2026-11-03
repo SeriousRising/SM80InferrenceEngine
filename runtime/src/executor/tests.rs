@@ -3369,6 +3369,11 @@ fn long_prefill_with_ple_hashes_all_rows_and_commits_only_final_history() {
     );
     assert_eq!(executor.scratch.output_tokens[0], 80);
     mock::clear_device_copies();
+    // Prefill writes only the final state, so a partial commit is rejected.
+    assert!(matches!(
+        executor.commit(request, 78),
+        Err(ExecutorError::InvalidAcceptance { maximum: 79 })
+    ));
     executor.commit(request, 79).unwrap();
     assert_eq!(executor.committed_position(request).unwrap(), 79);
     assert_eq!(executor.slots[0].ngram_context, [178, 179]);

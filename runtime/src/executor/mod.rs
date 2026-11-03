@@ -6342,6 +6342,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             });
         }
         let prefill = self.slots[index].prefill_step;
+        // Prefill writes only the final state, so it can only commit the whole chunk.
+        if prefill && accepted != token_count - 1 {
+            return Err(ExecutorError::InvalidAcceptance {
+                maximum: token_count - 1,
+            });
+        }
         // QSA caches are position-indexed and need no restore (see QsaCaches).
         // Prefill's causal-convolution build already wrote the final committed state.
         if !prefill {

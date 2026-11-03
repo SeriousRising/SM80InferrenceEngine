@@ -122,7 +122,8 @@ def run_checks(gpu=False):
             np.savez(
                 input_path,
                 x=bits((length, 64)),
-                state=bits((64, 9), 0.2),
+                # state_indices = [1] addresses slot 1, so the pool needs two slots.
+                state=bits((2, 64, 9), 0.2),
                 weight=bits((64, 4), 0.2),
                 residual=bits((length, 64)),
                 outer=bits((length, 64)),
@@ -149,6 +150,12 @@ def run_checks(gpu=False):
                 results["prefill"]["history"][0], results["legacy"]["history"][length - 1]
             )
             np.testing.assert_array_equal(results["prefill"]["history"][1:], initial_history[1:])
+            # Direct reference: the last STATE_LEN entries of state[1] followed by the chunk.
+            with np.load(input_path) as inputs:
+                sequence = np.concatenate([inputs["state"][1].T, inputs["x"]], axis=0)
+            np.testing.assert_array_equal(
+                results["prefill"]["history"][0], sequence[length:length + 9].T
+            )
         print(f"PASS ple_prefill/t{length} exact final history", flush=True)
 
 

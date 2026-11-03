@@ -190,7 +190,12 @@ def qsa_index_ring_write_kernel(
     slot = tl.load(request_slot_ptr + request).to(tl.int64)
     dims = tl.arange(0, D)
     row = qkv_ptr + token * QKV_STRIDE + Q_OFFSET + INDEX_HEADS * D
-    tl.store(ring_ptr + (slot * RING + position % RING) * D + dims, tl.load(row + dims))
+    # Tokens RING apart in one request share a ring row and programs run unordered: only the
+    # last RING tokens of each request write (a request's rows are contiguous, positions +1).
+    later = token + RING
+    later_request = tl.load(token_request_ptr + later, mask=later < tl.num_programs(0), other=-1)
+    keep = (dims < D) & (later_request != request)
+    tl.store(ring_ptr + (slot * RING + position % RING) * D + dims, tl.load(row + dims), mask=keep)
 
 
 @triton.jit
