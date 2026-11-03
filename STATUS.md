@@ -19,6 +19,10 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## GDN projection GEMV (Unit UU, merged 2026-11-03)
+
+New W8A16 GEMV kernels (all M<=5 rows per program, 512-program grid, 128-bit weight loads) are selectable through the W8A16 tuning table; a tuner run on SM80 picks them for M<=4 and keeps the tiled `n32_k512_w4` build at M>=5. GDN projections per 24-layer rank: 1 token 2.92 -> 1.58 ms, 5 tokens 3.16 -> 2.83 ms. Long prompt with `--w8a16-tuning .local/timing/w8a16-tuning-uu.json`: greedy **15.3 ms/token** (from 18.9), MTP4 round 28.5 ms (from 29.3; tok/s on this run 91.5 because acceptance fell to 2.77 on different text — round time is the like-for-like number). BF16 GEMVs for the other GDN projections (`--gemm-triton-ops gdn`) are slower than cuBLASLt (3.69 ms at t5) and stay opt-in. Layers0-3 capture gate with BF16 qkvz and the BF16 GEMVs: 8/8 PASS.
+
 ## Marlin align, GEMM routing (Unit RR, merged 2026-11-02)
 
 `marlin_moe_align8` is now block-parallel (scan + stable rank scatter): bit-identical to the serial kernel, 17 us per launch instead of ~62 us, so MoE at 5 tokens drops to 3.02 ms (rank 0) / 3.08 ms (rank 1) per 24 layers. Long prompt with ids identical to PP: greedy 18.9 ms/token, MTP4 29.3 ms/round, **95.4 tok/s** (round = rank 0 GPU 11.5 + rank 1 GPU 10.5 + drafter 5.8 ms).
