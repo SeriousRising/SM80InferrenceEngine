@@ -991,7 +991,7 @@ pub(crate) mod mock {
         pub grid: [u32; 3],
         pub block: [u32; 3],
         pub shared_memory_bytes: u32,
-        /// Raw pointer values and zero-extended i32 arguments for the Marlin test ABI.
+        /// Raw pointer values and zero-extended 32-bit scalar arguments for selected test ABIs.
         pub arguments: Vec<u64>,
     }
 
@@ -1722,6 +1722,14 @@ pub(crate) mod mock {
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),
                     "nvfp4_down_kernel" => (11, &[10]),
+                    "hc_combine_kernel" => (5, &[]),
+                    "hc_gemma_rms_norm_kernel" => (4, &[3]),
+                    "hc_combine_norm_partial_kernel" => (7, &[6]),
+                    "hc_combine_norm_finish_kernel" => (5, &[4]),
+                    "hc_lowrank_silu_kernel" => (2, &[]),
+                    "hc_down_epilogue_kernel" => (4, &[3]),
+                    "hc_gated_mix_kernel" => (3, &[]),
+                    "hc_gated_mix_chunks_kernel" => (3, &[]),
                     // W8A16 builds and the MoE tail, for the shared-expert
                     // buffer-flow checks.
                     "w8a16_gemm_kernel" | "w8a16_gemv_kernel" | "w8a16_gemv_silu_kernel" => {

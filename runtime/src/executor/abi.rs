@@ -26,6 +26,13 @@ pub(crate) const PLE_KERNEL_NAMES: [&str; 2] = ["ple_gate", "ple_short_conv"];
 /// Required only when the final head (docs/rank1.md) is enabled.
 pub(crate) const HEAD_KERNEL_NAMES: [&str; 1] = ["lm_argmax"];
 
+pub(crate) const FUSED_HC_KERNEL_NAMES: [&str; 4] = [
+    "hc_combine_norm_partial",
+    "hc_combine_norm_finish",
+    "hc_down_epilogue",
+    "hc_gated_mix_chunks",
+];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),
@@ -39,6 +46,28 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("weight_ptr", "*bf16"),
         ("out_ptr", "*bf16"),
         ("eps", "fp32"),
+    ];
+    const HC_COMBINE_NORM_PARTIAL: &[(&str, &str)] = &[
+        ("streams_ptr", "*bf16"),
+        ("block_ptr", "*bf16"),
+        ("injection_ptr", "*bf16"),
+        ("has_pending_ptr", "*i32"),
+        ("combined_out_ptr", "*bf16"),
+        ("stats_out_ptr", "*fp32"),
+        ("combine", "i32"),
+    ];
+    const HC_COMBINE_NORM_FINISH: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("weight_ptr", "*bf16"),
+        ("stats_ptr", "*fp32"),
+        ("out_ptr", "*bf16"),
+        ("eps", "fp32"),
+    ];
+    const HC_DOWN_EPILOGUE: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("lowrank_out_ptr", "*bf16"),
+        ("injection_out_ptr", "*bf16"),
+        ("down_n", "i32"),
     ];
     const BF16_GEMM: &[(&str, &str)] = &[
         ("x_ptr", "*bf16"),
@@ -207,11 +236,15 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "ple_short_conv" => Some(PLE_SHORT_CONV),
         "hc_combine" => Some(HC_COMBINE),
         "hc_gemma_rms_norm" => Some(HC_NORM),
+        "hc_combine_norm_partial" => Some(HC_COMBINE_NORM_PARTIAL),
+        "hc_combine_norm_finish" => Some(HC_COMBINE_NORM_FINISH),
         "bf16_gemm" => Some(BF16_GEMM),
         "bf16_gemv_splitk" => Some(BF16_GEMV_SPLITK),
         "bf16_gemv_reduce" => Some(BF16_GEMV_REDUCE),
         "hc_lowrank_silu" => Some(LOWRANK),
+        "hc_down_epilogue" => Some(HC_DOWN_EPILOGUE),
         "hc_gated_mix" => Some(GATED_MIX),
+        "hc_gated_mix_chunks" => Some(GATED_MIX),
         "w8a16_gemm" => Some(W8A16),
         "causal_conv1d_update" => Some(CONV),
         "gdn_conv_history" => Some(HISTORY),

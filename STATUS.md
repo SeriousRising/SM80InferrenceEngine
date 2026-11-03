@@ -19,6 +19,14 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Pruned draft vocabulary (Unit XX, merged 2026-11-03)
+
+`--draft-vocab FILE.json` (with `--draft-head w8a16`) builds the drafter's int8 head from only the listed token rows (padded to a multiple of 32) plus a device id map, so `lm_argmax` returns full-vocabulary ids; verification keeps the full BF16 head. Paired A/B on the long prompt (alternating full, 64k, 32k): round 26.6-26.9 ms (full) -> **24.6-24.9 ms (64k)** -> 24.0-24.1 ms (32k); drafter GPU 4.1 -> 2.3 -> 1.9 ms; acceptance 3.00 / 3.00 / 2.74 tokens per round, so 64k gives the best throughput (113 vs 104 tok/s; 32k 106). Generated ids first differ from the full-vocabulary run at token 87, the known 1-step near-tie pair. The id files (`.local/draft-ids-{16384,32768,65536}.json`, from `tools/draft_vocab.py` on vLLM's own outputs) are sorted by id, so only whole files are accepted with `--draft-vocab-size`.
+
+## Exact hc elementwise fusion (Unit VV2, merged 2026-11-03)
+
+`--hc-kernels fused-exact` keeps the legacy hc combine + RMS kernels and the cuBLASLt projections, and replaces the low-rank SiLU plus two strided copies with one down epilogue and widens the gated mix. On SM80 it is bit-identical to the legacy path (device test 8/8, layers0-3 capture 7/8 as before, long-prompt greedy ids identical) and saves ~0.2 ms of hc per rank: greedy 16.0 -> 15.4 ms/token, paired MTP4 round 27.6 -> 26.4-26.7 ms. (Unit VV's `fused-elementwise`, which also reordered the RMS sum, saved a little more but lost capture step decode_000004 by one element and stays opt-in only.)
+
 ## MoE tail tiling and register router (Unit WW, merged 2026-11-03)
 
 `silu_and_mul` and `moe_reduce_shared_gate` now tile over the hidden dimension (5 -> 25 and 5 -> 50 programs at 5 tokens) and `router_top10` keeps its top-10 in registers. On SM80: MoE at 5 tokens 3.02 -> 2.82 ms (rank 0) and 3.08 -> 2.92 ms (rank 1); long-prompt greedy ids identical to the previous main; layers0-3 capture 7/8 (decode_000005, as before); paired MTP4 round ~27.8 -> ~26.9 ms. The device test found the tiled reduce one BF16 step off the old kernel in 1 of 10,240 elements at 4 tokens, so it is not strictly bit-identical. The opt-in `--shared-int8` (int8 shared expert on the W8A16 GEMV) is slower on this card (MoE 4.49 ms at 5 tokens, round 30.4 ms).
@@ -29,6 +37,10 @@ Same five `tools/bench_suite.py` SHORT_PROMPTS, greedy, chat template with think
 - **Native** (main 97fee80: `--cuda-graph --moe-backend marlin --w8a16-tuning --draft-head w8a16`, peer PP): decode **115.6 tok/s** mean (108.0 / 139.4 / 133.4 / 94.6 / 102.5 per prompt), 3.55 tokens/round mean, prefill 395-510 ms. Round ~27-30 ms.
 - **vLLM retained baseline** (`decode_c1_256`, `--sampling greedy-nothink`, 2 requests per prompt): decode-only **174.4 tok/s** mean (first-text to end; per prompt ~160 / 223 / 212 / 135 / 141), end-to-end 146.8 tok/s aggregate, spec acceptance 3.4 per draft step, prefill median 164 ms.
 - Ratio native/vLLM ≈ 0.66 on every prompt, i.e. a vLLM verify round is ~20 ms vs native ~28 ms. The gap is GPU kernel time (native round = rank 0 ~11 + rank 1 ~10 + drafter ~5 ms, host overhead ~1.5 ms). Earlier 137-151 tok/s vLLM figures used temperature-1 sampling with thinking on and are not comparable.
+
+## Bit-exact HC elementwise subset (Unit VV2, CPU complete)
+
+`--hc-kernels fused-exact` keeps legacy `hc_combine` + `hc_gemma_rms_norm` and VV's down epilogue + wide gated mix. A normal mix uses six launches and zero HC split copies (legacy: six launches plus two copies); rank 0 uses 289 launches and rank 1 uses 294. The unchanged combine/RMS inputs and reduction order, identical GEMMs, and bit-exact epilogues give an inductive end-to-end bit-identity argument. All 8 Triton interpreter cases require and observe exact-stage equality vs legacy; elementwise normed tolerance is separately capped at two BF16 steps. Mock tests now assert buffer identities and producer/consumer pointers, new HC kernels are classified as `hc`, and the split-K scratch borrow is documented. Gates: Rust 190 passed/13 ignored plus all other suites, Python 150 passed/14 skipped, focused Triton 7 passed, fmt/clippy clean. GPU device, t1/t5 both-rank perf, layers0-3 capture, and exact generated-id checks are prepared in `docs/hc-elementwise.md` but not run.
 
 ## Draft-only W8A16 lm_head (Unit SS, merged 2026-11-03)
 
