@@ -7,6 +7,7 @@ pub mod generate;
 mod grid;
 mod manifest;
 mod marlin;
+mod marlin_dense;
 pub mod mtp;
 pub mod npz;
 pub mod perf;
@@ -248,6 +249,32 @@ impl HcKernels {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum W8a16Backend {
+    #[default]
+    Triton,
+    /// Dense Marlin (uint8b128, per-channel scales) for the W8A16
+    /// qkvz projection and the W8A16 draft head at M <= 16; repacked
+    /// copies stay next to the Triton-layout originals, which still
+    /// serve M > 16 and the W8A16 tuner (Unit ZZ, docs in
+    /// kernels/marlin_dense and `marlin_dense::repacked_bytes`).
+    Marlin,
+}
+
+impl W8a16Backend {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "triton" => Ok(Self::Triton),
+            "marlin" => Ok(Self::Marlin),
+            _ => Err("--w8a16-backend must be triton or marlin".to_owned()),
+        }
+    }
+
+    fn use_marlin_for(self, tokens: u32) -> bool {
+        matches!(self, Self::Marlin) && tokens <= marlin_dense::MAX_M
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MoeBackend {
     #[default]
     Triton,
@@ -383,6 +410,10 @@ pub struct ExecutorOptions {
     pub moe_backend: MoeBackend,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
     pub marlin_kernels: Option<PathBuf>,
+    /// W8A16 dense GEMM implementation; the default remains the Triton kernels.
+    pub w8a16_backend: W8a16Backend,
+    /// `tools/build_kernels.py --set marlin_dense` output. Defaults to the sibling of `--kernels`.
+    pub marlin_dense_kernels: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
     pub w8a16_tuning: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
@@ -1647,6 +1678,8 @@ pub struct Layer0Executor<'ctx> {
     shared_int8: bool,
     moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
+    w8a16_backend: W8a16Backend,
+    marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
     functions: HashMap<String, Function<'ctx>>,
@@ -1950,6 +1983,34 @@ impl<'ctx> Layer0Executor<'ctx> {
         let marlin_scratch = marlin_sms
             .map(marlin::MarlinBackend::device_bytes)
             .unwrap_or(0);
+        // Dense Marlin keeps a repacked copy of every GDN layer's qkvz
+        // weight (and of the W8A16 draft head when its rows need no
+        // padding) next to the Triton-layout originals.
+        let marlin_dense_sms = if matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+            Some(ctx.multi_processor_count()?)
+        } else {
+            None
+        };
+        let marlin_dense_repack = if marlin_dense_sms.is_some() {
+            let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
+            let mut bytes =
+                gdn_layers * marlin_dense::repacked_bytes(QKVZ_WIDTH, HIDDEN_SIZE);
+            if options.mtp_head && options.draft_head == DraftHead::W8a16 {
+                let rows = match &options.draft_vocab {
+                    Some(vocab) => vocab.padded_rows(),
+                    None => VOCAB_SIZE,
+                };
+                if rows == marlin_dense::padded_n(rows) {
+                    bytes += marlin_dense::repacked_bytes(rows, HIDDEN_SIZE);
+                }
+            }
+            bytes
+        } else {
+            0
+        };
+        let marlin_dense_scratch = marlin_dense_sms
+            .map(marlin_dense::MarlinDenseBackend::device_bytes)
+            .unwrap_or(0);
         let footprint = DeviceFootprint {
             weights: package
                 .manifest()
@@ -1982,6 +2043,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     })
                     .sum::<usize>()
                 + marlin_repack
+                + marlin_dense_repack
                 + if options.shared_int8 {
                     layers.len() * SHARED_INT8_LAYER_BYTES
                 } else {
@@ -2008,7 +2070,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 PleState::DEVICE_BYTES
             },
             step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some())
-                + marlin_scratch,
+                + marlin_scratch
+                + marlin_dense_scratch,
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
             } else {
@@ -2332,6 +2395,36 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let marlin_dense = if matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+            let directory = options.marlin_dense_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("marlin_dense")
+            });
+            let backend = marlin_dense::MarlinDenseBackend::load(ctx, &stream, &directory)?;
+            for &layer in &layers {
+                if is_qsa(layer) {
+                    continue;
+                }
+                let weight_name =
+                    format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_q");
+                if !tensors.contains_key(&weight_name) {
+                    continue;
+                }
+                backend.repack_tensor(
+                    &stream,
+                    &mut tensors,
+                    &weight_name,
+                    &format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_scale"),
+                    QKVZ_WIDTH,
+                    HIDDEN_SIZE,
+                )?;
+            }
+            Some(backend)
+        } else {
+            None
+        };
         if options.shared_int8 {
             for variant in [W8A16_GEMV_VARIANT, W8A16_GEMV_SILU_VARIANT] {
                 if !kernels["w8a16_gemm"]
@@ -2371,6 +2464,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 shared_int8: options.shared_int8,
                 moe_backend: options.moe_backend,
                 marlin,
+                w8a16_backend: options.w8a16_backend,
+                marlin_dense,
                 tensors,
                 functions,
                 kernels,
@@ -2606,6 +2701,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "lm_head.sm80_w8a16_id_map".to_owned(),
                 TensorBuffer::I32(id_map),
             );
+        }
+        // Dense Marlin serves the draft head only when its rows are
+        // already a multiple of Marlin's largest N tile (full vocab
+        // and the 65536-row pruned head both are): the repacked copy
+        // then has exactly `rows` rows, so the argmax's logit stride
+        // and id map stay valid. Padded shapes keep the Triton GEMV.
+        if let Some(dense) = &self.marlin_dense {
+            if rows == marlin_dense::padded_n(rows) {
+                dense.repack_tensor(
+                    &self.stream,
+                    &mut self.tensors,
+                    "lm_head.sm80_w8a16_q",
+                    "lm_head.sm80_w8a16_scale",
+                    rows,
+                    HIDDEN_SIZE,
+                )?;
+            }
         }
         Ok(())
     }
@@ -4189,7 +4301,29 @@ impl<'ctx> Layer0Executor<'ctx> {
         // scratch is full-vocabulary sized; pruned rows pack at the
         // pruned stride from its start.
         let head_rows = self.head_vocab_rows();
-        if self.mtp_head && self.draft_head == DraftHead::W8a16 {
+        if self.mtp_head
+            && self.draft_head == DraftHead::W8a16
+            && self.w8a16_backend.use_marlin_for(tokens)
+            && self.tensors.contains_key("lm_head.sm80_w8a16_q.marlin")
+        {
+            // Present only when the head rows needed no Marlin padding
+            // (see install_quantized_lm_head), so the logits keep the
+            // head_rows stride the argmax below scans.
+            let dense = self
+                .marlin_dense
+                .as_ref()
+                .expect("Marlin dense backend loaded");
+            self.launch_marlin_dense_gemm(
+                dense,
+                &self.scratch.head_sample,
+                self.tensor("lm_head.sm80_w8a16_q.marlin")?,
+                self.tensor("lm_head.sm80_w8a16_scale.marlin")?,
+                &self.scratch.head_logits,
+                tokens,
+                head_rows as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+        } else if self.mtp_head && self.draft_head == DraftHead::W8a16 {
             // The draft head runs at M=1: UU's GEMV build beats the tiled default there.
             let spec = &self.kernels["w8a16_gemm"];
             let build = if tokens <= GEMV_MAX_M {
@@ -4534,6 +4668,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.gemm(
                 input,
                 &name("in_proj_qkvz.weight"),
+                &self.scratch.qkvz,
+                tokens,
+                QKVZ_WIDTH as u32,
+                2560,
+            )?;
+        } else if self.w8a16_backend.use_marlin_for(tokens) {
+            let dense = self
+                .marlin_dense
+                .as_ref()
+                .expect("Marlin dense backend loaded");
+            self.launch_marlin_dense_gemm(
+                dense,
+                input,
+                self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?,
+                self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
                 &self.scratch.qkvz,
                 tokens,
                 QKVZ_WIDTH as u32,
@@ -5132,6 +5281,54 @@ impl<'ctx> Layer0Executor<'ctx> {
             0i32.into(),
             0i32.into(),
             1i32.into(),
+        ];
+        let config = LaunchConfig::new(
+            [selected.grid, 1, 1],
+            [selected.spec.num_warps * 32, 1, 1],
+            selected.shared_memory,
+        );
+        let name = selected.spec.name.clone();
+        self.timed(
+            || name,
+            || Ok(self.stream.launch(selected.function, config, &arguments)?),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_dense_gemm(
+        &self,
+        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &TensorBuffer<'ctx>,
+        scales: &TensorBuffer<'ctx>,
+        output: &DeviceBuffer<'ctx, u16>,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+    ) -> Result<(), ExecutorError> {
+        let selected = dense.select(prob_m, prob_n, prob_k)?;
+        // No bias, activation scales, global scale or zero-points: the
+        // unused pointers repeat live buffers and are never loaded
+        // (has_bias = 0, BF16 activations, uint8b128 weights).
+        let arguments = [
+            input.as_arg(),
+            weight.as_arg(),
+            output.as_arg(),
+            dense.c_tmp_buffer().as_arg(),
+            weight.as_arg(),
+            dense.c_tmp_buffer().as_arg(),
+            scales.as_arg(),
+            dense.c_tmp_buffer().as_arg(),
+            weight.as_arg(),
+            (prob_m as i32).into(),
+            (prob_n as i32).into(),
+            (prob_k as i32).into(),
+            (prob_k as i32).into(),
+            dense.locks_buffer().as_arg(),
+            0i32.into(),
+            0i32.into(),
+            1i32.into(),
+            (selected.shared_memory as i32).into(),
         ];
         let config = LaunchConfig::new(
             [selected.grid, 1, 1],

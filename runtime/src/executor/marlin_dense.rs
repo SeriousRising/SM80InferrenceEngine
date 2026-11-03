@@ -1,0 +1,567 @@
+//! Dense Marlin W8A16 backend (Unit ZZ): vLLM's gptq_marlin kernel
+//! instantiated for BF16 activations and uint8b128 weights with
+//! per-output-channel scales, for M <= 16. The port pattern follows
+//! Unit OO's Marlin MoE backend ([`super::marlin`]); the CUDA sources
+//! live in `kernels/marlin_dense` and build with
+//! `tools/build_kernels.py --set marlin_dense`.
+//!
+//! The executor's W8A16 weights are signed int8, row-major `[N, K]`,
+//! symmetric per row (values in [-127, 127]) with one FP32 scale per
+//! row. At load each covered tensor is repacked on the GPU into
+//! Marlin's layout (byte + 128 bias, Marlin tile repack, BF16 scales
+//! permuted by upstream's `scale_perm_single`) and stored under a
+//! `.marlin` suffix. The originals stay resident: the Triton W8A16
+//! path still serves M > 16 and the W8A16 tuner, so the backend costs
+//! one extra copy of each repacked weight (see [`repacked_bytes`]).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
+use crate::execution_package::sha256;
+
+use super::manifest::{KernelManifest, KernelSpec};
+use super::{ExecutorError, TensorBuffer};
+
+/// Largest M the dense Marlin tiles are instantiated for.
+pub(crate) const MAX_M: u32 = 16;
+/// Suffix of the repacked tensor names; the bare package names keep
+/// the Triton-layout originals.
+pub(crate) const REPACKED_SUFFIX: &str = ".marlin";
+const STAGES: u32 = 4;
+/// Dynamic shared memory of the repack kernel: `repack_stages` stages
+/// of a 16x64 tile of packed words (8 * 4 * 16 int4).
+const REPACK_SHARED_BYTES: u32 = 8192;
+
+const GEMM_NAMES: [&str; 6] = [
+    "marlin_dense_u8_m8_k128_n128_t256",
+    "marlin_dense_u8_m8_k64_n128_t128",
+    "marlin_dense_u8_m8_k128_n64_t128",
+    "marlin_dense_u8_m16_k128_n128_t256",
+    "marlin_dense_u8_m16_k64_n128_t128",
+    "marlin_dense_u8_m16_k128_n64_t128",
+];
+const PREPROCESS_NAMES: [&str; 4] = [
+    "marlin_dense_pack_u8",
+    "marlin_dense_repack_u8",
+    "marlin_dense_permute_scales",
+    "marlin_zero_i32",
+];
+
+/// N padded to the largest thread_n tile, so every emitted config can
+/// serve the repacked tensor.
+pub(crate) fn padded_n(size_n: usize) -> usize {
+    size_n.next_multiple_of(128)
+}
+
+/// Resident bytes of one repacked tensor pair: `padded_n * K` weight
+/// bytes (identical in size to the original int8 weight when N needs
+/// no padding) plus one BF16 scale per padded row. The transient
+/// packed buffer (`padded_n * K` bytes again) exists only during the
+/// load-time repack of one tensor.
+pub(crate) fn repacked_bytes(size_n: usize, size_k: usize) -> usize {
+    padded_n(size_n) * (size_k + 2)
+}
+
+pub(crate) struct MarlinDenseBackend<'ctx> {
+    context: &'ctx Context,
+    gemms: Vec<KernelSpec>,
+    preprocess_specs: HashMap<String, KernelSpec>,
+    functions: HashMap<String, Function<'ctx>>,
+    sms: i32,
+    max_shared: i32,
+    locks: DeviceBuffer<'ctx, i32>,
+    c_tmp: DeviceBuffer<'ctx, f32>,
+}
+
+pub(crate) struct MarlinDenseLaunch<'a, 'ctx> {
+    pub spec: &'a KernelSpec,
+    pub function: &'a Function<'ctx>,
+    pub grid: u32,
+    pub shared_memory: u32,
+}
+
+impl<'ctx> MarlinDenseBackend<'ctx> {
+    /// Locks hold `sms * 4` i32 entries (all zeroed; Unit OO's lock bug
+    /// was zeroing fewer) plus the FP32 reduce buffer upstream sizes
+    /// as `sms * min(round_up_16(M), 64) * max_thread_n` at M = 16.
+    pub fn device_bytes(sms: i32) -> usize {
+        sms as usize * 4 * 4 + c_tmp_elements(sms) * 4
+    }
+
+    pub fn load(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        directory: &Path,
+    ) -> Result<Self, ExecutorError> {
+        let path = directory.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest = KernelManifest::parse_any(&text)?;
+        let mut specs = HashMap::new();
+        for spec in manifest.kernels {
+            validate_abi(&spec)?;
+            specs.insert(spec.name.clone(), spec);
+        }
+        for name in GEMM_NAMES.iter().chain(&PREPROCESS_NAMES) {
+            if !specs.contains_key(*name) {
+                return Err(ExecutorError::Manifest(format!(
+                    "Marlin dense kernel set is missing {name}"
+                )));
+            }
+        }
+        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() {
+            return Err(ExecutorError::Manifest(
+                "Marlin dense kernel set has unexpected entries".to_owned(),
+            ));
+        }
+
+        let sms = ctx.multi_processor_count()?;
+        let max_shared = ctx.max_shared_memory_per_block_optin()?;
+        if sms <= 0 || max_shared <= 0 {
+            return Err(ExecutorError::Manifest(
+                "invalid SM/shared-memory device attributes".to_owned(),
+            ));
+        }
+        let mut functions = HashMap::new();
+        let mut images = HashMap::new();
+        let mut modules = HashMap::new();
+        for spec in specs.values() {
+            if !images.contains_key(&spec.cubin) {
+                let path: PathBuf = directory.join(&spec.cubin);
+                let image = std::fs::read(&path).map_err(|source| ExecutorError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                images.insert(spec.cubin.clone(), image);
+            }
+            let image = &images[&spec.cubin];
+            if sha256(image).as_bytes() != &spec.sha256 {
+                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+            }
+            if !modules.contains_key(&spec.cubin) {
+                modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
+            }
+            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+            if GEMM_NAMES.contains(&spec.name.as_str()) {
+                function.set_max_dynamic_shared_memory(max_shared as u32)?;
+            }
+            functions.insert(spec.name.clone(), function);
+        }
+
+        let mut gemms = Vec::new();
+        for name in GEMM_NAMES {
+            let spec = specs[name].clone();
+            validate_gemm_config(&spec, max_shared - 512)?;
+            gemms.push(spec);
+        }
+        let preprocess_specs = specs
+            .into_iter()
+            .filter(|(name, _)| PREPROCESS_NAMES.contains(&name.as_str()))
+            .collect();
+        let backend = Self {
+            context: ctx,
+            gemms,
+            preprocess_specs,
+            functions,
+            sms,
+            max_shared,
+            locks: ctx.allocate(sms as usize * 4)?,
+            c_tmp: ctx.allocate(c_tmp_elements(sms))?,
+        };
+        backend.launch_zero(stream, &backend.locks)?;
+        stream.synchronize()?;
+        Ok(backend)
+    }
+
+    /// Upstream's small-batch selection (`determine_exec_config` plus
+    /// the small-work override in `marlin_mm`): the first valid config
+    /// in priority order, downgraded to the narrow-N config when the
+    /// whole problem cannot fill the SMs. One block per SM.
+    pub fn select(
+        &self,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+    ) -> Result<MarlinDenseLaunch<'_, 'ctx>, ExecutorError> {
+        select_config(&self.gemms, self.sms, self.max_shared, prob_m, prob_n, prob_k).map(
+            |spec| MarlinDenseLaunch {
+                spec,
+                function: &self.functions[&spec.name],
+                grid: self.sms as u32,
+                shared_memory: self.max_shared as u32,
+            },
+        )
+    }
+
+    pub fn c_tmp_buffer(&self) -> &DeviceBuffer<'ctx, f32> {
+        &self.c_tmp
+    }
+
+    pub fn locks_buffer(&self) -> &DeviceBuffer<'ctx, i32> {
+        &self.locks
+    }
+
+    /// Repacks one `[size_n, size_k]` int8 weight and its FP32
+    /// per-row scales into Marlin's layout under [`REPACKED_SUFFIX`]
+    /// names. The originals are untouched. `size_k` must be a multiple
+    /// of 16 (Marlin's K tile); N is padded to 128 by the pack and
+    /// scale-permute kernels.
+    pub fn repack_tensor(
+        &self,
+        stream: &Stream<'ctx>,
+        tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+        weight_name: &str,
+        scale_name: &str,
+        size_n: usize,
+        size_k: usize,
+    ) -> Result<(), ExecutorError> {
+        if !size_k.is_multiple_of(16) || size_k == 0 || size_n == 0 {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense repack needs K a nonzero multiple of 16, got [{size_n}, {size_k}]"
+            )));
+        }
+        let weight = share_i8(tensors, weight_name)?;
+        let scales = share_f32(tensors, scale_name)?;
+        let padded = padded_n(size_n);
+        let packed_words = size_k / 4 * padded;
+        let packed = self.context.allocate::<u32>(packed_words)?;
+        let weight_out = self.context.allocate::<u8>(padded * size_k)?;
+        let scales_out = self.context.allocate::<u16>(padded)?;
+
+        self.launch_preprocess(
+            stream,
+            "marlin_dense_pack_u8",
+            LaunchConfig::one_dimensional(packed_words.div_ceil(256) as u32, 256),
+            &[
+                weight.as_arg(),
+                packed.as_arg(),
+                (size_n as i32).into(),
+                (size_k as i32).into(),
+                (padded as i32).into(),
+            ],
+        )?;
+        self.launch_preprocess(
+            stream,
+            "marlin_dense_repack_u8",
+            LaunchConfig::new([self.sms as u32, 1, 1], [256, 1, 1], REPACK_SHARED_BYTES),
+            &[
+                packed.as_arg(),
+                weight_out.as_arg(),
+                (size_k as i32).into(),
+                (padded as i32).into(),
+            ],
+        )?;
+        self.launch_preprocess(
+            stream,
+            "marlin_dense_permute_scales",
+            LaunchConfig::one_dimensional(padded.div_ceil(256) as u32, 256),
+            &[
+                scales.as_arg(),
+                scales_out.as_arg(),
+                (size_n as i32).into(),
+                (padded as i32).into(),
+            ],
+        )?;
+        stream.synchronize()?;
+        drop(packed);
+        tensors.insert(
+            format!("{weight_name}{REPACKED_SUFFIX}"),
+            TensorBuffer::U8(weight_out),
+        );
+        tensors.insert(
+            format!("{scale_name}{REPACKED_SUFFIX}"),
+            TensorBuffer::Bf16(scales_out),
+        );
+        Ok(())
+    }
+
+    fn launch_zero<T: crate::cuda::Element>(
+        &self,
+        stream: &Stream<'ctx>,
+        buffer: &DeviceBuffer<'ctx, T>,
+    ) -> Result<(), ExecutorError> {
+        self.launch_preprocess(
+            stream,
+            "marlin_zero_i32",
+            LaunchConfig::one_dimensional(buffer.len().div_ceil(256) as u32, 256),
+            &[buffer.as_arg(), (buffer.len() as i32).into()],
+        )
+    }
+
+    fn launch_preprocess(
+        &self,
+        stream: &Stream<'ctx>,
+        name: &str,
+        config: LaunchConfig,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let spec = &self.preprocess_specs[name];
+        if arguments.len() != spec.arguments.len() {
+            return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
+        }
+        stream.launch(&self.functions[name], config, arguments)?;
+        Ok(())
+    }
+}
+
+fn c_tmp_elements(sms: i32) -> usize {
+    sms as usize * 16 * 256
+}
+
+fn select_config<'a>(
+    gemms: &'a [KernelSpec],
+    sms: i32,
+    max_shared: i32,
+    prob_m: u32,
+    prob_n: u32,
+    prob_k: u32,
+) -> Result<&'a KernelSpec, ExecutorError> {
+    if !(1..=MAX_M).contains(&prob_m) {
+        return Err(ExecutorError::Manifest(format!(
+            "Marlin dense covers M=1..={MAX_M}, got M={prob_m}"
+        )));
+    }
+    let m8 = u32::from(prob_m <= 8);
+    let valid = |spec: &KernelSpec| {
+        spec.constexprs["M_BLOCK_8"] == m8
+            && prob_k.is_multiple_of(spec.constexprs["THREAD_K"])
+            && prob_n.is_multiple_of(spec.constexprs["THREAD_N"])
+            && spec.shared_memory_bytes as i32 <= max_shared - 512
+    };
+    let mut selected = gemms.iter().find(|spec| valid(spec));
+    if let Some(spec) = selected {
+        let work = prob_n / spec.constexprs["THREAD_N"] * prob_m.div_ceil(16) * 4;
+        if work <= sms as u32 {
+            if let Some(narrow) = gemms
+                .iter()
+                .find(|spec| valid(spec) && spec.constexprs["THREAD_N"] == 64)
+            {
+                selected = Some(narrow);
+            }
+        }
+    }
+    selected.ok_or_else(|| {
+        ExecutorError::Manifest(format!(
+            "no Marlin dense config supports M={prob_m} N={prob_n} K={prob_k}"
+        ))
+    })
+}
+
+fn share_i8<'ctx>(
+    tensors: &HashMap<String, TensorBuffer<'ctx>>,
+    name: &str,
+) -> Result<DeviceBuffer<'ctx, i8>, ExecutorError> {
+    match tensors.get(name) {
+        Some(TensorBuffer::I8(buffer)) => Ok(buffer.share()),
+        _ => Err(ExecutorError::MissingTensor(name.to_owned())),
+    }
+}
+
+fn share_f32<'ctx>(
+    tensors: &HashMap<String, TensorBuffer<'ctx>>,
+    name: &str,
+) -> Result<DeviceBuffer<'ctx, f32>, ExecutorError> {
+    match tensors.get(name) {
+        Some(TensorBuffer::F32(buffer)) => Ok(buffer.share()),
+        _ => Err(ExecutorError::MissingTensor(name.to_owned())),
+    }
+}
+
+fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), ExecutorError> {
+    let thread_k = spec.constexprs["THREAD_K"];
+    let thread_n = spec.constexprs["THREAD_N"];
+    let threads = spec.constexprs["THREADS"];
+    if spec.constexprs["PER_CHANNEL"] != 1
+        || spec.constexprs["STAGES"] != STAGES
+        || spec.constexprs["M_BLOCK_8"] > 1
+        || spec.num_warps * 32 != threads
+        || thread_k < 64
+        || !(64..=256).contains(&thread_n)
+        || threads < 128
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid Marlin dense config for {}",
+            spec.name
+        )));
+    }
+    let cache = kernel_cache_size(thread_k, thread_n);
+    if cache != spec.shared_memory_bytes || cache as i32 > max_shared {
+        return Err(ExecutorError::Manifest(format!(
+            "wrong Marlin dense shared-memory size for {}",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+/// Upstream `get_kernel_cache_size` for BF16 activations, 8-bit
+/// weights (pack factor 4), group_size -1, one 16-row M tile.
+fn kernel_cache_size(thread_k: u32, thread_n: u32) -> u32 {
+    let sh_b = STAGES * (thread_k * thread_n / 4) * 4;
+    let sh_a = STAGES * 16 * thread_k * 2;
+    let sh_red = 16 * (thread_n + 8) * 2;
+    let sh_bias = thread_n * 2;
+    let tmp = sh_b.max(sh_red).max(sh_b.min(sh_red) + sh_bias);
+    let sh_s = thread_n * 2 * STAGES;
+    tmp + sh_a + sh_s
+}
+
+fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
+    let expected: &[(&str, &str)] = if GEMM_NAMES.contains(&spec.name.as_str()) {
+        &[
+            ("A", "*bf16"),
+            ("B", "*u8"),
+            ("C", "*bf16"),
+            ("C_tmp", "*fp32"),
+            ("b_bias", "*bf16"),
+            ("a_scales", "*fp32"),
+            ("scales", "*bf16"),
+            ("global_scale", "*fp32"),
+            ("zp", "*u8"),
+            ("prob_m", "i32"),
+            ("prob_n", "i32"),
+            ("prob_k", "i32"),
+            ("lda", "i32"),
+            ("locks", "*i32"),
+            ("has_bias", "i32"),
+            ("use_atomic_add", "i32"),
+            ("use_fp32_reduce", "i32"),
+            ("max_shared_mem", "i32"),
+        ]
+    } else {
+        match spec.name.as_str() {
+            "marlin_dense_pack_u8" => &[
+                ("input", "*i8"),
+                ("output", "*u32"),
+                ("size_n", "i32"),
+                ("size_k", "i32"),
+                ("size_n_padded", "i32"),
+            ],
+            "marlin_dense_repack_u8" => &[
+                ("input", "*u32"),
+                ("output", "*u32"),
+                ("size_k", "i32"),
+                ("size_n", "i32"),
+            ],
+            "marlin_dense_permute_scales" => &[
+                ("input", "*fp32"),
+                ("output", "*bf16"),
+                ("size_n", "i32"),
+                ("size_n_padded", "i32"),
+            ],
+            "marlin_zero_i32" => &[("values", "*i32"), ("count", "i32")],
+            _ => {
+                return Err(ExecutorError::Manifest(format!(
+                    "unknown Marlin dense kernel {}",
+                    spec.name
+                )));
+            }
+        }
+    };
+    let actual: Vec<_> = spec
+        .arguments
+        .iter()
+        .map(|argument| (argument.name.as_str(), argument.argument_type.as_str()))
+        .collect();
+    if actual != expected {
+        return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_sizes_match_vllm_formula() {
+        assert_eq!(kernel_cache_size(128, 128), 82_944);
+        assert_eq!(kernel_cache_size(64, 128), 41_984);
+        assert_eq!(kernel_cache_size(128, 64), 49_664);
+    }
+
+    #[test]
+    fn workspace_and_repack_bytes_are_the_upstream_bounds() {
+        // sms=74 (the mock device): locks 74*4 i32 fully counted.
+        assert_eq!(MarlinDenseBackend::device_bytes(74), 74 * 16 + 74 * 16 * 256 * 4);
+        assert_eq!(c_tmp_elements(74), 303_104);
+        // qkvz: [16384, 2560] needs no padding.
+        assert_eq!(repacked_bytes(16_384, 2_560), 16_384 * 2_562);
+        assert_eq!(padded_n(16_384), 16_384);
+        assert_eq!(padded_n(65_536), 65_536);
+        assert_eq!(padded_n(100), 128);
+    }
+
+    fn spec(name: &str, m8: u32, thread_k: u32, thread_n: u32, threads: u32) -> KernelSpec {
+        KernelSpec {
+            name: name.to_owned(),
+            entry_symbol: name.to_owned(),
+            arguments: Vec::new(),
+            grid: super::super::grid::Grid::parse("(1, 1, 1)").unwrap(),
+            cubin: "marlin_dense.cubin".to_owned(),
+            sha256: [0; 32],
+            num_warps: threads / 32,
+            shared_memory_bytes: kernel_cache_size(thread_k, thread_n),
+            variants: Vec::new(),
+            constexprs: [
+                ("M_BLOCK_8".to_owned(), m8),
+                ("THREAD_K".to_owned(), thread_k),
+                ("THREAD_N".to_owned(), thread_n),
+                ("THREADS".to_owned(), threads),
+                ("STAGES".to_owned(), STAGES),
+                ("PER_CHANNEL".to_owned(), 1),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn gemms() -> Vec<KernelSpec> {
+        GEMM_NAMES
+            .iter()
+            .map(|name| {
+                let (thread_k, thread_n, threads) = if name.contains("k128_n128") {
+                    (128, 128, 256)
+                } else if name.contains("k64_n128") {
+                    (64, 128, 128)
+                } else {
+                    (128, 64, 128)
+                };
+                spec(name, u32::from(name.contains("_m8_")), thread_k, thread_n, threads)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selection_covers_m1_to_m16_and_rejects_beyond() {
+        let gemms = gemms();
+        for m in 1..=8 {
+            let spec = select_config(&gemms, 74, 100_000, m, 16_384, 2_560).unwrap();
+            assert_eq!(spec.name, "marlin_dense_u8_m8_k128_n128_t256", "M={m}");
+        }
+        for m in 9..=16 {
+            let spec = select_config(&gemms, 74, 100_000, m, 16_384, 2_560).unwrap();
+            assert_eq!(spec.name, "marlin_dense_u8_m16_k128_n128_t256", "M={m}");
+        }
+        assert!(select_config(&gemms, 74, 100_000, 17, 16_384, 2_560).is_err());
+        assert!(select_config(&gemms, 74, 100_000, 0, 16_384, 2_560).is_err());
+        // N not divisible by any thread_n, and K not divisible by 64.
+        assert!(select_config(&gemms, 74, 100_000, 5, 100, 2_560).is_err());
+        assert!(select_config(&gemms, 74, 100_000, 5, 16_384, 2_500).is_err());
+    }
+
+    #[test]
+    fn selection_downgrades_for_small_work_and_tight_shared_memory() {
+        let gemms = gemms();
+        // N=128 at M=1: 128/128 * 1 * 4 = 4 <= 74 SMs, upstream picks
+        // the narrow-N config to spread work.
+        let spec = select_config(&gemms, 74, 100_000, 1, 128, 2_560).unwrap();
+        assert_eq!(spec.name, "marlin_dense_u8_m8_k128_n64_t128");
+        // 50 KiB of shared memory excludes the 82_944-byte config.
+        let spec = select_config(&gemms, 74, 50_000 + 512, 5, 16_384, 2_560).unwrap();
+        assert_eq!(spec.name, "marlin_dense_u8_m8_k64_n128_t128");
+    }
+}

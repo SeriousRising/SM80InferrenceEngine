@@ -1,0 +1,187 @@
+"""Build the raw-CUDA SM80 dense Marlin W8A16 kernels without a GPU."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIR = ROOT / "kernels" / "marlin_dense"
+
+GEMM_ARGUMENTS = [
+    ("A", "*bf16"),
+    ("B", "*u8"),
+    ("C", "*bf16"),
+    ("C_tmp", "*fp32"),
+    ("b_bias", "*bf16"),
+    ("a_scales", "*fp32"),
+    ("scales", "*bf16"),
+    ("global_scale", "*fp32"),
+    ("zp", "*u8"),
+    ("prob_m", "i32"),
+    ("prob_n", "i32"),
+    ("prob_k", "i32"),
+    ("lda", "i32"),
+    ("locks", "*i32"),
+    ("has_bias", "i32"),
+    ("use_atomic_add", "i32"),
+    ("use_fp32_reduce", "i32"),
+    ("max_shared_mem", "i32"),
+]
+
+STAGES = 4
+PACK_FACTOR = 4  # 32 / 8 bits
+
+
+def kernel_cache_size(thread_k: int, thread_n: int) -> int:
+    """Upstream `get_kernel_cache_size` for BF16 acts, 8-bit weights,
+    group_size -1 (one scale group), no zero-points, one 16-row M tile."""
+    sh_a = STAGES * 16 * thread_k * 2
+    sh_b = STAGES * (thread_k * thread_n // PACK_FACTOR) * 4
+    sh_red = 16 * (thread_n + 8) * 2
+    sh_bias = thread_n * 2
+    tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
+    sh_s = thread_n * 2 * STAGES
+    return tmp + sh_a + sh_s
+
+
+# (name suffix, thread_k, thread_n, threads): upstream
+# small_batch_thread_configs, emitted for both M tiles.
+THREAD_CONFIGS = [
+    ("k128_n128_t256", 128, 128, 256),
+    ("k64_n128_t128", 64, 128, 128),
+    ("k128_n64_t128", 128, 64, 128),
+]
+
+GEMM_CONFIGS = [
+    (f"marlin_dense_u8_{tile}_{suffix}", thread_k, thread_n, threads, tile == "m8")
+    for tile in ("m8", "m16")
+    for suffix, thread_k, thread_n, threads in THREAD_CONFIGS
+]
+
+PREPROCESS_CONFIGS = [
+    (
+        "marlin_dense_pack_u8",
+        [("input", "*i8"), ("output", "*u32"), ("size_n", "i32"),
+         ("size_k", "i32"), ("size_n_padded", "i32")],
+        8,
+        0,
+    ),
+    (
+        "marlin_dense_repack_u8",
+        [("input", "*u32"), ("output", "*u32"), ("size_k", "i32"),
+         ("size_n", "i32")],
+        8,
+        8192,
+    ),
+    (
+        "marlin_dense_permute_scales",
+        [("input", "*fp32"), ("output", "*bf16"), ("size_n", "i32"),
+         ("size_n_padded", "i32")],
+        8,
+        0,
+    ),
+    ("marlin_zero_i32", [("values", "*i32"), ("count", "i32")], 4, 0),
+]
+
+
+def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"name": name, "type": kind} for name, kind in values]
+
+
+def kernel_entry(
+    name: str,
+    cubin: str,
+    args: list[tuple[str, str]],
+    warps: int,
+    shared: int,
+    constexprs: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "entry_symbol": name,
+        "arguments": arguments(args),
+        "hidden_arguments": [],
+        "constexprs": constexprs or {},
+        "num_warps": warps,
+        "num_stages": STAGES,
+        "shared_memory_bytes": shared,
+        "grid": "(1, 1, 1)",
+        "cubin": cubin,
+        "sha256": hashlib.sha256(cubin.encode()).hexdigest(),
+    }
+
+
+def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
+    subprocess.run(
+        [
+            nvcc,
+            "-std=c++17", "--expt-relaxed-constexpr",
+            "-O3",
+            "-arch=sm_80",
+            "-cubin",
+            f"-I{SOURCE_DIR}",
+            "-o",
+            str(output),
+            str(source),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required for --set marlin_dense (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    digests = {}
+    for stem in ("marlin_dense", "repack"):
+        cubin = out / f"{stem}.cubin"
+        compile_cubin(nvcc, SOURCE_DIR / f"{stem}.cu", cubin)
+        digests[f"{stem}.cubin"] = hashlib.sha256(cubin.read_bytes()).hexdigest()
+
+    kernels = []
+    for name, thread_k, thread_n, threads, m8 in GEMM_CONFIGS:
+        entry = kernel_entry(
+            name,
+            "marlin_dense.cubin",
+            GEMM_ARGUMENTS,
+            threads // 32,
+            kernel_cache_size(thread_k, thread_n),
+            {
+                "M_BLOCK_8": 1 if m8 else 0,
+                "THREAD_K": thread_k,
+                "THREAD_N": thread_n,
+                "THREADS": threads,
+                "STAGES": STAGES,
+                # group_blocks is -1 upstream; manifest constexprs are
+                # unsigned, so per-channel scales are a boolean flag.
+                "PER_CHANNEL": 1,
+            },
+        )
+        entry["sha256"] = digests["marlin_dense.cubin"]
+        kernels.append(entry)
+    for name, args, warps, shared in PREPROCESS_CONFIGS:
+        entry = kernel_entry(name, "repack.cubin", args, warps, shared)
+        entry["sha256"] = digests["repack.cubin"]
+        kernels.append(entry)
+
+    manifest = {
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472",
+        "kernels": kernels,
+    }
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return manifest

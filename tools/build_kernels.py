@@ -420,7 +420,7 @@ def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
     )
 
 
-KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs, "marlin_moe": None}
+KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs, "marlin_moe": None, "marlin_dense": None}
 
 
 def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict[str, Any]:
@@ -477,6 +477,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         from tools.marlin_moe import build_marlin
 
         return build_marlin(out)
+    if kernel_set == "marlin_dense":
+        from tools.marlin_dense import build_marlin_dense
+
+        return build_marlin_dense(out)
     triton, _, _ = triton_compiler()
     out.mkdir(parents=True, exist_ok=True)
     kernels = []
