@@ -5,8 +5,13 @@ Verifies the load-time conversion byte-exactly against upstream's
 Python prep when vLLM is importable (gptq_marlin_repack +
 marlin_permute_scales), then compares the Marlin GEMM against the
 existing Triton W8A16 kernel and a float reference at M=1..5 and 16
-for the qkvz shape [16384 x 2560] and a padded draft-head shape
-(N=1000 real rows, padded to 1024 by the pack kernels).
+for the qkvz shape [16384 x 2560], a padded draft-head shape
+(N=1000 real rows, padded to 1024 by the pack kernels), and every
+Unit AAA `--int8-projections` shape (docs/int8-projections.md):
+GDN out/ba, shared-expert gate_up/down, QSA qkv_index/o and the hc
+low-rank down/up pair — including the three padded-N cases
+(96 -> 128, 336/320 -> 384), whose padded columns must be exact
+zeros just like the draft-head case.
 """
 
 from __future__ import annotations
@@ -25,6 +30,31 @@ sys.path.insert(0, str(ROOT))
 
 QKVZ_N, K = 16384, 2560
 PAD_N = 1000
+
+# (label, N, K): Unit ZZ's two shapes plus every Unit AAA
+# --int8-projections shape (`int8_projection_shape` in
+# runtime/src/executor/mod.rs).
+SHAPES = [
+    ("qkvz", QKVZ_N, K),
+    ("draft-head-pad", PAD_N, K),
+    ("gdn_out", 2560, 6144),
+    ("gdn_ba_pad", 96, 2560),
+    ("shared_gate_up", 1280, 2560),
+    ("shared_down", 2560, 640),
+    ("qsa_qkv_index", 13952, 2560),
+    ("qsa_o", 2560, 6144),
+    ("hc_down_pad", 336, 10240),
+    ("hc_down_final_pad", 320, 10240),
+    ("hc_up", 10240, 320),
+]
+# Byte-exact upstream preprocessing runs on a subset: the two
+# original shapes plus one large-K padded case and one small-K case.
+PREPROCESS_SHAPES = [
+    ("qkvz", QKVZ_N, K),
+    ("draft-head-pad", PAD_N, K),
+    ("hc_down_pad", 336, 10240),
+    ("shared_down", 2560, 640),
+]
 
 
 class Driver:
@@ -143,15 +173,15 @@ def reference_permute_scales(scales_f32, padded):
 
 def check_preprocessing(driver, functions, sms, stream, device):
     torch.manual_seed(20261103)
-    for size_n in (QKVZ_N, PAD_N):
-        weight = torch.randint(-127, 128, (size_n, K), dtype=torch.int8, device=device)
+    for label, size_n, size_k in PREPROCESS_SHAPES:
+        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
         scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
         packed, repacked, permuted, padded = repack(driver, functions, weight, scales, sms, stream)
         torch.cuda.synchronize()
         assert torch.equal(packed, reference_pack(weight, padded).flatten()), \
-            f"N={size_n}: pack differs from the upstream GPTQ packing"
+            f"{label} N={size_n} K={size_k}: pack differs from the upstream GPTQ packing"
         assert torch.equal(permuted, reference_permute_scales(scales, padded)), \
-            f"N={size_n}: permuted scales differ from marlin_permute_scales"
+            f"{label} N={size_n} K={size_k}: permuted scales differ from marlin_permute_scales"
         # Only the import and the custom-op lookup may be unavailable; a mismatch must fail.
         try:
             from vllm.model_executor.layers.quantization.utils.marlin_utils import (
@@ -160,23 +190,23 @@ def check_preprocessing(driver, functions, sms, stream, device):
 
             upstream_repack = torch.ops._C.gptq_marlin_repack
         except (ImportError, AttributeError, RuntimeError) as error:
-            print(f"SKIP upstream byte-exact check N={size_n} ({error}); "
+            print(f"SKIP upstream byte-exact check {label} N={size_n} K={size_k} ({error}); "
                   "local transcriptions of the packing and permutation passed", flush=True)
             continue
         upstream_repacked = upstream_repack(
-            reference_pack(weight, padded).view(torch.int32), K, padded, 8, False
+            reference_pack(weight, padded).view(torch.int32), size_k, padded, 8, False
         )
         upstream_scales = marlin_permute_scales(
             scales.to(torch.bfloat16).view(1, size_n) if padded == size_n
             else torch.cat([scales, torch.zeros(padded - size_n, device=device)]).to(torch.bfloat16).view(1, padded),
-            K, padded, -1,
+            size_k, padded, -1,
         )
         torch.cuda.synchronize()
         assert torch.equal(repacked.view(torch.int32).flatten(), upstream_repacked.flatten()), \
-            f"N={size_n}: repack differs from torch.ops._C.gptq_marlin_repack"
+            f"{label} N={size_n} K={size_k}: repack differs from torch.ops._C.gptq_marlin_repack"
         assert torch.equal(permuted, upstream_scales.flatten()), \
-            f"N={size_n}: scales differ from vllm marlin_permute_scales"
-        print(f"PASS preprocessing N={size_n}: byte-exact vs upstream repack + scale permute",
+            f"{label} N={size_n} K={size_k}: scales differ from vllm marlin_permute_scales"
+        print(f"PASS preprocessing {label} N={size_n} K={size_k}: byte-exact vs upstream repack + scale permute",
               flush=True)
 
 
@@ -214,45 +244,45 @@ def check_gemm(driver, functions, sms, max_shared, stream, device):
     torch.manual_seed(20261104)
     locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
     c_tmp = torch.empty(sms * 16 * 256, dtype=torch.float32, device=device)
-    for size_n in (QKVZ_N, PAD_N):
-        weight = torch.randint(-127, 128, (size_n, K), dtype=torch.int8, device=device)
+    for shape_label, size_n, size_k in SHAPES:
+        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
         scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
         _, marlin_weight, marlin_scales, padded = repack(
             driver, functions, weight, scales, sms, stream
         )
         dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         for tokens in (*range(1, 6), 16):
-            x = (torch.rand(tokens, K, dtype=torch.float32, device=device) - 0.5).to(torch.bfloat16)
+            x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(torch.bfloat16)
             triton_out = torch.empty(tokens, size_n, dtype=torch.bfloat16, device=device)
             dense.w8a16_gemm_kernel[((tokens + 15) // 16, (size_n + 63) // 64)](
-                x, weight, scales, triton_out, tokens, size_n, K,
+                x, weight, scales, triton_out, tokens, size_n, size_k,
                 BLOCK_M=16, BLOCK_N=64, BLOCK_K=128, num_warps=4, num_stages=3,
             )
             marlin_out = torch.full((tokens, padded), float("nan"),
                                     dtype=torch.bfloat16, device=device)
-            name = choose(functions, tokens, padded, K, sms, max_shared)
+            name = choose(functions, tokens, padded, size_k, sms, max_shared)
             driver.check(driver.lib.cuFuncSetAttribute(functions[name][1], 8, max_shared))
             launch(driver, functions, name, (sms, 1, 1),
                    functions[name][0]["num_warps"] * 32, max_shared,
                    [x, marlin_weight, marlin_out, c_tmp, marlin_weight, c_tmp,
                     marlin_scales, c_tmp, marlin_weight,
-                    tokens, padded, K, K, locks, 0, 0, 1, max_shared], stream)
+                    tokens, padded, size_k, size_k, locks, 0, 0, 1, max_shared], stream)
             torch.cuda.synchronize()
             actual = marlin_out[:, :size_n].float()
             # Padded columns carry zero scales, hence exact zeros.
             if padded > size_n:
                 assert bool((marlin_out[:, size_n:] == 0).all()), \
-                    f"N={size_n} M={tokens}: padded columns are not zero"
+                    f"{shape_label} N={size_n} K={size_k} M={tokens}: padded columns are not zero"
             reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
             for label, expected in (("triton", triton_out.float()), ("reference", reference)):
                 difference = (actual - expected).abs()
                 tolerance = 0.02 + 0.02 * expected.abs()
                 assert bool((difference <= tolerance).all()), (
-                    f"N={size_n} M={tokens} vs {label}: max={difference.max().item():.6g}, "
+                    f"{shape_label} N={size_n} K={size_k} M={tokens} vs {label}: max={difference.max().item():.6g}, "
                     f"failing={int((difference > tolerance).sum())}/{difference.numel()}, "
                     f"max|ref|={expected.abs().max().item():.6g}"
                 )
-            print(f"PASS gemm N={size_n} (padded {padded}) M={tokens} via {name}: "
+            print(f"PASS gemm {shape_label} N={size_n} K={size_k} (padded {padded}) M={tokens} via {name}: "
                   f"max_abs_vs_triton={(actual - triton_out.float()).abs().max().item():.6g}",
                   flush=True)
 
@@ -272,7 +302,8 @@ def main():
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_gemm(driver, functions, sms, max_shared, stream, args.device)
-    print("PASS dense Marlin W8A16 M=1..5,16 against Triton W8A16 and the float reference",
+    print("PASS dense Marlin W8A16 M=1..5,16 against Triton W8A16 and the float reference "
+          f"for all {len(SHAPES)} shapes (qkvz, draft head, Unit AAA int8 projections)",
           flush=True)
 
 
