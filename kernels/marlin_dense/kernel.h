@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+// Raw-pointer ABI for the vLLM dense Marlin (gptq_marlin) compute body;
+// no Torch types. Boolean kernel parameters cross the driver ABI as
+// int32 and are converted in the entry wrappers.
+#pragma once
+
+#include <cstdint>
+
+#define MARLIN_DENSE_KERNEL_PARAMS                                             \
+  const int4 *__restrict__ A, const int4 *__restrict__ B,                      \
+      int4 *__restrict__ C, int4 *__restrict__ C_tmp,                          \
+      const int4 *__restrict__ b_bias_ptr,                                     \
+      const float *__restrict__ a_scales_ptr,                                  \
+      const int4 *__restrict__ scales_ptr,                                     \
+      const float *__restrict__ global_scale_ptr,                              \
+      const int4 *__restrict__ zp_ptr, int32_t prob_m, int32_t prob_n,         \
+      int32_t prob_k, int32_t lda, int32_t *locks, int32_t has_bias,           \
+      int32_t use_atomic_add, int32_t use_fp32_reduce, int32_t max_shared_mem
+
+// One SM80 BF16/U8B128 instantiation: per-output-channel scales
+// (group_blocks = -1, i.e. group_size -1 upstream), 4 pipeline stages,
+// one 16-row threadblock M tile. `m8` selects upstream's m_block_size_8
+// variant, used when prob_m <= 8; the plain variant covers 9..16.
+#define MARLIN_DENSE_U8_ENTRY(symbol, threads, n_blocks, k_blocks, m8)         \
+  extern "C" __global__ void symbol(MARLIN_DENSE_KERNEL_PARAMS) {              \
+    marlin::MarlinDevice<vllm::kBFloat16.id(), vllm::kU8B128.id(),             \
+                         vllm::kBFloat16.id(), vllm::kBFloat16.id(), threads,  \
+                         1, n_blocks, k_blocks, m8, 4, -1, false>(             \
+        A, B, C, C_tmp, b_bias_ptr, a_scales_ptr, scales_ptr,                  \
+        global_scale_ptr, zp_ptr, prob_m, prob_n, prob_k, lda, locks,          \
+        has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
+        max_shared_mem);                                                       \
+  }
