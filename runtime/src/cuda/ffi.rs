@@ -1717,6 +1717,7 @@ pub(crate) mod mock {
                         (5, &[3, 4])
                     }
                     "marlin_moe_align8" => (7, &[4, 5, 6]),
+                    "bf16_gemm_kernel" => (6, &[3, 4, 5]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),
@@ -1732,7 +1733,7 @@ pub(crate) mod mock {
                 };
                 let mut arguments = Vec::with_capacity(count);
                 for (index, _) in (0..count).enumerate() {
-                    // SAFETY: the mock's Marlin ABI table matches the test launch signatures.
+                    // SAFETY: the mock's kernel ABI table matches the test launch signatures.
                     let pointer = unsafe { *argument_values.add(index) };
                     // SAFETY: each entry points at its live Rust launch value for this call.
                     arguments.push(if scalars.contains(&index) {

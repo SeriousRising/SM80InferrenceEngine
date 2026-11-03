@@ -240,7 +240,7 @@ pub fn draft_next_round_with_hook(
 /// One drafter step's outputs and timings.
 #[derive(Clone, Debug)]
 pub struct DraftStep {
-    /// Draft token per row (device argmax of the shared lm_head).
+    /// Draft token per row (device argmax of the selected draft lm_head).
     pub argmax: Vec<i32>,
     /// Pre-mixer multi rows `[tokens, 10240]` for the next draft step.
     pub multi_bf16: Vec<u16>,
