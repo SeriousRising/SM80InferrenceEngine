@@ -19,6 +19,17 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Native vs vLLM, matched single-stream benchmark (2026-11-03)
+
+Same five `tools/bench_suite.py` SHORT_PROMPTS, greedy, chat template with thinking off, 256-token cap, MTP4, one request at a time, both on VM131's two CMP 170HX.
+- **Native** (main 97fee80: `--cuda-graph --moe-backend marlin --w8a16-tuning --draft-head w8a16`, peer PP): decode **115.6 tok/s** mean (108.0 / 139.4 / 133.4 / 94.6 / 102.5 per prompt), 3.55 tokens/round mean, prefill 395-510 ms. Round ~27-30 ms.
+- **vLLM retained baseline** (`decode_c1_256`, `--sampling greedy-nothink`, 2 requests per prompt): decode-only **174.4 tok/s** mean (first-text to end; per prompt ~160 / 223 / 212 / 135 / 141), end-to-end 146.8 tok/s aggregate, spec acceptance 3.4 per draft step, prefill median 164 ms.
+- Ratio native/vLLM ≈ 0.66 on every prompt, i.e. a vLLM verify round is ~20 ms vs native ~28 ms. The gap is GPU kernel time (native round = rank 0 ~11 + rank 1 ~10 + drafter ~5 ms, host overhead ~1.5 ms). Earlier 137-151 tok/s vLLM figures used temperature-1 sampling with thinking on and are not comparable.
+
+## Draft-only W8A16 lm_head (Unit SS, merged 2026-11-03)
+
+`sm80-generate --draft-head w8a16` gives the MTP drafter an int8 per-row copy of the lm_head (quantized at load, +0.59 GiB on GPU 1) run through UU's GEMV build; target verification keeps the BF16 head, so emitted tokens are the target's greedy choices. Paired A/B on the long prompt (bf16, w8a16, w8a16, bf16; all with `--w8a16-tuning`): MTP4 round 28.5 -> **27.6 ms**, drafter GPU 4.77 -> 4.17 ms. The w8a16 run's text first differs at token 87, the same 0-1-step near-tie pair (5819/2279) earlier runs passed under the near-tie rule; on that text acceptance was 3.00 tokens/round and throughput 101 tok/s (vs 91.6 for the bf16-draft text at 2.77 tokens/round — acceptance depends on the text, round time is the like-for-like number). With the default kernel the w8a16 head was slower (drafter 7.9 ms), so it depends on UU.
+
 ## GDN projection GEMV (Unit UU, merged 2026-11-03)
 
 New W8A16 GEMV kernels (all M<=5 rows per program, 512-program grid, 128-bit weight loads) are selectable through the W8A16 tuning table; a tuner run on SM80 picks them for M<=4 and keeps the tiled `n32_k512_w4` build at M>=5. GDN projections per 24-layer rank: 1 token 2.92 -> 1.58 ms, 5 tokens 3.16 -> 2.83 ms. Long prompt with `--w8a16-tuning .local/timing/w8a16-tuning-uu.json`: greedy **15.3 ms/token** (from 18.9), MTP4 round 28.5 ms (from 29.3; tok/s on this run 91.5 because acceptance fell to 2.77 on different text — round time is the like-for-like number). BF16 GEMVs for the other GDN projections (`--gemm-triton-ops gdn`) are slower than cuBLASLt (3.69 ms at t5) and stay opt-in. Layers0-3 capture gate with BF16 qkvz and the BF16 GEMVs: 8/8 PASS.

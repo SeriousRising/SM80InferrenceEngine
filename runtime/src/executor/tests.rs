@@ -2151,10 +2151,11 @@ fn shared_step_launches(
 }
 
 #[test]
-fn quantize_bf16_rows_matches_the_export_formula() {
+fn quantize_w8a16_rows_matches_the_export_formula() {
     // BF16 bits for [0.5, -1.0, 0.25, 0.0] and an all-zero row.
     let bits = [0x3F00, 0xBF80, 0x3E80, 0, 0, 0, 0, 0];
-    let (quantized, scales) = quantize_bf16_rows(&bits, 2, 4);
+    let (mut quantized, mut scales) = ([0_i8; 8], [0.0_f32; 2]);
+    quantize_w8a16_rows(&bits, 4, &mut quantized, &mut scales).unwrap();
     assert_eq!(scales[0], 1.0 / 127.0);
     assert_eq!(&quantized[..4], &[64, -127, 32, 0]);
     assert_eq!(scales[1], 1e-8 / 127.0);
@@ -4728,6 +4729,33 @@ fn step_driver_calls_do_not_grow_with_batch_or_tokens() {
     assert_eq!(counts, [179, 179, 179]);
 }
 
+#[test]
+fn w8a16_quantization_matches_the_numpy_rint_reference() {
+    let rows = [
+        [127.0, 0.5, 1.5, -0.5, -1.5, 63.5, -127.0],
+        [0.0; 7],
+        [-127.0, 127.0, 32.0, -32.0, 1.0, -1.0, 0.0],
+    ];
+    let source: Vec<u16> = rows
+        .iter()
+        .flatten()
+        .map(|value| e1::f32_to_bf16(*value))
+        .collect();
+    let mut quantized = vec![1; source.len()];
+    let mut scales = vec![0.0; rows.len()];
+    quantize_w8a16_rows(&source, 7, &mut quantized, &mut scales).unwrap();
+    assert_eq!(scales, [1.0, 1e-8 / 127.0, 1.0]);
+    assert_eq!(
+        quantized,
+        [
+            127, 0, 2, 0, -2, 64, -127, // np.rint ties to even.
+            0, 0, 0, 0, 0, 0, 0, // A zero row uses the 1e-8 scale floor.
+            -127, 127, 32, -32, 1, -1, 0,
+        ]
+    );
+    assert!(quantize_w8a16_rows(&source, 0, &mut quantized, &mut scales).is_err());
+}
+
 fn head_package() -> Vec<u8> {
     let mut tensors: Vec<_> = TENSOR_SPECS
         .iter()
@@ -4758,6 +4786,7 @@ fn final_head_launch_tail_and_outputs() {
     let directory = kernels();
     let options = ExecutorOptions {
         final_head: true,
+        draft_head: DraftHead::W8a16,
         ..ExecutorOptions::default()
     };
     let (mut executor, _) = Layer0Executor::load_timed_impl(
@@ -4788,6 +4817,15 @@ fn final_head_launch_tail_and_outputs() {
             "bf16_gemm_kernel",
             "lm_argmax_kernel",
         ]
+    );
+    let TensorBuffer::Bf16(expected_head) = executor.tensor("lm_head.weight").unwrap() else {
+        panic!("verify head must stay BF16")
+    };
+    let head_gemm = &launches[launches.len() - 2];
+    assert_eq!(head_gemm.arguments[1], expected_head.address());
+    assert_eq!(
+        &head_gemm.arguments[3..],
+        &[2, VOCAB_SIZE as u64, HIDDEN_SIZE as u64]
     );
     assert_eq!(output.head.len(), 1);
     assert_eq!(output.head[0].sample_bf16.len(), 2 * HIDDEN_SIZE);
@@ -5142,6 +5180,25 @@ fn donor_lm_head<'ctx>(ctx: &'ctx Context, directory: &Directory) -> SharedLmHea
     donor.shared_lm_head().expect("donor head")
 }
 
+fn donor_quantized_lm_head<'ctx>(
+    ctx: &'ctx Context,
+    directory: &Directory,
+) -> QuantizedLmHead<'ctx> {
+    let options = ExecutorOptions {
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    let (donor, _) = Layer0Executor::load_timed_impl(
+        ctx,
+        ExecutionPackage::parse(&head_package()).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    donor.quantized_lm_head().expect("quantized donor head")
+}
+
 #[test]
 fn mtp_head_requires_the_layer_48_package() {
     let ctx = context();
@@ -5203,6 +5260,65 @@ fn mtp_head_requires_the_layer_48_package() {
         executor.install_shared_lm_head(donor_lm_head(&ctx, &directory)),
         Err(ExecutorError::InvalidPackage(_))
     ));
+}
+
+#[test]
+fn mtp_w8a16_head_is_budgeted_and_uses_quantized_buffers() {
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let base = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let bf16 = load_range(&ctx, &package, &directory, &base).unwrap();
+    let options = ExecutorOptions {
+        draft_head: DraftHead::W8a16,
+        ..base
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert_eq!(
+        executor.footprint().weights - bf16.footprint().weights,
+        W8A16_LM_HEAD_BYTES
+    );
+
+    let head = donor_quantized_lm_head(&ctx, &directory);
+    let quantized_address = head.quantized.address();
+    let scales_address = head.scales.address();
+    executor.install_quantized_lm_head(head).unwrap();
+    assert!(executor.tensor("lm_head.weight").is_err());
+
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(request, 1)]).unwrap();
+    let launches = mock::launches();
+    let tail: Vec<&str> = launches[launches.len() - 8..]
+        .iter()
+        .map(|launch| launch.name.as_str())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "hc_combine_kernel",
+            "hc_gemma_rms_norm_kernel",
+            "bf16_gemm_kernel",
+            "hc_lowrank_silu_kernel",
+            "bf16_gemm_kernel",
+            "hc_gated_mix_kernel",
+            "w8a16_gemv_kernel",
+            "lm_argmax_kernel",
+        ]
+    );
+    let head_gemm = &launches[launches.len() - 2];
+    assert_eq!(head_gemm.arguments[1], quantized_address);
+    assert_eq!(head_gemm.arguments[2], scales_address);
+    assert_eq!(
+        &head_gemm.arguments[4..],
+        &[1, VOCAB_SIZE as u64, HIDDEN_SIZE as u64]
+    );
 }
 
 /// The device-glue staging layout, byte-exact: normed hidden rows land in

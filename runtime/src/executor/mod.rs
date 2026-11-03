@@ -254,6 +254,22 @@ impl MoeBackend {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftHead {
+    #[default]
+    Bf16,
+    W8a16,
+}
+
+impl DraftHead {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::W8a16 => "w8a16",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ExecutorOptions {
     pub gemm: GemmBackend,
@@ -309,6 +325,8 @@ pub struct ExecutorOptions {
     /// (package layer [`MTP_LAYER`], docs/mtp.md). Mutually exclusive with
     /// `final_head` and `pipeline_payload`.
     pub mtp_head: bool,
+    /// Weight format for the MTP draft head only. The target verify head always stays BF16.
+    pub draft_head: DraftHead,
     /// Also download the head's per-token pre-mixer multi-stream rows
     /// (`multi_hidden`, docs/mtp.md) and every token's argmax in generation
     /// outputs. Implied by `mtp_head`; on rank 1 it feeds the drafter.
@@ -396,6 +414,50 @@ pub fn top2_margin(logits_bf16: &[u16]) -> TokenMargin {
 pub struct SharedLmHead<'ctx> {
     buffer: DeviceBuffer<'ctx, u16>,
 }
+
+/// Draft-only W8A16 lm_head: row-major int8 weights and one FP32 scale per output row.
+pub struct QuantizedLmHead<'ctx> {
+    quantized: DeviceBuffer<'ctx, i8>,
+    scales: DeviceBuffer<'ctx, f32>,
+}
+
+impl<'ctx> QuantizedLmHead<'ctx> {
+    fn from_bf16(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        source: &DeviceBuffer<'ctx, u16>,
+        columns: usize,
+    ) -> Result<Self, ExecutorError> {
+        if columns == 0 || !source.len().is_multiple_of(columns) {
+            return Err(ExecutorError::InvalidPackage(
+                "BF16 lm_head does not fill whole rows".to_owned(),
+            ));
+        }
+        let rows = source.len() / columns;
+        let host = stream.allocate_pinned::<u16>(source.len())?;
+        stream.copy_to_host_range(source, 0, &host)?;
+        let mut quantized = stream.allocate_pinned::<i8>(source.len())?;
+        let mut scales = stream.allocate_pinned::<f32>(rows)?;
+        quantize_w8a16_rows(
+            host.as_slice()?,
+            columns,
+            quantized.as_mut_slice()?,
+            scales.as_mut_slice()?,
+        )?;
+        let device_quantized = ctx.allocate::<i8>(source.len())?;
+        let device_scales = ctx.allocate::<f32>(rows)?;
+        stream.copy_from_host_async(&quantized, &device_quantized)?;
+        stream.copy_from_host_async(&scales, &device_scales)?;
+        stream.record_event()?.synchronize()?;
+        Ok(Self {
+            quantized: device_quantized,
+            scales: device_scales,
+        })
+    }
+}
+
+pub const W8A16_LM_HEAD_BYTES: usize =
+    VOCAB_SIZE * HIDDEN_SIZE + VOCAB_SIZE * std::mem::size_of::<f32>();
 
 /// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
 pub const DEVICE_RESERVE_BYTES: usize = 1 << 30;
@@ -1440,6 +1502,7 @@ pub struct Layer0Executor<'ctx> {
     kernel_timing: bool,
     final_head: bool,
     mtp_head: bool,
+    draft_head: DraftHead,
     head_multi: bool,
     pipeline_payload: bool,
     dump_worst: Option<PathBuf>,
@@ -1739,6 +1802,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 + marlin_repack
                 + if options.shared_int8 {
                     layers.len() * SHARED_INT8_LAYER_BYTES
+                } else {
+                    0
+                }
+                + if options.mtp_head && options.draft_head == DraftHead::W8a16 {
+                    W8A16_LM_HEAD_BYTES
                 } else {
                     0
                 },
@@ -2154,6 +2222,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 kernel_timing: options.kernel_timing,
                 final_head: options.final_head,
                 mtp_head: options.mtp_head,
+                draft_head: options.draft_head,
                 head_multi: options.head_multi,
                 pipeline_payload: options.pipeline_payload,
                 dump_worst: options.dump_worst.clone(),
@@ -2204,6 +2273,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
+    /// Quantizes this executor's uploaded BF16 head for a drafter on the same context.
+    pub fn quantized_lm_head(&self) -> Result<QuantizedLmHead<'ctx>, ExecutorError> {
+        let Some(TensorBuffer::Bf16(buffer)) = self.tensors.get("lm_head.weight") else {
+            return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
+        };
+        if self.initialize_states && buffer.len() != VOCAB_SIZE * HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidPackage(
+                "lm_head has the wrong element count".to_owned(),
+            ));
+        }
+        let columns = if self.initialize_states {
+            HIDDEN_SIZE
+        } else {
+            buffer.len()
+        };
+        QuantizedLmHead::from_bf16(self.context, &self.stream, buffer, columns)
+    }
+
     /// Installs a shared `lm_head.weight` from another executor on this
     /// context. Only for a head executor whose package carried none
     /// (`external_lm_head`); steps before installation fail with
@@ -2215,6 +2302,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !self.head_active() {
             return Err(ExecutorError::InvalidPackage(
                 "only a head executor takes a shared lm_head".to_owned(),
+            ));
+        }
+        if self.mtp_head && self.draft_head != DraftHead::Bf16 {
+            return Err(ExecutorError::InvalidPackage(
+                "this drafter requires a quantized lm_head".to_owned(),
             ));
         }
         // Strict loads (production) enforce the real head size; non-strict
@@ -2232,6 +2324,40 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.tensors.insert(
             "lm_head.weight".to_owned(),
             TensorBuffer::Bf16(shared.buffer),
+        );
+        Ok(())
+    }
+
+    pub fn install_quantized_lm_head(
+        &mut self,
+        head: QuantizedLmHead<'ctx>,
+    ) -> Result<(), ExecutorError> {
+        if !self.mtp_head || self.draft_head != DraftHead::W8a16 {
+            return Err(ExecutorError::InvalidPackage(
+                "only a W8A16 MTP drafter takes a quantized lm_head".to_owned(),
+            ));
+        }
+        if self.initialize_states
+            && (head.quantized.len() != VOCAB_SIZE * HIDDEN_SIZE || head.scales.len() != VOCAB_SIZE)
+        {
+            return Err(ExecutorError::InvalidPackage(
+                "quantized lm_head has the wrong shape".to_owned(),
+            ));
+        }
+        if self.tensors.contains_key("lm_head.weight")
+            || self.tensors.contains_key("lm_head.sm80_w8a16_q")
+        {
+            return Err(ExecutorError::InvalidPackage(
+                "this executor already has an lm_head".to_owned(),
+            ));
+        }
+        self.tensors.insert(
+            "lm_head.sm80_w8a16_q".to_owned(),
+            TensorBuffer::I8(head.quantized),
+        );
+        self.tensors.insert(
+            "lm_head.sm80_w8a16_scale".to_owned(),
+            TensorBuffer::F32(head.scales),
         );
         Ok(())
     }
@@ -3740,14 +3866,43 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_sample.as_arg(),
             ],
         )?;
-        self.gemm(
-            &self.scratch.head_sample,
-            "lm_head.weight",
-            &self.scratch.head_logits,
-            tokens,
-            VOCAB_SIZE as u32,
-            HIDDEN_SIZE as u32,
-        )?;
+        if self.mtp_head && self.draft_head == DraftHead::W8a16 {
+            // The draft head runs at M=1: UU's GEMV build beats the tiled default there.
+            let spec = &self.kernels["w8a16_gemm"];
+            let build = if tokens <= GEMV_MAX_M {
+                spec.variants
+                    .iter()
+                    .find(|variant| variant.name == "gemv_n32_k128_w4")
+                    .unwrap_or(spec)
+            } else {
+                spec
+            };
+            self.launch_spec(
+                "w8a16_gemm",
+                build,
+                tokens,
+                tokens,
+                VOCAB_SIZE as u32,
+                &[
+                    self.scratch.head_sample.as_arg(),
+                    self.tensor("lm_head.sm80_w8a16_q")?.as_arg(),
+                    self.tensor("lm_head.sm80_w8a16_scale")?.as_arg(),
+                    self.scratch.head_logits.as_arg(),
+                    (tokens as i32).into(),
+                    (VOCAB_SIZE as i32).into(),
+                    (HIDDEN_SIZE as i32).into(),
+                ],
+            )?;
+        } else {
+            self.gemm(
+                &self.scratch.head_sample,
+                "lm_head.weight",
+                &self.scratch.head_logits,
+                tokens,
+                VOCAB_SIZE as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+        }
         self.launch(
             "lm_argmax",
             tokens,
@@ -5567,6 +5722,36 @@ fn load_moe_tuning(
     Ok(tuning)
 }
 
+fn quantize_w8a16_rows(
+    source: &[u16],
+    columns: usize,
+    quantized: &mut [i8],
+    scales: &mut [f32],
+) -> Result<(), ExecutorError> {
+    if columns == 0
+        || !source.len().is_multiple_of(columns)
+        || quantized.len() != source.len()
+        || scales.len() != source.len() / columns
+    {
+        return Err(ExecutorError::InvalidPackage(
+            "invalid W8A16 quantization shapes".to_owned(),
+        ));
+    }
+    for (row, scale) in scales.iter_mut().enumerate() {
+        let start = row * columns;
+        let row_source = &source[start..start + columns];
+        let maximum = row_source.iter().fold(0.0f32, |maximum, bits| {
+            maximum.max(e1::bf16_to_f32(*bits).abs())
+        });
+        *scale = maximum.max(1e-8) / 127.0;
+        for (offset, bits) in row_source.iter().enumerate() {
+            let value = e1::bf16_to_f32(*bits) / *scale;
+            quantized[start + offset] = value.round_ties_even().clamp(-127.0, 127.0) as i8;
+        }
+    }
+    Ok(())
+}
+
 fn read_range<'ctx, T: crate::cuda::Element>(
     stream: &Stream<'ctx>,
     source: &DeviceBuffer<'ctx, T>,
@@ -5576,28 +5761,6 @@ fn read_range<'ctx, T: crate::cuda::Element>(
     let host = stream.allocate_pinned::<T>(len)?;
     stream.copy_to_host_range(source, offset, &host)?;
     Ok(host.as_slice()?.to_vec())
-}
-
-/// Symmetric per-row int8 quantization of BF16 weights, byte-identical to
-/// `tools/export_package.py::w8a16`: scale = max(|row|, 1e-8) / 127,
-/// q = clip(round-half-even(w / scale), -127, 127).
-fn quantize_bf16_rows(bits: &[u16], rows: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
-    let mut quantized = vec![0_i8; rows * k];
-    let mut scales = vec![0.0_f32; rows];
-    for row in 0..rows {
-        let source = &bits[row * k..(row + 1) * k];
-        let max = source
-            .iter()
-            .map(|&value| e1::bf16_to_f32(value).abs())
-            .fold(0.0_f32, f32::max);
-        let scale = max.max(1e-8) / 127.0;
-        scales[row] = scale;
-        for (target, &value) in quantized[row * k..(row + 1) * k].iter_mut().zip(source) {
-            let scaled = (e1::bf16_to_f32(value) / scale).round_ties_even();
-            *target = scaled.clamp(-127.0, 127.0) as i8;
-        }
-    }
-    (quantized, scales)
 }
 
 /// Builds the int8 shared-expert copies for one layer from its uploaded
@@ -5629,6 +5792,8 @@ fn quantize_shared_expert<'ctx>(
         let Some(TensorBuffer::Bf16(buffer)) = tensors.get(&name) else {
             return Err(ExecutorError::MissingTensor(name));
         };
+        // shortcut: shorter tensors are zero-padded so the mock's 1-element placeholders load;
+        // real packages are SHA-256 checked against their manifest shapes before this point.
         if buffer.len() > rows * k {
             return Err(ExecutorError::InvalidPackage(format!(
                 "{name} has {} elements, expected {}",
@@ -5638,7 +5803,9 @@ fn quantize_shared_expert<'ctx>(
         }
         let mut bits = read_range(stream, buffer, 0, buffer.len())?;
         bits.resize(rows * k, 0);
-        let (quantized, scales) = quantize_bf16_rows(&bits, rows, k);
+        let mut quantized = vec![0_i8; rows * k];
+        let mut scales = vec![0.0_f32; rows];
+        quantize_w8a16_rows(&bits, k, &mut quantized, &mut scales)?;
         let q_bytes: Vec<u8> = quantized.iter().map(|value| *value as u8).collect();
         upload_tensor(
             ctx,
