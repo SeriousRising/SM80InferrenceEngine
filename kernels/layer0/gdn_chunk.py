@@ -61,7 +61,8 @@ def gdn_conv_prefill_kernel(
             mask=mask_w & (pos >= 0),
             other=0.0,
         )
-        s_val = tl.load(prior + (pos + 3), mask=mask_w, other=0.0)
+        # Only tokens before the chunk read the prior window (7 columns); later ones read x.
+        s_val = tl.load(prior + (pos + 3), mask=mask_w & (pos < 0), other=0.0)
         col = tl.where(pos >= 0, x_val, s_val)
         acc += col * tl.load(w_base + j, mask=mask_w, other=0.0)
     acc = acc / (1 + tl.exp(-acc))
@@ -228,17 +229,21 @@ def gdn_chunk_prefill_kernel(
             0.0,
         )
         b_G = tl.cumsum(b_g, axis=0)
-        pair = tl.exp(b_G[:, None] - b_G[None, :])
+        # Safe exp: only lower-triangle pairs (nonpositive exponents) are used; the rest are 0.
+        pair = tl.exp(tl.where(lower, b_G[:, None] - b_G[None, :], float("-inf")))
         kk = tl.dot(b_k, tl.trans(b_k), input_precision="ieee")
         s_mat = tl.where(strict_lower, b_beta[:, None] * kk * pair, 0.0)
         kh = tl.dot(b_k, tl.trans(b_h), input_precision="ieee")
         rhs = b_beta[:, None] * (b_v - tl.exp(b_G)[:, None] * kh)
-        m_mat = -s_mat
-        inv = eye + m_mat
-        p_mat = tl.dot(m_mat, m_mat, input_precision="ieee")
-        for _ in tl.static_range(INV_STEPS):
-            inv = tl.dot(inv, eye + p_mat, input_precision="ieee")
-            p_mat = tl.dot(p_mat, p_mat, input_precision="ieee")
+        # (I + S)^-1 by forward substitution (as FLA's solve_tril): row i = e_i - S[i, :i] X[:i].
+        # Rows j >= i are still identity rows and S[i, j] = 0 there, so one masked
+        # row-times-matrix per row suffices. A Neumann-series product loses ~1e-3 on
+        # repeated keys (intermediate powers grow ~6e3 before cancelling).
+        inv = eye
+        for i in tl.static_range(1, BT):
+            s_row = tl.sum(tl.where(o_t[:, None] == i, s_mat, 0.0), axis=0)
+            new_row = tl.where(o_t == i, 1.0, 0.0) - tl.sum(s_row[:, None] * inv, axis=0)
+            inv = tl.where(o_t[:, None] == i, new_row[None, :], inv)
         b_w = tl.dot(inv, rhs, input_precision="ieee")
         qk = tl.dot(b_q, tl.trans(b_k), input_precision="ieee")
         qk = tl.where(lower, qk * pair, 0.0)

@@ -7848,8 +7848,7 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
         assert_eq!(&gemm.arguments[14..], &[0, 0, 1, 163_900]);
     }
 
-    // Beyond M=16 the projection splits into <=16-row Marlin calls
-    // (Unit EEE); M=20 here is 16 + 4, with offset input/output rows.
+    // A multi-request decode step above 16 rows keeps the Triton W8A16 kernel.
     let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
     let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 5)).collect();
     mock::clear_launches();
@@ -7860,10 +7859,29 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
     }
     let launches = mock::launches();
     assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name.starts_with("w8a16_gem"))
+            && !launches
+                .iter()
+                .any(|launch| launch.name.starts_with("marlin_dense_u8_")),
+        "decode at M=20 stays on the Triton W8A16 kernel"
+    );
+
+    // A prefill step beyond M=16 splits into <=16-row Marlin calls (Unit EEE);
+    // M=20 here is 16 + 4, with offset input/output rows.
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(request, 20)]).unwrap();
+    executor.commit(request, 19).unwrap();
+    executor.release(request).unwrap();
+    let launches = mock::launches();
+    assert!(
         !launches
             .iter()
             .any(|launch| launch.name.starts_with("w8a16_gem")),
-        "M=20 must not fall back to the Triton W8A16 kernel"
+        "prefill at M=20 must not fall back to the Triton W8A16 kernel"
     );
     let gemms: Vec<_> = launches
         .iter()
@@ -7891,13 +7909,14 @@ fn w8a16_backend_parse_and_m_gate() {
     assert_eq!(W8a16Backend::parse("triton"), Ok(W8a16Backend::Triton));
     assert_eq!(W8a16Backend::parse("marlin"), Ok(W8a16Backend::Marlin));
     assert!(W8a16Backend::parse("cublas").is_err());
-    assert!(!W8a16Backend::Triton.use_marlin_for(5));
-    assert!(W8a16Backend::Marlin.use_marlin_for(1));
-    assert!(W8a16Backend::Marlin.use_marlin_for(16));
-    // Above the 16-row tile the launch splits instead of falling back.
-    assert!(W8a16Backend::Marlin.use_marlin_for(17));
-    assert!(W8a16Backend::Marlin.use_marlin_for(80));
-    assert!(!W8a16Backend::Marlin.use_marlin_for(0));
+    assert!(!W8a16Backend::Triton.use_marlin_for(5, false));
+    assert!(W8a16Backend::Marlin.use_marlin_for(1, false));
+    assert!(W8a16Backend::Marlin.use_marlin_for(16, false));
+    // Above the 16-row tile only prefill splits; multi-request decode keeps Triton.
+    assert!(!W8a16Backend::Marlin.use_marlin_for(17, false));
+    assert!(W8a16Backend::Marlin.use_marlin_for(17, true));
+    assert!(W8a16Backend::Marlin.use_marlin_for(80, true));
+    assert!(!W8a16Backend::Marlin.use_marlin_for(0, true));
 }
 
 #[test]

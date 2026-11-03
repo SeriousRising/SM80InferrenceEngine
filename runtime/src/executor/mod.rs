@@ -301,10 +301,11 @@ impl W8a16Backend {
         }
     }
 
-    fn use_marlin_for(self, tokens: u32) -> bool {
-        // Any M: launch_marlin_dense_gemm splits above the per-call
-        // 16-row tile (marlin_dense::MAX_M) into <=16-row calls.
-        matches!(self, Self::Marlin) && tokens > 0
+    /// Above the 16-row tile (marlin_dense::MAX_M) launch_marlin_dense_gemm splits into
+    /// <=16-row calls; only prefill steps do that, so multi-request decode keeps Triton.
+    // shortcut: split prefill re-reads the weight per 16 rows; build the m64 tile if it loses.
+    fn use_marlin_for(self, tokens: u32, prefill: bool) -> bool {
+        matches!(self, Self::Marlin) && tokens > 0 && (tokens <= marlin_dense::MAX_M || prefill)
     }
 }
 
@@ -4416,7 +4417,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         let head_rows = self.head_vocab_rows();
         if self.mtp_head
             && self.draft_head == DraftHead::W8a16
-            && self.w8a16_backend.use_marlin_for(tokens)
+            && self
+                .w8a16_backend
+                .use_marlin_for(tokens, self.prefill_step.get())
             && self.tensors.contains_key("lm_head.sm80_w8a16_q.marlin")
         {
             // Present only when the head rows needed no Marlin padding
@@ -4815,7 +4818,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 QKVZ_WIDTH as u32,
                 2560,
             )?;
-        } else if self.w8a16_backend.use_marlin_for(tokens) {
+        } else if self
+            .w8a16_backend
+            .use_marlin_for(tokens, self.prefill_step.get())
+        {
             let dense = self
                 .marlin_dense
                 .as_ref()

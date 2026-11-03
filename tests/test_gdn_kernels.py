@@ -408,7 +408,7 @@ def run_checks(gpu=False):
         np.testing.assert_array_equal(conv[1, :, :3], reference_conv[1, :, :3])
         print(f"PASS gdn_conv_prefill/t{length} exact outputs+final window vs sequential conv", flush=True)
 
-    def check_chunk_recurrent(length, seed):
+    def check_chunk_recurrent(length, seed, identical_keys=False):
         # WY chunk recurrence vs the sequential prefill kernel on
         # direct, well-conditioned q/k/v inputs. Core outputs are
         # BF16; the FP32 final state must match to matmul-order
@@ -420,6 +420,12 @@ def run_checks(gpu=False):
         v_values = bits((length, value_dim), 0.05)
         a = bits((length, hv), 0.2)
         b = bits((length, hv), 0.3)
+        if identical_keys:
+            # Repeated keys with no decay and beta near 1 make the WY
+            # strictly-lower matrix dense with entries near 1.
+            k_values[:] = k_values[0]
+            a[:] = bf16_bits(np.full(1, -12.0, dtype=np.float32))[0]
+            b[:] = bf16_bits(np.full(1, 6.0, dtype=np.float32))[0]
         a_log = rng.uniform(0.01, 0.5, size=hv).astype(np.float32)
         dt_bias = bits((hv,), 0.1)
         initial_recurrent = rng.standard_normal((6, hv, v, k), dtype=np.float32) * 0.02
@@ -464,6 +470,7 @@ def run_checks(gpu=False):
     for m in (6, 64, 80):
         check_long_prefill(m, 20261130 + m)
         check_chunk_recurrent(m, 20261200 + m)
+    check_chunk_recurrent(64, 20261299, identical_keys=True)
 
 
 if __name__ == "__main__":
