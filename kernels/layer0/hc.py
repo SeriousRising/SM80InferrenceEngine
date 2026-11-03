@@ -48,6 +48,121 @@ def hc_gemma_rms_norm_kernel(
 
 
 @triton.jit
+def hc_combine_norm_partial_kernel(
+    streams_ptr,
+    block_ptr,
+    injection_ptr,
+    has_pending_ptr,
+    combined_out_ptr,
+    stats_out_ptr,
+    combine,
+    H: tl.constexpr,
+    HC: tl.constexpr,
+    NSPLIT_H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0)
+    part = tl.program_id(1)
+    stream = part // NSPLIT_H
+    chunk = part % NSPLIT_H
+    chunk_h: tl.constexpr = H // NSPLIT_H
+    offs = chunk * chunk_h + tl.arange(0, BLOCK_H)
+    mask = offs < (chunk + 1) * chunk_h
+    offset = (token * HC + stream) * H + offs
+    x = tl.load(streams_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+    if combine != 0:
+        if tl.load(has_pending_ptr + token) != 0:
+            block = tl.load(block_ptr + token * H + offs, mask=mask, other=0.0).to(tl.float32)
+            injection = tl.load(injection_ptr + token * HC + stream).to(tl.float32)
+            x += 2.0 * tl.sigmoid(injection / HC) * block
+    combined = x.to(tl.bfloat16)
+    if combine != 0:
+        tl.store(combined_out_ptr + offset, combined, mask=mask)
+    combined_f32 = combined.to(tl.float32)
+    tl.store(
+        stats_out_ptr + (token * HC + stream) * NSPLIT_H + chunk,
+        tl.sum(combined_f32 * combined_f32, axis=0),
+    )
+
+
+@triton.jit
+def hc_combine_norm_finish_kernel(
+    x_ptr,
+    weight_ptr,
+    stats_ptr,
+    out_ptr,
+    eps,
+    H: tl.constexpr,
+    HC: tl.constexpr,
+    NSPLIT_H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0)
+    part = tl.program_id(1)
+    stream = part // NSPLIT_H
+    chunk = part % NSPLIT_H
+    chunk_h: tl.constexpr = H // NSPLIT_H
+    offs = chunk * chunk_h + tl.arange(0, BLOCK_H)
+    mask = offs < (chunk + 1) * chunk_h
+    offset = (token * HC + stream) * H + offs
+    stats = tl.load(stats_ptr + (token * HC + stream) * NSPLIT_H + tl.arange(0, NSPLIT_H))
+    scale = tl.rsqrt(tl.sum(stats, axis=0) / H + eps)
+    x = tl.load(x_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + stream * H + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + offset, (x * scale * (1.0 + weight)).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def hc_down_epilogue_kernel(
+    x_ptr,
+    lowrank_out_ptr,
+    injection_out_ptr,
+    down_n,
+    R: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    token = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_R)
+    projected = tl.load(x_ptr + token * down_n + offs, mask=offs < down_n, other=0.0)
+    scaled = projected.to(tl.float32) / HC
+    tl.store(
+        lowrank_out_ptr + token * R + offs,
+        (scaled * tl.sigmoid(scaled)).to(tl.bfloat16),
+        mask=offs < R,
+    )
+    tl.store(
+        injection_out_ptr + token * HC + offs - R,
+        projected,
+        mask=(offs >= R) & (offs < R + HC) & (offs < down_n),
+    )
+
+
+@triton.jit
+def hc_gated_mix_chunks_kernel(
+    normed_ptr,
+    gates_ptr,
+    out_ptr,
+    H: tl.constexpr,
+    HC: tl.constexpr,
+    NSPLIT_H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0)
+    chunk = tl.program_id(1)
+    chunk_h: tl.constexpr = H // NSPLIT_H
+    offs = chunk * chunk_h + tl.arange(0, BLOCK_H)
+    mask = offs < (chunk + 1) * chunk_h
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for stream in tl.static_range(HC):
+        offset = (token * HC + stream) * H + offs
+        normed = tl.load(normed_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+        gate = tl.load(gates_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+        acc += tl.sigmoid(gate) * normed
+    tl.store(out_ptr + token * H + offs, (acc / HC).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
 def hc_lowrank_silu_kernel(
     x_ptr,
     out_ptr,

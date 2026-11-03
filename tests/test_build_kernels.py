@@ -51,7 +51,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 22)
+        self.assertEqual(len(self.manifest["kernels"]), 26)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",

@@ -11,7 +11,8 @@ use sm80_runtime::executor::generate::{
 };
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use sm80_runtime::executor::{
-    ExecutorOptions, GemmBackend, GemmFamily, Layer0Executor, MAX_TOKENS, MoeBackend, StepTiming,
+    ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_TOKENS, MoeBackend,
+    StepTiming,
     open_host_tensors,
 };
 
@@ -92,6 +93,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --prompt-ids IDS             pre-templated comma/space-separated ids\n\
                  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
                  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
+                 --hc-kernels legacy|fused-elementwise  HC elementwise path at M<=5 (default legacy; projections unchanged)\n\
                  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
                  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
                  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
@@ -174,6 +176,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--tokenizer-helper" => tokenizer_helper = PathBuf::from(value),
             "--tokenizer-command" => tokenizer_command = Some(PathBuf::from(value)),
             "--gemm" => gemm = value,
+            "--hc-kernels" => options.hc_kernels = HcKernels::parse(&value)?,
             "--gemm-triton-ops" => options.gemm_triton_families = GemmFamily::parse_list(&value)?,
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => options.w8a16_tuning = Some(PathBuf::from(value)),

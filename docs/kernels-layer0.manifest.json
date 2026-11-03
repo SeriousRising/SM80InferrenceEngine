@@ -85,7 +85,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "lm_argmax.ptx",
-      "sha256": "60e155a8614e10faee3cb9721a458e5ec8d1d6eb9261cc15837fa9333ed369a0",
+      "sha256": "a26fd3457122d6d6cc47389f409cfe4225145c5cdd9d851263594cf6aa6871ba",
       "shared_memory_bytes": 16
     },
     {
@@ -133,6 +133,116 @@
       "ptx": "hc_gemma_rms_norm.ptx",
       "sha256": "d1a2056f94ad5dbbc93cbece9670fafcfce44b8acebbf2c6ae586056867cb3ad",
       "shared_memory_bytes": 16
+    },
+    {
+      "arguments": [
+        {
+          "name": "streams_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "block_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "injection_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "has_pending_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "combined_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "stats_out_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "combine",
+          "type": "i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_H": 256,
+        "H": 2560,
+        "HC": 4,
+        "NSPLIT_H": 16
+      },
+      "cubin": "hc_combine_norm_partial.cubin",
+      "entry_symbol": "hc_combine_norm_partial_kernel",
+      "grid": "(M, 64, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_combine_norm_partial",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_combine_norm_partial.ptx",
+      "sha256": "a5a50e83654e2c09bad2ebc47d39fc366f433c9acd70771ac32db9e5a7b511a7",
+      "shared_memory_bytes": 16
+    },
+    {
+      "arguments": [
+        {
+          "name": "x_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "stats_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "eps",
+          "type": "fp32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_H": 256,
+        "H": 2560,
+        "HC": 4,
+        "NSPLIT_H": 16
+      },
+      "cubin": "hc_combine_norm_finish.cubin",
+      "entry_symbol": "hc_combine_norm_finish_kernel",
+      "grid": "(M, 64, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_combine_norm_finish",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_combine_norm_finish.ptx",
+      "sha256": "0c487bc1613398e967b18ae90ef8ad9ade3a301ff6669c7153adc34070a552ac",
+      "shared_memory_bytes": 0
     },
     {
       "arguments": [
@@ -410,7 +520,53 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "hc_lowrank_silu.ptx",
-      "sha256": "20578879c825e4b1bf72cb7344965b553febc55ff9ea7d92ec1f36ace19c1504",
+      "sha256": "fc59307f1430ec55e067b4592e9d7da74379085487f70fa7a581085e6985bc4f",
+      "shared_memory_bytes": 0
+    },
+    {
+      "arguments": [
+        {
+          "name": "x_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "lowrank_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "injection_out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "down_n",
+          "type": "i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_R": 512,
+        "HC": 4,
+        "R": 320
+      },
+      "cubin": "hc_down_epilogue.cubin",
+      "entry_symbol": "hc_down_epilogue_kernel",
+      "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_down_epilogue",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_down_epilogue.ptx",
+      "sha256": "34ee5e95c4860ef1166576c065cee4df9de65852a9dfbf65931dbd44a62aa81c",
       "shared_memory_bytes": 0
     },
     {
@@ -452,7 +608,50 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "hc_gated_mix.ptx",
-      "sha256": "5f55a50a4bfb29d9948b4df49b2f16a6a150947d72a9f93d92da23d7c838e6f1",
+      "sha256": "35c5fd8078b1337874e36e7cb4428e8ce73268da1903aa8fe05b0d607c23f5a0",
+      "shared_memory_bytes": 0
+    },
+    {
+      "arguments": [
+        {
+          "name": "normed_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "gates_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "out_ptr",
+          "type": "*bf16"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_H": 256,
+        "H": 2560,
+        "HC": 4,
+        "NSPLIT_H": 16
+      },
+      "cubin": "hc_gated_mix_chunks.cubin",
+      "entry_symbol": "hc_gated_mix_chunks_kernel",
+      "grid": "(M, 16, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "hc_gated_mix_chunks",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "hc_gated_mix_chunks.ptx",
+      "sha256": "6072332db1bfe357fd9a721826786bb23e98a425634d7c2867c48246367143b1",
       "shared_memory_bytes": 0
     },
     {

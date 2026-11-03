@@ -56,6 +56,20 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"x_ptr": "*bf16", "weight_ptr": "*bf16", "out_ptr": "*bf16", "eps": "fp32"},
             {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",
         ),
+        KernelSpec(
+            "hc_combine_norm_partial", hc.hc_combine_norm_partial_kernel,
+            {
+                "streams_ptr": "*bf16", "block_ptr": "*bf16", "injection_ptr": "*bf16",
+                "has_pending_ptr": "*i32", "combined_out_ptr": "*bf16", "stats_out_ptr": "*fp32",
+                "combine": "i32",
+            },
+            {"H": 2560, "HC": 4, "NSPLIT_H": 16, "BLOCK_H": 256}, 4, 2, "(M, 64, 1)",
+        ),
+        KernelSpec(
+            "hc_combine_norm_finish", hc.hc_combine_norm_finish_kernel,
+            {"x_ptr": "*bf16", "weight_ptr": "*bf16", "stats_ptr": "*fp32", "out_ptr": "*bf16", "eps": "fp32"},
+            {"H": 2560, "HC": 4, "NSPLIT_H": 16, "BLOCK_H": 256}, 4, 2, "(M, 64, 1)",
+        ),
         KernelSpec("bf16_gemm", dense.bf16_gemm_kernel, bf16,
                    {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64}, 4, 3,
                    "(cdiv(M, 16), cdiv(N, 32), 1)"),
@@ -77,9 +91,19 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"R": 320, "HC": 4, "BLOCK_R": 512}, 4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
+            "hc_down_epilogue", hc.hc_down_epilogue_kernel,
+            {"x_ptr": "*bf16", "lowrank_out_ptr": "*bf16", "injection_out_ptr": "*bf16", "down_n": "i32"},
+            {"R": 320, "HC": 4, "BLOCK_R": 512}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
             "hc_gated_mix", hc.hc_gated_mix_kernel,
             {"normed_ptr": "*bf16", "gates_ptr": "*bf16", "out_ptr": "*bf16"},
             {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 1, 1)",
+        ),
+        KernelSpec(
+            "hc_gated_mix_chunks", hc.hc_gated_mix_chunks_kernel,
+            {"normed_ptr": "*bf16", "gates_ptr": "*bf16", "out_ptr": "*bf16"},
+            {"H": 2560, "HC": 4, "NSPLIT_H": 16, "BLOCK_H": 256}, 4, 2, "(M, 16, 1)",
         ),
         KernelSpec(
             "w8a16_gemm", dense.w8a16_gemm_kernel,

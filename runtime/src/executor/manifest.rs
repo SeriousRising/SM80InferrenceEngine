@@ -37,11 +37,11 @@ pub(crate) struct KernelArgument {
 impl KernelManifest {
     pub(crate) fn parse(text: &str) -> Result<Self, ExecutorError> {
         let manifest = Self::parse_any(text)?;
-        // Layer-0 builds have 18 kernels, PLE, MoE alignment, the final-head argmax and two
-        // BF16 GEMV split-K stages add up to six; the executor checks the set it needs.
-        if manifest.native_cuda || !(18..=22).contains(&manifest.kernels.len()) {
+        // Layer-0 builds have 18 kernels, PLE, MoE alignment, the final-head argmax, two
+        // BF16 GEMV split-K stages and four fused-HC stages; the executor checks the set it needs.
+        if manifest.native_cuda || !(18..=26).contains(&manifest.kernels.len()) {
             return Err(ExecutorError::Manifest(format!(
-                "expected 18..=22 kernels, found {}",
+                "expected 18..=26 kernels, found {}",
                 manifest.kernels.len()
             )));
         }

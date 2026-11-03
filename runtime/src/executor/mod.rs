@@ -34,7 +34,9 @@ use crate::execution_package::{
 use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
-use abi::{HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments};
+use abi::{
+    FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments,
+};
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 use qsa::{
@@ -209,6 +211,25 @@ fn gemm_use_triton(
     !has_blas || family.is_some_and(|family| triton_families.contains(&family))
 }
 
+const HC_RMS_SPLITS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HcKernels {
+    #[default]
+    Legacy,
+    FusedElementwise,
+}
+
+impl HcKernels {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "legacy" => Ok(Self::Legacy),
+            "fused-elementwise" => Ok(Self::FusedElementwise),
+            _ => Err("--hc-kernels must be legacy or fused-elementwise".to_owned()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MoeBackend {
     #[default]
@@ -247,6 +268,9 @@ pub struct ExecutorOptions {
     /// the global backend choice is unchanged until a GPU A/B says a
     /// family is faster on Triton at decode shapes (docs/perf-step.md).
     pub gemm_triton_families: Vec<GemmFamily>,
+    /// Elementwise-only HC fusion at flattened token counts up to [`MAX_TOKENS`].
+    /// The default preserves the legacy sequence and both projection backends.
+    pub hc_kernels: HcKernels,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
@@ -1382,6 +1406,7 @@ pub struct Layer0Executor<'ctx> {
     graph_nodes: HashMap<GraphKey, usize>,
     eager_only: HashSet<GraphKey>,
     cuda_graph: bool,
+    hc_kernels: HcKernels,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
@@ -1970,10 +1995,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             &[]
         };
         let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
+        let fused_hc_kernels: &[&str] = if options.hc_kernels == HcKernels::FusedElementwise {
+            &FUSED_HC_KERNEL_NAMES
+        } else {
+            &[]
+        };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
             .chain(head_kernels)
+            .chain(fused_hc_kernels)
             .any(|name| !kernels.contains_key(*name))
         {
             return Err(ExecutorError::Manifest(
@@ -2057,6 +2088,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 graph_nodes: HashMap::new(),
                 eager_only: HashSet::new(),
                 cuda_graph: options.cuda_graph,
+                hc_kernels: options.hc_kernels,
                 qkvz_bf16: options
                     .qkvz_bf16
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
@@ -3547,55 +3579,104 @@ impl<'ctx> Layer0Executor<'ctx> {
             {
                 inputs.apply(&self.stream, &self.scratch, position)?;
             }
-            self.launch(
-                "hc_combine",
-                tokens,
-                batch,
-                1,
-                &[
-                    streams,
-                    block,
-                    injection,
-                    has_pending,
-                    self.scratch.streams_a.as_arg(),
-                ],
-            )?;
+            let fused = self.hc_elementwise_active(tokens);
+            let ple_here = self
+                .ple
+                .as_ref()
+                .is_some_and(|ple| ple.position == position);
+            if !fused || ple_here {
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        streams.clone(),
+                        block.clone(),
+                        injection.clone(),
+                        has_pending.clone(),
+                        self.scratch.streams_a.as_arg(),
+                    ],
+                )?;
+            }
             if let Some(ple) = self.ple.as_ref().filter(|ple| ple.position == position) {
                 self.launch_ple(ple, layer, tokens, batch)?;
             }
-            self.launch_mix(
-                layer,
-                "attn",
-                tokens,
-                &self.scratch.streams_a,
-                &self.scratch.attn_input,
-            )?;
+            if fused {
+                self.set_timing_section(perf::TimingSection::Hc);
+                let prefix = format!("layers.{layer}.attn_hyper_connection.");
+                let source = if ple_here {
+                    self.scratch.streams_a.as_arg()
+                } else {
+                    streams
+                };
+                self.launch_mix_fused(
+                    &(prefix.clone() + "hc_norm.weight"),
+                    &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
+                    &(prefix + "input_mix_weight_up.weight"),
+                    tokens,
+                    source,
+                    block,
+                    injection,
+                    has_pending,
+                    &self.scratch.streams_a,
+                    !ple_here,
+                    336,
+                    &self.scratch.attn_input,
+                )?;
+            } else {
+                self.launch_mix(
+                    layer,
+                    "attn",
+                    tokens,
+                    &self.scratch.streams_a,
+                    &self.scratch.attn_input,
+                )?;
+            }
             if self.states[position].qsa().is_some() {
                 self.launch_qsa(position, layer, tokens, batch)?;
             } else {
                 self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
             }
             self.set_timing_section(perf::TimingSection::Hc);
-            self.launch(
-                "hc_combine",
-                tokens,
-                batch,
-                1,
-                &[
+            if fused {
+                let prefix = format!("layers.{layer}.mlp_hyper_connection.");
+                self.launch_mix_fused(
+                    &(prefix.clone() + "hc_norm.weight"),
+                    &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
+                    &(prefix + "input_mix_weight_up.weight"),
+                    tokens,
                     self.scratch.streams_a.as_arg(),
                     self.scratch.gdn_output.as_arg(),
                     self.scratch.pending_injection.as_arg(),
                     self.scratch.ones.as_arg(),
-                    self.scratch.streams_b.as_arg(),
-                ],
-            )?;
-            self.launch_mix(
-                layer,
-                "mlp",
-                tokens,
-                &self.scratch.streams_b,
-                &self.scratch.mlp_input,
-            )?;
+                    &self.scratch.streams_b,
+                    true,
+                    336,
+                    &self.scratch.mlp_input,
+                )?;
+            } else {
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.streams_a.as_arg(),
+                        self.scratch.gdn_output.as_arg(),
+                        self.scratch.pending_injection.as_arg(),
+                        self.scratch.ones.as_arg(),
+                        self.scratch.streams_b.as_arg(),
+                    ],
+                )?;
+                self.launch_mix(
+                    layer,
+                    "mlp",
+                    tokens,
+                    &self.scratch.streams_b,
+                    &self.scratch.mlp_input,
+                )?;
+            }
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
             // Generation steps never read the per-layer step outputs
             // (payload/head come straight from scratch), so the five
@@ -3636,6 +3717,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             layer: self.layers.last().copied(),
             layer_kind: "head",
         });
+        if self.hc_elementwise_active(tokens) {
+            self.launch_mix_fused(
+                "hyper_connection_mixer.hc_norm.weight",
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                tokens,
+                self.scratch.streams_b.as_arg(),
+                self.scratch.pending_block.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                self.scratch.ones.as_arg(),
+                &self.scratch.streams_a,
+                true,
+                320,
+                &self.scratch.head_sample,
+            )?;
+            return self.launch_lm_head(tokens);
+        }
         self.launch(
             "hc_combine",
             tokens,
@@ -3696,6 +3794,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_sample.as_arg(),
             ],
         )?;
+        self.launch_lm_head(tokens)
+    }
+
+    fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
         self.gemm(
             &self.scratch.head_sample,
             "lm_head.weight",
@@ -3772,6 +3874,100 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.conv_indices.as_arg(),
                 self.scratch.token_request.as_arg(),
                 self.scratch.query_starts.as_arg(),
+            ],
+        )
+    }
+
+    fn hc_elementwise_active(&self, tokens: u32) -> bool {
+        self.hc_kernels == HcKernels::FusedElementwise && tokens as usize <= MAX_TOKENS
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mix_fused(
+        &self,
+        norm_weight: &str,
+        down_weight: &str,
+        up_weight: &str,
+        tokens: u32,
+        streams: KernelArg<'ctx, '_>,
+        block: KernelArg<'ctx, '_>,
+        injection: KernelArg<'ctx, '_>,
+        has_pending: KernelArg<'ctx, '_>,
+        combined: &DeviceBuffer<'ctx, u16>,
+        combine: bool,
+        down_n: u32,
+        output: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let combined_out = if combine {
+            combined.as_arg()
+        } else {
+            self.scratch.normed.as_arg()
+        };
+        self.launch(
+            "hc_combine_norm_partial",
+            tokens,
+            tokens,
+            1,
+            &[
+                streams,
+                block,
+                injection,
+                has_pending,
+                combined_out,
+                self.scratch.moe_splitk_partials.as_arg(),
+                i32::from(combine).into(),
+            ],
+        )?;
+        self.launch(
+            "hc_combine_norm_finish",
+            tokens,
+            tokens,
+            1,
+            &[
+                combined.as_arg(),
+                self.tensor(norm_weight)?.as_arg(),
+                self.scratch.moe_splitk_partials.as_arg(),
+                self.scratch.normed.as_arg(),
+                RMS_EPS.into(),
+            ],
+        )?;
+        self.gemm(
+            &self.scratch.normed,
+            down_weight,
+            &self.scratch.down_projection,
+            tokens,
+            down_n,
+            10240,
+        )?;
+        self.launch(
+            "hc_down_epilogue",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.down_projection.as_arg(),
+                self.scratch.lowrank.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                (down_n as i32).into(),
+            ],
+        )?;
+        self.gemm(
+            &self.scratch.lowrank,
+            up_weight,
+            &self.scratch.gates,
+            tokens,
+            10240,
+            320,
+        )?;
+        self.launch(
+            "hc_gated_mix_chunks",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.normed.as_arg(),
+                self.scratch.gates.as_arg(),
+                output.as_arg(),
             ],
         )
     }
@@ -5200,6 +5396,7 @@ impl Drop for Layer0Executor<'_> {
 /// with another value would index the executor's buffers with the wrong layout.
 const KERNEL_CONSTANTS: &[(&str, usize)] = &[
     ("HC", HC_STREAMS),
+    ("NSPLIT_H", HC_RMS_SPLITS),
     ("CONV_DIM", CONV_DIM),
     ("CONV_STATE_STRIDE", 7),
     ("QKVZ_STRIDE", QKVZ_WIDTH),
