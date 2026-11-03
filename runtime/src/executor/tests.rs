@@ -7461,11 +7461,19 @@ fn perf_step_prefill_runs_an_80_token_generation_chunk() {
     // (final-state-only) and keeps every other family.
     assert_eq!(kernels.len(), 28, "{kernels:?}");
     assert!(
-        kernels.iter().all(|kernel| kernel.name != "gdn_conv_history"),
+        kernels
+            .iter()
+            .all(|kernel| kernel.name != "gdn_conv_history"),
         "prefill writes no per-token conv history"
     );
     let families: Vec<&str> = kernels.iter().map(|kernel| kernel.family).collect();
-    for expected in ["hc", "gdn_projection", "gdn_conv_recurrent", "router", "moe"] {
+    for expected in [
+        "hc",
+        "gdn_projection",
+        "gdn_conv_recurrent",
+        "router",
+        "moe",
+    ] {
         assert!(
             families.contains(&expected),
             "missing {expected} in {families:?}"
@@ -7514,7 +7522,11 @@ fn chunk_prefill_selects_chunk_kernels_at_80_and_legacy_at_5() {
             .map(|kernel| kernel.name.as_str())
             .collect();
         assert_eq!(report.prefill, chunk);
-        for name in ["gdn_conv_prefill", "gdn_conv_final_state", "gdn_chunk_prefill"] {
+        for name in [
+            "gdn_conv_prefill",
+            "gdn_conv_final_state",
+            "gdn_chunk_prefill",
+        ] {
             assert_eq!(
                 names.contains(&name),
                 chunk,
@@ -7531,8 +7543,9 @@ fn chunk_prefill_selects_chunk_kernels_at_80_and_legacy_at_5() {
                 "{name} at {tokens} tokens in {names:?}"
             );
         }
-        // Prefill swaps 2 launches (conv, recurrent) for 3.
-        assert_eq!(names.len(), if chunk { 29 } else { 29 });
+        // Decode is 29 launches; chunk prefill drops conv history
+        // and swaps conv+recurrent for three launches: also 29.
+        assert_eq!(names.len(), 29);
     }
 }
 

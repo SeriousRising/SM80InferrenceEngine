@@ -273,9 +273,7 @@ impl GdnKernels {
             "legacy" => Ok(Self::Legacy),
             "fused-exact" => Ok(Self::FusedExact),
             "chunk-prefill" => Ok(Self::ChunkPrefill),
-            _ => Err(
-                "--gdn-kernels must be legacy, fused-exact, or chunk-prefill".to_owned(),
-            ),
+            _ => Err("--gdn-kernels must be legacy, fused-exact, or chunk-prefill".to_owned()),
         }
     }
 }
@@ -4944,8 +4942,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ],
                 )?;
             }
-            let chunk_prefill =
-                prefill && self.gdn_kernels == GdnKernels::ChunkPrefill;
+            let chunk_prefill = prefill && self.gdn_kernels == GdnKernels::ChunkPrefill;
             let conv_args = [
                 self.scratch.qkvz.as_arg(),
                 self.tensor(&name("conv1d.weight"))?.as_arg(),
