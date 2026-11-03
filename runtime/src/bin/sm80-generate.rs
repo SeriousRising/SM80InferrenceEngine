@@ -79,8 +79,7 @@ fn load_draft_vocab(path: &Path, size: Option<usize>) -> Result<DraftVocab, Box<
         )
         .into());
     }
-    let keep = size.unwrap_or(entries.len());
-    let ids = entries[..keep]
+    let all = entries
         .iter()
         .map(|entry| {
             entry
@@ -89,7 +88,17 @@ fn load_draft_vocab(path: &Path, size: Option<usize>) -> Result<DraftVocab, Box<
                 .ok_or_else(|| "--draft-vocab entries must be integer token ids".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(DraftVocab::new(ids)?)
+    let keep = size.unwrap_or(all.len());
+    // tools/draft_vocab.py writes ids sorted ascending, not by frequency: truncating such a
+    // file keeps the lowest ids (dropping EOS near 248044), so only whole files are allowed.
+    if keep < all.len() && all.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(
+            "--draft-vocab-size needs a frequency-ordered id file; this one is sorted by id \
+                    (use the whole file or re-rank it most frequent first)"
+                .into(),
+        );
+    }
+    Ok(DraftVocab::new(all[..keep].to_vec())?)
 }
 
 fn arguments() -> Result<Option<Arguments>, String> {
@@ -1375,6 +1384,9 @@ mod tests {
         let sized = load_draft_vocab(&file, Some(3)).unwrap();
         assert_eq!(sized.ids(), [248046, 11, 7]);
         assert!(load_draft_vocab(&file, Some(6)).is_err(), "size above file");
+        std::fs::write(&file, "[3, 7, 11, 248046]").unwrap();
+        assert!(load_draft_vocab(&file, None).is_ok(), "whole id-sorted file");
+        assert!(load_draft_vocab(&file, Some(2)).is_err(), "truncating an id-sorted file");
         std::fs::write(&file, "[1, 2, 2]").unwrap();
         assert!(load_draft_vocab(&file, None).is_err(), "duplicate id");
         std::fs::write(&file, "[1, -5]").unwrap();
