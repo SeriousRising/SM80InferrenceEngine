@@ -11,8 +11,9 @@ use sm80_runtime::executor::generate::{
 };
 use sm80_runtime::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use sm80_runtime::executor::{
-    DraftHead, DraftVocab, ExecutorOptions, GemmBackend, GemmFamily, HcKernels, Layer0Executor,
-    MAX_TOKENS, MoeBackend, StepTiming, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
+    DraftHead, DraftVocab, ExecutorOptions, GemmBackend, GemmFamily, HcKernels,
+    Int8ProjectionFamily, Layer0Executor, MAX_TOKENS, MoeBackend, StepTiming, W8A16_LM_HEAD_BYTES,
+    W8a16Backend, open_host_tensors,
 };
 
 struct Arguments {
@@ -151,6 +152,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
                  --phase-timing               per-round wall-clock phase breakdown in steps[] and log lines (no extra syncs)\n\
                  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
+                 --int8-projections LIST      BF16 projection families quantized at load onto dense Marlin at M<=16 (gdn_out,shared,qsa,hc,all; needs --w8a16-backend marlin; opt-in, changes weights; docs/int8-projections.md)\n\
                  Prefill and decode both use chunks of at most 5 tokens."
             );
             return Ok(None);
@@ -268,6 +270,9 @@ fn arguments() -> Result<Option<Arguments>, String> {
             "--marlin-kernels" => options.marlin_kernels = Some(PathBuf::from(value)),
             "--w8a16-backend" => options.w8a16_backend = W8a16Backend::parse(&value)?,
             "--marlin-dense-kernels" => options.marlin_dense_kernels = Some(PathBuf::from(value)),
+            "--int8-projections" => {
+                options.int8_projections = Int8ProjectionFamily::parse_list(&value)?
+            }
             "--checkpoint-dir" | "--ple-dir" => options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
             "--max-context" => {

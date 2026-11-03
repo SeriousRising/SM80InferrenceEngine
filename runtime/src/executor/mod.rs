@@ -41,8 +41,8 @@ use abi::{
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 use qsa::{
-    BLOCK_TOPK, COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QSA_KERNEL_NAMES, QsaStep, RING,
-    SELECTION_STRIDE, qsa_expected_arguments,
+    ATTENTION_WIDTH, BLOCK_TOPK, COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QKV_INDEX_ROWS,
+    QSA_KERNEL_NAMES, QsaStep, RING, SELECTION_STRIDE, qsa_expected_arguments,
 };
 pub use tuning::{
     MOE_TUNING_FORMAT, MoeTuning, MoeTuningEntry, MoeTuningMeasurement, TUNING_FORMAT, TuningEntry,
@@ -225,6 +225,205 @@ fn gemm_use_triton(
     triton_families: &[GemmFamily],
 ) -> bool {
     !has_blas || family.is_some_and(|family| triton_families.contains(&family))
+}
+
+/// One opt-in int8-projection family (Unit AAA, `--int8-projections`,
+/// docs/int8-projections.md): BF16 projections that still run on
+/// cuBLASLt at decode shapes, quantized at load with
+/// [`quantize_w8a16_rows`] (per-row symmetric int8, the package-time
+/// qkvz formula), repacked for dense Marlin on the GPU, and routed to
+/// Marlin at M <= 16. The BF16 originals stay resident and keep
+/// serving M > 16, so every family costs one resident repacked copy
+/// (see [`int8_projection_plan`]). This changes model weights versus
+/// vLLM — an opt-in speed/quality trade, never a default. The router
+/// (`mlp.gate.weight`, expert choice is sensitive), the verify
+/// `lm_head`, the N=1 `shared_expert_gate`, PLE and the MTP glue
+/// GEMMs are deliberately not members of any family. `Hc` is last and
+/// off unless named: its low-rank weights feed every layer's
+/// residual mixing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Int8ProjectionFamily {
+    /// GDN `out_proj` [2560, 6144] and `in_proj_ba` [96, 2560] (`gdn_out`).
+    GdnOut,
+    /// Shared-expert `gate_up_proj` [1280, 2560] and `down_proj`
+    /// [2560, 640] (`shared`). Mutually exclusive with Unit WW's
+    /// `--shared-int8` GEMV path.
+    Shared,
+    /// QSA `qkv_index_proj` [13952, 2560] and `o_proj` [2560, 6144] (`qsa`).
+    Qsa,
+    /// Hyper-connection low-rank down [336, 10240] (final mixer
+    /// [320, 10240]) and up [10240, 320] (`hc`).
+    Hc,
+}
+
+impl Int8ProjectionFamily {
+    pub const ALL: [Self; 4] = [Self::GdnOut, Self::Shared, Self::Qsa, Self::Hc];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GdnOut => "gdn_out",
+            Self::Shared => "shared",
+            Self::Qsa => "qsa",
+            Self::Hc => "hc",
+        }
+    }
+
+    /// The `--gemm-triton-ops` family covering the same call sites;
+    /// naming both for one projection is a load error so the backend
+    /// choice at every M stays explicit.
+    fn gemm_family(self) -> GemmFamily {
+        match self {
+            Self::GdnOut => GemmFamily::Gdn,
+            Self::Shared => GemmFamily::SharedExpert,
+            Self::Qsa => GemmFamily::Qsa,
+            Self::Hc => GemmFamily::Hc,
+        }
+    }
+
+    /// Parses a comma-separated `--int8-projections` list (`gdn_out`,
+    /// `shared`, `qsa`, `hc`, or `all`); duplicates are dropped, an
+    /// empty or unknown name is an error.
+    pub fn parse_list(text: &str) -> Result<Vec<Self>, String> {
+        let mut families: Vec<Self> = Vec::new();
+        for name in text.split(',') {
+            let parsed: &[Self] = match name.trim() {
+                "gdn_out" => &[Self::GdnOut],
+                "shared" => &[Self::Shared],
+                "qsa" => &[Self::Qsa],
+                "hc" => &[Self::Hc],
+                "all" => &Self::ALL,
+                other => {
+                    return Err(format!(
+                        "unknown int8 projection family {other:?} (use gdn_out, shared, qsa, hc or all)"
+                    ));
+                }
+            };
+            for family in parsed {
+                if !families.contains(family) {
+                    families.push(*family);
+                }
+            }
+        }
+        if families.is_empty() {
+            return Err("the int8 projection family list is empty".to_owned());
+        }
+        Ok(families)
+    }
+}
+
+/// The int8-projection family and (N, K) of one BF16 GEMM weight, or
+/// None when the weight is never int8-quantized (router, lm_head,
+/// shared gate, PLE, MTP glue, the already-int8 qkvz copy, norms).
+/// Every K is a multiple of 64 and every N pads to a multiple of 128
+/// (`marlin_dense::padded_n`), so an emitted Marlin config always
+/// exists; the three N that need padding (96, 320, 336) write through
+/// the padded scratch in `gemm` and their padded columns are never
+/// read by any consumer.
+fn int8_projection_shape(weight: &str) -> Option<(Int8ProjectionFamily, usize, usize)> {
+    use Int8ProjectionFamily::{GdnOut, Hc, Qsa, Shared};
+    Some(if weight.ends_with(".linear_attn.out_proj.weight") {
+        (GdnOut, HIDDEN_SIZE, ATTENTION_WIDTH)
+    } else if weight.ends_with(".linear_attn.in_proj_ba.weight") {
+        (GdnOut, 96, HIDDEN_SIZE)
+    } else if weight.ends_with(".mlp.shared_expert.gate_up_proj.weight") {
+        (Shared, SHARED_GATE_UP_N, HIDDEN_SIZE)
+    } else if weight.ends_with(".mlp.shared_expert.down_proj.weight") {
+        (Shared, HIDDEN_SIZE, SHARED_DOWN_K)
+    } else if weight.ends_with(".self_attn.qkv_index_proj.weight") {
+        (Qsa, QKV_INDEX_ROWS, HIDDEN_SIZE)
+    } else if weight.ends_with(".self_attn.o_proj.weight") {
+        (Qsa, HIDDEN_SIZE, ATTENTION_WIDTH)
+    } else if weight.contains("hyper_connection")
+        && weight.ends_with("input_mix_weight_down_block_inject.weight")
+    {
+        (Hc, 336, HC_WIDTH)
+    } else if weight == "hyper_connection_mixer.input_mix_weight_down.weight" {
+        (Hc, 320, HC_WIDTH)
+    } else if weight.contains("hyper_connection") && weight.ends_with("input_mix_weight_up.weight")
+    {
+        (Hc, HC_WIDTH, 320)
+    } else {
+        return None;
+    })
+}
+
+/// Widest padded N among the shapes that need padding (336 and 320
+/// both pad to 384); the padded-output scratch is sized for it.
+const INT8_PADDED_N: usize = 384;
+
+/// Tensor names of the int8 copy of one BF16 weight: the `.weight`
+/// suffix becomes `.sm80_w8a16_q` / `.sm80_w8a16_scale`, the package
+/// qkvz convention (the shared-expert names equal Unit WW's).
+fn w8a16_copy_names(weight: &str) -> (String, String) {
+    let stem = weight.strip_suffix(".weight").unwrap_or(weight);
+    (
+        format!("{stem}.sm80_w8a16_q"),
+        format!("{stem}.sm80_w8a16_scale"),
+    )
+}
+
+/// Every (weight, N, K) the selected families quantize for `layers`
+/// (plus the final mixer's weights when `head`), restricted to
+/// tensors `present` confirms — package metadata for the footprint,
+/// the uploaded map at repack time. Layer kinds need no special
+/// case: GDN layers lack `self_attn.*`, QSA layers lack
+/// `linear_attn.*`, and `present` filters both.
+fn int8_projection_plan(
+    layers: &[u32],
+    head: bool,
+    families: &[Int8ProjectionFamily],
+    present: impl Fn(&str) -> bool,
+) -> Vec<(String, usize, usize)> {
+    let mut candidates: Vec<String> = Vec::new();
+    for &layer in layers {
+        for suffix in [
+            "linear_attn.out_proj.weight",
+            "linear_attn.in_proj_ba.weight",
+            "mlp.shared_expert.gate_up_proj.weight",
+            "mlp.shared_expert.down_proj.weight",
+            "self_attn.qkv_index_proj.weight",
+            "self_attn.o_proj.weight",
+            "attn_hyper_connection.input_mix_weight_down_block_inject.weight",
+            "attn_hyper_connection.input_mix_weight_up.weight",
+            "mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
+            "mlp_hyper_connection.input_mix_weight_up.weight",
+        ] {
+            candidates.push(format!("layers.{layer}.{suffix}"));
+        }
+    }
+    if head {
+        candidates.push("hyper_connection_mixer.input_mix_weight_down.weight".to_owned());
+        candidates.push("hyper_connection_mixer.input_mix_weight_up.weight".to_owned());
+    }
+    candidates
+        .into_iter()
+        .filter_map(|name| {
+            let (family, n, k) = int8_projection_shape(&name)?;
+            (families.contains(&family) && present(&name)).then_some((name, n, k))
+        })
+        .collect()
+}
+
+/// Resident device bytes of a plan's repacked copies. The int8
+/// intermediates are dropped after each tensor's repack (nothing but
+/// the repack reads them; M > 16 uses the BF16 originals), so only
+/// the Marlin layout stays.
+fn int8_projection_resident_bytes(plan: &[(String, usize, usize)]) -> usize {
+    plan.iter()
+        .map(|(_, n, k)| marlin_dense::repacked_bytes(*n, *k))
+        .sum()
+}
+
+/// Peak transient bytes while one plan tensor is quantized and
+/// repacked: its int8 copy, FP32 scales and the repack's packed
+/// buffer, for the largest tensor in the plan. Counted in the load
+/// footprint like the Marlin MoE repack peak, freed before the next
+/// tensor starts.
+fn int8_projection_transient_bytes(plan: &[(String, usize, usize)]) -> usize {
+    plan.iter()
+        .map(|(_, n, k)| n * k + n * 4 + marlin_dense::padded_n(*n) * k)
+        .max()
+        .unwrap_or(0)
 }
 
 const HC_RMS_SPLITS: usize = 16;
@@ -426,6 +625,14 @@ pub struct ExecutorOptions {
     /// numerics versus the BF16 shared expert like the int8 qkvz copy
     /// does, and costs [`SHARED_INT8_LAYER_BYTES`] per executed layer.
     pub shared_int8: bool,
+    /// Opt-in int8 projection families (Unit AAA, `--int8-projections`):
+    /// BF16 projections quantized at load and routed to dense Marlin
+    /// at M <= 16 while their BF16 originals keep serving M > 16.
+    /// Empty by default. Requires `w8a16_backend: Marlin`; conflicts
+    /// with `shared_int8` for the `Shared` family and with
+    /// `gemm_triton_families` naming the same call sites. Changes
+    /// model weights versus vLLM (docs/int8-projections.md).
+    pub int8_projections: Vec<Int8ProjectionFamily>,
     /// Inclusive sub-range of the package's layers to execute; None runs all of them.
     pub layers: Option<(u32, u32)>,
     /// Directory holding checkpoint files for PLE and by-reference device weights.
@@ -1678,6 +1885,7 @@ pub struct Layer0Executor<'ctx> {
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
+    int8_projections: Vec<Int8ProjectionFamily>,
     moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
     w8a16_backend: W8a16Backend,
@@ -1851,6 +2059,35 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "external_lm_head needs a head (final_head or mtp_head)".to_owned(),
             ));
         }
+        if !options.int8_projections.is_empty() {
+            if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+                return Err(ExecutorError::InvalidPackage(
+                    "--int8-projections routes its GEMMs to dense Marlin and needs \
+                     --w8a16-backend marlin"
+                        .to_owned(),
+                ));
+            }
+            if options.shared_int8
+                && options
+                    .int8_projections
+                    .contains(&Int8ProjectionFamily::Shared)
+            {
+                return Err(ExecutorError::InvalidPackage(
+                    "--int8-projections shared (Marlin) and --shared-int8 (Unit WW GEMV) \
+                     are two int8 paths for the same weights; pick one"
+                        .to_owned(),
+                ));
+            }
+            for family in &options.int8_projections {
+                if options.gemm_triton_families.contains(&family.gemm_family()) {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "--int8-projections {} and --gemm-triton-ops name the same GEMMs; \
+                         pick one backend for them",
+                        family.as_str()
+                    )));
+                }
+            }
+        }
         let ple_layers: Vec<usize> = layers
             .iter()
             .enumerate()
@@ -2012,6 +2249,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         let marlin_dense_scratch = marlin_dense_sms
             .map(marlin_dense::MarlinDenseBackend::device_bytes)
             .unwrap_or(0);
+        // Int8 projections (Unit AAA): one resident repacked copy per
+        // plan tensor next to its BF16 original (which keeps serving
+        // M > 16), plus the largest single tensor's transient
+        // quantize+repack peak. The same plan drives the load-time
+        // quantization below.
+        let int8_plan = int8_projection_plan(&layers, head, &options.int8_projections, |name| {
+            package
+                .tensor_metadata_with_host(name, options.host_tensors.as_deref())
+                .is_some()
+        });
+        let int8_projections_repack = int8_projection_resident_bytes(&int8_plan)
+            + int8_projection_transient_bytes(&int8_plan);
+        let int8_padded_scratch = int8_plan
+            .iter()
+            .any(|(_, n, _)| marlin_dense::padded_n(*n) != *n);
         let footprint = DeviceFootprint {
             weights: package
                 .manifest()
@@ -2045,6 +2297,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .sum::<usize>()
                 + marlin_repack
                 + marlin_dense_repack
+                + int8_projections_repack
                 + if options.shared_int8 {
                     layers.len() * SHARED_INT8_LAYER_BYTES
                 } else {
@@ -2070,8 +2323,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 PleState::DEVICE_BYTES
             },
-            step_scratch: Scratch::device_bytes(layers.len(), head, options.dump_worst.is_some())
-                + marlin_scratch
+            step_scratch: Scratch::device_bytes(
+                layers.len(),
+                head,
+                options.dump_worst.is_some(),
+                int8_padded_scratch,
+            ) + marlin_scratch
                 + marlin_dense_scratch,
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len())
@@ -2421,6 +2678,27 @@ impl<'ctx> Layer0Executor<'ctx> {
                     HIDDEN_SIZE,
                 )?;
             }
+            // Int8 projections (Unit AAA): quantize each plan tensor
+            // from its uploaded BF16 copy, repack for Marlin, then
+            // drop the int8 intermediates — only the repacked layout
+            // and the BF16 original (for M > 16) stay resident. The
+            // repack synchronizes the stream, so the drops are safe.
+            for (name, n, k) in &int8_plan {
+                let (q_name, scale_name) = w8a16_copy_names(name);
+                quantize_bf16_tensor(
+                    ctx,
+                    &stream,
+                    &mut tensors,
+                    name,
+                    &q_name,
+                    &scale_name,
+                    *n,
+                    *k,
+                )?;
+                backend.repack_tensor(&stream, &mut tensors, &q_name, &scale_name, *n, *k)?;
+                tensors.remove(&q_name);
+                tensors.remove(&scale_name);
+            }
             Some(backend)
         } else {
             None
@@ -2462,6 +2740,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 w8a16_tuning,
                 moe_tuning,
                 shared_int8: options.shared_int8,
+                int8_projections: options.int8_projections.clone(),
                 moe_backend: options.moe_backend,
                 marlin,
                 w8a16_backend: options.w8a16_backend,
@@ -2469,7 +2748,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tensors,
                 functions,
                 kernels,
-                scratch: Scratch::new(ctx, layers.len(), head, options.dump_worst.is_some())?,
+                scratch: Scratch::new(
+                    ctx,
+                    layers.len(),
+                    head,
+                    options.dump_worst.is_some(),
+                    int8_padded_scratch,
+                )?,
                 layers,
                 states,
                 ple,
@@ -5362,6 +5647,71 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
+        // Int8 projections (Unit AAA): a selected family's GEMM runs
+        // on dense Marlin over its load-time repacked copy at
+        // M <= 16; above that (and for every other weight) the BF16
+        // paths below are unchanged. The choice depends only on M
+        // and static options, so CUDA-graph buckets capture the same
+        // branch as eager steps. A call-site shape that disagrees
+        // with the static table falls through to BF16 rather than
+        // reading a repacked layout built for another shape.
+        if m <= marlin_dense::MAX_M
+            && !self.int8_projections.is_empty()
+            && let Some((family, shape_n, shape_k)) = int8_projection_shape(weight)
+            && self.int8_projections.contains(&family)
+            && (n, k) == (shape_n as u32, shape_k as u32)
+        {
+            let (q_name, scale_name) = w8a16_copy_names(weight);
+            let repacked_q = format!("{q_name}{}", marlin_dense::REPACKED_SUFFIX);
+            if self.tensors.contains_key(&repacked_q) {
+                let dense = self
+                    .marlin_dense
+                    .as_ref()
+                    .expect("int8 projections load the Marlin dense backend");
+                let repacked_scale = format!("{scale_name}{}", marlin_dense::REPACKED_SUFFIX);
+                let padded = marlin_dense::padded_n(n as usize);
+                if padded == n as usize {
+                    return self.launch_marlin_dense_gemm(
+                        dense,
+                        input,
+                        self.tensor(&repacked_q)?,
+                        self.tensor(&repacked_scale)?,
+                        output,
+                        m,
+                        n,
+                        k,
+                    );
+                }
+                if padded > INT8_PADDED_N {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "int8 projection {weight} pads N={n} to {padded}, past the \
+                         {INT8_PADDED_N}-wide padded scratch"
+                    )));
+                }
+                // Padded columns land in scratch only; the strided
+                // copy moves the real columns at the caller's stride.
+                self.launch_marlin_dense_gemm(
+                    dense,
+                    input,
+                    self.tensor(&repacked_q)?,
+                    self.tensor(&repacked_scale)?,
+                    &self.scratch.int8_padded,
+                    m,
+                    padded as u32,
+                    k,
+                )?;
+                return Ok(self.stream.copy_device_strided(
+                    &self.scratch.int8_padded,
+                    0,
+                    padded,
+                    output,
+                    0,
+                    n as usize,
+                    n as usize,
+                    m as usize,
+                )?);
+            }
+        }
         // Per-family override (`--gemm-triton-ops`, see `gemm_family`).
         // Static per executor, so CUDA-graph buckets capture the same
         // choice as eager steps.
@@ -6470,6 +6820,50 @@ fn read_range<'ctx, T: crate::cuda::Element>(
     Ok(host.as_slice()?.to_vec())
 }
 
+/// Builds the int8 copy of one uploaded BF16 `[rows, k]` weight:
+/// downloads it, quantizes with [`quantize_w8a16_rows`] (the
+/// package-time qkvz formula) and uploads the int8 rows plus FP32
+/// per-row scales under `q_name` / `scale_name`. The BF16 tensor
+/// stays resident. Caller synchronizes when the copies must be
+/// complete (the Marlin repack does).
+#[allow(clippy::too_many_arguments)]
+fn quantize_bf16_tensor<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+    weight_name: &str,
+    q_name: &str,
+    scale_name: &str,
+    rows: usize,
+    k: usize,
+) -> Result<(), ExecutorError> {
+    let Some(TensorBuffer::Bf16(buffer)) = tensors.get(weight_name) else {
+        return Err(ExecutorError::MissingTensor(weight_name.to_owned()));
+    };
+    // shortcut: shorter tensors are zero-padded so the mock's 1-element placeholders load;
+    // real packages are SHA-256 checked against their manifest shapes before this point.
+    if buffer.len() > rows * k {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "{weight_name} has {} elements, expected {}",
+            buffer.len(),
+            rows * k
+        )));
+    }
+    let mut bits = read_range(stream, buffer, 0, buffer.len())?;
+    bits.resize(rows * k, 0);
+    let mut quantized = vec![0_i8; rows * k];
+    let mut scales = vec![0.0_f32; rows];
+    quantize_w8a16_rows(&bits, k, &mut quantized, &mut scales)?;
+    let q_bytes: Vec<u8> = quantized.iter().map(|value| *value as u8).collect();
+    upload_tensor(ctx, stream, q_name, DType::I8, &q_bytes, tensors)?;
+    let scale_bytes: Vec<u8> = scales
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    upload_tensor(ctx, stream, scale_name, DType::F32, &scale_bytes, tensors)?;
+    Ok(())
+}
+
 /// Builds the int8 shared-expert copies for one layer from its uploaded
 /// BF16 weights (Unit WW). The BF16 tensors stay resident: steps above
 /// the GEMV M bound and the default path keep using them.
@@ -6495,44 +6889,15 @@ fn quantize_shared_expert<'ctx>(
             SHARED_DOWN_K,
         ),
     ] {
-        let name = format!("layers.{layer}.mlp.{weight}");
-        let Some(TensorBuffer::Bf16(buffer)) = tensors.get(&name) else {
-            return Err(ExecutorError::MissingTensor(name));
-        };
-        // shortcut: shorter tensors are zero-padded so the mock's 1-element placeholders load;
-        // real packages are SHA-256 checked against their manifest shapes before this point.
-        if buffer.len() > rows * k {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "{name} has {} elements, expected {}",
-                buffer.len(),
-                rows * k
-            )));
-        }
-        let mut bits = read_range(stream, buffer, 0, buffer.len())?;
-        bits.resize(rows * k, 0);
-        let mut quantized = vec![0_i8; rows * k];
-        let mut scales = vec![0.0_f32; rows];
-        quantize_w8a16_rows(&bits, k, &mut quantized, &mut scales)?;
-        let q_bytes: Vec<u8> = quantized.iter().map(|value| *value as u8).collect();
-        upload_tensor(
+        quantize_bf16_tensor(
             ctx,
             stream,
+            tensors,
+            &format!("layers.{layer}.mlp.{weight}"),
             &format!("layers.{layer}.mlp.{q_name}"),
-            DType::I8,
-            &q_bytes,
-            tensors,
-        )?;
-        let scale_bytes: Vec<u8> = scales
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        upload_tensor(
-            ctx,
-            stream,
             &format!("layers.{layer}.mlp.{scale_name}"),
-            DType::F32,
-            &scale_bytes,
-            tensors,
+            rows,
+            k,
         )?;
     }
     stream.record_event()?.synchronize()?;
@@ -6854,6 +7219,13 @@ struct Scratch<'ctx> {
     expert_block_count: DeviceBuffer<'ctx, i32>,
     expert_act: DeviceBuffer<'ctx, u16>,
     expert_partial: DeviceBuffer<'ctx, u16>,
+    /// Padded-N landing rows for int8-projection Marlin GEMMs whose N
+    /// is not a multiple of 128 (Unit AAA): Marlin writes
+    /// [`INT8_PADDED_N`]-wide rows here and `gemm` strided-copies the
+    /// real columns into the caller's buffer, so no consumer ever
+    /// sees the padded stride or columns. One dummy element when no
+    /// selected shape needs padding.
+    int8_padded: DeviceBuffer<'ctx, u16>,
     shared_gate_up: DeviceBuffer<'ctx, u16>,
     shared_hidden: DeviceBuffer<'ctx, u16>,
     shared_output: DeviceBuffer<'ctx, u16>,
@@ -6888,7 +7260,12 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
-    fn device_bytes(layers: usize, final_head: bool, diagnostics: bool) -> usize {
+    fn device_bytes(
+        layers: usize,
+        final_head: bool,
+        diagnostics: bool,
+        int8_padded: bool,
+    ) -> usize {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
         // Head scratch exists only with --final-head (rank 0 never allocates the logits row).
@@ -6934,12 +7311,18 @@ impl<'ctx> Scratch<'ctx> {
         let injections = (layers.saturating_sub(1) * flat).max(1)
             * (2 * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS) + 4);
         // The three dummy head elements (2 + 2 + 4 bytes) when the head is unused,
-        // and one dummy diagnostics element without --dump-worst.
+        // one dummy diagnostics element without --dump-worst, and the
+        // int8 padded rows (flat * INT8_PADDED_N BF16, or one dummy).
         2 * bf16
             + 4 * four_byte
             + injections
             + if final_head { 0 } else { 8 }
             + if diagnostics { 0 } else { 2 }
+            + if int8_padded {
+                2 * flat * INT8_PADDED_N
+            } else {
+                2
+            }
     }
 
     /// Step-output snapshots are kept for every executed layer.
@@ -6948,6 +7331,7 @@ impl<'ctx> Scratch<'ctx> {
         layers: usize,
         final_head: bool,
         diagnostics: bool,
+        int8_padded: bool,
     ) -> Result<Self, ExecutorError> {
         let flat = MAX_TOKENS * MAX_REQUESTS;
         let outputs = flat * layers;
@@ -6988,6 +7372,7 @@ impl<'ctx> Scratch<'ctx> {
             expert_block_count: ctx.allocate(1)?,
             expert_act: ctx.allocate(flat * 10 * 640)?,
             expert_partial: ctx.allocate(flat * 10 * HIDDEN_SIZE)?,
+            int8_padded: ctx.allocate(if int8_padded { flat * INT8_PADDED_N } else { 1 })?,
             shared_gate_up: ctx.allocate(flat * 1280)?,
             shared_hidden: ctx.allocate(flat * 640)?,
             shared_output: ctx.allocate(flat * HIDDEN_SIZE)?,
