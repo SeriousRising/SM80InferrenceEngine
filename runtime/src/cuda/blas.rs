@@ -8,7 +8,10 @@ use super::cublaslt::{CublasLt, Handle, Plan};
 use super::tuning::{CublasMeasurement, CublasShape, CublasTuning, CublasTuningMetadata};
 use super::{Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
-pub(crate) const TUNING_BATCH_REPETITIONS: usize = 16;
+/// Matmuls per timed sample. One: the 64 MiB L2-flush memset queued before the start event
+/// keeps the GPU busy while the host enqueues the matmul, so launch latency stays out of the
+/// interval and every sample reads cold weights (a batch would re-read L2-warm weights).
+pub(crate) const TUNING_BATCH_REPETITIONS: usize = 1;
 pub(crate) const TUNING_L2_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
