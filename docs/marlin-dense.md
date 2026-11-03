@@ -63,7 +63,7 @@ per row. The GPU repack at load, per tensor:
 
 N is padded to a multiple of 128 (Marlin's largest thread_n tile;
 repack itself needs 64, K needs 16). qkvz (16384) and both draft
-heads (248320 full vocab, 65536 pruned rows) need no padding.
+heads (248320 full vocab; pruned heads are padded to a multiple of 128 rows) need no extra padding.
 
 **What stays resident:** the originals. The Triton W8A16 path still
 serves M>16 and the tuner, so repacked copies live next to them
