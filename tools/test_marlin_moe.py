@@ -184,6 +184,100 @@ def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared):
     return best[0], sms * best_count, best[1]
 
 
+def align_reference(ids, tokens):
+    """Transcription of the pre-RR serial marlin_moe_align8 (thread 0 did
+    the prefix sum, the full sentinel fill and the cursor scatter). The
+    parallel kernel must reproduce every element Marlin reads: sorted ids
+    and expert ids up to the padded total, plus the total itself."""
+    pairs = tokens * TOPK
+    counts = [0] * E
+    for expert in ids:
+        if 0 <= expert < E:
+            counts[expert] += 1
+    offsets = [0] * (E + 1)
+    for expert in range(E):
+        offsets[expert + 1] = offsets[expert] + (counts[expert] + 7) // 8 * 8
+    total = offsets[E]
+    sorted_ids = [pairs] * total
+    expert_ids = [-1] * (total // 8)
+    for expert in range(E):
+        for index in range(offsets[expert], offsets[expert + 1], 8):
+            expert_ids[index // 8] = expert
+    cursors = offsets[:-1]
+    for pair, expert in enumerate(ids):
+        if 0 <= expert < E:
+            sorted_ids[cursors[expert]] = pair
+            cursors[expert] += 1
+    return sorted_ids, expert_ids, total
+
+
+def check_align(driver, functions, stream, device):
+    poison = -777
+    cases = []
+    for tokens in range(1, 6):
+        pairs = tokens * TOPK
+        cases.append((f"M={tokens} spread", tokens,
+                      [(pair * 37 + pair // 10 * 11) % E for pair in range(pairs)]))
+        cases.append((f"M={tokens} shared", tokens,
+                      [(pair * 37 + pair // 10 * 11) % 64 for pair in range(pairs)]))
+    # More pairs than the 256-thread block: exercises multi-round pair loops and ranks.
+    for tokens in (26, 80):
+        pairs = tokens * TOPK
+        cases.append((f"M={tokens} spread", tokens,
+                      [(pair * 37 + pair // 10 * 11) % E for pair in range(pairs)]))
+        cases.append((f"M={tokens} shared", tokens,
+                      [(pair * 37 + pair // 10 * 11) % 16 for pair in range(pairs)]))
+    cases.append(("all one expert", 5, [511] * 50))
+    cases.append(("descending experts", 3, [E - 1 - pair for pair in range(30)]))
+    cases.append(("invalid ids skipped", 2,
+                  [-1, 512, 70000, 3, -5] + [pair % E for pair in range(15)]))
+    cases.append(("expert 0 only, partial block", 1, [0] * 10))
+    for label, tokens, ids_host in cases:
+        ids = torch.tensor(ids_host, dtype=torch.int32, device=device)
+        sorted_ids = torch.full((MAX_PADDED,), poison, dtype=torch.int32, device=device)
+        expert_ids = torch.full((MAX_BLOCKS,), poison, dtype=torch.int32, device=device)
+        padded = torch.full((1,), poison, dtype=torch.int32, device=device)
+        launch(driver, functions, "marlin_moe_align8", (1, 1, 1), 256, 0,
+               [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream)
+        torch.cuda.synchronize()
+        expected_sorted, expected_experts, expected_total = align_reference(ids_host, tokens)
+        total = int(padded.item())
+        assert total == expected_total, f"{label}: padded {total} != {expected_total}"
+        actual_sorted = sorted_ids[:total].tolist()
+        actual_experts = expert_ids[: total // 8].tolist()
+        assert actual_sorted == expected_sorted, f"{label}: sorted ids differ from the serial kernel"
+        assert actual_experts == expected_experts, f"{label}: expert ids differ from the serial kernel"
+        # Past the padded total the parallel kernel writes nothing (Marlin
+        # never reads there); the poison must survive untouched.
+        assert bool((sorted_ids[total:] == poison).all()), f"{label}: sorted tail written"
+        assert bool((expert_ids[total // 8:] == poison).all()), f"{label}: expert tail written"
+        print(f"PASS align {label}: total={total} bit-identical to the serial kernel", flush=True)
+
+    # Timing smoke (reported, not asserted): the serial kernel measured
+    # ~62 us/layer in perf-step; the parallel target is <= 10 us.
+    tokens = 5
+    ids = torch.tensor([(pair * 37 + pair // 10 * 11) % E for pair in range(tokens * TOPK)],
+                       dtype=torch.int32, device=device)
+    sorted_ids = torch.empty(MAX_PADDED, dtype=torch.int32, device=device)
+    expert_ids = torch.empty(MAX_BLOCKS, dtype=torch.int32, device=device)
+    padded = torch.zeros(1, dtype=torch.int32, device=device)
+    for _ in range(20):
+        launch(driver, functions, "marlin_moe_align8", (1, 1, 1), 256, 0,
+               [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream)
+    torch.cuda.synchronize()
+    start, end = torch.cuda.Event(True), torch.cuda.Event(True)
+    repetitions = 200
+    start.record()
+    for _ in range(repetitions):
+        launch(driver, functions, "marlin_moe_align8", (1, 1, 1), 256, 0,
+               [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream)
+    end.record()
+    torch.cuda.synchronize()
+    print(f"INFO align timing: {start.elapsed_time(end) / repetitions * 1000:.1f} us/launch "
+          f"(mean of {repetitions}, launch overhead included; serial ~62 us, target <= 10 us)",
+          flush=True)
+
+
 def check_moe(driver, functions, sms, max_shared, stream, device):
     from kernels.layer0 import moe
 
@@ -283,6 +377,7 @@ def main():
     max_shared = driver.attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     check_preprocessing(driver, functions, sms, stream, args.device)
+    check_align(driver, functions, stream, args.device)
     check_moe(driver, functions, sms, max_shared, stream, args.device)
     print("PASS Marlin MoE M=1..5 against the existing Triton reference", flush=True)
 

@@ -1719,6 +1719,10 @@ pub(crate) mod mock {
                     "marlin_moe_align8" => (7, &[4, 5, 6]),
                     "bf16_gemm_kernel" => (6, &[3, 4, 5]),
                     "w8a16_gemm_kernel" => (7, &[4, 5, 6]),
+                    // Triton expert projections, for the hybrid backend's
+                    // original-vs-repacked weight pointer checks.
+                    "nvfp4_gate_up_kernel" => (10, &[9]),
+                    "nvfp4_down_kernel" => (11, &[10]),
                     _ => (0, &[]),
                 };
                 let mut arguments = Vec::with_capacity(count);

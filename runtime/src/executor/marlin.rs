@@ -12,6 +12,14 @@ pub(crate) const MAX_PAIRS: usize = 800;
 pub(crate) const MAX_TOKENS_PADDED: usize = MAX_PAIRS + EXPERTS * 7;
 pub(crate) const MAX_M_BLOCKS: usize = MAX_TOKENS_PADDED / 8;
 pub(crate) const REPACK_PEAK_BYTES: usize = 1_415_577_600;
+/// Extra resident bytes per layer when the hybrid backend keeps the
+/// ModelOpt originals next to the repacked copies: repacked weights and
+/// scales are byte-identical in size to the originals (together
+/// `REPACK_PEAK_BYTES`), plus one FP32 global-scale vector per projection.
+pub(crate) const HYBRID_LAYER_EXTRA_BYTES: usize = REPACK_PEAK_BYTES + 2 * EXPERTS * 4;
+/// Suffix of the repacked tensor names in hybrid mode, where the bare
+/// package names keep the ModelOpt originals for the Triton path.
+pub(crate) const HYBRID_SUFFIX: &str = ".marlin";
 const STAGES: u32 = 4;
 const GROUP_SIZE: u32 = 16;
 
@@ -228,11 +236,16 @@ impl<'ctx> MarlinBackend<'ctx> {
         &self.locks
     }
 
+    /// Repacks one layer's expert projections. With `keep_original` the
+    /// repacked tensors land under `HYBRID_SUFFIX` names and the package
+    /// tensors stay untouched (hybrid backend); otherwise they replace
+    /// the originals, which are released after the stream fence.
     pub fn preprocess_layer(
         &self,
         stream: &Stream<'ctx>,
         tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
         layer: u32,
+        keep_original: bool,
     ) -> Result<(), ExecutorError> {
         for projection in [Projection::GateUp, Projection::Down] {
             let prefix = format!("layers.{layer}.mlp.experts.{}", projection.name());
@@ -302,9 +315,16 @@ impl<'ctx> MarlinBackend<'ctx> {
                 ],
             )?;
             stream.synchronize()?;
-            tensors.insert(weight_name, TensorBuffer::U8(weight_out));
-            tensors.insert(scale_name, TensorBuffer::U8(scales_out));
-            tensors.insert(global_name, TensorBuffer::F32(globals_out));
+            let stored = |name: String| {
+                if keep_original {
+                    format!("{name}{HYBRID_SUFFIX}")
+                } else {
+                    name
+                }
+            };
+            tensors.insert(stored(weight_name), TensorBuffer::U8(weight_out));
+            tensors.insert(stored(scale_name), TensorBuffer::U8(scales_out));
+            tensors.insert(stored(global_name), TensorBuffer::F32(globals_out));
         }
         Ok(())
     }

@@ -1,8 +1,10 @@
 /// Kernels every package needs; PLE_KERNEL_NAMES are required only when a layer has PLE.
-pub(crate) const KERNEL_NAMES: [&str; 17] = [
+pub(crate) const KERNEL_NAMES: [&str; 19] = [
     "hc_combine",
     "hc_gemma_rms_norm",
     "bf16_gemm",
+    "bf16_gemv_splitk",
+    "bf16_gemv_reduce",
     "hc_lowrank_silu",
     "hc_gated_mix",
     "w8a16_gemm",
@@ -45,6 +47,20 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("M", "i32"),
         ("N", "i32"),
         ("K", "i32"),
+    ];
+    const BF16_GEMV_SPLITK: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("w_ptr", "*bf16"),
+        ("partial_ptr", "*fp32"),
+        ("M", "i32"),
+        ("N", "i32"),
+        ("K", "i32"),
+    ];
+    const BF16_GEMV_REDUCE: &[(&str, &str)] = &[
+        ("partial_ptr", "*fp32"),
+        ("out_ptr", "*bf16"),
+        ("M", "i32"),
+        ("N", "i32"),
     ];
     const LOWRANK: &[(&str, &str)] = &[("x_ptr", "*bf16"), ("out_ptr", "*bf16")];
     const GATED_MIX: &[(&str, &str)] = &[
@@ -192,6 +208,8 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "hc_combine" => Some(HC_COMBINE),
         "hc_gemma_rms_norm" => Some(HC_NORM),
         "bf16_gemm" => Some(BF16_GEMM),
+        "bf16_gemv_splitk" => Some(BF16_GEMV_SPLITK),
+        "bf16_gemv_reduce" => Some(BF16_GEMV_REDUCE),
         "hc_lowrank_silu" => Some(LOWRANK),
         "hc_gated_mix" => Some(GATED_MIX),
         "w8a16_gemm" => Some(W8A16),

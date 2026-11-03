@@ -1560,14 +1560,27 @@ fn tuning_routing() -> MoeTuningRouting {
 }
 
 fn w8a16_launch(executor: &mut Layer0Executor<'_>, tokens: usize) -> mock::LaunchRecord {
-    let request = executor.acquire().unwrap();
+    w8a16_launch_flat(executor, &[tokens])
+}
+
+fn w8a16_launch_flat(executor: &mut Layer0Executor<'_>, tokens: &[usize]) -> mock::LaunchRecord {
+    let requests: Vec<_> = (0..tokens.len())
+        .map(|_| executor.acquire().unwrap())
+        .collect();
+    let decodes: Vec<_> = requests
+        .iter()
+        .zip(tokens)
+        .map(|(request, tokens)| decode(*request, *tokens))
+        .collect();
     mock::clear_launches();
-    executor.step(&[decode(request, tokens)]).unwrap();
-    executor.commit(request, 0).unwrap();
-    executor.release(request).unwrap();
+    executor.step(&decodes).unwrap();
+    for request in requests {
+        executor.commit(request, 0).unwrap();
+        executor.release(request).unwrap();
+    }
     mock::launches()
         .into_iter()
-        .find(|launch| launch.name == "w8a16_gemm_kernel")
+        .find(|launch| launch.name.starts_with("w8a16_gem"))
         .unwrap()
 }
 
@@ -2000,8 +2013,9 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 20 kernels (16 + two PLE kernels + MoE alignment + lm_argmax), 17 W8A16 and 2 x 11 MoE variants.
-    assert_eq!(resolved, 20 + 17 + 22);
+    // 22 kernels (16 + two PLE + MoE alignment + lm_argmax + two BF16 GEMV stages),
+    // 21 dense variants (18 W8A16 and three BF16), and 2 x 11 MoE variants.
+    assert_eq!(resolved, 22 + 21 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -2039,7 +2053,7 @@ fn manifest_variants_are_validated() {
             .unwrap()
             .variants
             .len(),
-        17
+        18
     );
     let changes: [&dyn Fn(&mut serde_json::Value); 5] = [
         &|variants| variants[1]["name"] = variants[0]["name"].clone(),
@@ -2062,16 +2076,17 @@ fn tune_times_every_w8a16_build_at_each_m() {
     mock::clear_launches();
     let tuning = executor.tune_w8a16(&[1, 48], 2).unwrap();
     let launches = mock::launches();
-    assert_eq!(launches.len(), 2 * 18 * (3 + 2));
+    assert_eq!(launches.len(), (19 + 18) * (3 + 2));
     assert!(
         launches
             .iter()
-            .all(|launch| launch.name == "w8a16_gemm_kernel")
+            .all(|launch| launch.name.starts_with("w8a16_gem"))
     );
     assert_eq!(launches[0].grid, [1, 256, 1]);
     assert_eq!(launches[5].grid, [1, 1024, 1]);
-    assert_eq!(launches[90].grid, [3, 256, 1]);
-    assert_eq!(tuning.measurements.len(), 36);
+    assert_eq!(launches[90].grid, [512, 1, 1]);
+    assert_eq!(launches[95].grid, [3, 256, 1]);
+    assert_eq!(tuning.measurements.len(), 37);
     assert!(
         tuning
             .measurements
@@ -2089,6 +2104,29 @@ fn tune_times_every_w8a16_build_at_each_m() {
     );
     assert!(executor.tune_w8a16(&[81], 1).is_err());
     assert!(executor.tune_w8a16(&[1], 0).is_err());
+}
+
+#[test]
+fn w8a16_gemv_tuning_is_limited_to_m5() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = write_tuning(&directory, &[(5, "gemv_n32_k128_w4"), (16, "default")]);
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    for tokens in [1, 5] {
+        let launch = w8a16_launch(&mut executor, tokens);
+        assert_eq!(launch.name, "w8a16_gemv_kernel");
+        assert_eq!((launch.grid, launch.block), ([512, 1, 1], [128, 1, 1]));
+    }
+    let launch = w8a16_launch_flat(&mut executor, &[3, 3]);
+    assert_eq!(launch.name, "w8a16_gemm_kernel");
+    assert_eq!(launch.grid, [1, 256, 1]);
+
+    let bad = write_tuning(&directory, &[(6, "gemv_n32_k128_w4")]);
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &bad),
+        Err(ExecutorError::Tuning(message)) if message.contains("m_max <= 5")
+    ));
 }
 
 #[test]
@@ -5050,7 +5088,7 @@ fn mtp_w8a16_head_is_budgeted_and_uses_quantized_buffers() {
             "hc_lowrank_silu_kernel",
             "bf16_gemm_kernel",
             "hc_gated_mix_kernel",
-            "w8a16_gemm_kernel",
+            "w8a16_gemv_kernel",
             "lm_argmax_kernel",
         ]
     );
@@ -6074,4 +6112,315 @@ fn marlin_backend_repacks_then_launches_all_decode_shapes() {
                     && launch.grid == [tokens as u32 * 10, 1, 1])
         );
     }
+}
+
+#[test]
+fn gemm_family_parse_and_selection_rules() {
+    assert_eq!(
+        GemmFamily::parse_list("hc,router").unwrap(),
+        [GemmFamily::Hc, GemmFamily::Router]
+    );
+    assert_eq!(
+        GemmFamily::parse_list(" hc ,hc, shared ").unwrap(),
+        [GemmFamily::Hc, GemmFamily::SharedExpert]
+    );
+    assert_eq!(GemmFamily::parse_list("all").unwrap(), GemmFamily::ALL);
+    assert!(GemmFamily::parse_list("").is_err());
+    assert!(GemmFamily::parse_list("hc,bogus").is_err());
+
+    // No cuBLAS handle: everything is Triton, family or not.
+    assert!(gemm_use_triton(false, None, &[]));
+    assert!(gemm_use_triton(false, Some(GemmFamily::Hc), &[]));
+    // cuBLAS loaded: default (empty override) is unchanged, family-less
+    // GEMMs stay on cuBLAS, only named families move.
+    assert!(!gemm_use_triton(true, Some(GemmFamily::Hc), &[]));
+    assert!(!gemm_use_triton(true, None, &[GemmFamily::Hc]));
+    assert!(gemm_use_triton(
+        true,
+        Some(GemmFamily::Hc),
+        &[GemmFamily::Hc]
+    ));
+    assert!(!gemm_use_triton(
+        true,
+        Some(GemmFamily::Router),
+        &[GemmFamily::Hc]
+    ));
+
+    // hc projections are found by weight name in every section (QSA-plan
+    // mixes, final mixer); everything else follows the perf section.
+    assert_eq!(
+        gemm_family(
+            "layers.3.attn_hyper_connection.input_mix_weight_up.weight",
+            perf::TimingSection::QsaAttention
+        ),
+        Some(GemmFamily::Hc)
+    );
+    assert_eq!(
+        gemm_family(
+            "hyper_connection_mixer.input_mix_weight_down.weight",
+            perf::TimingSection::FinalHead
+        ),
+        Some(GemmFamily::Hc)
+    );
+    assert_eq!(
+        gemm_family("lm_head.weight", perf::TimingSection::FinalHead),
+        Some(GemmFamily::FinalHead)
+    );
+    assert_eq!(
+        gemm_family("layers.0.mlp.gate.weight", perf::TimingSection::Router),
+        Some(GemmFamily::Router)
+    );
+    assert_eq!(
+        gemm_family(
+            "layers.0.mlp.shared_expert.down_proj.weight",
+            perf::TimingSection::Moe
+        ),
+        Some(GemmFamily::SharedExpert)
+    );
+    assert_eq!(
+        gemm_family("mtp.fc_hidden.weight", perf::TimingSection::FinalHead),
+        None
+    );
+
+    assert!(!MoeBackend::Triton.use_marlin_for(1));
+    assert!(!MoeBackend::Triton.use_marlin_for(5));
+    assert!(MoeBackend::Marlin.use_marlin_for(1));
+    assert!(!MoeBackend::MarlinHybrid.use_marlin_for(1));
+    assert!(MoeBackend::MarlinHybrid.use_marlin_for(2));
+    assert!(MoeBackend::MarlinHybrid.use_marlin_for(80));
+}
+
+#[test]
+fn gemm_triton_ops_moves_only_the_named_families() {
+    // (override, Triton bf16 grids in step order, remaining cuBLAS GEMMs)
+    // at 4 requests x 5 tokens = M 20, tiles = 2 (see `golden`).
+    type GemmCase = (&'static [GemmFamily], &'static [[u32; 3]], usize);
+    let cases: &[GemmCase] = &[
+        (
+            &[GemmFamily::Hc],
+            &[[2, 11, 1], [2, 320, 1], [2, 11, 1], [2, 320, 1]],
+            6,
+        ),
+        (
+            &[GemmFamily::Router, GemmFamily::SharedExpert],
+            &[[2, 16, 1], [2, 40, 1], [2, 80, 1], [2, 1, 1]],
+            6,
+        ),
+    ];
+    for (families, expected_grids, expected_cublas) in cases {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            gemm_triton_families: families.to_vec(),
+            kernel_timing: true,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+        let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 5)).collect();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        let (_, timing) = executor.step_timed(&decodes).unwrap();
+
+        let triton_grids: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name == "bf16_gemm_kernel")
+            .map(|launch| launch.grid)
+            .collect();
+        assert_eq!(&triton_grids, expected_grids, "families {families:?}");
+        let names: Vec<_> = timing
+            .kernels
+            .iter()
+            .map(|kernel| kernel.name.as_str())
+            .collect();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| **name == "cublas_bf16_gemm")
+                .count(),
+            *expected_cublas,
+            "families {families:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|name| **name == "bf16_gemm").count(),
+            expected_grids.len(),
+            "families {families:?}"
+        );
+    }
+}
+
+#[test]
+fn gdn_triton_route_uses_gemv_only_at_m5_or_less() {
+    for tokens in [1usize, 5] {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            gemm_triton_families: vec![GemmFamily::Gdn],
+            qkvz_bf16: Some(true),
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        executor.step(&[decode(request, tokens)]).unwrap();
+        let launches: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name.starts_with("bf16_gem"))
+            .map(|launch| (launch.name, launch.grid))
+            .collect();
+        assert_eq!(
+            launches,
+            [
+                ("bf16_gemv_kernel".to_owned(), [512, 1, 1]),
+                ("bf16_gemv_splitk_kernel".to_owned(), [6, 8, 1]),
+                (
+                    "bf16_gemv_reduce_kernel".to_owned(),
+                    [((tokens * 96).div_ceil(256)) as u32, 1, 1],
+                ),
+                ("bf16_gemv_splitk_kernel".to_owned(), [80, 5, 1]),
+                (
+                    "bf16_gemv_reduce_kernel".to_owned(),
+                    [((tokens * 2560).div_ceil(256)) as u32, 1, 1],
+                ),
+            ]
+        );
+        assert_eq!(
+            crate::cuda::cublaslt::mock::calls()
+                .iter()
+                .filter(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Matmul { .. }))
+                .count(),
+            8
+        );
+    }
+
+    for (backend, families) in [
+        (GemmBackend::MockCublas, vec![GemmFamily::Gdn]),
+        (GemmBackend::Triton, Vec::new()),
+    ] {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: backend,
+            gemm_triton_families: families,
+            qkvz_bf16: Some(true),
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        let decodes = if options.gemm == GemmBackend::Triton {
+            vec![decode(request, 1)]
+        } else {
+            let second = executor.acquire().unwrap();
+            vec![decode(request, 3), decode(second, 3)]
+        };
+        mock::clear_launches();
+        executor.step(&decodes).unwrap();
+        let launches: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name.starts_with("bf16_gem"))
+            .map(|launch| (launch.name, launch.grid))
+            .collect();
+        if options.gemm == GemmBackend::Triton {
+            assert_eq!(launches.len(), 11);
+            assert!(launches.iter().all(|(name, _)| name == "bf16_gemm_kernel"));
+            assert_eq!(launches[2].1, [1, 512, 1]);
+            assert_eq!(launches[3].1, [1, 3, 1]);
+            assert_eq!(launches[4].1, [1, 80, 1]);
+        } else {
+            assert_eq!(
+                launches,
+                [
+                    ("bf16_gemm_kernel".to_owned(), [1, 512, 1]),
+                    ("bf16_gemm_kernel".to_owned(), [1, 3, 1]),
+                    ("bf16_gemm_kernel".to_owned(), [1, 80, 1]),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn marlin_hybrid_keeps_both_layouts_and_splits_at_m1() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let options = ExecutorOptions {
+        moe_backend: MoeBackend::MarlinHybrid,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    assert!(executor.footprint.weights >= marlin::HYBRID_LAYER_EXTRA_BYTES);
+
+    let tensor_address = |name: &str| match executor.tensors.get(name) {
+        Some(TensorBuffer::U8(buffer)) => buffer.address(),
+        _ => panic!("missing U8 tensor {name}"),
+    };
+    let original = tensor_address("layers.0.mlp.experts.w13_weight");
+    let repacked = tensor_address("layers.0.mlp.experts.w13_weight.marlin");
+    assert_ne!(original, repacked);
+
+    // M == 1: the Triton experts read the original ModelOpt tensors and
+    // no Marlin kernel launches.
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(request, 1)]).unwrap();
+    let launches = mock::launches();
+    let gate_up = launches
+        .iter()
+        .find(|launch| launch.name == "nvfp4_gate_up_kernel")
+        .expect("Triton gate_up at M=1");
+    assert_eq!(gate_up.arguments[1], original);
+    assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name.starts_with("marlin_"))
+    );
+
+    // M >= 2: Marlin reads the `.marlin` copies; no Triton expert kernel.
+    for tokens in 2..=5 {
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        executor.step(&[decode(request, tokens)]).unwrap();
+        let launches = mock::launches();
+        assert!(
+            !launches
+                .iter()
+                .any(|launch| launch.name.starts_with("nvfp4_")),
+            "tokens {tokens}"
+        );
+        let gemms: Vec<_> = launches
+            .iter()
+            .filter(|launch| launch.name == "marlin_nvfp4_m8_k64_n128_t128")
+            .collect();
+        assert_eq!(gemms.len(), 2, "tokens {tokens}");
+        assert_eq!(gemms[0].arguments[1], repacked, "tokens {tokens}");
+    }
+}
+
+#[test]
+fn moe_tuning_is_rejected_for_pure_marlin_but_loaded_for_hybrid() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let mut options = write_moe_tuning(&directory, &[("nvfp4_gate_up", 1, "default")]);
+    options.marlin_kernels = Some(marlin_directory.0.clone());
+
+    options.moe_backend = MoeBackend::Marlin;
+    assert!(matches!(
+        load_with(&ctx, &package, &directory, &options),
+        Err(ExecutorError::Tuning(_))
+    ));
+
+    options.moe_backend = MoeBackend::MarlinHybrid;
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    assert!(executor.moe_tuning.is_some());
 }

@@ -19,9 +19,15 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
-## Draft-only W8A16 lm_head (Unit SS, CPU only; GPU A/B pending)
+## GDN projection GEMV (Unit UU, merged 2026-11-03)
 
-`sm80-generate --draft-head w8a16` quantizes rank 1's BF16 lm_head once at load into a draft-only per-row int8 copy with FP32 scales and runs the existing W8A16 GEMM. The verify head remains BF16; default remains `--draft-head bf16`. Additional rank-1 device footprint is 636,692,480 bytes (0.593 GiB), included in the drafter's load-time memory check. Rust/NumPy quantization checks, the Triton interpreter GEMM check and mock-driver head-path tests pass. No GPU timing or acceptance has been measured; commands and the trade-off readout are in `docs/mtp.md` Unit SS.
+New W8A16 GEMV kernels (all M<=5 rows per program, 512-program grid, 128-bit weight loads) are selectable through the W8A16 tuning table; a tuner run on SM80 picks them for M<=4 and keeps the tiled `n32_k512_w4` build at M>=5. GDN projections per 24-layer rank: 1 token 2.92 -> 1.58 ms, 5 tokens 3.16 -> 2.83 ms. Long prompt with `--w8a16-tuning .local/timing/w8a16-tuning-uu.json`: greedy **15.3 ms/token** (from 18.9), MTP4 round 28.5 ms (from 29.3; tok/s on this run 91.5 because acceptance fell to 2.77 on different text — round time is the like-for-like number). BF16 GEMVs for the other GDN projections (`--gemm-triton-ops gdn`) are slower than cuBLASLt (3.69 ms at t5) and stay opt-in. Layers0-3 capture gate with BF16 qkvz and the BF16 GEMVs: 8/8 PASS.
+
+## Marlin align, GEMM routing (Unit RR, merged 2026-11-02)
+
+`marlin_moe_align8` is now block-parallel (scan + stable rank scatter): bit-identical to the serial kernel, 17 us per launch instead of ~62 us, so MoE at 5 tokens drops to 3.02 ms (rank 0) / 3.08 ms (rank 1) per 24 layers. Long prompt with ids identical to PP: greedy 18.9 ms/token, MTP4 29.3 ms/round, **95.4 tok/s** (round = rank 0 GPU 11.5 + rank 1 GPU 10.5 + drafter 5.8 ms).
+
+`--gemm-triton-ops hc,router,shared,qsa,gdn,ple,final|all` routes BF16 GEMM families to the Triton kernels under `--gemm cublas`; default off. Triton is ~3x slower at these M<=5 shapes (hc family 3.0 -> 9.1 ms/rank; everything 12.0 -> 22.0 ms/rank), but with the hc GEMMs on Triton the layers0-3 capture gate passes 8/8: the long-standing decode_000005 chained failure comes from cuBLAS rounding in the hc low-rank projections, not from a native-path bug. `--moe-backend marlin-hybrid` (Triton at M=1, Marlin at M>=2) needs both expert layouts and does not fit a 24-layer rank.
 
 ## Rank-0 staging (Unit PP, merged 2026-11-02)
 

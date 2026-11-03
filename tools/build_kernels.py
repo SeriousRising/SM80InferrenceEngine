@@ -60,6 +60,18 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                    {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64}, 4, 3,
                    "(cdiv(M, 16), cdiv(N, 32), 1)"),
         KernelSpec(
+            "bf16_gemv_splitk", dense.bf16_gemv_splitk_kernel,
+            {"x_ptr": "*bf16", "w_ptr": "*bf16", "partial_ptr": "*fp32", "M": "i32", "N": "i32", "K": "i32"},
+            {"BLOCK_N": 32, "BLOCK_K": 128, "SPLIT_K": 5}, 4, 3,
+            "(cdiv(N, 32), 5, 1)",
+        ),
+        KernelSpec(
+            "bf16_gemv_reduce", dense.bf16_gemv_reduce_kernel,
+            {"partial_ptr": "*fp32", "out_ptr": "*bf16", "M": "i32", "N": "i32"},
+            {"BLOCK_OUT": 256, "SPLIT_K": 5}, 4, 2,
+            "(cdiv(M * N, 256), 1, 1)",
+        ),
+        KernelSpec(
             "hc_lowrank_silu", hc.hc_lowrank_silu_kernel,
             {"x_ptr": "*bf16", "out_ptr": "*bf16"},
             {"R": 320, "HC": 4, "BLOCK_R": 512}, 4, 2, "(M, 1, 1)",
@@ -204,6 +216,8 @@ W8A16_TILES = tuple(
 
 def w8a16_variants(default: KernelSpec) -> list[tuple[str, KernelSpec]]:
     """Every W8A16 tile build except the one the manifest entry itself uses."""
+    from kernels.layer0 import dense
+
     variants = []
     for block_n, block_k, warps in W8A16_TILES:
         constants = {**default.constants, "BLOCK_N": block_n, "BLOCK_K": block_k}
@@ -214,6 +228,12 @@ def w8a16_variants(default: KernelSpec) -> list[tuple[str, KernelSpec]]:
             replace(default, constants=constants, num_warps=warps,
                     grid=f"(cdiv(M, 16), cdiv(N, {block_n}), 1)"),
         ))
+    variants.append((
+        "gemv_n32_k128_w4",
+        replace(default, function=dense.w8a16_gemv_kernel,
+                constants={"BLOCK_N": 32, "BLOCK_K": 128},
+                grid="(cdiv(N, 32), 1, 1)"),
+    ))
     return variants
 
 
@@ -435,6 +455,26 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         variants = []
         if spec.name == "w8a16_gemm":
             variants = w8a16_variants(spec)
+        elif spec.name == "bf16_gemm":
+            from kernels.layer0 import dense
+
+            variants = [(
+                "gemv_n32_k128_w4",
+                replace(spec, function=dense.bf16_gemv_kernel,
+                        constants={"BLOCK_N": 32, "BLOCK_K": 128},
+                        grid="(cdiv(N, 32), 1, 1)"),
+            )]
+        elif spec.name == "bf16_gemv_splitk":
+            variants = [(
+                "splitk8_n16_k128_w4",
+                replace(spec, constants={"BLOCK_N": 16, "BLOCK_K": 128, "SPLIT_K": 8},
+                        grid="(cdiv(N, 16), 8, 1)"),
+            )]
+        elif spec.name == "bf16_gemv_reduce":
+            variants = [(
+                "splitk8",
+                replace(spec, constants={**spec.constants, "SPLIT_K": 8}),
+            )]
         elif spec.name in ("nvfp4_gate_up", "nvfp4_down"):
             from kernels.layer0 import moe
 
