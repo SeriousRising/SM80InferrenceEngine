@@ -262,6 +262,8 @@ pub enum GdnKernels {
     #[default]
     Legacy,
     FusedExact,
+    /// Exact decode recurrence with smaller independent value tiles (Unit UUU).
+    FusedBatch,
     /// Chunked WY prefill (Unit EEE): decode/MTP steps keep the
     /// legacy sequence; generation prefill chunks above
     /// [`MAX_TOKENS`] use the token-parallel conv and the chunked
@@ -275,8 +277,12 @@ impl GdnKernels {
         match text {
             "legacy" => Ok(Self::Legacy),
             "fused-exact" => Ok(Self::FusedExact),
+            "fused-batch" => Ok(Self::FusedBatch),
             "chunk-prefill" => Ok(Self::ChunkPrefill),
-            _ => Err("--gdn-kernels must be legacy, fused-exact, or chunk-prefill".to_owned()),
+            _ => Err(
+                "--gdn-kernels must be legacy, fused-exact, fused-batch, or chunk-prefill"
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -2225,7 +2231,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 layers.len(),
                 head,
                 options.dump_worst.is_some(),
-                options.gdn_kernels == GdnKernels::FusedExact,
+                matches!(
+                    options.gdn_kernels,
+                    GdnKernels::FusedExact | GdnKernels::FusedBatch
+                ),
             ) + marlin_scratch
                 + marlin_dense_scratch,
             layer_inputs: if options.layer_inputs {
@@ -2475,7 +2484,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             HcKernels::Legacy => &[],
         };
         let fused_gdn_kernels: &[&str] = match options.gdn_kernels {
-            GdnKernels::FusedExact => &FUSED_GDN_KERNEL_NAMES,
+            GdnKernels::FusedExact | GdnKernels::FusedBatch => &FUSED_GDN_KERNEL_NAMES,
             GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
@@ -2489,6 +2498,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return Err(ExecutorError::Manifest(
                 "kernel set does not match the executor ABI".to_owned(),
+            ));
+        }
+        if options.gdn_kernels == GdnKernels::FusedBatch
+            && !kernels["gdn_recurrent_prepared"]
+                .variants
+                .iter()
+                .any(|build| build.name == "batch")
+        {
+            return Err(ExecutorError::Manifest(
+                "gdn_recurrent_prepared has no batch build; rebuild the layer-0 kernel set"
+                    .to_owned(),
             ));
         }
         for name in ["nvfp4_gate_up", "nvfp4_down"] {
@@ -2642,7 +2662,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     layers.len(),
                     head,
                     options.dump_worst.is_some(),
-                    options.gdn_kernels == GdnKernels::FusedExact,
+                    matches!(
+                        options.gdn_kernels,
+                        GdnKernels::FusedExact | GdnKernels::FusedBatch
+                    ),
                 )?,
                 layers,
                 states,
@@ -5257,7 +5280,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Decode requests carry <= MAX_TOKENS rows each and the fused kernels
         // index every sequence by query_starts, so any decode batch qualifies;
         // prefill steps (any size since batched prefill) need the final-state-only builds.
-        if self.gdn_kernels == GdnKernels::FusedExact && !self.step_kind.get().is_prefill() {
+        if matches!(
+            self.gdn_kernels,
+            GdnKernels::FusedExact | GdnKernels::FusedBatch
+        ) && !self.step_kind.get().is_prefill()
+        {
             self.launch(
                 "gdn_conv_prepare",
                 tokens,
@@ -5290,8 +5317,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (CONV_DIM as i64).into(),
                 ],
             )?;
-            self.launch(
+            let recurrent = &self.kernels["gdn_recurrent_prepared"];
+            let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
+                recurrent
+                    .variants
+                    .iter()
+                    .find(|build| build.name == "batch")
+                    .expect("validated batch build")
+            } else {
+                recurrent
+            };
+            self.launch_spec(
                 "gdn_recurrent_prepared",
+                recurrent,
                 tokens,
                 batch,
                 1,

@@ -40,4 +40,162 @@ Two designs were considered. Final-only snapshots plus exact prefix recomputatio
 
 ## Candidate and gates
 
-Implementation and verification results will be recorded here before handoff. The proposed opt-in mode is `--gdn-kernels fused-batch`. It reuses exact convolution preparation and the same recurrent arithmetic with a smaller value tile. GPU bit-identity is mandatory. Do not accept a tolerance or near-tie exception for this change.
+The opt-in mode is `--gdn-kernels fused-batch`. It reuses exact convolution preparation and the same recurrent arithmetic with a smaller value tile. GPU bit-identity is mandatory. Do not accept a tolerance or near-tie exception for this change.
+
+## Opt in to the smaller value tile
+
+`--gdn-kernels fused-batch` selects the `gdn_recurrent_prepared/batch` manifest variant for every decode step. Its grid is `(1,8,B*48)` instead of `(1,4,B*48)`. Only `BV` changes, from 32 to 16. `BK=128`, four warps, the token loop, the state layout, all five snapshot destinations, and every arithmetic expression stay the same. The convolution prepare and gated normalization kernels are reused. Prefill still uses the final-state-only legacy builds.
+
+The generated TTGIR for both recurrent builds uses `sizePerThread=[1,1]`, `threadsPerWarp=[1,32]`, `warpsPerCTA=[1,4]`, and key-first order. Each warp accesses 32 adjacent FP32 keys, and four warps cover the 128-key row. This is already coalesced. Halving the number of value rows preserves the key reduction grouping and order. Vectorization was not selected because changing the lane layout could change reduction order. The candidate has 64 registers/thread and 256 shared bytes, versus 128 registers/thread and 512 shared bytes for the baseline. Both have zero spill stores and loads. Instruction issue, memory-latency hiding, and real bandwidth remain device questions.
+
+No new persistent buffers or commit launches are needed. Scratch allocation and memory budgeting treat both fused modes identically. The executor checks for the batch variant when loading `fused-batch`, with a rebuild error if it is missing. Older manifests still load for `fused-exact`. The regenerated layer-0 manifest adds one build to the same 32 top-level kernels. Every previous build entry is unchanged, including its hash.
+
+The mode is immutable per executor. Each executor owns its graph cache. Existing graph keys fix batch and rows per request, and thus the recurrent grid. Slot order and accepted counts remain staged device data on capture and replay. No graph key field or commit protocol changes. Uneven lengths stay eager, as before.
+
+## CPU verification and mutations
+
+The interpreter test compares bytes, including FP32 state bits, rather than float equality. It covers batch 1,2,8,16 with both five-row and uneven lengths. For each batch case, five rotated acceptance vectors cover every valid accepted count of every request. Counts above a short request's length are invalid and are not passed. The full candidate state bank, history, convolution output, V, and recurrent output must match fused-exact and legacy. Prefix-only legacy execution independently checks the selected snapshot. A second step starts from each accepted prefix with a new logical request order and uneven one/two-row lengths. Its outputs, snapshots, and committed windows must match.
+
+Interpreter batch tests use full 128-key and 128-value dimensions and a three-value-head/one-query-head group, retaining the production 3:1 head mapping. This keeps CPU test cost bounded. `--gpu` uses the full production 16-query-head/48-value-head geometry for the batch checks. Physical slots are permuted within the real 16-slot capacity. Batches below 16 use non-contiguous slots. Random nonzero states in unselected slots detect stray writes. The GPU launcher preserves aliasing between `h0` and `ht`, as the executor does.
+
+Four new mock tests cover grids at B=1,2,4,8,16 and one/five rows, prepared buffer flow, partial `commit` and `commit_many`, per-request selected indices, permuted slots, graph capture/replay with new slot order, shape keys, eager uneven steps, missing variants, and variant hash rejection. The existing small-prefill regression test runs under both fused modes. The existing module-resolution count now derives the total number of builds from the manifest, so it includes the new variant.
+
+Two production-source mutations were applied independently and reverted. Both failed `fused_batch_gdn_routes_partial_commits_and_permuted_slots_across_steps` with exit 101:
+
+| Mutation | Observed failure |
+| --- | --- |
+| Set `slot.recurrent_index` to `accepted+1` at commit | A partial accept of zero selected index 1 instead of 0. |
+| Stage `(1+logical)` for every recurrent index, dropping the physical slot | Slot 4 received `[1,2,3,4,5]` instead of `[21,22,23,24,25]`. |
+
+Private receipts are `.local/uuu/mutation-partial-accept.log` and `.local/uuu/mutation-cross-request.log`. The clean full gates are rerun after restoring the source. Final counts are recorded in STATUS.md. The interpreter command completed with 73 PASS lines, including 40 batch acceptance/continuation sweeps across eight batch cases. Private clean receipts are `.local/uuu/gates-final.log`, `.local/uuu/interpreter-final.log`, `.local/uuu/build-tests.log`, and `.local/uuu/resources.log`.
+
+Reproduce the local gates from the repo root:
+
+```sh
+export CARGO_HOME=/home/charrison/Projects/SM80InferrenceEngine/.local/cargo
+export RUSTUP_HOME=/home/charrison/Projects/SM80InferrenceEngine/.local/rustup
+export PATH="$CARGO_HOME/bin:$PATH"
+export CARGO_TARGET_DIR="$PWD/.local/cargo-target-uuu"
+(cd runtime && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
+python3 -m unittest discover -s tests -v
+TRITON_INTERPRET=1 /home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python tests/test_gdn_kernels.py
+/home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python -m unittest discover -s tests -p test_build_kernels.py -v
+/home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python tools/build_kernels.py --set layer0 --out /tmp/d
+cp /tmp/d/manifest.json docs/kernels-layer0.manifest.json
+```
+
+## GPU recipe for Claude
+
+Run only in the approved exclusive execution window and follow [execution.md](execution.md). Preserve main's binary, kernel directory, invocation, and generated ids before replacing any artifact. Do not change drivers or VM memory. All commands below are pending. Build a separate candidate kernel directory.
+
+```sh
+cd /path/to/SM80InferrenceEngine
+mkdir -p .local/timing .local/generation
+set -o pipefail
+docker run --rm --network none --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/build_kernels.py --set layer0 --out build/kernels/layer0_uuu || exit
+docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tests/test_gdn_kernels.py --gpu | tee .local/timing/uuu-device.txt
+```
+
+Require all new batch comparisons to pass bit-for-bit, including every partial accept and the following step. Any new numerical difference stops the experiment. Existing unrelated chunk-prefill tolerance tests retain their established gate. They do not relax the batch path's exact gate.
+
+### Separate the three kernels on both ranks
+
+Use the same binary and rebuilt kernel directory for both modes. Alternate at least five paired runs. The synthetic zero rows may route MoE differently from serving, so cross-check the family ranking against capture and the serving benchmark. Keep per-kernel-event measurements separate from throughput runs.
+
+```sh
+cd runtime
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+COMMON=(--kernels ../build/kernels/layer0_uuu --qsa-kernels ../build/kernels/qsa
+  --checkpoint-dir "$PLE" --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13
+  --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe
+  --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense
+  --marlin-dense-tiles wide --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json
+  --hc-kernels fused-exact)
+for pair in 1 2 3 4 5; do
+  modes=(fused-exact fused-batch)
+  if (( pair % 2 == 0 )); then modes=(fused-batch fused-exact); fi
+  for requests in 1 4 8 16; do
+    for mode in "${modes[@]}"; do
+      for rank in 0 1; do
+        if (( rank == 0 )); then
+          package=../.local/packages/layers0-23.ref.qep
+          range=(--layers 0-23)
+        else
+          package=../.local/packages/layers24-47.ref.qep
+          range=(--layers 24-47 --final-head)
+        fi
+        cargo run --release --bin layer0-run -- --package "$package" \
+          "${COMMON[@]}" "${range[@]}" --device "$rank" --gdn-kernels "$mode" \
+          --perf-step --perf-requests "$requests" --perf-tokens 5 --perf-warmup 5 --bench 50 \
+          --timing-json "../.local/timing/uuu-p$pair-r$rank-b$requests-$mode.json" || exit
+      done
+    done
+  done
+done
+```
+
+For every file, report `benchmark.gpu`, `benchmark.families`, `benchmark.layer_families`, and `benchmark.kernels`. Split `gdn_conv_recurrent` into `gdn_conv_prepare`, `gdn_recurrent_prepared` or `gdn_recurrent_prepared/batch`, and `gdn_gated_rms_norm`. Sum per-step kernel durations before taking medians across steps. Summing per-kernel medians is only an approximation. Record family launch counts, `other`, and unaccounted GPU time. The family must still launch three kernels per GDN layer, 54 per rank. Only recurrence should change materially.
+
+To establish the remaining limiter, compare measured recurrent time with the 324 MiB/request/rank state-traffic floor. Record achieved state bytes/second as an estimate, since caches and repeated prepared loads are excluded. If device profiling counters are available, inspect achieved active warps, registers, local-memory traffic, global-store sectors per request, DRAM bytes, and memory/instruction stalls. CMP counter access may be restricted. Record an unavailable counter explicitly. Do not label register-derived occupancy as measured occupancy. The serial five-token dependency remains in both builds.
+
+`f996b63` forces kernel timing in `--perf-step`, so it cannot combine that mode with `--cuda-graph`. Skip that combination on this base. If Unit TTT from `t3/kernel-count` has landed by the GPU run, repeat the same R=1,4,8,16 matrix with `--perf-step --cuda-graph`, retaining its replay/instantiate counters. Do not merge the unrelated branch for this unit. On either base, use the capture graph gate below.
+
+### Capture and graph identity
+
+```sh
+for mode in fused-exact fused-batch; do
+  for step in decode_00000{0..7}; do
+    SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers0-3.ref.qep "${COMMON[@]}" \
+      --gdn-kernels "$mode" --layers 0-3 \
+      --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+      --bench 10 --kernel-timing \
+      --timing-json "../.local/timing/uuu-capture-$mode-$step.json" || exit
+    SM80_QKVZ_BF16=1 cargo run --release --bin layer0-run -- \
+      --package ../.local/packages/layers0-3.ref.qep "${COMMON[@]}" \
+      --gdn-kernels "$mode" --layers 0-3 \
+      --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+      --bench 10 --cuda-graph --compare-eager \
+      --timing-json "../.local/timing/uuu-graph-$mode-$step.json" || exit
+  done
+done
+```
+
+Inspect every capture verdict against the retained main verdicts. Eager and graph outputs must be bit-identical. No new capture failure is allowed. If the known main `decode_000005` failure occurs, record it and continue the remaining cases manually. Do not turn it into an unqualified all-pass statement.
+
+### Serving, main ids, and reset
+
+Use the established stage-9 serving flags in [batched-serving.md](batched-serving.md), with wide Marlin tiles on both sides. The following setup is self-contained after `COMMON` above. Keep service startup/shutdown under the operator's window procedure.
+
+```sh
+ENGINE=(--rank0-package ../.local/packages/layers0-23.ref.qep
+  --rank1-package ../.local/packages/layers24-47.ref.qep "${COMMON[@]}"
+  --prefill-chunk 80 --cuda-graph --pp-peer on --max-context 4096
+  --device0 0 --device1 1 --tokenizer-command ../tools/tokenize_image.sh)
+MTP=(--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep
+  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json)
+# Start each mode/configuration separately. Run the server in its own foreground terminal.
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  "${ENGINE[@]}" "${MTP[@]}" --gdn-kernels fused-batch \
+  --max-batch 8 --batched-prefill --pp-pipeline-mtp
+# After /health returns 200, run in another terminal from the repo root.
+python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-uuu-b8-fused-batch --cells decode_c1_256,decode_c8 \
+  --sampling greedy-nothink --output .local/generation/uuu-b8-fused-batch.json
+```
+
+Repeat with `--gdn-kernels fused-exact`. Alternate at least five pairs and report medians and ranges. Repeat at `--max-batch 16` with `decode_c16`. Repeat c1 with `--max-batch 1 --pp-overlap-prefill`, omitting the two batched flags. Retain MTP4 and wide Marlin in every configuration. Record acceptance, mean emitted tokens, graph replay counts, errors, aggregate tokens/sec, and per-user decode medians. The supplied reference is native 452.9 tokens/sec at c8, 581.2 at c16, and 155.6 at c1. vLLM is 468.0 at c8 and 713.1 at c16. These are historical controls, not paired candidate results.
+
+Compare six prompts solo and concurrently against the retained main binary using identical flags, group shapes, and sampling. Require exactly identical generated id lists for every corresponding request. Also run `sm80-generate` on the short, steam, and 2,629-token prompts against main, storing the JSON id arrays. `fused-exact` on this branch must equal main as a control. `fused-batch` must equal that control exactly. A near-tie exception is not allowed for Unit UUU. Repeat host payload mode with `--pp-peer off` to check routing independently of peer transfers.
+
+Run the stage-1 reset sequence in [batched-serving.md](batched-serving.md): hash prompt, a concurrent >2,048-token request, a concurrent aborted stream, hash again, and eight concurrent hashes. Run it in both modes and at batch capacity 16 too. Every hash reply and logged id list must be identical. Health must remain 200, every slot must be reusable, and no request error can count as a fast benchmark success.
+
+Accept the candidate only if the device exactness, capture, main-id, reset, and error gates pass. Require a repeatable recurrent/family improvement at R=4..16 on both ranks, a serving improvement outside run noise, and no material c1 regression. Otherwise retain the opt-in build as an unproven candidate or remove it. No default change is part of this unit.
+
+## Remaining limits
+
+The candidate doubles recurrent programs and repeated prepared Q/K/gate reads. It does not reduce the 324 MiB/request/rank state traffic or parallelize the dependent token loop. Higher occupancy is a compiler-supported hypothesis for a speedup, not proof. The full GPU head count, measured occupancy, per-kernel times, serving throughput, device exactness, capture, ids, and reset checks remain pending Claude. Reject the mode if any exact gate differs.
