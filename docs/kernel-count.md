@@ -11,13 +11,18 @@ in synthetic `layer0-run --perf-step` mode, which previously rejected graphs.
 This makes 1x5 and 8x5 A/B runs possible without E1 or capture files.
 
 - Eager `--perf-step` forces per-kernel timing and records
-  `benchmark.kernel_launches_per_step`. Decode shapes now call
-  `bench_step_generation`, so reference-only snapshot copies are excluded just
-  as they are in serving. The HC/B-A split copies remain.
+  `benchmark.kernel_launches_per_step` when the count is stable, plus
+  `benchmark.kernel_launches_per_step_min` and `_max` on every timed run. Decode
+  shapes now call `bench_step_generation`, so reference-only snapshot copies are
+  excluded just as they are in serving. The HC/B-A split copies remain.
+- Decode requests start at committed position 511. Sixteen 32-position QSA
+  tiles then saturate the attention split count at every supported decode
+  shape, so advancing positions cannot create new graph buckets during timing.
 - `--perf-step --cuda-graph` disables per-kernel timing. The first warmup step
   captures and instantiates the shape's graph; subsequent steps replay it.
   `benchmark.graph_replay_steps` must equal the requested bench count (with the
   default three warmups), and every benchmark step must have `graph.replay=true`.
+  A timed eager step fails the run instead of silently contaminating GPU times.
 - Both modes use identical staging, inputs, layer launches and commits. GPU time
   starts after staging and ends before output downloads or the caller's commit.
   Graph instantiate time is reported separately and is not part of replay GPU
@@ -37,10 +42,11 @@ do not compare it directly with end-to-end serving wall time.
 
 ## 2. Kernel-launch inventory
 
-Counts below are launches per executor step, independent of M at 1x5 and 8x5.
-They start from Unit VV2's verified 24-layer HC inventory and apply Unit BBB's
-two-launch saving at each of the 18 GDN layers per rank. HC split copies and
-other D2D copies are not kernels and are listed separately. RRR is not included.
+Counts below are launches per executor step with split-free QSA attention,
+independent of M at 1x5 and 8x5. They start from Unit VV2's verified 24-layer HC
+inventory and apply Unit BBB's two-launch saving at each of the 18 GDN layers per
+rank. HC split copies and other D2D copies are not kernels and are listed
+separately. RRR is not included.
 
 | HC / GDN selection | rank 0: 24 layers + PP boundary | rank 1: 24 layers + final mixer | HC split copies per rank |
 | --- | ---: | ---: | ---: |
@@ -53,7 +59,9 @@ other D2D copies are not kernels and are listed separately. RRR is not included.
 TTT removes one launch from each of the 48 layer HC mixes per rank,
 plus the final mixer on rank 1. The default path remains unchanged. Mock tests
 use a one-GDN-layer package: default 29 launches; pre-TTT fused-exact 29; TTT
-fused-exact 27.
+fused-exact 27. At the fixed perf-step depth, each rank's six QSA layers use
+`qsa_attention_split` plus `qsa_attention_merge`, adding six launches to every
+row: main's best-known counts are 259/264 and TTT's are 211/215 (rank 0/rank 1).
 
 ## 3. Graph replay GPU recipe
 
@@ -133,10 +141,12 @@ occupancy and the removed global-memory read; no speed-up is claimed yet.
   29-launch default, flat M=20, PLE's 58-launch two-layer plan and combine flags,
   the seven-launch final-head tail, producer/consumer buffer identities, cuBLAS
   selection and CUDA graph replay.
-- Four focused `--perf-step` tests pass: generation decode skips reference
+- Five focused `--perf-step` tests pass: generation decode skips reference
   snapshots, launch counts are reported, multi-request shapes work, prefill keeps
   its existing path, and graph warmup produces replay-only benchmark steps with
-  no per-kernel events.
+  no per-kernel events. The QSA mock runs 50 timed steps, proves all 50 replay
+  with one graph-node count, observes a stable 118-launch eager count, and
+  rejects a timed capture when warmup is zero.
 - Mutation 1 changed the new kernel's RMS input from the BF16-rounded combined
   row back to unrounded FP32 `x`. The interpreter failed the exact normed check
   (one-BF16-step differences), proving that the rounding boundary is tested.
@@ -198,9 +208,10 @@ done
 ```
 
 For every graph JSON require `benchmark.graph_replay_steps == 50` and empty
-`benchmark.kernels`. Eager launch counts must be 253/258 on main and 205/209 on
-TTT (rank 0/rank 1). Report HC family time, whole eager GPU, eager kernel sum,
-`unaccounted_gpu_ms`, and graph GPU for every cell. The TTT acceptance target is
+`benchmark.kernels`. Eager launch counts must be 259/264 on main and 211/215 on
+TTT (rank 0/rank 1), with identical `kernel_launches_per_step_min` and `_max`.
+Report HC family time, whole eager GPU, eager kernel sum, `unaccounted_gpu_ms`,
+and graph GPU for every cell. The TTT acceptance target is
 a paired HC and whole-step improvement at both shapes without an unexplained
 regression on either rank. Also compare main graph GPU minus main eager kernel
 sum with the previously observed 21.7 ms serving GPU versus 17.2 ms kernel sum;

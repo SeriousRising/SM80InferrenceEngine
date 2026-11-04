@@ -45,8 +45,11 @@ pub struct BenchmarkReport {
     pub host_split: Vec<(&'static str, TimingSummary)>,
     pub gpu: TimingSummary,
     pub kernels: Vec<KernelBenchmark>,
-    /// Timed kernel launches in each step; None without per-kernel timing.
+    /// Timed kernel launches in each step when the count is stable; None otherwise.
     pub kernel_launches_per_step: Option<usize>,
+    /// Minimum and maximum timed kernel launches; None without per-kernel timing.
+    pub kernel_launches_per_step_min: Option<usize>,
+    pub kernel_launches_per_step_max: Option<usize>,
     /// CUDA graphs: total instantiate time across bench steps that captured a bucket.
     pub graph_instantiate_seconds: Option<f64>,
     /// Bench steps that ran as one `cuGraphLaunch`.
@@ -414,6 +417,15 @@ pub(super) fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
         .filter(|step| !step.kernels.is_empty())
         .map(|step| step.kernels.len())
         .filter(|count| steps.iter().all(|step| step.kernels.len() == *count));
+    let timed = steps.first().is_some_and(|step| !step.kernels.is_empty());
+    let (kernel_launches_per_step_min, kernel_launches_per_step_max) = if timed {
+        (
+            steps.iter().map(|step| step.kernels.len()).min(),
+            steps.iter().map(|step| step.kernels.len()).max(),
+        )
+    } else {
+        (None, None)
+    };
     let graph_instantiate_seconds = steps
         .iter()
         .filter_map(|step| step.graph.instantiate_seconds)
@@ -426,6 +438,8 @@ pub(super) fn benchmark_report(steps: Vec<StepTiming>) -> BenchmarkReport {
         gpu,
         kernels,
         kernel_launches_per_step,
+        kernel_launches_per_step_min,
+        kernel_launches_per_step_max,
         graph_instantiate_seconds,
         graph_replay_steps,
     }

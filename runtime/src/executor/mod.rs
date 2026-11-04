@@ -3107,18 +3107,36 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// Starts a newly acquired, zeroed request at position -1 without uploading reference state.
     pub fn initialize_fresh(&mut self, request: Request) -> Result<(), ExecutorError> {
+        self.initialize_fresh_at(request, -1)
+    }
+
+    fn initialize_fresh_at(
+        &mut self,
+        request: Request,
+        initial_position: i64,
+    ) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
         if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
+        if initial_position < -1
+            || self
+                .qsa
+                .as_ref()
+                .is_some_and(|qsa| initial_position >= qsa.max_context as i64)
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "initial position {initial_position} is outside the request context"
+            )));
+        }
         let mut position = self.stream.allocate_pinned::<i64>(1)?;
-        position.as_mut_slice()?[0] = -1;
+        position.as_mut_slice()?[0] = initial_position;
         for pool in self.states.iter().filter_map(LayerPools::gdn) {
             self.stream
                 .copy_from_host_range(&position, &pool.position, index)?;
         }
-        self.slots[index].position = -1;
+        self.slots[index].position = initial_position;
         for (target, slot) in self
             .staging
             .position

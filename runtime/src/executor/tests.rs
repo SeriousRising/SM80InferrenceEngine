@@ -10936,6 +10936,70 @@ fn perf_step_cuda_graph_times_replays_without_kernel_events() {
 }
 
 #[test]
+fn perf_step_qsa_keeps_timed_graph_replays_and_launch_counts_stable() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let graph_options = ExecutorOptions {
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &directory, &graph_options).unwrap();
+    let graph = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        3,
+        50,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.benchmark.graph_replay_steps, 50);
+    assert!(graph.benchmark.steps.iter().all(|step| {
+        step.graph.replay && step.graph.nodes == graph.benchmark.steps[0].graph.nodes
+    }));
+
+    let eager_options = ExecutorOptions {
+        kernel_timing: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &directory, &eager_options).unwrap();
+    let eager = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        3,
+        50,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(eager.benchmark.kernel_launches_per_step_min, Some(118));
+    assert_eq!(eager.benchmark.kernel_launches_per_step_max, Some(118));
+    assert_eq!(eager.benchmark.kernel_launches_per_step, Some(118));
+    assert!(eager.benchmark.steps.iter().all(|step| {
+        step.kernels
+            .iter()
+            .any(|kernel| kernel.name == "qsa_attention_split")
+            && step
+                .kernels
+                .iter()
+                .all(|kernel| kernel.name != "qsa_attention")
+    }));
+
+    let executor = load_range(&ctx, &package, &directory, &graph_options).unwrap();
+    let error = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        0,
+        1,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("every timed step must replay"));
+}
+
+#[test]
 fn perf_step_prefill_runs_an_80_token_generation_chunk() {
     let ctx = context();
     let package = tiny_package();

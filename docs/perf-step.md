@@ -11,12 +11,15 @@ step 61-67 ms. vLLM runs the whole 5-token step in ~22 ms on the same cards.
 Synthetic timing-only steps through a full rank: one fresh request of
 `--perf-tokens 1..80` zero BF16 stream rows (token id 1 for PLE),
 `--perf-warmup` discarded steps (default 3), then `--bench` steps (default 50).
-Eager mode uses per-kernel CUDA events; `--cuda-graph` instead replays the same
-step with only step-boundary events. No E1/capture files, no downloads, no
-compare — a rank loads once and the timed part takes seconds. Per-kernel events
-inflate eager host enqueue, so read `gpu_ms` and the families, not host time,
-from that mode. Graph JSON reports replay count and graph nodes; eager JSON
-reports `benchmark.kernel_launches_per_step`.
+Decode requests start at committed position 511 so QSA split counts and graph
+buckets stay fixed as the synthetic position advances. Eager mode uses
+per-kernel CUDA events; `--cuda-graph` instead replays the same step with only
+step-boundary events and fails if any timed step runs eagerly. No E1/capture
+files, no downloads, no compare — a rank loads once and the timed part takes
+seconds. Per-kernel events inflate eager host enqueue, so read `gpu_ms` and the
+families, not host time, from that mode. Graph JSON reports replay count and
+graph nodes; eager JSON reports `benchmark.kernel_launches_per_step` when stable
+and always reports `benchmark.kernel_launches_per_step_min` and `_max`.
 Above 5 tokens (Unit EEE) the step is a single-request generation
 **prefill chunk** through the same `prefill_step` path
 `sm80-generate --prefill-chunk` uses (`bench_step_prefill`), and the

@@ -358,6 +358,8 @@ fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Val
             "graph_instantiate_ms": benchmark.graph_instantiate_seconds.map(milliseconds),
             "graph_replay_steps": benchmark.graph_replay_steps,
             "kernel_launches_per_step": benchmark.kernel_launches_per_step,
+            "kernel_launches_per_step_min": benchmark.kernel_launches_per_step_min,
+            "kernel_launches_per_step_max": benchmark.kernel_launches_per_step_max,
             "kernels": benchmark.kernels.iter().map(|kernel| json!({
                 "name": kernel.name,
                 "gpu_ms": summary_json(&kernel.gpu),
@@ -452,6 +454,12 @@ fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
         }
         if let Some(launches) = benchmark.kernel_launches_per_step {
             eprintln!("timing bench_kernel_launches_per_step={launches}");
+        }
+        if let (Some(min), Some(max)) = (
+            benchmark.kernel_launches_per_step_min,
+            benchmark.kernel_launches_per_step_max,
+        ) {
+            eprintln!("timing bench_kernel_launches_per_step_min={min} max={max}");
         }
         for (name, summary) in &benchmark.host_split {
             eprintln!(
