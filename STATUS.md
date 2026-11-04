@@ -45,6 +45,17 @@ On SM80 (best-known flags, `--prefill-chunk 80`):
 - Default-path generated ids vs main: short PASS, steam PASS_NEAR_TIE (token 78, known pair), long PASS. Layers0-3 capture was not rerun (decode unchanged).
 - `--gdn-kernels chunk-prefill` (a fused WY chunked delta-rule kernel, now with an exact forward-substitution inverse) is **slower** on this card: GDN family at 80 tokens 9.9 -> 24.9 ms per rank, 2,629-token prompt 2.76 -> 3.76 s, and its steam output differs at token 97 (1-step margins). Kept opt-in; not recommended. Details in `docs/prefill-throughput.md` §7.
 
+## Overlapped two-rank prefill (Unit FFF, merged 2026-11-04)
+
+`--pp-overlap-prefill` (shared by `sm80-generate` and `sm80-serve`, default off) overlaps the two pipeline ranks across prefill chunks: a scoped rank-1 worker runs chunk n, its commit and the MTP drafter absorb while rank 0 computes chunk n+1. Per-rank kernels and commit order are unchanged, so outputs are bit-identical; in peer mode rank 0's stream waits on rank 1's copy-completion event before it rewrites the payload rows. Decode stays serial. `sm80-generate` reports `prefill_including_absorb_ms` (time to first token including drafter absorb) next to `prefill_ms`.
+
+On SM80 (best-known flags, `--prefill-chunk 80`, MTP4):
+- Generated ids **identical** with and without the flag on the short (51 tokens), steam (256) and 2,629-token prompts, in peer and host staging modes.
+- 2,629-token prompt, time to first token including drafter absorb: **3.07 -> 2.00 s** (repeat 3.08 -> 2.01; host staging 3.08 -> 2.06). One-chunk prompts are unchanged (298 ms). About 60 ms per 80-token chunk against a ~50 ms bound (rank 1 + absorb); the ~10 ms gap is unexplained.
+- `sm80-serve` with the flag: the reset check passes (same reply and generated ids before and after a 2,629-token request and an aborted stream); the 2,629-token request takes 1.75 s end to end.
+
+Mock tests cover serial/overlap equality including the drafter (one-hot glue fixture; fails if the drafter gets the wrong next id), the payload wait's stream, event and position, and reset after injected copy/download errors. Design and recipe: `docs/pp-overlap-prefill.md`.
+
 ## Native serving behind the Bend frontend (Unit CCC, merged 2026-11-03)
 
 `sm80-serve` serves the native engine as an OpenAI-compatible HTTP server (`/health`, `/v1/models`, `/v1/chat/completions` with SSE streaming and usage; greedy only, sampling parameters are a 400), sharing engine setup with `sm80-generate` (`serve::engine`). One worker owns the engine; requests queue (16) and reset the engine between requests; any engine error marks the server dead (`/health` 503). `sm80-frontend --policy bend` (milestone 4's Bend admission policy) fronts it unchanged. On VM131 with the best-known flags (Marlin MoE + dense Marlin, UU tuning, fused-exact hc, w8a16 draft head with the 64k draft vocabulary, MTP4, CUDA graphs, peer PP):

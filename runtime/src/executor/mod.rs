@@ -1299,6 +1299,30 @@ impl PeerCopyEvents<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PeerPayloadHandle {
+    pub source: u64,
+    pub source_context: usize,
+}
+
+pub(crate) struct OverlapPeerCopy<'ctx> {
+    start: Option<Event<'ctx>>,
+    end: Event<'ctx>,
+}
+
+impl OverlapPeerCopy<'_> {
+    pub fn raw_completion(&self) -> usize {
+        self.end.raw_handle()
+    }
+
+    pub fn gpu_seconds(&self) -> Result<Option<f64>, ExecutorError> {
+        self.start
+            .as_ref()
+            .map(|start| Ok(f64::from(start.elapsed_time(&self.end)?) / 1000.0))
+            .transpose()
+    }
+}
+
 /// Bit-for-bit comparison of two step outputs (floats by bit pattern). Returns the
 /// first differing field as `layer/request/token/field[index]`, or None when equal.
 /// Used by `--compare-eager`, where graph replay must reproduce the eager step exactly.
@@ -3188,6 +3212,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(self.slots[self.validate_request(request)?].position)
     }
 
+    pub(crate) fn resolve_failed_generation_step(
+        &mut self,
+        request: Request,
+    ) -> Result<(), ExecutorError> {
+        let index = self.validate_request(request)?;
+        if !self.slots[index].pending_step {
+            return Ok(());
+        }
+        let accepted = self.scratch.output_tokens[index]
+            .checked_sub(1)
+            .ok_or(ExecutorError::NoStep)?;
+        self.commit(request, accepted)
+    }
+
     /// Moves a slot's committed position back to `position` (docs/mtp.md).
     /// Only for executors whose state is position-indexed — no GDN pools, no
     /// PLE (the MTP drafter): speculative QSA rows past the new position are
@@ -3431,6 +3469,62 @@ impl<'ctx> Layer0Executor<'ctx> {
             None => None,
         };
         Ok(events)
+    }
+
+    pub(crate) fn peer_payload_handle(
+        &self,
+        source_request: Request,
+        tokens: usize,
+    ) -> Result<PeerPayloadHandle, ExecutorError> {
+        if !self.pipeline_payload || !(1..=MAX_STEP_TOKENS).contains(&tokens) {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "peer payload staging needs a pipeline_payload source and 1..={MAX_STEP_TOKENS} tokens"
+            )));
+        }
+        let first = self.scratch.output_compact[source_request.slot_index()][0];
+        if (first + tokens) * HC_WIDTH > self.scratch.streams_a.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer payload source range exceeds the payload buffer".into(),
+            ));
+        }
+        let byte_offset = first
+            .checked_mul(HC_WIDTH * 2)
+            .ok_or_else(|| ExecutorError::InvalidBatch("peer payload offset overflow".into()))?;
+        let source = self
+            .scratch
+            .streams_a
+            .raw_address()
+            .checked_add(byte_offset as u64)
+            .ok_or_else(|| ExecutorError::InvalidBatch("peer payload address overflow".into()))?;
+        Ok(PeerPayloadHandle {
+            source,
+            source_context: self.context.raw_handle(),
+        })
+    }
+
+    pub(crate) fn wait_for_peer_payload(&self, event: usize) -> Result<(), ExecutorError> {
+        self.stream.wait_event_raw(event)?;
+        Ok(())
+    }
+
+    pub(crate) fn copy_peer_payload_handle_into_inputs(
+        &self,
+        payload: PeerPayloadHandle,
+        tokens: usize,
+        timed: bool,
+    ) -> Result<OverlapPeerCopy<'ctx>, ExecutorError> {
+        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        self.stream.copy_peer_raw(
+            payload.source,
+            payload.source_context,
+            &self.scratch.inputs,
+            0,
+            tokens * HC_WIDTH,
+        )?;
+        Ok(OverlapPeerCopy {
+            start,
+            end: self.stream.record_event()?,
+        })
     }
 
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {

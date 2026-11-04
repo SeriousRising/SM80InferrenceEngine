@@ -1,7 +1,11 @@
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
-use super::mtp::{Accepted, greedy_accept};
-use super::{DecodeRequest, ExecutorError, Layer0Executor, Request, StepTiming};
+use super::mtp::{Accepted, MtpDrafter, greedy_accept};
+use super::{
+    DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
+    StepTiming,
+};
 
 /// `cuDeviceCanAccessPeer` result for the two PP devices, both directions.
 /// Directions are independent on asymmetric PCIe topologies; the peer
@@ -146,6 +150,187 @@ impl TwoRankStep {
     pub fn has_graph_warmup(&self) -> bool {
         self.rank0.graph.instantiate_seconds.is_some()
             || self.rank1.graph.instantiate_seconds.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PrefillChunk {
+    pub step: TwoRankStep,
+    /// Rank work and commits, excluding drafter absorb; matches the old
+    /// metric's scope without summing overlapping wall-clock intervals.
+    pub work_seconds: f64,
+    pub absorb_seconds: f64,
+}
+
+pub struct PrefillOutput {
+    pub chunks: Vec<PrefillChunk>,
+    pub drafts: Vec<i32>,
+}
+
+enum Rank0Payload {
+    Host(Vec<u16>),
+    Peer(PeerPayloadHandle),
+}
+
+struct Rank1Job {
+    token_ids: Vec<i64>,
+    next_first: Option<i64>,
+    is_last: bool,
+    payload: Rank0Payload,
+    timing0: StepTiming,
+    rank0_wall_seconds: f64,
+    commit_rank0_seconds: f64,
+}
+
+struct OverlapRank1Worker<'a, 'ctx> {
+    rank1: &'a mut Layer0Executor<'ctx>,
+    request1: Request,
+    drafter: Option<&'a mut MtpDrafter<'ctx>>,
+    draft_count: usize,
+    draft_after: bool,
+    payload_mode: PpPayloadMode,
+    phase_timing: bool,
+    jobs: Receiver<Rank1Job>,
+    copy_done: Sender<usize>,
+}
+
+// SAFETY: the scoped pipeline gives this worker exclusive access to rank 1
+// and its drafter until it is joined; rank 0 stays on the parent thread. No
+// `Rc`/`Cell` owner is shared with the parent (peer copies carry only raw
+// CUDA handles), and every executor entry point makes its context current.
+unsafe impl Send for OverlapRank1Worker<'_, '_> {}
+
+// The blanket impl above hides these from the compiler; keep them checked.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Rank1Job>();
+    assert_send::<Sender<usize>>();
+};
+
+impl OverlapRank1Worker<'_, '_> {
+    fn run(mut self) -> Result<PrefillOutput, ExecutorError> {
+        self.rank1.context.make_current()?;
+        let mut chunks = Vec::new();
+        let mut drafts = Vec::new();
+        let mut _previous_copy: Option<OverlapPeerCopy<'_>> = None;
+        while let Ok(job) = self.jobs.recv() {
+            // A subsequent job means the parent already enqueued its wait on
+            // this copy's completion event. On close, rank 1's completed
+            // step also makes destruction safe.
+            _previous_copy = None;
+            let tokens = job.token_ids.len();
+            let peer = self.payload_mode == PpPayloadMode::Peer;
+            let enqueue_started = Instant::now();
+            let (payload, mut copy) = match job.payload {
+                Rank0Payload::Host(payload) => (payload, None),
+                Rank0Payload::Peer(payload) => {
+                    let copy = self.rank1.copy_peer_payload_handle_into_inputs(
+                        payload,
+                        tokens,
+                        self.phase_timing,
+                    )?;
+                    if self.copy_done.send(copy.raw_completion()).is_err() {
+                        return Ok(PrefillOutput { chunks, drafts });
+                    }
+                    (Vec::new(), Some(copy))
+                }
+            };
+            let peer_enqueue_seconds = peer.then(|| enqueue_started.elapsed().as_secs_f64());
+            let input1 = DecodeRequest {
+                request: self.request1,
+                tokens_bf16: payload,
+                token_ids: job.token_ids.clone(),
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: None,
+                device_inputs: peer,
+            };
+            let rank1_started = Instant::now();
+            let (output1, timing1) = match self.rank1.step_generation_timed(&[input1]) {
+                Ok(stepped) => stepped,
+                Err(error) => {
+                    // Keep the step error; a resolve failure is secondary.
+                    let _ = self.rank1.resolve_failed_generation_step(self.request1);
+                    return Err(error);
+                }
+            };
+            let rank1_wall_seconds = rank1_started.elapsed().as_secs_f64();
+            let completed = (|| {
+                let peer_copy_gpu_seconds = copy
+                    .as_ref()
+                    .map(OverlapPeerCopy::gpu_seconds)
+                    .transpose()?
+                    .flatten();
+                let next_token = output1.requests[0].next_token.ok_or_else(|| {
+                    ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
+                })?;
+                Ok((next_token, peer_copy_gpu_seconds))
+            })();
+            let (next_token, peer_copy_gpu_seconds) = match completed {
+                Ok(completed) => completed,
+                Err(error) => {
+                    let _ = self.rank1.commit(self.request1, tokens - 1);
+                    return Err(error);
+                }
+            };
+            let commit_started = Instant::now();
+            self.rank1.commit(self.request1, tokens - 1)?;
+            let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
+            let step = TwoRankStep {
+                next_token,
+                argmax: output1.requests[0].argmax.clone(),
+                multi_bf16: output1.requests[0].multi_bf16.clone(),
+                margins: output1.requests[0].margins.clone(),
+                rank0: job.timing0,
+                rank1: timing1,
+                rank0_wall_seconds: job.rank0_wall_seconds,
+                rank1_wall_seconds,
+                payload_mode: self.payload_mode,
+                phases_timed: self.phase_timing,
+                peer_enqueue_seconds: peer_enqueue_seconds.unwrap_or(0.0),
+                peer_copy_gpu_seconds,
+                accept_seconds: 0.0,
+                commit_rank0_seconds: if self.phase_timing {
+                    job.commit_rank0_seconds
+                } else {
+                    0.0
+                },
+                commit_rank1_seconds: if self.phase_timing {
+                    commit_rank1_seconds
+                } else {
+                    0.0
+                },
+            };
+            let absorb_started = Instant::now();
+            if let Some(drafter) = self.drafter.as_deref_mut() {
+                let mut next_ids: Vec<i64> = job.token_ids[1..].to_vec();
+                next_ids.push(job.next_first.unwrap_or(i64::from(step.next_token)));
+                if job.is_last && self.draft_after {
+                    let round = drafter.draft_after_target_with_hook(
+                        &next_ids,
+                        &step.multi_bf16,
+                        self.draft_count,
+                        &mut |_| {},
+                    )?;
+                    drafts = round.drafts;
+                } else {
+                    drafter.absorb(&next_ids, &step.multi_bf16)?;
+                }
+            }
+            let absorb_seconds = absorb_started.elapsed().as_secs_f64();
+            let work_seconds = step.rank0_wall_seconds
+                + step.peer_enqueue_seconds
+                + step.rank1_wall_seconds
+                + job.commit_rank0_seconds
+                + commit_rank1_seconds;
+            chunks.push(PrefillChunk {
+                step,
+                work_seconds,
+                absorb_seconds,
+            });
+            _previous_copy = copy.take();
+        }
+        Ok(PrefillOutput { chunks, drafts })
     }
 }
 
@@ -349,6 +534,119 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             accept_seconds: 0.0,
             commit_rank0_seconds: 0.0,
             commit_rank1_seconds: 0.0,
+        })
+    }
+
+    /// Runs chunked prefill with rank 0 one chunk ahead of rank 1 and the
+    /// optional drafter. Decode and the serial `run_chunk` path are unchanged.
+    pub fn run_prefill_overlap(
+        &mut self,
+        prompt_ids: &[i64],
+        chunk_size: usize,
+        drafter: Option<&mut MtpDrafter<'ctx1>>,
+        draft_count: usize,
+        draft_after: bool,
+    ) -> Result<PrefillOutput, ExecutorError> {
+        if prompt_ids.is_empty() || chunk_size == 0 || chunk_size > super::MAX_STEP_TOKENS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "overlapped prefill needs a nonempty prompt and chunks in 1..={}",
+                super::MAX_STEP_TOKENS
+            )));
+        }
+        let chunks: Vec<&[i64]> = prompt_ids.chunks(chunk_size).collect();
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let rank0 = &mut self.rank0;
+        let rank1 = &mut self.rank1;
+        let request0 = self.request0;
+        let request1 = self.request1;
+        let payload_mode = self.payload_mode;
+        let phase_timing = self.phase_timing;
+        std::thread::scope(|scope| {
+            let worker = OverlapRank1Worker {
+                rank1,
+                request1,
+                drafter,
+                draft_count,
+                draft_after,
+                payload_mode,
+                phase_timing,
+                jobs: job_rx,
+                copy_done: copy_tx,
+            };
+            let handle = scope.spawn(move || worker.run());
+            let produced = (|| {
+                for (index, chunk) in chunks.iter().enumerate() {
+                    if index > 0 && payload_mode == PpPayloadMode::Peer {
+                        let event = copy_rx.recv().map_err(|_| {
+                            ExecutorError::InvalidBatch(
+                                "rank-1 worker exited before publishing its payload copy".into(),
+                            )
+                        })?;
+                        rank0.wait_for_peer_payload(event)?;
+                    }
+                    let tokens = chunk.len();
+                    let input0 = DecodeRequest {
+                        request: request0,
+                        tokens_bf16: Vec::new(),
+                        token_ids: chunk.to_vec(),
+                        entry_pending: None,
+                        layer_inputs: Vec::new(),
+                        mtp_glue: None,
+                        device_inputs: false,
+                    };
+                    let rank0_started = Instant::now();
+                    let stepped = if payload_mode == PpPayloadMode::Peer {
+                        rank0.step_generation_timed_keep_payload(&[input0])
+                    } else {
+                        rank0.step_generation_timed(&[input0])
+                    };
+                    let (mut output0, timing0) = match stepped {
+                        Ok(stepped) => stepped,
+                        Err(error) => {
+                            let _ = rank0.resolve_failed_generation_step(request0);
+                            return Err(error);
+                        }
+                    };
+                    let rank0_wall_seconds = rank0_started.elapsed().as_secs_f64();
+                    let payload = match payload_mode {
+                        PpPayloadMode::Host => Ok(Rank0Payload::Host(std::mem::take(
+                            &mut output0.requests[0].payload_bf16,
+                        ))),
+                        PpPayloadMode::Peer => rank0
+                            .peer_payload_handle(request0, tokens)
+                            .map(Rank0Payload::Peer),
+                    };
+                    let commit_started = Instant::now();
+                    let committed = rank0.commit(request0, tokens - 1);
+                    let commit_rank0_seconds = commit_started.elapsed().as_secs_f64();
+                    committed?;
+                    let job = Rank1Job {
+                        token_ids: chunk.to_vec(),
+                        next_first: chunks.get(index + 1).map(|next| next[0]),
+                        is_last: index + 1 == chunks.len(),
+                        payload: payload?,
+                        timing0,
+                        rank0_wall_seconds,
+                        commit_rank0_seconds,
+                    };
+                    job_tx.send(job).map_err(|_| {
+                        ExecutorError::InvalidBatch(
+                            "rank-1 worker exited before accepting a prefill chunk".into(),
+                        )
+                    })?;
+                }
+                Ok(())
+            })();
+            drop(job_tx);
+            let worker_result = handle.join().map_err(|_| {
+                ExecutorError::InvalidBatch("rank-1 prefill worker panicked".to_owned())
+            })?;
+            match (produced, worker_result) {
+                (Err(_), Err(worker_error)) => Err(worker_error),
+                (Err(error), Ok(_)) => Err(error),
+                (Ok(()), result) => result,
+            }
         })
     }
 

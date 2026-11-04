@@ -35,6 +35,7 @@ pub struct EngineConfig {
     pub pp_peer: PpPeerRequest,
     pub phase_timing: bool,
     pub prefill_chunk: usize,
+    pub pp_overlap_prefill: bool,
     pub kernels: Option<PathBuf>,
     pub device0: i32,
     pub device1: i32,
@@ -60,6 +61,7 @@ impl Default for EngineConfig {
             pp_peer: PpPeerRequest::Auto,
             phase_timing: false,
             prefill_chunk: 5,
+            pp_overlap_prefill: false,
             kernels: None,
             device0: 0,
             device1: 1,
@@ -96,6 +98,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
  --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
+ --pp-overlap-prefill          overlap rank 0 chunk N+1 with rank 1 + drafter chunk N (opt-in)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
 
 impl EngineConfig {
@@ -111,6 +114,7 @@ impl EngineConfig {
             "--cuda-graph" => self.options.cuda_graph = true,
             "--kernel-timing" => self.options.kernel_timing = true,
             "--phase-timing" => self.phase_timing = true,
+            "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--rank0-package"
             | "--rank1-package"
@@ -665,6 +669,7 @@ pub struct NativeEngine {
     drafter: Option<MtpDrafter<'static>>,
     mtp: usize,
     prefill_chunk: usize,
+    pp_overlap_prefill: bool,
     max_context: usize,
     dirty: bool,
 }
@@ -676,6 +681,7 @@ impl NativeEngine {
             drafter: loaded.drafter,
             mtp: config.mtp,
             prefill_chunk: config.prefill_chunk,
+            pp_overlap_prefill: config.pp_overlap_prefill,
             max_context: config.max_context(),
             dirty: false,
         }
@@ -704,46 +710,71 @@ impl NativeEngine {
         let mut drafts: Vec<i32> = Vec::new();
         let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
         let mut last_token = 0i32;
-        for (index, chunk) in chunks.iter().enumerate() {
-            let step = self
+        if self.pp_overlap_prefill {
+            let prefill = self
                 .generator
-                .run_chunk(chunk.to_vec(), Vec::new())
+                .run_prefill_overlap(
+                    prompt_ids,
+                    self.prefill_chunk,
+                    self.drafter.as_mut(),
+                    self.mtp,
+                    max_tokens > 1,
+                )
                 .map_err(internal)?;
-            let is_last = index + 1 == chunks.len();
-            if let Some(drafter) = self.drafter.as_mut() {
-                let mut next_ids: Vec<i64> = chunk[1..].to_vec();
-                next_ids.push(if is_last {
-                    i64::from(step.next_token)
-                } else {
-                    chunks[index + 1][0]
-                });
-                if is_last && max_tokens > 1 {
-                    let generator = &self.generator;
-                    let first = step.next_token;
-                    let round = drafter
-                        .draft_after_target_with_hook(
-                            &next_ids,
-                            &step.multi_bf16,
-                            self.mtp,
-                            &mut |drafts_so_far| {
-                                generator.prefetch_rank0_verify(i64::from(first), drafts_so_far)
-                            },
-                        )
-                        .map_err(internal)?;
-                    drafts = round.drafts;
-                } else {
-                    drafter
-                        .absorb(&next_ids, &step.multi_bf16)
-                        .map_err(internal)?;
-                }
+            drafts = prefill.drafts;
+            last_token = prefill
+                .chunks
+                .last()
+                .ok_or_else(|| ApiError::internal("overlapped prefill returned no chunks"))?
+                .step
+                .next_token;
+            generated += 1;
+            if !emit(&[last_token]) {
+                return Ok(GenerateOutcome::Aborted);
             }
-            if is_last {
-                last_token = step.next_token;
-                generated += 1;
-                if !emit(&[last_token]) {
-                    return Ok(GenerateOutcome::Aborted);
+            stopped = eos_ids.contains(&i64::from(last_token));
+        } else {
+            for (index, chunk) in chunks.iter().enumerate() {
+                let step = self
+                    .generator
+                    .run_chunk(chunk.to_vec(), Vec::new())
+                    .map_err(internal)?;
+                let is_last = index + 1 == chunks.len();
+                if let Some(drafter) = self.drafter.as_mut() {
+                    let mut next_ids: Vec<i64> = chunk[1..].to_vec();
+                    next_ids.push(if is_last {
+                        i64::from(step.next_token)
+                    } else {
+                        chunks[index + 1][0]
+                    });
+                    if is_last && max_tokens > 1 {
+                        let generator = &self.generator;
+                        let first = step.next_token;
+                        let round = drafter
+                            .draft_after_target_with_hook(
+                                &next_ids,
+                                &step.multi_bf16,
+                                self.mtp,
+                                &mut |drafts_so_far| {
+                                    generator.prefetch_rank0_verify(i64::from(first), drafts_so_far)
+                                },
+                            )
+                            .map_err(internal)?;
+                        drafts = round.drafts;
+                    } else {
+                        drafter
+                            .absorb(&next_ids, &step.multi_bf16)
+                            .map_err(internal)?;
+                    }
                 }
-                stopped = eos_ids.contains(&i64::from(last_token));
+                if is_last {
+                    last_token = step.next_token;
+                    generated += 1;
+                    if !emit(&[last_token]) {
+                        return Ok(GenerateOutcome::Aborted);
+                    }
+                    stopped = eos_ids.contains(&i64::from(last_token));
+                }
             }
         }
 
@@ -942,6 +973,7 @@ mod tests {
             "marlin",
             "--prefill-chunk",
             "80",
+            "--pp-overlap-prefill",
             "--mtp",
             "4",
         ]
@@ -961,6 +993,8 @@ mod tests {
         assert!(config.options.cuda_graph);
         assert_eq!(config.mtp, 4);
         assert_eq!(config.prefill_chunk, 80);
+        assert!(config.pp_overlap_prefill);
+        assert!(!EngineConfig::default().pp_overlap_prefill);
         for invalid in ["0", "81", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
