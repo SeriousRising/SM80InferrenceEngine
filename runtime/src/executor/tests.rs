@@ -11697,6 +11697,62 @@ fn small_gemm_triton_route_validates_dtype_and_lengths_like_cublas() {
 }
 
 #[test]
+fn small_gemm_triton_load_checks_the_build_tile_constants() {
+    let load_with_const = |kernel: &str, variant: Option<&str>, name: &str, value: u32| {
+        let directory = kernels();
+        let manifest_path = directory.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let entry = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == kernel)
+            .unwrap_or_else(|| panic!("kernel {kernel} in manifest"));
+        let build = match variant {
+            Some(label) => entry["variants"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|build| build["name"] == label)
+                .unwrap_or_else(|| panic!("variant {label} in manifest")),
+            None => entry,
+        };
+        build["constexprs"][name] = serde_json::json!(value);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Triton,
+            ..ExecutorOptions::default()
+        };
+        load_with(&ctx, &package, &directory, &options)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    // BLOCK_M must cover the routed M range; a larger tile is fine.
+    let error = load_with_const("bf16_small_gemm", None, "BLOCK_M", 8).unwrap_err();
+    assert!(error.contains("BLOCK_M=8"), "{error}");
+    load_with_const("bf16_small_gemm", None, "BLOCK_M", 32).unwrap();
+    // Both builds must use the executor's SPLIT_K.
+    let error = load_with_const("bf16_small_gemm", None, "SPLIT_K", 4).unwrap_err();
+    assert!(
+        error.contains("bf16_small_gemm") && error.contains("SPLIT_K=4"),
+        "{error}"
+    );
+    let error = load_with_const("bf16_gemv_reduce", Some("splitk8"), "SPLIT_K", 4).unwrap_err();
+    assert!(
+        error.contains("bf16_gemv_reduce/splitk8") && error.contains("SPLIT_K=4"),
+        "{error}"
+    );
+}
+
+#[test]
 fn small_gemm_triton_step_routes_only_latency_bound_shapes_at_small_m() {
     let run = |requests: usize| {
         let ctx = context();

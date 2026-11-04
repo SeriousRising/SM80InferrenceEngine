@@ -2692,15 +2692,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 quantize_shared_expert(ctx, &stream, &mut tensors, layer)?;
             }
         }
-        if options.small_gemm == SmallGemm::Triton
-            && !kernels["bf16_gemv_reduce"]
-                .variants
-                .iter()
-                .any(|build| build.name == "splitk8")
-        {
-            return Err(ExecutorError::Manifest(
-                "--small-gemm triton needs the bf16_gemv_reduce/splitk8 build".to_owned(),
-            ));
+        if options.small_gemm == SmallGemm::Triton {
+            check_small_gemm_builds(&kernels)?;
         }
         // Build the fused weights only when a step can take the fused
         // route (`fused_mlp_enabled`); otherwise steps keep the three
@@ -7215,6 +7208,48 @@ fn check_constexprs(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 spec.name
             )));
         }
+    }
+    Ok(())
+}
+
+/// The `--small-gemm triton` tile contract: the `bf16_small_gemm`
+/// build must cover every routed row count (`BLOCK_M` >=
+/// [`SMALL_GEMM_MAX_M`]) and both it and the `splitk8` reducer must
+/// use the executor's split factor ([`SMALL_GEMM_SPLIT_K`]), read
+/// from the manifest constants rather than assumed from the names.
+fn check_small_gemm_builds(kernels: &HashMap<String, KernelSpec>) -> Result<(), ExecutorError> {
+    let small = &kernels["bf16_small_gemm"];
+    let constant = |spec: &KernelSpec, label: &str, name: &str| {
+        spec.constexprs.get(name).copied().ok_or_else(|| {
+            ExecutorError::Manifest(format!("{label} build does not declare {name}"))
+        })
+    };
+    let block_m = constant(small, "bf16_small_gemm", "BLOCK_M")?;
+    if block_m < SMALL_GEMM_MAX_M {
+        return Err(ExecutorError::Manifest(format!(
+            "bf16_small_gemm was built with BLOCK_M={block_m}, the executor routes M up to {SMALL_GEMM_MAX_M}"
+        )));
+    }
+    let split_k = constant(small, "bf16_small_gemm", "SPLIT_K")?;
+    if split_k != SMALL_GEMM_SPLIT_K {
+        return Err(ExecutorError::Manifest(format!(
+            "bf16_small_gemm was built with SPLIT_K={split_k}, the executor uses {SMALL_GEMM_SPLIT_K}"
+        )));
+    }
+    let reduce = kernels["bf16_gemv_reduce"]
+        .variants
+        .iter()
+        .find(|build| build.name == "splitk8")
+        .ok_or_else(|| {
+            ExecutorError::Manifest(
+                "--small-gemm triton needs the bf16_gemv_reduce/splitk8 build".to_owned(),
+            )
+        })?;
+    let reduce_split_k = constant(reduce, "bf16_gemv_reduce/splitk8", "SPLIT_K")?;
+    if reduce_split_k != SMALL_GEMM_SPLIT_K {
+        return Err(ExecutorError::Manifest(format!(
+            "bf16_gemv_reduce/splitk8 was built with SPLIT_K={reduce_split_k}, the executor uses {SMALL_GEMM_SPLIT_K}"
+        )));
     }
     Ok(())
 }
