@@ -409,3 +409,31 @@ Required gates:
    both modes. Every hash reply and logged id list must match, all slots must
    be reusable, and health must stay 200. Finally run the default
    `--max-batch 1` full-MTP smoke/control to confirm it is unchanged.
+
+## Stage 2 GPU results (VM131, 2026-11-04)
+
+`.local/run-hhh.sh` (6426395) and `.local/run-hhh2.sh` (537f34c), `--max-batch 8`.
+
+| build / mode | decode_c1_256 | decode_c8 aggregate | c8 per-user decode |
+|---|---|---|---|
+| GGG stage 1 (50d09a1) | 68.7 | 240.5 | 32.9 |
+| HHH, no flag (6426395) | 68.8 | 250.6 | 33.8 |
+| HHH, no flag (537f34c) | 69.0 | 252.5 | 34.1 |
+| HHH, `--pp-pipeline-decode` (537f34c) | 69.0 | 226.0 | 30.9 |
+
+- `sm80-generate` steam (256) and long-prompt ids are identical to main.
+- Solo replies equal GGG's solo replies on all six prompts in every mode;
+  concurrent replies differ only where batch composition changes (see the
+  stage-1 near-tie analysis).
+- Reset check passes with the flag (hash reply identical around a 2,629-token
+  request and an aborted stream).
+- Graph counters (pipelined, rank 0): b1 3,752 replays / 11 eager, b2 703/10,
+  b3 678/10, b4 3,390/10; free device memory ~20.7 GiB (rank 0) and ~19.5 GiB
+  (rank 1) after the run.
+
+Why pipelining loses here: one decode step at M = 4 rows costs about the same
+as at M = 8 (weights are read once per step either way), so two half-batch
+steps per rank per round double the weight traffic and cancel the overlap.
+Pipelining can only pay off when each group alone is large enough that step
+time grows with M. Keep `--pp-pipeline-decode` off; batched MTP verify
+(1 + k rows per request per weight read) is the next throughput lever.
