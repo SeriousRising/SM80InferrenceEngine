@@ -80,6 +80,22 @@ class CompareGenerationTests(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertTrue(report["exact_match"])
 
+    def test_native_exact_comparison_can_require_identical_margins(self):
+        first = self.with_margins((1, 2, 3), (40, 1, 9), (0, 4, 0))
+        second = self.with_margins((1, 2, 3), (40, 1, 9), (0, 4, 0))
+        report = compare_generation.compare_native(first, second, None, True)
+        self.assertEqual(report["status"], "PASS")
+        second["margins"][1]["top2"] = 1.5
+        report = compare_generation.compare_native(first, second, None, True)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "recorded margins differ")
+        second = self.with_margins((1, 9, 3), (40, 1, 9), (0, 2, 0))
+        report = compare_generation.compare_native(first, second, None, True)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "generated_ids differ")
+        with self.assertRaisesRegex(ValueError, "--record-margins"):
+            compare_generation.compare_native(self.native(), self.native(), None, True)
+
     def test_native_divergence_accepted_only_as_proven_near_tie(self):
         # Token 73-style flip: swapped pair, both gaps within 2 BF16 steps.
         first = self.with_margins((1, 198, 3), (40, 1, 9), (0, 318, 0))

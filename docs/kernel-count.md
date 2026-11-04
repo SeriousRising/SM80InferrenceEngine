@@ -140,7 +140,11 @@ occupancy and the removed global-memory read; no speed-up is claimed yet.
 - Mock tests cover the 27-launch one-layer exact plan and the unchanged
   29-launch default, flat M=20, PLE's 58-launch two-layer plan and combine flags,
   the seven-launch final-head tail, producer/consumer buffer identities, cuBLAS
-  selection and CUDA graph replay.
+  selection and CUDA graph replay. The capture HC-parity mock runs both AOT launch
+  plans (56 launches), requires bit-identical outputs, and witnesses both
+  `hc_combine_kernel` and `hc_combine_norm_kernel`.
+- Native generation comparison tests require identical ids and margins when
+  requested, and reject changed margin values, changed ids, or missing margins.
 - Five focused `--perf-step` tests pass: generation decode skips reference
   snapshots, launch counts are reported, multi-request shapes work, prefill keeps
   its existing path, and graph warmup produces replay-only benchmark steps with
@@ -196,7 +200,9 @@ GEN="$COMMON $MTP --cuda-graph --prefill-chunk 80 --pp-peer on --tokenizer-comma
 
 The HC device test must print eight `PASS hc_elementwise/...` cases, all with
 `fused_exact=bit-identical`. Any exact-mode difference is a failure, not a
-near-tie to waive.
+near-tie to waive. This is a JIT smoke test only: Triton specializes `combine=1`,
+so it does not prove the shipped AOT cubin's runtime `combine` argument. The AOT
+acceptance gate is the runtime-loaded capture comparison in §6.2.
 
 ### 6.1 Perf-step and graph A/B, both ranks at 1x5 and 8x5
 
@@ -257,12 +263,24 @@ for step in decode_00000{0..7}; do
     --cuda-graph --compare-eager || exit
 done
 unset SM80_QKVZ_BF16
+# Shipped AOT cubins: legacy vs fused-exact, including runtime combine=0/1:
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 ../.local/ttt-bin/layer0-run \
+    --package ../.local/packages/layers0-3.ref.qep \
+    --kernels ../build/kernels/layer0 $COMMON \
+    --layers 0-3 --gdn-kernels fused-exact \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --compare-hc-legacy || exit
+done
+unset SM80_QKVZ_BF16
 ```
 
 Inspect all eight verdicts rather than using the first loop's exit status.
 Isolated must be 8/8 PASS; chained must be 7/8 with only the known
 `decode_000005` failure. Every graph parity run must be bit-identical with at
-least two replayed steps.
+least two replayed steps. Every AOT legacy/fused-exact comparison must report
+`passed` with `first_difference=null`; this compares all captured native output
+bits, not a tolerance or near-tie verdict.
 
 ### 6.3 Generated ids against main
 
@@ -286,12 +304,14 @@ for name in short steam; do
   python3 ../tools/compare_generation.py \
     "../.local/generation/ttt-main-$name.json" \
     "../.local/generation/ttt-ttt-$name.json" \
+    --require-identical-margins \
     --output "../.local/generation/ttt-compare-$name.json" || exit
 done
 ```
 
-Both comparisons must report PASS or PASS_NEAR_TIE. Exact mode is intended to be
-bit-identical, so investigate any near-tie rather than assuming it is expected.
+Both comparisons must report PASS with `exact_match=true`. Generated ids and
+every recorded margin (`id`, exact top-1/top-2 values, runner-up id and BF16 gap)
+must be identical to main. PASS_NEAR_TIE is a failure for this exact-mode gate.
 
 ### 6.4 Serving throughput and reset
 

@@ -2223,6 +2223,53 @@ fn capture_graph_parity_compares_eager_and_replay_bit_for_bit() {
 }
 
 #[test]
+fn capture_hc_parity_compares_legacy_and_fused_exact_bit_for_bit() {
+    let ctx = context();
+    let package = tiny_package();
+    let kernels = kernels();
+    let captures = Directory::new();
+    write_spec_capture(&captures.0);
+    let legacy = load_with(
+        &ctx,
+        &package,
+        &kernels,
+        &ExecutorOptions {
+            hc_kernels: HcKernels::Legacy,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let fused = load_with(
+        &ctx,
+        &package,
+        &kernels,
+        &ExecutorOptions {
+            hc_kernels: HcKernels::FusedExact,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    mock::clear_launches();
+    let report =
+        super::capture::hc_parity_with_executors(legacy, fused, &captures.0, "decode_000003")
+            .unwrap();
+    assert_eq!(report.steps_compared, 1);
+    assert_eq!(report.first_difference, None);
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 56);
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == "hc_combine_kernel")
+    );
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == "hc_combine_norm_kernel")
+    );
+}
+
+#[test]
 fn e1_mock_path_reports_both_profiles() {
     let ctx = context();
     let package = tiny_package();

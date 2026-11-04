@@ -20,9 +20,9 @@ use super::e1::{
 use super::npz::NpzFile;
 use super::qsa::{COMPRESS_RATIO, INDEX_DIM, RING, SELECTION_STRIDE};
 use super::{
-    CONV_DIM, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, InitialState,
-    Layer0Executor, LayerInjection, LayerState, PLE_STATE_LEN, PendingInput, QSA_ROW, QsaHistory,
-    RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput, StepOutput,
+    CONV_DIM, DecodeRequest, ExecutorError, ExecutorOptions, HC_STREAMS, HIDDEN_SIZE, HcKernels,
+    InitialState, Layer0Executor, LayerInjection, LayerState, PLE_STATE_LEN, PendingInput, QSA_ROW,
+    QsaHistory, RECURRENT_STATE_ELEMENTS, RequestOutput as NativeRequestOutput, StepOutput,
 };
 
 /// Array-name prefix of one layer in a capture: layer 0 is unprefixed, layer L uses
@@ -204,6 +204,69 @@ pub fn run_capture_graph_parity(
         &graph_options,
     )?;
     graph_parity_with_executors(eager, graph, capture_dir.as_ref(), step)
+}
+
+pub struct HcParityReport {
+    pub steps_compared: usize,
+    /// First bit difference between legacy and fused-exact outputs, when any.
+    pub first_difference: Option<String>,
+}
+
+/// `--compare-hc-legacy`: run one capture step through the legacy and fused-exact
+/// AOT kernel sequences and compare every native output bit-for-bit.
+pub fn run_capture_hc_parity(
+    ctx: &Context,
+    package_path: impl AsRef<Path>,
+    kernels_dir: impl AsRef<Path>,
+    capture_dir: impl AsRef<Path>,
+    step: &str,
+    options: &ExecutorOptions,
+) -> Result<HcParityReport, ExecutorError> {
+    let package_path = package_path.as_ref();
+    let package_bytes = std::fs::read(package_path).map_err(|source| ExecutorError::Io {
+        path: package_path.to_owned(),
+        source,
+    })?;
+    let (options, _) = super::open_host_tensors(&package_bytes, options)?;
+    let legacy_options = ExecutorOptions {
+        hc_kernels: HcKernels::Legacy,
+        cuda_graph: false,
+        ..options.clone()
+    };
+    let fused_options = ExecutorOptions {
+        hc_kernels: HcKernels::FusedExact,
+        cuda_graph: false,
+        ..options
+    };
+    let (legacy, _) = Layer0Executor::load_with_options(
+        ctx,
+        ExecutionPackage::parse(&package_bytes)?,
+        &kernels_dir,
+        &legacy_options,
+    )?;
+    let (fused, _) = Layer0Executor::load_with_options(
+        ctx,
+        ExecutionPackage::parse(&package_bytes)?,
+        &kernels_dir,
+        &fused_options,
+    )?;
+    hc_parity_with_executors(legacy, fused, capture_dir.as_ref(), step)
+}
+
+pub(super) fn hc_parity_with_executors(
+    mut legacy: Layer0Executor<'_>,
+    mut fused: Layer0Executor<'_>,
+    capture_dir: &Path,
+    step: &str,
+) -> Result<HcParityReport, ExecutorError> {
+    let legacy_decodes = prepare_decodes(&mut legacy, capture_dir, step)?;
+    let fused_decodes = prepare_decodes(&mut fused, capture_dir, step)?;
+    let legacy_output = legacy.step(&legacy_decodes)?;
+    let fused_output = fused.step(&fused_decodes)?;
+    Ok(HcParityReport {
+        steps_compared: 1,
+        first_difference: super::outputs_first_bit_difference(&legacy_output, &fused_output),
+    })
 }
 
 #[cfg(test)]
