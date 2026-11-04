@@ -54,9 +54,13 @@ The mode is immutable per executor. Each executor owns its graph cache. Existing
 
 ## CPU verification and mutations
 
+The interpreter proves the formulas under its CPU arithmetic. It does not prove the device reduction order. Only the AOT `--gpu` gate can establish device bit-identity for the shipped binaries. A JIT launch can infer pointer alignment and select a different key-reduction layout from the AOT build.
+
 The interpreter test compares bytes, including FP32 state bits, rather than float equality. It covers batch 1,2,8,16 with both five-row and uneven lengths. For each batch case, five rotated acceptance vectors cover every valid accepted count of every request. Counts above a short request's length are invalid and are not passed. The full candidate state bank, history, convolution output, V, and recurrent output must match fused-exact and legacy. Prefix-only legacy execution independently checks the selected snapshot. A second step starts from each accepted prefix with a new logical request order and uneven one/two-row lengths. Its outputs, snapshots, and committed windows must match.
 
-Interpreter batch tests use full 128-key and 128-value dimensions and a three-value-head/one-query-head group, retaining the production 3:1 head mapping. This keeps CPU test cost bounded. `--gpu` uses the full production 16-query-head/48-value-head geometry for the batch checks. Physical slots are permuted within the real 16-slot capacity. Batches below 16 use non-contiguous slots. Random nonzero states in unselected slots detect stray writes. The GPU launcher preserves aliasing between `h0` and `ht`, as the executor does.
+Interpreter batch tests use full 128-key and 128-value dimensions and a three-value-head/one-query-head group, retaining the production 3:1 head mapping. This keeps CPU test cost bounded. Every `--gpu` comparison uses the full production 16-query-head/48-value-head geometry and 128-key/128-value dimensions. Physical slots in the batch checks are permuted within the real 16-slot capacity. Batches below 16 use non-contiguous slots. Random nonzero states in unselected slots detect stray writes. The GPU launcher preserves aliasing between `h0` and `ht`, as the executor does.
+
+The GPU gate calls `tools/build_kernels.py`'s `compile_kernel` for fused-exact, fused-batch, and legacy kernels, including the prefill variants. It uses the shipped signatures and constants, an SM80 target, and the build's warp/stage options, without pointer divisibility hints. It verifies each cubin's SHA-256 against the selected manifest before passing those same bytes to `cuModuleLoadData` and launching through `cuLaunchKernel`. No JIT launch runs on this path. The CPU-side `GdnAotCompileTest` checks the prepare, exact recurrence, batch recurrence, and legacy recurrence hashes and rejects a changed manifest hash. These four cubins match the checked-in manifest with local Triton 3.7.1. This offline check does not execute them on a device.
 
 Four new mock tests cover grids at B=1,2,4,8,16 and one/five rows, prepared buffer flow, partial `commit` and `commit_many`, per-request selected indices, permuted slots, graph capture/replay with new slot order, shape keys, eager uneven steps, missing variants, and variant hash rejection. The existing small-prefill regression test runs under both fused modes. The existing module-resolution count now derives the total number of builds from the manifest, so it includes the new variant.
 
@@ -79,6 +83,7 @@ export CARGO_TARGET_DIR="$PWD/.local/cargo-target-uuu"
 (cd runtime && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
 python3 -m unittest discover -s tests -v
 TRITON_INTERPRET=1 /home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python tests/test_gdn_kernels.py
+/home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python -m unittest discover -s tests -p test_gdn_kernels.py -k GdnAotCompileTest -v
 /home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python -m unittest discover -s tests -p test_build_kernels.py -v
 /home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python tools/build_kernels.py --set layer0 --out /tmp/d
 cp /tmp/d/manifest.json docs/kernels-layer0.manifest.json
@@ -88,19 +93,47 @@ cp /tmp/d/manifest.json docs/kernels-layer0.manifest.json
 
 Run only in the approved exclusive execution window and follow [execution.md](execution.md). Preserve main's binary, kernel directory, invocation, and generated ids before replacing any artifact. Do not change drivers or VM memory. All commands below are pending. Build a separate candidate kernel directory.
 
+By default, `--gpu` checks `docs/kernels-layer0.manifest.json`. The recipe below explicitly checks the Docker manifest built in the same run and with the same Triton as the gate. Use that manifest for the runtime too. The gate prints the Triton version, manifest path, and each verified cubin hash. A version or hash mismatch fails the gate. If Docker uses a different Triton version from local 3.7.1, this receipt proves the Docker-built binaries' reduction order, not the checked-in manifest's binaries. Retain both manifests with the receipt and identify which one the runtime used.
+
 ```sh
 cd /path/to/SM80InferrenceEngine
 mkdir -p .local/timing .local/generation
 set -o pipefail
 docker run --rm --network none --entrypoint /opt/v/bin/python \
+  -e TRITON_CACHE_DIR=/repo/.local/uuu-triton-cache \
   -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
   tools/build_kernels.py --set layer0 --out build/kernels/layer0_uuu || exit
 docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
   -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
-  tests/test_gdn_kernels.py --gpu | tee .local/timing/uuu-device.txt
+  tests/test_gdn_kernels.py --gpu --manifest build/kernels/layer0_uuu/manifest.json \
+  | tee .local/timing/uuu-device.txt
 ```
 
-Require all new batch comparisons to pass bit-for-bit, including every partial accept and the following step. Any new numerical difference stops the experiment. Existing unrelated chunk-prefill tolerance tests retain their established gate. They do not relax the batch path's exact gate.
+Record the Docker-built TTGIR layout comparison before accepting the device receipt. Match the cached cubins to the Docker manifest hashes, then retain their corresponding TTGIR:
+
+```sh
+python3 - <<'PY' | tee .local/timing/uuu-layout.txt
+import hashlib
+import json
+from pathlib import Path
+
+manifest = json.loads(Path('build/kernels/layer0_uuu/manifest.json').read_text())
+kernel = next(k for k in manifest['kernels'] if k['name'] == 'gdn_recurrent_prepared')
+batch = next(v for v in kernel['variants'] if v['name'] == 'batch')
+for label, entry in [('exact', kernel), ('batch', batch)]:
+    matches = [p for p in Path('.local/uuu-triton-cache').rglob('*.cubin')
+               if hashlib.sha256(p.read_bytes()).hexdigest() == entry['sha256']]
+    assert matches, (label, entry['sha256'])
+    ttgir = matches[0].with_suffix('.ttgir').read_text()
+    Path(f'.local/timing/uuu-{label}.ttgir').write_text(ttgir)
+    print(label, 'Triton', manifest['triton_version'], 'sha256', entry['sha256'])
+    print('\n'.join(line for line in ttgir.splitlines() if '#ttg.blocked' in line))
+PY
+```
+
+Save the command output in the GPU receipt. Compare the retained TTGIR files' blocked layout and `tt.reduce` bodies. Record whether both use `sizePerThread=[1,1]`, `threadsPerWarp=[1,32]`, `warpsPerCTA=[1,4]`, and the same key reduction. If Docker's compiler selects another layout, record the actual layout and compare the reduction trees before proceeding.
+
+Only an AOT `--gpu` PASS proves the device reduction order for the verified cubins. Require all new batch comparisons to pass bit-for-bit, including every partial accept and the following step. Any new numerical difference stops the experiment. Existing unrelated chunk-prefill tolerance tests retain their established gate. They do not relax the batch path's exact gate.
 
 ### Separate the three kernels on both ranks
 

@@ -1,17 +1,165 @@
 """Exact fused GDN kernels against the legacy sequence, on CPU or GPU."""
 
 from dataclasses import replace
+import argparse
+import ctypes
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TRITON = importlib.util.find_spec("triton") is not None
+MANIFEST = ROOT / "docs/kernels-layer0.manifest.json"
+
+
+class AotKernelGate:
+    def __init__(self, manifest_path, out):
+        import triton
+
+        self.manifest = json.loads(manifest_path.read_text())
+        print(f"AOT gate: Triton {triton.__version__}, manifest {manifest_path}", flush=True)
+        if self.manifest["triton_version"] != triton.__version__:
+            raise AssertionError("Triton version differs; rebuild and pass --manifest from this Triton run")
+        assert self.manifest["target"] == {"backend": "cuda", "architecture": 80, "warp_size": 32}
+        self.out = out
+        self.compiled = {}
+        self.modules = {}
+        self.lib = None
+
+    def compile(self, spec, variant=None):
+        from tools.build_kernels import compile_kernel
+
+        key = (spec.name, variant)
+        if key not in self.compiled:
+            kernel = next(k for k in self.manifest["kernels"] if k["name"] == spec.name)
+            expected = kernel if variant is None else next(v for v in kernel["variants"] if v["name"] == variant)
+            assert spec.constants == expected["constexprs"], key
+            assert spec.num_warps == expected["num_warps"], key
+            assert spec.num_stages == expected["num_stages"], key
+            assert [{"name": n, "type": t} for n, t in spec.types.items()] == kernel["arguments"], key
+            stem = spec.name if variant is None else f"{spec.name}.{variant}"
+            entry = compile_kernel(spec, self.out, stem)
+            cubin = (self.out / entry["cubin"]).read_bytes()
+            digest = hashlib.sha256(cubin).hexdigest()
+            if digest != expected["sha256"]:
+                raise AssertionError(f"{stem}: cubin sha256 {digest} != manifest {expected['sha256']}")
+            assert entry["entry_symbol"] == expected["entry_symbol"], key
+            assert all(a["bytes"] == 0 for a in entry["hidden_arguments"]), key
+            self.compiled[key] = entry, cubin
+            print(f"AOT verified {stem} sha256={digest}", flush=True)
+        return self.compiled[key]
+
+    def launch(self, spec, grid, arguments, variant=None):
+        import torch
+
+        entry, cubin = self.compile(spec, variant)
+        if self.lib is None:
+            self.lib = ctypes.CDLL("libcuda.so.1")
+            self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+            self.lib.cuModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
+            self.lib.cuLaunchKernel.argtypes = [
+                ctypes.c_void_p, *([ctypes.c_uint] * 7), ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+            ]
+        if entry["cubin"] not in self.modules:
+            module, function = ctypes.c_void_p(), ctypes.c_void_p()
+            self.check(self.lib.cuModuleLoadData(ctypes.byref(module), ctypes.create_string_buffer(cubin)))
+            self.check(self.lib.cuModuleGetFunction(ctypes.byref(function), module, entry["entry_symbol"].encode()))
+            self.modules[entry["cubin"]] = module, function
+        _, function = self.modules[entry["cubin"]]
+        scalar_types = {"i32": ctypes.c_int32, "i64": ctypes.c_int64, "fp32": ctypes.c_float}
+        values = [
+            ctypes.c_void_p(arguments[name].data_ptr()) if kind.startswith("*")
+            else scalar_types[kind](arguments[name])
+            for name, kind in spec.types.items()
+        ]
+        values.extend(ctypes.c_void_p() for _ in entry["hidden_arguments"])
+        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(value) for value in values])
+        self.check(self.lib.cuLaunchKernel(
+            function, *grid, spec.num_warps * 32, 1, 1, entry["shared_memory_bytes"],
+            torch.cuda.current_stream().cuda_stream, pointers, None,
+        ))
+
+    @staticmethod
+    def check(result):
+        if result:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+
+@unittest.skipUnless(HAS_TRITON, "Triton is not installed")
+class GdnAotCompileTest(unittest.TestCase):
+    def test_aot_cubins_match_shipped_manifest_and_reject_bad_hash(self):
+        import triton
+
+        sys.path.insert(0, str(ROOT))
+        from tools.build_kernels import gdn_batch_variant, kernel_specs
+
+        if json.loads(MANIFEST.read_text())["triton_version"] != triton.__version__:
+            self.skipTest("Checked-in manifest uses a different Triton version")
+        specs = {s.name: s for s in kernel_specs()}
+        with tempfile.TemporaryDirectory() as directory:
+            gate = AotKernelGate(MANIFEST, Path(directory))
+            for name in ("gdn_conv_prepare", "gdn_recurrent_prepared", "fused_sigmoid_gating_delta_rule_update"):
+                gate.compile(specs[name])
+            gate.compile(gdn_batch_variant(specs["gdn_recurrent_prepared"]), "batch")
+            gate.compiled.clear()
+            recurrent = next(k for k in gate.manifest["kernels"] if k["name"] == "gdn_recurrent_prepared")
+            recurrent["variants"][0]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(AssertionError, "cubin sha256"):
+                gate.compile(gdn_batch_variant(specs["gdn_recurrent_prepared"]), "batch")
+
+    def test_aot_launcher_loads_verified_bytes_and_packs_runtime_abi(self):
+        import triton
+
+        sys.path.insert(0, str(ROOT))
+        from tools.build_kernels import kernel_specs
+
+        if json.loads(MANIFEST.read_text())["triton_version"] != triton.__version__:
+            self.skipTest("Checked-in manifest uses a different Triton version")
+        spec = next(s for s in kernel_specs() if s.name == "fused_sigmoid_gating_delta_rule_update")
+        pointer = 0x1234567890
+        tensor = SimpleNamespace(data_ptr=lambda: pointer)
+        arguments = {
+            name: tensor if kind.startswith("*") else 1.25 if kind == "fp32" else 2**34 + 7
+            for name, kind in spec.types.items()
+        }
+        driver = SimpleNamespace(**{name: mock.Mock(return_value=0) for name in (
+            "cuModuleLoadData", "cuModuleGetFunction", "cuLaunchKernel",
+        )})
+
+        def check_launch(*call):
+            entry, _ = gate.compiled[(spec.name, None)]
+            self.assertEqual(call[1:9], (1, 4, 96, 128, 1, 1, entry["shared_memory_bytes"], 23))
+            params = call[9]
+            scalar_types = {"i64": ctypes.c_int64, "fp32": ctypes.c_float}
+            for index, (name, kind) in enumerate(spec.types.items()):
+                ctype = ctypes.c_void_p if kind.startswith("*") else scalar_types[kind]
+                self.assertEqual(ctypes.cast(params[index], ctypes.POINTER(ctype))[0],
+                                 pointer if kind.startswith("*") else arguments[name])
+            for index in range(len(spec.types), len(params)):
+                self.assertIsNone(ctypes.cast(params[index], ctypes.POINTER(ctypes.c_void_p))[0])
+            return 0
+
+        driver.cuLaunchKernel.side_effect = check_launch
+        torch = SimpleNamespace(cuda=SimpleNamespace(current_stream=lambda: SimpleNamespace(cuda_stream=23)))
+        with tempfile.TemporaryDirectory() as directory:
+            gate = AotKernelGate(MANIFEST, Path(directory))
+            with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(ctypes, "CDLL", return_value=driver):
+                gate.launch(spec, (1, 4, 96), arguments)
+            entry, cubin = gate.compiled[(spec.name, None)]
+            image = driver.cuModuleLoadData.call_args.args[1]
+            self.assertEqual(ctypes.string_at(image, len(cubin)), cubin)
+            self.assertEqual(driver.cuModuleGetFunction.call_args.args[2], entry["entry_symbol"].encode())
 
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
@@ -27,7 +175,7 @@ class GdnKernelInterpreterTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
-def run_checks(gpu=False, batch_checks=False):
+def run_checks(gpu=False, batch_checks=False, aot=None):
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
     from build_kernels import gdn_batch_variant, kernel_specs
@@ -43,9 +191,9 @@ def run_checks(gpu=False, batch_checks=False):
 
     base = {spec.name: spec for spec in kernel_specs()}
     h, hv, k, v = (1, 3, 128, 128) if batch_checks else (1, 2, 32, 32)
-    if gpu and batch_checks:
-        h, hv = 16, 48
-    scale = k ** -0.5 if batch_checks else 0.25
+    if gpu:
+        h, hv, k, v = 16, 48, 128, 128
+    scale = k ** -0.5 if gpu or batch_checks else 0.25
     bv = min(32, v)
     key_dim, value_dim = h * k, hv * v
     dim = 2 * key_dim + value_dim
@@ -105,6 +253,8 @@ def run_checks(gpu=False, batch_checks=False):
         },
     }
     specs = {name: replace(base[name], constants=values) for name, values in constants.items()}
+    if gpu:
+        specs = {name: base[name] for name in constants}
     prefill_specs = {
         name: replace(specs[name], constants={**specs[name].constants, "FINAL_STATE_ONLY": True})
         for name in ("causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update")
@@ -138,9 +288,8 @@ def run_checks(gpu=False, batch_checks=False):
             return allocated[identity]
 
         tensors = {key: device(value) if isinstance(value, np.ndarray) else value for key, value in arguments.items()}
-        spec.function[grid](
-            **tensors, **spec.constants, num_warps=spec.num_warps, num_stages=spec.num_stages
-        )
+        variant = "batch" if tiled else "prefill" if prefill else None
+        aot.launch(spec, grid, tensors, variant)
         torch.cuda.synchronize()
         for key, array in arguments.items():
             if isinstance(array, np.ndarray):
@@ -400,7 +549,7 @@ def run_checks(gpu=False, batch_checks=False):
                 q_ptr=q, k_ptr=k_values, v_ptr=v_values,
             )
             launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, 1, hv),
+                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, hv),
                 A_log=a_log, a=a[start:end], b=b[start:end], dt_bias=dt_bias,
                 beta=1.0, threshold=20.0, q=q, k=k_values, v=v_values, o=core,
                 h0=reference_recurrent, ht=reference_recurrent, cu_seqlens=query_starts,
@@ -443,7 +592,7 @@ def run_checks(gpu=False, batch_checks=False):
             q_ptr=q, k_ptr=k_values, v_ptr=v_values,
         )
         launch(
-            "fused_sigmoid_gating_delta_rule_update", (1, 1, hv), prefill=True,
+            "fused_sigmoid_gating_delta_rule_update", (1, v // bv, hv), prefill=True,
             A_log=a_log, a=a, b=b, dt_bias=dt_bias, beta=1.0, threshold=20.0,
             q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
             cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
@@ -512,7 +661,7 @@ def run_checks(gpu=False, batch_checks=False):
                 q_ptr=q, k_ptr=k_values, v_ptr=v_values,
             )
             launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, 1, requests * hv), prefill=True,
+                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, requests * hv), prefill=True,
                 A_log=a_log, a=a_values, b=b_values, dt_bias=dt_bias, beta=1.0,
                 threshold=20.0, q=q, k=k_values, v=v_values, o=core,
                 h0=recurrent, ht=recurrent, cu_seqlens=query_starts,
@@ -600,7 +749,7 @@ def run_checks(gpu=False, batch_checks=False):
             core = np.full((length, hv, v), 0, dtype=np.uint16)
             recurrent = initial_recurrent.copy()
             launch(
-                name, (1, 1, hv), prefill=prefill,
+                name, (1, v // bv, hv), prefill=prefill,
                 A_log=a_log, a=a, b=b, dt_bias=dt_bias, beta=1.0, threshold=20.0,
                 q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
                 cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
@@ -652,8 +801,16 @@ def run_checks(gpu=False, batch_checks=False):
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT / "tests"))
     if "--gpu" in sys.argv:
-        run_checks(gpu=True)
-        run_checks(gpu=True, batch_checks=True)
+        sys.path.insert(0, str(ROOT))
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--gpu", action="store_true")
+        parser.add_argument("--manifest", type=Path, default=MANIFEST)
+        args = parser.parse_args()
+        (ROOT / ".local").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".local", prefix="gdn-aot-") as directory:
+            aot = AotKernelGate(args.manifest, Path(directory))
+            run_checks(gpu=True, aot=aot)
+            run_checks(gpu=True, batch_checks=True, aot=aot)
     elif os.environ.get("TRITON_INTERPRET") == "1":
         run_checks()
         run_checks(batch_checks=True)
