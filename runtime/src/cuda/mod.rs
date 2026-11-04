@@ -250,6 +250,10 @@ impl Context {
         self.inner.make_current()
     }
 
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.inner.handle.get() as usize
+    }
+
     pub fn device_info(&self) -> DeviceInfo {
         self.info
     }
@@ -460,6 +464,10 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
 
     pub fn byte_len(&self) -> usize {
         self.len * std::mem::size_of::<T>()
+    }
+
+    pub(crate) fn raw_address(&self) -> u64 {
+        self.allocation.pointer.get()
     }
 
     /// Another handle to the same allocation (reference-counted; the device
@@ -907,6 +915,10 @@ impl<'ctx> Event<'ctx> {
     pub fn close(self) -> Result<()> {
         self.inner.close()
     }
+
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.inner.handle.get() as usize
+    }
 }
 
 enum Resource {
@@ -1096,6 +1108,14 @@ impl<'ctx> Stream<'ctx> {
     /// work's buffers. Launches and copies record no events of their own.
     pub fn record_event(&self) -> Result<Event<'ctx>> {
         self.inner.record()
+    }
+
+    pub(crate) fn wait_event_raw(&self, event: usize) -> Result<()> {
+        self.inner.context.make_current()?;
+        self.inner
+            .context
+            .driver
+            .stream_wait_event(self.inner.handle.get(), event as ffi::EventHandle)
     }
 
     pub fn launch(
@@ -1485,6 +1505,48 @@ impl<'ctx> Stream<'ctx> {
             Resource::Device(Rc::clone(&source.allocation)),
             Resource::Device(Rc::clone(&destination.allocation)),
         ]);
+        Ok(())
+    }
+
+    /// The caller owns the source allocation and context until this copy
+    /// completes, and must order later source writes after it. Only the
+    /// destination allocation is retained by this stream.
+    pub(crate) fn copy_peer_raw<T: Element>(
+        &self,
+        source: u64,
+        source_context: usize,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        let destination_end = destination_offset.checked_add(len);
+        if len == 0 || destination_end.is_none_or(|end| end > destination.len) {
+            return Err(CudaError::InvalidLength {
+                what: "peer destination range",
+                expected: destination.len,
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(CudaError::SizeOverflow("peer copy"))?;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
+            .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
+        self.inner.context.driver.copy_peer(
+            destination_pointer,
+            self.inner.context.handle.get(),
+            source,
+            source_context as ffi::ContextHandle,
+            bytes,
+            self.inner.handle.get(),
+        )?;
+        self.inner
+            .submit([Resource::Device(Rc::clone(&destination.allocation))]);
         Ok(())
     }
 

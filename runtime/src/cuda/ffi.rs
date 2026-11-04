@@ -36,6 +36,7 @@ type ContextEnablePeerAccess = unsafe extern "C" fn(ContextHandle, c_uint) -> Dr
 type StreamCreate = unsafe extern "C" fn(*mut StreamHandle, c_uint) -> DriverResult;
 type StreamDestroy = unsafe extern "C" fn(StreamHandle) -> DriverResult;
 type StreamSynchronize = unsafe extern "C" fn(StreamHandle) -> DriverResult;
+type StreamWaitEvent = unsafe extern "C" fn(StreamHandle, EventHandle, c_uint) -> DriverResult;
 type EventCreate = unsafe extern "C" fn(*mut EventHandle, c_uint) -> DriverResult;
 type EventRecord = unsafe extern "C" fn(EventHandle, StreamHandle) -> DriverResult;
 type EventSynchronize = unsafe extern "C" fn(EventHandle) -> DriverResult;
@@ -175,6 +176,7 @@ pub(crate) struct DriverApi {
     stream_create: StreamCreate,
     stream_destroy: StreamDestroy,
     stream_synchronize: StreamSynchronize,
+    stream_wait_event: StreamWaitEvent,
     event_create: EventCreate,
     event_record: EventRecord,
     event_synchronize: EventSynchronize,
@@ -242,6 +244,7 @@ impl Driver {
             stream_create: StreamCreate = "cuStreamCreate" / "cuStreamCreate",
             stream_destroy: StreamDestroy = "cuStreamDestroy" / "cuStreamDestroy_v2",
             stream_synchronize: StreamSynchronize = "cuStreamSynchronize" / "cuStreamSynchronize",
+            stream_wait_event: StreamWaitEvent = "cuStreamWaitEvent" / "cuStreamWaitEvent",
             event_create: EventCreate = "cuEventCreate" / "cuEventCreate",
             event_record: EventRecord = "cuEventRecord" / "cuEventRecord",
             event_synchronize: EventSynchronize = "cuEventSynchronize" / "cuEventSynchronize",
@@ -415,6 +418,14 @@ impl Driver {
         self.check(
             unsafe { (self.api.stream_synchronize)(stream) },
             "cuStreamSynchronize",
+        )
+    }
+
+    pub(crate) fn stream_wait_event(&self, stream: StreamHandle, event: EventHandle) -> Result<()> {
+        // SAFETY: both handles remain alive; CUDA orders the wait on the destination stream.
+        self.check(
+            unsafe { (self.api.stream_wait_event)(stream, event, 0) },
+            "cuStreamWaitEvent",
         )
     }
 
@@ -935,8 +946,9 @@ unsafe extern "C" {
 #[cfg(test)]
 pub(crate) mod mock {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub(crate) enum Operation {
@@ -952,6 +964,7 @@ pub(crate) mod mock {
         StreamCreate,
         StreamDestroy,
         StreamSynchronize,
+        StreamWaitEvent,
         EventCreate,
         EventRecord,
         EventSynchronize,
@@ -1021,7 +1034,6 @@ pub(crate) mod mock {
     struct State {
         calls: Vec<Operation>,
         failures: HashMap<Operation, DriverResult>,
-        current_context: usize,
         context_history: Vec<usize>,
         resource_contexts: HashMap<usize, usize>,
         next_handle: usize,
@@ -1030,6 +1042,7 @@ pub(crate) mod mock {
         launches: Vec<LaunchRecord>,
         device_copies: Vec<DeviceCopy>,
         peer_copies: Vec<DeviceCopy>,
+        stream_waits: Vec<(usize, usize)>,
         allocated_bytes: usize,
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
@@ -1055,11 +1068,48 @@ pub(crate) mod mock {
         }
     }
 
+    static STATE: GlobalState = GlobalState;
+    static STATE_STORAGE: OnceLock<Mutex<State>> = OnceLock::new();
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     thread_local! {
-        static STATE: RefCell<State> = RefCell::new(State::default());
+        static CURRENT_CONTEXT: Cell<usize> = const { Cell::new(0) };
+        static TEST_GUARD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+    }
+
+    struct GlobalState;
+    struct GlobalStateRef;
+
+    impl GlobalState {
+        fn with<R>(&self, f: impl FnOnce(&GlobalStateRef) -> R) -> R {
+            f(&GlobalStateRef)
+        }
+    }
+
+    impl GlobalStateRef {
+        fn lock(&self) -> MutexGuard<'static, State> {
+            STATE_STORAGE
+                .get_or_init(|| Mutex::new(State::default()))
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn borrow(&self) -> MutexGuard<'static, State> {
+            self.lock()
+        }
+
+        fn borrow_mut(&self) -> MutexGuard<'static, State> {
+            self.lock()
+        }
     }
 
     pub(crate) fn reset() {
+        TEST_GUARD.with(|guard| {
+            let mut guard = guard.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner));
+            }
+        });
+        CURRENT_CONTEXT.set(0);
         STATE.with(|state| *state.borrow_mut() = State::default());
     }
 
@@ -1102,6 +1152,10 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_peer_copies() {
         STATE.with(|state| state.borrow_mut().peer_copies.clear());
+    }
+
+    pub(crate) fn stream_waits() -> Vec<(usize, usize)> {
+        STATE.with(|state| state.borrow().stream_waits.clone())
     }
 
     pub(crate) fn uploads() -> Vec<Upload> {
@@ -1198,7 +1252,7 @@ pub(crate) mod mock {
     }
 
     pub(crate) fn current_context() -> usize {
-        STATE.with(|state| state.borrow().current_context)
+        CURRENT_CONTEXT.get()
     }
 
     pub(crate) fn context_history() -> Vec<usize> {
@@ -1206,9 +1260,9 @@ pub(crate) mod mock {
     }
 
     fn set_current(context: usize) {
+        CURRENT_CONTEXT.set(context);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
-            state.current_context = context;
             if state.context_history.last() != Some(&context) {
                 state.context_history.push(context);
             }
@@ -1216,8 +1270,8 @@ pub(crate) mod mock {
     }
 
     fn register(resource: usize) {
+        let context = CURRENT_CONTEXT.get();
         STATE.with(|state| {
-            let context = state.borrow().current_context;
             state
                 .borrow_mut()
                 .resource_contexts
@@ -1226,10 +1280,11 @@ pub(crate) mod mock {
     }
 
     fn check_resource(resource: usize) -> DriverResult {
+        let current = CURRENT_CONTEXT.get();
         STATE.with(|state| {
             let state = state.borrow();
             match state.resource_contexts.get(&resource) {
-                Some(context) if *context != state.current_context => 201,
+                Some(context) if *context != current => 201,
                 _ => 0,
             }
         })
@@ -1349,6 +1404,38 @@ pub(crate) mod mock {
         let result = record(Operation::StreamSynchronize);
         if result == 0 {
             check_resource(stream as usize)
+        } else {
+            result
+        }
+    }
+
+    unsafe extern "C" fn stream_wait_event(
+        stream: StreamHandle,
+        event: EventHandle,
+        _: c_uint,
+    ) -> DriverResult {
+        let result = record(Operation::StreamWaitEvent);
+        if result == 0 {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.stream_waits.push((stream as usize, event as usize));
+            });
+            let stream_result = check_resource(stream as usize);
+            if stream_result != 0 {
+                stream_result
+            } else {
+                STATE.with(|state| {
+                    if state
+                        .borrow()
+                        .resource_contexts
+                        .contains_key(&(event as usize))
+                    {
+                        0
+                    } else {
+                        201
+                    }
+                })
+            }
         } else {
             result
         }
@@ -2046,6 +2133,7 @@ pub(crate) mod mock {
             stream_create,
             stream_destroy,
             stream_synchronize,
+            stream_wait_event,
             event_create,
             event_record,
             event_synchronize,

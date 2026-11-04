@@ -7066,6 +7066,173 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
     generator.release().unwrap();
 }
 
+fn overlapped_prefill_generator<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+) -> generate::TwoRankGenerator<'ctx, 'ctx> {
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let executor0 = load_range(
+        ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let mut generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
+    let request = if peer {
+        generate::PpPeerRequest::On
+    } else {
+        generate::PpPeerRequest::Off
+    };
+    let probe = generator.peer_access().unwrap();
+    generator.configure_payload(request, Some(probe)).unwrap();
+    generator
+}
+
+fn prefill_step_values(chunks: &[generate::PrefillChunk]) -> Vec<(i32, Vec<i32>, Vec<u16>)> {
+    chunks
+        .iter()
+        .map(|chunk| {
+            (
+                chunk.step.next_token,
+                chunk.step.argmax.clone(),
+                chunk.step.multi_bf16.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn two_rank_overlapped_prefill_matches_serial_outputs_and_commits() {
+    let prompt: Vec<i64> = (0..13).map(|index| index % 7 + 1).collect();
+    for peer in [false, true] {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut serial = overlapped_prefill_generator(&ctx0, &ctx1, peer);
+        mock::clear_device_copies();
+        let mut expected = Vec::new();
+        for chunk in prompt.chunks(5) {
+            let step = serial.run_chunk(chunk.to_vec(), Vec::new()).unwrap();
+            expected.push((step.next_token, step.argmax, step.multi_bf16));
+        }
+        let expected = (
+            expected,
+            serial.committed_positions().unwrap(),
+            serial.rank0_ngram_context().unwrap(),
+            ple_restore_offsets(&serial),
+        );
+        serial.release().unwrap();
+
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut overlapped = overlapped_prefill_generator(&ctx0, &ctx1, peer);
+        mock::clear_device_copies();
+        let output = overlapped
+            .run_prefill_overlap(&prompt, 5, None, 0, false)
+            .unwrap();
+        let actual = (
+            prefill_step_values(&output.chunks),
+            overlapped.committed_positions().unwrap(),
+            overlapped.rank0_ngram_context().unwrap(),
+            ple_restore_offsets(&overlapped),
+        );
+        assert_eq!(actual, expected, "peer={peer}");
+        overlapped.release().unwrap();
+    }
+}
+
+#[test]
+fn two_rank_overlapped_peer_payload_reuse_waits_for_each_copy() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = overlapped_prefill_generator(&ctx0, &ctx1, true);
+    let prompt: Vec<i64> = (0..13).map(|index| index % 7 + 1).collect();
+    mock::clear_calls();
+    mock::clear_peer_copies();
+    generator
+        .run_prefill_overlap(&prompt, 5, None, 0, false)
+        .unwrap();
+
+    let copies = mock::peer_copies();
+    assert_eq!(copies.len(), 3);
+    assert!(copies.iter().all(|copy| copy.source == copies[0].source));
+    let waits = mock::stream_waits();
+    assert_eq!(waits.len(), 2, "one wait before each payload-buffer reuse");
+    assert!(waits.iter().all(|(_, event)| *event != 0));
+    let calls = mock::calls();
+    let copy_positions: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| (*call == Operation::CopyPeer).then_some(index))
+        .collect();
+    let wait_positions: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| (*call == Operation::StreamWaitEvent).then_some(index))
+        .collect();
+    assert_eq!(copy_positions.len(), 3);
+    assert_eq!(wait_positions.len(), 2);
+    for index in 0..2 {
+        assert!(copy_positions[index] < wait_positions[index]);
+        assert!(wait_positions[index] < copy_positions[index + 1]);
+    }
+    generator.release().unwrap();
+}
+
+#[test]
+fn two_rank_overlapped_prefill_error_leaves_generator_resettable() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = overlapped_prefill_generator(&ctx0, &ctx1, true);
+    mock::fail_once_with(Operation::CopyPeer, 700);
+    let prompt: Vec<i64> = (0..13).map(|index| index % 7 + 1).collect();
+    assert!(
+        generator
+            .run_prefill_overlap(&prompt, 5, None, 0, false)
+            .is_err()
+    );
+    generator.reset().unwrap();
+    assert_eq!(generator.committed_positions().unwrap(), (-1, -1));
+    generator.run_chunk(vec![1, 2, 3], Vec::new()).unwrap();
+    assert_eq!(generator.committed_positions().unwrap(), (2, 2));
+    generator.reset().unwrap();
+
+    mock::fail_once_with(Operation::CopyDeviceToHost, 700);
+    assert!(
+        generator
+            .run_prefill_overlap(&prompt, 5, None, 0, false)
+            .is_err()
+    );
+    generator.reset().unwrap();
+    assert_eq!(generator.committed_positions().unwrap(), (-1, -1));
+    generator.release().unwrap();
+}
+
 #[test]
 fn two_rank_long_prefill_commits_final_state_without_snapshot_launches() {
     mock::reset();

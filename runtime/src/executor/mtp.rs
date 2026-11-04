@@ -362,11 +362,18 @@ impl<'ctx> MtpDrafter<'ctx> {
             mtp_glue: Some(glue),
             device_inputs: false,
         };
-        let (output, timing) = self.executor.step_generation_timed(&[decode])?;
+        let (output, timing) = match self.executor.step_generation_timed(&[decode]) {
+            Ok(stepped) => stepped,
+            Err(error) => {
+                self.executor.resolve_failed_generation_step(self.request)?;
+                return Err(error);
+            }
+        };
         let result = &output.requests[0];
         if result.argmax.len() != token_ids.len()
             || result.multi_bf16.len() != token_ids.len() * HC_WIDTH
         {
+            self.executor.commit(self.request, token_ids.len() - 1)?;
             return Err(ExecutorError::InvalidBatch(
                 "the drafter step returned no per-token argmax/multi rows".to_owned(),
             ));

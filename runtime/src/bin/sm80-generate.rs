@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
@@ -421,52 +423,88 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut drafts: Vec<i32> = Vec::new();
     let mut draft_seconds = 0.0f64;
     let chunks: Vec<&[i64]> = prompt_ids.chunks(arguments.engine.prefill_chunk).collect();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let started = Instant::now();
-        let step = generator.run_chunk(chunk.to_vec(), Vec::new())?;
-        let elapsed = started.elapsed().as_secs_f64();
-        prefill_seconds += elapsed;
-        let is_last = index + 1 == chunks.len();
-        steps.push(step_json("prefill", chunk.len(), elapsed, &step));
-        if let Some(drafter) = drafter.as_mut() {
-            // Draft row at position P embeds the token at P+1 (docs/mtp.md):
-            // the following prompt tokens, then the next chunk's first token
-            // or, after the last chunk, the first generated token.
-            let mut next_ids: Vec<i64> = chunk[1..].to_vec();
-            next_ids.push(if is_last {
-                i64::from(step.next_token)
-            } else {
-                chunks[index + 1][0]
-            });
-            if is_last && arguments.max_tokens > 1 {
-                // Page in rank 0's rows for the first verify step while
-                // the drafter (rank 1) produces its drafts (Unit PP).
-                let round = drafter.draft_after_target_with_hook(
-                    &next_ids,
-                    &step.multi_bf16,
-                    arguments.engine.mtp,
-                    &mut |drafts_so_far| {
-                        generator.prefetch_rank0_verify(i64::from(step.next_token), drafts_so_far)
-                    },
-                )?;
-                draft_seconds += round.wall_seconds();
-                drafts = round.drafts;
-            } else {
-                draft_seconds += drafter.absorb(&next_ids, &step.multi_bf16)?.wall_seconds;
+    let prefill_with_absorb_started = Instant::now();
+    if arguments.engine.pp_overlap_prefill {
+        let prefill = generator.run_prefill_overlap(
+            &prompt_ids,
+            arguments.engine.prefill_chunk,
+            drafter.as_mut(),
+            arguments.engine.mtp,
+            arguments.max_tokens > 1,
+        )?;
+        drafts = prefill.drafts;
+        for (index, chunk) in prefill.chunks.into_iter().enumerate() {
+            prefill_seconds += chunk.work_seconds;
+            draft_seconds += chunk.absorb_seconds;
+            steps.push(step_json(
+                "prefill",
+                chunks[index].len(),
+                chunk.work_seconds,
+                &chunk.step,
+            ));
+            if index + 1 == chunks.len() {
+                let step = &chunk.step;
+                generated_ids.push(step.next_token);
+                if arguments.record_margins {
+                    token_margins.push(margin_json(
+                        step.next_token,
+                        step.margins.last().ok_or("rank 1 returned no margins")?,
+                    ));
+                }
+                println!("token 0 id={} phase=prefill", step.next_token);
+                stopped_on_eos = eos.contains(&(step.next_token as i64));
             }
         }
-        if is_last {
-            generated_ids.push(step.next_token);
-            if arguments.record_margins {
-                token_margins.push(margin_json(
-                    step.next_token,
-                    step.margins.last().ok_or("rank 1 returned no margins")?,
-                ));
+    } else {
+        for (index, chunk) in chunks.iter().enumerate() {
+            let started = Instant::now();
+            let step = generator.run_chunk(chunk.to_vec(), Vec::new())?;
+            let elapsed = started.elapsed().as_secs_f64();
+            prefill_seconds += elapsed;
+            let is_last = index + 1 == chunks.len();
+            steps.push(step_json("prefill", chunk.len(), elapsed, &step));
+            if let Some(drafter) = drafter.as_mut() {
+                // Draft row at position P embeds the token at P+1 (docs/mtp.md):
+                // the following prompt tokens, then the next chunk's first token
+                // or, after the last chunk, the first generated token.
+                let mut next_ids: Vec<i64> = chunk[1..].to_vec();
+                next_ids.push(if is_last {
+                    i64::from(step.next_token)
+                } else {
+                    chunks[index + 1][0]
+                });
+                if is_last && arguments.max_tokens > 1 {
+                    // Page in rank 0's rows for the first verify step while
+                    // the drafter (rank 1) produces its drafts (Unit PP).
+                    let round = drafter.draft_after_target_with_hook(
+                        &next_ids,
+                        &step.multi_bf16,
+                        arguments.engine.mtp,
+                        &mut |drafts_so_far| {
+                            generator
+                                .prefetch_rank0_verify(i64::from(step.next_token), drafts_so_far)
+                        },
+                    )?;
+                    draft_seconds += round.wall_seconds();
+                    drafts = round.drafts;
+                } else {
+                    draft_seconds += drafter.absorb(&next_ids, &step.multi_bf16)?.wall_seconds;
+                }
             }
-            println!("token 0 id={} phase=prefill", step.next_token);
-            stopped_on_eos = eos.contains(&(step.next_token as i64));
+            if is_last {
+                generated_ids.push(step.next_token);
+                if arguments.record_margins {
+                    token_margins.push(margin_json(
+                        step.next_token,
+                        step.margins.last().ok_or("rank 1 returned no margins")?,
+                    ));
+                }
+                println!("token 0 id={} phase=prefill", step.next_token);
+                stopped_on_eos = eos.contains(&(step.next_token as i64));
+            }
         }
     }
+    let prefill_including_absorb_seconds = prefill_with_absorb_started.elapsed().as_secs_f64();
 
     let mut decode_wall_seconds = Vec::new();
     let mut decode_rank0_seconds = Vec::new();
@@ -708,8 +746,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("generated ids: {text_ids}");
     println!("generated text: {text}");
     println!(
-        "prefill_ms={:.3} decode_mean_ms={} decode_median_ms={}",
+        "prefill_ms={:.3} prefill_including_absorb_ms={:.3} decode_mean_ms={} decode_median_ms={}",
         milliseconds(prefill_seconds),
+        milliseconds(prefill_including_absorb_seconds),
         mean(&decode_wall_seconds).map_or_else(
             || "n/a".to_owned(),
             |value| format!("{:.3}", milliseconds(value))
@@ -744,6 +783,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         "stopped_on_eos": stopped_on_eos,
         "max_tokens": arguments.max_tokens,
         "prefill_ms": milliseconds(prefill_seconds),
+        "prefill_including_absorb_ms": milliseconds(prefill_including_absorb_seconds),
+        "pp_overlap_prefill": arguments.engine.pp_overlap_prefill,
         "decode": latency_summary(&decode_wall_seconds),
         "decode_warmup": latency_summary(&decode_warmup_seconds),
         "decode_steady_state": latency_summary(&decode_steady_seconds),
