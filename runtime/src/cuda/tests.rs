@@ -333,6 +333,29 @@ fn pinned_buffer_is_inaccessible_until_copy_completes() {
 }
 
 #[test]
+fn shared_pinned_reads_stay_in_flight_until_the_last_event_completes() {
+    let context = context();
+    let stream = context.stream().unwrap();
+    let mut host = context.allocate_pinned::<u8>(8).unwrap();
+    host.as_mut_slice().unwrap().copy_from_slice(&[7; 8]);
+    let first = context.allocate::<u16>(4).unwrap();
+    let second = context.allocate::<u16>(4).unwrap();
+
+    stream.copy_from_host_bytes_async(&host, 0, &first).unwrap();
+    let first_done = stream.record_event().unwrap();
+    stream
+        .copy_from_host_bytes_async(&host, 0, &second)
+        .unwrap();
+    let second_done = stream.record_event().unwrap();
+
+    first_done.synchronize().unwrap();
+    assert_eq!(host.as_slice().err(), Some(CudaError::HostInFlight));
+    assert_eq!(host.as_mut_slice().err(), Some(CudaError::HostInFlight));
+    second_done.synchronize().unwrap();
+    assert_eq!(host.as_slice().unwrap(), [7; 8]);
+}
+
+#[test]
 fn copies_and_launches_validate_dimensions() {
     let context = context();
     let stream = context.stream().unwrap();
