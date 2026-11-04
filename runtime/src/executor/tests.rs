@@ -2832,10 +2832,11 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 32 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + four fused-HC stages + two fused-GDN stages + three chunk-GDN stages),
-    // three prefill variants, 22 dense variants, and 2 x 11 MoE variants.
-    assert_eq!(resolved, 32 + 3 + 22 + 22);
+    // 33 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
+    // + the small-GEMM split-K stage + four fused-HC stages + two fused-GDN stages
+    // + three chunk-GDN stages), three prefill variants, 22 dense variants, and
+    // 2 x 11 MoE variants.
+    assert_eq!(resolved, 33 + 3 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -4853,6 +4854,10 @@ fn isolated_requests_take_their_own_inputs_at_every_later_layer() {
                 source: source.address() + (row * width * 2) as u64,
                 destination: target.address() + (2 * width * 2) as u64,
                 bytes: tokens * width * 2,
+                source_pitch: tokens * width * 2,
+                destination_pitch: tokens * width * 2,
+                row_bytes: tokens * width * 2,
+                rows: 1,
             };
             assert_eq!(
                 copies.iter().filter(|copy| **copy == expected).count(),
@@ -11705,6 +11710,548 @@ fn gdn_triton_route_uses_gemv_only_at_m5_or_less() {
                 ]
             );
         }
+    }
+}
+
+#[test]
+fn small_gemm_parse_eligibility_and_fused_slices() {
+    assert_eq!(SmallGemm::parse("cublas"), Ok(SmallGemm::Cublas));
+    assert_eq!(SmallGemm::parse("fused"), Ok(SmallGemm::Fused));
+    assert_eq!(SmallGemm::parse("triton"), Ok(SmallGemm::Triton));
+    assert!(SmallGemm::parse("gemv").is_err());
+    assert_eq!(SmallGemm::default(), SmallGemm::Cublas);
+    assert_eq!(ExecutorOptions::default().small_gemm, SmallGemm::Cublas);
+
+    // The measured latency-bound shapes (docs/small-gemm.md) route at
+    // decode M; bandwidth-bound shapes and larger M do not.
+    for (m, n, k) in [
+        (1, 336, 10240),
+        (5, 320, 10240),
+        (5, 10240, 320),
+        (5, 96, 2560),
+        (5, 512, 2560),
+        (5, 1280, 2560),
+        (5, 2560, 640),
+        (5, 1, 2560),
+        (16, 2560, 2560),
+    ] {
+        assert!(small_gemm_triton_eligible(m, n, k), "({m},{n},{k})");
+        assert!(small_gemm_partials_fit(m, n), "({m},{n},{k})");
+    }
+    for (m, n, k) in [
+        (5, 2560, 6144),
+        (5, 16384, 2560),
+        (5, 13952, 2560),
+        (5, 12800, 2560),
+        (5, 248320, 2560),
+        (17, 512, 2560),
+        (20, 336, 10240),
+        (40, 96, 2560),
+        (0, 512, 2560),
+    ] {
+        assert!(!small_gemm_triton_eligible(m, n, k), "({m},{n},{k})");
+    }
+    assert!(!small_gemm_partials_fit(16, 200_000));
+
+    // The fused slices tile the real fused rows contiguously, in
+    // router || gate_up || gate order, and the load-time concatenation
+    // writes each weight's rows into its own slice, then zero pad rows
+    // out to the 1800-row padded stride.
+    let slices = fused_mlp_slices();
+    assert_eq!(
+        slices.map(|slice| (slice.offset, slice.rows)),
+        [(0, 512), (512, 1280), (1792, 1)]
+    );
+    assert_eq!(
+        slices.iter().map(|slice| slice.rows).sum::<usize>(),
+        FUSED_MLP_ROWS
+    );
+    assert_eq!(
+        (FUSED_MLP_ROWS, FUSED_MLP_PAD_ROWS, FUSED_MLP_N),
+        (1793, 7, 1800)
+    );
+    let router = vec![7_u16; slices[0].rows * 8];
+    let gate_up = vec![8_u16; slices[1].rows * 8];
+    let gate = vec![9_u16; slices[2].rows * 8];
+    let fused = concat_fused_mlp_bits(&router, &gate_up, &gate);
+    assert_eq!(fused.len(), FUSED_MLP_N * 8);
+    for (slice, fill) in slices.iter().zip([7_u16, 8, 9]) {
+        assert!(
+            fused[slice.offset * 8..(slice.offset + slice.rows) * 8]
+                .iter()
+                .all(|bits| *bits == fill),
+            "slice at {}",
+            slice.offset
+        );
+    }
+    assert!(fused[FUSED_MLP_ROWS * 8..].iter().all(|bits| *bits == 0));
+}
+
+#[test]
+fn small_gemm_fused_step_replaces_three_mlp_gemms_with_split_copies() {
+    let matmul_count = |calls: &[crate::cuda::cublaslt::mock::Call]| {
+        calls
+            .iter()
+            .filter(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Matmul { .. }))
+            .count()
+    };
+    let mut counts = Vec::new();
+    let mut weights = Vec::new();
+    for mode in [SmallGemm::Cublas, SmallGemm::Fused] {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: mode,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        weights.push(executor.footprint.weights);
+        let fused_weight = executor.tensors.get("layers.0.mlp.small_gemm_fused.weight");
+        if mode == SmallGemm::Fused {
+            let Some(TensorBuffer::Bf16(buffer)) = fused_weight else {
+                panic!("fused weight missing");
+            };
+            assert_eq!(buffer.len(), FUSED_MLP_N * HIDDEN_SIZE);
+        } else {
+            assert!(
+                fused_weight.is_none(),
+                "default load builds no fused weight"
+            );
+        }
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        mock::clear_device_copies();
+        crate::cuda::cublaslt::mock::clear_calls();
+        executor.step(&[decode(request, 5)]).unwrap();
+        let calls = crate::cuda::cublaslt::mock::calls();
+        counts.push(matmul_count(&calls));
+        if mode == SmallGemm::Fused {
+            // The one fused GEMM reads the concatenated weight into
+            // the fused output scratch (cuBLASLt operands: a=weight,
+            // d=output).
+            let Some(TensorBuffer::Bf16(weight)) =
+                executor.tensors.get("layers.0.mlp.small_gemm_fused.weight")
+            else {
+                panic!("fused weight missing");
+            };
+            let fused_out = executor.scratch.small_gemm_fused.address();
+            assert!(
+                calls.iter().any(|call| matches!(
+                    call,
+                    crate::cuda::cublaslt::mock::Call::Matmul { a, d, .. }
+                        if *a == weight.address() && *d == fused_out
+                )),
+                "no matmul over the fused weight"
+            );
+            // One strided copy per slice, from its fused-row offset
+            // into the buffer the unfused GEMM wrote, rows*5*2 bytes.
+            let destinations = [
+                executor.scratch.router_logits[0].address(),
+                executor.scratch.shared_gate_up.address(),
+                executor.scratch.shared_gate.address(),
+            ];
+            let copies = mock::device_copies();
+            for (slice, destination) in fused_mlp_slices().iter().zip(destinations) {
+                let copy = copies
+                    .iter()
+                    .find(|copy| {
+                        copy.source == fused_out + (slice.offset * 2) as u64
+                            && copy.destination == destination
+                            && copy.bytes == slice.rows * 5 * 2
+                    })
+                    .unwrap_or_else(|| panic!("missing split copy for slice at {}", slice.offset));
+                // Pitches and row length in BF16 elements: the source
+                // strides by the full fused width, the destination is
+                // packed, and M=5 rows are copied.
+                assert_eq!(
+                    (
+                        copy.source_pitch / 2,
+                        copy.destination_pitch / 2,
+                        copy.row_bytes / 2,
+                        copy.rows
+                    ),
+                    (FUSED_MLP_N, slice.rows, slice.rows, 5),
+                    "split copy geometry for slice at {}",
+                    slice.offset
+                );
+            }
+        }
+    }
+    // Ten BF16 cuBLAS GEMMs in the one-layer step; fusion removes the
+    // router and shared-gate launches (gate_up folds into the fused
+    // one), a net of two fewer matmuls.
+    assert_eq!(counts, [10, 8]);
+    // The fused load accounts exactly one concatenated weight for the
+    // single executed layer.
+    assert_eq!(weights[1] - weights[0], FUSED_MLP_LAYER_BYTES);
+}
+
+#[test]
+fn small_gemm_fused_weights_built_only_when_a_step_can_use_them() {
+    let load_weights = |options: &ExecutorOptions| {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let executor = load_with(&ctx, &package, &directory, options).unwrap();
+        (
+            executor.footprint.weights,
+            executor
+                .tensors
+                .contains_key("layers.0.mlp.small_gemm_fused.weight"),
+            executor.footprint.step_scratch,
+        )
+    };
+    let base = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Cublas,
+        ..ExecutorOptions::default()
+    };
+    let (base_weights, base_present, base_scratch) = load_weights(&base);
+    assert!(!base_present);
+    // (options, fused weight built?) — the one `fused_mlp_enabled`
+    // predicate gates footprint, load build and scratch together.
+    let cases: Vec<(ExecutorOptions, bool)> = vec![
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                ..base.clone()
+            },
+            true,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                shared_int8: true,
+                ..base.clone()
+            },
+            true,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                gemm_triton_families: vec![GemmFamily::Router],
+                ..base.clone()
+            },
+            false,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                gemm_triton_families: vec![GemmFamily::SharedExpert],
+                ..base.clone()
+            },
+            false,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                gemm_triton_families: GemmFamily::ALL.to_vec(),
+                ..base.clone()
+            },
+            false,
+        ),
+        (
+            ExecutorOptions {
+                gemm: GemmBackend::Triton,
+                small_gemm: SmallGemm::Fused,
+                ..base.clone()
+            },
+            false,
+        ),
+    ];
+    for (options, built) in &cases {
+        let (weights, present, scratch) = load_weights(options);
+        assert_eq!(
+            present, *built,
+            "families {:?}",
+            options.gemm_triton_families
+        );
+        let extra = if *built { FUSED_MLP_LAYER_BYTES } else { 0 };
+        let int8 = if options.shared_int8 {
+            SHARED_INT8_LAYER_BYTES
+        } else {
+            0
+        };
+        assert_eq!(weights, base_weights + extra + int8);
+        if *built {
+            assert!(scratch > base_scratch, "fused scratch charged");
+        } else {
+            assert_eq!(scratch, base_scratch, "no fused scratch when unused");
+        }
+    }
+}
+
+#[test]
+fn small_gemm_fused_fallbacks_never_touch_the_fused_weight() {
+    // Each fallback (router family, shared family, --shared-int8 at
+    // M=5) must keep the three unfused projections: no cuBLAS matmul
+    // may read the concatenated fused weight.
+    let run = |families: Vec<GemmFamily>, shared_int8: bool| {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            gemm_triton_families: families,
+            shared_int8,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let fused_address = match executor.tensors.get("layers.0.mlp.small_gemm_fused.weight") {
+            Some(TensorBuffer::Bf16(buffer)) => Some(buffer.address()),
+            _ => None,
+        };
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        executor.step(&[decode(request, 5)]).unwrap();
+        let matmul_weights: Vec<u64> = crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .filter_map(|call| match call {
+                crate::cuda::cublaslt::mock::Call::Matmul { a, .. } => Some(*a),
+                _ => None,
+            })
+            .collect();
+        (fused_address, matmul_weights)
+    };
+    for (families, built) in [
+        (vec![GemmFamily::Router], false),
+        (vec![GemmFamily::SharedExpert], false),
+    ] {
+        let (fused_address, matmul_weights) = run(families.clone(), false);
+        assert_eq!(fused_address.is_some(), built, "families {families:?}");
+        if let Some(address) = fused_address {
+            assert!(
+                !matmul_weights.contains(&address),
+                "families {families:?}: a matmul touched the fused weight"
+            );
+        }
+        assert!(!matmul_weights.is_empty(), "step still runs GEMMs");
+    }
+    // --shared-int8 at M=5: the weight is built (M > 5 can fuse) but
+    // this step must run the int8 GEMVs, not the fused GEMM.
+    let (fused_address, matmul_weights) = run(Vec::new(), true);
+    let address = fused_address.expect("fused weight built under --shared-int8");
+    assert!(
+        !matmul_weights.contains(&address),
+        "--shared-int8 at M=5: a matmul touched the fused weight"
+    );
+}
+
+#[test]
+fn small_gemm_triton_route_validates_dtype_and_lengths_like_cublas() {
+    // A short (placeholder) weight must be rejected before the Triton
+    // route launches anything, with the cuBLAS validation error.
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Triton,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    assert!(matches!(
+        executor.step(&[decode(request, 5)]),
+        Err(ExecutorError::Cuda(CudaError::InvalidLength {
+            what: "GEMM weight",
+            ..
+        }))
+    ));
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|launch| launch.name != "bf16_small_gemm_kernel"),
+        "no small-GEMM launch on an invalid GEMM"
+    );
+
+    // Direct calls at an eligible shape: a non-BF16 weight and an
+    // undersized output are both rejected before routing.
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    mock::clear_launches();
+    let err = executor
+        .gemm(
+            &executor.scratch.mlp_input,
+            "layers.0.mlp.experts.w13_weight",
+            &executor.scratch.shared_gate_up,
+            5,
+            512,
+            2560,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExecutorError::InvalidPackage(message) if message.contains("not a BF16 tensor")),
+        "{err}"
+    );
+    assert!(matches!(
+        executor.gemm(
+            &executor.scratch.mlp_input,
+            "layers.0.mlp.gate.weight",
+            &executor.scratch.shared_gate,
+            5,
+            512,
+            2560,
+        ),
+        Err(ExecutorError::Cuda(CudaError::InvalidLength {
+            what: "GEMM output",
+            ..
+        }))
+    ));
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|launch| launch.name != "bf16_small_gemm_kernel")
+    );
+}
+
+#[test]
+fn small_gemm_triton_load_checks_the_build_tile_constants() {
+    let load_with_const = |kernel: &str, variant: Option<&str>, name: &str, value: u32| {
+        let directory = kernels();
+        let manifest_path = directory.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let entry = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == kernel)
+            .unwrap_or_else(|| panic!("kernel {kernel} in manifest"));
+        let build = match variant {
+            Some(label) => entry["variants"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|build| build["name"] == label)
+                .unwrap_or_else(|| panic!("variant {label} in manifest")),
+            None => entry,
+        };
+        build["constexprs"][name] = serde_json::json!(value);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Triton,
+            ..ExecutorOptions::default()
+        };
+        load_with(&ctx, &package, &directory, &options)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    // BLOCK_M must cover the routed M range; a larger tile is fine.
+    let error = load_with_const("bf16_small_gemm", None, "BLOCK_M", 8).unwrap_err();
+    assert!(error.contains("BLOCK_M=8"), "{error}");
+    load_with_const("bf16_small_gemm", None, "BLOCK_M", 32).unwrap();
+    // Both builds must use the executor's SPLIT_K.
+    let error = load_with_const("bf16_small_gemm", None, "SPLIT_K", 4).unwrap_err();
+    assert!(
+        error.contains("bf16_small_gemm") && error.contains("SPLIT_K=4"),
+        "{error}"
+    );
+    let error = load_with_const("bf16_gemv_reduce", Some("splitk8"), "SPLIT_K", 4).unwrap_err();
+    assert!(
+        error.contains("bf16_gemv_reduce/splitk8") && error.contains("SPLIT_K=4"),
+        "{error}"
+    );
+}
+
+#[test]
+fn small_gemm_triton_step_routes_only_latency_bound_shapes_at_small_m() {
+    let run = |requests: usize| {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Triton,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let decodes: Vec<_> = (0..requests)
+            .map(|_| decode(executor.acquire().unwrap(), 5))
+            .collect();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        executor.step(&decodes).unwrap();
+        let small: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name == "bf16_small_gemm_kernel")
+            .map(|launch| launch.grid)
+            .collect();
+        let reduces = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name == "bf16_gemv_reduce_kernel")
+            .count();
+        let matmuls = crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .filter(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Matmul { .. }))
+            .count();
+        (small, reduces, matmuls)
+    };
+    // M=5: hc down/up (x2 mixes), ba, router, gate_up, shared down and
+    // the N=1 gate take the split-K kernel, each followed by its
+    // reducer; only the 2560x6144 out projection stays on cuBLASLt.
+    let (small, reduces, matmuls) = run(1);
+    assert_eq!(
+        small,
+        [
+            [6, 8, 1],   // hc down 336
+            [160, 8, 1], // hc up 10240
+            [2, 8, 1],   // ba 96
+            [6, 8, 1],
+            [160, 8, 1],
+            [8, 8, 1],  // router 512
+            [20, 8, 1], // gate_up 1280
+            [40, 8, 1], // shared down 2560
+            [1, 8, 1],  // shared gate 1
+        ]
+    );
+    assert_eq!(reduces, small.len());
+    assert_eq!(matmuls, 1);
+    // M=20 is past the kernel's row ceiling: everything stays cuBLAS.
+    let (small, reduces, matmuls) = run(4);
+    assert!(small.is_empty());
+    assert_eq!(reduces, 0);
+    assert_eq!(matmuls, 10);
+}
+
+#[test]
+fn small_gemm_mode_is_part_of_the_graph_key() {
+    let key_for = |mode: SmallGemm| {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: mode,
+            cuda_graph: true,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        executor.graph_key(&[decode(request, 5)], 5).unwrap()
+    };
+    let cublas = key_for(SmallGemm::Cublas);
+    assert_eq!(cublas.small_gemm, SmallGemm::Cublas);
+    for mode in [SmallGemm::Fused, SmallGemm::Triton] {
+        let key = key_for(mode);
+        assert_eq!(key.small_gemm, mode);
+        let mut expected = cublas;
+        expected.small_gemm = mode;
+        assert_eq!(key, expected, "only the mode differs for {mode:?}");
     }
 }
 

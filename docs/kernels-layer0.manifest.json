@@ -503,6 +503,61 @@
           "type": "*bf16"
         },
         {
+          "name": "w_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "partial_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "M",
+          "type": "i32"
+        },
+        {
+          "name": "N",
+          "type": "i32"
+        },
+        {
+          "name": "K",
+          "type": "i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_K": 64,
+        "BLOCK_M": 16,
+        "BLOCK_N": 64,
+        "SPLIT_K": 8
+      },
+      "cubin": "bf16_small_gemm.cubin",
+      "entry_symbol": "bf16_small_gemm_kernel",
+      "grid": "(cdiv(N, 64), 8, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "bf16_small_gemm",
+      "num_stages": 3,
+      "num_warps": 4,
+      "ptx": "bf16_small_gemm.ptx",
+      "sha256": "4053993f0f7a14eff2c14c07871d8d0d06907d55ee9d4e9347e11fa665f11602",
+      "shared_memory_bytes": 10240
+    },
+    {
+      "arguments": [
+        {
+          "name": "x_ptr",
+          "type": "*bf16"
+        },
+        {
           "name": "out_ptr",
           "type": "*bf16"
         }
@@ -1223,7 +1278,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.gemv_n32_k128_w4.ptx",
-          "sha256": "63d2634228ee3980be2881a4606e5e03cd2ded501815b300d3bbb91c817ad8b4",
+          "sha256": "e4172f6f80c85813e71a6cb0684bfd69a8f9ba9e3b68634a965d73254527a813",
           "shared_memory_bytes": 128
         },
         {
@@ -1250,7 +1305,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.gemv_silu_n32_k128_w4.ptx",
-          "sha256": "90f01b716705163695d927e8bf1c2f441ccb53c36ad36f7c6a4fbb8c7056d279",
+          "sha256": "c8ac01fb617b2378bab5828c18929bff0af0c674d2959f1a316644f10fa24944",
           "shared_memory_bytes": 128
         }
       ]
