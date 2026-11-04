@@ -8,6 +8,7 @@ mod grid;
 mod manifest;
 mod marlin;
 mod marlin_dense;
+pub use marlin_dense::MarlinDenseTiles;
 pub mod mtp;
 pub mod npz;
 pub mod perf;
@@ -290,7 +291,8 @@ pub enum W8a16Backend {
     /// serve the W8A16 tuner (Unit ZZ, docs in
     /// kernels/marlin_dense and `marlin_dense::repacked_bytes`).
     /// Calls are at most 16 rows; larger M (prefill chunks) splits
-    /// into 16-row calls (Unit EEE, `marlin_dense::split_m`).
+    /// into 16-row calls (Unit EEE, `marlin_dense::split_m`), or onto
+    /// 32/48/64-row tiles under `MarlinDenseTiles::Wide` (Unit SSS).
     Marlin,
 }
 
@@ -303,9 +305,8 @@ impl W8a16Backend {
         }
     }
 
-    /// Above the 16-row tile (marlin_dense::MAX_M) launch_marlin_dense_gemm splits into
-    /// <=16-row calls, for prefill chunks and batched decode alike.
-    // shortcut: the split re-reads the weight per 16 rows; build the m64 tile if it loses.
+    /// launch_marlin_dense_gemm splits every M into calls (marlin_dense::split_m), for
+    /// prefill chunks and batched decode alike.
     fn use_marlin_for(self, tokens: u32) -> bool {
         matches!(self, Self::Marlin) && tokens > 0
     }
@@ -460,6 +461,9 @@ pub struct ExecutorOptions {
     pub w8a16_backend: W8a16Backend,
     /// `tools/build_kernels.py --set marlin_dense` output. Defaults to the sibling of `--kernels`.
     pub marlin_dense_kernels: Option<PathBuf>,
+    /// Dense Marlin M tiles above 16 rows (`--marlin-dense-tiles`); the default keeps
+    /// Unit EEE's <=16-row calls.
+    pub marlin_dense_tiles: MarlinDenseTiles,
     /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
     pub w8a16_tuning: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
@@ -2097,7 +2101,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             0
         };
         let marlin_dense_scratch = marlin_dense_sms
-            .map(marlin_dense::MarlinDenseBackend::device_bytes)
+            .map(|sms| {
+                marlin_dense::MarlinDenseBackend::device_bytes(sms, options.marlin_dense_tiles)
+            })
             .unwrap_or(0);
         let footprint = DeviceFootprint {
             weights: package
@@ -2500,7 +2506,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_dense")
             });
-            let backend = marlin_dense::MarlinDenseBackend::load(ctx, &stream, &directory)?;
+            let backend = marlin_dense::MarlinDenseBackend::load(
+                ctx,
+                &stream,
+                &directory,
+                options.marlin_dense_tiles,
+            )?;
             for &layer in &layers {
                 if is_qsa(layer) {
                     continue;
@@ -5876,13 +5887,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
-        // One <=16-row call per split block (marlin_dense::split_m);
-        // at prob_m <= 16 this is exactly the single Unit ZZ launch.
+        // One call per split block (marlin_dense::split_m: <=16 rows
+        // narrow, upstream marlin_mm's 64-row slots wide); at
+        // prob_m <= 16 this is exactly the single Unit ZZ launch.
         // Input rows stride by prob_k (the lda argument) and output
         // rows by prob_n, so block b offsets both pointers by its
         // first row. The blocks share c_tmp/locks on one stream, as
         // consecutive per-layer Marlin launches already do.
-        for (row_offset, rows) in marlin_dense::split_m(prob_m) {
+        for (row_offset, rows) in dense.split(prob_m, prob_n) {
             let selected = dense.select(rows, prob_n, prob_k)?;
             // No bias, activation scales, global scale or zero-points: the
             // unused pointers repeat live buffers and are never loaded
