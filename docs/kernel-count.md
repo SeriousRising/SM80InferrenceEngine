@@ -159,24 +159,37 @@ Full Rust/Python gate counts are in STATUS.md. No device result is available.
 
 ## 6. SM80 recipe and acceptance gates
 
-Run only in an approved GPU window. Build the layer-0 kernels and all three
-binaries on the TTT head. Also save `layer0-run`, `sm80-generate` and `sm80-serve`
-built from `1ad03fe`, the pre-fusion measurement commit, under
-`../.local/main-bin/`; its generation numerics are identical to main `f996b63`,
-and its synthetic steps include the same generation-decode measurement fix as
-TTT. Use the same kernel directories for both sides.
+Run only in an approved GPU window. Build the 33-kernel layer-0 directory and
+all three binaries on the TTT head. The main side starts at `1ad03fe`, the
+pre-fusion measurement commit, and cherry-picks `24b6754` only for the fixed
+perf harness; its generation numerics are otherwise identical to main `f996b63`.
+Build its 32-kernel directory from that source as well: the main binary's
+18..=32 manifest check cannot load TTT's 33-kernel directory. Save main binaries
+under `../.local/main-bin/` and kernels under `../.local/main-kernels/layer0/`.
+The QSA and Marlin directories are shared, but layer-0 kernels are always
+selected per side below.
 
 ```sh
 # Repository root:
+ROOT=$(pwd)
 .local/triton-venv/bin/python tools/build_kernels.py --set layer0 --out build/kernels/layer0
 .local/triton-venv/bin/python tests/test_hc_elementwise_kernels.py --gpu
-cd runtime
-cargo build --release --bin layer0-run --bin sm80-generate --bin sm80-serve
-mkdir -p ../.local/ttt-bin
-cp "$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"/release/{layer0-run,sm80-generate,sm80-serve} ../.local/ttt-bin/
+git worktree add .worktrees/ttt-main-1ad03fe 1ad03fe
+git -C .worktrees/ttt-main-1ad03fe cherry-pick 24b6754
+(cd .worktrees/ttt-main-1ad03fe && \
+  "$ROOT/.local/triton-venv/bin/python" tools/build_kernels.py \
+  --set layer0 --out "$ROOT/.local/main-kernels/layer0")
+(cd runtime && cargo build --release --bin layer0-run --bin sm80-generate --bin sm80-serve)
+mkdir -p .local/ttt-bin .local/main-bin
+cp "$(cd runtime && cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"/release/{layer0-run,sm80-generate,sm80-serve} .local/ttt-bin/
+(cd .worktrees/ttt-main-1ad03fe/runtime && \
+  CARGO_TARGET_DIR="$ROOT/.local/cargo-target-ttt-main" \
+  cargo build --release --bin layer0-run --bin sm80-generate --bin sm80-serve)
+cp .local/cargo-target-ttt-main/release/{layer0-run,sm80-generate,sm80-serve} .local/main-bin/
 
+cd runtime
 PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
-COMMON="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense --marlin-dense-tiles wide --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json"
+COMMON="--qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense --marlin-dense-tiles wide --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json"
 MTP="--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json"
 GEN="$COMMON $MTP --cuda-graph --prefill-chunk 80 --pp-peer on --tokenizer-command ../tools/tokenize_image.sh"
 ```
@@ -190,14 +203,18 @@ near-tie to waive.
 ```sh
 for side in main ttt; do
   bin="../.local/$side-bin/layer0-run"
+  kernels=../build/kernels/layer0
+  [ "$side" = main ] && kernels=../.local/main-kernels/layer0
   for req in 1 8; do
     for kind in eager graph; do
       extra=""; [ "$kind" = graph ] && extra="--cuda-graph"
-      "$bin" --package ../.local/packages/layers0-23.ref.qep $COMMON \
+      "$bin" --package ../.local/packages/layers0-23.ref.qep \
+        --kernels "$kernels" $COMMON \
         --layers 0-23 --hc-kernels fused-exact --gdn-kernels fused-exact \
         --perf-step --perf-requests "$req" --perf-tokens 5 --bench 50 $extra \
         --timing-json "../.local/timing/ttt-$side-$kind-rank0-r$req.json" || exit
-      "$bin" --package ../.local/packages/layers24-47.ref.qep $COMMON \
+      "$bin" --package ../.local/packages/layers24-47.ref.qep \
+        --kernels "$kernels" $COMMON \
         --layers 24-47 --final-head --device 1 \
         --hc-kernels fused-exact --gdn-kernels fused-exact \
         --perf-step --perf-requests "$req" --perf-tokens 5 --bench 50 $extra \
@@ -222,7 +239,8 @@ keep PP/host phases out of that explanation.
 ```sh
 for step in decode_00000{0..7}; do
   SM80_QKVZ_BF16=1 ../.local/ttt-bin/layer0-run \
-    --package ../.local/packages/layers0-3.ref.qep $COMMON \
+    --package ../.local/packages/layers0-3.ref.qep \
+    --kernels ../build/kernels/layer0 $COMMON \
     --layers 0-3 --hc-kernels fused-exact --gdn-kernels fused-exact \
     --capture ../.local/captures/layers0-3-20261101 --step "$step" \
     --bench 10 --kernel-timing \
@@ -232,7 +250,8 @@ unset SM80_QKVZ_BF16
 # Graph/eager bit parity for every step:
 for step in decode_00000{0..7}; do
   SM80_QKVZ_BF16=1 ../.local/ttt-bin/layer0-run \
-    --package ../.local/packages/layers0-3.ref.qep $COMMON \
+    --package ../.local/packages/layers0-3.ref.qep \
+    --kernels ../build/kernels/layer0 $COMMON \
     --layers 0-3 --hc-kernels fused-exact --gdn-kernels fused-exact \
     --capture ../.local/captures/layers0-3-20261101 --step "$step" \
     --cuda-graph --compare-eager || exit
@@ -253,9 +272,12 @@ STEAM='Explain in detail how a steam turbine converts heat into electricity, ste
 for name in short steam; do
   prompt="$SHORT"; [ "$name" = steam ] && prompt="$STEAM"
   for side in main ttt; do
+    kernels=../build/kernels/layer0
+    [ "$side" = main ] && kernels=../.local/main-kernels/layer0
     "../.local/$side-bin/sm80-generate" \
       --rank0-package ../.local/packages/layers0-23.ref.qep \
-      --rank1-package ../.local/packages/layers24-47.ref.qep $GEN \
+      --rank1-package ../.local/packages/layers24-47.ref.qep \
+      --kernels "$kernels" $GEN \
       --hc-kernels fused-exact --gdn-kernels fused-exact \
       --device0 0 --device1 1 --max-context 4096 --max-tokens 256 \
       --record-margins --prompt "$prompt" \
@@ -279,12 +301,15 @@ starting the next. The c8/c16 configuration is exactly `--max-batch N --mtp 4
 
 ```sh
 for side in main ttt; do
+  kernels=../build/kernels/layer0
+  [ "$side" = main ] && kernels=../.local/main-kernels/layer0
   for batch in 8 16; do
     cells=decode_c1_256,decode_c8
     [ "$batch" = 16 ] && cells=decode_c16
     "../.local/$side-bin/sm80-serve" --listen 127.0.0.1:18431 \
       --rank0-package ../.local/packages/layers0-23.ref.qep \
-      --rank1-package ../.local/packages/layers24-47.ref.qep $GEN \
+      --rank1-package ../.local/packages/layers24-47.ref.qep \
+      --kernels "$kernels" $GEN \
       --hc-kernels fused-exact --gdn-kernels fused-exact \
       --max-batch "$batch" --batched-prefill --pp-pipeline-mtp \
       > "../.local/generation/ttt-$side-serve-b$batch.log" 2>&1 &
@@ -297,7 +322,8 @@ for side in main ttt; do
   done
   "../.local/$side-bin/sm80-serve" --listen 127.0.0.1:18431 \
     --rank0-package ../.local/packages/layers0-23.ref.qep \
-    --rank1-package ../.local/packages/layers24-47.ref.qep $GEN \
+    --rank1-package ../.local/packages/layers24-47.ref.qep \
+    --kernels "$kernels" $GEN \
     --hc-kernels fused-exact --gdn-kernels fused-exact \
     --max-batch 1 --pp-overlap-prefill \
     > "../.local/generation/ttt-$side-serve-serial.log" 2>&1 &
