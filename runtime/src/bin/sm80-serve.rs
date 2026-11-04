@@ -14,14 +14,19 @@ use std::net::SocketAddr;
 
 use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, eos_ids, load_engine,
+    native_batched_engine,
 };
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
-use sm80_runtime::serve::{PersistentTokenizer, ServeConfig, Server, spawn_worker};
+use sm80_runtime::serve::{
+    BatchedScheduler, FakeBatchBackend, PersistentTokenizer, ServeConfig, Server, spawn_worker,
+    spawn_worker_batched,
+};
 
 struct Arguments {
     listen: SocketAddr,
     serve: ServeConfig,
     mock_engine: bool,
+    max_batch: usize,
     engine: EngineConfig,
 }
 
@@ -29,6 +34,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut listen: SocketAddr = "127.0.0.1:18431".parse().unwrap();
     let mut serve = ServeConfig::default();
     let mut mock_engine = false;
+    let mut max_batch: usize = 1;
     let mut engine = EngineConfig::default();
     let mut args = raw_args.into_iter();
     while let Some(argument) = args.next() {
@@ -39,7 +45,8 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --listen ADDR                bind address (default 127.0.0.1:18431)\n\
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256)\n\
-                     --max-queued N               requests queued behind the running one before 429 + Retry-After: 1 (default 16)\n\
+                     --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
+                     --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time with MTP; >1 runs continuous batching without MTP or --pp-overlap-prefill; docs/batched-serving.md)\n\
                      --allow-nongreedy-as-greedy  accept sampling requests (temperature/top_p/top_k/penalties) and run them greedily anyway; default is a 400\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -48,7 +55,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
             "--mock-engine" => mock_engine = true,
-            "--listen" | "--model" | "--default-max-tokens" | "--max-queued" => {
+            "--listen" | "--model" | "--default-max-tokens" | "--max-queued" | "--max-batch" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {argument}"))?;
@@ -73,6 +80,20 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                             .parse()
                             .map_err(|_| "--max-queued must be a nonnegative integer".to_owned())?
                     }
+                    "--max-batch" => {
+                        max_batch = value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|count| {
+                                (1..=sm80_runtime::executor::MAX_REQUESTS).contains(count)
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "--max-batch must be in 1..={}",
+                                    sm80_runtime::executor::MAX_REQUESTS
+                                )
+                            })?
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -87,10 +108,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     if !mock_engine {
         engine.require_packages()?;
     }
+    serve.max_batch = max_batch;
     Ok(Some(Arguments {
         listen,
         serve,
         mock_engine,
+        max_batch,
         engine,
     }))
 }
@@ -116,21 +139,87 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut arguments = arguments;
     arguments.serve.max_context = arguments.engine.max_context();
     let max_context = arguments.serve.max_context;
+    let batched = arguments.max_batch > 1;
     let (worker, mode) = if arguments.mock_engine {
         eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode)");
         let eos = arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS));
+        if batched {
+            let max_batch = arguments.max_batch;
+            let prefill_chunk = arguments.engine.prefill_chunk;
+            eprintln!("batched serving: up to {max_batch} concurrent requests");
+            (
+                spawn_worker_batched(move || {
+                    Ok((
+                        Box::new(BatchedScheduler::new(
+                            FakeBatchBackend::default(),
+                            max_batch,
+                            prefill_chunk,
+                            max_context,
+                            vec![eos],
+                        )) as Box<dyn sm80_runtime::serve::BatchedEngine>,
+                        Box::new(MockTokenizer::default())
+                            as Box<dyn sm80_runtime::serve::Tokenizer>,
+                    ))
+                })
+                .map_err(Box::<dyn Error>::from)?,
+                "mock-batched",
+            )
+        } else {
+            (
+                spawn_worker(vec![eos], move || {
+                    Ok((
+                        Box::new(MockEngine {
+                            max_context,
+                            ..MockEngine::default()
+                        }) as Box<dyn sm80_runtime::serve::Engine>,
+                        Box::new(MockTokenizer::default())
+                            as Box<dyn sm80_runtime::serve::Tokenizer>,
+                    ))
+                })
+                .map_err(Box::<dyn Error>::from)?,
+                "mock",
+            )
+        }
+    } else if batched {
+        let eos = eos_ids(&arguments.engine)?;
+        eprintln!("eos token ids: {eos:?}");
+        // Batched decode has no drafter and prefills serially per
+        // request, so MTP and overlapped prefill do not apply. Strip
+        // them here (after finish() validated the flags as given) so the
+        // load never builds a drafter batched mode would not run.
+        let mut config = arguments.engine.clone();
+        if config.mtp > 0 {
+            eprintln!(
+                "--max-batch {}: MTP disabled (batched decode runs without a drafter)",
+                arguments.max_batch
+            );
+        }
+        config.mtp = 0;
+        config.mtp_package = None;
+        config.draft_vocab_file = None;
+        config.draft_vocab_size = None;
+        config.options.draft_head = sm80_runtime::executor::DraftHead::Bf16;
+        if config.pp_overlap_prefill {
+            eprintln!("--max-batch > 1: --pp-overlap-prefill ignored (prefill is serial)");
+            config.pp_overlap_prefill = false;
+        }
+        eprintln!(
+            "batched serving: up to {} concurrent requests, prefill chunk {}",
+            arguments.max_batch, config.prefill_chunk
+        );
+        let max_batch = arguments.max_batch;
         (
-            spawn_worker(vec![eos], move || {
+            spawn_worker_batched(move || {
+                let tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
+                let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
+                let engine = native_batched_engine(loaded, &config, max_batch, eos.clone())?;
                 Ok((
-                    Box::new(MockEngine {
-                        max_context,
-                        ..MockEngine::default()
-                    }) as Box<dyn sm80_runtime::serve::Engine>,
-                    Box::new(MockTokenizer::default()) as Box<dyn sm80_runtime::serve::Tokenizer>,
+                    Box::new(engine) as Box<dyn sm80_runtime::serve::BatchedEngine>,
+                    Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
                 ))
             })
             .map_err(Box::<dyn Error>::from)?,
-            "mock",
+            "native-batched",
         )
     } else {
         let eos = eos_ids(&arguments.engine)?;
@@ -213,5 +302,27 @@ mod tests {
         assert!(!native.mock_engine);
         assert!(native.serve.allow_nongreedy_as_greedy);
         assert_eq!(native.serve.max_queued, 0);
+    }
+
+    #[test]
+    fn max_batch_defaults_to_one_and_is_bounded_by_executor_slots() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert_eq!(default.max_batch, 1, "default keeps today's path");
+        assert_eq!(default.serve.max_batch, 1);
+        let batched = parse(&["--mock-engine", "--max-batch", "8"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(batched.max_batch, 8);
+        assert_eq!(batched.serve.max_batch, 8);
+        let max = parse(&["--mock-engine", "--max-batch", "16"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(max.max_batch, 16);
+        for invalid in ["0", "17", "many"] {
+            assert!(
+                parse(&["--mock-engine", "--max-batch", invalid]).is_err(),
+                "--max-batch {invalid}"
+            );
+        }
     }
 }

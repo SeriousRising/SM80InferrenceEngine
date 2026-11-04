@@ -749,6 +749,21 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         self.rank1.release(self.request1)
     }
 
+    /// Converts into the batched generator (Unit GGG): releases the
+    /// single request pair and hands both ranks, the configured payload
+    /// mode and the phase-timing flag over unchanged. `sm80-serve
+    /// --max-batch > 1` loads through the usual path, then converts.
+    pub fn into_batched(mut self) -> Result<BatchedGenerator<'ctx0, 'ctx1>, ExecutorError> {
+        self.rank0.release(self.request0)?;
+        self.rank1.release(self.request1)?;
+        Ok(BatchedGenerator {
+            rank0: self.rank0,
+            rank1: self.rank1,
+            payload_mode: self.payload_mode,
+            phase_timing: self.phase_timing,
+        })
+    }
+
     /// Releases both rank requests and acquires fresh zeroed ones, so one
     /// loaded generator can serve the next request (sm80-serve). Requires
     /// no pending step, exactly the state after a committed chunk/round.
@@ -760,6 +775,360 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         self.rank0.initialize_fresh(self.request0)?;
         self.request1 = self.rank1.acquire()?;
         self.rank1.initialize_fresh(self.request1)
+    }
+}
+
+/// One admitted request's slot pair, one [`Request`] per rank. The two
+/// ranks acquire independently, so the slot indices need not match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchedRequest {
+    pub rank0: Request,
+    pub rank1: Request,
+}
+
+/// Multi-request counterpart of [`TwoRankGenerator`] for continuous
+/// batching (Unit GGG, docs/batched-serving.md). It owns no request up
+/// front: callers [`Self::admit`] up to `MAX_REQUESTS` requests, prefill
+/// each one chunk at a time with [`Self::prefill_chunk`] (a single-request
+/// two-rank step, exactly the serial prefill path), and decode every
+/// admitted request together with [`Self::decode_step`] (one token per
+/// request, flattened rows on both ranks, the PP payload covering all
+/// rows in host or peer mode). [`Self::release`] frees a request's slots
+/// on both ranks at EOS, the token cap, or cancellation.
+///
+/// Error contract: a failed `prefill_chunk`/`decode_step` resolves every
+/// involved pending step (committing the stepped tokens) before the
+/// error returns, so every involved request stays releasable and no slot
+/// is left with `StepPending`. The stepped positions are meaningless
+/// after such an error; callers release the requests.
+pub struct BatchedGenerator<'ctx0, 'ctx1> {
+    rank0: Layer0Executor<'ctx0>,
+    rank1: Layer0Executor<'ctx1>,
+    payload_mode: PpPayloadMode,
+    phase_timing: bool,
+}
+
+impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
+    pub fn new(
+        rank0: Layer0Executor<'ctx0>,
+        rank1: Layer0Executor<'ctx1>,
+    ) -> Result<Self, ExecutorError> {
+        if rank0.layers() != (0..=23).collect::<Vec<_>>()
+            || rank1.layers() != (24..=47).collect::<Vec<_>>()
+            || !rank0.has_pipeline_payload()
+            || !rank1.has_final_head()
+        {
+            return Err(ExecutorError::InvalidPackage(
+                "two-rank generation needs payload on layers 0-23 and the final head on layers 24-47"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            rank0,
+            rank1,
+            payload_mode: PpPayloadMode::Host,
+            phase_timing: false,
+        })
+    }
+
+    pub fn payload_mode(&self) -> PpPayloadMode {
+        self.payload_mode
+    }
+
+    pub fn set_phase_timing(&mut self, enabled: bool) {
+        self.phase_timing = enabled;
+    }
+
+    /// Same payload-path selection as [`TwoRankGenerator::configure_payload`].
+    pub fn configure_payload(
+        &mut self,
+        request: PpPeerRequest,
+        probe: Option<PeerAccess>,
+    ) -> Result<(PpPayloadMode, Option<String>), ExecutorError> {
+        let selected = select_payload_mode(request, probe)?;
+        if selected == PpPayloadMode::Host {
+            self.payload_mode = PpPayloadMode::Host;
+            let reason = (request == PpPeerRequest::Auto).then(|| match probe {
+                Some(access) => format!(
+                    "peer probe rank0->rank1={} rank1->rank0={}",
+                    access.rank0_to_rank1, access.rank1_to_rank0
+                ),
+                None => "peer probe failed".to_owned(),
+            });
+            return Ok((PpPayloadMode::Host, reason));
+        }
+        let enabled = self
+            .rank0
+            .context
+            .enable_peer_access(self.rank1.context)
+            .and_then(|()| self.rank1.context.enable_peer_access(self.rank0.context));
+        match enabled {
+            Ok(()) => {
+                self.payload_mode = PpPayloadMode::Peer;
+                Ok((PpPayloadMode::Peer, None))
+            }
+            Err(error) if request == PpPeerRequest::Auto => {
+                self.payload_mode = PpPayloadMode::Host;
+                Ok((
+                    PpPayloadMode::Host,
+                    Some(format!("cuCtxEnablePeerAccess failed: {error}")),
+                ))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn peer_access(&self) -> Result<PeerAccess, ExecutorError> {
+        let ordinal0 = self.rank0.context.device_info().ordinal;
+        let ordinal1 = self.rank1.context.device_info().ordinal;
+        Ok(PeerAccess {
+            rank0_to_rank1: self.rank0.context.can_access_peer(ordinal1)?,
+            rank1_to_rank0: self.rank1.context.can_access_peer(ordinal0)?,
+        })
+    }
+
+    /// Acquires and zeroes a fresh slot on both ranks. On any failure the
+    /// rank-0 slot (when acquired) is released again, so a failed admit
+    /// leaks nothing.
+    pub fn admit(&mut self) -> Result<BatchedRequest, ExecutorError> {
+        let rank0 = self.rank0.acquire()?;
+        let admitted = (|| {
+            self.rank0.initialize_fresh(rank0)?;
+            let rank1 = self.rank1.acquire()?;
+            if let Err(error) = self.rank1.initialize_fresh(rank1) {
+                let _ = self.rank1.release(rank1);
+                return Err(error);
+            }
+            Ok(BatchedRequest { rank0, rank1 })
+        })();
+        if admitted.is_err() {
+            let _ = self.rank0.release(rank0);
+        }
+        admitted
+    }
+
+    /// Releases both ranks' slots. Both releases are attempted even when
+    /// the first fails; the first error wins.
+    pub fn release(&mut self, request: BatchedRequest) -> Result<(), ExecutorError> {
+        let rank0 = self.rank0.release(request.rank0);
+        let rank1 = self.rank1.release(request.rank1);
+        rank0.and(rank1)
+    }
+
+    pub fn committed_positions(
+        &self,
+        request: BatchedRequest,
+    ) -> Result<(i64, i64), ExecutorError> {
+        Ok((
+            self.rank0.committed_position(request.rank0)?,
+            self.rank1.committed_position(request.rank1)?,
+        ))
+    }
+
+    fn resolve_pending(&mut self, requests: &[BatchedRequest]) {
+        for request in requests {
+            let _ = self.rank0.resolve_failed_generation_step(request.rank0);
+        }
+        for request in requests {
+            let _ = self.rank1.resolve_failed_generation_step(request.rank1);
+        }
+    }
+
+    /// Runs one prefill chunk of `request` on both ranks and commits
+    /// every token; returns the greedy token after the chunk's last
+    /// token. Chunks above `MAX_TOKENS` rows take the executor's
+    /// single-request prefill path (eager, final-state-only), exactly
+    /// like the serial generator's chunks. Other admitted requests are
+    /// not stepped.
+    pub fn prefill_chunk(
+        &mut self,
+        request: BatchedRequest,
+        token_ids: &[i64],
+    ) -> Result<i32, ExecutorError> {
+        if token_ids.is_empty() || token_ids.len() > super::MAX_STEP_TOKENS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a prefill chunk needs 1..={} tokens",
+                super::MAX_STEP_TOKENS
+            )));
+        }
+        match self.prefill_chunk_inner(request, token_ids) {
+            Ok(next) => Ok(next),
+            Err(error) => {
+                self.resolve_pending(&[request]);
+                Err(error)
+            }
+        }
+    }
+
+    fn prefill_chunk_inner(
+        &mut self,
+        request: BatchedRequest,
+        token_ids: &[i64],
+    ) -> Result<i32, ExecutorError> {
+        let peer = self.payload_mode == PpPayloadMode::Peer;
+        let input0 = DecodeRequest {
+            request: request.rank0,
+            tokens_bf16: Vec::new(),
+            token_ids: token_ids.to_vec(),
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: false,
+        };
+        let (mut output0, _) = if peer {
+            self.rank0.step_generation_timed_keep_payload(&[input0])?
+        } else {
+            self.rank0.step_generation_timed(&[input0])?
+        };
+        let (payload, peer_events) = if peer {
+            let events = self.rank1.copy_peer_payload_into_inputs(
+                &self.rank0,
+                request.rank0,
+                token_ids.len(),
+                self.phase_timing,
+            )?;
+            (Vec::new(), events)
+        } else {
+            (std::mem::take(&mut output0.requests[0].payload_bf16), None)
+        };
+        let input1 = DecodeRequest {
+            request: request.rank1,
+            tokens_bf16: payload,
+            token_ids: token_ids.to_vec(),
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: peer,
+        };
+        let (output1, _) = self.rank1.step_generation_timed(&[input1])?;
+        // Reading the copy's events after rank 1's synchronized step adds
+        // no synchronization; it also surfaces a copy-side error here.
+        let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
+        let next_token = output1.requests[0].next_token.ok_or_else(|| {
+            ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
+        })?;
+        self.rank0.commit(request.rank0, token_ids.len() - 1)?;
+        self.rank1.commit(request.rank1, token_ids.len() - 1)?;
+        Ok(next_token)
+    }
+
+    /// One batched decode step: every `(request, token)` pair contributes
+    /// one flattened row to a single generation step per rank, then every
+    /// request commits its token (accepted index 0) on both ranks.
+    /// Returns each request's greedy next token in input order.
+    pub fn decode_step(
+        &mut self,
+        inputs: &[(BatchedRequest, i64)],
+    ) -> Result<Vec<i32>, ExecutorError> {
+        if inputs.is_empty() || inputs.len() > super::MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched decode step needs 1..={} requests",
+                super::MAX_REQUESTS
+            )));
+        }
+        match self.decode_step_inner(inputs) {
+            Ok(next) => Ok(next),
+            Err(error) => {
+                let requests: Vec<_> = inputs.iter().map(|(request, _)| *request).collect();
+                self.resolve_pending(&requests);
+                Err(error)
+            }
+        }
+    }
+
+    fn decode_step_inner(
+        &mut self,
+        inputs: &[(BatchedRequest, i64)],
+    ) -> Result<Vec<i32>, ExecutorError> {
+        let peer = self.payload_mode == PpPayloadMode::Peer;
+        let batch0: Vec<DecodeRequest> = inputs
+            .iter()
+            .map(|(request, token)| DecodeRequest {
+                request: request.rank0,
+                tokens_bf16: Vec::new(),
+                token_ids: vec![*token],
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: None,
+                device_inputs: false,
+            })
+            .collect();
+        let (mut output0, _) = if peer {
+            self.rank0.step_generation_timed_keep_payload(&batch0)?
+        } else {
+            self.rank0.step_generation_timed(&batch0)?
+        };
+        let (batch1, peer_events) = if peer {
+            let rows: Vec<_> = inputs
+                .iter()
+                .map(|(request, _)| (request.rank0, 1))
+                .collect();
+            let events = self.rank1.copy_peer_payload_into_inputs_batch(
+                &self.rank0,
+                &rows,
+                self.phase_timing,
+            )?;
+            let batch1 = inputs
+                .iter()
+                .map(|(request, token)| DecodeRequest {
+                    request: request.rank1,
+                    tokens_bf16: Vec::new(),
+                    token_ids: vec![*token],
+                    entry_pending: None,
+                    layer_inputs: Vec::new(),
+                    mtp_glue: None,
+                    device_inputs: true,
+                })
+                .collect();
+            (batch1, events)
+        } else {
+            let mut batch1 = Vec::with_capacity(inputs.len());
+            for (index, (request, token)) in inputs.iter().enumerate() {
+                let payload = std::mem::take(&mut output0.requests[index].payload_bf16);
+                if payload.len() != super::HC_WIDTH {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "rank 0 returned {} payload values for one decode row, expected {}",
+                        payload.len(),
+                        super::HC_WIDTH
+                    )));
+                }
+                batch1.push(DecodeRequest {
+                    request: request.rank1,
+                    tokens_bf16: payload,
+                    token_ids: vec![*token],
+                    entry_pending: None,
+                    layer_inputs: Vec::new(),
+                    mtp_glue: None,
+                    device_inputs: false,
+                });
+            }
+            (batch1, None)
+        };
+        let (output1, _) = self.rank1.step_generation_timed(&batch1)?;
+        let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
+        let mut next_tokens = Vec::with_capacity(inputs.len());
+        for output in &output1.requests {
+            next_tokens.push(output.next_token.ok_or_else(|| {
+                ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
+            })?);
+        }
+        for (request, _) in inputs {
+            self.rank0.commit(request.rank0, 0)?;
+        }
+        for (request, _) in inputs {
+            self.rank1.commit(request.rank1, 0)?;
+        }
+        Ok(next_tokens)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rank0_executor(&self) -> &Layer0Executor<'ctx0> {
+        &self.rank0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rank1_executor(&self) -> &Layer0Executor<'ctx1> {
+        &self.rank1
     }
 }
 

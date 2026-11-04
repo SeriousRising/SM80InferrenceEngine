@@ -10,9 +10,11 @@ pub mod openai;
 pub mod tokenizer;
 
 pub use engine::{
-    Engine, EngineConfig, GenerateOutcome, MockEngine, NativeEngine, eos_ids, load_engine,
+    BatchBackend, BatchEvent, BatchedEngine, BatchedScheduler, Engine, EngineConfig,
+    FakeBatchBackend, GenerateOutcome, MockBatchedEngine, MockEngine, NativeBatchedEngine,
+    NativeEngine, eos_ids, load_engine, native_batched_engine,
 };
-pub use http::{ServeConfig, Server, WorkerHandle, spawn_worker};
+pub use http::{ServeConfig, Server, WorkerHandle, spawn_worker, spawn_worker_batched};
 pub use tokenizer::{
     MockTokenizer, PersistentTokenizer, Tokenizer, TokenizerCommand, TokenizerError,
 };

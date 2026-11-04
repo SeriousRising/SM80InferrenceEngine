@@ -7408,6 +7408,305 @@ fn two_rank_overlapped_prefill_error_leaves_generator_resettable() {
     generator.release().unwrap();
 }
 
+fn batched_test_generator<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+    cuda_graph: bool,
+) -> generate::BatchedGenerator<'ctx, 'ctx> {
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let executor0 = load_range(
+        ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            cuda_graph,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    let request = if peer {
+        generate::PpPeerRequest::On
+    } else {
+        generate::PpPeerRequest::Off
+    };
+    let probe = generator.peer_access().unwrap();
+    generator.configure_payload(request, Some(probe)).unwrap();
+    generator
+}
+
+/// Prefills `prompt` in 2-token chunks and decodes `decodes` single steps
+/// for one admitted request; returns every emitted token and the final
+/// committed positions.
+fn batched_solo_run(
+    generator: &mut generate::BatchedGenerator<'_, '_>,
+    prompt: &[i64],
+    decodes: usize,
+) -> (Vec<i32>, (i64, i64)) {
+    let request = generator.admit().unwrap();
+    let mut tokens = Vec::new();
+    let mut last = 0;
+    for chunk in prompt.chunks(2) {
+        last = generator.prefill_chunk(request, chunk).unwrap();
+    }
+    tokens.push(last);
+    assert_eq!(
+        generator.committed_positions(request).unwrap(),
+        (prompt.len() as i64 - 1, prompt.len() as i64 - 1)
+    );
+    for _ in 0..decodes {
+        last = generator
+            .decode_step(&[(request, i64::from(last))])
+            .unwrap()[0];
+        tokens.push(last);
+    }
+    let positions = generator.committed_positions(request).unwrap();
+    generator.release(request).unwrap();
+    (tokens, positions)
+}
+
+#[test]
+fn batched_generator_concurrent_requests_match_solo_runs() {
+    let prompt_a: Vec<i64> = (0..5).map(|index| index % 7 + 1).collect();
+    let prompt_b: Vec<i64> = (0..7).map(|index| (index * 3) % 7 + 1).collect();
+    for peer in [false, true] {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut solo = batched_test_generator(&ctx0, &ctx1, peer, false);
+        let solo_a = batched_solo_run(&mut solo, &prompt_a, 3);
+        let solo_b = batched_solo_run(&mut solo, &prompt_b, 3);
+        drop(solo);
+        drop(ctx1);
+        drop(ctx0);
+
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut generator = batched_test_generator(&ctx0, &ctx1, peer, false);
+        let a = generator.admit().unwrap();
+        let b = generator.admit().unwrap();
+        assert_ne!(a, b);
+        // Interleaved chunk prefills, as the scheduler runs them.
+        let mut last_a = 0;
+        let mut last_b = 0;
+        for chunk in prompt_a.chunks(2) {
+            last_a = generator.prefill_chunk(a, chunk).unwrap();
+        }
+        for chunk in prompt_b.chunks(2) {
+            last_b = generator.prefill_chunk(b, chunk).unwrap();
+        }
+        assert_eq!(
+            generator.committed_positions(a).unwrap(),
+            (prompt_a.len() as i64 - 1, prompt_a.len() as i64 - 1),
+            "peer={peer}"
+        );
+        assert_eq!(
+            generator.committed_positions(b).unwrap(),
+            (prompt_b.len() as i64 - 1, prompt_b.len() as i64 - 1),
+            "peer={peer}"
+        );
+        let mut tokens_a = vec![last_a];
+        let mut tokens_b = vec![last_b];
+        for step in 0..3 {
+            if step == 0 {
+                mock::clear_launches();
+                mock::clear_peer_copies();
+                mock::clear_uploads();
+            }
+            let next = generator
+                .decode_step(&[(a, i64::from(last_a)), (b, i64::from(last_b))])
+                .unwrap();
+            if step == 0 {
+                // The step really is one flattened 2-row batch per rank,
+                // with the payload covering both rows in either mode.
+                assert!(
+                    mock::launches().iter().any(|launch| {
+                        launch.name == "lm_argmax_kernel" && launch.grid == [2, 1, 1]
+                    }),
+                    "peer={peer}"
+                );
+                if peer {
+                    let copies = mock::peer_copies();
+                    assert_eq!(copies.len(), 2, "peer={peer}");
+                    assert!(copies.iter().all(|copy| copy.bytes == HC_WIDTH * 2));
+                    assert_eq!(
+                        copies[1].destination - copies[0].destination,
+                        (HC_WIDTH * 2) as u64,
+                        "second request lands at compact row 1"
+                    );
+                } else {
+                    assert_eq!(
+                        mock::downloads()
+                            .iter()
+                            .filter(|bytes| **bytes == HC_WIDTH * 2)
+                            .count(),
+                        2,
+                        "one payload download per request"
+                    );
+                }
+            }
+            (last_a, last_b) = (next[0], next[1]);
+            tokens_a.push(last_a);
+            tokens_b.push(last_b);
+        }
+        assert_eq!(
+            (tokens_a, generator.committed_positions(a).unwrap()),
+            solo_a,
+            "peer={peer}"
+        );
+        assert_eq!(
+            (tokens_b, generator.committed_positions(b).unwrap()),
+            solo_b,
+            "peer={peer}"
+        );
+        generator.release(a).unwrap();
+        generator.release(b).unwrap();
+    }
+}
+
+#[test]
+fn batched_generator_join_leave_and_slot_reuse() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator(&ctx0, &ctx1, false, false);
+    let prompt: Vec<i64> = vec![1, 2, 3, 4];
+
+    let a = generator.admit().unwrap();
+    let mut last_a = 0;
+    for chunk in prompt.chunks(2) {
+        last_a = generator.prefill_chunk(a, chunk).unwrap();
+    }
+    last_a = generator.decode_step(&[(a, i64::from(last_a))]).unwrap()[0];
+    // B joins mid-decode; both then step together.
+    let b = generator.admit().unwrap();
+    let mut last_b = 0;
+    for chunk in prompt.chunks(2) {
+        last_b = generator.prefill_chunk(b, chunk).unwrap();
+    }
+    let next = generator
+        .decode_step(&[(a, i64::from(last_a)), (b, i64::from(last_b))])
+        .unwrap();
+    last_b = next[1];
+    assert_eq!(generator.committed_positions(a).unwrap(), (5, 5));
+    assert_eq!(generator.committed_positions(b).unwrap(), (4, 4));
+    // A leaves; B continues alone, then C reuses the freed slots.
+    generator.release(a).unwrap();
+    assert!(generator.release(a).is_err(), "double release must fail");
+    last_b = generator.decode_step(&[(b, i64::from(last_b))]).unwrap()[0];
+    let c = generator.admit().unwrap();
+    assert_eq!(generator.committed_positions(c).unwrap(), (-1, -1));
+    let mut last_c = 0;
+    for chunk in prompt.chunks(2) {
+        last_c = generator.prefill_chunk(c, chunk).unwrap();
+    }
+    let next = generator
+        .decode_step(&[(b, i64::from(last_b)), (c, i64::from(last_c))])
+        .unwrap();
+    assert_eq!(next.len(), 2);
+    assert_eq!(generator.committed_positions(b).unwrap(), (6, 6));
+    assert_eq!(generator.committed_positions(c).unwrap(), (4, 4));
+    generator.release(b).unwrap();
+    generator.release(c).unwrap();
+    // Admission is bounded by the executor's slots, and a full pool
+    // errors instead of queueing inside the generator.
+    let mut held = Vec::new();
+    for _ in 0..MAX_REQUESTS {
+        held.push(generator.admit().unwrap());
+    }
+    assert!(generator.admit().is_err());
+    for request in held {
+        generator.release(request).unwrap();
+    }
+}
+
+#[test]
+fn batched_generator_error_resolves_pending_steps() {
+    let prompt: Vec<i64> = vec![1, 2, 3, 4];
+    for (peer, operation) in [
+        (false, Operation::CopyDeviceToHost),
+        (true, Operation::CopyPeer),
+    ] {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut generator = batched_test_generator(&ctx0, &ctx1, peer, false);
+        let a = generator.admit().unwrap();
+        let b = generator.admit().unwrap();
+        for request in [a, b] {
+            for chunk in prompt.chunks(2) {
+                generator.prefill_chunk(request, chunk).unwrap();
+            }
+        }
+        // Fail the first batched decode step after rank 0 has stepped:
+        // the generator must resolve the pending steps so both requests
+        // stay releasable and the generator keeps working.
+        mock::fail_once_with(operation, 700);
+        assert!(
+            generator.decode_step(&[(a, 1), (b, 2)]).is_err(),
+            "peer={peer}"
+        );
+        generator.release(a).unwrap();
+        generator.release(b).unwrap();
+        let (tokens, positions) = batched_solo_run(&mut generator, &prompt, 2);
+        assert_eq!(tokens.len(), 3, "peer={peer}");
+        assert_eq!(positions, (5, 5), "peer={peer}");
+    }
+}
+
+#[test]
+fn batched_generator_graph_buckets_split_by_batch_shape() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator(&ctx0, &ctx1, false, true);
+    let prompt: Vec<i64> = vec![1, 2, 3];
+    let a = generator.admit().unwrap();
+    let mut last_a = generator.prefill_chunk(a, &prompt).unwrap();
+    for _ in 0..2 {
+        last_a = generator.decode_step(&[(a, i64::from(last_a))]).unwrap()[0];
+    }
+    let buckets_solo = (
+        generator.rank0_executor().graph_bucket_count(),
+        generator.rank1_executor().graph_bucket_count(),
+    );
+    assert!(buckets_solo.0 > 0 && buckets_solo.1 > 0);
+    let b = generator.admit().unwrap();
+    let mut last_b = generator.prefill_chunk(b, &prompt).unwrap();
+    for _ in 0..2 {
+        let next = generator
+            .decode_step(&[(a, i64::from(last_a)), (b, i64::from(last_b))])
+            .unwrap();
+        (last_a, last_b) = (next[0], next[1]);
+    }
+    // The 2-request decode shape captures its own buckets on both ranks
+    // instead of replaying a 1-request graph.
+    assert!(generator.rank0_executor().graph_bucket_count() > buckets_solo.0);
+    assert!(generator.rank1_executor().graph_bucket_count() > buckets_solo.1);
+    generator.release(a).unwrap();
+    generator.release(b).unwrap();
+}
+
 #[test]
 fn two_rank_long_prefill_commits_final_state_without_snapshot_launches() {
     mock::reset();

@@ -3471,6 +3471,71 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(events)
     }
 
+    /// Multi-request form of [`Self::copy_peer_payload_into_inputs`] for
+    /// batched decode (Unit GGG): `rows` lists `(source request, tokens)`
+    /// in the destination batch's order. Each request's payload rows are
+    /// copied from the source's `scratch.streams_a` (at the compact rows
+    /// its last generation step wrote) to this executor's `scratch.inputs`
+    /// at the cumulative compact offset the destination batch's staging
+    /// assigns the same position. The destination step must present its
+    /// requests in this same order with the same token counts, all with
+    /// `DecodeRequest::device_inputs`.
+    pub fn copy_peer_payload_into_inputs_batch<'src>(
+        &self,
+        source: &Layer0Executor<'src>,
+        rows: &[(Request, usize)],
+        timed: bool,
+    ) -> Result<Option<PeerCopyEvents<'ctx>>, ExecutorError> {
+        let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
+        if !source.pipeline_payload
+            || rows.is_empty()
+            || total > MAX_FLAT_ROWS
+            || rows.iter().any(|(_, tokens)| *tokens == 0)
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "batched peer payload staging needs a pipeline_payload source and \
+                 1..={MAX_FLAT_ROWS} flattened rows in nonempty requests"
+            )));
+        }
+        if total * HC_WIDTH > self.scratch.inputs.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "batched peer payload destination exceeds the inputs buffer".into(),
+            ));
+        }
+        // Bounds-check every source range before enqueueing any copy, so a
+        // rejected batch leaves the destination stream untouched.
+        for (source_request, tokens) in rows {
+            let first = source.scratch.output_compact[source_request.slot_index()][0];
+            if (first + tokens) * HC_WIDTH > source.scratch.streams_a.len() {
+                return Err(ExecutorError::InvalidBatch(
+                    "batched peer payload source range exceeds the payload buffer".into(),
+                ));
+            }
+        }
+        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        let mut destination = 0usize;
+        for (source_request, tokens) in rows {
+            let first = source.scratch.output_compact[source_request.slot_index()][0];
+            self.stream.copy_peer_range(
+                &source.scratch.streams_a,
+                source.context,
+                first * HC_WIDTH,
+                &self.scratch.inputs,
+                destination * HC_WIDTH,
+                tokens * HC_WIDTH,
+            )?;
+            destination += tokens;
+        }
+        let events = match start {
+            Some(start) => Some(PeerCopyEvents {
+                start,
+                end: self.stream.record_event()?,
+            }),
+            None => None,
+        };
+        Ok(events)
+    }
+
     pub(crate) fn peer_payload_handle(
         &self,
         source_request: Request,
@@ -3705,11 +3770,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                     )));
                 }
             }
-            if decode.device_inputs && (!decode.tokens_bf16.is_empty() || batch.len() != 1) {
-                // The peer copy writes destination row 0 only (one request per step).
+            if decode.device_inputs
+                && (!decode.tokens_bf16.is_empty()
+                    || batch.iter().any(|other| !other.device_inputs))
+            {
+                // The peer copy writes each request's rows at its compact
+                // offset (`copy_peer_payload_into_inputs_batch`), and the
+                // inputs upload is skipped for the whole batch, so device
+                // inputs are all-or-none per batch.
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} has invalid device inputs (needs empty streams \
-                     and a single-request batch)"
+                     and a whole-batch device-input step)"
                 )));
             }
             if decode.mtp_glue.is_none() && decode.tokens_bf16.is_empty() && !decode.device_inputs {

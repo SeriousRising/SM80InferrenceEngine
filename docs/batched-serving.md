@@ -1,0 +1,282 @@
+# Continuous batching of concurrent greedy requests (Unit GGG, stage 1)
+
+`sm80-serve --max-batch N` (1..=16, default 1) decodes up to N greedy
+requests together. The default keeps today's path exactly: one request
+at a time, MTP, full engine reset between requests
+([docs/native-serve.md](native-serve.md)). Everything below describes
+N > 1. CPU/mock complete; no GPU numbers yet (§GPU recipe).
+
+## Design
+
+Three layers, each independently testable:
+
+- **`BatchedGenerator`** (`runtime/src/executor/generate.rs`) is the
+  multi-request sibling of `TwoRankGenerator`. Where the serial
+  generator owns one `request0`/`request1` pair, the batched one owns
+  none up front: `admit()` acquires and zeroes one slot per rank (the
+  executor's existing 16-slot pools), `prefill_chunk()` steps one
+  request's chunk on both ranks and commits it (the serial chunk path,
+  including the >5-row single-request prefill mode of Unit DDD), and
+  `decode_step()` steps **every** listed request with one token each as
+  a single flattened generation step per rank, then commits each
+  request (accepted index 0) on both ranks. `release()` frees both
+  slots. The PP payload covers all flattened rows in both modes: host
+  mode reuses the per-request payload download `step_generation_timed`
+  already does; peer mode uses the new
+  `copy_peer_payload_into_inputs_batch`, which copies each request's
+  rows from rank 0's `streams_a` (at the compact rows its step wrote)
+  to rank 1's `inputs` at the same compact offsets the destination
+  batch's staging assigns. `DecodeRequest::device_inputs` drops its
+  single-request restriction and becomes all-or-none per batch (the
+  inputs upload is skipped batch-wide, as its contract already said).
+  An error in `prefill_chunk`/`decode_step` resolves every involved
+  pending step (committing the stepped tokens via the executor's
+  failed-step resolution) before returning, so every involved request
+  stays releasable — no slot is ever left with a pending step.
+  `TwoRankGenerator::into_batched()` converts a normally loaded serial
+  generator (releasing its request pair) so `load_engine` stays the
+  single construction path.
+
+- **`BatchedScheduler`** (`runtime/src/serve/engine.rs`) drives any
+  `BatchBackend` (`BatchedGenerator` in production, a deterministic
+  fake in tests): FIFO submit up to capacity, chunked prefill of one
+  request at a time (up to `--prefill-chunk`, default 5) **alternating**
+  with batched decode steps over every decoding request, per-request
+  release at EOS, the token cap, or cancel. There is no global reset:
+  each request owns fresh zeroed slots from submit to release, which
+  is what makes a request's ids independent of its batchmates. The
+  first generated token is the final prefill chunk's next token, as in
+  the serial engine.
+
+- **Batched HTTP worker** (`serve::http::spawn_worker_batched`) is the
+  same one-thread-owns-everything shape as `spawn_worker`: tokenize +
+  validate + `Started` at admission (so those failures stay HTTP
+  errors, before any stream), per-request `WindowDetokenizer` state
+  across steps, cancel sweeps before every step (a disconnect releases
+  the request's engine slots), and the same dead-engine policy — a
+  scheduler step error fails every active request, sets `/health` to
+  503 `engine_dead`, and stops the worker. Admission allows
+  `max_batch + max_queued` in flight; requests past capacity wait in
+  the job channel unadmitted (their HTTP response waits for `Started`,
+  exactly like queueing behind one running request today), and the
+  rest get 429 + `Retry-After: 1`. `sm80-frontend --policy bend` fronts
+  it unchanged; Bend admission is untouched by this unit.
+
+Startup (`sm80-serve`): with `--max-batch > 1`, MTP is stripped before
+load (no drafter is built — batched decode is plain greedy 1 token per
+request per step) and `--pp-overlap-prefill` is ignored (prefill is
+serial per request); both are logged. With `--mock-engine`, the
+batched worker runs the scheduler over `FakeBatchBackend`.
+
+## Correctness argument
+
+Greedy decoding is position- and batch-independent at the executor
+level: every kernel indexes state by slot (GDN conv/recurrent pools,
+PLE state, QSA caches are per-slot; positions are per-request), so a
+request's rows produce the same values whatever rows share the step —
+**unless a kernel's numerics depend on the flattened row count M**.
+The places M enters numerics today, all pre-existing executor
+behavior, are exactly:
+
+- cuBLASLt BF16 GEMMs: plans are cached per (M, N, K), and the
+  heuristic may pick a different algorithm (tiling/split-K reduction
+  order) at M = batch rows than at M = 1..5.
+- W8A16 qkvz: the tuning table picks a build per M bucket, and dense
+  Marlin (`--w8a16-backend marlin`) tiles at M <= 16; different builds
+  round differently in the last BF16 step.
+- NVFP4 MoE: Triton variant per M bucket (tuning table) and Marlin's
+  own tiling; `marlin_moe_align8` grouping also changes with M.
+- GDN `fused-exact` applies only at flattened M <= 5 (legacy kernels
+  above; Unit BBB showed the two are bit-identical where both run).
+
+So batched-vs-solo ids are expected IDENTICAL unless one of those M
+switches flips a near-tie argmax. The GPU gate (§2) is therefore:
+identical ids pass; a divergence is accepted only as
+`PASS_NEAR_TIE` from `tools/compare_generation.py` (both sides'
+`--record-margins` gaps <= 2 BF16 steps with the same swapped pair at
+the first differing token), never as a plain pass.
+
+CUDA graphs: the graph bucket key (`GraphKey`) already contains
+`batch` and `tokens_per_request` (plus layer range and the QSA host
+scalars), so a 2-request decode never replays a 1-request graph — it
+captures its own bucket (up to the 32-bucket budget, then eager).
+Unequal token counts have no bucket and stay eager, and prefill steps
+are eager as before. The batched decode step is always uniform
+(1 token per request), so its shape is fully keyed; a mock test
+asserts both ranks' bucket counts grow when the batch grows from
+1 to 2 requests. Nothing in the batched path replays a graph across
+batch shapes.
+
+## Limits (stage 1)
+
+- **No MTP when batched.** One plain greedy token per request per
+  step; expect per-request decode to look like the non-MTP rate
+  (~65 tok/s single-stream equivalent per rank pair step time), with
+  aggregate throughput coming from batching, not speculation.
+- **Prefill is serial and alternates with decode.** One request
+  prefills at a time, one chunk per scheduler step, alternating with
+  one decode step: a 2,629-token prompt at `--prefill-chunk 80` takes
+  33 prefill steps, during which decoding requests advance roughly
+  every other step. TTFT under load and decode latency under prefill
+  are both worse than an interleaved-chunk (vLLM-style) scheduler;
+  chunked-prefill-into-the-decode-batch is a stage-2 candidate.
+- **No `--pp-overlap-prefill`** in batched mode (logged and ignored).
+- Batch composition is FIFO with no priorities, no preemption, and no
+  prefix caching; a request holds its slots from admission to finish.
+- Tokenization/detokenization still run on the worker thread at
+  admission/emission, briefly blocking steps (unchanged from today).
+- Decode batch M = active requests (<= 16): dense Marlin W8A16 covers
+  M <= 16 in one call; above the W8A16 tuning buckets the manifest
+  default build runs, as for any multi-request executor step.
+
+## CPU evidence
+
+Mock-backed, in `cargo test`:
+
+- `executor::tests::batched_generator_*` (mock CUDA driver, real
+  executor): two concurrent requests prefilled in interleaved chunks
+  and decoded together produce the same per-request tokens and
+  committed positions as solo runs, in host and peer payload modes;
+  witnesses assert the flattened 2-row launch (`lm_argmax` grid
+  [2,1,1]), two peer copies landing at compact rows 0 and 1 (or two
+  payload downloads in host mode), join/leave mid-decode with slot
+  reuse and double-release rejection, admission bounded at 16, an
+  injected copy/download failure mid-decode leaving both requests
+  releasable and the generator reusable, and CUDA-graph buckets
+  splitting by batch shape. (Mock device memory reads back zeros, so
+  these assert plumbing — slots, commits, copies, launches — not
+  numerics; numerics are the GPU gate below.)
+- `serve::engine::tests::batched_scheduler_*` (deterministic fake
+  backend whose tokens are a pure function of prompt + generation
+  index): three concurrent requests match solo runs token for token
+  with `max_decode_batch == 3` witnessed; join and leave mid-stream
+  (short request finishes while the long one continues, a third joins
+  it); cancel releases its backend slot and frees capacity; an
+  injected decode failure leaves every slot releasable and fresh work
+  solo-identical; length caps and context validation.
+- `serve::http::tests::batched_*`: three concurrent HTTP requests
+  return the same text as sequential ones through the same batched
+  worker; streaming + disconnect releases the slot and the server
+  recovers; an engine failure gives 500 then `/health` 503
+  `engine_dead`; `max_batch + max_queued` admission sheds with 429.
+- `sm80-serve` args: `--max-batch` defaults to 1 (today's path,
+  covered by every pre-existing serve test unchanged) and is bounded
+  to 1..=16.
+
+## GPU recipe and gates
+
+Nothing below has been executed. Use an approved VM131 window
+([docs/execution.md](execution.md)); sync and build as in
+[docs/native-serve.md](native-serve.md) §GPU acceptance run, reusing
+its `$CHECKPOINT`. The engine flags are the best-known set **without
+MTP** (batched and solo reference runs must differ only in
+`--max-batch`):
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+export CARGO_HOME=$PWD/../.local/cargo RUSTUP_HOME=$PWD/../.local/rustup
+export PATH=$CARGO_HOME/bin:$PATH
+cargo build --release --bin sm80-serve --bin sm80-generate || exit
+
+CHECKPOINT=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+ENGINE="--rank0-package ../.local/packages/layers0-23.ref.qep \
+  --rank1-package ../.local/packages/layers24-47.ref.qep \
+  --checkpoint-dir $CHECKPOINT \
+  --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 \
+  --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe \
+  --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense \
+  --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json \
+  --hc-kernels fused-exact --gdn-kernels fused-exact \
+  --prefill-chunk 80 --cuda-graph --pp-peer on \
+  --max-context 4096 --device0 0 --device1 1 \
+  --tokenizer-command ../tools/tokenize_image.sh"
+GEN=../.local/generation; mkdir -p "$GEN"
+```
+
+### 1. Throughput: bench_suite c1/c8 vs vLLM's 445 tok/s
+
+```sh
+# Batched server (free the GPUs of any other sm80 process first):
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 8 $ENGINE > "$GEN/ggg-serve-b8.log" 2>&1 &
+curl -s http://127.0.0.1:18431/health; echo
+cd ..
+python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-batched8 --cells decode_c1_256,decode_c8 \
+  --sampling greedy-nothink --output .local/generation/ggg-bench-b8.json || exit
+```
+
+Report both cells' `agg=` lines. Reference points: vLLM retained
+baseline `decode_c8` ≈ **445-460 tok/s** aggregate (STATUS.md
+"Hillclimb on VM131": 8-way ~445-460, 16-way ~620-645) with MTP4;
+native single-stream (MTP4) `decode_c1_256` was 147.5 tok/s end to
+end. The batched server is non-MTP, so its `decode_c1_256` will be
+slower than 147.5 (that is the MTP gap, not a batching regression);
+the number that judges this unit is `decode_c8` aggregate vs both
+that c1 figure (batching gain, expect ~3-5x if the step is
+launch/memory-bound at these M) and vLLM's 445. Also rerun with
+`--max-batch 1` (same flags minus nothing — MTP stays off only if
+`--mtp` is not passed; this recipe never passes it) to isolate the
+batching delta on identical non-MTP flags, and with `--pp-peer off`
+to cover host payload staging. A `/health` 503, any bench `errors>0`,
+or a request log line without a finish status is a fail, not a
+throughput number.
+
+### 2. Ids identity: concurrent vs solo
+
+With the `--max-batch 8` server up, fire 4 of bench_suite's
+SHORT_PROMPTS concurrently and then the same 4 sequentially through
+the same server; the server log's `generated_ids=[...]` per request
+must match pairwise (the recipe in native-serve.md §4 shows the log
+extraction pattern; match lines to prompts by `prompt_tokens=` order
+or run distinct `max_tokens` per prompt to make lines identifiable).
+Then repeat the sequential four against a `--max-batch 1` server with
+identical flags: batched-concurrent, batched-sequential and solo ids
+must all be identical.
+
+If any prompt diverges, do not waive it by eye. Reproduce that prompt
+solo with margins in both shapes the binary can express and judge
+with the near-tie rule:
+
+```sh
+cd runtime
+cargo run --release --bin sm80-generate -- $ENGINE --max-tokens 256 \
+  --record-margins --prompt "<diverging prompt>" \
+  --output ../.local/generation/ggg-solo-margins.json || exit
+```
+
+`sm80-serve` does not record margins, so a batched-side margin pair
+needs the diverging token judged from the solo margins plus the
+identity of the swapped pair (batched token == solo runner-up,
+`solo gap_steps <= 2`): write both id lists into the
+`tools/compare_generation.py` native-vs-native report shape only if
+a batched margins source exists; otherwise record the divergence
+index, both ids, and the solo margin in STATUS.md and treat the gate
+as FAIL until explained — an unexplained divergence is a batching
+bug (slot/compact indexing), not a near-tie. The expected result is
+identical ids everywhere; near-ties, if any, come only from the
+M-dependent kernels listed in §Correctness.
+
+### 3. Reset check
+
+Same sequence as native-serve.md §4 against the `--max-batch 8`
+server — hash prompt, a >2048-token prompt, an aborted stream
+(`curl --max-time 1` while other requests run concurrently), hash
+prompt again — with two additions: run the long prompt and the abort
+**concurrently with** other short requests, and after the check fire
+the hash prompt 8-wide concurrently. Every hash reply must be
+byte-identical with identical logged `generated_ids`, and `/health`
+stays 200 throughout. This is the slot-reuse gate: acquire must hand
+each request zeroed state whatever its slot's previous occupant did.
+
+### 4. Controls
+
+- `--max-batch 1` (default) with the full MTP flag set from
+  native-serve.md: the existing smoke + reset check + `decode_c1_256`
+  bench must be unchanged from the recorded native numbers (the
+  serial path is untouched code).
+- layers0-3 capture control is not rerun: no kernel or serial-step
+  code changed (the only executor change is the new batch peer copy
+  and the `device_inputs` batch validation, both exercised above in
+  peer and host modes).
