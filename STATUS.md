@@ -37,7 +37,7 @@ No cold-prefill, long-context, concurrency or quality evaluation has run yet. Th
 
 ## Prefill throughput at 80-token chunks (Unit EEE, merged 2026-11-04)
 
-`layer0-run --perf-step --perf-tokens` now runs 1..=80 (above 5 the step is a single-request prefill chunk), so prefill is itemized per family on both ranks. Under their existing opt-in flags, dense Marlin W8A16 splits prefill GEMMs above M=16 into <=16-row calls (decode above 16 rows stays on Triton) and HC `fused-exact` applies at prefill shapes. `sm80-generate --record-margins` now downloads only the emitted last row of a prefill chunk; before, it pulled all 80 FP32 logits rows (79 MB, ~70 ms per chunk), which inflated every earlier long-prompt figure by ~2.3 s (serve never records margins).
+`layer0-run --perf-step --perf-tokens` now runs 1..=80 (above 5 the step is a single-request prefill chunk), so prefill is itemized per family on both ranks. Under their existing opt-in flags, dense Marlin W8A16 splits GEMMs above M=16 into <=16-row calls (prefill; batched decode too since Unit KKK) and HC `fused-exact` applies at prefill shapes. `sm80-generate --record-margins` now downloads only the emitted last row of a prefill chunk; before, it pulled all 80 FP32 logits rows (79 MB, ~70 ms per chunk), which inflated every earlier long-prompt figure by ~2.3 s (serve never records margins).
 
 On SM80 (best-known flags, `--prefill-chunk 80`):
 - 80-token step per rank: rank 0 31.2 ms (GDN conv/recurrent 9.9, MoE 8.1, GDN projections 4.8, QSA 4.1, HC 3.6), rank 1 32.7 ms. The ranks run one after the other, so each chunk costs both.

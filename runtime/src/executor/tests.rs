@@ -738,11 +738,11 @@ fn fused_gdn_removes_two_launches_and_preserves_prepared_buffer_flow() {
 #[test]
 fn fused_gdn_covers_batched_decode_above_five_flattened_tokens() {
     let launches = step_launches_gdn(4, 5, GdnKernels::FusedExact);
-    let count = |name: &str| launches.iter().filter(|launch| launch.name == name).count();
-    assert_eq!(count("gdn_conv_prepare_kernel"), 1);
-    assert_eq!(count("gdn_recurrent_prepared_kernel"), 1);
-    assert_eq!(count("gdn_conv_history_kernel"), 0);
-    assert_eq!(count("causal_conv1d_update_kernel"), 0);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden_fused_gdn(20, 4));
 }
 
 #[test]

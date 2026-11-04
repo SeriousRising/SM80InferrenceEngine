@@ -24,7 +24,7 @@ Every recurrent snapshot is required. Rank 1 does not determine the accepted pre
 
 ## Exact fused path
 
-At flattened `M <= 5`, `--gdn-kernels fused-exact` replaces history, convolution, and unpack with `gdn_conv_prepare`, then runs `gdn_recurrent_prepared` and the unchanged gated RMS norm. Three launches per layer replace five. The path falls back to the legacy sequence above five flattened tokens.
+For every decode step (each request carries at most five rows; flattened `M <= 5` only before Unit KKK), `--gdn-kernels fused-exact` replaces history, convolution, and unpack with `gdn_conv_prepare`, then runs `gdn_recurrent_prepared` and the unchanged gated RMS norm. Three launches per layer replace five. Prefill steps use the final-state-only legacy builds.
 
 `gdn_conv_prepare` retains the legacy four-tap arithmetic and writes all existing observable outputs:
 

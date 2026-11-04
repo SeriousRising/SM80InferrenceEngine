@@ -447,8 +447,8 @@ pub struct ExecutorOptions {
     /// applies at every step shape including 80-row prefill chunks.
     /// The default preserves the legacy sequence and both projection backends.
     pub hc_kernels: HcKernels,
-    /// GDN conv/recurrent kernel selection: exact fusion at flattened
-    /// token counts up to [`MAX_TOKENS`] (`FusedExact`), or the chunked
+    /// GDN conv/recurrent kernel selection: exact fusion for every decode
+    /// step, <= [`MAX_TOKENS`] rows per request (`FusedExact`), or the chunked
     /// WY recurrence for long prefill chunks (`ChunkPrefill`, decode
     /// unchanged). The default preserves all five legacy launches.
     pub gdn_kernels: GdnKernels,

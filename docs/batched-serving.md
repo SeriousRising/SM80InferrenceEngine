@@ -86,8 +86,9 @@ behavior, are exactly:
   round differently in the last BF16 step.
 - NVFP4 MoE: Triton variant per M bucket (tuning table) and Marlin's
   own tiling; `marlin_moe_align8` grouping also changes with M.
-- GDN `fused-exact` applies only at flattened M <= 5 (legacy kernels
-  above; Unit BBB showed the two are bit-identical where both run).
+- GDN `fused-exact` applied only at flattened M <= 5 until Unit KKK;
+  it now covers every decode step (<= 5 rows per request; prefill uses
+  the final-state-only builds). Unit BBB showed the two are bit-identical.
 
 So batched-vs-solo ids are expected IDENTICAL unless one of those M
 switches flips a near-tie argmax. The GPU gate (§2) is therefore:

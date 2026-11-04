@@ -71,7 +71,7 @@ Single-request generation prefill accepts up to 80 rows. The `prefill` variants 
 
 ## Unit BBB: exact GDN preprocessing fusion at M<=5
 
-`--gdn-kernels fused-exact` replaces `gdn_conv_history`, `causal_conv1d_update`, and `gdn_unpack_qkv` with `gdn_conv_prepare` on the same `(B,80)` convolution grid. The new kernel writes every legacy history and convolution output plus FP32-prepared Q/K, decay, and beta. `gdn_recurrent_prepared` retains the `(1,4,B*48)` grid and per-token FP32 state snapshots while removing repeated preprocessing. The gated RMS norm is unchanged. The default remains `--gdn-kernels legacy`, with fallback above five flattened tokens. See `docs/gdn-recurrent.md` for the state-traffic analysis, bit-identity evidence, expected gain, and GPU commands.
+`--gdn-kernels fused-exact` replaces `gdn_conv_history`, `causal_conv1d_update`, and `gdn_unpack_qkv` with `gdn_conv_prepare` on the same `(B,80)` convolution grid. The new kernel writes every legacy history and convolution output plus FP32-prepared Q/K, decay, and beta. `gdn_recurrent_prepared` retains the `(1,4,B*48)` grid and per-token FP32 state snapshots while removing repeated preprocessing. The gated RMS norm is unchanged. The default remains `--gdn-kernels legacy`. Since Unit KKK fused-exact covers every decode step (at most five rows per request); prefill steps use the final-state-only builds. See `docs/gdn-recurrent.md` for the state-traffic analysis, bit-identity evidence, expected gain, and GPU commands.
 
 ## Units VV/VV2: elementwise-only HC fusion at M<=5 (fused-exact extended to M<=80 by Unit EEE)
 

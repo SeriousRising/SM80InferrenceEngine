@@ -77,9 +77,9 @@ the generation near-tie gate below, not bit-identity.
 
 ## 3. Dense Marlin W8A16 above M=16
 
-On prefill steps, `--w8a16-backend marlin` no longer falls back to the
-tiled Triton W8A16 kernel above M=16; decode batches above M=16 still
-use Triton. `launch_marlin_dense_gemm` splits the GEMM
+`--w8a16-backend marlin` no longer falls back to the tiled Triton
+W8A16 kernel above M=16 (prefill since this unit; batched decode too
+since Unit KKK, `docs/batched-serving.md`). `launch_marlin_dense_gemm` splits the GEMM
 into `marlin_dense::split_m` row blocks of at most 16 (80 -> 5 calls,
 27 -> 16+11) with offset input/output pointers — the row split
 upstream `marlin_mm` performs before its per-call tiles. Every
@@ -292,8 +292,8 @@ short generation and the layers0-3 capture steps from
 `docs/long-prefill.md` §3: decode is untouched, so capture must
 stay 7/8 with only the known `decode_000005` chained failure, and
 the default-path ids must match the pre-EEE outputs. The
-Marlin split applies to prefill steps only, so flattened decode
-batches above M=16 keep the Triton kernel.
+Marlin split applied to prefill steps only at the time; Unit KKK later
+extended it to flattened decode batches above M=16.
 
 Do not recommend `--gdn-kernels chunk-prefill` (or keep the Marlin
 split) until 6.1 shows the family win on both ranks, 6.2 improves
