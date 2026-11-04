@@ -852,6 +852,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
             pipeline_decode: false,
+            decode_steps: 0,
         })
     }
 
@@ -898,7 +899,12 @@ pub struct BatchedGenerator<'ctx0, 'ctx1> {
     payload_mode: PpPayloadMode,
     phase_timing: bool,
     pipeline_decode: bool,
+    decode_steps: u64,
 }
+
+/// Graph step counters are logged this often; serve exits by signal, so the
+/// `Drop` log alone never appears.
+const GRAPH_LOG_INTERVAL: u64 = 2048;
 
 impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     pub fn new(
@@ -921,6 +927,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             payload_mode: PpPayloadMode::Host,
             phase_timing: false,
             pipeline_decode: false,
+            decode_steps: 0,
         })
     }
 
@@ -1117,6 +1124,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64)],
     ) -> Result<Vec<i32>, ExecutorError> {
+        self.decode_steps += 1;
+        if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
+            log_graph_steps(0, &self.rank0);
+            log_graph_steps(1, &self.rank1);
+        }
         if inputs.is_empty() || inputs.len() > super::MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "a batched decode step needs 1..={} requests",
