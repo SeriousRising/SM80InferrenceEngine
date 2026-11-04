@@ -121,7 +121,7 @@ its M<=5 gate.
   rows; config selection is by padded pair count). The Triton MoE
   grouped builds also cover M=80.
 
-## Expected effect (unmeasured, to be replaced by §6 numbers)
+## Expected effect (pre-GPU hypothesis; measured results in §7)
 
 Per rank per 80-token step, GDN is 18 of 24 layers. If the
 sequential recurrence is, as at M=5, the bulk of
@@ -299,3 +299,45 @@ Do not recommend `--gdn-kernels chunk-prefill` (or keep the Marlin
 split) until 6.1 shows the family win on both ranks, 6.2 improves
 at 2629 without regressing 27/29, and 6.3 passes on all three
 prompts.
+
+## 7. GPU results (VM131, 2026-11-03/04)
+
+Runs: `.local/run-eee.sh` (90511dd, Neumann inverse) and
+`.local/run-eee2.sh` (b5ae9d9: forward-substitution inverse, review
+fixes, last-row prefill margins). Best-known flags, `--prefill-chunk 80`.
+
+6.1, per-rank family medians in ms (`--perf-step`):
+
+| rank / GDN kernels | t5 total | t80 total | t80 gdn_conv_recurrent |
+|---|---|---|---|
+| rank 0 legacy | 10.22 | 31.24 | 9.89 |
+| rank 0 chunk-prefill (Neumann) | 10.16 | 41.37 | 19.56 |
+| rank 0 chunk-prefill (exact) | 10.16 | 46.53 | 24.89 |
+| rank 1 legacy | 11.25 | 32.65 | 9.96 |
+| rank 1 chunk-prefill (exact) | 11.25 | 47.53 | 24.75 |
+
+The rest of the t80 step (rank 0): MoE 8.05, GDN projections 4.83
+(Marlin split), QSA 4.12, HC 3.58, router 0.67, PLE 0.11.
+
+6.2, prefill ms (b5ae9d9 binaries):
+
+| prompt tokens | main add3855* | EEE legacy | EEE chunk-prefill |
+|---|---|---|---|
+| 27 | 290 | 275 | 275 |
+| 29 | 293 | 265 | 291 |
+| 2,629 | 5,551 | 2,762 | 3,755 |
+
+*main's numbers include the full-logits margins download (~70 ms per
+80-token chunk); the 90511dd run measured EEE legacy at 5,186 ms with
+the same download.
+
+6.3, generation: EEE legacy vs main, short PASS, steam
+PASS_NEAR_TIE (token 78, 279/264), long PASS. chunk-prefill vs EEE
+legacy: short PASS, long PASS, steam FAIL at token 97 (5839 vs 10106,
+each a 1-step margin but not a mutual pair).
+
+Decision: keep the Marlin prefill split and HC prefill shapes (in the
+default best-known flags); leave `--gdn-kernels chunk-prefill` opt-in
+and unrecommended. A single fused kernel per (value tile, head)
+serializes 16-token sub-chunks and the forward substitution, which
+loses to the sequential recurrence at 80 tokens on this card.
