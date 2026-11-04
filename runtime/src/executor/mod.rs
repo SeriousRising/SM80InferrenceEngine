@@ -3844,9 +3844,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     )));
                 }
             }
-            if self.ple.is_some() && decode.token_ids.len() != token_count {
+            // Token ids are staged per row whenever present, not only for PLE.
+            if (self.ple.is_some() || !decode.token_ids.is_empty())
+                && decode.token_ids.len() != token_count
+            {
                 return Err(ExecutorError::InvalidBatch(format!(
-                    "request {index} needs one token id per token for PLE"
+                    "request {index} needs one token id per token (or none without PLE)"
                 )));
             }
             if decode.entry_pending.as_ref().is_some_and(|pending| {

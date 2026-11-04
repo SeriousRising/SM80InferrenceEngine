@@ -9396,3 +9396,23 @@ fn moe_tuning_is_rejected_for_pure_marlin_but_loaded_for_hybrid() {
     let executor = load_with(&ctx, &package, &directory, &options).unwrap();
     assert!(executor.moe_tuning.is_some());
 }
+
+/// Token ids staged without PLE must still be one per row: a mismatch is a
+/// typed error before the step starts, not a slice panic mid-staging.
+#[test]
+fn mismatched_token_ids_without_ple_are_rejected() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    let request = executor.acquire().unwrap();
+    let mut bad = decode(request, 1);
+    bad.token_ids = (0..81).collect();
+    assert!(matches!(
+        executor.step(&[bad]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    executor.step(&[decode(request, 1)]).unwrap();
+    executor.commit(request, 0).unwrap();
+    executor.release(request).unwrap();
+}

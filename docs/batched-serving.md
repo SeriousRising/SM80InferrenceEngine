@@ -335,7 +335,7 @@ stage-1 schedule and per-rank kernel shapes remain unchanged.
   both ranks on engine shutdown. Only graphed decode uses a fixed context-sized
   QSA score grid past the top-k budget (extra tiles return from the existing
   per-row position mask), so graph keys stop changing every four positions;
-  eager and prefill steps keep the visible-sized grid. Attention split factors
+  non-graph runs and prefill keep the visible-sized grid. Attention split factors
   and their numerics are unchanged. The graph budget rises from 32 to 256
   buckets per executor; new shapes run eagerly at that cap or when free device
   memory is below 1 GiB.
