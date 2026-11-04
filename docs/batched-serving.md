@@ -767,3 +767,27 @@ Required correctness gates:
 Do not make batched prefill the default until A/B timing improves the c8
 ramp without a c1 regression, all ids/reset gates pass, and the PLE/GDN/QSA
 device tests pass on SM80.
+
+## Stage 4 GPU results (VM131, 2026-11-04)
+
+`.local/run-jjj.sh` (9f239f8 binaries; c8649a9 only changes small fused-exact
+prefill steps, which these prompts never produce), `--max-batch 8 --mtp 4`.
+
+- Device kernel tests (`--gpu`): PLE multi-request final history b3/t12 and
+  b2/t80, GDN multi-request states+outputs b3/t10 and b2/t80, QSA multi-request
+  cache+index+outputs b2/t80 all exact against solo prefill.
+- `sm80-generate` steam (256) and long-prompt ids identical to main.
+- Paired benchmarks on one build:
+
+| mode | decode_c1_256 | decode_c8 aggregate | c8 per-user decode | prefill median |
+|---|---|---|---|---|
+| no `--batched-prefill` | 141.0 | 303.9 | 51.3 | 153 |
+| `--batched-prefill` | 143.2 | 314.0 | 50.7 | 164 |
+
+- Solo replies equal Unit III's on all six prompts in both modes; the reset
+  check passes; acceptance 3.30 tokens per request-round.
+
+The ramp was a small part of the gap. A batch-8 MTP4 verify round (40 rows)
+takes ~65 ms against ~23 ms for one request's 5 rows, and per-user rates span
+34-64 tok/s, so the slowest users set the aggregate. Next: a per-family profile
+of the 8x5 verify step (MoE touches most experts at M = 40).
