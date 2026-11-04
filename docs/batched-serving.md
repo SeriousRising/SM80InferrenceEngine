@@ -99,7 +99,8 @@ the first differing token), never as a plain pass.
 CUDA graphs: the graph bucket key (`GraphKey`) already contains
 `batch` and `tokens_per_request` (plus layer range and the QSA host
 scalars), so a 2-request decode never replays a 1-request graph — it
-captures its own bucket (up to the 32-bucket budget, then eager).
+captures its own bucket (stage 1 capped at 32; stage 2 raises this to 256
+and fixes the long-context score grid, then eager at the cap).
 Unequal token counts have no bucket and stay eager, and prefill steps
 are eager as before. The batched decode step is always uniform
 (1 token per request), so its shape is fully keyed; a mock test
@@ -299,6 +300,103 @@ flags with `--max-batch 8` (MTP and prefill overlap dropped at startup).
   (per-user decode median 32.9; prefill 155 prompt tok/s). vLLM: ~150 and
   ~445-460.
 
-Next (stage 2): pipeline micro-batches across the two ranks so neither GPU
-idles inside a decode step, one position upload/sync for all commits in a
-step, one argmax download per step, then batched MTP verify.
+## Stage 2 (Unit HHH): decode pipelining and host-round-trip cuts
+
+CPU/mock complete; no GPU run has been executed. Stage 2 is opt-in with
+`sm80-serve --max-batch N --pp-pipeline-decode` (N > 1). The flag is ignored
+at `--max-batch 1`; `sm80-generate` does not accept it. Without the flag the
+stage-1 schedule and per-rank kernel shapes remain unchanged.
+
+### Design and limits
+
+- Each multi-request decode call splits its input order into stable group A
+  (the first `ceil(N/2)` requests) and group B (the remainder). A scoped
+  worker owns rank 1. Rank 0 steps A, then rank 1 steps A while rank 0 steps
+  B; rank 1 then steps B. A request changes group only between calls, so a
+  join, leave, or cancellation cannot move it within an in-flight step.
+- Host payload mode transfers owned host vectors to the worker. Peer mode
+  uses one contiguous source/destination payload region per group. The worker
+  records a completion event after group A's copy on rank 1's stream; rank 0
+  enqueues `cuStreamWaitEvent` on that exact event before B's first launch
+  reuses the payload allocation. Joining the scoped worker drains group B
+  before the next decode, prefill, release, or cancellation.
+- `commit_many` preserves sequential state-restore order but uploads all 16
+  slot positions and synchronizes once per rank. Both serial and pipelined
+  decode delay commits until every group has stepped, so each decode call has
+  one position upload/fence per rank rather than two per request.
+- Rank 1 downloads the compact argmax rows of an executor step in one copy.
+  Thus serial decode has one argmax read per call and pipelined decode has one
+  per group. Single-request non-MTP generation keeps its old last-row-only
+  read; MTP still downloads every row and its multi rows.
+- CUDA graph accounting records replayed and eager steps per batch size;
+  `sm80-serve` logs the counts on engine shutdown. QSA score launches past
+  the top-k budget now use a fixed context-sized grid (extra tiles return
+  from the existing per-row position mask), so their graph keys stop changing
+  every four positions. Attention split factors and their numerics are
+  unchanged. The graph budget rises from 32 to 256 buckets per executor;
+  new shapes still run eagerly at that cap.
+
+The worker is scoped to one decode call, not a persistent cross-call double
+buffer: rank 0 is idle while rank 1 runs group B. The expected rank-work
+bound is three group times instead of four for balanced groups, before host
+savings. Prefill still alternates with decode and always drains the pipeline
+first, so newly admitted requests pay the existing serial-prefill latency;
+there is no prefill/decode overlap in stage 2. Different A/B group sizes can
+also change GEMM numerics relative to the full stage-1 batch.
+
+### CPU evidence
+
+Mock tests compare pipelined and unpipelined per-request ids and committed
+positions for 2 through 6 requests in host and peer modes, with a leave and a
+join mid-stream. Destination-specific mock download fixtures give every row
+a distinct token, proving output routing rather than comparing zeros. Other
+witnesses cover the exact peer copy event/stream/wait order, one argmax copy,
+one position upload per rank, `commit_many` versus sequential positions and
+sync counts, long-context graph replay and counters, and injected host/peer
+failures in both modes leaving every request releasable. Existing scheduler
+cancel and HTTP disconnect tests are unchanged and still pass.
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window and the `$ENGINE` environment above. Build the
+HHH binary, then run both modes against the same prompts and flags. Each
+server must be stopped before the next launch; keep the logs for generated
+ids and graph counters.
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+for mode in off on; do
+  extra=""
+  [ "$mode" = on ] && extra="--pp-pipeline-decode"
+  cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+    --max-batch 8 $extra $ENGINE > "$GEN/hhh-serve-${mode}.log" 2>&1 &
+  server=$!
+  curl -fsS http://127.0.0.1:18431/health || exit
+  (cd .. && python3 tools/bench_suite.py \
+    --base-url http://127.0.0.1:18431/v1 \
+    --label native-hhh-${mode} --cells decode_c1_256,decode_c8 \
+    --sampling greedy-nothink \
+    --output .local/generation/hhh-bench-${mode}.json) || exit
+  kill -TERM "$server"; wait "$server" || true
+done
+```
+
+Required gates:
+
+1. Report `decode_c1_256` and `decode_c8` aggregate tok/s **with and without**
+   `--pp-pipeline-decode`; compare with stage 1's 68.7 and 240.5 tok/s and
+   vLLM's ~445 tok/s c8. Any bench error, failed request, or `/health` 503 is
+   a failure, not a throughput result. Inspect both shutdown logs for
+   per-batch replay/eager counts; steady-state uniform decode shapes must
+   replay after capture, including past 2,048 QSA positions.
+2. Repeat the six-prompt solo/concurrent ids check in both modes against the
+   stage-1 (`50d09a1`) output. **Off must be bit-identical to stage 1**:
+   commit and download changes are scheduling only. **On** must be identical
+   except at a proven `PASS_NEAR_TIE` caused by the per-group M change; an
+   unexplained divergence is a routing/state bug. Repeat the ids check with
+   `--pp-peer off` to cover host staging.
+3. Run the stage-1 reset sequence (hash, concurrent 2,629-token request,
+   concurrent aborted stream, hash again, then eight concurrent hashes) in
+   both modes. Every hash reply and logged id list must match, all slots must
+   be reusable, and health must stay 200. Finally run the default
+   `--max-batch 1` full-MTP smoke/control to confirm it is unchanged.

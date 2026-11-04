@@ -7647,30 +7647,33 @@ fn batched_generator_error_resolves_pending_steps() {
         (false, Operation::CopyDeviceToHost),
         (true, Operation::CopyPeer),
     ] {
-        mock::reset();
-        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
-        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
-        let mut generator = batched_test_generator(&ctx0, &ctx1, peer, false);
-        let a = generator.admit().unwrap();
-        let b = generator.admit().unwrap();
-        for request in [a, b] {
-            for chunk in prompt.chunks(2) {
-                generator.prefill_chunk(request, chunk).unwrap();
+        for pipeline in [false, true] {
+            mock::reset();
+            let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+            let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+            let mut generator = batched_test_generator(&ctx0, &ctx1, peer, false);
+            generator.set_pipeline_decode(pipeline);
+            let a = generator.admit().unwrap();
+            let b = generator.admit().unwrap();
+            for request in [a, b] {
+                for chunk in prompt.chunks(2) {
+                    generator.prefill_chunk(request, chunk).unwrap();
+                }
             }
+            // Fail the first batched decode step after rank 0 has stepped:
+            // the generator must resolve the pending steps so both requests
+            // stay releasable and the generator keeps working.
+            mock::fail_once_with(operation, 700);
+            assert!(
+                generator.decode_step(&[(a, 1), (b, 2)]).is_err(),
+                "peer={peer} pipeline={pipeline}"
+            );
+            generator.release(a).unwrap();
+            generator.release(b).unwrap();
+            let (tokens, positions) = batched_solo_run(&mut generator, &prompt, 2);
+            assert_eq!(tokens.len(), 3, "peer={peer} pipeline={pipeline}");
+            assert_eq!(positions, (5, 5), "peer={peer} pipeline={pipeline}");
         }
-        // Fail the first batched decode step after rank 0 has stepped:
-        // the generator must resolve the pending steps so both requests
-        // stay releasable and the generator keeps working.
-        mock::fail_once_with(operation, 700);
-        assert!(
-            generator.decode_step(&[(a, 1), (b, 2)]).is_err(),
-            "peer={peer}"
-        );
-        generator.release(a).unwrap();
-        generator.release(b).unwrap();
-        let (tokens, positions) = batched_solo_run(&mut generator, &prompt, 2);
-        assert_eq!(tokens.len(), 3, "peer={peer}");
-        assert_eq!(positions, (5, 5), "peer={peer}");
     }
 }
 
@@ -7705,6 +7708,308 @@ fn batched_generator_graph_buckets_split_by_batch_shape() {
     assert!(generator.rank1_executor().graph_bucket_count() > buckets_solo.1);
     generator.release(a).unwrap();
     generator.release(b).unwrap();
+}
+
+fn queue_batched_argmax(
+    generator: &generate::BatchedGenerator<'_, '_>,
+    ids: &[i32],
+    pipeline: bool,
+) {
+    let split = if pipeline && ids.len() > 1 {
+        ids.len().div_ceil(2)
+    } else {
+        ids.len()
+    };
+    for group in [&ids[..split], &ids[split..]]
+        .into_iter()
+        .filter(|group| !group.is_empty())
+    {
+        let bytes = group
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect::<Vec<_>>();
+        mock::queue_download_contents(
+            generator.rank1_executor().scratch.head_argmax.address(),
+            bytes,
+        );
+    }
+}
+
+fn batched_dynamic_run(
+    generator: &mut generate::BatchedGenerator<'_, '_>,
+    requests: usize,
+    pipeline: bool,
+) -> Vec<(generate::BatchedRequest, Vec<i32>, (i64, i64))> {
+    generator.set_pipeline_decode(pipeline);
+    let mut records = Vec::new();
+    let mut active = Vec::new();
+    for index in 0..requests {
+        let request = generator.admit().unwrap();
+        let prompt = [index as i64 + 1, 2, 3];
+        let first = generator.prefill_chunk(request, &prompt).unwrap();
+        records.push((request, vec![first], (-1, -1)));
+        active.push(index);
+    }
+    for round in 0..3 {
+        let ids: Vec<i32> = active
+            .iter()
+            .enumerate()
+            .map(|(index, _)| index as i32 + 1)
+            .collect();
+        queue_batched_argmax(generator, &ids, pipeline);
+        let inputs: Vec<_> = active
+            .iter()
+            .map(|&index| {
+                let (request, tokens, _) = &records[index];
+                (*request, i64::from(*tokens.last().unwrap()))
+            })
+            .collect();
+        let next = generator.decode_step(&inputs).unwrap();
+        for (&index, token) in active.iter().zip(next) {
+            records[index].1.push(token);
+        }
+        if round == 0 {
+            let leaving = active.remove(0);
+            let (request, _, position) = &mut records[leaving];
+            *position = generator.committed_positions(*request).unwrap();
+            generator.release(*request).unwrap();
+        }
+        if round == 1 {
+            let request = generator.admit().unwrap();
+            let index = records.len();
+            let prompt = [index as i64 + 1, 2, 3];
+            mock::queue_download_contents(
+                generator.rank1_executor().scratch.head_argmax.address()
+                    + ((prompt.len() - 1) * std::mem::size_of::<i32>()) as u64,
+                vec![0; std::mem::size_of::<i32>()],
+            );
+            let first = generator.prefill_chunk(request, &prompt).unwrap();
+            records.push((request, vec![first], (-1, -1)));
+            active.push(index);
+        }
+    }
+    for index in active {
+        let (request, _, position) = &mut records[index];
+        *position = generator.committed_positions(*request).unwrap();
+        generator.release(*request).unwrap();
+    }
+    records
+}
+
+#[test]
+fn batched_generator_pipeline_matches_unpipelined_with_joins_and_leaves() {
+    for peer in [false, true] {
+        for requests in 2..=6 {
+            let run = |pipeline| {
+                mock::reset();
+                let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+                let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+                let mut generator = batched_test_generator(&ctx0, &ctx1, peer, false);
+                batched_dynamic_run(&mut generator, requests, pipeline)
+            };
+            let expected = run(false);
+            let actual = run(true);
+            assert_eq!(actual, expected, "peer={peer} requests={requests}");
+        }
+    }
+}
+
+#[test]
+fn batched_generator_downloads_argmax_once_and_uploads_positions_once_per_rank() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator(&ctx0, &ctx1, false, false);
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator.prefill_chunk(request, &[1, 2, 3]).unwrap();
+    }
+    mock::clear_uploads();
+    mock::clear_calls();
+    queue_batched_argmax(&generator, &[41, 42], false);
+    assert_eq!(generator.decode_step(&[(a, 0), (b, 0)]).unwrap(), [41, 42]);
+    assert_eq!(
+        mock::downloads()
+            .iter()
+            .filter(|&&bytes| bytes == 2 * std::mem::size_of::<i32>())
+            .count(),
+        1,
+        "one contiguous two-row argmax download"
+    );
+    assert!(
+        !mock::downloads().contains(&std::mem::size_of::<i32>()),
+        "no per-request argmax downloads"
+    );
+    assert_eq!(
+        mock::uploads()
+            .iter()
+            .filter(|upload| upload.bytes == MAX_REQUESTS * std::mem::size_of::<i64>())
+            .count(),
+        2,
+        "one position upload per rank"
+    );
+    assert_eq!(generator.committed_positions(a).unwrap(), (3, 3));
+    assert_eq!(generator.committed_positions(b).unwrap(), (3, 3));
+    generator.release(a).unwrap();
+    generator.release(b).unwrap();
+}
+
+#[test]
+fn batched_generator_pipelined_peer_payload_reuse_waits_for_first_group_copy() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator(&ctx0, &ctx1, true, false);
+    generator.set_pipeline_decode(true);
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator.prefill_chunk(request, &[1, 2, 3]).unwrap();
+    }
+    queue_batched_argmax(&generator, &[51, 52], true);
+    mock::clear_peer_copies();
+    let stream_start = mock::stream_log().len();
+    assert_eq!(generator.decode_step(&[(a, 0), (b, 0)]).unwrap(), [51, 52]);
+    let copies = mock::peer_copies();
+    assert_eq!(copies.len(), 2, "one contiguous payload copy per group");
+    assert!(copies.iter().all(|copy| copy.bytes == HC_WIDTH * 2));
+    assert_eq!(copies[0].source, copies[1].source);
+    assert_eq!(copies[0].destination, copies[1].destination);
+    let waits = mock::stream_waits();
+    assert_eq!(
+        waits.len(),
+        1,
+        "rank 0 waits before reusing group A's payload"
+    );
+    use mock::StreamOp;
+    let full_log = mock::stream_log();
+    let log = &full_log[stream_start..];
+    let copy_positions: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(index, op)| matches!(op, StreamOp::PeerCopy { .. }).then_some(index))
+        .collect();
+    assert_eq!(copy_positions.len(), 2);
+    let (copy_stream, record_at, event) = log[copy_positions[0]..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, op)| match op {
+            StreamOp::Record { stream, event } => {
+                Some((*stream, copy_positions[0] + offset, *event))
+            }
+            _ => None,
+        })
+        .expect("group A copy has a completion event");
+    let (wait_at, wait_stream) = log[record_at..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, op)| match op {
+            StreamOp::Wait {
+                stream,
+                event: waited,
+            } if *waited == event => Some((record_at + offset, *stream)),
+            _ => None,
+        })
+        .expect("rank 0 waits on group A's completion event");
+    assert_ne!(wait_stream, copy_stream);
+    assert!(copy_positions[0] < record_at && record_at < wait_at);
+    assert!(wait_at < copy_positions[1]);
+    assert!(log[wait_at..copy_positions[1]].iter().any(|op| {
+        *op == StreamOp::Launch {
+            stream: wait_stream,
+        }
+    }));
+    assert_eq!(generator.committed_positions(a).unwrap(), (3, 3));
+    assert_eq!(generator.committed_positions(b).unwrap(), (3, 3));
+    generator.release(a).unwrap();
+    generator.release(b).unwrap();
+}
+
+#[test]
+fn commit_many_matches_sequential_commits() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor.initialize_fresh(request).unwrap();
+    }
+    let (a, b, c, d) = (requests[0], requests[1], requests[2], requests[3]);
+    executor.step(&[decode(a, 1), decode(b, 1)]).unwrap();
+    mock::clear_uploads();
+    mock::clear_calls();
+    executor.commit_many(&[(a, 0), (b, 0)]).unwrap();
+    let batched_syncs = mock::calls()
+        .iter()
+        .filter(|&&call| call == Operation::StreamSynchronize)
+        .count();
+    let batched_uploads = mock::uploads().len();
+    executor.step(&[decode(c, 1), decode(d, 1)]).unwrap();
+    mock::clear_uploads();
+    mock::clear_calls();
+    executor.commit(c, 0).unwrap();
+    executor.commit(d, 0).unwrap();
+    let sequential_syncs = mock::calls()
+        .iter()
+        .filter(|&&call| call == Operation::StreamSynchronize)
+        .count();
+    let sequential_uploads = mock::uploads().len();
+    assert_eq!(executor.committed_position(a).unwrap(), 0);
+    assert_eq!(
+        executor.committed_position(a).unwrap(),
+        executor.committed_position(c).unwrap()
+    );
+    assert_eq!(
+        executor.committed_position(b).unwrap(),
+        executor.committed_position(d).unwrap()
+    );
+    assert_eq!(batched_syncs, 1);
+    assert_eq!(sequential_syncs, 2);
+    assert_eq!(batched_uploads * 2, sequential_uploads);
+    for request in requests {
+        executor.release(request).unwrap();
+    }
+}
+
+#[test]
+fn cuda_graph_long_context_qsa_replays_with_fixed_score_grid() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    executor.slots[request.slot_index()].position = 2_050;
+    let input = decode(request, 1);
+    let (_, first) = executor.step_timed(std::slice::from_ref(&input)).unwrap();
+    assert!(!first.graph.replay);
+    assert!(first.graph.instantiate_seconds.is_some());
+    assert!(
+        mock::captured_launches().iter().any(|launch| {
+            launch.name == "qsa_index_scores_kernel" && launch.grid == [1, 16, 1]
+        })
+    );
+    executor.commit(request, 0).unwrap();
+    mock::clear_graph_launches();
+    let (_, second) = executor.step_timed(std::slice::from_ref(&input)).unwrap();
+    assert!(second.graph.replay);
+    assert_eq!(mock::graph_launch_count(), 1);
+    assert_eq!(executor.graph_bucket_count(), 1);
+    assert_eq!(
+        executor.graph_step_counts().get(&1),
+        Some(&GraphStepCounts {
+            replayed: 1,
+            eager: 1,
+        })
+    );
+    executor.commit(request, 0).unwrap();
+    executor.release(request).unwrap();
 }
 
 #[test]

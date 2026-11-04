@@ -16,7 +16,7 @@ pub mod replay;
 mod tuning;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::os::unix::fs::FileExt;
@@ -108,10 +108,10 @@ const W8A16_GEMV_SILU_VARIANT: &str = "gemv_silu_n32_k128_w4";
 /// K slices of the `splitk*` MoE builds; the FP32 partials scratch is sized for it and
 /// kernel builds are checked against it at load (`MOE_SPLITS` in `KERNEL_CONSTANTS`).
 pub(crate) const MOE_SPLITS: usize = 5;
-/// Captured step buckets kept per executor. Past 2,048 QSA positions the bucket key
-/// changes every few steps, so without a cap a long decode would accumulate graphs
-/// that never replay; at the cap new buckets simply stay eager.
-const MAX_GRAPH_BUCKETS: usize = 32;
+/// Captured step buckets kept per executor. QSA score launches have a fixed
+/// context-sized grid, so long decode only adds buckets when its batch shape
+/// or attention split factor changes. New buckets stay eager at the cap.
+const MAX_GRAPH_BUCKETS: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum GemmBackend {
@@ -1572,6 +1572,12 @@ pub struct GraphStepInfo {
     pub replay: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GraphStepCounts {
+    pub replayed: u64,
+    pub eager: u64,
+}
+
 /// Named parts of `stage_inputs_seconds` beyond the PLE four in
 /// [`PleTiming`]. Collected with host `Instant`s only — never an extra
 /// synchronization — so the fields are valid with or without phase
@@ -1737,6 +1743,7 @@ pub struct Layer0Executor<'ctx> {
     graphs: HashMap<GraphKey, GraphExec<'ctx>>,
     graph_nodes: HashMap<GraphKey, usize>,
     eager_only: HashSet<GraphKey>,
+    graph_steps: BTreeMap<u32, GraphStepCounts>,
     cuda_graph: bool,
     hc_kernels: HcKernels,
     gdn_kernels: GdnKernels,
@@ -2532,6 +2539,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 graphs: HashMap::new(),
                 graph_nodes: HashMap::new(),
                 eager_only: HashSet::new(),
+                graph_steps: BTreeMap::new(),
                 cuda_graph: options.cuda_graph,
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
@@ -3336,6 +3344,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.generation_step.set(false);
         let mut timing = timed?;
         let started = Instant::now();
+        let all_argmax_rows = self.generation_multi.is_some() || batch.len() > 1;
+        let argmax_first = if all_argmax_rows {
+            self.scratch.output_compact[batch[0].request.slot_index()][0]
+        } else {
+            let decode = &batch[0];
+            self.scratch.output_compact[decode.request.slot_index()][decode.token_count() - 1]
+        };
+        let argmax_len = if all_argmax_rows {
+            batch.iter().map(DecodeRequest::token_count).sum::<usize>()
+        } else {
+            1
+        };
+        if let Some(host) = &self.generation_argmax {
+            self.stream.copy_to_host_range_len(
+                &self.scratch.head_argmax,
+                argmax_first,
+                host,
+                argmax_len,
+            )?;
+        }
         let mut requests = Vec::with_capacity(batch.len());
         for decode in batch {
             let slot = decode.request.slot_index();
@@ -3358,13 +3386,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let mut multi_bf16 = Vec::new();
             if let (Some(ids), Some(multi)) = (&self.generation_argmax, &self.generation_multi) {
                 let first = self.scratch.output_compact[slot][0];
-                self.stream.copy_to_host_range_len(
-                    &self.scratch.head_argmax,
-                    first,
-                    ids,
-                    token_count,
-                )?;
-                argmax.extend_from_slice(&ids.as_slice()?[..token_count]);
+                argmax.extend_from_slice(
+                    &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
+                );
                 let len = token_count * HC_WIDTH;
                 self.stream.copy_to_host_range_len(
                     &self.scratch.streams_a,
@@ -3400,16 +3424,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .map(|row| top2_margin(row))
                     .collect();
             }
-            // The per-row argmax download above already holds the last
-            // row's token; only head steps without multi rows need the
-            // extra single-element download (and its stream sync).
             let next_token = if let Some(last) = argmax.last() {
                 Some(*last)
             } else if let Some(host) = &self.generation_argmax {
                 let compact = self.scratch.output_compact[slot][token_count - 1];
-                self.stream
-                    .copy_to_host_range_len(&self.scratch.head_argmax, compact, host, 1)?;
-                Some(host.as_slice()?[0])
+                Some(host.as_slice()?[compact - argmax_first])
             } else {
                 None
             };
@@ -3855,6 +3874,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.graphs.len()
     }
 
+    pub fn graph_step_counts(&self) -> &BTreeMap<u32, GraphStepCounts> {
+        &self.graph_steps
+    }
+
     /// The bucket `batch` launches under, or None when graphs are off or the requests do
     /// not all carry the same token count (those steps stay eager). `stage_inputs` has
     /// already run, so the QSA host scalars match what `launch_step` recomputes.
@@ -3875,7 +3898,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (
                     qsa::default_splits(tokens, qsa.max_position),
                     if max_visible as usize > BLOCK_TOPK {
-                        max_visible
+                        qsa.max_context as u32 / COMPRESS_RATIO as u32
                     } else {
                         0
                     },
@@ -3917,6 +3940,23 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         tokens: u32,
     ) -> Result<(), ExecutorError> {
+        let result = self.launch_step_graphed_inner(batch, tokens);
+        if result.is_ok() {
+            let counts = self.graph_steps.entry(batch.len() as u32).or_default();
+            if self.last_graph.borrow().replay {
+                counts.replayed += 1;
+            } else {
+                counts.eager += 1;
+            }
+        }
+        result
+    }
+
+    fn launch_step_graphed_inner(
+        &mut self,
+        batch: &[DecodeRequest],
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
         *self.last_graph.borrow_mut() = GraphStepInfo::default();
         let Some(key) = self.graph_key(batch, tokens) else {
             return self.launch_step(tokens, batch.len() as u32, false);
@@ -3930,11 +3970,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
             return Ok(());
         }
-        // Past the top-k budget the scores grid changes every 4 positions, so capturing would churn buckets.
-        if key.qsa_scores_tokens != 0
-            || self.graphs.len() >= MAX_GRAPH_BUCKETS
-            || self.eager_only.contains(&key)
-        {
+        if self.graphs.len() >= MAX_GRAPH_BUCKETS || self.eager_only.contains(&key) {
             return self.launch_step(tokens, batch.len() as u32, false);
         }
         self.launch_step(tokens, batch.len() as u32, false)?;
@@ -6591,7 +6627,44 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     pub fn commit(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
+        self.commit_many(&[(request, accepted)])
+    }
+
+    /// Commits independent pending steps with one position upload and one
+    /// stream fence. State restoration and host position updates retain the
+    /// sequential [`Self::commit`] order.
+    pub fn commit_many(&mut self, commits: &[(Request, usize)]) -> Result<(), ExecutorError> {
         self.context.make_current()?;
+        for &(request, accepted) in commits {
+            self.commit_state(request, accepted)?;
+        }
+        if commits.is_empty() {
+            return Ok(());
+        }
+        // One pinned source cannot feed two copies in flight, so upload the
+        // positions once and fan them out device-to-device on the same
+        // stream; the final synchronize below is the only fence (it also
+        // releases the pinned source). This replaces one event sync per
+        // GDN pool (18 per rank) with ordered copies of identical bytes.
+        let mut pools = self.states.iter().filter_map(LayerPools::gdn);
+        if let Some(first) = pools.next() {
+            self.stream
+                .copy_from_host_async(&self.staging.position, &first.position)?;
+            for pool in pools {
+                self.stream.copy_device_range(
+                    &first.position,
+                    0,
+                    &pool.position,
+                    0,
+                    MAX_REQUESTS,
+                )?;
+            }
+        }
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    fn commit_state(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
         let index = self.validate_request(request)?;
         if !self.slots[index].pending_step {
             return Err(ExecutorError::NoStep);
@@ -6645,26 +6718,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             *target = slot.position;
         }
-        // One pinned source cannot feed two copies in flight, so upload the
-        // positions once and fan them out device-to-device on the same
-        // stream; the final synchronize below is the only fence (it also
-        // releases the pinned source). This replaces one event sync per
-        // GDN pool (18 per rank) with ordered copies of identical bytes.
-        let mut pools = self.states.iter().filter_map(LayerPools::gdn);
-        if let Some(first) = pools.next() {
-            self.stream
-                .copy_from_host_async(&self.staging.position, &first.position)?;
-            for pool in pools {
-                self.stream.copy_device_range(
-                    &first.position,
-                    0,
-                    &pool.position,
-                    0,
-                    MAX_REQUESTS,
-                )?;
-            }
-        }
-        self.stream.synchronize()?;
         Ok(())
     }
 }

@@ -78,7 +78,7 @@ fn over_budget_context_scores_every_visible_block() {
         golden(&[
             ("qsa_qk_norm_rope_cache", 1),
             ("qsa_index_prep", 1),
-            ("qsa_index_scores", 750),
+            ("qsa_index_scores", 4096 / COMPRESS_RATIO as u32),
             ("qsa_select", 1),
             ("qsa_attention", 1),
         ])

@@ -347,7 +347,15 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
             Buf(B::Scores),
             scores_stride.clone(),
         ]);
-        launch(&mut ops, "qsa_index_scores", max_visible, args);
+        // Keep the launch shape context-sized so CUDA graphs do not churn
+        // every four positions. The kernel reads each row's position and
+        // returns immediately from tiles beyond its visible range.
+        launch(
+            &mut ops,
+            "qsa_index_scores",
+            step.max_context / COMPRESS_RATIO as u32,
+            args,
+        );
     }
     let args = vec![
         Buf(B::Scores),

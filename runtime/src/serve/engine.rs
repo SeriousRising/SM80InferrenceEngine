@@ -1228,15 +1228,17 @@ pub fn native_batched_engine(
     loaded: LoadedEngine,
     config: &EngineConfig,
     max_batch: usize,
+    pipeline_decode: bool,
     eos_ids: Vec<i64>,
 ) -> Result<NativeBatchedEngine, String> {
     if loaded.drafter.is_some() {
         return Err("batched serving does not run the MTP drafter".to_owned());
     }
-    let generator = loaded
+    let mut generator = loaded
         .generator
         .into_batched()
         .map_err(|error| error.to_string())?;
+    generator.set_pipeline_decode(pipeline_decode);
     Ok(BatchedScheduler::new(
         generator,
         max_batch,
