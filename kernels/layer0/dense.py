@@ -227,6 +227,56 @@ def bf16_gemv_reduce_kernel(
 
 
 @triton.jit
+def bf16_small_gemm_kernel(
+    x_ptr,
+    w_ptr,
+    partial_ptr,
+    M,
+    N,
+    K,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    # Small-M BF16 GEMM (Unit RRR): tensor-core tiles with M padded to
+    # BLOCK_M, K partitioned over SPLIT_K programs, FP32 partials in
+    # [SPLIT_K, M, N] for bf16_gemv_reduce_kernel. The host routes only
+    # M <= BLOCK_M here. The K partition depends only on (K, BLOCK_K,
+    # SPLIT_K) and the reducer sums splits in fixed order, so results
+    # are run-to-run deterministic; splits past the last K tile store
+    # zeros, never unwritten partials.
+    pid_n = tl.program_id(0)
+    split = tl.program_id(1)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    k_tiles = tl.cdiv(K, BLOCK_K)
+    tiles_per_split = tl.cdiv(k_tiles, SPLIT_K)
+    k_start = split * tiles_per_split * BLOCK_K
+    k_end = tl.minimum(k_start + tiles_per_split * BLOCK_K, K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        k_mask = offs_k < K
+        x = tl.load(
+            x_ptr + offs_m[:, None] * K + offs_k[None, :],
+            mask=(offs_m[:, None] < M) & k_mask[None, :],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + offs_n[None, :] * K + offs_k[:, None],
+            mask=(offs_n[None, :] < N) & k_mask[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(x, w, acc=acc)
+    tl.store(
+        partial_ptr + (split * M + offs_m[:, None]) * N + offs_n[None, :],
+        acc,
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )
+
+
+@triton.jit
 def w8a16_gemv_kernel(
     x_ptr,
     w_ptr,

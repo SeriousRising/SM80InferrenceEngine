@@ -37,7 +37,7 @@ use crate::ple::PleHost;
 
 use abi::{
     CHUNK_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES,
-    KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments,
+    KERNEL_NAMES, PLE_KERNEL_NAMES, SMALL_GEMM_KERNEL_NAMES, expected_arguments,
 };
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
@@ -233,6 +233,117 @@ fn gemm_use_triton(
     triton_families: &[GemmFamily],
 ) -> bool {
     !has_blas || family.is_some_and(|family| triton_families.contains(&family))
+}
+
+/// How the small per-layer BF16 GEMMs run at decode sizes (Unit RRR,
+/// `docs/small-gemm.md`). Applies only to GEMMs that would otherwise go
+/// to cuBLASLt (`--gemm cublas` without the family named in
+/// `--gemm-triton-ops`); every other route is unchanged in all modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SmallGemm {
+    /// Today's path: every BF16 GEMM on cuBLASLt, one launch per weight.
+    #[default]
+    Cublas,
+    /// The three MLP-input projections (router, shared gate_up, shared
+    /// gate) run as one cuBLASLt GEMM over load-time-concatenated
+    /// weights, then split into the existing output buffers.
+    Fused,
+    /// Latency-bound shapes at M <= 16 run on the deterministic
+    /// split-K tensor-core `bf16_small_gemm` Triton kernel.
+    Triton,
+}
+
+impl SmallGemm {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "cublas" => Ok(Self::Cublas),
+            "fused" => Ok(Self::Fused),
+            "triton" => Ok(Self::Triton),
+            _ => Err("--small-gemm must be cublas, fused, or triton".to_owned()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cublas => "cublas",
+            Self::Fused => "fused",
+            Self::Triton => "triton",
+        }
+    }
+}
+
+/// Row ceiling of the `bf16_small_gemm` build (`BLOCK_M = 16`).
+const SMALL_GEMM_MAX_M: u32 = 16;
+/// Weight-size ceiling for the Triton small-GEMM route. Every shape the
+/// cuBLASLt tuning table measured as latency-bound (~15-17 us at
+/// 180-610 GB/s) is at most 13.1 MiB (2560x2560); the next shape up,
+/// 2560x6144 at 30 MiB, already reaches 768 GB/s and stays on cuBLASLt.
+const SMALL_GEMM_MAX_WEIGHT_BYTES: u64 = 16 << 20;
+/// Split-K factor of the `bf16_small_gemm` build; the reducer is the
+/// `bf16_gemv_reduce/splitk8` build with the same factor.
+const SMALL_GEMM_SPLIT_K: u32 = 8;
+
+/// Whether [`SmallGemm::Triton`] takes this GEMM: decode-sized M and a
+/// weight in the latency-bound band (see `docs/small-gemm.md`).
+fn small_gemm_triton_eligible(m: u32, n: u32, k: u32) -> bool {
+    (1..=SMALL_GEMM_MAX_M).contains(&m)
+        && u64::from(n) * u64::from(k) * 2 <= SMALL_GEMM_MAX_WEIGHT_BYTES
+}
+
+/// Whether the FP32 split-K partials (`SMALL_GEMM_SPLIT_K * M * N`) fit
+/// the shared `moe_splitk_partials` allocation the kernel borrows.
+fn small_gemm_partials_fit(m: u32, n: u32) -> bool {
+    (SMALL_GEMM_SPLIT_K as usize) * (m as usize) * (n as usize)
+        <= MOE_SPLITS * MAX_FLAT_ROWS * 10 * HIDDEN_SIZE
+}
+
+/// Output rows of the fused MLP-input GEMM: router (512) || shared
+/// gate_up (1280) || shared gate (1), all K = 2560 over `mlp_input`.
+const FUSED_MLP_N: usize = 512 + SHARED_GATE_UP_N + 1;
+
+/// One output slice of the fused MLP-input GEMM, in weight-row order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FusedMlpSlice {
+    offset: usize,
+    rows: usize,
+}
+
+/// The fused output slices: router, shared gate_up, shared gate. The
+/// load-time weight concatenation and the per-step split copies both
+/// follow this single table.
+fn fused_mlp_slices() -> [FusedMlpSlice; 3] {
+    [
+        FusedMlpSlice {
+            offset: 0,
+            rows: 512,
+        },
+        FusedMlpSlice {
+            offset: 512,
+            rows: SHARED_GATE_UP_N,
+        },
+        FusedMlpSlice {
+            offset: 512 + SHARED_GATE_UP_N,
+            rows: 1,
+        },
+    ]
+}
+
+/// Device bytes of one layer's concatenated fused MLP weight.
+const FUSED_MLP_LAYER_BYTES: usize = FUSED_MLP_N * HIDDEN_SIZE * 2;
+
+fn fused_mlp_weight_name(layer: u32) -> String {
+    format!("layers.{layer}.mlp.small_gemm_fused.weight")
+}
+
+/// Concatenates the router, shared gate_up and shared gate BF16 weight
+/// rows (each `[rows, HIDDEN_SIZE]` bits) into the fused weight rows in
+/// [`fused_mlp_slices`] order.
+fn concat_fused_mlp_bits(router: &[u16], gate_up: &[u16], gate: &[u16]) -> Vec<u16> {
+    let mut fused = Vec::with_capacity(FUSED_MLP_N * HIDDEN_SIZE);
+    fused.extend_from_slice(router);
+    fused.extend_from_slice(gate_up);
+    fused.extend_from_slice(gate);
+    fused
 }
 
 const HC_RMS_SPLITS: usize = 16;
@@ -442,6 +553,12 @@ pub struct ExecutorOptions {
     /// the global backend choice is unchanged until a GPU A/B says a
     /// family is faster on Triton at decode shapes (docs/perf-step.md).
     pub gemm_triton_families: Vec<GemmFamily>,
+    /// Small decode-size BF16 GEMM routing (Unit RRR, `--small-gemm`);
+    /// the default keeps every GEMM on its current backend. `Fused`
+    /// builds one concatenated MLP-input weight per executed layer at
+    /// load ([`FUSED_MLP_LAYER_BYTES`] each, originals stay resident);
+    /// `Triton` needs the `bf16_small_gemm` kernel build.
+    pub small_gemm: SmallGemm,
     /// Elementwise-only HC fusion. `FusedElementwise` applies up to
     /// [`MAX_TOKENS`] flattened rows; the bit-exact `FusedExact` subset
     /// applies at every step shape including 80-row prefill chunks.
@@ -1647,6 +1764,9 @@ pub struct StepTiming {
 struct GraphKey {
     batch: u32,
     tokens_per_request: u32,
+    /// Small-GEMM routing is fixed per executor, but the launch list it
+    /// produces differs per mode, so it is part of the bucket identity.
+    small_gemm: SmallGemm,
     first_layer: u32,
     last_layer: u32,
     layer_inputs_used: bool,
@@ -1758,6 +1878,7 @@ pub struct Layer0Executor<'ctx> {
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
     gemm_triton_families: Vec<GemmFamily>,
+    small_gemm: SmallGemm,
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
@@ -2137,6 +2258,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     0
                 }
+                + if options.small_gemm == SmallGemm::Fused
+                    && !matches!(options.gemm, GemmBackend::Triton)
+                {
+                    layers.len() * FUSED_MLP_LAYER_BYTES
+                } else {
+                    0
+                }
                 + if options.mtp_head && options.draft_head == DraftHead::W8a16 {
                     match &options.draft_vocab {
                         Some(vocab) => vocab.device_bytes(),
@@ -2162,6 +2290,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 head,
                 options.dump_worst.is_some(),
                 options.gdn_kernels == GdnKernels::FusedExact,
+                options.small_gemm == SmallGemm::Fused,
             ) + marlin_scratch
                 + marlin_dense_scratch,
             layer_inputs: if options.layer_inputs {
@@ -2415,12 +2544,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
+        let small_gemm_kernels: &[&str] = if options.small_gemm == SmallGemm::Triton {
+            &SMALL_GEMM_KERNEL_NAMES
+        } else {
+            &[]
+        };
         if KERNEL_NAMES
             .iter()
             .chain(ple_kernels)
             .chain(head_kernels)
             .chain(fused_hc_kernels)
             .chain(fused_gdn_kernels)
+            .chain(small_gemm_kernels)
             .any(|name| !kernels.contains_key(*name))
         {
             return Err(ExecutorError::Manifest(
@@ -2538,6 +2673,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                 quantize_shared_expert(ctx, &stream, &mut tensors, layer)?;
             }
         }
+        if options.small_gemm == SmallGemm::Triton
+            && !kernels["bf16_gemv_reduce"]
+                .variants
+                .iter()
+                .any(|build| build.name == "splitk8")
+        {
+            return Err(ExecutorError::Manifest(
+                "--small-gemm triton needs the bf16_gemv_reduce/splitk8 build".to_owned(),
+            ));
+        }
+        // The fused GEMM runs on cuBLASLt, so under `--gemm triton`
+        // there is nothing to build (steps keep the three Triton GEMMs).
+        if options.small_gemm == SmallGemm::Fused && !matches!(options.gemm, GemmBackend::Triton) {
+            for &layer in &layers {
+                concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer)?;
+            }
+        }
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
         let layers_len = layers.len();
@@ -2558,6 +2710,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
                 gemm_triton_families: options.gemm_triton_families.clone(),
+                small_gemm: options.small_gemm,
                 w8a16_tuning,
                 moe_tuning,
                 shared_int8: options.shared_int8,
@@ -2574,6 +2727,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     head,
                     options.dump_worst.is_some(),
                     options.gdn_kernels == GdnKernels::FusedExact,
+                    options.small_gemm == SmallGemm::Fused,
                 )?,
                 layers,
                 states,
@@ -4011,6 +4165,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         Some(GraphKey {
             batch: batch.len() as u32,
             tokens_per_request: tokens_per_request as u32,
+            small_gemm: self.small_gemm,
             first_layer: self.layers[0],
             last_layer: *self.layers.last().expect("a nonempty range"),
             layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
@@ -5518,7 +5673,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.set_timing_section(perf::TimingSection::Router);
         let router_logits = &self.scratch.router_logits[position];
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
-        self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
+        // Unit RRR: one fused GEMM computes the router, shared gate_up
+        // and shared gate rows together (all read `input`); the split
+        // copies land in the same buffers the three GEMMs wrote.
+        let fused_mlp = self.fused_mlp_active(batch);
+        if fused_mlp {
+            self.launch_fused_mlp(position, layer, batch, input)?;
+        } else {
+            self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
+        }
         self.launch(
             "router_top10",
             batch,
@@ -5606,15 +5769,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         }
-        self.launch_shared_expert(layer, batch, input)?;
-        self.gemm(
-            input,
-            &name("shared_expert_gate.weight"),
-            &self.scratch.shared_gate,
-            batch,
-            1,
-            2560,
-        )?;
+        self.launch_shared_expert(layer, batch, input, fused_mlp)?;
+        if !fused_mlp {
+            self.gemm(
+                input,
+                &name("shared_expert_gate.weight"),
+                &self.scratch.shared_gate,
+                batch,
+                1,
+                2560,
+            )?;
+        }
         self.launch(
             "moe_reduce_shared_gate",
             batch,
@@ -5638,22 +5803,81 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Everything else keeps the BF16 GEMM path. The N=1 shared-gate
     /// projection stays on `gemm` in the caller: a GEMV tile would
     /// serialize its K=2560 dot into one program.
+    /// Whether the fused MLP-input GEMM takes this step: fused mode
+    /// with cuBLASLt loaded, the BF16 gate_up path (not the int8 GEMV),
+    /// and neither fused family routed to Triton per-op. Static per
+    /// (executor, M), and M is fixed per graph bucket.
+    fn fused_mlp_active(&self, batch: u32) -> bool {
+        self.small_gemm == SmallGemm::Fused
+            && self.blas.is_some()
+            && !(self.shared_int8 && batch <= GEMV_MAX_M)
+            && !self.gemm_triton_families.contains(&GemmFamily::Router)
+            && !self
+                .gemm_triton_families
+                .contains(&GemmFamily::SharedExpert)
+    }
+
+    /// One GEMM over the concatenated router||gate_up||gate weight,
+    /// then one strided copy per output slice into the buffers the
+    /// unfused GEMMs wrote (`fused_mlp_slices` order for both).
+    fn launch_fused_mlp(
+        &self,
+        position: usize,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        self.gemm(
+            input,
+            &fused_mlp_weight_name(layer),
+            &self.scratch.small_gemm_fused,
+            batch,
+            FUSED_MLP_N as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+        let slices = fused_mlp_slices();
+        let destinations: [&DeviceBuffer<'ctx, u16>; 3] = [
+            &self.scratch.router_logits[position],
+            &self.scratch.shared_gate_up,
+            &self.scratch.shared_gate,
+        ];
+        for (slice, destination) in slices.iter().zip(destinations) {
+            self.stream.copy_device_strided(
+                &self.scratch.small_gemm_fused,
+                slice.offset,
+                FUSED_MLP_N,
+                destination,
+                0,
+                slice.rows,
+                slice.rows,
+                batch as usize,
+            )?;
+        }
+        Ok(())
+    }
+
     fn launch_shared_expert(
         &self,
         layer: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
+        gate_up_done: bool,
     ) -> Result<(), ExecutorError> {
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         if !self.shared_int8 || batch > GEMV_MAX_M {
-            self.gemm(
-                input,
-                &name("shared_expert.gate_up_proj.weight"),
-                &self.scratch.shared_gate_up,
-                batch,
-                SHARED_GATE_UP_N as u32,
-                HIDDEN_SIZE as u32,
-            )?;
+            // `gate_up_done` (the fused MLP GEMM already filled
+            // `shared_gate_up`) only occurs on this BF16 branch;
+            // `fused_mlp_active` excludes the int8 GEMV shapes.
+            if !gate_up_done {
+                self.gemm(
+                    input,
+                    &name("shared_expert.gate_up_proj.weight"),
+                    &self.scratch.shared_gate_up,
+                    batch,
+                    SHARED_GATE_UP_N as u32,
+                    HIDDEN_SIZE as u32,
+                )?;
+            }
             self.launch(
                 "silu_and_mul",
                 batch,
@@ -5976,6 +6200,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             );
         }
+        // Unit RRR Triton route: only GEMMs bound for cuBLASLt, only
+        // the latency-bound shapes at decode M (docs/small-gemm.md).
+        // Static per (executor, shape), and M is fixed per graph
+        // bucket, so captured graphs freeze the same choice.
+        if self.small_gemm == SmallGemm::Triton
+            && small_gemm_triton_eligible(m, n, k)
+            && small_gemm_partials_fit(m, n)
+        {
+            return self.launch_small_gemm_splitk(input, weight, output, m, n, k);
+        }
         let (blas, workspace) = self.blas.as_ref().expect("cuBLAS loaded");
         let TensorBuffer::Bf16(weight) = self.tensor(weight)? else {
             return Err(ExecutorError::InvalidPackage(format!(
@@ -6020,6 +6254,50 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.launch_spec(
             "bf16_gemv_splitk",
             partial,
+            m,
+            1,
+            n,
+            &[
+                input.as_arg(),
+                self.tensor(weight)?.as_arg(),
+                self.scratch.moe_splitk_partials.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+            ],
+        )?;
+        self.launch_spec(
+            "bf16_gemv_reduce",
+            reduce,
+            m,
+            1,
+            n,
+            &[
+                self.scratch.moe_splitk_partials.as_arg(),
+                output.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+            ],
+        )
+    }
+
+    /// The Unit RRR small-M route: `bf16_small_gemm` writes FP32
+    /// split-K partials (borrowing the MoE partials allocation, sized
+    /// by [`small_gemm_partials_fit`]), then the `splitk8` reducer sums
+    /// them in fixed split order, so the result is deterministic.
+    fn launch_small_gemm_splitk(
+        &self,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &str,
+        output: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), ExecutorError> {
+        let reduce = self.kernel_variant("bf16_gemv_reduce", "splitk8")?;
+        self.launch_spec(
+            "bf16_small_gemm",
+            &self.kernels["bf16_small_gemm"],
             m,
             1,
             n,
@@ -7175,6 +7453,58 @@ fn quantize_shared_expert<'ctx>(
     Ok(())
 }
 
+/// Builds one layer's concatenated MLP-input weight for
+/// [`SmallGemm::Fused`] from its uploaded BF16 router, shared gate_up
+/// and shared gate weights (Unit RRR). The originals stay resident:
+/// steps the fusion does not take keep using them.
+fn concat_fused_mlp_weight<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+    layer: u32,
+) -> Result<(), ExecutorError> {
+    let slices = fused_mlp_slices();
+    let mut parts: Vec<Vec<u16>> = Vec::with_capacity(slices.len());
+    for (weight, slice) in [
+        "gate.weight",
+        "shared_expert.gate_up_proj.weight",
+        "shared_expert_gate.weight",
+    ]
+    .iter()
+    .zip(&slices)
+    {
+        let name = format!("layers.{layer}.mlp.{weight}");
+        let Some(TensorBuffer::Bf16(buffer)) = tensors.get(&name) else {
+            return Err(ExecutorError::MissingTensor(name));
+        };
+        // As in `quantize_shared_expert`: shorter tensors are
+        // zero-padded so the mock's 1-element placeholders load; real
+        // packages are hash-checked against their manifest shapes.
+        if buffer.len() > slice.rows * HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "{name} has {} elements, expected {}",
+                buffer.len(),
+                slice.rows * HIDDEN_SIZE
+            )));
+        }
+        let mut bits = read_range(stream, buffer, 0, buffer.len())?;
+        bits.resize(slice.rows * HIDDEN_SIZE, 0);
+        parts.push(bits);
+    }
+    let fused = concat_fused_mlp_bits(&parts[0], &parts[1], &parts[2]);
+    let bytes: Vec<u8> = fused.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+    upload_tensor(
+        ctx,
+        stream,
+        &fused_mlp_weight_name(layer),
+        DType::Bf16,
+        &bytes,
+        tensors,
+    )?;
+    stream.record_event()?.synchronize()?;
+    Ok(())
+}
+
 enum TensorBuffer<'ctx> {
     U8(DeviceBuffer<'ctx, u8>),
     I8(DeviceBuffer<'ctx, i8>),
@@ -7494,6 +7824,9 @@ struct Scratch<'ctx> {
     expert_block_count: DeviceBuffer<'ctx, i32>,
     expert_act: DeviceBuffer<'ctx, u16>,
     expert_partial: DeviceBuffer<'ctx, u16>,
+    /// Fused MLP-input GEMM output `[flat, FUSED_MLP_N]` for
+    /// [`SmallGemm::Fused`]; split into the router/shared buffers below.
+    small_gemm_fused: DeviceBuffer<'ctx, u16>,
     shared_gate_up: DeviceBuffer<'ctx, u16>,
     shared_hidden: DeviceBuffer<'ctx, u16>,
     shared_output: DeviceBuffer<'ctx, u16>,
@@ -7528,7 +7861,13 @@ struct Scratch<'ctx> {
 }
 
 impl<'ctx> Scratch<'ctx> {
-    fn device_bytes(layers: usize, final_head: bool, diagnostics: bool, fused_gdn: bool) -> usize {
+    fn device_bytes(
+        layers: usize,
+        final_head: bool,
+        diagnostics: bool,
+        fused_gdn: bool,
+        small_gemm_fused: bool,
+    ) -> usize {
         let flat = MAX_FLAT_ROWS;
         let outputs = flat * layers;
         // Head scratch exists only with --final-head (rank 0 never allocates the logits row).
@@ -7543,6 +7882,7 @@ impl<'ctx> Scratch<'ctx> {
             0
         };
         let head_i32 = usize::from(final_head);
+        let fused_bf16 = if small_gemm_fused { FUSED_MLP_N } else { 0 };
         let bf16 = flat
             * (5 * HC_WIDTH
                 + 336
@@ -7557,6 +7897,7 @@ impl<'ctx> Scratch<'ctx> {
                 + 3 * 6144
                 + 10 * 640
                 + 10 * HIDDEN_SIZE
+                + fused_bf16
                 + 1280
                 + 640
                 + 1
@@ -7587,6 +7928,7 @@ impl<'ctx> Scratch<'ctx> {
             + if final_head { 0 } else { 8 }
             + if diagnostics { 0 } else { 2 }
             + if fused_gdn { 0 } else { 16 }
+            + if small_gemm_fused { 0 } else { 2 }
     }
 
     /// Step-output snapshots are kept for every executed layer.
@@ -7596,6 +7938,7 @@ impl<'ctx> Scratch<'ctx> {
         final_head: bool,
         diagnostics: bool,
         fused_gdn: bool,
+        small_gemm_fused: bool,
     ) -> Result<Self, ExecutorError> {
         let flat = MAX_FLAT_ROWS;
         let outputs = flat * layers;
@@ -7640,6 +7983,11 @@ impl<'ctx> Scratch<'ctx> {
             expert_block_count: ctx.allocate(1)?,
             expert_act: ctx.allocate(flat * 10 * 640)?,
             expert_partial: ctx.allocate(flat * 10 * HIDDEN_SIZE)?,
+            small_gemm_fused: ctx.allocate(if small_gemm_fused {
+                flat * FUSED_MLP_N
+            } else {
+                1
+            })?,
             shared_gate_up: ctx.allocate(flat * 1280)?,
             shared_hidden: ctx.allocate(flat * 640)?,
             shared_output: ctx.allocate(flat * HIDDEN_SIZE)?,

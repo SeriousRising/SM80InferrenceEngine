@@ -23,7 +23,7 @@ use crate::executor::mtp::{
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
     GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS, MoeBackend, Request,
-    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
+    SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
 };
 
 use super::openai::ApiError;
@@ -93,6 +93,7 @@ pub const ENGINE_USAGE: &str = "\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
  --gdn-kernels legacy|fused-exact|chunk-prefill  GDN kernels: exact fusion at M<=5, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
+ --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
@@ -143,6 +144,7 @@ impl EngineConfig {
             | "--hc-kernels"
             | "--gdn-kernels"
             | "--gemm-triton-ops"
+            | "--small-gemm"
             | "--cublaslt"
             | "--w8a16-tuning"
             | "--moe-tuning"
@@ -248,6 +250,7 @@ impl EngineConfig {
             "--gemm-triton-ops" => {
                 self.options.gemm_triton_families = GemmFamily::parse_list(&value)?
             }
+            "--small-gemm" => self.options.small_gemm = SmallGemm::parse(&value)?,
             "--cublaslt" => self.cublaslt = Some(PathBuf::from(value)),
             "--w8a16-tuning" => self.options.w8a16_tuning = Some(PathBuf::from(value)),
             "--moe-tuning" => self.options.moe_tuning = Some(PathBuf::from(value)),
@@ -3178,6 +3181,8 @@ mod tests {
             "--pp-overlap-prefill",
             "--mtp",
             "4",
+            "--small-gemm",
+            "fused",
         ]
         .into_iter()
         .map(str::to_owned);
@@ -3196,6 +3201,16 @@ mod tests {
         assert_eq!(config.mtp, 4);
         assert_eq!(config.prefill_chunk, 80);
         assert!(config.pp_overlap_prefill);
+        assert_eq!(config.options.small_gemm, SmallGemm::Fused);
+        assert_eq!(
+            EngineConfig::default().options.small_gemm,
+            SmallGemm::Cublas
+        );
+        for invalid in ["gemv", ""] {
+            let mut args = ["--small-gemm", invalid].into_iter().map(str::to_owned);
+            let flag = args.next().unwrap();
+            assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
+        }
         assert!(!EngineConfig::default().pp_overlap_prefill);
         for invalid in ["0", "81", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
