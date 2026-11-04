@@ -39,7 +39,9 @@ their old validation rules.
   M=80; Triton MoE and GEMM grids use the same 80-row scratch. Position and
   `max_context` validation includes the whole chunk. (Unit EEE supersedes the
   last two fallbacks and adds a chunked GDN prefill behind
-  `--gdn-kernels chunk-prefill`: `docs/prefill-throughput.md`.)
+  `--gdn-kernels chunk-prefill`: `docs/prefill-throughput.md`. Unit KKK
+  extends fused-exact GDN and the Marlin split to every batched decode
+  step: `docs/batched-serving.md`.)
 
 The prefill variants are compiled by `tools/build_kernels.py` as the `prefill`
 variant of `causal_conv1d_update`, `fused_sigmoid_gating_delta_rule_update` and

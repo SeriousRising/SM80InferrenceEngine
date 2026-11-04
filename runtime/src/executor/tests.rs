@@ -733,14 +733,16 @@ fn fused_gdn_removes_two_launches_and_preserves_prepared_buffer_flow() {
     }
 }
 
+/// Every decode request carries <= 5 rows, so a 4 x 5 = 20-row batched
+/// decode step still takes the fused per-sequence kernels.
 #[test]
-fn fused_gdn_falls_back_to_legacy_above_five_flattened_tokens() {
+fn fused_gdn_covers_batched_decode_above_five_flattened_tokens() {
     let launches = step_launches_gdn(4, 5, GdnKernels::FusedExact);
     let actual: Vec<_> = launches
         .iter()
         .map(|launch| (launch.name.clone(), launch.grid))
         .collect();
-    assert_eq!(actual, golden(20, 4));
+    assert_eq!(actual, golden_fused_gdn(20, 4));
 }
 
 #[test]
@@ -10364,7 +10366,7 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
         assert_eq!(&gemm.arguments[14..], &[0, 0, 1, 163_900]);
     }
 
-    // A multi-request decode step above 16 rows keeps the Triton W8A16 kernel.
+    // A multi-request decode step above 16 rows splits on Marlin too (16 + 4).
     let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
     let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 5)).collect();
     mock::clear_launches();
@@ -10375,13 +10377,18 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
     }
     let launches = mock::launches();
     assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name.starts_with("w8a16_gem")),
+        "decode at M=20 must not fall back to the Triton W8A16 kernel"
+    );
+    assert_eq!(
         launches
             .iter()
-            .any(|launch| launch.name.starts_with("w8a16_gem"))
-            && !launches
-                .iter()
-                .any(|launch| launch.name.starts_with("marlin_dense_u8_")),
-        "decode at M=20 stays on the Triton W8A16 kernel"
+            .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+            .count(),
+        2,
+        "decode at M=20 splits into 16 + 4 Marlin calls"
     );
 
     // A prefill step beyond M=16 splits into <=16-row Marlin calls (Unit EEE);
@@ -10425,14 +10432,13 @@ fn w8a16_backend_parse_and_m_gate() {
     assert_eq!(W8a16Backend::parse("triton"), Ok(W8a16Backend::Triton));
     assert_eq!(W8a16Backend::parse("marlin"), Ok(W8a16Backend::Marlin));
     assert!(W8a16Backend::parse("cublas").is_err());
-    assert!(!W8a16Backend::Triton.use_marlin_for(5, false));
-    assert!(W8a16Backend::Marlin.use_marlin_for(1, false));
-    assert!(W8a16Backend::Marlin.use_marlin_for(16, false));
-    // Above the 16-row tile only prefill splits; multi-request decode keeps Triton.
-    assert!(!W8a16Backend::Marlin.use_marlin_for(17, false));
-    assert!(W8a16Backend::Marlin.use_marlin_for(17, true));
-    assert!(W8a16Backend::Marlin.use_marlin_for(80, true));
-    assert!(!W8a16Backend::Marlin.use_marlin_for(0, true));
+    assert!(!W8a16Backend::Triton.use_marlin_for(5));
+    assert!(W8a16Backend::Marlin.use_marlin_for(1));
+    assert!(W8a16Backend::Marlin.use_marlin_for(16));
+    // Above the 16-row tile the GEMM splits, for prefill and batched decode alike.
+    assert!(W8a16Backend::Marlin.use_marlin_for(17));
+    assert!(W8a16Backend::Marlin.use_marlin_for(80));
+    assert!(!W8a16Backend::Marlin.use_marlin_for(0));
 }
 
 #[test]

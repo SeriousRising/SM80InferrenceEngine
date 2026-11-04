@@ -304,10 +304,10 @@ impl W8a16Backend {
     }
 
     /// Above the 16-row tile (marlin_dense::MAX_M) launch_marlin_dense_gemm splits into
-    /// <=16-row calls; only prefill steps do that, so multi-request decode keeps Triton.
-    // shortcut: split prefill re-reads the weight per 16 rows; build the m64 tile if it loses.
-    fn use_marlin_for(self, tokens: u32, prefill: bool) -> bool {
-        matches!(self, Self::Marlin) && tokens > 0 && (tokens <= marlin_dense::MAX_M || prefill)
+    /// <=16-row calls, for prefill chunks and batched decode alike.
+    // shortcut: the split re-reads the weight per 16 rows; build the m64 tile if it loses.
+    fn use_marlin_for(self, tokens: u32) -> bool {
+        matches!(self, Self::Marlin) && tokens > 0
     }
 }
 
@@ -447,8 +447,8 @@ pub struct ExecutorOptions {
     /// applies at every step shape including 80-row prefill chunks.
     /// The default preserves the legacy sequence and both projection backends.
     pub hc_kernels: HcKernels,
-    /// GDN conv/recurrent kernel selection: exact fusion at flattened
-    /// token counts up to [`MAX_TOKENS`] (`FusedExact`), or the chunked
+    /// GDN conv/recurrent kernel selection: exact fusion for every decode
+    /// step, <= [`MAX_TOKENS`] rows per request (`FusedExact`), or the chunked
     /// WY recurrence for long prefill chunks (`ChunkPrefill`, decode
     /// unchanged). The default preserves all five legacy launches.
     pub gdn_kernels: GdnKernels,
@@ -4664,9 +4664,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let head_rows = self.head_vocab_rows();
         if self.mtp_head
             && self.draft_head == DraftHead::W8a16
-            && self
-                .w8a16_backend
-                .use_marlin_for(tokens, self.prefill_step.get())
+            && self.w8a16_backend.use_marlin_for(tokens)
             && self.tensors.contains_key("lm_head.sm80_w8a16_q.marlin")
         {
             // Present only when the head rows needed no Marlin padding
@@ -5065,10 +5063,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 QKVZ_WIDTH as u32,
                 2560,
             )?;
-        } else if self
-            .w8a16_backend
-            .use_marlin_for(tokens, self.prefill_step.get())
-        {
+        } else if self.w8a16_backend.use_marlin_for(tokens) {
             let dense = self
                 .marlin_dense
                 .as_ref()
@@ -5123,11 +5118,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
-        // Prefill steps (any size since batched prefill) need the final-state-only builds.
-        if self.gdn_kernels == GdnKernels::FusedExact
-            && tokens as usize <= MAX_TOKENS
-            && !self.prefill_step.get()
-        {
+        // Decode requests carry <= MAX_TOKENS rows each and the fused kernels
+        // index every sequence by query_starts, so any decode batch qualifies;
+        // prefill steps (any size since batched prefill) need the final-state-only builds.
+        if self.gdn_kernels == GdnKernels::FusedExact && !self.prefill_step.get() {
             self.launch(
                 "gdn_conv_prepare",
                 tokens,

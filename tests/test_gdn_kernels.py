@@ -560,6 +560,7 @@ def run_checks(gpu=False):
     for m in range(1, 6):
         check_case([m], 20261103 + m)
     check_case([2, 3], 20261113)
+    check_case([5, 5, 5, 5, 3, 1, 4, 2], 20261114)  # batched MTP verify shapes
     for m in (6, 64, 80):
         check_long_prefill(m, 20261130 + m)
         check_chunk_recurrent(m, 20261200 + m)
