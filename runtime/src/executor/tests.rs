@@ -12623,6 +12623,12 @@ fn final_gdn_mixed_commit_replays_once_per_layer_and_preserves_staged_group() {
         assert_eq!(conv.len(), 3);
         let build = &executor.kernels["gdn_recurrent_final"];
         let final_function = executor.functions[&build.cubin].test_handle();
+        let conv_final = executor.kernels["gdn_conv_prepare"]
+            .variants
+            .iter()
+            .find(|build| build.name == "final")
+            .unwrap();
+        let conv_function = executor.functions[&conv_final.cubin].test_handle();
         for (position, (recurrent, conv)) in recurrent.iter().zip(conv).enumerate() {
             let inputs = executor.states[position]
                 .gdn()
@@ -12645,6 +12651,10 @@ fn final_gdn_mixed_commit_replays_once_per_layer_and_preserves_staged_group() {
                 recurrent.arguments[..5],
                 expected,
                 "verify must read this pool's inputs"
+            );
+            assert_eq!(
+                conv.function, conv_function,
+                "verify conv must resolve the slot-input final build"
             );
             assert_eq!(
                 conv.arguments[8..11],
