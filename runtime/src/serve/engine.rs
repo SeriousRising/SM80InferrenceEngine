@@ -1249,6 +1249,9 @@ pub fn native_batched_engine(
 pub struct FakeSlot {
     pub prompt: Vec<i64>,
     pub decode_count: usize,
+    /// The token this slot last produced; its next decode input must equal
+    /// it, so a scheduler that feeds one request's token to another fails.
+    pub last_output: Option<i32>,
 }
 
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
@@ -1325,6 +1328,7 @@ impl BatchBackend for FakeBatchBackend {
             FakeSlot {
                 prompt: Vec::new(),
                 decode_count: 0,
+                last_output: None,
             },
         );
         Ok(slot)
@@ -1340,7 +1344,9 @@ impl BatchBackend for FakeBatchBackend {
             .get_mut(&slot)
             .ok_or_else(|| ApiError::internal("fake backend prefill on a released slot"))?;
         fake.prompt.extend_from_slice(token_ids);
-        Ok(Self::token(self.eos_token, &fake.prompt, 0))
+        let token = Self::token(self.eos_token, &fake.prompt, 0);
+        fake.last_output = Some(token);
+        Ok(token)
     }
 
     fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
@@ -1353,13 +1359,20 @@ impl BatchBackend for FakeBatchBackend {
             std::thread::sleep(self.decode_delay);
         }
         let mut next = Vec::with_capacity(inputs.len());
-        for (slot, _) in inputs {
+        for (slot, input) in inputs {
             let fake = self
                 .slots
                 .get_mut(slot)
                 .ok_or_else(|| ApiError::internal("fake backend decode on a released slot"))?;
+            if fake.last_output.map(i64::from) != Some(*input) {
+                return Err(ApiError::internal(
+                    "fake backend decode input is not this slot's last output",
+                ));
+            }
             fake.decode_count += 1;
-            next.push(Self::token(self.eos_token, &fake.prompt, fake.decode_count));
+            let token = Self::token(self.eos_token, &fake.prompt, fake.decode_count);
+            fake.last_output = Some(token);
+            next.push(token);
         }
         Ok(next)
     }
