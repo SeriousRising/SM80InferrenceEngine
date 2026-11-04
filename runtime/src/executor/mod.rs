@@ -1628,7 +1628,12 @@ pub struct StepTiming {
     /// GPU time between the step's start and end events. The start event is recorded
     /// after input staging, so this is launch work only.
     pub gpu_seconds: f64,
+    /// Host wall time waiting for the step's end event.
+    pub wait_seconds: f64,
     pub output_download_seconds: f64,
+    pub argmax_download_seconds: f64,
+    pub payload_download_seconds: f64,
+    pub multi_download_seconds: f64,
     pub kernels: Vec<KernelTiming>,
     pub graph: GraphStepInfo,
 }
@@ -1782,6 +1787,8 @@ pub struct Layer0Executor<'ctx> {
     generation_multi: Option<PinnedBuffer<'ctx, u16>>,
     generation_logits: Option<PinnedBuffer<'ctx, u16>>,
     slots: [Slot; MAX_REQUESTS],
+    #[cfg(test)]
+    prefetch_calls: RefCell<Vec<(Request, Vec<i64>)>>,
     generations: [u64; MAX_REQUESTS],
     tolerances: HashMap<String, Tolerance>,
     initialize_states: bool,
@@ -2601,6 +2608,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     None
                 },
                 slots: [Slot::FREE; MAX_REQUESTS],
+                #[cfg(test)]
+                prefetch_calls: RefCell::new(Vec::new()),
                 generations: [1; MAX_REQUESTS],
                 tolerances,
                 initialize_states: strict_shapes,
@@ -2858,6 +2867,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "prefetch takes 1..={MAX_STEP_TOKENS} token ids"
             )));
         }
+        #[cfg(test)]
+        self.prefetch_calls
+            .borrow_mut()
+            .push((request, token_ids.to_vec()));
         if let Some(ple) = &self.ple {
             let ids = ple
                 .host
@@ -3364,25 +3377,63 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.generation_step.set(false);
         let mut timing = timed?;
         let started = Instant::now();
-        let all_argmax_rows = self.generation_multi.is_some() || batch.len() > 1;
+        let batched = batch.len() > 1;
+        let all_argmax_rows = self.generation_multi.is_some() || batched;
         let argmax_first = if all_argmax_rows {
             self.scratch.output_compact[batch[0].request.slot_index()][0]
         } else {
             let decode = &batch[0];
             self.scratch.output_compact[decode.request.slot_index()][decode.token_count() - 1]
         };
-        let argmax_len = if all_argmax_rows {
-            batch.iter().map(DecodeRequest::token_count).sum::<usize>()
-        } else {
-            1
-        };
+        let total_rows = batch.iter().map(DecodeRequest::token_count).sum::<usize>();
+        let argmax_len = if all_argmax_rows { total_rows } else { 1 };
+        let mut argmax_download_seconds = 0.0;
         if let Some(host) = &self.generation_argmax {
+            let download_started = Instant::now();
             self.stream.copy_to_host_range_len(
                 &self.scratch.head_argmax,
                 argmax_first,
                 host,
                 argmax_len,
             )?;
+            argmax_download_seconds = download_started.elapsed().as_secs_f64();
+        }
+        // Multi-request rows are compact and contiguous. Download each payload
+        // kind once, then split the pinned host slice per request below; one
+        // request keeps its original copy sequence.
+        let mut payload_download_seconds = 0.0;
+        // The folded copies land device rows [first(batch[0])..] at host[0..] and
+        // each request reads host[first*HC..]: correct only because stage_inputs
+        // numbers compact rows from 0.
+        debug_assert!(
+            !batched || self.scratch.output_compact[batch[0].request.slot_index()][0] == 0,
+            "folded downloads assume compact rows start at 0"
+        );
+        if batched
+            && download_payload
+            && let Some(host) = &self.generation_payload
+        {
+            let download_started = Instant::now();
+            let first = self.scratch.output_compact[batch[0].request.slot_index()][0];
+            self.stream.copy_to_host_range_len(
+                &self.scratch.streams_a,
+                first * HC_WIDTH,
+                host,
+                total_rows * HC_WIDTH,
+            )?;
+            payload_download_seconds = download_started.elapsed().as_secs_f64();
+        }
+        let mut multi_download_seconds = 0.0;
+        if batched && let Some(multi) = &self.generation_multi {
+            let download_started = Instant::now();
+            let first = self.scratch.output_compact[batch[0].request.slot_index()][0];
+            self.stream.copy_to_host_range_len(
+                &self.scratch.streams_a,
+                first * HC_WIDTH,
+                multi,
+                total_rows * HC_WIDTH,
+            )?;
+            multi_download_seconds = download_started.elapsed().as_secs_f64();
         }
         let mut requests = Vec::with_capacity(batch.len());
         for decode in batch {
@@ -3392,13 +3443,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             if download_payload && let Some(host) = &self.generation_payload {
                 let first = self.scratch.output_compact[slot][0];
                 let len = token_count * HC_WIDTH;
-                self.stream.copy_to_host_range_len(
-                    &self.scratch.streams_a,
-                    first * HC_WIDTH,
-                    host,
-                    len,
-                )?;
-                payload_bf16.extend_from_slice(&host.as_slice()?[..len]);
+                if !batched {
+                    let download_started = Instant::now();
+                    self.stream.copy_to_host_range_len(
+                        &self.scratch.streams_a,
+                        first * HC_WIDTH,
+                        host,
+                        len,
+                    )?;
+                    payload_download_seconds += download_started.elapsed().as_secs_f64();
+                }
+                payload_bf16
+                    .extend_from_slice(&host.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len]);
             }
             // MTP (docs/mtp.md): every row's argmax verifies drafts, and the
             // pre-mixer multi rows in streams_a feed the drafter.
@@ -3410,13 +3466,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
                 );
                 let len = token_count * HC_WIDTH;
-                self.stream.copy_to_host_range_len(
-                    &self.scratch.streams_a,
-                    first * HC_WIDTH,
-                    multi,
-                    len,
-                )?;
-                multi_bf16.extend_from_slice(&multi.as_slice()?[..len]);
+                if !batched {
+                    let download_started = Instant::now();
+                    self.stream.copy_to_host_range_len(
+                        &self.scratch.streams_a,
+                        first * HC_WIDTH,
+                        multi,
+                        len,
+                    )?;
+                    multi_download_seconds += download_started.elapsed().as_secs_f64();
+                }
+                multi_bf16.extend_from_slice(
+                    &multi.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len],
+                );
             }
             // Near-tie margins (docs/mtp.md): full-logits download + host
             // top-2 scan, only with head_margins (diagnostic mode).
@@ -3462,6 +3524,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             });
         }
         timing.output_download_seconds = started.elapsed().as_secs_f64();
+        timing.argmax_download_seconds = argmax_download_seconds;
+        timing.payload_download_seconds = payload_download_seconds;
+        timing.multi_download_seconds = multi_download_seconds;
         Ok((GenerationStepOutput { requests }, timing))
     }
 
@@ -3721,7 +3786,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             let end = self.stream.record_event()?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
+            let wait_started = Instant::now();
             end.synchronize()?;
+            let wait_seconds = wait_started.elapsed().as_secs_f64();
             let timed_kernels = std::mem::take(&mut *self.timed_kernels.borrow_mut());
             let kernels = timed_kernels
                 .iter()
@@ -3744,7 +3811,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .map_or_else(PleTiming::default, |ple| ple.timing),
                 stage: self.stage_timing,
                 gpu_seconds: f64::from(start.elapsed_time(&end)?) / 1000.0,
+                wait_seconds,
                 output_download_seconds: 0.0,
+                argmax_download_seconds: 0.0,
+                payload_download_seconds: 0.0,
+                multi_download_seconds: 0.0,
                 kernels,
                 graph: *self.last_graph.borrow(),
             })
