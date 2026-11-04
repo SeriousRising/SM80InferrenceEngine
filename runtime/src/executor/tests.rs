@@ -8723,7 +8723,7 @@ fn backend_mtp_pipeline_run(
     let generator = batched_test_generator_opts(ctx0, ctx1, peer, false, true);
     let drafter = batched_test_drafter(ctx1);
     let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
-    backend.set_pipeline_mtp(pipelined);
+    backend.set_pipeline_mtp(pipelined).unwrap();
     let slots: Vec<_> = (0..n).map(|_| backend.admit().unwrap()).collect();
     for slot in &slots {
         backend
@@ -8871,7 +8871,7 @@ fn pipeline_test_backend(
     let generator = batched_test_generator_opts(ctx0, ctx1, peer, false, true);
     let drafter = batched_test_drafter(ctx1);
     let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
-    backend.set_pipeline_mtp(true);
+    backend.set_pipeline_mtp(true).unwrap();
     let slots: Vec<_> = (0..4).map(|_| backend.admit().unwrap()).collect();
     for slot in &slots {
         backend
@@ -9227,6 +9227,29 @@ fn batched_mtp_pipeline_fill_alternates_groups_after_drain() {
     for slot in slots {
         backend.release(slot).unwrap();
     }
+}
+
+#[test]
+fn batched_mtp_pipeline_rejects_invalid_staged_transitions() {
+    use crate::serve::engine::BatchBackend;
+    let (mut backend, slots) = pipeline_test_backend(false);
+    let drafts = vec![1, 2, 3, 4];
+    let inputs: Vec<_> = slots
+        .iter()
+        .map(|slot| (*slot, 0, drafts.clone()))
+        .collect();
+    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    assert!(backend.release(slots[0]).is_err());
+    assert!(backend.set_pipeline_mtp(false).is_err());
+    assert!(backend.mtp_pipeline_pending());
+
+    queue_verify_argmax(backend.generator(), &[1, 2, 3, 4, 5, 1, 2, 3, 4, 5]);
+    assert_eq!(backend.mtp_pipeline_drain().unwrap().len(), 2);
+    for slot in &slots {
+        backend.release(*slot).unwrap();
+    }
+    backend.set_pipeline_mtp(false).unwrap();
+    assert!(backend.mtp_round_pipelined(&inputs).is_err());
 }
 
 #[test]

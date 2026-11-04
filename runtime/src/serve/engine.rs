@@ -1455,6 +1455,102 @@ struct PendingMtpGroup {
     verify: PendingVerify,
 }
 
+#[derive(Default)]
+enum MtpPipelineState {
+    #[default]
+    Disabled,
+    Ready {
+        next_fill_group: u8,
+    },
+    Staged {
+        next_fill_group: u8,
+        pending: Box<PendingMtpGroup>,
+    },
+}
+
+impl MtpPipelineState {
+    fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    fn next_fill_group(&self) -> u8 {
+        match self {
+            Self::Disabled => 0,
+            Self::Ready { next_fill_group }
+            | Self::Staged {
+                next_fill_group, ..
+            } => *next_fill_group,
+        }
+    }
+
+    fn set_next_fill_group(&mut self, next: u8) {
+        match self {
+            Self::Ready { next_fill_group }
+            | Self::Staged {
+                next_fill_group, ..
+            } => {
+                *next_fill_group = next;
+            }
+            Self::Disabled => {}
+        }
+    }
+
+    fn pending(&self) -> Option<&PendingMtpGroup> {
+        match self {
+            Self::Staged { pending, .. } => Some(pending),
+            Self::Disabled | Self::Ready { .. } => None,
+        }
+    }
+
+    fn take_pending(&mut self) -> Option<PendingMtpGroup> {
+        let next_fill_group = self.next_fill_group();
+        match std::mem::replace(self, Self::Ready { next_fill_group }) {
+            Self::Staged { pending, .. } => Some(*pending),
+            Self::Disabled => {
+                *self = Self::Disabled;
+                None
+            }
+            Self::Ready { .. } => None,
+        }
+    }
+
+    fn stage(&mut self, pending: PendingMtpGroup) -> Result<(), ApiError> {
+        let next_fill_group = self.next_fill_group();
+        match self {
+            Self::Ready { .. } => {
+                *self = Self::Staged {
+                    next_fill_group,
+                    pending: Box::new(pending),
+                };
+                Ok(())
+            }
+            Self::Disabled => Err(ApiError::internal(
+                "cannot stage a pipelined group while pipelining is disabled",
+            )),
+            Self::Staged { .. } => Err(ApiError::internal(
+                "cannot stage a second pipelined group before draining the first",
+            )),
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), ApiError> {
+        match (enabled, &self) {
+            (true, Self::Disabled) => {
+                *self = Self::Ready { next_fill_group: 0 };
+                Ok(())
+            }
+            (_, Self::Disabled) | (true, _) => Ok(()),
+            (false, Self::Ready { .. }) => {
+                *self = Self::Disabled;
+                Ok(())
+            }
+            (false, Self::Staged { .. }) => Err(ApiError::internal(
+                "cannot disable pipelining with a staged group",
+            )),
+        }
+    }
+}
+
 pub struct BatchedMtpBackend {
     generator: BatchedGenerator<'static, 'static>,
     drafter: BatchedMtpDrafter<'static>,
@@ -1469,17 +1565,12 @@ pub struct BatchedMtpBackend {
     /// drained, which ends gap accounting until the next batch.
     live_slots: usize,
     /// Pipelined MTP (`--pp-pipeline-mtp`, Unit OOO), default off.
-    pipeline_mtp: bool,
+    pipeline: MtpPipelineState,
     /// Stable group (0 or 1) per live slot, indexed by the target's
     /// rank-0 slot index and checked against the full request
     /// identity. Assigned at admit to the smaller group; a request
     /// never changes group while its slot lives.
     groups: [Option<(Request, u8)>; MAX_REQUESTS],
-    /// The group whose rank-0 verify is staged, if any.
-    pending: Option<PendingMtpGroup>,
-    /// Group the next pipeline fill prefers; toggles after every
-    /// fill so fills alternate instead of always staging group 0.
-    next_fill_group: u8,
 }
 
 impl BatchedMtpBackend {
@@ -1501,10 +1592,8 @@ impl BatchedMtpBackend {
             logged_stats: MtpAcceptanceStats::default(),
             timing: MtpRoundTiming::default(),
             live_slots: 0,
-            pipeline_mtp: false,
+            pipeline: MtpPipelineState::Disabled,
             groups: [None; MAX_REQUESTS],
-            pending: None,
-            next_fill_group: 0,
         })
     }
 
@@ -1512,13 +1601,15 @@ impl BatchedMtpBackend {
     /// stable request groups alternate across the devices. Default
     /// off keeps `mtp_round` exactly as before.
     pub fn with_pipeline_mtp(mut self, enabled: bool) -> Self {
-        self.pipeline_mtp = enabled;
+        self.pipeline
+            .set_enabled(enabled)
+            .expect("a new backend has no staged group");
         self
     }
 
     #[cfg(test)]
-    pub(crate) fn set_pipeline_mtp(&mut self, enabled: bool) {
-        self.pipeline_mtp = enabled;
+    pub(crate) fn set_pipeline_mtp(&mut self, enabled: bool) -> Result<(), ApiError> {
+        self.pipeline.set_enabled(enabled)
     }
 
     /// The stable pipeline group of a live slot, assigned at admit.
@@ -1590,7 +1681,7 @@ impl BatchedMtpBackend {
     /// pending, so every slot stays releasable.
     fn reset_pipeline_pending(&mut self, extra: &[BatchedMtpSlot]) {
         let mut requests: Vec<BatchedRequest> = extra.iter().map(|slot| slot.target).collect();
-        if let Some(pending) = self.pending.take() {
+        if let Some(pending) = self.pipeline.take_pending() {
             requests.extend(pending.slots.iter().map(|slot| slot.target));
         }
         self.generator.resolve_pending_requests(&requests);
@@ -1651,6 +1742,15 @@ impl BatchBackend for BatchedMtpBackend {
     }
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        if self
+            .pipeline
+            .pending()
+            .is_some_and(|pending| pending.slots.contains(&slot))
+        {
+            return Err(ApiError::internal(
+                "cannot release a staged pipelined request before draining it",
+            ));
+        }
         // Both releases are attempted even when the first fails; the
         // first error wins (as in `BatchedGenerator::release`).
         // Staged slots are never released; cancel drains first. A
@@ -1823,16 +1923,16 @@ impl BatchBackend for BatchedMtpBackend {
     }
 
     fn mtp_pipeline_enabled(&self) -> bool {
-        self.pipeline_mtp
+        self.pipeline.enabled()
     }
 
     fn mtp_pipeline_pending(&self) -> bool {
-        self.pending.is_some()
+        self.pipeline.pending().is_some()
     }
 
     fn mtp_pipeline_pending_contains(&self, slot: Self::Slot) -> bool {
-        self.pending
-            .as_ref()
+        self.pipeline
+            .pending()
             .is_some_and(|pending| pending.slots.contains(&slot))
     }
 
@@ -1841,6 +1941,11 @@ impl BatchBackend for BatchedMtpBackend {
         inputs: &[(Self::Slot, i64, Vec<i32>)],
     ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        if !self.pipeline.enabled() {
+            return Err(ApiError::internal(
+                "pipelined MTP round called while pipelining is disabled",
+            ));
+        }
         if inputs.is_empty() {
             return Err(ApiError::internal(
                 "pipelined MTP round needs at least one input",
@@ -1856,18 +1961,18 @@ impl BatchBackend for BatchedMtpBackend {
         }
         let started = std::time::Instant::now();
         self.timing.round_started(started);
-        let Some(pending) = self.pending.take() else {
+        let Some(pending) = self.pipeline.take_pending() else {
             // Pipeline fill: stage one present group on rank 0; its
             // outcomes land on the next call. Fills alternate the
             // preferred group, so a fill after a drain does not
             // always re-stage group 0.
-            let preferred = self.next_fill_group;
+            let preferred = self.pipeline.next_fill_group();
             let group = if by_group[usize::from(preferred)].is_empty() {
                 1 - preferred
             } else {
                 preferred
             };
-            self.next_fill_group = 1 - group;
+            self.pipeline.set_next_fill_group(1 - group);
             let start = std::mem::take(&mut by_group[usize::from(group)]);
             let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = start
                 .iter()
@@ -1875,7 +1980,7 @@ impl BatchBackend for BatchedMtpBackend {
                 .collect();
             return match self.generator.verify_rank0_stage(&verify_inputs) {
                 Ok(verify) => {
-                    self.pending = Some(PendingMtpGroup {
+                    self.pipeline.stage(PendingMtpGroup {
                         group,
                         slots: start.iter().map(|(slot, _, _)| *slot).collect(),
                         inputs: start
@@ -1883,7 +1988,7 @@ impl BatchBackend for BatchedMtpBackend {
                             .map(|(_, current, drafts)| (current, drafts))
                             .collect(),
                         verify,
-                    });
+                    })?;
                     Ok(Vec::new())
                 }
                 Err(error) => Err(internal(error)),
@@ -1905,7 +2010,7 @@ impl BatchBackend for BatchedMtpBackend {
                     },
                 );
         if !snapshot_ok {
-            self.pending = Some(pending);
+            self.pipeline.stage(pending)?;
             self.reset_pipeline_pending(&[]);
             return Err(ApiError::internal(
                 "pipelined MTP inputs changed for a staged request",
@@ -1941,7 +2046,7 @@ impl BatchBackend for BatchedMtpBackend {
         ) {
             Ok((verify, finish, step_timing)) => {
                 self.timing.pipeline_step_ended(&step_timing);
-                self.pending = Some(PendingMtpGroup {
+                self.pipeline.stage(PendingMtpGroup {
                     group: 1 - pending.group,
                     slots: start_slots,
                     inputs: start
@@ -1949,7 +2054,7 @@ impl BatchBackend for BatchedMtpBackend {
                         .map(|(_, current, drafts)| (current, drafts))
                         .collect(),
                     verify,
-                });
+                })?;
                 Ok(self.finish_pipeline_outcomes(finish_slots, finish))
             }
             Err(error) => {
@@ -1966,7 +2071,7 @@ impl BatchBackend for BatchedMtpBackend {
 
     fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let Some(pending) = self.pending.take() else {
+        let Some(pending) = self.pipeline.take_pending() else {
             return Ok(Vec::new());
         };
         let started = std::time::Instant::now();
@@ -2060,18 +2165,96 @@ impl BatchedMtpBackend {
     }
 }
 
+struct DecodingState {
+    generated: usize,
+    last_token: i32,
+    /// This request's drafts for its next MTP round (empty unless the
+    /// backend drafts); owned per request from prefill to release.
+    drafts: Vec<i32>,
+}
+
+enum SchedPhase {
+    Prefilling { prefilled: usize },
+    Decoding(DecodingState),
+}
+
 struct SchedRequest<S: Copy> {
     id: u64,
     slot: S,
     prompt: Vec<i64>,
-    prefilled: usize,
     max_tokens: usize,
-    generated: usize,
-    last_token: i32,
-    decoding: bool,
-    /// This request's drafts for its next MTP round (empty unless the
-    /// backend drafts); owned per request from prefill to release.
-    drafts: Vec<i32>,
+    phase: SchedPhase,
+}
+
+impl<S: Copy> SchedRequest<S> {
+    fn new(id: u64, slot: S, prompt: Vec<i64>, max_tokens: usize) -> Self {
+        Self {
+            id,
+            slot,
+            prompt,
+            max_tokens,
+            phase: SchedPhase::Prefilling { prefilled: 0 },
+        }
+    }
+
+    fn is_decoding(&self) -> bool {
+        matches!(self.phase, SchedPhase::Decoding(_))
+    }
+
+    fn prefilled(&self) -> Option<usize> {
+        match self.phase {
+            SchedPhase::Prefilling { prefilled } => Some(prefilled),
+            SchedPhase::Decoding(_) => None,
+        }
+    }
+
+    fn decoding(&self) -> Option<&DecodingState> {
+        match &self.phase {
+            SchedPhase::Decoding(state) => Some(state),
+            SchedPhase::Prefilling { .. } => None,
+        }
+    }
+
+    fn decoding_mut(&mut self) -> Option<&mut DecodingState> {
+        match &mut self.phase {
+            SchedPhase::Decoding(state) => Some(state),
+            SchedPhase::Prefilling { .. } => None,
+        }
+    }
+
+    fn advance_prefill(&mut self, end: usize) -> Result<(), ApiError> {
+        match &mut self.phase {
+            SchedPhase::Prefilling { prefilled }
+                if end >= *prefilled && end <= self.prompt.len() =>
+            {
+                *prefilled = end;
+                Ok(())
+            }
+            SchedPhase::Prefilling { .. } => Err(ApiError::internal(
+                "prefill chunk moved outside the remaining prompt",
+            )),
+            SchedPhase::Decoding(_) => Err(ApiError::internal(
+                "cannot prefill a request that is already decoding",
+            )),
+        }
+    }
+
+    fn complete_prefill(&mut self, next_token: i32, drafts: Vec<i32>) -> Result<(), ApiError> {
+        match self.phase {
+            SchedPhase::Prefilling { prefilled } if prefilled == self.prompt.len() => {
+                self.phase = SchedPhase::Decoding(DecodingState {
+                    generated: 1,
+                    last_token: next_token,
+                    drafts,
+                });
+                Ok(())
+            }
+            SchedPhase::Prefilling { .. } => Err(ApiError::internal(
+                "cannot decode until the last prefill chunk commits",
+            )),
+            SchedPhase::Decoding(_) => Err(ApiError::internal("request completed prefill twice")),
+        }
+    }
 }
 
 /// Continuous-batching scheduler over a [`BatchBackend`]: FIFO
@@ -2147,11 +2330,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     fn step_prefill_batch(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         let mut rows = 0usize;
         let mut plans = Vec::new();
-        for request in self.requests.iter().filter(|request| !request.decoding) {
+        for request in self
+            .requests
+            .iter()
+            .filter(|request| !request.is_decoding())
+        {
             if rows == MAX_STEP_TOKENS {
                 break;
             }
-            let start = request.prefilled;
+            let start = request.prefilled().expect("prefill phase selected");
             let end = (start + self.prefill_chunk)
                 .min(request.prompt.len())
                 .min(start + MAX_STEP_TOKENS - rows);
@@ -2192,18 +2379,19 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .iter_mut()
                 .find(|request| request.id == id)
                 .expect("prefill ids collected from requests");
-            request.prefilled = end;
+            request.advance_prefill(end)?;
             if end == request.prompt.len() {
-                request.decoding = true;
-                request.generated = 1;
-                request.last_token = outcome.next_token;
-                request.drafts = outcome.drafts;
+                request.complete_prefill(outcome.next_token, outcome.drafts)?;
                 events.push(BatchEvent::Token {
                     id,
                     token: outcome.next_token,
                 });
                 let stop = self.eos_ids.contains(&i64::from(outcome.next_token));
-                if stop || request.generated >= request.max_tokens {
+                let generated = request
+                    .decoding()
+                    .expect("just completed prefill")
+                    .generated;
+                if stop || generated >= request.max_tokens {
                     finished.push((id, stop));
                 }
             }
@@ -2224,16 +2412,17 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         let draft_count = self.backend.draft_count();
         let mut inputs = Vec::new();
-        for request in self.requests.iter().filter(|request| request.decoding) {
-            if request.drafts.len() != draft_count {
+        for request in self.requests.iter().filter(|request| request.is_decoding()) {
+            let decoding = request.decoding().expect("decoding phase selected");
+            if decoding.drafts.len() != draft_count {
                 return Err(ApiError::internal(
                     "decoding request has no drafts for its MTP round",
                 ));
             }
             inputs.push((
                 request.slot,
-                i64::from(request.last_token),
-                request.drafts.clone(),
+                i64::from(decoding.last_token),
+                decoding.drafts.clone(),
             ));
         }
         // Pipelined rounds return outcomes for the completed group
@@ -2244,7 +2433,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         // turn, which drains any staged group anyway, so staging
         // one group now would only starve the other group until
         // prefill ends.
-        let has_prefill = self.requests.iter().any(|request| !request.decoding);
+        let has_prefill = self.requests.iter().any(|request| !request.is_decoding());
         let use_pipeline = self.backend.mtp_pipeline_enabled()
             && !(has_prefill && !self.backend.mtp_pipeline_pending());
         let outcomes = if use_pipeline {
@@ -2310,18 +2499,22 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             if discard == Some(id) {
                 continue;
             }
-            let remaining = request.max_tokens - request.generated;
+            let max_tokens = request.max_tokens;
+            let decoding = request
+                .decoding_mut()
+                .expect("rounds need decoding requests");
+            let remaining = max_tokens - decoding.generated;
             let mut stop = false;
             for token in outcome.emitted.iter().take(remaining) {
-                request.generated += 1;
-                request.last_token = *token;
+                decoding.generated += 1;
+                decoding.last_token = *token;
                 events.push(BatchEvent::Token { id, token: *token });
                 if self.eos_ids.contains(&i64::from(*token)) {
                     stop = true;
                     break;
                 }
             }
-            if stop || request.generated >= request.max_tokens {
+            if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
             } else {
                 if outcome.next_drafts.len() != draft_count {
@@ -2329,7 +2522,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                         "batched MTP backend returned the wrong draft count",
                     ));
                 }
-                request.drafts = outcome.next_drafts;
+                decoding.drafts = outcome.next_drafts;
             }
         }
         for (id, stop) in finished {
@@ -2378,17 +2571,8 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         }
         self.validate(prompt_ids.len(), max_tokens)?;
         let slot = self.backend.admit()?;
-        self.requests.push(SchedRequest {
-            id,
-            slot,
-            prompt: prompt_ids,
-            prefilled: 0,
-            max_tokens,
-            generated: 0,
-            last_token: 0,
-            decoding: false,
-            drafts: Vec::new(),
-        });
+        self.requests
+            .push(SchedRequest::new(id, slot, prompt_ids, max_tokens));
         Ok(())
     }
 
@@ -2426,8 +2610,8 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
 
     fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         events.append(&mut self.queued_events);
-        let has_prefill = self.requests.iter().any(|request| !request.decoding);
-        let has_decode = self.requests.iter().any(|request| request.decoding);
+        let has_prefill = self.requests.iter().any(|request| !request.is_decoding());
+        let has_decode = self.requests.iter().any(|request| request.is_decoding());
         if has_prefill && (!has_decode || self.prefill_turn) {
             self.prefill_turn = false;
             // Prefill steps both ranks and the drafter; a staged
@@ -2440,12 +2624,13 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             let index = self
                 .requests
                 .iter()
-                .position(|request| !request.decoding)
+                .position(|request| !request.is_decoding())
                 .expect("has_prefill checked");
             let (id, slot, start, end) = {
                 let request = &self.requests[index];
-                let end = (request.prefilled + self.prefill_chunk).min(request.prompt.len());
-                (request.id, request.slot, request.prefilled, end)
+                let start = request.prefilled().expect("prefill phase selected");
+                let end = (start + self.prefill_chunk).min(request.prompt.len());
+                (request.id, request.slot, start, end)
             };
             let chunk: Vec<i64> = self.requests[index].prompt[start..end].to_vec();
             let (next, drafts) = if self.backend.draft_count() > 0 {
@@ -2462,15 +2647,16 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                 (self.backend.prefill_chunk(slot, &chunk)?, Vec::new())
             };
             let request = &mut self.requests[index];
-            request.prefilled = end;
+            request.advance_prefill(end)?;
             if end == request.prompt.len() {
-                request.decoding = true;
-                request.generated = 1;
-                request.last_token = next;
-                request.drafts = drafts;
+                request.complete_prefill(next, drafts)?;
                 events.push(BatchEvent::Token { id, token: next });
                 let stop = self.eos_ids.contains(&i64::from(next));
-                if stop || request.generated >= request.max_tokens {
+                let generated = request
+                    .decoding()
+                    .expect("just completed prefill")
+                    .generated;
+                if stop || generated >= request.max_tokens {
                     self.finish(id, stop, events)?;
                 }
             }
@@ -2485,13 +2671,16 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             let inputs: Vec<_> = self
                 .requests
                 .iter()
-                .filter(|request| request.decoding)
-                .map(|request| (request.slot, i64::from(request.last_token)))
+                .filter_map(|request| {
+                    request
+                        .decoding()
+                        .map(|decoding| (request.slot, i64::from(decoding.last_token)))
+                })
                 .collect();
             let ids: Vec<u64> = self
                 .requests
                 .iter()
-                .filter(|request| request.decoding)
+                .filter(|request| request.is_decoding())
                 .map(|request| request.id)
                 .collect();
             let next_tokens = self.backend.decode_step(&inputs)?;
@@ -2507,11 +2696,13 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                     .iter_mut()
                     .find(|request| request.id == id)
                     .expect("decoding ids collected from requests");
-                request.generated += 1;
-                request.last_token = next;
+                let max_tokens = request.max_tokens;
+                let decoding = request.decoding_mut().expect("decode ids are decoding");
+                decoding.generated += 1;
+                decoding.last_token = next;
                 events.push(BatchEvent::Token { id, token: next });
                 let stop = self.eos_ids.contains(&i64::from(next));
-                if stop || request.generated >= request.max_tokens {
+                if stop || decoding.generated >= max_tokens {
                     finished.push((id, stop));
                 }
             }
@@ -3033,6 +3224,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn sched_request_rejects_illegal_phase_transitions() {
+        let mut request = SchedRequest::new(1, (), vec![11, 12], 4);
+        assert!(request.complete_prefill(99, Vec::new()).is_err());
+        request.advance_prefill(1).unwrap();
+        assert!(request.complete_prefill(99, Vec::new()).is_err());
+        assert!(request.decoding().is_none());
+        request.advance_prefill(2).unwrap();
+        assert!(request.advance_prefill(3).is_err());
+        request.complete_prefill(99, vec![1, 2]).unwrap();
+        assert!(request.advance_prefill(2).is_err());
+        assert!(request.complete_prefill(100, Vec::new()).is_err());
+        let decoding = request.decoding().unwrap();
+        assert_eq!(decoding.generated, 1);
+        assert_eq!(decoding.last_token, 99);
+        assert_eq!(decoding.drafts, [1, 2]);
+    }
 
     #[test]
     #[ignore = "release-mode CPU microbenchmark"]
@@ -4017,7 +4226,7 @@ mod tests {
             };
         // Step until both requests are decoding, then snapshot.
         for _ in 0..200 {
-            if engine.requests.len() == 2 && engine.requests.iter().all(|r| r.decoding) {
+            if engine.requests.len() == 2 && engine.requests.iter().all(|r| r.is_decoding()) {
                 break;
             }
             engine.step(&mut events).unwrap();
@@ -4025,7 +4234,7 @@ mod tests {
         }
         assert_eq!(engine.requests.len(), 2, "both requests still live");
         assert!(
-            engine.requests.iter().all(|r| r.decoding),
+            engine.requests.iter().all(|r| r.is_decoding()),
             "both requests must reach decoding"
         );
         let before = (
@@ -4042,7 +4251,7 @@ mod tests {
             collect(&mut events, &mut outputs);
         }
         assert!(
-            engine.requests.iter().any(|r| !r.decoding),
+            engine.requests.iter().any(|r| !r.is_decoding()),
             "the joiner must still be prefilling at the measurement point"
         );
         let after = (
