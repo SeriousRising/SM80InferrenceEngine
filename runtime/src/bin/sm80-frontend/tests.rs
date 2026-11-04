@@ -521,6 +521,7 @@ async fn frontend_in_front_of_native_serve_mock() {
                 ..NativeMock::default()
             }) as Box<dyn sm80_runtime::serve::Engine>,
             Box::new(MockTokenizer::default()) as Box<dyn sm80_runtime::serve::Tokenizer>,
+            Box::new(MockTokenizer::default()) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
         ))
     })
     .unwrap();
