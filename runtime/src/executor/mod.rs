@@ -3365,7 +3365,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             Ok(())
         }) {
             for decode in batch {
-                self.slots[decode.request.slot_index()].abort_step()?;
+                // Keep the original error; every batch slot was begun, so this cannot fail.
+                let _ = self.slots[decode.request.slot_index()].abort_step();
             }
             return Err(error);
         }
@@ -3878,7 +3879,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Err(error) = result {
             self.timed_kernels.borrow_mut().clear();
             for decode in batch {
-                self.slots[decode.request.slot_index()].abort_step()?;
+                // Keep the original error; every batch slot was begun, so this cannot fail.
+                let _ = self.slots[decode.request.slot_index()].abort_step();
             }
             return Err(error);
         }

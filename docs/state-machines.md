@@ -100,8 +100,11 @@ crate-internal APIs can still be misused by a future caller.
   lines 570-604.
 - **Illegal states.** The original Boolean could represent only zero or one.
   Reclaiming one of several shared reads cleared it while later reads remained
-  in flight, permitting host mutation or premature free.
-- **Reachable illegal states and bug.** **Reachable and fixed in `70cf0ec`.**
+  in flight, permitting host mutation (the `Rc` count already prevented a
+  premature free).
+- **Reachable illegal states and bug.** **Reachable through the public API,
+  fixed in `70cf0ec`; no current production path** (the only production
+  caller, the weight loader, records one event after all its uploads).
   Two `copy_from_host_bytes_async` calls shared one source. After the first
   event completed, `as_slice()` incorrectly succeeded. The regression test at
   `runtime/src/cuda/tests.rs:335` failed before the counter fix and passes after
