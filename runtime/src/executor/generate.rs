@@ -1343,18 +1343,27 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
 }
 
 fn log_graph_steps(rank: usize, executor: &Layer0Executor<'_>) {
-    let counts = executor.graph_step_counts();
-    if counts.is_empty() {
-        return;
+    let summary = if executor.graph_step_counts().is_empty() {
+        "no graphed decode steps".to_owned()
+    } else {
+        executor
+            .graph_step_counts()
+            .iter()
+            .map(|(batch, counts)| {
+                format!("b{batch}={} replay/{} eager", counts.replayed, counts.eager)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match executor.context.memory_info() {
+        Ok((free, _)) => eprintln!(
+            "sm80-serve: CUDA graph steps rank{rank}: {summary}; free device memory {} MiB",
+            free / (1 << 20)
+        ),
+        Err(error) => eprintln!(
+            "sm80-serve: CUDA graph steps rank{rank}: {summary}; free device memory unavailable: {error}"
+        ),
     }
-    let summary = counts
-        .iter()
-        .map(|(batch, counts)| {
-            format!("b{batch}={} replay/{} eager", counts.replayed, counts.eager)
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    eprintln!("sm80-serve: CUDA graph steps rank{rank}: {summary}");
 }
 
 impl Drop for BatchedGenerator<'_, '_> {

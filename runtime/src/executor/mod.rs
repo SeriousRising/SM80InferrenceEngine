@@ -112,6 +112,8 @@ pub(crate) const MOE_SPLITS: usize = 5;
 /// context-sized grid, so long decode only adds buckets when its batch shape
 /// or attention split factor changes. New buckets stay eager at the cap.
 const MAX_GRAPH_BUCKETS: usize = 256;
+/// Do not instantiate another graph when the device has less than this much free memory.
+const GRAPH_CAPTURE_FREE_FLOOR: usize = 1 << 30;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum GemmBackend {
@@ -3941,7 +3943,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         tokens: u32,
     ) -> Result<(), ExecutorError> {
         let result = self.launch_step_graphed_inner(batch, tokens);
-        if result.is_ok() {
+        if result.is_ok() && self.graph_key(batch, tokens).is_some() {
             let counts = self.graph_steps.entry(batch.len() as u32).or_default();
             if self.last_graph.borrow().replay {
                 counts.replayed += 1;
@@ -3971,6 +3973,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Ok(());
         }
         if self.graphs.len() >= MAX_GRAPH_BUCKETS || self.eager_only.contains(&key) {
+            return self.launch_step(tokens, batch.len() as u32, false);
+        }
+        let (free, _) = self.context.memory_info()?;
+        if free < GRAPH_CAPTURE_FREE_FLOOR {
+            self.eager_only.insert(key);
             return self.launch_step(tokens, batch.len() as u32, false);
         }
         self.launch_step(tokens, batch.len() as u32, false)?;
@@ -4024,6 +4031,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut stage = StageTiming::default();
         let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
         let lengths = staging_lengths(batch.len(), total);
+        for decode in batch {
+            let slot = &mut self.slots[decode.request.slot_index()];
+            slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
+        }
         // PLE n-gram ids first (they need only token ids and the committed
         // context), then non-blocking prefetches of the PLE rows and the
         // embedding rows this step will gather: the kernel pages them in
@@ -4036,8 +4047,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let ids_started = Instant::now();
             ple_ids.reserve(total * ple.host.hash.heads());
             for decode in batch {
-                let slot = &mut self.slots[decode.request.slot_index()];
-                slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
+                let slot = &self.slots[decode.request.slot_index()];
                 ple_ids.extend(ple.host.hash.ids(&decode.token_ids, &slot.ngram_context));
             }
             ple_ids_seconds = ids_started.elapsed().as_secs_f64();
@@ -5300,6 +5310,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             max_context: scratch.max_context as u32,
             splits: qsa::default_splits(tokens, scratch.max_position),
             prefill: self.prefill_step.get(),
+            cuda_graph: self.cuda_graph,
         };
         for op in qsa::attention_ops(&step)? {
             let qsa::Op::Launch {
@@ -6631,10 +6642,21 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     /// Commits independent pending steps with one position upload and one
-    /// stream fence. State restoration and host position updates retain the
-    /// sequential [`Self::commit`] order.
+    /// stream fence. Every entry is validated before state restoration and
+    /// host position updates retain the sequential [`Self::commit`] order.
     pub fn commit_many(&mut self, commits: &[(Request, usize)]) -> Result<(), ExecutorError> {
         self.context.make_current()?;
+        for (index, &(request, accepted)) in commits.iter().enumerate() {
+            if commits[..index]
+                .iter()
+                .any(|(earlier, _)| *earlier == request)
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "commit_many cannot contain a request twice".to_owned(),
+                ));
+            }
+            self.validate_commit(request, accepted)?;
+        }
         for &(request, accepted) in commits {
             self.commit_state(request, accepted)?;
         }
@@ -6664,7 +6686,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    fn commit_state(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
+    fn validate_commit(&self, request: Request, accepted: usize) -> Result<usize, ExecutorError> {
         let index = self.validate_request(request)?;
         if !self.slots[index].pending_step {
             return Err(ExecutorError::NoStep);
@@ -6675,13 +6697,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 maximum: token_count - 1,
             });
         }
-        let prefill = self.slots[index].prefill_step;
         // Prefill writes only the final state, so it can only commit the whole chunk.
-        if prefill && accepted != token_count - 1 {
+        if self.slots[index].prefill_step && accepted != token_count - 1 {
             return Err(ExecutorError::InvalidAcceptance {
                 maximum: token_count - 1,
             });
         }
+        Ok(index)
+    }
+
+    fn commit_state(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
+        let index = self.validate_commit(request, accepted)?;
+        let prefill = self.slots[index].prefill_step;
         // QSA caches are position-indexed and need no restore (see QsaCaches).
         // Prefill's causal-convolution build already wrote the final committed state.
         if !prefill {

@@ -217,6 +217,8 @@ pub struct QsaStep {
     pub splits: u32,
     /// Fully committed long prefill: defer all index-ring writes until pooling completes.
     pub prefill: bool,
+    /// Use graph-stable launch shapes for decode steps that may be captured.
+    pub cuda_graph: bool,
 }
 
 /// Split the attention so a small batch still fills the GPU; untuned heuristic (docs/kernels-qsa.md).
@@ -347,15 +349,14 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
             Buf(B::Scores),
             scores_stride.clone(),
         ]);
-        // Keep the launch shape context-sized so CUDA graphs do not churn
-        // every four positions. The kernel reads each row's position and
-        // returns immediately from tiles beyond its visible range.
-        launch(
-            &mut ops,
-            "qsa_index_scores",
-            step.max_context / COMPRESS_RATIO as u32,
-            args,
-        );
+        // Graphed decode keeps a context-sized launch shape so buckets do not
+        // churn every four positions. Other steps launch only visible tiles.
+        let score_rows = if step.cuda_graph && !step.prefill {
+            step.max_context / COMPRESS_RATIO as u32
+        } else {
+            max_visible
+        };
+        launch(&mut ops, "qsa_index_scores", score_rows, args);
     }
     let args = vec![
         Buf(B::Scores),

@@ -1648,12 +1648,12 @@ pub(crate) mod mock {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.downloads.push(bytes);
-                let matches = state
+                let matching = state
                     .download_contents
-                    .front()
-                    .is_some_and(|(wanted, contents)| *wanted == source && contents.len() == bytes);
-                if matches {
-                    let (_, contents) = state.download_contents.pop_front().unwrap();
+                    .iter()
+                    .position(|(wanted, contents)| *wanted == source && contents.len() == bytes);
+                if let Some(index) = matching {
+                    let (_, contents) = state.download_contents.remove(index).unwrap();
                     // SAFETY: the queued byte count equals this live destination copy's length.
                     unsafe {
                         std::ptr::copy_nonoverlapping(

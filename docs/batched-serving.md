@@ -314,27 +314,31 @@ stage-1 schedule and per-rank kernel shapes remain unchanged.
   worker owns rank 1. Rank 0 steps A, then rank 1 steps A while rank 0 steps
   B; rank 1 then steps B. A request changes group only between calls, so a
   join, leave, or cancellation cannot move it within an in-flight step.
-- Host payload mode transfers owned host vectors to the worker. Peer mode
-  uses one contiguous source/destination payload region per group. The worker
-  records a completion event after group A's copy on rank 1's stream; rank 0
-  enqueues `cuStreamWaitEvent` on that exact event before B's first launch
-  reuses the payload allocation. Joining the scoped worker drains group B
-  before the next decode, prefill, release, or cancellation.
-- `commit_many` preserves sequential state-restore order but uploads all 16
-  slot positions and synchronizes once per rank. Both serial and pipelined
-  decode delay commits until every group has stepped, so each decode call has
-  one position upload/fence per rank rather than two per request.
+- Host payload mode transfers owned host vectors to the worker. In peer mode
+  both groups share rank 0's `streams_a` row 0 and rank 1's `inputs` offset 0
+  rather than owning separate contiguous regions. The worker records a
+  completion event after group A's copy on rank 1's stream; rank 0 enqueues
+  `cuStreamWaitEvent` on that exact event before B's first launch reuses the
+  shared payload allocation. Joining the scoped worker drains group B before
+  the next decode, prefill, release, or cancellation.
+- `commit_many` validates every entry before any restore, preserves sequential
+  state-restore order, uploads all 16 slot positions and synchronizes once per
+  rank. Both serial and pipelined decode delay commits until every group has
+  stepped, so each decode call has one position upload/fence per rank rather
+  than two per request.
 - Rank 1 downloads the compact argmax rows of an executor step in one copy.
   Thus serial decode has one argmax read per call and pipelined decode has one
   per group. Single-request non-MTP generation keeps its old last-row-only
   read; MTP still downloads every row and its multi rows.
-- CUDA graph accounting records replayed and eager steps per batch size;
-  `sm80-serve` logs the counts on engine shutdown. QSA score launches past
-  the top-k budget now use a fixed context-sized grid (extra tiles return
-  from the existing per-row position mask), so their graph keys stop changing
-  every four positions. Attention split factors and their numerics are
-  unchanged. The graph budget rises from 32 to 256 buckets per executor;
-  new shapes still run eagerly at that cap.
+- CUDA graph accounting records replayed and eager decode steps per batch size;
+  prefill is excluded. `sm80-serve` logs the counts and free device memory on
+  both ranks on engine shutdown. Only graphed decode uses a fixed context-sized
+  QSA score grid past the top-k budget (extra tiles return from the existing
+  per-row position mask), so graph keys stop changing every four positions;
+  eager and prefill steps keep the visible-sized grid. Attention split factors
+  and their numerics are unchanged. The graph budget rises from 32 to 256
+  buckets per executor; new shapes run eagerly at that cap or when free device
+  memory is below 1 GiB.
 
 The worker is scoped to one decode call, not a persistent cross-call double
 buffer: rank 0 is idle while rank 1 runs group B. The expected rank-work
@@ -348,13 +352,18 @@ also change GEMM numerics relative to the full stage-1 batch.
 
 Mock tests compare pipelined and unpipelined per-request ids and committed
 positions for 2 through 6 requests in host and peer modes, with a leave and a
-join mid-stream. Destination-specific mock download fixtures give every row
-a distinct token, proving output routing rather than comparing zeros. Other
-witnesses cover the exact peer copy event/stream/wait order, one argmax copy,
-one position upload per rank, `commit_many` versus sequential positions and
-sync counts, long-context graph replay and counters, and injected host/peer
-failures in both modes leaving every request releasable. Existing scheduler
-cancel and HTTP disconnect tests are unchanged and still pass.
+join mid-stream. A four-request matrix checks rank-0 embedding bytes, both
+ranks' request slots and staged token ids, and per-request host payload rows
+in every host/peer and serial/pipelined combination. Destination-and-length
+mock download matching allows those fixtures to interleave across pipeline
+threads. Other witnesses cover the exact peer copy event/stream/wait order,
+one argmax copy, committed position upload bytes and hybrid GDN fan-out,
+all-or-nothing `commit_many` validation, low-memory eager fallback, prefill
+counter exclusion, long-context graph replay, and injected host/peer failures
+leaving every request releasable. Existing scheduler cancel and HTTP
+disconnect tests are unchanged and still pass. The full gates pass: Rust 265
+passed/13 ignored in the library (318/17 across all suites), Python 159/18,
+and fmt/clippy clean.
 
 ### GPU recipe and gates (not run)
 
