@@ -1000,6 +1000,7 @@ pub(crate) mod mock {
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct LaunchRecord {
+        pub function: usize,
         pub name: String,
         pub grid: [u32; 3],
         pub block: [u32; 3],
@@ -1930,6 +1931,7 @@ pub(crate) mod mock {
                     });
                 }
                 let record = LaunchRecord {
+                    function: function as usize,
                     name,
                     grid: [grid_x, grid_y, grid_z],
                     block: [block_x, block_y, block_z],

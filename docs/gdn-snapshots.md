@@ -3,8 +3,10 @@
 `sm80-generate`, `sm80-serve`, and `layer0-run` accept
 `--gdn-snapshots all|final`. The default `all` retains the existing
 per-token state stores and rollback selection. `final` retains two FP32
-states per slot and replays a rejected prefix at commit. This branch has
-CPU exactness evidence and no GPU timing or device exactness result.
+states per slot and replays the accepted prefix after rejection. This branch has
+finite recurrent-only interpreter evidence and no GPU timing or device
+exactness result. Convolution-dependent interpreter equality is unavailable
+because of a Triton 3.7.1 bf16 multiplication bug.
 The source baseline is `37a7063b8ce51d0199b6c21a99a4559b7da539e7`.
 
 ## Storage and commit ownership
@@ -20,8 +22,9 @@ into persistent `[slot, 5, ...]` buffers belonging to that layer. Storing
 these inputs in shared step scratch would be incorrect. Pipelined MTP
 can stage group B on rank 0 before committing group A, and the next layer
 would overwrite the preceding layer's inputs. Slot and layer ownership
-preserve both kinds of pending work. Final mode selects this preparation
-for decode regardless of `--gdn-kernels`; prefill retains the requested
+preserve both kinds of pending work. `final` forces fused-exact decode,
+including this preparation, regardless of `--gdn-kernels`; prefill retains
+the requested
 legacy, fused-exact, or chunk-prefill behavior.
 
 Let `a` be the accepted **count** and `M` the request's verify length.
@@ -51,9 +54,13 @@ the serving engine's existing fatal-error policy.
 Captured graphs keep fixed pool and input-buffer addresses. Each step
 uploads the current committed/candidate indices, so swaps need no graph
 rebuild. Replay happens after acceptance, outside the verify graph.
-Reference/capture output downloads reconstruct each diagnostic row by
-replay into the candidate; the final reconstructed row restores the full
-candidate. This diagnostic cost is absent from generation and perf-step.
+Reference/capture output downloads read the verify candidate once before
+reconstructing diagnostic rows into a separate one-state buffer. Row M-1
+uses the saved verify candidate and must match the replayed final row
+bit-for-bit, including signed zero. A mismatch reports the layer, slot, row
+and first differing element. Diagnostic replay never overwrites either bank.
+The diagnostic adds one temporary 3 MiB device state per request download.
+This cost is absent from generation and perf-step.
 Prefill uses the existing final-state builds in the current committed
 bank and does not toggle its index.
 
@@ -89,7 +96,8 @@ The Q rows also support the unchanged verify output computation. Replay
 reads K, V, decay and beta and writes no core outputs.
 
 The allocation check computes and prints both GDN pool footprints when
-`final` is selected. These numbers include convolution snapshots, the
+`final` is selected and the executor has GDN layers. These numbers include
+convolution snapshots, the
 null recurrent state, zero sources, positions, and final-mode prepared
 inputs. They exclude weights, common step scratch and the reserve.
 
@@ -116,30 +124,59 @@ no extra rounding step. Replay uses the retained prepared values, the same
 initial bits, reduction shape and token order. Induction over the accepted
 prefix yields the same FP32 state bits. Swapping changes ownership only.
 
-`tests/test_gdn_kernels.py` checks the new preparation, candidate states,
-all core outputs, untouched committed banks, and replay counts 0 through
-M for every M=1..5 at B=1 and B=16. It also checks uneven batches, mixed
-acceptance in one launch, reversed slot order, and alternating initial
-banks. FP32 state comparisons use `uint32` views, including sign bits.
-The existing legacy/fused and prefill checks remain in the same test.
-The small interpreter shapes use the same operation order with smaller
-head dimensions; the AOT device gate below uses the production dimensions.
+`tests/test_gdn_kernels.py` now feeds finite FP32 Q, normalized nonzero K,
+decay and varying beta, plus BF16 V, directly into the three recurrent
+builds. The `all` snapshots are the oracle for the final candidate and every
+replayed accepted row 0..M-1, for M=1..5 at B=1 and B=16 and the uneven batch
+[5,1,3,2,4]. These 11 cases also cover zero-count no-store behavior, mixed
+acceptance, reversed slots, alternating banks, core output bits and untouched
+committed banks. The oracle and replay states must stay finite. FP32 state
+comparisons use `uint32` views, including sign bits. The interpreter uses
+smaller head dimensions with the same operation order. The AOT device gate
+runs these checks at production dimensions through the same launcher.
 
-Nine Rust mock tests cover pool accounting, repeated swaps, mixed batched
+The convolution-dependent checks assert that every prepared K row is finite
+and contains nonzero values. Triton 3.7.1's interpreter miscomputes raw
+bf16 x bf16 convolution products, producing zero or NaN K and previously
+allowing vacuous equality. The interpreter now explicitly skips that
+comparison. Its earlier pass does not establish convolution preparation,
+end-to-end state exactness, or rollback exactness. The device mode cannot
+skip this assertion and must run all convolution-dependent comparisons.
+Existing prefill checks remain, but do not repair this missing evidence.
+
+Ten Rust mock tests cover pool accounting, repeated swaps, mixed batched
 acceptance, delayed group commits, graph reuse, prefill after a bank swap,
-cancel/reacquire, step and replay enqueue errors, all-or-nothing validation,
-and diagnostic reconstruction. Mutating replay length by +1 fails the
-mixed-commit test. Removing the bank swap fails the repeated full-commit
-test. Both mutations were reverted. The AOT manifest has 35 top-level
-kernels, adding `gdn_recurrent_final`, `gdn_recurrent_replay`, and the
-`gdn_conv_prepare/final` variant.
+cancel/reacquire, enqueue errors, validation and diagnostics. Verify tests
+pin all five prepared input addresses to each layer's pool, including the
+convolution destinations, and identify the final build by its resolved
+function handle from the build's cubin, independent of its shared entry
+symbol. Diagnostics test a separate replay destination and reject unequal
+bits, including +0 versus -0. Mocks prove routing, not device arithmetic.
 
-CPU gates passed at the implementation commit. Rust fmt and clippy are
-clean; `cargo test` passes 406 tests with 19 ignored across all suites,
-including 353 passed and 15 ignored in the library. System Python unittest
-discovery runs 161 tests with 141 passed and 20 skipped. In the existing
-Triton 3.7.1 environment, all 12 kernel-build/manifest tests and the full
-GDN interpreter test pass. No device is involved in these runs.
+The review-fix mutation checks kill replay skipping beta, replay forcing
+beta=0.5, verify using shared prepared scratch, and verify selecting the
+`all` build. Each fails an equality assertion. All mutations were reverted.
+The earlier replay-length +1 and missed-bank-swap mutations also failed.
+The AOT manifest retains 35 top-level kernels.
+
+Run the CPU gates with the existing Triton environment because system
+Python lacks Triton:
+
+```sh
+TRITON_PY=/home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv/bin/python
+"$TRITON_PY" -m unittest discover -s tests -p test_build_kernels.py -v
+"$TRITON_PY" -m unittest discover -s tests -p test_gdn_kernels.py -v
+# Fast recurrent-only interpreter gate, also used for the beta mutations.
+TRITON_INTERPRET=1 "$TRITON_PY" tests/test_gdn_kernels.py --recurrent-only
+```
+
+CPU gates for this fix pass. Rust fmt and clippy are clean. `cargo test`
+passes 407 tests with 19 ignored across all suites, including 354 passed
+and 15 ignored in the library. System Python discovery runs 162 tests,
+with 141 passed and 21 skipped. The Triton 3.7.1 venv passes all 12
+kernel-build/manifest tests. Its GDN suite runs two tests: the recurrent-only
+test passes and the convolution-dependent test skips with the explicit
+bf16 interpreter reason. No device is involved in these runs.
 
 Interpreter equality does not prove compiler/device equality. In particular,
 removing stores and unused output reductions can change compiler scheduling.
@@ -172,7 +209,8 @@ docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
   > .local/generation/www-device-gate.log 2>&1
 ```
 
-Require every `gdn_fused`, `gdn_rollback`, and `gdn_final` case to pass.
+Require every `gdn_recurrent_only`, `gdn_fused`, `gdn_rollback`, and
+`gdn_final` case to pass. No convolution-dependent skip is allowed on device.
 The final cases include B=16 at flattened M=16/32/48/64/80 and an uneven
 five-request batch. Any bit difference is a failure, including signed zero.
 Run the device command separately with `CUDA_VISIBLE_DEVICES=0` and `=1`
@@ -259,8 +297,11 @@ codes. With fused small GEMMs the recorded RRR control is 8/8.
 ## Run serving ids, reset and throughput gates
 
 First compare generator ids on short, steam, and long prompts with both
-modes, with and without MTP. Use the same long prompt file as the existing
-2,629-token gate in [native-serve.md](native-serve.md). For example:
+modes, with and without MTP. Run every ids gate with
+`--gdn-kernels fused-exact` in both modes, as set in `COMMON` above.
+`final` forces fused-exact decode, so a legacy `all` control would also
+change the decode arithmetic path. Use the same long prompt file as the
+existing 2,629-token gate in [native-serve.md](native-serve.md). For example:
 
 ```sh
 PROMPT='Explain in detail how a steam turbine converts heat into electricity, step by step.'

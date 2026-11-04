@@ -637,6 +637,11 @@ pub struct Function<'ctx> {
 }
 
 impl Function<'_> {
+    #[cfg(test)]
+    pub(crate) fn test_handle(&self) -> usize {
+        self.handle as usize
+    }
+
     pub fn set_max_dynamic_shared_memory(&self, bytes: u32) -> Result<()> {
         self.driver.function_set_attribute(
             self.handle,

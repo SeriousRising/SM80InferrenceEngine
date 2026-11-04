@@ -1055,6 +1055,7 @@ pub enum ExecutorError {
     InvalidAcceptance {
         maximum: usize,
     },
+    GdnDiagnostic(String),
     Npz(String),
     Tuning(String),
     Ple(String),
@@ -1097,6 +1098,9 @@ impl fmt::Display for ExecutorError {
             Self::NoStep => write!(formatter, "request has no step to commit"),
             Self::InvalidAcceptance { maximum } => {
                 write!(formatter, "accepted speculative count exceeds {maximum}")
+            }
+            Self::GdnDiagnostic(message) => {
+                write!(formatter, "GDN final-state diagnostic: {message}")
             }
             Self::Npz(message) => write!(formatter, "invalid NPZ input: {message}"),
             Self::Tuning(message) => write!(formatter, "invalid W8A16 tuning table: {message}"),
@@ -2427,7 +2431,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             reserve: DEVICE_RESERVE_BYTES,
         };
-        if options.gdn_snapshots == GdnSnapshots::Final {
+        if options.gdn_snapshots == GdnSnapshots::Final && layers.len() > qsa_count {
             let count = layers.len() - qsa_count;
             eprintln!(
                 "GDN snapshots final memory check: gdn_state all={} bytes, final={} bytes (includes per-slot replay inputs)",
@@ -7050,19 +7054,56 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let slot_index = decode.request.slot_index();
                 let slot = self.slots[slot_index];
                 let token_count = decode.token_count();
+                let diagnostic = if self.gdn_snapshots == GdnSnapshots::Final
+                    && !slot.pending_kind()?.is_prefill()
+                {
+                    if let Some(pool) = self.states[position].gdn() {
+                        let candidate = read_range::<f32>(
+                            &self.stream,
+                            &pool.recurrent,
+                            (1 + slot_index * 2 + 1 - slot.recurrent_index)
+                                * RECURRENT_STATE_ELEMENTS,
+                            RECURRENT_STATE_ELEMENTS,
+                        )?;
+                        Some((
+                            candidate,
+                            self.context.allocate::<f32>(RECURRENT_STATE_ELEMENTS)?,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let mut snapshots = Vec::with_capacity(token_count);
                 for token in 0..token_count {
                     let compact = self.scratch.output_compact[slot_index][token];
                     let output = position * MAX_REQUESTS * MAX_TOKENS + compact;
                     let final_only = self.gdn_snapshots == GdnSnapshots::Final;
-                    if final_only
-                        && !slot.pending_kind()?.is_prefill()
-                        && self.states[position].gdn().is_some()
-                    {
-                        self.stage_replay(&[(slot_index, token + 1)])?;
-                        self.launch_replay(self.states[position].gdn().expect("GDN"), 1)?;
-                        self.stream.synchronize()?;
-                    }
+                    let diagnostic_row = if let Some((candidate, replayed)) = &diagnostic {
+                        self.stage_replay(&[(slot_index, token + 1)], true)?;
+                        self.launch_replay(self.states[position].gdn().expect("GDN"), 1, replayed)?;
+                        let row =
+                            read_range::<f32>(&self.stream, replayed, 0, RECURRENT_STATE_ELEMENTS)?;
+                        if token + 1 == token_count {
+                            if let Some(element) = row
+                                .iter()
+                                .zip(candidate)
+                                .position(|(a, b)| a.to_bits() != b.to_bits())
+                            {
+                                return Err(ExecutorError::GdnDiagnostic(format!(
+                                    "layer {layer} slot {slot_index} final row {token} differs from replay at element {element}: verify=0x{:08x}, replay=0x{:08x}",
+                                    candidate[element].to_bits(),
+                                    row[element].to_bits()
+                                )));
+                            }
+                            Some(candidate.clone())
+                        } else {
+                            Some(row)
+                        }
+                    } else {
+                        None
+                    };
                     let ple = self.ple.as_ref().filter(|ple| ple.position == position);
                     let mut snapshot = StateSnapshot {
                         streams_bf16: read_range(
@@ -7105,22 +7146,26 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 (slot_index * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
                                 CONV_HISTORY_ELEMENTS,
                             )?;
-                            snapshot.recurrent_f32 = read_range(
-                                &self.stream,
-                                &pool.recurrent,
-                                (1 + slot_index * self.gdn_snapshots.depth()
-                                    + if final_only {
-                                        if slot.pending_kind()?.is_prefill() {
-                                            slot.recurrent_index
+                            snapshot.recurrent_f32 = if let Some(row) = diagnostic_row {
+                                row
+                            } else {
+                                read_range(
+                                    &self.stream,
+                                    &pool.recurrent,
+                                    (1 + slot_index * self.gdn_snapshots.depth()
+                                        + if final_only {
+                                            if slot.pending_kind()?.is_prefill() {
+                                                slot.recurrent_index
+                                            } else {
+                                                1 - slot.recurrent_index
+                                            }
                                         } else {
-                                            1 - slot.recurrent_index
-                                        }
-                                    } else {
-                                        token
-                                    })
-                                    * RECURRENT_STATE_ELEMENTS,
-                                RECURRENT_STATE_ELEMENTS,
-                            )?;
+                                            token
+                                        })
+                                        * RECURRENT_STATE_ELEMENTS,
+                                    RECURRENT_STATE_ELEMENTS,
+                                )?
+                            };
                         }
                         LayerPools::Qsa(caches) => {
                             let scratch = self.qsa.as_ref().expect("QSA scratch");
@@ -7291,9 +7336,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 })
                 .collect();
             if !rejected.is_empty() {
-                let replayed = self.stage_replay(&rejected).and_then(|()| {
+                let replayed = self.stage_replay(&rejected, false).and_then(|()| {
                     for pool in self.states.iter().filter_map(LayerPools::gdn) {
-                        self.launch_replay(pool, rejected.len() as u32)?;
+                        self.launch_replay(pool, rejected.len() as u32, &pool.recurrent)?;
                     }
                     Ok(())
                 });
@@ -7332,13 +7377,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    fn stage_replay(&mut self, rows: &[(usize, usize)]) -> Result<(), ExecutorError> {
+    fn stage_replay(
+        &mut self,
+        rows: &[(usize, usize)],
+        diagnostic: bool,
+    ) -> Result<(), ExecutorError> {
         let indices = self.staging.replay_indices.as_mut_slice()?;
         let lengths = self.staging.replay_lengths.as_mut_slice()?;
         for (row, &(slot, count)) in rows.iter().enumerate() {
             let bank = self.slots[slot].recurrent_index;
             indices[row * MAX_TOKENS] = (1 + slot * 2 + bank) as i32;
-            indices[row * MAX_TOKENS + 1] = (1 + slot * 2 + 1 - bank) as i32;
+            indices[row * MAX_TOKENS + 1] = if diagnostic {
+                0
+            } else {
+                (1 + slot * 2 + 1 - bank) as i32
+            };
             lengths[row] = count as i32;
         }
         self.stream
@@ -7348,7 +7401,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    fn launch_replay(&self, pool: &StatePools<'ctx>, batch: u32) -> Result<(), ExecutorError> {
+    fn launch_replay(
+        &self,
+        pool: &StatePools<'ctx>,
+        batch: u32,
+        target: &DeviceBuffer<'ctx, f32>,
+    ) -> Result<(), ExecutorError> {
         let inputs = pool.replay.as_ref().expect("final storage");
         self.launch(
             "gdn_recurrent_replay",
@@ -7363,7 +7421,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 inputs.v.as_arg(),
                 self.scratch.core.as_arg(),
                 pool.recurrent.as_arg(),
-                pool.recurrent.as_arg(),
+                target.as_arg(),
                 self.scratch.query_starts.as_arg(),
                 self.scratch.replay_indices.as_arg(),
                 self.scratch.replay_lengths.as_arg(),
