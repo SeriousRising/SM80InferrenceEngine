@@ -21,9 +21,10 @@ use crate::executor::mtp::{
     draft_next_round_with_hook, greedy_accept,
 };
 use crate::executor::{
-    DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
-    GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles,
-    MoeBackend, Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
+    DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GdnSnapshots,
+    GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS,
+    MarlinDenseTiles, MoeBackend, Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend,
+    open_host_tensors,
 };
 
 use super::openai::ApiError;
@@ -91,6 +92,7 @@ pub const ENGINE_USAGE: &str = "\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
+ --gdn-snapshots all|final  Recurrent rollback storage (default all; final replays rejected prefixes)\n\
  --gdn-kernels legacy|fused-exact|chunk-prefill  GDN kernels: exact fusion at M<=5, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
@@ -144,6 +146,7 @@ impl EngineConfig {
             | "--gemm"
             | "--hc-kernels"
             | "--gdn-kernels"
+            | "--gdn-snapshots"
             | "--gemm-triton-ops"
             | "--small-gemm"
             | "--cublaslt"
@@ -249,6 +252,7 @@ impl EngineConfig {
             "--gemm" => self.gemm = value,
             "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value)?,
             "--gdn-kernels" => self.options.gdn_kernels = GdnKernels::parse(&value)?,
+            "--gdn-snapshots" => self.options.gdn_snapshots = GdnSnapshots::parse(&value)?,
             "--gemm-triton-ops" => {
                 self.options.gemm_triton_families = GemmFamily::parse_list(&value)?
             }
@@ -3425,6 +3429,20 @@ mod tests {
 
     #[test]
     fn engine_flags_parse_and_cross_check() {
+        for (value, expected) in [("all", GdnSnapshots::All), ("final", GdnSnapshots::Final)] {
+            let mut parsed = EngineConfig::default();
+            assert!(
+                parsed
+                    .apply("--gdn-snapshots", &mut [value.to_owned()].into_iter())
+                    .unwrap()
+            );
+            assert_eq!(parsed.options.gdn_snapshots, expected);
+        }
+        assert!(
+            EngineConfig::default()
+                .apply("--gdn-snapshots", &mut ["last".to_owned()].into_iter())
+                .is_err()
+        );
         let mut config = EngineConfig::default();
         let mut args = [
             "--cuda-graph",

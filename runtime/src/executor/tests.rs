@@ -2832,11 +2832,8 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 33 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + the small-GEMM split-K stage + four fused-HC stages + two fused-GDN stages
-    // + three chunk-GDN stages), three prefill variants, 22 dense variants, and
-    // 2 x 11 MoE variants.
-    assert_eq!(resolved, 33 + 3 + 22 + 22);
+    // 35 kernels, four state variants, 22 dense variants, and 2 x 11 MoE variants.
+    assert_eq!(resolved, 35 + 4 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -12535,4 +12532,289 @@ fn perf_step_batches_several_requests() {
     let expected = golden(20, 4);
     assert_eq!(launches.len(), 2 * expected.len());
     assert_eq!(launches[expected.len()..], expected[..]);
+}
+
+fn final_snapshot_options() -> ExecutorOptions {
+    ExecutorOptions {
+        gdn_snapshots: GdnSnapshots::Final,
+        ..ExecutorOptions::default()
+    }
+}
+
+#[test]
+fn final_gdn_flag_and_memory() {
+    assert_eq!(GdnSnapshots::default(), GdnSnapshots::All);
+    assert_eq!(GdnSnapshots::parse("all").unwrap(), GdnSnapshots::All);
+    assert_eq!(GdnSnapshots::parse("final").unwrap(), GdnSnapshots::Final);
+    assert!(GdnSnapshots::parse("last").is_err());
+    let ctx = context();
+    let dir = kernels();
+    let executor = load_with(&ctx, &tiny_package(), &dir, &final_snapshot_options()).unwrap();
+    assert_eq!(executor.footprint().allocated(), mock::allocated_bytes());
+    let pool = executor.states[0].gdn().unwrap();
+    assert_eq!(
+        pool.recurrent.len(),
+        (1 + 16 * 2) * RECURRENT_STATE_ELEMENTS
+    );
+    assert_eq!(pool.zero_recurrent.len(), 2 * RECURRENT_STATE_ELEMENTS);
+    assert_eq!(
+        executor.footprint().gdn_state,
+        StatePools::device_bytes(GdnSnapshots::Final)
+    );
+    assert_eq!(
+        StatePools::device_bytes(GdnSnapshots::All) - StatePools::device_bytes(GdnSnapshots::Final),
+        51 * RECURRENT_STATE_ELEMENTS * 4 - ReplayInputs::DEVICE_BYTES
+    );
+}
+
+#[test]
+fn final_gdn_full_commit_swaps_without_replay_or_state_copy() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(&ctx, &tiny_package(), &dir, &final_snapshot_options()).unwrap();
+    let request = executor.acquire().unwrap();
+    for round in 0..6 {
+        executor.bench_step(&[decode(request, 5)]).unwrap();
+        let bank = round % 2;
+        assert_eq!(
+            &executor.staging.recurrent_indices.as_slice().unwrap()[..2],
+            &[1 + bank as i32, 2 - bank as i32]
+        );
+        assert_eq!(
+            executor.staging.recurrent_accepted.as_slice().unwrap()[0],
+            1
+        );
+        mock::clear_launches();
+        mock::clear_device_copies();
+        executor.commit(request, 4).unwrap();
+        assert!(mock::launches().is_empty());
+        assert_eq!(executor.slots[0].recurrent_index, 1 - bank);
+        assert!(
+            mock::device_copies()
+                .iter()
+                .all(|copy| copy.bytes < RECURRENT_STATE_ELEMENTS * 4)
+        );
+    }
+    assert_eq!(executor.committed_position(request).unwrap(), 30);
+}
+
+#[test]
+fn final_gdn_mixed_commit_replays_once_per_layer_and_preserves_staged_group() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(
+        &ctx,
+        &range_package(2, false),
+        &dir,
+        &final_snapshot_options(),
+    )
+    .unwrap();
+    let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+    executor
+        .bench_step(&[
+            decode(requests[0], 5),
+            decode(requests[1], 5),
+            decode(requests[2], 3),
+        ])
+        .unwrap();
+    executor.bench_step(&[decode(requests[3], 2)]).unwrap();
+    let staged_indices = executor
+        .staging
+        .recurrent_indices
+        .as_slice()
+        .unwrap()
+        .to_vec();
+    let staged_starts = executor.staging.query_starts.as_slice().unwrap().to_vec();
+    mock::clear_launches();
+    executor
+        .commit_many(&[(requests[2], 1), (requests[0], 0), (requests[1], 4)])
+        .unwrap();
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 3, "one replay per GDN layer");
+    assert!(launches.iter().all(|launch| launch.grid == [1, 4, 2 * 48]));
+    assert_eq!(
+        &executor.staging.replay_lengths.as_slice().unwrap()[..2],
+        &[2, 1]
+    );
+    let indices = executor.staging.replay_indices.as_slice().unwrap();
+    assert_eq!(&indices[..2], &[5, 6]);
+    assert_eq!(&indices[5..7], &[1, 2]);
+    for (position, launch) in launches.iter().enumerate() {
+        let pool = executor.states[position].gdn().unwrap();
+        let inputs = pool.replay.as_ref().unwrap();
+        assert_eq!(launch.arguments[3], inputs.k.address());
+        assert_eq!(launch.arguments[4], inputs.v.address());
+        assert_eq!(launch.arguments[6], pool.recurrent.address());
+        assert_eq!(
+            launch.arguments[9],
+            executor.scratch.replay_indices.address()
+        );
+        assert_eq!(
+            launch.arguments[10],
+            executor.scratch.replay_lengths.address()
+        );
+    }
+    assert_ne!(launches[0].arguments[3], launches[1].arguments[3]);
+    assert_eq!(
+        executor.staging.recurrent_indices.as_slice().unwrap(),
+        staged_indices
+    );
+    assert_eq!(
+        executor.staging.query_starts.as_slice().unwrap(),
+        staged_starts
+    );
+    assert!(executor.slots[3].is_pending());
+    assert_eq!(executor.slots[3].recurrent_index, 0);
+    executor.commit(requests[3], 0).unwrap();
+    assert_eq!(executor.slots[3].recurrent_index, 1);
+    for request in requests {
+        executor.release(request).unwrap();
+    }
+}
+
+#[test]
+fn final_gdn_graph_uses_current_banks_after_full_and_partial_commits() {
+    let ctx = context();
+    let dir = kernels();
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..final_snapshot_options()
+    };
+    let mut executor = load_with(&ctx, &tiny_package(), &dir, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    for (round, accepted) in [4, 1, 0, 3, 4].into_iter().enumerate() {
+        let timing = executor.bench_step(&[decode(request, 5)]).unwrap();
+        assert_eq!(timing.graph.replay, round > 0);
+        assert_eq!(executor.graph_bucket_count(), 1);
+        assert_eq!(
+            executor.staging.recurrent_indices.as_slice().unwrap()[0],
+            1 + (round % 2) as i32
+        );
+        mock::clear_launches();
+        executor.commit(request, accepted).unwrap();
+        assert_eq!(mock::launches().len(), usize::from(accepted < 4));
+        if accepted < 4 {
+            assert_eq!(
+                executor.staging.replay_lengths.as_slice().unwrap()[0],
+                accepted as i32 + 1
+            );
+        }
+        assert_eq!(executor.slots[0].recurrent_index, 1 - round % 2);
+    }
+}
+
+#[test]
+fn final_gdn_prefill_keeps_bank_and_existing_kernels() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(&ctx, &tiny_package(), &dir, &final_snapshot_options()).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.bench_step(&[decode(request, 1)]).unwrap();
+    executor.commit(request, 0).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(request, 20)]).unwrap();
+    assert_eq!(executor.staging.recurrent_indices.as_slice().unwrap()[0], 2);
+    assert!(
+        !mock::launches()
+            .iter()
+            .any(|launch| launch.name == "gdn_conv_prepare_kernel")
+    );
+    mock::clear_launches();
+    executor.commit(request, 19).unwrap();
+    assert!(mock::launches().is_empty());
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    executor.bench_step(&[decode(request, 5)]).unwrap();
+    assert_eq!(
+        &executor.staging.recurrent_indices.as_slice().unwrap()[..2],
+        &[2, 1]
+    );
+    executor.commit(request, 0).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+}
+
+#[test]
+fn final_gdn_cancel_slot_reuse_and_step_error_reset_banks() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(&ctx, &tiny_package(), &dir, &final_snapshot_options()).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.bench_step(&[decode(request, 5)]).unwrap();
+    assert!(matches!(
+        executor.release(request),
+        Err(ExecutorError::StepPending)
+    ));
+    executor.resolve_failed_generation_step(request).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    executor.release(request).unwrap();
+    let reused = executor.acquire().unwrap();
+    assert_eq!(reused.slot_index(), 0);
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+    mock::fail_once(Operation::LaunchKernel);
+    assert!(executor.bench_step(&[decode(reused, 5)]).is_err());
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+    assert!(!executor.slots[0].is_pending());
+    executor.release(reused).unwrap();
+    let fresh = executor.acquire().unwrap();
+    executor.bench_step(&[decode(fresh, 5)]).unwrap();
+    executor.commit(fresh, 1).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+}
+
+#[test]
+fn final_gdn_invalid_commit_batch_has_no_effect() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(&ctx, &tiny_package(), &dir, &final_snapshot_options()).unwrap();
+    let a = executor.acquire().unwrap();
+    let b = executor.acquire().unwrap();
+    executor.bench_step(&[decode(a, 5), decode(b, 3)]).unwrap();
+    mock::clear_launches();
+    assert!(executor.commit_many(&[(a, 1), (b, 3)]).is_err());
+    assert!(mock::launches().is_empty());
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+    assert_eq!(executor.slots[1].recurrent_index, 0);
+    executor.commit_many(&[(a, 1), (b, 2)]).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    assert_eq!(executor.slots[1].recurrent_index, 1);
+}
+
+#[test]
+fn final_gdn_replay_error_does_not_swap_and_can_be_resolved() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(&ctx, &tiny_package(), &dir, &final_snapshot_options()).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.bench_step(&[decode(request, 5)]).unwrap();
+    mock::fail_once(Operation::LaunchKernel);
+    assert!(executor.commit(request, 1).is_err());
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+    assert!(executor.slots[0].is_pending());
+    executor.commit(request, 1).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    executor.release(request).unwrap();
+}
+
+#[test]
+fn final_gdn_reference_downloads_reconstruct_rows_without_changing_committed_bank() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(&ctx, &tiny_package(), &dir, &final_snapshot_options()).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    let output = executor.step(&[decode(request, 5)]).unwrap();
+    assert_eq!(output.layers[0].requests[0].snapshots.len(), 5);
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+    assert_eq!(executor.staging.replay_lengths.as_slice().unwrap()[0], 5);
+    let recurrences: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|launch| launch.name == "gdn_recurrent_prepared_kernel")
+        .collect();
+    assert_eq!(
+        recurrences.len(),
+        6,
+        "verify plus one reconstruction per diagnostic row"
+    );
+    executor.commit(request, 4).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
 }

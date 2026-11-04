@@ -52,7 +52,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 33)
+        self.assertEqual(len(self.manifest["kernels"]), 35)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -62,7 +62,7 @@ class KernelManifestTest(unittest.TestCase):
             extra = {"variants"} if kernel["name"] in {
                 "bf16_gemm", "bf16_gemv_splitk", "bf16_gemv_reduce",
                 "w8a16_gemm", "nvfp4_gate_up", "nvfp4_down",
-                "causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update", "ple_short_conv",
+                "causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update", "ple_short_conv", "gdn_conv_prepare",
             } else set()
             self.assertEqual(set(kernel), build | {"arguments"} | extra)
             for argument in kernel["arguments"]:
@@ -226,6 +226,21 @@ class KernelManifestTest(unittest.TestCase):
         )
         for kernel in (conv, recurrent):
             self.assertNotIn("mma.sync", (self.out / kernel["ptx"]).read_text())
+
+    def test_final_gdn_builds_use_two_banks_and_exact_replay(self):
+        kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
+        for name, replay in (("gdn_recurrent_final", False), ("gdn_recurrent_replay", True)):
+            build = kernels[name]
+            self.assertEqual(build["arguments"], kernels["gdn_recurrent_prepared"]["arguments"])
+            self.assertEqual(build["grid"], "(1, 4, B * 48)")
+            self.assertTrue(build["constexprs"]["FINAL_STATE_ONLY"])
+            self.assertEqual(build["constexprs"]["REPLAY"], replay)
+            self.assertEqual(build["constexprs"]["SNAPSHOT_TOKENS"], 5)
+            self.assertEqual(build["constexprs"]["BV"], kernels["gdn_recurrent_prepared"]["constexprs"]["BV"])
+        conv = kernels["gdn_conv_prepare"]
+        self.assertFalse(conv["constexprs"]["SLOT_INPUTS"])
+        final = next(build for build in conv["variants"] if build["name"] == "final")
+        self.assertTrue(final["constexprs"]["SLOT_INPUTS"])
 
     def test_stateful_prefill_variants_keep_decode_builds_unchanged(self):
         kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}

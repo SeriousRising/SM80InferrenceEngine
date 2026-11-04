@@ -46,6 +46,7 @@ def gdn_conv_prepare_kernel(
     SNAPSHOT_TOKENS: tl.constexpr,
     NP2_STATELEN: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SLOT_INPUTS: tl.constexpr = False,
 ):
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
@@ -137,19 +138,23 @@ def gdn_conv_prepare_kernel(
         acc = acc / (1 + tl.exp(-acc))
         tl.store(o_ptr + token * stride_o_token + idx_feats, acc, mask=mask_w)
         rounded = acc.to(tl.bfloat16).to(tl.float32)
+        prepared_token = token
+        if SLOT_INPUTS:
+            prepared_token = (conv_state_idx - 1) * SNAPSHOT_TOKENS + idx_token
         if chunk < 2 * H:
             normalized = rounded * tl.rsqrt(tl.sum(rounded * rounded) + 1e-6)
             head = chunk
             if chunk < H:
                 normalized *= scale
-                tl.store(q_ptr + token * (H * K) + head * K + tl.arange(0, BLOCK_N), normalized, mask=mask_w)
+                tl.store(q_ptr + prepared_token * (H * K) + head * K + tl.arange(0, BLOCK_N), normalized, mask=mask_w)
             else:
                 head = chunk - H
-                tl.store(k_ptr + token * (H * K) + head * K + tl.arange(0, BLOCK_N), normalized, mask=mask_w)
+                tl.store(k_ptr + prepared_token * (H * K) + head * K + tl.arange(0, BLOCK_N), normalized, mask=mask_w)
         else:
             head = chunk - 2 * H
-            tl.store(v_ptr + token * (HV * V) + head * V + tl.arange(0, BLOCK_N), rounded, mask=mask_w)
+            tl.store(v_ptr + prepared_token * (HV * V) + head * V + tl.arange(0, BLOCK_N), rounded, mask=mask_w)
             gate_offset = token * HV + head
+            prepared_gate = prepared_token * HV + head
             x = tl.load(a_ptr + gate_offset).to(tl.float32) + tl.load(dt_bias_ptr + head).to(tl.float32)
             softplus_x = tl.where(
                 softplus_beta * x <= softplus_threshold,
@@ -157,8 +162,8 @@ def gdn_conv_prepare_kernel(
                 x,
             )
             g = -tl.exp(tl.load(A_log + head).to(tl.float32)) * softplus_x
-            tl.store(decay_ptr + gate_offset, tl.exp(g))
-            tl.store(beta_ptr + gate_offset, tl.sigmoid(tl.load(b_ptr + gate_offset).to(tl.float32)))
+            tl.store(decay_ptr + prepared_gate, tl.exp(g))
+            tl.store(beta_ptr + prepared_gate, tl.sigmoid(tl.load(b_ptr + gate_offset).to(tl.float32)))
 
 
 @triton.jit(do_not_specialize=["N", "T"])
@@ -187,55 +192,71 @@ def gdn_recurrent_prepared_kernel(
     stride_final_state_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
     stride_indices_tok: tl.constexpr,
+    FINAL_STATE_ONLY: tl.constexpr = False,
+    REPLAY: tl.constexpr = False,
+    SNAPSHOT_TOKENS: tl.constexpr = 5,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
-    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
-    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
     all = T
-    T = eos - bos
+    if REPLAY:
+        bos = 0
+        T = tl.load(num_accepted_tokens + i_n).to(tl.int64)
+    else:
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = eos - bos
     if T == 0:
         return
 
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
-    p_q = q + (bos * H + i_h) * K + o_k
-    p_k = k + (bos * H + i_h) * K + o_k
-    p_v = v + (bos * HV + i_hv) * V + o_v
-    p_decay = decay + bos * HV + i_hv
-    p_beta = beta + bos * HV + i_hv
-    p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
-
     mask_k = o_k < K
     mask_v = o_v < V
     mask_h = mask_v[:, None] & mask_k[None, :]
-    i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
+    if FINAL_STATE_ONLY:
+        i_t = 0
+    else:
+        i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(tl.int64)
     if state_idx <= 0:
         return
+    prepared_bos = bos
+    if FINAL_STATE_ONLY:
+        prepared_bos = ((state_idx - 1) // 2) * SNAPSHOT_TOKENS
+    p_q = q + (prepared_bos * H + i_h) * K + o_k
+    p_k = k + (prepared_bos * H + i_h) * K + o_k
+    p_v = v + (prepared_bos * HV + i_hv) * V + o_v
+    p_decay = decay + prepared_bos * HV + i_hv
+    p_beta = beta + prepared_bos * HV + i_hv
+    p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
+
     p_h0 = h0 + state_idx * stride_init_state_token
     p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     b_h = tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     for i_t in range(0, T):
-        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
+        if not REPLAY:
+            b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         b_h *= tl.load(p_decay)
         b_v -= tl.sum(b_h * b_k[None, :], 1)
         b_v *= tl.load(p_beta)
         b_h += b_v[:, None] * b_k[None, :]
-        b_o = tl.sum(b_h * b_q[None, :], 1)
-        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+        if not REPLAY:
+            b_o = tl.sum(b_h * b_q[None, :], 1)
+            tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        final_state_idx = tl.load(
-            ssm_state_indices + i_n * stride_indices_seq + i_t
-        ).to(tl.int64)
-        if final_state_idx > 0:
-            p_ht = ht + final_state_idx * stride_final_state_token
-            p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+        if not FINAL_STATE_ONLY:
+            final_state_idx = tl.load(
+                ssm_state_indices + i_n * stride_indices_seq + i_t
+            ).to(tl.int64)
+            if final_state_idx > 0:
+                p_ht = ht + final_state_idx * stride_final_state_token
+                p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         p_q += H * K
         p_k += H * K
@@ -243,3 +264,9 @@ def gdn_recurrent_prepared_kernel(
         p_v += HV * V
         p_decay += HV
         p_beta += HV
+
+    if FINAL_STATE_ONLY:
+        final_state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + 1).to(tl.int64)
+        p_ht = ht + final_state_idx * stride_final_state_token
+        p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
