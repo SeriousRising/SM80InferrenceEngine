@@ -448,7 +448,8 @@ rounds verify 1 + K rows per request in one flattened step per weight read —
 the lever the stage-2 result pointed at. Without `--mtp`, batched serving is
 stages 1+2 unchanged. `--max-batch 1` and `sm80-generate` are untouched.
 `--pp-pipeline-decode` with MTP is ignored with a log line (verify rounds
-run serially); without MTP it works as in stage 2.
+run serially until stage 7's `--pp-pipeline-mtp`); without MTP it works
+as in stage 2.
 
 ### Design
 
@@ -1182,3 +1183,219 @@ takes ~0.25 ms. The folded downloads and the breakdown stay. The remaining
 cost is the two ranks running back to back; device 1 carries rank 1 plus
 the drafter (~30 ms per round) against device 0's ~21 ms, so pipelining two
 request groups across the devices is the next lever.
+
+## Stage 7 (Unit OOO): pipelined batched MTP across the two devices
+
+CPU/mock complete; GPU pending. `sm80-serve --max-batch N --mtp K
+--pp-pipeline-mtp` (N > 1, default off; ignored with a log line without
+`--max-batch > 1` and `--mtp K`) splits the decoding requests into two
+stable groups and software-pipelines their rounds across the devices:
+while device 1 runs one group's rank-1 verify, acceptance, rank-1 commit
+and drafting, device 0 runs the other group's rank-0 verify. The steady
+bound per pair of half-rounds is about max(device-0 work, device-1 work)
+instead of their sum (~51 ms at the stage-6 operating point: verify 50 ms
+= rank 0 GPU 21.4 + rank 1 GPU 20.9 back to back, draft 7.8 on device 1).
+Unlike stage 2's plain-decode pipelining — which lost because a 4-row
+decode step costs about the same as an 8-row one — verify steps carry
+1 + K rows per request (20 vs 40 rows at batch 8 / K 4) and step time
+does grow with rows there (Unit KKK profile). Without the flag, batched
+MTP is stage 3 unchanged; `--max-batch 1`, `sm80-generate` and plain
+batched decode (including `--pp-pipeline-decode`) are untouched.
+
+### Design and limits
+
+- **Stable groups.** `BatchedMtpBackend` assigns each admitted slot to
+  the smaller of two groups at `admit`; a request never changes group
+  while its slot lives, so joins rebalance the pair and leaves can skew
+  it until new admissions refill the smaller side. Groups are never
+  rebalanced live: if one group empties, rounds take two scheduler
+  steps each (stage, then serial finish) with no overlap but unchanged
+  results.
+- **Cross-call pipeline.** `BatchBackend::mtp_round_pipelined` replaces
+  `mtp_round` when the flag is on. With nothing staged, a call runs only
+  the first present group's rank-0 verify
+  (`BatchedGenerator::verify_rank0_stage`) and returns no outcomes. The
+  next call finishes that group on a scoped device-1 worker
+  (`MtpPipelineRank1Worker`: peer copy, rank-1 step, acceptance, rank-1
+  `commit_many`, `BatchedMtpDrafter::draft_next_round` — HHH's worker
+  pattern, now also owning the drafter) while the calling thread stages
+  the other group on rank 0 (`verify_pipeline_step`), then commits the
+  finished group on rank 0. Returned outcomes cover the finished group
+  only; the staged group's scheduler inputs are snapshotted by the
+  backend, re-presented unchanged next call, and checked against the
+  snapshot.
+- **Payload reuse.** Each group steps as its own flattened batch, so in
+  peer mode its payload is the compact rows from row 0 of rank 0's
+  `streams_a`, copied device-to-device in one contiguous
+  `copy_peer_payload_handle_into_inputs`. Both groups therefore share
+  the same source and destination regions: the worker records a
+  completion event after its copy on rank 1's stream and publishes the
+  raw handle; rank 0 enqueues `cuStreamWaitEvent` on that event before
+  its first launch of the next staged step, exactly HHH's ordering. In
+  host mode the staged payload is the downloaded per-request rows,
+  owned by the pending group.
+- **Commit order.** Per request, every executor (rank 0, rank 1,
+  drafter) sees exactly the unpipelined step/commit sequence with the
+  same accepted indices; only the cross-device interleave changes (a
+  finished group's rank-1 commit lands before its rank-0 commit — the
+  ranks hold independent per-slot state, and the request's next rank-0
+  step starts only after both). The executor already supports stepping
+  other slots while a slot's step is pending (HHH's delayed
+  `commit_many` relies on it): rollback snapshots, step tokens and
+  positions are per slot.
+- **Drain before prefill, release and cancel.** The scheduler drains
+  the staged group (serial device-1 finish, outcomes applied through
+  the usual emission path) before any prefill step — serial or
+  `--batched-prefill` — and inside `cancel`, where the drained tokens
+  of other requests queue ahead of the next step's events and the
+  cancelled request's are discarded. Cost: during admission bursts
+  every prefill turn first pays the staged group's serial rank-1 +
+  draft finish (~15 ms at batch 8 / K 4) with no overlap partner, and
+  decoding stalls meanwhile. Admission itself (slot acquire/zero) does
+  not drain. Errors on either thread clear the pending group and
+  resolve every involved pending step on all three executors before
+  returning, so `release` always works; the engine-death policy is
+  unchanged.
+- **CUDA graphs.** Group shapes are (group size, 1 + K) verify and
+  (group size, 1) draft-chain steps, keying into the existing buckets
+  under the 256 cap and 1 GiB free-memory floor. Uneven-accept absorb
+  steps stay eager as before.
+- **Overlap evidence.** The batched-MTP acceptance log line gains,
+  when any concurrent step ran in the interval:
+  `; pipeline (N concurrent steps): step X ms, device0 Y ms, device1 Z
+  ms, overlap W ms` — host wall times per concurrent step (device0 =
+  rank-0 stage + rank-0 commit; device1 = the worker's peer copy,
+  rank-1 step, accept, commit and drafting; overlap = device0 +
+  device1 − step wall). The verify/draft terms remain the per-group
+  sums, comparable with the serial line.
+
+Correctness: per request, the pipelined round is the unpipelined round
+over a smaller flattened batch, so generated ids must equal unpipelined
+batched MTP with the same group composition. The only sanctioned
+divergence is the stage-1 flattened-M effect (§Correctness argument):
+half-batch GEMM shapes may round differently and flip a 1-step near-tie
+argmax; anything else is a routing, payload or commit bug.
+
+### CPU evidence
+
+All mock-backed (`cargo test`), with distinct per-request inputs,
+`mock::enable_upload_contents`, `queue_download_contents` and
+`mock::stream_log`:
+
+- `executor::tests::batched_mtp_pipeline_matches_unpipelined_per_request`:
+  the real generator + drafter + `BatchedMtpBackend` on the mock
+  driver, 2–6 requests, 3 rounds, planned accepts `(i + r) % 5` mixing
+  0..=4 in one round; pipelined (host and peer) records — emitted
+  tokens, accepted counts, next drafts, and rank-0/rank-1/drafter
+  positions after every round — equal the unpipelined run exactly,
+  against an independent position oracle (prompt 3 + Σ(accepted + 1)).
+- `executor::tests::batched_mtp_pipeline_routes_rows_and_waits_on_peer_payload`:
+  distinct currents/drafts and distinct queued payload rows per group;
+  each slot's staged `[current, drafts...]` on both ranks, per-group
+  row-to-request maps, host-mode rank-1 payload rows arriving per group
+  in order, and in peer mode one contiguous copy per group with the
+  copy → record → `cuStreamWaitEvent` (rank-0 stream, that exact event)
+  → next launch order from `stream_log`, the wait placed before the
+  staged step that reuses the payload rows.
+- `executor::tests::batched_mtp_pipeline_error_leaves_no_pending_step`:
+  injected copy/download failures during staging, inside the concurrent
+  step (either thread) and inside the drain, in host and peer modes:
+  the call errors, no group stays pending, every slot releases, and a
+  fresh slot completes a full staged + drained round.
+- Scheduler (fake pipelined backend with the same snapshot contract):
+  concurrent == solo MTP for 2–6 requests with per-slot
+  accepts/positions; cancel with a group staged drains it, frees
+  capacity and a late joiner stays solo-identical; the first prefill
+  after a join runs only once drained; an injected round failure
+  leaves no pending group and fresh work is solo-identical. HTTP:
+  concurrent == sequential text/usage and disconnect recovery through
+  the pipelined fake. `MtpRoundTiming` pipeline fields have a
+  synthetic-instant per-device/overlap test.
+- Mutations applied, observed failing, reverted: (1) accepting every
+  request against request 0's drafts in the device-1 finish → the
+  equality test fails (accepted counts diverge); (2) rank-1 commit
+  count +1 (clamped) → the equality test fails on committed positions;
+  (3) host-mode rank-1 inputs always sliced from payload row 0 → the
+  routing test fails on rank-1 payload bytes; (4) dropping rank 0's
+  `cuStreamWaitEvent` before the staged step → the routing test fails
+  ("rank 0 waits once, before reusing the payload").
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window and the stage-1 `$ENGINE` plus stage-3
+`$MTP` environment above. Build this branch, then run matched A/B
+servers (pipelined vs not) on the same binary and flags. Reference
+points (stage 6 / Unit MMM+NNN, `--max-batch 8 --mtp 4
+--batched-prefill`): decode_c1_256 ≈ 154-155 tok/s, decode_c8 ≈ 385-387
+aggregate with per-user decode median ≈ 65.7; vLLM matched
+greedy-nothink 144.8 / 468.0 / 76.5. At `--max-batch 16`: decode_c16 ≈
+471.5 (MMM) / 459.6 (NNN binary).
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+MTP="--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json"
+for mode in off on; do
+  extra=""
+  [ "$mode" = on ] && extra="--pp-pipeline-mtp"
+  cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+    --max-batch 8 --batched-prefill $extra $MTP $ENGINE > "$GEN/ooo-serve-b8-${mode}.log" 2>&1 &
+  server=$!
+  curl -fsS http://127.0.0.1:18431/health || exit
+  (cd .. && python3 tools/bench_suite.py \
+    --base-url http://127.0.0.1:18431/v1 \
+    --label native-ooo-b8-${mode} --cells decode_c1_256,decode_c8 \
+    --sampling greedy-nothink \
+    --output .local/generation/ooo-bench-b8-${mode}.json) || exit
+  grep "batched MTP acceptance" "$GEN/ooo-serve-b8-${mode}.log" | tail -3
+  kill -TERM "$server"; wait "$server" || true
+done
+# c16 at --max-batch 16, both modes (same loop with --max-batch 16 and
+# --cells decode_c16; the bench harness cell name for 16-way decode).
+```
+
+Required gates:
+
+1. **Throughput and overlap.** Report decode_c1_256 and decode_c8
+   aggregate + per-user decode median with and without
+   `--pp-pipeline-mtp` at `--max-batch 8 --mtp 4 --batched-prefill`,
+   and decode_c16 at `--max-batch 16` in both modes, against the
+   stage-6 numbers above and vLLM's matched 468.0 / 76.5. The
+   mechanism gate is the acceptance log line's pipeline segment from
+   the `on` run: it must show concurrent steps with overlap materially
+   above zero — device0 + device1 well above the step wall (the
+   steady-state expectation is a step wall near max(device0, device1);
+   the serial check is that `off` prints no pipeline segment).
+   Acceptance (mean accepted/emitted) must be unchanged between modes
+   beyond run noise. Any bench `errors>0`, a `/health` 503, or a
+   request log line without a finish status is a fail, not a
+   throughput number. Also check the graph counters: per-group verify
+   (b4 at 5 rows for batch 8) and draft-chain shapes replay after
+   capture; free memory must respect the 1 GiB floor.
+2. **Ids: 6 prompts solo vs concurrent.** The six stage-3/4 prompts
+   sequentially, then all at once, on the `--pp-pipeline-mtp` server,
+   and against the `off` server: pipelined ids must equal unpipelined
+   batched-MTP ids. A divergence is accepted only as a proven 1-step
+   near-tie explained by the half-batch GEMM shapes (solo margins via
+   `sm80-generate --record-margins`, §Correctness argument); anything
+   else is a routing/payload/commit bug. Repeat the concurrent pass
+   with `--pp-peer off` to cover host payload staging.
+3. **Reset check.** The stage-3 sequence on the pipelined server:
+   hash prompt, concurrent 2,629-token request (prefill drains the
+   pipeline each turn), concurrent aborted stream (cancel drains),
+   hash again, then eight concurrent hashes — byte-identical replies
+   and logged ids, `/health` 200 throughout, every target and drafter
+   slot reusable.
+4. **Controls.** Without `--pp-pipeline-mtp` the same binary
+   reproduces the stage-6 row (ids identical, throughput in noise);
+   `--max-batch 8` without `--mtp` (plain decode, and with
+   `--pp-pipeline-decode`) serves unchanged; `--max-batch 1` with the
+   full MTP flag set reproduces the single-stream smoke and ids;
+   `sm80-generate` steam/long ids identical to main.
+   `--pp-pipeline-mtp` without `--mtp` or at `--max-batch 1` logs that
+   it is ignored and still serves correctly.
+
+Do not make `--pp-pipeline-mtp` the default on the bench alone: the
+overlap segment in the log, the ids gate and the reset gate are the
+contract, and a c8 regression (the stage-2 lesson: splitting can lose
+when step time does not grow with rows) keeps it opt-in.

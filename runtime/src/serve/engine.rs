@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::cuda::Context;
 use crate::execution_package::ExecutionPackage;
 use crate::executor::generate::{
-    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, PeerAccess, PpPayloadMode,
-    PpPeerRequest, TwoRankGenerator,
+    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpPipelineFinish, PeerAccess,
+    PendingVerify, PpPayloadMode, PpPeerRequest, TwoRankGenerator,
 };
 use crate::executor::mtp::{
     BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter,
@@ -22,7 +22,7 @@ use crate::executor::mtp::{
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
-    GemmFamily, HcKernels, Layer0Executor, MAX_STEP_TOKENS, MoeBackend, Request,
+    GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS, MoeBackend, Request,
     W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
 };
 
@@ -1016,7 +1016,7 @@ pub struct BatchPrefillOutcome {
 /// must leave no pending executor step behind when they return an
 /// error, so `release` always works afterwards.
 pub trait BatchBackend {
-    type Slot: Copy;
+    type Slot: Copy + Eq;
     fn admit(&mut self) -> Result<Self::Slot, ApiError>;
     /// Steps one prefill chunk and returns the token after its last row.
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
@@ -1083,6 +1083,43 @@ pub trait BatchBackend {
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let _ = inputs;
         Err(ApiError::internal("batched backend has no MTP drafter"))
+    }
+
+    /// Pipelined batched MTP (Unit OOO, `--pp-pipeline-mtp`): when
+    /// true, the scheduler drives `mtp_round_pipelined` instead of
+    /// `mtp_round`, and drains the pipeline before prefill steps and
+    /// releases. Default off; every other path is unchanged.
+    fn mtp_pipeline_enabled(&self) -> bool {
+        false
+    }
+
+    /// One pipelined step over every decoding `(slot, current,
+    /// drafts)` input: completes the group whose rank-0 verify was
+    /// staged by the previous call (rank 1 + draft on device 1)
+    /// while staging the other group's rank-0 verify (device 0).
+    /// Returns outcomes only for the completed group's slots; the
+    /// staged group's inputs are snapshotted by the backend and must
+    /// be presented unchanged on the next call. The default is one
+    /// whole `mtp_round` (correct, unpipelined).
+    fn mtp_round_pipelined(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
+        Ok(slots.into_iter().zip(self.mtp_round(inputs)?).collect())
+    }
+
+    /// Whether a staged group is waiting for its device-1 half.
+    fn mtp_pipeline_pending(&self) -> bool {
+        false
+    }
+
+    /// Completes the staged group serially and returns its outcomes
+    /// (empty when nothing is pending). The scheduler drains before
+    /// any prefill step and before releasing a slot, so no executor
+    /// step is ever pending across those operations.
+    fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1248,6 +1285,12 @@ struct MtpRoundTiming {
     gap_seconds: f64,
     gaps: u64,
     verify_phases: VerifyPhaseTiming,
+    /// Concurrent pipeline steps (Unit OOO) and their wall/device
+    /// split; `device0 + device1 - wall` per step is the overlap.
+    pipeline_calls: u64,
+    pipeline_wall_seconds: f64,
+    pipeline_device0_seconds: f64,
+    pipeline_device1_seconds: f64,
     last_round_end: Option<std::time::Instant>,
 }
 
@@ -1260,6 +1303,10 @@ struct MtpTimingInterval {
     gap_seconds: f64,
     gaps: u64,
     verify_phases: VerifyPhaseTiming,
+    pipeline_calls: u64,
+    pipeline_wall_seconds: f64,
+    pipeline_device0_seconds: f64,
+    pipeline_device1_seconds: f64,
 }
 
 impl MtpTimingInterval {
@@ -1273,6 +1320,23 @@ impl MtpTimingInterval {
 
     fn gap_ms_per_gap(&self) -> f64 {
         1e3 * self.gap_seconds / self.gaps.max(1) as f64
+    }
+
+    fn pipeline_wall_ms_per_step(&self) -> f64 {
+        1e3 * self.pipeline_wall_seconds / self.pipeline_calls.max(1) as f64
+    }
+
+    fn pipeline_device0_ms_per_step(&self) -> f64 {
+        1e3 * self.pipeline_device0_seconds / self.pipeline_calls.max(1) as f64
+    }
+
+    fn pipeline_device1_ms_per_step(&self) -> f64 {
+        1e3 * self.pipeline_device1_seconds / self.pipeline_calls.max(1) as f64
+    }
+
+    fn pipeline_overlap_ms_per_step(&self) -> f64 {
+        self.pipeline_device0_ms_per_step() + self.pipeline_device1_ms_per_step()
+            - self.pipeline_wall_ms_per_step()
     }
 }
 
@@ -1298,6 +1362,32 @@ impl MtpRoundTiming {
         self.calls += 1;
     }
 
+    /// A pipelined group finished: `verify_seconds` is the group's
+    /// rank-0 stage wall (spent in the staging call) plus its rank-1
+    /// wall, so verify/draft stay comparable with the serial sums;
+    /// the concurrent step's own split goes to the pipeline fields
+    /// via [`Self::pipeline_step_ended`].
+    fn pipeline_round_ended(
+        &mut self,
+        verify_seconds: f64,
+        draft_seconds: f64,
+        round_end: std::time::Instant,
+        verify: &BatchedVerifyTiming,
+    ) {
+        self.verify_seconds += verify_seconds;
+        self.draft_seconds += draft_seconds;
+        self.verify_phases.push(verify);
+        self.last_round_end = Some(round_end);
+        self.calls += 1;
+    }
+
+    fn pipeline_step_ended(&mut self, step: &crate::executor::generate::MtpPipelineStepTiming) {
+        self.pipeline_calls += 1;
+        self.pipeline_wall_seconds += step.wall_seconds;
+        self.pipeline_device0_seconds += step.device0_seconds;
+        self.pipeline_device1_seconds += step.device1_seconds;
+    }
+
     /// Every admitted slot was released (prefilling requests count as
     /// admitted): the next round starts a fresh batch, so the idle wait for
     /// it is not a gap. A serial prefill that overlaps no decode round still
@@ -1317,6 +1407,10 @@ impl MtpRoundTiming {
             gap_seconds: self.gap_seconds,
             gaps: self.gaps,
             verify_phases: self.verify_phases,
+            pipeline_calls: self.pipeline_calls,
+            pipeline_wall_seconds: self.pipeline_wall_seconds,
+            pipeline_device0_seconds: self.pipeline_device0_seconds,
+            pipeline_device1_seconds: self.pipeline_device1_seconds,
         };
         self.calls = 0;
         self.verify_seconds = 0.0;
@@ -1324,6 +1418,10 @@ impl MtpRoundTiming {
         self.gap_seconds = 0.0;
         self.gaps = 0;
         self.verify_phases = VerifyPhaseTiming::default();
+        self.pipeline_calls = 0;
+        self.pipeline_wall_seconds = 0.0;
+        self.pipeline_device0_seconds = 0.0;
+        self.pipeline_device1_seconds = 0.0;
         interval
     }
 }
@@ -1336,6 +1434,17 @@ impl MtpRoundTiming {
 /// request. A verify or drafter error resolves every involved pending
 /// step on all three executors before returning — the generator and
 /// drafter each resolve their own — so `release` always works.
+/// One pipelined group between its rank-0 stage and its device-1
+/// finish: the scheduler-facing slot snapshot (inputs were consumed
+/// by the staged step and must be re-presented unchanged) plus the
+/// generator's pending verify.
+struct PendingMtpGroup {
+    group: u8,
+    slots: Vec<BatchedMtpSlot>,
+    inputs: Vec<(i64, Vec<i32>)>,
+    verify: PendingVerify,
+}
+
 pub struct BatchedMtpBackend {
     generator: BatchedGenerator<'static, 'static>,
     drafter: BatchedMtpDrafter<'static>,
@@ -1349,6 +1458,15 @@ pub struct BatchedMtpBackend {
     /// Admitted slots not yet released; reaching zero means the batch
     /// drained, which ends gap accounting until the next batch.
     live_slots: usize,
+    /// Pipelined MTP (`--pp-pipeline-mtp`, Unit OOO), default off.
+    pipeline_mtp: bool,
+    /// Stable group (0 or 1) per live slot, indexed by the target's
+    /// rank-0 slot index and checked against the full request
+    /// identity. Assigned at admit to the smaller group; a request
+    /// never changes group while its slot lives.
+    groups: [Option<(Request, u8)>; MAX_REQUESTS],
+    /// The group whose rank-0 verify is staged, if any.
+    pending: Option<PendingMtpGroup>,
 }
 
 impl BatchedMtpBackend {
@@ -1370,7 +1488,98 @@ impl BatchedMtpBackend {
             logged_stats: MtpAcceptanceStats::default(),
             timing: MtpRoundTiming::default(),
             live_slots: 0,
+            pipeline_mtp: false,
+            groups: [None; MAX_REQUESTS],
+            pending: None,
         })
+    }
+
+    /// Enables pipelined batched MTP (`--pp-pipeline-mtp`): two
+    /// stable request groups alternate across the devices. Default
+    /// off keeps `mtp_round` exactly as before.
+    pub fn with_pipeline_mtp(mut self, enabled: bool) -> Self {
+        self.pipeline_mtp = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pipeline_mtp(&mut self, enabled: bool) {
+        self.pipeline_mtp = enabled;
+    }
+
+    /// The stable pipeline group of a live slot, assigned at admit.
+    /// A slot with no entry (backend built before admission tracked
+    /// groups cannot happen — every slot comes from `admit`) is
+    /// assigned to the smaller group on first sight.
+    fn group_of(&mut self, slot: BatchedMtpSlot) -> u8 {
+        let index = slot.target.rank0.slot_index();
+        if let Some((request, group)) = self.groups[index]
+            && request == slot.target.rank0
+        {
+            return group;
+        }
+        let group = self.smaller_group();
+        self.groups[index] = Some((slot.target.rank0, group));
+        group
+    }
+
+    fn smaller_group(&self) -> u8 {
+        let mut counts = [0usize; 2];
+        for entry in self.groups.iter().flatten() {
+            counts[usize::from(entry.1)] += 1;
+        }
+        u8::from(counts[1] < counts[0])
+    }
+
+    /// Records a finished pipelined group (timing + acceptance) and
+    /// pairs its outcomes with their slots.
+    fn finish_pipeline_outcomes(
+        &mut self,
+        slots: Vec<BatchedMtpSlot>,
+        finish: MtpPipelineFinish,
+    ) -> Vec<(BatchedMtpSlot, MtpRoundOutcome)> {
+        let round_end = std::time::Instant::now();
+        self.timing.pipeline_round_ended(
+            finish.rank0_wall_seconds + finish.verify_wall_seconds,
+            finish.draft_wall_seconds,
+            round_end,
+            &finish.timing,
+        );
+        let counts: Vec<_> = finish
+            .outcomes
+            .iter()
+            .map(|outcome| (outcome.accepted.count, outcome.accepted.emitted.len()))
+            .collect();
+        let outcomes: Vec<_> = slots
+            .into_iter()
+            .zip(finish.outcomes)
+            .zip(finish.next_drafts)
+            .map(|((slot, outcome), drafts)| {
+                (
+                    slot,
+                    MtpRoundOutcome {
+                        emitted: outcome.accepted.emitted,
+                        accepted: outcome.accepted.count,
+                        next_drafts: drafts,
+                    },
+                )
+            })
+            .collect();
+        self.note_acceptance(&counts);
+        outcomes
+    }
+
+    /// Error cleanup for the pipelined paths: drop the pending group
+    /// and resolve every involved target slot on both ranks. The
+    /// drafter resolves its own pending steps inside its calls, and
+    /// a group that reached its drafter round has no drafter step
+    /// pending, so every slot stays releasable.
+    fn reset_pipeline_pending(&mut self, extra: &[BatchedMtpSlot]) {
+        let mut requests: Vec<BatchedRequest> = extra.iter().map(|slot| slot.target).collect();
+        if let Some(pending) = self.pending.take() {
+            requests.extend(pending.slots.iter().map(|slot| slot.target));
+        }
+        self.generator.resolve_pending_requests(&requests);
     }
 
     pub fn stats(&self) -> MtpAcceptanceStats {
@@ -1397,7 +1606,12 @@ impl BatchBackend for BatchedMtpBackend {
         match self.drafter.admit() {
             Ok(drafter) => {
                 self.live_slots += 1;
-                Ok(BatchedMtpSlot { target, drafter })
+                let slot = BatchedMtpSlot { target, drafter };
+                // Stable pipeline group for the slot's whole life:
+                // the smaller group, so joins rebalance the pair.
+                let group = self.smaller_group();
+                self.groups[target.rank0.slot_index()] = Some((target.rank0, group));
+                Ok(slot)
             }
             Err(error) => {
                 let _ = self.generator.release(target);
@@ -1425,8 +1639,14 @@ impl BatchBackend for BatchedMtpBackend {
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         // Both releases are attempted even when the first fails; the
         // first error wins (as in `BatchedGenerator::release`).
+        // The scheduler drains the pipeline before releasing, so no
+        // slot is released with a staged verify pending.
         let target = self.generator.release(slot.target);
         let drafter = self.drafter.release(slot.drafter);
+        let index = slot.target.rank0.slot_index();
+        if matches!(self.groups[index], Some((request, _)) if request == slot.target.rank0) {
+            self.groups[index] = None;
+        }
         self.live_slots = self.live_slots.saturating_sub(1);
         if self.live_slots == 0 {
             self.timing.batch_drained();
@@ -1570,23 +1790,187 @@ impl BatchBackend for BatchedMtpBackend {
         let round_end = std::time::Instant::now();
         self.timing
             .round_ended(verify_started, draft_started, round_end, &verify_timing);
-        let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
-        let mut outcomes = Vec::with_capacity(inputs.len());
-        for (outcome, drafts) in verified.into_iter().zip(next_drafts) {
-            self.stats.rounds += 1;
-            self.stats.accepted_drafts += outcome.accepted.count as u64;
-            self.stats.emitted_tokens += outcome.accepted.emitted.len() as u64;
-            outcomes.push(MtpRoundOutcome {
+        let counts: Vec<_> = verified
+            .iter()
+            .map(|outcome| (outcome.accepted.count, outcome.accepted.emitted.len()))
+            .collect();
+        let outcomes: Vec<_> = verified
+            .into_iter()
+            .zip(next_drafts)
+            .map(|(outcome, drafts)| MtpRoundOutcome {
                 emitted: outcome.accepted.emitted,
                 accepted: outcome.accepted.count,
                 next_drafts: drafts,
-            });
+            })
+            .collect();
+        self.note_acceptance(&counts);
+        Ok(outcomes)
+    }
+
+    fn mtp_pipeline_enabled(&self) -> bool {
+        self.pipeline_mtp
+    }
+
+    fn mtp_pipeline_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn mtp_round_pipelined(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        if inputs.is_empty() {
+            return Err(ApiError::internal(
+                "pipelined MTP round needs at least one input",
+            ));
         }
-        // rounds grows by the batch size per call, so log on crossing an
-        // interval. Values are the delta since the previous log line
-        // (except the leading cumulative round count), and gaps only
-        // span live batches, so an idle period between batches never
-        // inflates `gap to next`.
+        // Partition by stable group, preserving scheduler order
+        // within each group (the group steps as its own flattened
+        // batch, exactly like an unpipelined call over those slots).
+        let mut by_group: [Vec<(BatchedMtpSlot, i64, Vec<i32>)>; 2] = [Vec::new(), Vec::new()];
+        for (slot, current, drafts) in inputs {
+            let group = self.group_of(*slot);
+            by_group[usize::from(group)].push((*slot, *current, drafts.clone()));
+        }
+        let started = std::time::Instant::now();
+        self.timing.round_started(started);
+        let Some(pending) = self.pending.take() else {
+            // Pipeline fill: stage the first present group on rank 0;
+            // its outcomes land on the next call.
+            let group = if by_group[0].is_empty() { 1 } else { 0 };
+            let start = std::mem::take(&mut by_group[usize::from(group)]);
+            let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = start
+                .iter()
+                .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
+                .collect();
+            return match self.generator.verify_rank0_stage(&verify_inputs) {
+                Ok(verify) => {
+                    self.pending = Some(PendingMtpGroup {
+                        group,
+                        slots: start.iter().map(|(slot, _, _)| *slot).collect(),
+                        inputs: start
+                            .into_iter()
+                            .map(|(_, current, drafts)| (current, drafts))
+                            .collect(),
+                        verify,
+                    });
+                    Ok(Vec::new())
+                }
+                Err(error) => Err(internal(error)),
+            };
+        };
+        // The pending group's slots must be re-presented with the
+        // exact inputs their staged step consumed; the scheduler
+        // never touches a staged request's current token or drafts,
+        // so a mismatch is a scheduler bug, never a new round.
+        let presented = &by_group[usize::from(pending.group)];
+        let snapshot_ok = presented.len() == pending.slots.len()
+            && presented
+                .iter()
+                .zip(&pending.slots)
+                .zip(&pending.inputs)
+                .all(
+                    |(((slot, current, drafts), staged), (staged_current, staged_drafts))| {
+                        slot == staged && current == staged_current && drafts == staged_drafts
+                    },
+                );
+        if !snapshot_ok {
+            self.pending = Some(pending);
+            self.reset_pipeline_pending(&[]);
+            return Err(ApiError::internal(
+                "pipelined MTP inputs changed for a staged request",
+            ));
+        }
+        let finish_slots = pending.slots.clone();
+        let finish_drafter_slots: Vec<_> = finish_slots.iter().map(|slot| slot.drafter).collect();
+        let start = std::mem::take(&mut by_group[usize::from(1 - pending.group)]);
+        if start.is_empty() {
+            // Only the staged group is decoding: finish it serially
+            // (no overlap partner this call).
+            return match self.generator.verify_finish_pending(
+                &mut self.drafter,
+                pending.verify,
+                &finish_drafter_slots,
+                self.draft_count,
+            ) {
+                Ok(finish) => Ok(self.finish_pipeline_outcomes(finish_slots, finish)),
+                Err(error) => Err(internal(error)),
+            };
+        }
+        let start_inputs: Vec<(BatchedRequest, i64, &[i32])> = start
+            .iter()
+            .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
+            .collect();
+        let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
+        match self.generator.verify_pipeline_step(
+            &mut self.drafter,
+            pending.verify,
+            &finish_drafter_slots,
+            &start_inputs,
+            self.draft_count,
+        ) {
+            Ok((verify, finish, step_timing)) => {
+                self.timing.pipeline_step_ended(&step_timing);
+                self.pending = Some(PendingMtpGroup {
+                    group: 1 - pending.group,
+                    slots: start_slots,
+                    inputs: start
+                        .into_iter()
+                        .map(|(_, current, drafts)| (current, drafts))
+                        .collect(),
+                    verify,
+                });
+                Ok(self.finish_pipeline_outcomes(finish_slots, finish))
+            }
+            Err(error) => {
+                // The pending snapshot is already consumed; resolve
+                // every involved slot explicitly so nothing stays
+                // pending on either rank.
+                let mut involved = finish_slots;
+                involved.extend(start_slots);
+                self.reset_pipeline_pending(&involved);
+                Err(internal(error))
+            }
+        }
+    }
+
+    fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let Some(pending) = self.pending.take() else {
+            return Ok(Vec::new());
+        };
+        let started = std::time::Instant::now();
+        self.timing.round_started(started);
+        let slots = pending.slots.clone();
+        let drafter_slots: Vec<_> = slots.iter().map(|slot| slot.drafter).collect();
+        match self.generator.verify_finish_pending(
+            &mut self.drafter,
+            pending.verify,
+            &drafter_slots,
+            self.draft_count,
+        ) {
+            Ok(finish) => Ok(self.finish_pipeline_outcomes(slots, finish)),
+            Err(error) => Err(internal(error)),
+        }
+    }
+}
+
+impl BatchedMtpBackend {
+    /// Acceptance accounting and the periodic log line, shared by the
+    /// serial and pipelined round paths. `rounds` grows by the batch
+    /// (or group) size per call, so log on crossing an interval.
+    /// Values are the delta since the previous log line (except the
+    /// leading cumulative round count), and gaps only span live
+    /// batches, so an idle period between batches never inflates
+    /// `gap to next`.
+    fn note_acceptance(&mut self, rounds: &[(usize, usize)]) {
+        let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
+        for &(accepted, emitted) in rounds {
+            self.stats.rounds += 1;
+            self.stats.accepted_drafts += accepted as u64;
+            self.stats.emitted_tokens += emitted as u64;
+        }
         if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
             let interval = self.timing.take_interval();
             let rounds = self.stats.rounds - self.logged_stats.rounds;
@@ -1594,13 +1978,26 @@ impl BatchBackend for BatchedMtpBackend {
             let emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
             self.logged_stats = self.stats;
             let phases = interval.verify_phases.per_call_ms(interval.calls);
+            let pipeline = if interval.pipeline_calls > 0 {
+                format!(
+                    "; pipeline ({} concurrent steps): step {:.2} ms, device0 {:.2} ms, \
+                     device1 {:.2} ms, overlap {:.2} ms",
+                    interval.pipeline_calls,
+                    interval.pipeline_wall_ms_per_step(),
+                    interval.pipeline_device0_ms_per_step(),
+                    interval.pipeline_device1_ms_per_step(),
+                    interval.pipeline_overlap_ms_per_step(),
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
                 "sm80-serve: batched MTP acceptance after {} request-rounds (last {}): \
                  mean accepted {:.3}/{}, mean emitted {:.3} tokens/round; \
                  per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms; \
                  verify phases ms: r0 stage {:.2}, ple gather {:.2}, dequant {:.2}, upload {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}, payload {:.2}; \
                  peer {:.2}; r1 stage {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}; \
-                 argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}",
+                 argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}{pipeline}",
                 self.stats.rounds,
                 rounds,
                 accepted as f64 / rounds.max(1) as f64,
@@ -1631,7 +2028,6 @@ impl BatchBackend for BatchedMtpBackend {
                 phases.commit_rank1_seconds,
             );
         }
-        Ok(outcomes)
     }
 }
 
@@ -1664,6 +2060,10 @@ pub struct BatchedScheduler<B: BatchBackend> {
     requests: Vec<SchedRequest<B::Slot>>,
     prefill_turn: bool,
     batched_prefill: bool,
+    /// Events produced by a pipeline drain inside `cancel` (which
+    /// has no event channel); flushed at the next `step`, ahead of
+    /// that step's own events, so per-request order is preserved.
+    queued_events: Vec<BatchEvent>,
 }
 
 impl<B: BatchBackend> BatchedScheduler<B> {
@@ -1683,6 +2083,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             requests: Vec::new(),
             prefill_turn: true,
             batched_prefill: false,
+            queued_events: Vec::new(),
         }
     }
 
@@ -1794,28 +2195,69 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         let draft_count = self.backend.draft_count();
         let mut inputs = Vec::new();
-        let mut ids = Vec::new();
         for request in self.requests.iter().filter(|request| request.decoding) {
             if request.drafts.len() != draft_count {
                 return Err(ApiError::internal(
                     "decoding request has no drafts for its MTP round",
                 ));
             }
-            ids.push(request.id);
             inputs.push((
                 request.slot,
                 i64::from(request.last_token),
                 request.drafts.clone(),
             ));
         }
-        let outcomes = self.backend.mtp_round(&inputs)?;
-        if outcomes.len() != ids.len() {
-            return Err(ApiError::internal(
-                "batched MTP backend returned the wrong outcome count",
-            ));
+        // Pipelined rounds return outcomes for the completed group
+        // only; the staged group's requests keep their current token
+        // and drafts untouched for the next call.
+        let outcomes = if self.backend.mtp_pipeline_enabled() {
+            self.backend.mtp_round_pipelined(&inputs)?
+        } else {
+            let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
+            let outcomes = self.backend.mtp_round(&inputs)?;
+            if outcomes.len() != slots.len() {
+                return Err(ApiError::internal(
+                    "batched MTP backend returned the wrong outcome count",
+                ));
+            }
+            slots.into_iter().zip(outcomes).collect()
+        };
+        self.apply_mtp_outcomes(outcomes, None, events)
+    }
+
+    /// Completes any staged pipelined group and applies its
+    /// outcomes. Called before prefill steps (both ranks and the
+    /// drafter must be free of pending steps, and rank 0's payload
+    /// rows must not be overwritten) and from `cancel` (a staged
+    /// slot cannot be released). The cost: while requests are being
+    /// admitted, every prefill turn first pays the staged group's
+    /// serial device-1 finish with no overlap partner.
+    fn drain_mtp_pipeline(
+        &mut self,
+        discard: Option<u64>,
+        events: &mut Vec<BatchEvent>,
+    ) -> Result<(), ApiError> {
+        if !self.backend.mtp_pipeline_pending() {
+            return Ok(());
         }
+        let outcomes = self.backend.mtp_pipeline_drain()?;
+        self.apply_mtp_outcomes(outcomes, discard, events)
+    }
+
+    /// Emits one round's outcomes per request: tokens truncated at
+    /// the cap and first EOS, next drafts kept, finished requests
+    /// released — the serial engine's per-round rule. `discard`
+    /// suppresses one request's events and finish (the cancel drain:
+    /// its client is gone and `cancel` releases it).
+    fn apply_mtp_outcomes(
+        &mut self,
+        outcomes: Vec<(B::Slot, MtpRoundOutcome)>,
+        discard: Option<u64>,
+        events: &mut Vec<BatchEvent>,
+    ) -> Result<(), ApiError> {
+        let draft_count = self.backend.draft_count();
         let mut finished = Vec::new();
-        for (id, outcome) in ids.into_iter().zip(outcomes) {
+        for (slot, outcome) in outcomes {
             if outcome.emitted.is_empty() || outcome.accepted >= outcome.emitted.len() {
                 return Err(ApiError::internal(
                     "batched MTP backend returned an invalid round outcome",
@@ -1824,8 +2266,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let request = self
                 .requests
                 .iter_mut()
-                .find(|request| request.id == id)
-                .expect("decoding ids collected from requests");
+                .find(|request| request.slot == slot)
+                .expect("round outcomes collected from requests");
+            let id = request.id;
+            if discard == Some(id) {
+                continue;
+            }
             let remaining = request.max_tokens - request.generated;
             let mut stop = false;
             for token in outcome.emitted.iter().take(remaining) {
@@ -1909,6 +2355,17 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
+        if !self.requests.iter().any(|request| request.id == id) {
+            return Ok(());
+        }
+        // A staged pipelined group holds pending executor steps, so
+        // no slot can be released until it finishes. Drain first:
+        // its other requests' tokens queue for the next step, the
+        // cancelled request's are discarded.
+        let mut events = std::mem::take(&mut self.queued_events);
+        let drained = self.drain_mtp_pipeline(Some(id), &mut events);
+        self.queued_events = events;
+        drained?;
         let Some(position) = self.requests.iter().position(|request| request.id == id) else {
             return Ok(());
         };
@@ -1921,10 +2378,15 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        events.append(&mut self.queued_events);
         let has_prefill = self.requests.iter().any(|request| !request.decoding);
         let has_decode = self.requests.iter().any(|request| request.decoding);
         if has_prefill && (!has_decode || self.prefill_turn) {
             self.prefill_turn = false;
+            // Prefill steps both ranks and the drafter; a staged
+            // pipelined group must finish first (see
+            // `drain_mtp_pipeline` for the admission-burst cost).
+            self.drain_mtp_pipeline(None, events)?;
             if self.batched_prefill {
                 return self.step_prefill_batch(events);
             }
@@ -2025,13 +2487,15 @@ pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
 /// Builds the batched engine for `sm80-serve --max-batch > 1` from a
 /// normally loaded engine: with a drafter loaded (`--mtp K`) it runs
 /// batched MTP, otherwise plain batched greedy decode. Pipelined
-/// decode applies only without MTP (verify rounds run serially); the
-/// caller logs that combination.
+/// decode applies only without MTP; pipelined MTP (`pipeline_mtp`,
+/// Unit OOO) applies only with it. The caller logs ignored
+/// combinations.
 pub fn native_batched_engine(
     loaded: LoadedEngine,
     config: &EngineConfig,
     max_batch: usize,
     pipeline_decode: bool,
+    pipeline_mtp: bool,
     batched_prefill: bool,
     eos_ids: Vec<i64>,
 ) -> Result<Box<dyn BatchedEngine>, String> {
@@ -2044,7 +2508,8 @@ pub fn native_batched_engine(
     match drafter {
         Some(drafter) => {
             let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
-            let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?;
+            let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
+                .with_pipeline_mtp(pipeline_mtp);
             Ok(Box::new(
                 BatchedScheduler::new(
                     backend,
@@ -2134,6 +2599,12 @@ pub struct FakeBatchBackend {
     /// Accepted counts of every MTP round call, in call order.
     pub round_accepts: Vec<Vec<usize>>,
     pub next_slot: usize,
+    /// Pipelined MTP (Unit OOO): groups are slot parity, a staged
+    /// group's round runs on the next pipelined call or drain.
+    pub mtp_pipeline: bool,
+    pub pipeline_pending: Option<Vec<(usize, i64, Vec<i32>)>>,
+    /// Pipelined calls that ran with a group staged (witness).
+    pub pipeline_steps: usize,
 }
 
 impl Default for FakeBatchBackend {
@@ -2159,6 +2630,9 @@ impl Default for FakeBatchBackend {
             finished_slots: Vec::new(),
             round_accepts: Vec::new(),
             next_slot: 0,
+            mtp_pipeline: false,
+            pipeline_pending: None,
+            pipeline_steps: 0,
         }
     }
 }
@@ -2425,6 +2899,70 @@ impl BatchBackend for FakeBatchBackend {
             .push(outcomes.iter().map(|outcome| outcome.accepted).collect());
         Ok(outcomes)
     }
+
+    fn mtp_pipeline_enabled(&self) -> bool {
+        self.mtp_pipeline && self.mtp > 0
+    }
+
+    fn mtp_pipeline_pending(&self) -> bool {
+        self.pipeline_pending.is_some()
+    }
+
+    fn mtp_round_pipelined(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        if inputs.is_empty() {
+            return Err(ApiError::internal(
+                "fake backend pipelined MTP round needs inputs",
+            ));
+        }
+        let Some(pending) = self.pipeline_pending.take() else {
+            let parity = if inputs.iter().any(|(slot, _, _)| slot % 2 == 0) {
+                0
+            } else {
+                1
+            };
+            self.pipeline_pending = Some(
+                inputs
+                    .iter()
+                    .filter(|(slot, _, _)| slot % 2 == parity)
+                    .cloned()
+                    .collect(),
+            );
+            return Ok(Vec::new());
+        };
+        self.pipeline_steps += 1;
+        // Staged slots must come back with identical inputs, exactly
+        // the real backend's snapshot contract.
+        for (slot, current, drafts) in &pending {
+            let presented = inputs.iter().find(|(other, _, _)| other == slot);
+            if presented.map(|(_, c, d)| (c, d)) != Some((current, drafts)) {
+                return Err(ApiError::internal(
+                    "fake backend pipelined inputs changed for a staged slot",
+                ));
+            }
+        }
+        let pending_parity = pending[0].0 % 2;
+        let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
+        let outcomes = self.mtp_round(&pending)?;
+        let next: Vec<_> = inputs
+            .iter()
+            .filter(|(slot, _, _)| slot % 2 != pending_parity)
+            .cloned()
+            .collect();
+        self.pipeline_pending = (!next.is_empty()).then_some(next);
+        Ok(slots.into_iter().zip(outcomes).collect())
+    }
+
+    fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        let Some(pending) = self.pipeline_pending.take() else {
+            return Ok(Vec::new());
+        };
+        let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
+        let outcomes = self.mtp_round(&pending)?;
+        Ok(slots.into_iter().zip(outcomes).collect())
+    }
 }
 
 /// Mock batched engine for `sm80-serve --mock-engine --max-batch > 1`.
@@ -2481,6 +3019,35 @@ mod tests {
         let interval = timing.take_interval();
         assert_eq!(interval, MtpTimingInterval::default());
         assert_eq!(interval.gap_ms_per_gap(), 0.0);
+    }
+
+    #[test]
+    fn mtp_pipeline_timing_reports_per_device_and_overlap() {
+        use crate::executor::generate::MtpPipelineStepTiming;
+        let instant = std::time::Instant::now();
+        let no_phases = BatchedVerifyTiming::default();
+        let mut timing = MtpRoundTiming::default();
+        // Two concurrent steps: device0 10 ms, device1 14 ms, wall
+        // 16 ms each => 8 ms overlap per step.
+        for _ in 0..2 {
+            timing.pipeline_step_ended(&MtpPipelineStepTiming {
+                wall_seconds: 0.016,
+                device0_seconds: 0.010,
+                device1_seconds: 0.014,
+            });
+            timing.pipeline_round_ended(0.024, 0.005, instant, &no_phases);
+        }
+        let interval = timing.take_interval();
+        assert_eq!(interval.pipeline_calls, 2);
+        assert_eq!(interval.calls, 2);
+        assert!((interval.pipeline_wall_ms_per_step() - 16.0).abs() < 1e-9);
+        assert!((interval.pipeline_device0_ms_per_step() - 10.0).abs() < 1e-9);
+        assert!((interval.pipeline_device1_ms_per_step() - 14.0).abs() < 1e-9);
+        assert!((interval.pipeline_overlap_ms_per_step() - 8.0).abs() < 1e-9);
+        assert!((interval.verify_ms_per_call() - 24.0).abs() < 1e-9);
+        // Reset clears the pipeline fields with the rest.
+        let interval = timing.take_interval();
+        assert_eq!(interval, MtpTimingInterval::default());
     }
 
     #[test]
@@ -3064,6 +3631,208 @@ mod tests {
             }
         }
         assert_eq!(error.expect("injected MTP failure").status, 500);
+        engine.cancel(1).unwrap();
+        engine.cancel(2).unwrap();
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.capacity(), 2);
+        engine.backend_mut().fail_mtp_on_call = None;
+        engine.submit(3, prompt_a.clone(), 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&3], solo_output_mtp(&prompt_a, 64));
+    }
+
+    fn mock_mtp_pipeline_scheduler(max_batch: usize) -> MockBatchedEngine {
+        BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 4,
+                mtp_pipeline: true,
+                ..FakeBatchBackend::default()
+            },
+            max_batch,
+            2,
+            DEFAULT_MAX_CONTEXT,
+            vec![i64::from(super::super::tokenizer::MOCK_EOS)],
+        )
+    }
+
+    #[test]
+    fn batched_mtp_pipeline_concurrent_matches_solo() {
+        // Same prompts as the unpipelined concurrent test: draft
+        // plans start at every accepted count 0..=4.
+        let prompts: Vec<Vec<i64>> = vec![
+            vec![7, 10, 11],
+            vec![11, 20, 21],
+            vec![15, 30, 31],
+            vec![4, 50, 51],
+            vec![9, 10, 10],
+            vec![13, 7, 7],
+        ];
+        for count in 2..=6 {
+            let solo: Vec<_> = prompts[..count]
+                .iter()
+                .map(|prompt| solo_output_mtp(prompt, 64))
+                .collect();
+            let mut engine = mock_mtp_pipeline_scheduler(count);
+            for (index, prompt) in prompts[..count].iter().enumerate() {
+                engine.submit(index as u64 + 1, prompt.clone(), 64).unwrap();
+            }
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            for (index, expected) in solo.iter().enumerate() {
+                assert_eq!(
+                    outputs.get(&(index as u64 + 1)),
+                    Some(expected),
+                    "request {} of {count} diverged under pipelined MTP",
+                    index + 1
+                );
+            }
+            let backend = engine.backend();
+            assert!(backend.pipeline_steps > 0, "rounds really pipelined");
+            assert!(!backend.mtp_pipeline_pending());
+            assert_eq!(backend.live_slots(), 0);
+            assert_eq!(backend.released, count);
+            for slot in &backend.finished_slots {
+                let advanced: i64 = slot.accepts.iter().map(|count| *count as i64 + 1).sum();
+                assert_eq!(slot.position, slot.prompt.len() as i64 - 1 + advanced);
+            }
+            if count == 6 {
+                let seen: std::collections::HashSet<usize> =
+                    backend.round_accepts.iter().flatten().copied().collect();
+                assert_eq!(seen, (0..=4).collect(), "every accepted count occurs");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_mtp_pipeline_cancel_drains_staged_group() {
+        let keep = vec![11, 20, 21];
+        let dropped = vec![15, 30, 31];
+        let mut engine = mock_mtp_pipeline_scheduler(3);
+        engine.submit(1, dropped.clone(), 64).unwrap();
+        engine.submit(2, keep.clone(), 64).unwrap();
+        // Step until a group is staged mid-pipeline, then cancel a
+        // request: its slot cannot release until the staged round
+        // finishes, and the survivor's tokens must arrive whole.
+        let mut outputs = std::collections::HashMap::new();
+        let mut events = Vec::new();
+        let mut staged_seen = false;
+        for _ in 0..200 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs
+                        .entry(id)
+                        .or_insert((Vec::new(), None))
+                        .0
+                        .push(token);
+                }
+            }
+            if engine.backend().mtp_pipeline_pending() {
+                staged_seen = true;
+                break;
+            }
+        }
+        assert!(staged_seen, "a group must be staged before the cancel");
+        engine.cancel(1).unwrap();
+        assert!(!engine.backend().mtp_pipeline_pending(), "cancel drains");
+        assert_eq!(engine.backend().live_slots(), 1);
+        assert_eq!(engine.capacity(), 2);
+        // A late joiner reuses the freed capacity and pipelines with
+        // the survivor; both outputs stay solo-identical.
+        let late = vec![9, 10, 10];
+        engine.submit(3, late.clone(), 64).unwrap();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&2], solo_output_mtp(&keep, 64));
+        assert_eq!(outputs[&3], solo_output_mtp(&late, 64));
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.backend().admitted, engine.backend().released);
+    }
+
+    #[test]
+    fn batched_mtp_pipeline_prefill_drains_before_admitting() {
+        // With a group staged, the next prefill turn must drain it
+        // first: after the step that starts the joiner's prefill,
+        // nothing is pending, and every output stays solo-identical.
+        let first = vec![7, 1, 2];
+        let second = vec![11, 20, 21];
+        let joiner = vec![15, 30, 31];
+        let mut engine = mock_mtp_pipeline_scheduler(3);
+        engine.submit(1, first.clone(), 64).unwrap();
+        engine.submit(2, second.clone(), 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        let mut events = Vec::new();
+        let mut staged_seen = false;
+        for _ in 0..200 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs
+                        .entry(id)
+                        .or_insert((Vec::new(), None))
+                        .0
+                        .push(token);
+                }
+            }
+            if engine.backend().mtp_pipeline_pending() {
+                staged_seen = true;
+                break;
+            }
+        }
+        assert!(staged_seen);
+        let prefill_calls_before = engine.backend().prefill_calls;
+        engine.submit(3, joiner.clone(), 64).unwrap();
+        // Steps may alternate; the first step that prefills the
+        // joiner must leave the pipeline drained.
+        let mut drained_at_prefill = false;
+        for _ in 0..10 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                match event {
+                    BatchEvent::Token { id, token } => outputs
+                        .entry(id)
+                        .or_insert((Vec::new(), None))
+                        .0
+                        .push(token),
+                    BatchEvent::Finished { id, stop } => {
+                        outputs.entry(id).or_default().1 = Some(stop)
+                    }
+                }
+            }
+            if engine.backend().prefill_calls > prefill_calls_before {
+                drained_at_prefill = !engine.backend().mtp_pipeline_pending();
+                break;
+            }
+        }
+        assert!(drained_at_prefill, "prefill ran only after a drain");
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], solo_output_mtp(&first, 64));
+        assert_eq!(outputs[&2], solo_output_mtp(&second, 64));
+        assert_eq!(outputs[&3], solo_output_mtp(&joiner, 64));
+        assert_eq!(engine.backend().live_slots(), 0);
+    }
+
+    #[test]
+    fn batched_mtp_pipeline_error_leaves_slots_releasable() {
+        let prompt_a = vec![6, 90, 91, 92];
+        let prompt_b = vec![5, 95, 96, 97, 98];
+        let mut engine = mock_mtp_pipeline_scheduler(2);
+        engine.backend_mut().fail_mtp_on_call = Some(1);
+        engine.submit(1, prompt_a.clone(), 64).unwrap();
+        engine.submit(2, prompt_b.clone(), 64).unwrap();
+        let mut events = Vec::new();
+        let mut error = None;
+        for _ in 0..100 {
+            match engine.step(&mut events) {
+                Ok(()) => events.clear(),
+                Err(failed) => {
+                    error = Some(failed);
+                    break;
+                }
+            }
+        }
+        assert_eq!(error.expect("injected pipelined MTP failure").status, 500);
+        assert!(!engine.backend().mtp_pipeline_pending());
         engine.cancel(1).unwrap();
         engine.cancel(2).unwrap();
         assert_eq!(engine.backend().live_slots(), 0);
