@@ -7333,10 +7333,16 @@ fn two_rank_overlapped_peer_payload_reuse_waits_for_each_copy() {
         .collect();
     assert_eq!(copies.len(), 3);
     for (index, &(at, copy_stream)) in copies[..2].iter().enumerate() {
-        let event = log[at..]
+        // Event handles are pooled and re-recorded, so match the wait after
+        // this record, not merely after the copy.
+        let (record_at, event) = log
             .iter()
-            .find_map(|op| match op {
-                StreamOp::Record { stream, event } if *stream == copy_stream => Some(*event),
+            .enumerate()
+            .skip(at)
+            .find_map(|(position, op)| match op {
+                StreamOp::Record { stream, event } if *stream == copy_stream => {
+                    Some((position, *event))
+                }
                 _ => None,
             })
             .expect("completion event recorded after the copy");
@@ -7347,7 +7353,7 @@ fn two_rank_overlapped_peer_payload_reuse_waits_for_each_copy() {
                 StreamOp::Wait {
                     stream,
                     event: waited,
-                } if *waited == event && position > at => Some((position, *stream)),
+                } if *waited == event && position > record_at => Some((position, *stream)),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no wait on copy {index}'s completion event"));
