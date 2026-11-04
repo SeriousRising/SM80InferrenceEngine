@@ -8,6 +8,7 @@ mod grid;
 mod manifest;
 mod marlin;
 mod marlin_dense;
+pub use marlin_dense::MarlinDenseTiles;
 pub mod mtp;
 pub mod npz;
 pub mod perf;
@@ -426,7 +427,8 @@ pub enum W8a16Backend {
     /// serve the W8A16 tuner (Unit ZZ, docs in
     /// kernels/marlin_dense and `marlin_dense::repacked_bytes`).
     /// Calls are at most 16 rows; larger M (prefill chunks) splits
-    /// into 16-row calls (Unit EEE, `marlin_dense::split_m`).
+    /// into 16-row calls (Unit EEE, `marlin_dense::split_m`), or onto
+    /// 32/48/64-row tiles under `MarlinDenseTiles::Wide` (Unit SSS).
     Marlin,
 }
 
@@ -439,9 +441,8 @@ impl W8a16Backend {
         }
     }
 
-    /// Above the 16-row tile (marlin_dense::MAX_M) launch_marlin_dense_gemm splits into
-    /// <=16-row calls, for prefill chunks and batched decode alike.
-    // shortcut: the split re-reads the weight per 16 rows; build the m64 tile if it loses.
+    /// launch_marlin_dense_gemm splits every M into calls (marlin_dense::split_m), for
+    /// prefill chunks and batched decode alike.
     fn use_marlin_for(self, tokens: u32) -> bool {
         matches!(self, Self::Marlin) && tokens > 0
     }
@@ -602,6 +603,9 @@ pub struct ExecutorOptions {
     pub w8a16_backend: W8a16Backend,
     /// `tools/build_kernels.py --set marlin_dense` output. Defaults to the sibling of `--kernels`.
     pub marlin_dense_kernels: Option<PathBuf>,
+    /// Dense Marlin M tiles above 16 rows (`--marlin-dense-tiles`); the default keeps
+    /// Unit EEE's <=16-row calls.
+    pub marlin_dense_tiles: MarlinDenseTiles,
     /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
     pub w8a16_tuning: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
@@ -1812,11 +1816,33 @@ struct TimedKernel<'ctx> {
     end: Event<'ctx>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StepKind {
+    Reference,
+    GenerationDecode,
+    GenerationPrefill,
+}
+
+impl StepKind {
+    fn is_generation(self) -> bool {
+        self != Self::Reference
+    }
+
+    fn is_prefill(self) -> bool {
+        self == Self::GenerationPrefill
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SlotState {
+    Free,
+    Ready,
+    StepPending(StepKind),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Slot {
-    active: bool,
-    pending_step: bool,
-    prefill_step: bool,
+    state: SlotState,
     recurrent_index: usize,
     position: i64,
     ngram_context: [i64; 2],
@@ -1825,14 +1851,54 @@ struct Slot {
 
 impl Slot {
     const FREE: Self = Self {
-        active: false,
-        pending_step: false,
-        prefill_step: false,
+        state: SlotState::Free,
         recurrent_index: 0,
         position: 0,
         ngram_context: [0; 2],
         step_tokens: [0; MAX_STEP_TOKENS],
     };
+
+    fn is_free(self) -> bool {
+        self.state == SlotState::Free
+    }
+
+    fn is_pending(self) -> bool {
+        matches!(self.state, SlotState::StepPending(_))
+    }
+
+    fn pending_kind(self) -> Result<StepKind, ExecutorError> {
+        match self.state {
+            SlotState::StepPending(kind) => Ok(kind),
+            SlotState::Free => Err(ExecutorError::DoubleRelease),
+            SlotState::Ready => Err(ExecutorError::NoStep),
+        }
+    }
+
+    fn begin_step(&mut self, kind: StepKind) -> Result<(), ExecutorError> {
+        match self.state {
+            SlotState::Ready => {
+                self.state = SlotState::StepPending(kind);
+                Ok(())
+            }
+            SlotState::Free => Err(ExecutorError::DoubleRelease),
+            SlotState::StepPending(_) => Err(ExecutorError::StepPending),
+        }
+    }
+
+    fn finish_step(&mut self) -> Result<(), ExecutorError> {
+        match self.state {
+            SlotState::StepPending(_) => {
+                self.state = SlotState::Ready;
+                Ok(())
+            }
+            SlotState::Free => Err(ExecutorError::DoubleRelease),
+            SlotState::Ready => Err(ExecutorError::NoStep),
+        }
+    }
+
+    fn abort_step(&mut self) -> Result<(), ExecutorError> {
+        self.finish_step()
+    }
 }
 
 /// The PLE layer's host lookup and executor-owned device state.
@@ -1951,12 +2017,8 @@ pub struct Layer0Executor<'ctx> {
     /// The in-flight step carries MTP device-glue inputs (set per step like
     /// `record_kernel_timing`); `launch_step` runs the FC GEMMs first.
     mtp_step: Cell<bool>,
-    /// The in-flight step is a generation step (`step_generation_timed`):
-    /// it reads only the payload/head buffers, never `collect_outputs`, so
-    /// `launch_step` skips the per-layer `save_snapshots` copies.
-    generation_step: Cell<bool>,
-    /// Explicit generation prefill: eager, final-state-only kernels per request.
-    prefill_step: Cell<bool>,
+    /// Launch and commit semantics of the in-flight step.
+    step_kind: Cell<StepKind>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
     timing_stamp: Cell<TimingStamp>,
     /// Latest `stage_inputs` breakdown, copied into each `StepTiming`.
@@ -2243,7 +2305,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             0
         };
         let marlin_dense_scratch = marlin_dense_sms
-            .map(marlin_dense::MarlinDenseBackend::device_bytes)
+            .map(|sms| {
+                marlin_dense::MarlinDenseBackend::device_bytes(sms, options.marlin_dense_tiles)
+            })
             .unwrap_or(0);
         let footprint = DeviceFootprint {
             weights: package
@@ -2666,7 +2730,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_dense")
             });
-            let backend = marlin_dense::MarlinDenseBackend::load(ctx, &stream, &directory)?;
+            let backend = marlin_dense::MarlinDenseBackend::load(
+                ctx,
+                &stream,
+                &directory,
+                options.marlin_dense_tiles,
+            )?;
             for &layer in &layers {
                 if is_qsa(layer) {
                     continue;
@@ -2811,8 +2880,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
                 mtp_step: Cell::new(false),
-                generation_step: Cell::new(false),
-                prefill_step: Cell::new(false),
+                step_kind: Cell::new(StepKind::Reference),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
                 stage_timing: StageTiming::default(),
@@ -3182,7 +3250,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let index = self
             .slots
             .iter()
-            .position(|slot| !slot.active)
+            .position(|slot| slot.is_free())
             .ok_or(ExecutorError::SlotExhausted)?;
         if self.initialize_states {
             for pool in self.states.iter().filter_map(LayerPools::gdn) {
@@ -3213,7 +3281,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // A fresh request has no tokens before position 0 (model_state.py:95-121).
         let eos = self.ple.as_ref().map_or(0, |ple| ple.host.hash.eos());
         self.slots[index] = Slot {
-            active: true,
+            state: SlotState::Ready,
             ngram_context: [eos; 2],
             ..Slot::FREE
         };
@@ -3228,7 +3296,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn initialize_fresh(&mut self, request: Request) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
-        if self.slots[index].pending_step {
+        if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
         let mut position = self.stream.allocate_pinned::<i64>(1)?;
@@ -3258,7 +3326,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
-        if self.slots[index].pending_step {
+        if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
         if initial.layers.len() != self.layers.len()
@@ -3402,16 +3470,16 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn release(&mut self, request: Request) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = request.slot_index();
-        if !self.slots[index].active
+        if self.slots[index].is_free()
             && self.generations[index] == request.generation.wrapping_add(1)
         {
             return Err(ExecutorError::DoubleRelease);
         }
         let index = self.validate_request(request)?;
-        if self.slots[index].pending_step {
+        if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
-        self.slots[index].active = false;
+        self.slots[index].state = SlotState::Free;
         self.generations[index] = self.generations[index]
             .checked_add(1)
             .ok_or(ExecutorError::InvalidRequest)?;
@@ -3427,7 +3495,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         request: Request,
     ) -> Result<(), ExecutorError> {
         let index = self.validate_request(request)?;
-        if !self.slots[index].pending_step {
+        if !self.slots[index].is_pending() {
             return Ok(());
         }
         let accepted = self.scratch.output_tokens[index]
@@ -3449,7 +3517,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         let index = self.validate_request(request)?;
-        if self.slots[index].pending_step {
+        if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
         if position < -1 || position > self.slots[index].position {
@@ -3477,7 +3545,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.generations[index] != request.generation {
             return Err(ExecutorError::InvalidRequest);
         }
-        if !slot.active {
+        if slot.is_free() {
             return Err(ExecutorError::DoubleRelease);
         }
         Ok(index)
@@ -3488,14 +3556,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.validate_batch(batch)?;
         for decode in batch {
             let index = decode.request.slot_index();
-            self.slots[index].pending_step = true;
+            self.slots[index].begin_step(StepKind::Reference)?;
         }
         if let Err(error) = self.step_inner(batch).and_then(|()| {
             self.stream.synchronize()?;
             Ok(())
         }) {
             for decode in batch {
-                self.slots[decode.request.slot_index()].pending_step = false;
+                // Keep the original error; every batch slot was begun, so this cannot fail.
+                let _ = self.slots[decode.request.slot_index()].abort_step();
             }
             return Err(error);
         }
@@ -3559,9 +3628,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
         }
-        self.generation_step.set(true);
-        let timed = self.run_timed_inner(batch, None, prefill);
-        self.generation_step.set(false);
+        let kind = if prefill || batch.len() == 1 && batch[0].token_count() > MAX_TOKENS {
+            StepKind::GenerationPrefill
+        } else {
+            StepKind::GenerationDecode
+        };
+        self.step_kind.set(kind);
+        let timed = self.run_timed_inner(batch, None);
+        self.step_kind.set(StepKind::Reference);
         let mut timing = timed?;
         let started = Instant::now();
         let batched = batch.len() > 1;
@@ -3673,7 +3747,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             if let Some(logits) = &self.generation_logits {
                 // Prefill emits only its last row, so only that row's logits
                 // come down (80 full rows cost ~70 ms per chunk).
-                let rows = if self.slots[slot].prefill_step {
+                let rows = if self.slots[slot].pending_kind()?.is_prefill() {
                     1
                 } else {
                     token_count
@@ -3889,7 +3963,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// Timing-only generation prefill step: one request of
     /// `MAX_TOKENS + 1..=MAX_STEP_TOKENS` rows through the same
-    /// `prefill_step` path `sm80-generate` uses (eager, final-state-only
+    /// `StepKind::GenerationPrefill` path `sm80-generate` uses (eager, final-state-only
     /// GDN/PLE writes, deferred QSA ring write, no snapshot copies), but
     /// without the payload/argmax downloads of
     /// [`Self::step_generation_timed`]. The caller commits the whole
@@ -3904,9 +3978,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 MAX_TOKENS + 1
             )));
         }
-        self.generation_step.set(true);
+        self.step_kind.set(StepKind::GenerationPrefill);
         let result = self.run_timed(batch);
-        self.generation_step.set(false);
+        self.step_kind.set(StepKind::Reference);
         result
     }
 
@@ -3919,7 +3993,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         injections: &[LayerInjection],
     ) -> Result<(StepOutput, StepTiming), ExecutorError> {
-        let mut timing = self.run_timed_inner(batch, Some(injections), false)?;
+        let mut timing = self.run_timed_inner(batch, Some(injections))?;
         let started = Instant::now();
         let output = self.collect_outputs(batch)?;
         timing.output_download_seconds = started.elapsed().as_secs_f64();
@@ -3927,28 +4001,19 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn run_timed(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
-        self.run_timed_inner(batch, None, false)
+        self.run_timed_inner(batch, None)
     }
 
     fn run_timed_inner(
         &mut self,
         batch: &[DecodeRequest],
         injections: Option<&[LayerInjection]>,
-        prefill: bool,
     ) -> Result<StepTiming, ExecutorError> {
         self.context.make_current()?;
-        self.prefill_step.set(
-            self.generation_step.get()
-                && (prefill || batch.len() == 1 && batch[0].token_count() > MAX_TOKENS),
-        );
-        if let Err(error) = self.validate_batch(batch) {
-            self.prefill_step.set(false);
-            return Err(error);
-        }
+        self.validate_batch(batch)?;
         for decode in batch {
             let index = decode.request.slot_index();
-            self.slots[index].pending_step = true;
-            self.slots[index].prefill_step = self.prefill_step.get();
+            self.slots[index].begin_step(self.step_kind.get())?;
         }
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
@@ -4009,11 +4074,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         })();
         self.record_kernel_timing.set(false);
         self.mtp_step.set(false);
-        self.prefill_step.set(false);
         if let Err(error) = result {
             self.timed_kernels.borrow_mut().clear();
             for decode in batch {
-                self.slots[decode.request.slot_index()].pending_step = false;
+                // Keep the original error; every batch slot was begun, so this cannot fail.
+                let _ = self.slots[decode.request.slot_index()].abort_step();
             }
             return Err(error);
         }
@@ -4035,7 +4100,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut requests = HashSet::new();
         for decode in batch {
             let index = self.validate_request(decode.request)?;
-            if self.slots[index].pending_step {
+            if self.slots[index].is_pending() {
                 return Err(ExecutorError::StepPending);
             }
             if !requests.insert(index) {
@@ -4044,7 +4109,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
             let token_count = decode.token_count();
-            let limit = if self.prefill_step.get() {
+            let limit = if self.step_kind.get().is_prefill() {
                 MAX_STEP_TOKENS
             } else {
                 MAX_TOKENS
@@ -4171,7 +4236,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// not all carry the same token count (those steps stay eager). `stage_inputs` has
     /// already run, so the QSA host scalars match what `launch_step` recomputes.
     fn graph_key(&self, batch: &[DecodeRequest], tokens: u32) -> Option<GraphKey> {
-        if !self.cuda_graph || self.prefill_step.get() {
+        if !self.cuda_graph || self.step_kind.get().is_prefill() {
             return None;
         }
         let tokens_per_request = batch[0].token_count();
@@ -4203,7 +4268,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             last_layer: *self.layers.last().expect("a nonempty range"),
             layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
             mtp_glue: batch.iter().any(|decode| decode.mtp_glue.is_some()),
-            generation_step: self.generation_step.get(),
+            generation_step: self.step_kind.get().is_generation(),
             qsa_splits,
             qsa_scores_tokens,
         })
@@ -4800,7 +4865,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // (payload/head come straight from scratch), so the five
             // snapshot copies per layer are pure overhead there. Full
             // steps (E1/capture/replay, `collect_outputs`) keep them.
-            if !self.generation_step.get() {
+            if !self.step_kind.get().is_generation() {
                 self.scratch
                     .save_snapshots(&self.stream, position, tokens as usize)?;
             }
@@ -5047,7 +5112,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 RMS_EPS.into(),
             ],
         )?;
-        let build = if self.prefill_step.get() {
+        let build = if self.step_kind.get().is_prefill() {
             self.prefill_spec("ple_short_conv")?
         } else {
             &self.kernels["ple_short_conv"]
@@ -5071,7 +5136,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.query_starts.as_arg(),
             ],
         )?;
-        if self.prefill_step.get() {
+        if self.step_kind.get().is_prefill() {
             self.launch(
                 "ple_final_history",
                 batch,
@@ -5380,7 +5445,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Decode requests carry <= MAX_TOKENS rows each and the fused kernels
         // index every sequence by query_starts, so any decode batch qualifies;
         // prefill steps (any size since batched prefill) need the final-state-only builds.
-        if self.gdn_kernels == GdnKernels::FusedExact && !self.prefill_step.get() {
+        if self.gdn_kernels == GdnKernels::FusedExact && !self.step_kind.get().is_prefill() {
             self.launch(
                 "gdn_conv_prepare",
                 tokens,
@@ -5435,7 +5500,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         } else {
-            let prefill = self.prefill_step.get();
+            let prefill = self.step_kind.get().is_prefill();
             if !prefill {
                 self.launch(
                     "gdn_conv_history",
@@ -5595,7 +5660,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             max_position: scratch.max_position,
             max_context: scratch.max_context as u32,
             splits: qsa::default_splits(tokens, scratch.max_position),
-            prefill: self.prefill_step.get(),
+            prefill: self.step_kind.get().is_prefill(),
             cuda_graph: self.cuda_graph,
         };
         for op in qsa::attention_ops(&step)? {
@@ -5648,7 +5713,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa::Operand::F32(value) => (*value).into(),
                 });
             }
-            if kernel == "qsa_index_prep" && self.prefill_step.get() {
+            if kernel == "qsa_index_prep" && self.step_kind.get().is_prefill() {
                 let build = self.prefill_spec(kernel)?;
                 self.launch_spec(kernel, build, m, b, n, &values)?;
             } else {
@@ -6131,13 +6196,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
-        // One <=16-row call per split block (marlin_dense::split_m);
-        // at prob_m <= 16 this is exactly the single Unit ZZ launch.
+        // One call per split block (marlin_dense::split_m: <=16 rows
+        // narrow, upstream marlin_mm's 64-row slots wide); at
+        // prob_m <= 16 this is exactly the single Unit ZZ launch.
         // Input rows stride by prob_k (the lda argument) and output
         // rows by prob_n, so block b offsets both pointers by its
         // first row. The blocks share c_tmp/locks on one stream, as
         // consecutive per-layer Marlin launches already do.
-        for (row_offset, rows) in marlin_dense::split_m(prob_m) {
+        for (row_offset, rows) in dense.split(prob_m, prob_n) {
             let selected = dense.select(rows, prob_n, prob_k)?;
             // No bias, activation scales, global scale or zero-points: the
             // unused pointers repeat live buffers and are never loaded
@@ -7119,7 +7185,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn validate_commit(&self, request: Request, accepted: usize) -> Result<usize, ExecutorError> {
         let index = self.validate_request(request)?;
-        if !self.slots[index].pending_step {
+        if !self.slots[index].is_pending() {
             return Err(ExecutorError::NoStep);
         }
         let token_count = self.scratch.output_tokens[index];
@@ -7129,7 +7195,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             });
         }
         // Prefill writes only the final state, so it can only commit the whole chunk.
-        if self.slots[index].prefill_step && accepted != token_count - 1 {
+        if self.slots[index].pending_kind()?.is_prefill() && accepted != token_count - 1 {
             return Err(ExecutorError::InvalidAcceptance {
                 maximum: token_count - 1,
             });
@@ -7139,7 +7205,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn commit_state(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
         let index = self.validate_commit(request, accepted)?;
-        let prefill = self.slots[index].prefill_step;
+        let prefill = self.slots[index].pending_kind()?.is_prefill();
         // QSA caches are position-indexed and need no restore (see QsaCaches).
         // Prefill's causal-convolution build already wrote the final committed state.
         if !prefill {
@@ -7166,7 +7232,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let slot = &mut self.slots[index];
         slot.recurrent_index = if prefill { 0 } else { accepted };
         slot.position += accepted as i64 + 1;
-        slot.pending_step = false;
+        slot.finish_step()?;
         for (target, slot) in self
             .staging
             .position

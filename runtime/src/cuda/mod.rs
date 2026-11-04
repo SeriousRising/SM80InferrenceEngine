@@ -342,7 +342,7 @@ impl Context {
                     driver: Rc::clone(&self.inner.driver),
                     pointer: Cell::new(pointer as ffi::DevicePointer),
                 },
-                in_flight: Cell::new(false),
+                in_flight: Cell::new(0),
             }),
             len,
             brand: PhantomData,
@@ -423,10 +423,32 @@ impl Drop for Allocation {
 
 struct HostAllocation {
     allocation: Allocation,
-    in_flight: Cell<bool>,
+    in_flight: Cell<usize>,
 }
 
 impl HostAllocation {
+    fn is_in_flight(&self) -> bool {
+        self.in_flight.get() > 0
+    }
+
+    fn submit(&self) {
+        self.in_flight.set(
+            self.in_flight
+                .get()
+                .checked_add(1)
+                .expect("in-flight host operation count overflowed"),
+        );
+    }
+
+    fn reclaim(&self) {
+        self.in_flight.set(
+            self.in_flight
+                .get()
+                .checked_sub(1)
+                .expect("in-flight host operation reclaimed exactly once"),
+        );
+    }
+
     fn release(&self) -> Result<()> {
         let pointer = self.allocation.pointer.get();
         if pointer == 0 {
@@ -548,7 +570,7 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
     }
 
     pub fn as_slice(&self) -> Result<&[T]> {
-        if self.allocation.in_flight.get() {
+        if self.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
         Ok(ffi::host_slice(
@@ -558,7 +580,7 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
     }
 
     pub fn as_mut_slice(&mut self) -> Result<&mut [T]> {
-        if self.allocation.in_flight.get() {
+        if self.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
         Ok(ffi::host_slice_mut(
@@ -568,7 +590,7 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
     }
 
     pub fn as_mut_bytes(&mut self) -> Result<&mut [u8]> {
-        if self.allocation.in_flight.get() {
+        if self.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
         let len = self.byte_len();
@@ -579,7 +601,7 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
     }
 
     pub fn free(self) -> Result<()> {
-        if !self.allocation.in_flight.get() && Rc::strong_count(&self.allocation) == 1 {
+        if !self.allocation.is_in_flight() && Rc::strong_count(&self.allocation) == 1 {
             self.allocation.release()?;
         }
         Ok(())
@@ -1069,7 +1091,7 @@ fn reclaim_resource(resource: Resource) -> Result<()> {
             }
         }
         Resource::Host(allocation) => {
-            allocation.in_flight.set(false);
+            allocation.reclaim();
             if Rc::strong_count(&allocation) == 1 {
                 allocation.release()?;
             }
@@ -1096,7 +1118,7 @@ impl<'ctx> Stream<'ctx> {
                     driver: Rc::clone(&self.inner.context.driver),
                     pointer: Cell::new(pointer as ffi::DevicePointer),
                 },
-                in_flight: Cell::new(false),
+                in_flight: Cell::new(0),
             }),
             len,
             brand: PhantomData,
@@ -1189,7 +1211,7 @@ impl<'ctx> Stream<'ctx> {
                 actual: destination_end.unwrap_or(usize::MAX),
             });
         }
-        if source.allocation.in_flight.get() {
+        if source.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
         let destination_pointer = destination
@@ -1204,7 +1226,7 @@ impl<'ctx> Stream<'ctx> {
             source.byte_len(),
             self.inner.handle.get(),
         )?;
-        source.allocation.in_flight.set(true);
+        source.allocation.submit();
         self.inner.submit([
             Resource::Device(Rc::clone(&destination.allocation)),
             Resource::Host(Rc::clone(&source.allocation)),
@@ -1228,7 +1250,7 @@ impl<'ctx> Stream<'ctx> {
                 actual: len,
             });
         }
-        if source.allocation.in_flight.get() {
+        if source.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
         let bytes = len
@@ -1240,7 +1262,7 @@ impl<'ctx> Stream<'ctx> {
             bytes,
             self.inner.handle.get(),
         )?;
-        source.allocation.in_flight.set(true);
+        source.allocation.submit();
         self.inner.submit([
             Resource::Device(Rc::clone(&destination.allocation)),
             Resource::Host(Rc::clone(&source.allocation)),
@@ -1275,7 +1297,7 @@ impl<'ctx> Stream<'ctx> {
             destination.byte_len(),
             self.inner.handle.get(),
         )?;
-        source.allocation.in_flight.set(true);
+        source.allocation.submit();
         self.inner.submit([
             Resource::Device(Rc::clone(&destination.allocation)),
             Resource::Host(Rc::clone(&source.allocation)),
@@ -1325,7 +1347,7 @@ impl<'ctx> Stream<'ctx> {
                 actual: source_end.unwrap_or(usize::MAX),
             });
         }
-        if destination.allocation.in_flight.get() {
+        if destination.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
         let source_pointer = source
@@ -1343,7 +1365,7 @@ impl<'ctx> Stream<'ctx> {
             bytes,
             self.inner.handle.get(),
         )?;
-        destination.allocation.in_flight.set(true);
+        destination.allocation.submit();
         self.inner.submit([
             Resource::Device(Rc::clone(&source.allocation)),
             Resource::Host(Rc::clone(&destination.allocation)),
@@ -1365,7 +1387,7 @@ impl<'ctx> Stream<'ctx> {
                 actual: host.len,
             });
         }
-        if host.allocation.in_flight.get() {
+        if host.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
         let host_pointer = host.allocation.allocation.pointer.get() as *mut std::ffi::c_void;
@@ -1385,7 +1407,7 @@ impl<'ctx> Stream<'ctx> {
                 self.inner.handle.get(),
             )?;
         }
-        host.allocation.in_flight.set(true);
+        host.allocation.submit();
         self.inner.submit([
             Resource::Device(Rc::clone(&device.allocation)),
             Resource::Host(Rc::clone(&host.allocation)),
