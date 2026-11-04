@@ -10,6 +10,10 @@ E1 and capture-step modes already support `--cuda-graph --bench N`: their
 in synthetic `layer0-run --perf-step` mode, which previously rejected graphs.
 This makes 1x5 and 8x5 A/B runs possible without E1 or capture files.
 
+Perf-step numbers from before this branch are not baselines. Generation decode
+now skips the five reference-only snapshot copies per layer, and the fixed QSA
+start depth and replay-only gate change the measurement setup from earlier runs.
+
 - Eager `--perf-step` forces per-kernel timing and records
   `benchmark.kernel_launches_per_step` when the count is stable, plus
   `benchmark.kernel_launches_per_step_min` and `_max` on every timed run. Decode

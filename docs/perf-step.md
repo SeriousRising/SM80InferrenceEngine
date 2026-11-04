@@ -14,9 +14,12 @@ Synthetic timing-only steps through a full rank: one fresh request of
 Decode requests start at committed position 511 so QSA split counts and graph
 buckets stay fixed as the synthetic position advances. Eager mode uses
 per-kernel CUDA events; `--cuda-graph` instead replays the same step with only
-step-boundary events and fails if any timed step runs eagerly. No E1/capture
-files, no downloads, no compare — a rank loads once and the timed part takes
-seconds. Per-kernel events inflate eager host enqueue, so read `gpu_ms` and the
+step-boundary events and fails if any timed step runs eagerly. Graph mode is
+rejected above five tokens because prefill is always eager. No E1/capture files,
+no downloads, no compare — a rank loads once and the timed part takes seconds.
+Numbers from before Unit TTT are not baselines: generation decode now skips five
+reference-only snapshot copies per layer and uses the fixed QSA depth above.
+Per-kernel events inflate eager host enqueue, so read `gpu_ms` and the
 families, not host time, from that mode. Graph JSON reports replay count and
 graph nodes; eager JSON reports `benchmark.kernel_launches_per_step` when stable
 and always reports `benchmark.kernel_launches_per_step_min` and `_max`.
