@@ -633,3 +633,161 @@ and docs only) and `.local/run-iii-margins.sh`; `--max-batch 8 --mtp 4`.
 Per-user decode is now close to vLLM; the aggregate gap is the ramp: requests
 prefill one at a time, alternating with decode rounds, so late arrivals start
 decoding late. Batched prefill admission is the next lever.
+
+## Stage 4 (Unit JJJ): multi-request prefill admission
+
+CPU/mock and Triton-interpreter complete; GPU pending Claude. `sm80-serve
+--max-batch N --batched-prefill` (N > 1, default off) packs waiting requests
+into one flattened prefill step instead of always prefilling one request per
+scheduler turn. Without the flag the stage-1/3 serial-prefill calls are
+unchanged. `--max-batch 1` ignores the flag with a log line, and
+`sm80-generate` does not accept it.
+
+### Design and limits
+
+- On each prefill turn the scheduler walks waiting requests FIFO. Each gives
+  up to `--prefill-chunk` rows, truncated at the request's remaining prompt
+  and the 80-row step budget. A partial final contribution is allowed. A
+  single 80-row chunk therefore takes exactly today's single-request path;
+  longer prompts continue on later prefill turns, still alternating with
+  decode/MTP rounds.
+- `BatchedGenerator::prefill_chunks` runs one eager step per rank with
+  explicit final-state-only prefill semantics even when every request has at
+  most five rows (including under `--gdn-kernels fused-exact`, whose fused
+  decode kernels are skipped in prefill steps; review fix). Host and peer payloads cover all compact rows. Every
+  request's next token is its own last argmax row, and all chunks commit
+  whole through one `commit_many` per rank. No prefill CUDA graph is created.
+- GDN sequential prefill already indexes `cu_seqlens` per request, QSA uses
+  `token_request`/per-request slots, and the deferred ring write keeps only
+  each request's last RING rows. `ple_final_history` was the remaining
+  single-sequence kernel: its first grid axis is now request B and it reads
+  that request's state index and query bounds. Both sequential and chunked
+  GDN prefill work on the flattened batch; their numerics are unchanged.
+- `BatchedMtpBackend::prefill_chunks` builds each request's absorb ids from
+  its intra-chunk successors plus `next_first`, or its greedy next token on
+  the last chunk. The drafter rewinds and absorbs every request in one
+  flattened eager prefill step, then only requests needing a first draft
+  chain further flattened steps from their own absorb's last row.
+- Errors resolve every involved pending step on the target ranks or drafter
+  before returning, so cancel/release cannot wedge a slot. The existing
+  non-MTP batching, serial prefill, `--max-batch 1`, and `sm80-generate`
+  paths do not call the new explicit-prefill entry points.
+
+Only flattened GEMM M is intended to change numerics relative to solo
+prefill. As in stage 1, generated ids must match the stage-3 output or differ
+only at an explained one-step near-tie. The flag remains opt-in until the
+throughput and correctness gates below are measured.
+
+### CPU evidence
+
+Mock tests cover solo-versus-batched next tokens, committed positions and
+PLE n-gram context in host and peer modes; distinct token rows, compact
+payloads, query bounds, QSA positions and next-token routing; whole-chunk
+`commit_many`; short and long mixed prompts; join during decode; cancel
+mid-prefill; and injected target/drafter failures with clean release and
+reuse. The full-stack drafter test byte-compares each request's glue against
+`MtpGlue::prepare`, including `next_first` versus greedy absorb and the
+subsequent draft chain. Scheduler fakes additionally witness exact 80-row
+FIFO packing, one 90-token request, and unchanged serial scheduling with the
+flag off.
+
+Interpreter tests compare flattened prefill directly with the same chunks
+prefilled alone. GDN checks exact outputs and complete conv/recurrent pools
+at B=3/T=10 and B=2/T=80; PLE checks exact per-request final history at
+B=3/T=12 and B=2/T=80 in fresh interpreter processes; QSA checks exact Q
+and index rows, K/V, compressed caches and deferred rings at B=2/T=80.
+
+Four deliberate cross-request mutations were caught and reverted: reusing
+request 0's target rows (payload row-count failure), rotating scheduler
+outcomes (fake's wrong-slot last-output error), ignoring `next_first`
+(byte-level glue mismatch), and forcing PLE request 0 (interpreter history
+mismatch). Rust 345 passed/17 ignored across all suites, Python 160
+passed/19 skipped, fmt/clippy clean; all three interpreter commands pass.
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window and the stage-1 `$ENGINE` plus stage-3 `$MTP`
+environment above. Rebuild the changed kernels and run their device tests
+first; do not use an old manifest:
+
+```sh
+cd ~/SM80InferrenceEngine
+python3 tools/build_kernels.py --set layer0 --out /tmp/jjj-layer0 || exit
+cp /tmp/jjj-layer0/manifest.json docs/kernels-layer0.manifest.json
+python3 tools/build_kernels.py --set qsa --out /tmp/jjj-qsa || exit
+cp /tmp/jjj-qsa/manifest.json docs/kernels-qsa.manifest.json
+python3 tests/test_gdn_kernels.py --gpu || exit
+python3 tests/test_ple_kernels.py --gpu || exit
+python3 tests/test_qsa_kernels.py --gpu || exit
+cd runtime
+MTP="--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json"
+```
+
+Run matched A/B servers with the same binary, prompts and flags. Report
+`decode_c1_256` and `decode_c8` in both modes against stage 3's 142.1 and
+308.1 tok/s and vLLM's ~445 c8. `errors=0`, finished request logs and health
+200 are mandatory; also record per-user decode and prefill medians so the
+ramp improvement is visible.
+
+```sh
+for mode in off on; do
+  extra=""
+  [ "$mode" = on ] && extra="--batched-prefill"
+  cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+    --max-batch 8 $extra $MTP $ENGINE > "$GEN/jjj-serve-${mode}.log" 2>&1 &
+  server=$!
+  curl -fsS http://127.0.0.1:18431/health || exit
+  (cd .. && python3 tools/bench_suite.py \
+    --base-url http://127.0.0.1:18431/v1 \
+    --label native-jjj-${mode} --cells decode_c1_256,decode_c8 \
+    --sampling greedy-nothink \
+    --output .local/generation/jjj-bench-${mode}.json) || exit
+  kill -TERM "$server"; wait "$server" || true
+done
+```
+
+Required correctness gates:
+
+1. Repeat the six-prompt solo-versus-concurrent ids check in both modes
+   against stage 3, with `--max-batch 8 --mtp 4`. Off must reproduce stage
+   3. On must be identical or differ only at a documented one-step near-tie;
+   an unexplained divergence is a prefill routing/state failure. Repeat with
+   `--pp-peer off` to cover host payloads.
+2. Run the stage-3 reset sequence with the flag: hash prompt, concurrent
+   2,629-token request, concurrent aborted stream, hash again, then eight
+   concurrent hashes. Replies and logged ids must be byte-identical and all
+   target/drafter slots reusable.
+3. Controls: without `--batched-prefill` reproduce stage 3; `--max-batch 1`
+   with the full MTP flags reproduces the single-stream smoke and ids;
+   `sm80-generate` short/steam/long outputs are unchanged. Prefill graph
+   counters must show no captured prefill shapes, while steady-state verify
+   and draft-chain graphs continue to replay.
+
+Do not make batched prefill the default until A/B timing improves the c8
+ramp without a c1 regression, all ids/reset gates pass, and the PLE/GDN/QSA
+device tests pass on SM80.
+
+## Stage 4 GPU results (VM131, 2026-11-04)
+
+`.local/run-jjj.sh` (9f239f8 binaries; c8649a9 only changes small fused-exact
+prefill steps, which these prompts never produce), `--max-batch 8 --mtp 4`.
+
+- Device kernel tests (`--gpu`): PLE multi-request final history b3/t12 and
+  b2/t80, GDN multi-request states+outputs b3/t10 and b2/t80, QSA multi-request
+  cache+index+outputs b2/t80 all exact against solo prefill.
+- `sm80-generate` steam (256) and long-prompt ids identical to main.
+- Paired benchmarks on one build:
+
+| mode | decode_c1_256 | decode_c8 aggregate | c8 per-user decode | prefill median |
+|---|---|---|---|---|
+| no `--batched-prefill` | 141.0 | 303.9 | 51.3 | 153 |
+| `--batched-prefill` | 143.2 | 314.0 | 50.7 | 164 |
+
+- Solo replies equal Unit III's on all six prompts in both modes; the reset
+  check passes; acceptance 3.30 tokens per request-round.
+
+The ramp was a small part of the gap. A batch-8 MTP4 verify round (40 rows)
+takes ~65 ms against ~23 ms for one request's 5 rows, and per-user rates span
+34-64 tok/s, so the slowest users set the aggregate. Next: a per-family profile
+of the 8x5 verify step (MoE touches most experts at M = 40).

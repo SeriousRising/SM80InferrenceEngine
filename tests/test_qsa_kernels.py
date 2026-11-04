@@ -297,6 +297,74 @@ def run_checks(gpu=False):
     np.testing.assert_array_equal(prefill_compressed, reference_compressed)
     print("PASS qsa_prefill/t80 deferred ring write matches 5-token chunks", flush=True)
 
+    lengths = [31, 49]
+    tokens = sum(lengths)
+    token_request = np.concatenate([
+        np.full(length, request, dtype=np.int32) for request, length in enumerate(lengths)
+    ])
+    query_start = np.array([0, lengths[0], tokens], np.int32)
+    positions = np.concatenate([np.arange(length) for length in lengths]).astype(np.int32)
+    request_slots = np.array([1, 0], np.int32)
+    qkv = to_bf16(rng.standard_normal((tokens, qkv_stride)).astype(np.float32))
+    initial_ring = to_bf16(rng.standard_normal((2, 8, 128)).astype(np.float32))
+    multi_q = np.zeros((tokens, 24, 256), np.uint16)
+    multi_index_q = np.zeros((tokens, 4, 128), np.uint16)
+    multi_k = np.zeros_like(k_cache)
+    multi_v = np.zeros_like(v_cache)
+    multi_ring = initial_ring.copy()
+    multi_compressed = np.zeros_like(compressed)
+    launch("qsa_qk_norm_rope_cache", tokens, 2, 1, qkv_ptr=qkv,
+           q_norm_ptr=to_bf16(norms["q_norm"]), k_norm_ptr=to_bf16(norms["k_norm"]),
+           cos_sin_ptr=cos_sin, positions_ptr=positions, token_request_ptr=token_request,
+           page_table_ptr=page_table, page_table_stride=max_pages, q_out_ptr=multi_q,
+           k_cache_ptr=multi_k, v_cache_ptr=multi_v, eps=1e-6)
+    launch("qsa_index_prep", tokens, 2, 1, prefill=True, qkv_ptr=qkv,
+           q_norm_ptr=to_bf16(norms["index_q_norm"]), k_norm_ptr=to_bf16(norms["index_k_norm"]),
+           cos_sin_ptr=cos_sin, positions_ptr=positions, token_request_ptr=token_request,
+           query_start_ptr=query_start, request_slot_ptr=request_slots,
+           page_table_ptr=page_table, page_table_stride=max_pages,
+           index_q_ptr=multi_index_q, ring_ptr=multi_ring, compressed_ptr=multi_compressed, eps=1e-6)
+    np.testing.assert_array_equal(multi_ring, initial_ring)
+    launch("qsa_index_ring_write", tokens, 2, 1, qkv_ptr=qkv, positions_ptr=positions,
+           token_request_ptr=token_request, request_slot_ptr=request_slots, ring_ptr=multi_ring)
+
+    reference_q = np.zeros_like(multi_q)
+    reference_index_q = np.zeros_like(multi_index_q)
+    reference_k = np.zeros_like(k_cache)
+    reference_v = np.zeros_like(v_cache)
+    reference_ring = initial_ring.copy()
+    reference_compressed = np.zeros_like(compressed)
+    start = 0
+    for request, length in enumerate(lengths):
+        end = start + length
+        one_slot = request_slots[request:request + 1]
+        one_page_table = page_table[request:request + 1]
+        common = dict(page_table_ptr=one_page_table, page_table_stride=max_pages)
+        one_positions = np.arange(length, dtype=np.int32)
+        one_request = np.zeros(length, dtype=np.int32)
+        launch("qsa_qk_norm_rope_cache", length, 1, 1, qkv_ptr=qkv[start:end],
+               q_norm_ptr=to_bf16(norms["q_norm"]), k_norm_ptr=to_bf16(norms["k_norm"]),
+               cos_sin_ptr=cos_sin, positions_ptr=one_positions, token_request_ptr=one_request,
+               **common, q_out_ptr=reference_q[start:end], k_cache_ptr=reference_k,
+               v_cache_ptr=reference_v, eps=1e-6)
+        launch("qsa_index_prep", length, 1, 1, prefill=True, qkv_ptr=qkv[start:end],
+               q_norm_ptr=to_bf16(norms["index_q_norm"]), k_norm_ptr=to_bf16(norms["index_k_norm"]),
+               cos_sin_ptr=cos_sin, positions_ptr=one_positions, token_request_ptr=one_request,
+               query_start_ptr=np.array([0, length], np.int32), request_slot_ptr=one_slot,
+               **common, index_q_ptr=reference_index_q[start:end], ring_ptr=reference_ring,
+               compressed_ptr=reference_compressed, eps=1e-6)
+        launch("qsa_index_ring_write", length, 1, 1, qkv_ptr=qkv[start:end],
+               positions_ptr=one_positions, token_request_ptr=one_request,
+               request_slot_ptr=one_slot, ring_ptr=reference_ring)
+        start = end
+    for label, actual, expected in (
+        ("q", multi_q, reference_q), ("index_q", multi_index_q, reference_index_q),
+        ("k_cache", multi_k, reference_k), ("v_cache", multi_v, reference_v),
+        ("ring", multi_ring, reference_ring), ("compressed", multi_compressed, reference_compressed),
+    ):
+        np.testing.assert_array_equal(actual, expected, f"multi-sequence {label}")
+    print("PASS qsa_multi_prefill/b2/t80 exact cache+index state+outputs vs solo prefill", flush=True)
+
     # Over-budget selection (contexts beyond 2,048 tokens), with many exact ties at the cutoff.
     rows = 3
     positions = np.array([2050, 4095, 4402], np.int32)

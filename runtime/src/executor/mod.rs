@@ -53,7 +53,7 @@ pub use tuning::{
 pub const MAX_REQUESTS: usize = 16;
 /// Decode/MTP rollback positions per request and per step.
 pub const MAX_TOKENS: usize = 5;
-/// Largest single-request prefill chunk; decode batches still use [`MAX_TOKENS`].
+/// Largest prefill chunk and flattened multi-request prefill step; decode uses [`MAX_TOKENS`].
 pub const MAX_STEP_TOKENS: usize = 80;
 /// Existing flat-row scratch capacity (16 decode requests x 5 rows).
 pub const MAX_FLAT_ROWS: usize = MAX_REQUESTS * MAX_TOKENS;
@@ -262,7 +262,7 @@ pub enum GdnKernels {
     Legacy,
     FusedExact,
     /// Chunked WY prefill (Unit EEE): decode/MTP steps keep the
-    /// legacy sequence; single-request prefill chunks above
+    /// legacy sequence; generation prefill chunks above
     /// [`MAX_TOKENS`] use the token-parallel conv and the chunked
     /// delta-rule recurrence (final state only, tolerance-level
     /// numerics vs the sequential kernel).
@@ -1802,7 +1802,7 @@ pub struct Layer0Executor<'ctx> {
     /// it reads only the payload/head buffers, never `collect_outputs`, so
     /// `launch_step` skips the per-layer `save_snapshots` copies.
     generation_step: Cell<bool>,
-    /// Single-request generation above five rows: final-state-only prefill kernels.
+    /// Explicit generation prefill: eager, final-state-only kernels per request.
     prefill_step: Cell<bool>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
     timing_stamp: Cell<TimingStamp>,
@@ -3317,7 +3317,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true)
+        self.step_generation_inner(batch, true, false)
     }
 
     /// Like [`Self::step_generation_timed`] but leaves the PP payload on
@@ -3328,13 +3328,31 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, false)
+        self.step_generation_inner(batch, false, false)
+    }
+
+    /// Explicit final-state-only prefill, including a multi-request batch
+    /// whose individual chunks are no longer than five rows.
+    pub fn step_generation_prefill_timed(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.step_generation_inner(batch, true, true)
+    }
+
+    /// [`Self::step_generation_prefill_timed`] with the payload left on device.
+    pub fn step_generation_prefill_timed_keep_payload(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.step_generation_inner(batch, false, true)
     }
 
     fn step_generation_inner(
         &mut self,
         batch: &[DecodeRequest],
         download_payload: bool,
+        prefill: bool,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
             return Err(ExecutorError::InvalidBatch(
@@ -3342,7 +3360,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         self.generation_step.set(true);
-        let timed = self.run_timed(batch);
+        let timed = self.run_timed_inner(batch, None, prefill);
         self.generation_step.set(false);
         let mut timing = timed?;
         let started = Instant::now();
@@ -3649,7 +3667,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         injections: &[LayerInjection],
     ) -> Result<(StepOutput, StepTiming), ExecutorError> {
-        let mut timing = self.run_timed_inner(batch, Some(injections))?;
+        let mut timing = self.run_timed_inner(batch, Some(injections), false)?;
         let started = Instant::now();
         let output = self.collect_outputs(batch)?;
         timing.output_download_seconds = started.elapsed().as_secs_f64();
@@ -3657,19 +3675,24 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn run_timed(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
-        self.run_timed_inner(batch, None)
+        self.run_timed_inner(batch, None, false)
     }
 
     fn run_timed_inner(
         &mut self,
         batch: &[DecodeRequest],
         injections: Option<&[LayerInjection]>,
+        prefill: bool,
     ) -> Result<StepTiming, ExecutorError> {
         self.context.make_current()?;
-        self.validate_batch(batch)?;
         self.prefill_step.set(
-            self.generation_step.get() && batch.len() == 1 && batch[0].token_count() > MAX_TOKENS,
+            self.generation_step.get()
+                && (prefill || batch.len() == 1 && batch[0].token_count() > MAX_TOKENS),
         );
+        if let Err(error) = self.validate_batch(batch) {
+            self.prefill_step.set(false);
+            return Err(error);
+        }
         for decode in batch {
             let index = decode.request.slot_index();
             self.slots[index].pending_step = true;
@@ -3763,16 +3786,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
             let token_count = decode.token_count();
-            let prefill =
-                self.generation_step.get() && batch.len() == 1 && token_count > MAX_TOKENS;
+            let limit = if self.prefill_step.get() {
+                MAX_STEP_TOKENS
+            } else {
+                MAX_TOKENS
+            };
             if token_count == 0
-                || token_count > if prefill { MAX_STEP_TOKENS } else { MAX_TOKENS }
+                || token_count > limit
                 || !decode.tokens_bf16.is_empty()
                     && decode.tokens_bf16.len() != token_count * HC_WIDTH
             {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} has {token_count} rows; decode needs 1..={MAX_TOKENS}, \
-                     single-request generation prefill needs 1..={MAX_STEP_TOKENS}"
+                     generation prefill needs 1..={MAX_STEP_TOKENS}"
                 )));
             }
             if let Some(glue) = &decode.mtp_glue {
@@ -4791,7 +4817,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.prefill_step.get() {
             self.launch(
                 "ple_final_history",
-                1,
+                batch,
                 batch,
                 1,
                 &[
@@ -5097,7 +5123,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
-        if self.gdn_kernels == GdnKernels::FusedExact && tokens as usize <= MAX_TOKENS {
+        // Prefill steps (any size since batched prefill) need the final-state-only builds.
+        if self.gdn_kernels == GdnKernels::FusedExact
+            && tokens as usize <= MAX_TOKENS
+            && !self.prefill_step.get()
+        {
             self.launch(
                 "gdn_conv_prepare",
                 tokens,

@@ -197,12 +197,13 @@ def ple_final_history_kernel(
     STATE_LEN: tl.constexpr,
     MAX_TOKENS: tl.constexpr,
 ):
-    # Grid is (1, cdiv(C, BLOCK_C), 1) (tools/build_kernels.py): channel blocks are axis 1.
+    # Grid is (B, cdiv(C, BLOCK_C), 1): one request and channel block per program.
+    request = tl.program_id(0)
     c_offs = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c_offs < C
-    q_start = tl.load(query_start_ptr)
-    last = tl.load(query_start_ptr + 1) - q_start - 1
-    sid = tl.load(state_indices_ptr).to(tl.int64)
+    q_start = tl.load(query_start_ptr + request)
+    last = tl.load(query_start_ptr + request + 1) - q_start - 1
+    sid = tl.load(state_indices_ptr + request).to(tl.int64)
     base_state = state_ptr + sid * C * STATE_LEN + c_offs * STATE_LEN
     snapshot = history_ptr + (sid - 1) * MAX_TOKENS * C * STATE_LEN + c_offs * STATE_LEN
     for i in tl.static_range(0, STATE_LEN):
