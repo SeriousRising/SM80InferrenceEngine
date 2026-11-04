@@ -1243,19 +1243,32 @@ batched decode (including `--pp-pipeline-decode`) are untouched.
   other slots while a slot's step is pending (HHH's delayed
   `commit_many` relies on it): rollback snapshots, step tokens and
   positions are per slot.
-- **Drain before prefill, release and cancel.** The scheduler drains
-  the staged group (serial device-1 finish, outcomes applied through
-  the usual emission path) before any prefill step — serial or
-  `--batched-prefill` — and inside `cancel`, where the drained tokens
-  of other requests queue ahead of the next step's events and the
-  cancelled request's are discarded. Cost: during admission bursts
-  every prefill turn first pays the staged group's serial rank-1 +
-  draft finish (~15 ms at batch 8 / K 4) with no overlap partner, and
-  decoding stalls meanwhile. Admission itself (slot acquire/zero) does
-  not drain. Errors on either thread clear the pending group and
-  resolve every involved pending step on all three executors before
-  returning, so `release` always works; the engine-death policy is
-  unchanged.
+- **Drain before prefill; staged slots are never released.** The
+  scheduler drains the staged group (serial device-1 finish, outcomes
+  applied through the usual emission path) before any prefill step —
+  serial or `--batched-prefill`. Cancel drains first only when the
+  cancelled slot is staged (its drained tokens are discarded, other
+  requests' queue ahead of the next step's events); cancelling any
+  other slot releases it directly, since it has no pending step, and
+  a finished group's slots may be released while the other group is
+  staged. Cost: during admission bursts every prefill turn first
+  pays the staged group's serial rank-1 + draft finish (~15 ms at
+  batch 8 / K 4) with no overlap partner, and decoding stalls
+  meanwhile. Admission itself (slot acquire/zero) does not drain.
+  While a request is prefilling and nothing is staged, decode turns
+  run the serial `mtp_round` over every decoder instead of staging
+  one group — the next prefill turn would drain it anyway, and
+  staging would starve the other group (review fix; pipeline fills
+  also alternate the preferred group). Errors on either thread
+  clear the pending group and resolve every involved pending step
+  on all three executors before returning, so `release` always
+  works; the engine-death policy is unchanged.
+- **Peer-copy event lifetime.** The device-1 worker holds its
+  peer-copy completion event (`PeerCopyAck`) until the parent acks
+  that it enqueued `cuStreamWaitEvent` on the raw handle — or drops
+  the ack sender on its error path, which also releases it — so the
+  event is never destroyed or recycled before the wait, on success
+  and error paths alike.
 - **CUDA graphs.** Group shapes are (group size, 1 + K) verify and
   (group size, 1) draft-chain steps, keying into the existing buckets
   under the 256 cap and 1 GiB free-memory floor. Uneven-accept absorb
@@ -1304,13 +1317,23 @@ All mock-backed (`cargo test`), with distinct per-request inputs,
   fresh slot completes a full staged + drained round.
 - Scheduler (fake pipelined backend with the same snapshot contract):
   concurrent == solo MTP for 2–6 requests with per-slot
-  accepts/positions; cancel with a group staged drains it, frees
-  capacity and a late joiner stays solo-identical; the first prefill
-  after a join runs only once drained; an injected round failure
-  leaves no pending group and fresh work is solo-identical. HTTP:
-  concurrent == sequential text/usage and disconnect recovery through
-  the pipelined fake. `MtpRoundTiming` pipeline fields have a
-  synthetic-instant per-device/overlap test.
+  accepts/positions; cancelling the staged request drains it, frees
+  capacity and a late joiner stays solo-identical, while cancelling
+  an unstaged request runs no drain round and leaves the group
+  pending; both groups keep advancing while an 80-token joiner
+  prefills (40 chunks; failed before the review fix with group 0 at
+  4 → 6 tokens against group 1's 1 → 2 over two decode turns); the
+  first prefill after a join runs only once drained; an injected
+  round failure leaves no pending group and fresh work is
+  solo-identical. HTTP: concurrent == sequential text/usage and
+  disconnect recovery through the pipelined fake. `MtpRoundTiming`
+  pipeline fields have a synthetic-instant per-device/overlap test.
+- Review-fix executor tests: the fill after a drain stages the other
+  group (`batched_mtp_pipeline_fill_alternates_groups_after_drain`),
+  and between the peer copy's `Record` and rank 0's `Wait` in
+  `stream_log` there is no `EventDestroy` and no re-`Record` of the
+  copy event (`batched_mtp_pipeline_peer_copy_event_outlives_rank0_wait`;
+  the mock now logs `EventDestroy` in `stream_log`).
 - Mutations applied, observed failing, reverted: (1) accepting every
   request against request 0's drafts in the device-1 finish → the
   equality test fails (accepted counts diverge); (2) rank-1 commit

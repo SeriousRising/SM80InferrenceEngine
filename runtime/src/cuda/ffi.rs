@@ -1014,6 +1014,7 @@ pub(crate) mod mock {
         PeerCopy { stream: usize },
         Record { stream: usize, event: usize },
         Wait { stream: usize, event: usize },
+        EventDestroy { event: usize },
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1534,6 +1535,11 @@ pub(crate) mod mock {
     unsafe extern "C" fn event_destroy(event: EventHandle) -> DriverResult {
         let result = record(Operation::EventDestroy);
         if result == 0 {
+            STATE.with(|state| {
+                state.borrow_mut().stream_log.push(StreamOp::EventDestroy {
+                    event: event as usize,
+                })
+            });
             check_resource(event as usize)
         } else {
             result

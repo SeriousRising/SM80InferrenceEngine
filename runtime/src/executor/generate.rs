@@ -434,6 +434,45 @@ struct MtpRank1Job {
     phase_timing: bool,
 }
 
+/// Holds a peer copy until the parent acknowledges it has enqueued
+/// `cuStreamWaitEvent` on the copy's completion event. `Drop` runs
+/// before the fields drop, so the ack wait happens on every exit
+/// path — success and error alike — and only then is the event
+/// destroyed or recycled into its stream's spare pool. If the
+/// parent errored before waiting, its ack sender is dropped and
+/// the `recv` returns `Err`, also releasing the copy. The ack is
+/// armed only after the raw handle was sent successfully.
+struct PeerCopyAck<'a, 'ctx> {
+    copy: Option<OverlapPeerCopy<'ctx>>,
+    ack: Option<&'a Receiver<()>>,
+}
+
+impl PeerCopyAck<'_, '_> {
+    fn raw_completion(&self) -> usize {
+        self.copy
+            .as_ref()
+            .expect("peer copy present")
+            .raw_completion()
+    }
+
+    fn gpu_seconds(&self) -> Result<Option<f64>, ExecutorError> {
+        match &self.copy {
+            Some(copy) => copy.gpu_seconds(),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for PeerCopyAck<'_, '_> {
+    fn drop(&mut self) {
+        if self.copy.is_some()
+            && let Some(ack) = self.ack
+        {
+            let _ = ack.recv();
+        }
+    }
+}
+
 /// Runs one pipelined group's device-1 half: the peer payload copy
 /// (publishing its completion event through `copy_done` when given, so
 /// rank 0 can wait before reusing the shared payload rows), the rank-1
@@ -447,6 +486,7 @@ fn mtp_rank1_finish(
     drafter: &mut BatchedMtpDrafter<'_>,
     job: MtpRank1Job,
     copy_done: Option<&Sender<usize>>,
+    copy_ack: Option<&Receiver<()>>,
 ) -> Result<MtpPipelineFinish, ExecutorError> {
     let started = Instant::now();
     let pending = job.pending;
@@ -460,12 +500,22 @@ fn mtp_rank1_finish(
     };
     let mut peer_copy_seconds = 0.0;
     let (payload, copy) = match pending.payload {
-        Rank0Payload::Host(payload) => (payload, None),
+        Rank0Payload::Host(payload) => (
+            payload,
+            PeerCopyAck {
+                copy: None,
+                ack: None,
+            },
+        ),
         Rank0Payload::Peer(handle) => {
             let copy_started = Instant::now();
             let copy =
                 rank1.copy_peer_payload_handle_into_inputs(handle, total_rows, job.phase_timing)?;
             peer_copy_seconds = copy_started.elapsed().as_secs_f64();
+            let mut copy = PeerCopyAck {
+                copy: Some(copy),
+                ack: None,
+            };
             if let Some(done) = copy_done
                 && done.send(copy.raw_completion()).is_err()
             {
@@ -473,7 +523,10 @@ fn mtp_rank1_finish(
                     "rank 0 exited before receiving the MTP payload event".into(),
                 ));
             }
-            (Vec::new(), Some(copy))
+            // The handle is with the parent now; hold the event
+            // until it acks its wait (see `PeerCopyAck`).
+            copy.ack = copy_ack;
+            (Vec::new(), copy)
         }
     };
     let batch1: Vec<DecodeRequest> = pending
@@ -503,12 +556,7 @@ fn mtp_rank1_finish(
             return Err(error);
         }
     };
-    if let Err(error) = copy
-        .as_ref()
-        .map(OverlapPeerCopy::gpu_seconds)
-        .transpose()
-        .map(|_| ())
-    {
+    if let Err(error) = copy.gpu_seconds().map(|_| ()) {
         resolve_rank1(rank1);
         return Err(error);
     }
@@ -588,6 +636,7 @@ struct MtpPipelineRank1Worker<'a, 'ctx, 'dctx> {
     drafter: &'a mut BatchedMtpDrafter<'dctx>,
     job: MtpRank1Job,
     copy_done: Sender<usize>,
+    copy_ack: Receiver<()>,
 }
 
 // SAFETY: the scoped pipeline step gives this worker exclusive access
@@ -604,11 +653,16 @@ const _: () = {
 impl MtpPipelineRank1Worker<'_, '_, '_> {
     fn run(self) -> Result<MtpPipelineFinish, ExecutorError> {
         self.rank1.context.make_current()?;
-        // The peer-copy completion event lives inside `mtp_rank1_finish`
-        // until after the rank-1 step; the parent enqueues its wait as
-        // soon as the raw handle arrives, long before this worker is
-        // joined, so destroying the event at join is safe.
-        mtp_rank1_finish(self.rank1, self.drafter, self.job, Some(&self.copy_done))
+        // The peer-copy completion event is held by `PeerCopyAck`
+        // inside `mtp_rank1_finish` until the parent acks (or drops)
+        // its wait on the raw handle, on every exit path.
+        mtp_rank1_finish(
+            self.rank1,
+            self.drafter,
+            self.job,
+            Some(&self.copy_done),
+            Some(&self.copy_ack),
+        )
     }
 }
 
@@ -1790,7 +1844,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
         };
-        let mut finish = match mtp_rank1_finish(&mut self.rank1, drafter, job, None) {
+        let mut finish = match mtp_rank1_finish(&mut self.rank1, drafter, job, None, None) {
             Ok(finish) => finish,
             Err(error) => {
                 self.resolve_pending(&requests);
@@ -1843,6 +1897,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             phase_timing: self.phase_timing,
         };
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let rank0 = &mut self.rank0;
         let rank1 = &mut self.rank1;
         let payload_mode = self.payload_mode;
@@ -1853,19 +1908,29 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 drafter,
                 job,
                 copy_done: copy_tx,
+                copy_ack: ack_rx,
             };
             let handle = scope.spawn(move || worker.run());
-            let produced = (|| {
-                if peer {
-                    let event = copy_rx.recv().map_err(|_| {
-                        ExecutorError::InvalidBatch(
-                            "rank-1 worker exited before publishing its MTP payload copy".into(),
-                        )
-                    })?;
-                    rank0.wait_for_peer_payload(event)?;
-                }
-                verify_rank0_stage_on(rank0, peer, start_inputs)
-            })();
+            // `ack_tx` lives only in this block, which ends before
+            // the join below: sending after the wait releases the
+            // worker's copy, and dropping it on this thread's error
+            // path disconnects the ack and releases it too.
+            let produced = {
+                let ack_tx = ack_tx;
+                (|| {
+                    if peer {
+                        let event = copy_rx.recv().map_err(|_| {
+                            ExecutorError::InvalidBatch(
+                                "rank-1 worker exited before publishing its MTP payload copy"
+                                    .into(),
+                            )
+                        })?;
+                        rank0.wait_for_peer_payload(event)?;
+                        let _ = ack_tx.send(());
+                    }
+                    verify_rank0_stage_on(rank0, peer, start_inputs)
+                })()
+            };
             let worker_result = handle.join().map_err(|_| {
                 ExecutorError::InvalidBatch("rank-1 MTP pipeline worker panicked".to_owned())
             })?;
