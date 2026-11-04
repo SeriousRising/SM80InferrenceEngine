@@ -82,7 +82,7 @@ Routed experts are NVFP4 (Marlin/Triton), not dense GEMMs.
 
 | Group | Members (per layer) | Shared input | Fusable? |
 |---|---|---|---|
-| MLP input | router 512, shared gate_up 1280, shared gate 1 (all K=2560) | `mlp_input` | **Yes - implemented (`fused`)**: 1793 rows, one launch |
+| MLP input | router 512, shared gate_up 1280, shared gate 1 (all K=2560) | `mlp_input` | **Yes - implemented (`fused`)**: 1793 real rows (1800 padded), one launch |
 | GDN input | ba 96 (+ qkvz 16384 in BF16 diagnostic only) | `attn_input` | No in production: qkvz is int8, ba stands alone |
 | HC down -> up | down 336 then up 10240x320 | sequential (up reads SiLU(down)) | No |
 | QSA input | qkv_index only | `attn_input` | Already one fused weight |
@@ -135,8 +135,11 @@ freeze the eager choice.
 At load (`concat_fused_mlp_weight`), each executed layer's router
 (512), shared gate_up (1280) and shared gate (1) BF16 weights are
 concatenated into `layers.{L}.mlp.small_gemm_fused.weight`
-[1793, 2560] (9.18 MB/layer, 220 MB/rank; originals stay resident and
-the footprint accounts the copies). Per step, `launch_fused_mlp` runs
+[1800, 2560] - the 1793 real rows plus 7 zero pad rows, so the GEMM's
+output stride is 1800 rather than the odd 1793 (9.22 MB/layer,
+221 MB/rank; originals stay resident and the footprint accounts the
+copies). The pad rows write zeros into scratch columns no split copy
+reads, so the real rows' results are unchanged. Per step, `launch_fused_mlp` runs
 one cuBLASLt GEMM into `scratch.small_gemm_fused`, then three strided
 copies (`copy_device_strided`, the same primitive the HC/B-A splits
 use) into `router_logits[layer]`, `shared_gate_up` and `shared_gate`
@@ -153,7 +156,7 @@ layer). The fused GEMM's perf-step time lands in the `router` family
 (it launches under that section); read router+moe together when
 A/B-ing families.
 
-Numerics: still cuBLASLt, but at N=1793 the heuristic may pick a
+Numerics: still cuBLASLt, but at N=1800 the heuristic may pick a
 different algorithm/split-K than at 512/1280/1, so individual results
 can differ from the unfused run by reduction-order rounding (BF16
 ulp scale). Not bit-identical; near-tie rules apply.

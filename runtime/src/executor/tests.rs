@@ -11344,9 +11344,10 @@ fn small_gemm_parse_eligibility_and_fused_slices() {
     }
     assert!(!small_gemm_partials_fit(16, 200_000));
 
-    // The fused slices tile the fused rows contiguously, in
+    // The fused slices tile the real fused rows contiguously, in
     // router || gate_up || gate order, and the load-time concatenation
-    // writes each weight's rows into its own slice.
+    // writes each weight's rows into its own slice, then zero pad rows
+    // out to the 1800-row padded stride.
     let slices = fused_mlp_slices();
     assert_eq!(
         slices.map(|slice| (slice.offset, slice.rows)),
@@ -11354,12 +11355,17 @@ fn small_gemm_parse_eligibility_and_fused_slices() {
     );
     assert_eq!(
         slices.iter().map(|slice| slice.rows).sum::<usize>(),
-        FUSED_MLP_N
+        FUSED_MLP_ROWS
+    );
+    assert_eq!(
+        (FUSED_MLP_ROWS, FUSED_MLP_PAD_ROWS, FUSED_MLP_N),
+        (1793, 7, 1800)
     );
     let router = vec![7_u16; slices[0].rows * 8];
     let gate_up = vec![8_u16; slices[1].rows * 8];
     let gate = vec![9_u16; slices[2].rows * 8];
     let fused = concat_fused_mlp_bits(&router, &gate_up, &gate);
+    assert_eq!(fused.len(), FUSED_MLP_N * 8);
     for (slice, fill) in slices.iter().zip([7_u16, 8, 9]) {
         assert!(
             fused[slice.offset * 8..(slice.offset + slice.rows) * 8]
@@ -11369,6 +11375,7 @@ fn small_gemm_parse_eligibility_and_fused_slices() {
             slice.offset
         );
     }
+    assert!(fused[FUSED_MLP_ROWS * 8..].iter().all(|bits| *bits == 0));
 }
 
 #[test]

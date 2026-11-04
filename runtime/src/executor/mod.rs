@@ -310,9 +310,17 @@ fn small_gemm_partials_fit(m: u32, n: u32) -> bool {
         <= MOE_SPLITS * MAX_FLAT_ROWS * 10 * HIDDEN_SIZE
 }
 
-/// Output rows of the fused MLP-input GEMM: router (512) || shared
-/// gate_up (1280) || shared gate (1), all K = 2560 over `mlp_input`.
-const FUSED_MLP_N: usize = 512 + SHARED_GATE_UP_N + 1;
+/// Real output rows of the fused MLP-input GEMM: router (512) ||
+/// shared gate_up (1280) || shared gate (1), all K = 2560 over
+/// `mlp_input`.
+const FUSED_MLP_ROWS: usize = 512 + SHARED_GATE_UP_N + 1;
+/// Zero rows appended after the real rows so the fused GEMM's output
+/// stride is 1800 instead of the odd 1793, which can push cuBLASLt
+/// onto low-alignment kernels. The pad rows produce zero outputs in
+/// scratch columns no slice copies, so the real rows are unchanged.
+const FUSED_MLP_PAD_ROWS: usize = 7;
+/// Padded output rows (the GEMM's N and the fused output stride).
+const FUSED_MLP_N: usize = FUSED_MLP_ROWS + FUSED_MLP_PAD_ROWS;
 
 /// One output slice of the fused MLP-input GEMM, in weight-row order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,12 +358,16 @@ fn fused_mlp_weight_name(layer: u32) -> String {
 
 /// Concatenates the router, shared gate_up and shared gate BF16 weight
 /// rows (each `[rows, HIDDEN_SIZE]` bits) into the fused weight rows in
-/// [`fused_mlp_slices`] order.
+/// [`fused_mlp_slices`] order, followed by [`FUSED_MLP_PAD_ROWS`] zero
+/// rows (the row width is read off the inputs, which tile the real
+/// rows exactly).
 fn concat_fused_mlp_bits(router: &[u16], gate_up: &[u16], gate: &[u16]) -> Vec<u16> {
     let mut fused = Vec::with_capacity(FUSED_MLP_N * HIDDEN_SIZE);
     fused.extend_from_slice(router);
     fused.extend_from_slice(gate_up);
     fused.extend_from_slice(gate);
+    let width = fused.len() / FUSED_MLP_ROWS;
+    fused.resize(fused.len() + FUSED_MLP_PAD_ROWS * width, 0);
     fused
 }
 
