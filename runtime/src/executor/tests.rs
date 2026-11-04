@@ -4709,6 +4709,10 @@ fn isolated_requests_take_their_own_inputs_at_every_later_layer() {
                 source: source.address() + (row * width * 2) as u64,
                 destination: target.address() + (2 * width * 2) as u64,
                 bytes: tokens * width * 2,
+                source_pitch: tokens * width * 2,
+                destination_pitch: tokens * width * 2,
+                row_bytes: tokens * width * 2,
+                rows: 1,
             };
             assert_eq!(
                 copies.iter().filter(|copy| **copy == expected).count(),
@@ -11434,13 +11438,26 @@ fn small_gemm_fused_step_replaces_three_mlp_gemms_with_split_copies() {
             ];
             let copies = mock::device_copies();
             for (slice, destination) in fused_mlp_slices().iter().zip(destinations) {
-                assert!(
-                    copies.iter().any(|copy| {
+                let copy = copies
+                    .iter()
+                    .find(|copy| {
                         copy.source == fused_out + (slice.offset * 2) as u64
                             && copy.destination == destination
                             && copy.bytes == slice.rows * 5 * 2
-                    }),
-                    "missing split copy for slice at {}",
+                    })
+                    .unwrap_or_else(|| panic!("missing split copy for slice at {}", slice.offset));
+                // Pitches and row length in BF16 elements: the source
+                // strides by the full fused width, the destination is
+                // packed, and M=5 rows are copied.
+                assert_eq!(
+                    (
+                        copy.source_pitch / 2,
+                        copy.destination_pitch / 2,
+                        copy.row_bytes / 2,
+                        copy.rows
+                    ),
+                    (FUSED_MLP_N, slice.rows, slice.rows, 5),
+                    "split copy geometry for slice at {}",
                     slice.offset
                 );
             }

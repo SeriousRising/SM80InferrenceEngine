@@ -1022,6 +1022,14 @@ pub(crate) mod mock {
         pub source: DevicePointer,
         pub destination: DevicePointer,
         pub bytes: usize,
+        /// Row pitch in bytes at the source (2D copies); `bytes` for 1D.
+        pub source_pitch: usize,
+        /// Row pitch in bytes at the destination; `bytes` for 1D.
+        pub destination_pitch: usize,
+        /// Bytes copied per row; `bytes` for 1D.
+        pub row_bytes: usize,
+        /// Rows copied; 1 for 1D copies.
+        pub rows: usize,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1692,6 +1700,10 @@ pub(crate) mod mock {
                     source,
                     destination,
                     bytes,
+                    source_pitch: bytes,
+                    destination_pitch: bytes,
+                    row_bytes: bytes,
+                    rows: 1,
                 };
                 state.device_copies.push(copy);
                 state.capture_node(CapturedNode::Copy(copy));
@@ -1720,6 +1732,10 @@ pub(crate) mod mock {
                     source,
                     destination,
                     bytes,
+                    source_pitch: bytes,
+                    destination_pitch: bytes,
+                    row_bytes: bytes,
+                    rows: 1,
                 });
                 state.stream_log.push(StreamOp::PeerCopy {
                     stream: stream as usize,
@@ -1747,6 +1763,10 @@ pub(crate) mod mock {
                     source: copy.source_device,
                     destination: copy.destination_device,
                     bytes: copy.width_bytes * copy.height,
+                    source_pitch: copy.source_pitch,
+                    destination_pitch: copy.destination_pitch,
+                    row_bytes: copy.width_bytes,
+                    rows: copy.height,
                 };
                 state.device_copies.push(copy);
                 state.capture_node(CapturedNode::Copy(copy));
