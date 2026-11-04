@@ -7751,6 +7751,45 @@ fn queue_batched_argmax(
     }
 }
 
+#[test]
+#[ignore = "release-mode CPU microbenchmark"]
+fn ppp_mock_executor_verify_benchmark() {
+    const STEPS: usize = 1000;
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator_opts(&ctx0, &ctx1, false, false, true);
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator
+            .prefill_chunk(request, &[1, 2, 3, 4, 5, 6])
+            .unwrap();
+    }
+    let drafts = [2, 3, 4, 5];
+    let mut emitted = 0usize;
+    let started = Instant::now();
+    for _ in 0..STEPS {
+        queue_batched_argmax(&generator, &[0; 10], false);
+        let outcomes = generator
+            .verify_step(&[(a, 1, &drafts), (b, 2, &drafts)])
+            .unwrap();
+        emitted += outcomes
+            .iter()
+            .map(|outcome| outcome.accepted.emitted.len())
+            .sum::<usize>();
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(emitted, STEPS * 2);
+    generator.release(a).unwrap();
+    generator.release(b).unwrap();
+    println!(
+        "PPP_EXECUTOR_BENCH steps={STEPS} emitted={emitted} elapsed_ms={:.3} ns_per_step={:.0}",
+        elapsed.as_secs_f64() * 1e3,
+        elapsed.as_nanos() as f64 / STEPS as f64
+    );
+}
+
 fn batched_dynamic_run(
     generator: &mut generate::BatchedGenerator<'_, '_>,
     requests: usize,

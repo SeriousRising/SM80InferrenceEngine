@@ -3034,6 +3034,48 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    #[ignore = "release-mode CPU microbenchmark"]
+    fn ppp_mock_scheduler_step_benchmark() {
+        const BATCHES: usize = 250;
+        const BATCH_SIZE: usize = 8;
+        let backend = FakeBatchBackend {
+            mtp: 4,
+            mtp_pipeline: true,
+            ..FakeBatchBackend::default()
+        };
+        let mut engine = BatchedScheduler::new(backend, BATCH_SIZE, 80, 4096, Vec::new())
+            .with_batched_prefill(true);
+        let prompt: Vec<i64> = (0..80).map(|index| index % 7 + 1).collect();
+        let mut events = Vec::new();
+        let mut steps = 0usize;
+        let mut emitted = 0usize;
+        let started = std::time::Instant::now();
+        for batch in 0..BATCHES {
+            for index in 0..BATCH_SIZE {
+                let id = (batch * BATCH_SIZE + index + 1) as u64;
+                engine.submit(id, prompt.clone(), 64).unwrap();
+            }
+            while !engine.is_idle() {
+                engine.step(&mut events).unwrap();
+                steps += 1;
+                emitted += events
+                    .drain(..)
+                    .filter(|event| matches!(event, BatchEvent::Token { .. }))
+                    .count();
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(engine.backend().released, BATCHES * BATCH_SIZE);
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert!(emitted >= BATCHES * BATCH_SIZE);
+        println!(
+            "PPP_SCHEDULER_BENCH steps={steps} emitted={emitted} elapsed_ms={:.3} ns_per_step={:.0}",
+            elapsed.as_secs_f64() * 1e3,
+            elapsed.as_nanos() as f64 / steps as f64
+        );
+    }
+
     /// Gap accounting with synthetic instants (a fake clock: offsets
     /// from one base `Instant`, so durations are exact): an hour of
     /// idle between a drained batch and the next batch contributes no
