@@ -35,7 +35,7 @@ class KernelSpec:
 
 
 def kernel_specs() -> tuple[KernelSpec, ...]:
-    from kernels.layer0 import dense, gdn, gdn_fast, hc, moe, ple
+    from kernels.layer0 import dense, gdn, gdn_chunk, gdn_fast, hc, moe, ple
     from kernels.layer0 import vllm_causal_conv1d as conv
     from kernels.layer0 import vllm_fused_sigmoid_gating as recurrent
 
@@ -194,6 +194,49 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             },
             {
                 "B": 1, "H": 16, "HV": 48, "K": 128, "V": 128, "BK": 128, "BV": 32,
+                "stride_init_state_token": 786432, "stride_final_state_token": 786432,
+                "stride_indices_seq": 5, "stride_indices_tok": 1,
+            }, 4, 3, "(1, 4, B * 48)",
+        ),
+        KernelSpec(
+            "gdn_conv_prefill", gdn_chunk.gdn_conv_prefill_kernel,
+            {
+                "x_ptr": "*bf16", "w_ptr": "*bf16", "bias_ptr": "*bf16",
+                "conv_state_ptr": "*bf16", "conv_state_indices_ptr": "*i32",
+                "num_accepted_tokens_ptr": "*i32", "query_start_loc_ptr": "*i32",
+                "block_idx_last_scheduled_token": "*i32", "initial_state_idx": "*i32",
+                "o_ptr": "*bf16", "batch": "i32", "num_cache_lines": "i32",
+                "stride_x_token": "i64", "stride_o_token": "i64",
+            },
+            {
+                "dim": 10240, "stride_conv_state_seq": 71680,
+                "stride_state_indices": 5, "BLOCK_N": 128,
+            }, 4, 2, "(M, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
+            "gdn_conv_final_state", gdn_chunk.gdn_conv_final_state_kernel,
+            {
+                "x_ptr": "*bf16", "conv_state_ptr": "*bf16",
+                "conv_state_indices_ptr": "*i32", "num_accepted_tokens_ptr": "*i32",
+                "query_start_loc_ptr": "*i32", "stride_x_token": "i64",
+            },
+            {
+                "dim": 10240, "stride_conv_state_seq": 71680,
+                "stride_state_indices": 5, "BLOCK_N": 128,
+            }, 4, 2, "(B, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
+            "gdn_chunk_prefill", gdn_chunk.gdn_chunk_prefill_kernel,
+            {
+                "A_log": "*fp32", "a": "*bf16", "b": "*bf16", "dt_bias": "*bf16",
+                "beta": "fp32", "threshold": "fp32", "q": "*bf16", "k": "*bf16",
+                "v": "*bf16", "o": "*bf16", "h0": "*fp32", "ht": "*fp32",
+                "cu_seqlens": "*i32", "ssm_state_indices": "*i32",
+                "num_accepted_tokens": "*i32", "scale": "fp32", "N": "i64", "T": "i64",
+            },
+            {
+                "B": 1, "H": 16, "HV": 48, "K": 128, "V": 128, "BK": 128, "BV": 32,
+                "BT": 16,
                 "stride_init_state_token": 786432, "stride_final_state_token": 786432,
                 "stride_indices_seq": 5, "stride_indices_tok": 1,
             }, 4, 3, "(1, 4, B * 48)",

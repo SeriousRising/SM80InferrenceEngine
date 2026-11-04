@@ -9,12 +9,18 @@ step 61-67 ms. vLLM runs the whole 5-token step in ~22 ms on the same cards.
 ## The tool: `layer0-run --perf-step`
 
 Synthetic timing-only steps through a full rank: one fresh request of
-`--perf-tokens 1..5` zero BF16 stream rows (token id 1 for PLE),
+`--perf-tokens 1..80` zero BF16 stream rows (token id 1 for PLE),
 `--perf-warmup` discarded steps (default 3), then `--bench` steps (default 50)
 with per-kernel CUDA events. No E1/capture files, no downloads, no compare —
 a rank loads once and the timed part takes seconds. It forces
 `--kernel-timing` (so no `--cuda-graph`); per-kernel events inflate host
 enqueue, so read `gpu_ms` and the families, not host time, from this mode.
+Above 5 tokens (Unit EEE) the step is a single-request generation
+**prefill chunk** through the same `prefill_step` path
+`sm80-generate --prefill-chunk` uses (`bench_step_prefill`), and the
+JSON/status line carry `"prefill": true`; at 80 tokens keep
+(warmup + bench) x 80 under `--max-context` (e.g. `--bench 20` at
+the 4096 default). Commands: `docs/prefill-throughput.md` §6.1.
 
 Every timed kernel now carries a family, layer and layer kind (stamped by
 launch section in `runtime/src/executor/mod.rs`, classified in

@@ -36,8 +36,8 @@ use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
 use abi::{
-    FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES, KERNEL_NAMES,
-    PLE_KERNEL_NAMES, expected_arguments,
+    CHUNK_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES,
+    KERNEL_NAMES, PLE_KERNEL_NAMES, expected_arguments,
 };
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
@@ -259,6 +259,12 @@ pub enum GdnKernels {
     #[default]
     Legacy,
     FusedExact,
+    /// Chunked WY prefill (Unit EEE): decode/MTP steps keep the
+    /// legacy sequence; single-request prefill chunks above
+    /// [`MAX_TOKENS`] use the token-parallel conv and the chunked
+    /// delta-rule recurrence (final state only, tolerance-level
+    /// numerics vs the sequential kernel).
+    ChunkPrefill,
 }
 
 impl GdnKernels {
@@ -266,7 +272,8 @@ impl GdnKernels {
         match text {
             "legacy" => Ok(Self::Legacy),
             "fused-exact" => Ok(Self::FusedExact),
-            _ => Err("--gdn-kernels must be legacy or fused-exact".to_owned()),
+            "chunk-prefill" => Ok(Self::ChunkPrefill),
+            _ => Err("--gdn-kernels must be legacy, fused-exact, or chunk-prefill".to_owned()),
         }
     }
 }
@@ -276,10 +283,12 @@ pub enum W8a16Backend {
     #[default]
     Triton,
     /// Dense Marlin (uint8b128, per-channel scales) for the W8A16
-    /// qkvz projection and the W8A16 draft head at M <= 16; repacked
+    /// qkvz projection and the W8A16 draft head; repacked
     /// copies stay next to the Triton-layout originals, which still
-    /// serve M > 16 and the W8A16 tuner (Unit ZZ, docs in
+    /// serve the W8A16 tuner (Unit ZZ, docs in
     /// kernels/marlin_dense and `marlin_dense::repacked_bytes`).
+    /// Calls are at most 16 rows; larger M (prefill chunks) splits
+    /// into 16-row calls (Unit EEE, `marlin_dense::split_m`).
     Marlin,
 }
 
@@ -292,8 +301,11 @@ impl W8a16Backend {
         }
     }
 
-    fn use_marlin_for(self, tokens: u32) -> bool {
-        matches!(self, Self::Marlin) && tokens <= marlin_dense::MAX_M
+    /// Above the 16-row tile (marlin_dense::MAX_M) launch_marlin_dense_gemm splits into
+    /// <=16-row calls; only prefill steps do that, so multi-request decode keeps Triton.
+    // shortcut: split prefill re-reads the weight per 16 rows; build the m64 tile if it loses.
+    fn use_marlin_for(self, tokens: u32, prefill: bool) -> bool {
+        matches!(self, Self::Marlin) && tokens > 0 && (tokens <= marlin_dense::MAX_M || prefill)
     }
 }
 
@@ -428,11 +440,15 @@ pub struct ExecutorOptions {
     /// the global backend choice is unchanged until a GPU A/B says a
     /// family is faster on Triton at decode shapes (docs/perf-step.md).
     pub gemm_triton_families: Vec<GemmFamily>,
-    /// Elementwise-only HC fusion at flattened token counts up to [`MAX_TOKENS`].
+    /// Elementwise-only HC fusion. `FusedElementwise` applies up to
+    /// [`MAX_TOKENS`] flattened rows; the bit-exact `FusedExact` subset
+    /// applies at every step shape including 80-row prefill chunks.
     /// The default preserves the legacy sequence and both projection backends.
     pub hc_kernels: HcKernels,
-    /// Exact GDN history/convolution/preprocessing fusion at flattened token counts up to
-    /// [`MAX_TOKENS`]. The default preserves all five legacy conv/recurrent launches.
+    /// GDN conv/recurrent kernel selection: exact fusion at flattened
+    /// token counts up to [`MAX_TOKENS`] (`FusedExact`), or the chunked
+    /// WY recurrence for long prefill chunks (`ChunkPrefill`, decode
+    /// unchanged). The default preserves all five legacy launches.
     pub gdn_kernels: GdnKernels,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
@@ -2356,6 +2372,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let fused_gdn_kernels: &[&str] = match options.gdn_kernels {
             GdnKernels::FusedExact => &FUSED_GDN_KERNEL_NAMES,
+            GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
         if KERNEL_NAMES
@@ -3323,8 +3340,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             // top-2 scan, only with head_margins (diagnostic mode).
             let mut margins = Vec::new();
             if let Some(logits) = &self.generation_logits {
-                let first = self.scratch.output_compact[slot][0];
-                let len = token_count * VOCAB_SIZE;
+                // Prefill emits only its last row, so only that row's logits
+                // come down (80 full rows cost ~70 ms per chunk).
+                let rows = if self.slots[slot].prefill_step {
+                    1
+                } else {
+                    token_count
+                };
+                let first = self.scratch.output_compact[slot][token_count - rows];
+                let len = rows * VOCAB_SIZE;
                 self.stream.copy_to_host_range_len(
                     &self.scratch.head_logits,
                     first * VOCAB_SIZE,
@@ -3411,6 +3435,29 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
         self.run_timed(batch)
+    }
+
+    /// Timing-only generation prefill step: one request of
+    /// `MAX_TOKENS + 1..=MAX_STEP_TOKENS` rows through the same
+    /// `prefill_step` path `sm80-generate` uses (eager, final-state-only
+    /// GDN/PLE writes, deferred QSA ring write, no snapshot copies), but
+    /// without the payload/argmax downloads of
+    /// [`Self::step_generation_timed`]. The caller commits the whole
+    /// chunk (`commit(request, tokens - 1)`), as generation prefill does.
+    pub fn bench_step_prefill(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<StepTiming, ExecutorError> {
+        if batch.len() != 1 || batch[0].token_count() <= MAX_TOKENS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "prefill bench steps need one request of {}..={MAX_STEP_TOKENS} rows",
+                MAX_TOKENS + 1
+            )));
+        }
+        self.generation_step.set(true);
+        let result = self.run_timed(batch);
+        self.generation_step.set(false);
+        result
     }
 
     /// Capture-only step where every layer after the first takes `injections`
@@ -4377,7 +4424,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         let head_rows = self.head_vocab_rows();
         if self.mtp_head
             && self.draft_head == DraftHead::W8a16
-            && self.w8a16_backend.use_marlin_for(tokens)
+            && self
+                .w8a16_backend
+                .use_marlin_for(tokens, self.prefill_step.get())
             && self.tensors.contains_key("lm_head.sm80_w8a16_q.marlin")
         {
             // Present only when the head rows needed no Marlin padding
@@ -4544,10 +4593,17 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn hc_elementwise_active(&self, tokens: u32) -> bool {
-        matches!(
-            self.hc_kernels,
-            HcKernels::FusedElementwise | HcKernels::FusedExact
-        ) && tokens as usize <= MAX_TOKENS
+        match self.hc_kernels {
+            HcKernels::Legacy => false,
+            // The RMS-reordering variant stays validated-shape only.
+            HcKernels::FusedElementwise => tokens as usize <= MAX_TOKENS,
+            // FusedExact keeps legacy combine+RMS and per-element
+            // epilogue/mix math (bit-identical argument in
+            // docs/hc-elementwise.md); its kernels are row-parallel
+            // with flat-sized scratch, so prefill chunks to 80 rows
+            // take it too instead of the (M,1) legacy mix (Unit EEE).
+            HcKernels::FusedExact => tokens as usize <= MAX_FLAT_ROWS,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4769,7 +4825,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 QKVZ_WIDTH as u32,
                 2560,
             )?;
-        } else if self.w8a16_backend.use_marlin_for(tokens) {
+        } else if self
+            .w8a16_backend
+            .use_marlin_for(tokens, self.prefill_step.get())
+        {
             let dense = self
                 .marlin_dense
                 .as_ref()
@@ -4896,34 +4955,57 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ],
                 )?;
             }
-            let conv_build = if prefill {
-                self.prefill_spec("causal_conv1d_update")?
+            let chunk_prefill = prefill && self.gdn_kernels == GdnKernels::ChunkPrefill;
+            let conv_args = [
+                self.scratch.qkvz.as_arg(),
+                self.tensor(&name("conv1d.weight"))?.as_arg(),
+                self.tensor(&name("conv1d.weight"))?.as_arg(),
+                states.conv.as_arg(),
+                self.scratch.causal_conv_indices.as_arg(),
+                self.scratch.conv_accepted.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.conv_output.as_arg(),
+                (batch as i32).into(),
+                ((MAX_REQUESTS + 1) as i32).into(),
+                (QKVZ_WIDTH as i64).into(),
+                (CONV_DIM as i64).into(),
+            ];
+            if chunk_prefill {
+                // Token-parallel conv (same ABI) + final-window
+                // gather; the sequential conv's in-kernel state store
+                // would race the early tokens' state reads here.
+                self.launch("gdn_conv_prefill", tokens, batch, 1, &conv_args)?;
+                self.launch(
+                    "gdn_conv_final_state",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.qkvz.as_arg(),
+                        states.conv.as_arg(),
+                        self.scratch.causal_conv_indices.as_arg(),
+                        self.scratch.conv_accepted.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        (QKVZ_WIDTH as i64).into(),
+                    ],
+                )?;
             } else {
-                &self.kernels["causal_conv1d_update"]
-            };
-            self.launch_spec(
-                "causal_conv1d_update",
-                conv_build,
-                tokens,
-                batch,
-                1,
-                &[
-                    self.scratch.qkvz.as_arg(),
-                    self.tensor(&name("conv1d.weight"))?.as_arg(),
-                    self.tensor(&name("conv1d.weight"))?.as_arg(),
-                    states.conv.as_arg(),
-                    self.scratch.causal_conv_indices.as_arg(),
-                    self.scratch.conv_accepted.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    self.scratch.token_request.as_arg(),
-                    self.scratch.token_request.as_arg(),
-                    self.scratch.conv_output.as_arg(),
-                    (batch as i32).into(),
-                    ((MAX_REQUESTS + 1) as i32).into(),
-                    (QKVZ_WIDTH as i64).into(),
-                    (CONV_DIM as i64).into(),
-                ],
-            )?;
+                let conv_build = if prefill {
+                    self.prefill_spec("causal_conv1d_update")?
+                } else {
+                    &self.kernels["causal_conv1d_update"]
+                };
+                self.launch_spec(
+                    "causal_conv1d_update",
+                    conv_build,
+                    tokens,
+                    batch,
+                    1,
+                    &conv_args,
+                )?;
+            }
             self.launch(
                 "gdn_unpack_qkv",
                 tokens,
@@ -4936,38 +5018,43 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.v.as_arg(),
                 ],
             )?;
-            let recurrent_build = if prefill {
-                self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
+            let recurrent_args = [
+                self.tensor(&name("A_log"))?.as_arg(),
+                self.scratch.a.as_arg(),
+                self.scratch.b.as_arg(),
+                self.tensor(&name("dt_bias"))?.as_arg(),
+                1.0_f32.into(),
+                20.0_f32.into(),
+                self.scratch.q.as_arg(),
+                self.scratch.k.as_arg(),
+                self.scratch.v.as_arg(),
+                self.scratch.core.as_arg(),
+                states.recurrent.as_arg(),
+                states.recurrent.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                self.scratch.recurrent_indices.as_arg(),
+                self.scratch.recurrent_accepted.as_arg(),
+                Q_SCALE.into(),
+                (batch as i64).into(),
+                (tokens as i64).into(),
+            ];
+            if chunk_prefill {
+                self.launch("gdn_chunk_prefill", tokens, batch, 1, &recurrent_args)?;
             } else {
-                &self.kernels["fused_sigmoid_gating_delta_rule_update"]
-            };
-            self.launch_spec(
-                "fused_sigmoid_gating_delta_rule_update",
-                recurrent_build,
-                tokens,
-                batch,
-                1,
-                &[
-                    self.tensor(&name("A_log"))?.as_arg(),
-                    self.scratch.a.as_arg(),
-                    self.scratch.b.as_arg(),
-                    self.tensor(&name("dt_bias"))?.as_arg(),
-                    1.0_f32.into(),
-                    20.0_f32.into(),
-                    self.scratch.q.as_arg(),
-                    self.scratch.k.as_arg(),
-                    self.scratch.v.as_arg(),
-                    self.scratch.core.as_arg(),
-                    states.recurrent.as_arg(),
-                    states.recurrent.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    self.scratch.recurrent_indices.as_arg(),
-                    self.scratch.recurrent_accepted.as_arg(),
-                    Q_SCALE.into(),
-                    (batch as i64).into(),
-                    (tokens as i64).into(),
-                ],
-            )?;
+                let recurrent_build = if prefill {
+                    self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
+                } else {
+                    &self.kernels["fused_sigmoid_gating_delta_rule_update"]
+                };
+                self.launch_spec(
+                    "fused_sigmoid_gating_delta_rule_update",
+                    recurrent_build,
+                    tokens,
+                    batch,
+                    1,
+                    &recurrent_args,
+                )?;
+            }
         }
         self.launch(
             "gdn_gated_rms_norm",
@@ -5479,40 +5566,49 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
-        let selected = dense.select(prob_m, prob_n, prob_k)?;
-        // No bias, activation scales, global scale or zero-points: the
-        // unused pointers repeat live buffers and are never loaded
-        // (has_bias = 0, BF16 activations, uint8b128 weights).
-        let arguments = [
-            input.as_arg(),
-            weight.as_arg(),
-            output.as_arg(),
-            dense.c_tmp_buffer().as_arg(),
-            weight.as_arg(),
-            dense.c_tmp_buffer().as_arg(),
-            scales.as_arg(),
-            dense.c_tmp_buffer().as_arg(),
-            weight.as_arg(),
-            (prob_m as i32).into(),
-            (prob_n as i32).into(),
-            (prob_k as i32).into(),
-            (prob_k as i32).into(),
-            dense.locks_buffer().as_arg(),
-            0i32.into(),
-            0i32.into(),
-            1i32.into(),
-            (selected.shared_memory as i32).into(),
-        ];
-        let config = LaunchConfig::new(
-            [selected.grid, 1, 1],
-            [selected.spec.num_warps * 32, 1, 1],
-            selected.shared_memory,
-        );
-        let name = selected.spec.name.clone();
-        self.timed(
-            || name,
-            || Ok(self.stream.launch(selected.function, config, &arguments)?),
-        )
+        // One <=16-row call per split block (marlin_dense::split_m);
+        // at prob_m <= 16 this is exactly the single Unit ZZ launch.
+        // Input rows stride by prob_k (the lda argument) and output
+        // rows by prob_n, so block b offsets both pointers by its
+        // first row. The blocks share c_tmp/locks on one stream, as
+        // consecutive per-layer Marlin launches already do.
+        for (row_offset, rows) in marlin_dense::split_m(prob_m) {
+            let selected = dense.select(rows, prob_n, prob_k)?;
+            // No bias, activation scales, global scale or zero-points: the
+            // unused pointers repeat live buffers and are never loaded
+            // (has_bias = 0, BF16 activations, uint8b128 weights).
+            let arguments = [
+                input.as_arg_at((row_offset * prob_k) as usize)?,
+                weight.as_arg(),
+                output.as_arg_at((row_offset * prob_n) as usize)?,
+                dense.c_tmp_buffer().as_arg(),
+                weight.as_arg(),
+                dense.c_tmp_buffer().as_arg(),
+                scales.as_arg(),
+                dense.c_tmp_buffer().as_arg(),
+                weight.as_arg(),
+                (rows as i32).into(),
+                (prob_n as i32).into(),
+                (prob_k as i32).into(),
+                (prob_k as i32).into(),
+                dense.locks_buffer().as_arg(),
+                0i32.into(),
+                0i32.into(),
+                1i32.into(),
+                (selected.shared_memory as i32).into(),
+            ];
+            let config = LaunchConfig::new(
+                [selected.grid, 1, 1],
+                [selected.spec.num_warps * 32, 1, 1],
+                selected.shared_memory,
+            );
+            let name = selected.spec.name.clone();
+            self.timed(
+                || name,
+                || Ok(self.stream.launch(selected.function, config, &arguments)?),
+            )?;
+        }
+        Ok(())
     }
 
     fn gemm(

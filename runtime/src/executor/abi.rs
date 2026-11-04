@@ -35,6 +35,12 @@ pub(crate) const FUSED_HC_KERNEL_NAMES: [&str; 4] = [
 
 pub(crate) const FUSED_GDN_KERNEL_NAMES: [&str; 2] = ["gdn_conv_prepare", "gdn_recurrent_prepared"];
 
+pub(crate) const CHUNK_GDN_KERNEL_NAMES: [&str; 3] = [
+    "gdn_conv_prefill",
+    "gdn_conv_final_state",
+    "gdn_chunk_prefill",
+];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),
@@ -199,6 +205,14 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("N", "i64"),
         ("T", "i64"),
     ];
+    const GDN_CONV_FINAL_STATE: &[(&str, &str)] = &[
+        ("x_ptr", "*bf16"),
+        ("conv_state_ptr", "*bf16"),
+        ("conv_state_indices_ptr", "*i32"),
+        ("num_accepted_tokens_ptr", "*i32"),
+        ("query_start_loc_ptr", "*i32"),
+        ("stride_x_token", "i64"),
+    ];
     const GDN_NORM: &[(&str, &str)] = &[
         ("core_ptr", "*bf16"),
         ("z_ptr", "*bf16"),
@@ -303,6 +317,9 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "fused_sigmoid_gating_delta_rule_update" => Some(RECURRENT),
         "gdn_conv_prepare" => Some(GDN_CONV_PREPARE),
         "gdn_recurrent_prepared" => Some(GDN_RECURRENT_PREPARED),
+        "gdn_conv_prefill" => Some(CONV),
+        "gdn_conv_final_state" => Some(GDN_CONV_FINAL_STATE),
+        "gdn_chunk_prefill" => Some(RECURRENT),
         "gdn_gated_rms_norm" => Some(GDN_NORM),
         "router_top10" => Some(ROUTER),
         "silu_and_mul" => Some(LOWRANK),

@@ -751,6 +751,10 @@ fn gdn_kernel_selection_is_legacy_by_default_and_validates_the_flag() {
         GdnKernels::parse("fused-exact").unwrap(),
         GdnKernels::FusedExact
     );
+    assert_eq!(
+        GdnKernels::parse("chunk-prefill").unwrap(),
+        GdnKernels::ChunkPrefill
+    );
     assert!(GdnKernels::parse("fast").is_err());
 }
 
@@ -960,15 +964,23 @@ fn fused_exact_step_keeps_legacy_combine_and_rms_with_fused_epilogues() {
 
 #[test]
 fn fused_hc_falls_back_to_legacy_above_five_tokens() {
-    for mode in [HcKernels::FusedElementwise, HcKernels::FusedExact] {
-        let (_, launches) = step_launches_hc(4, 5, mode);
-        let actual: Vec<_> = launches
-            .iter()
-            .map(|launch| (launch.name.clone(), launch.grid))
-            .collect();
-        assert_eq!(actual, golden(20, 4));
-        assert_eq!(mock::device_copies().len(), 11);
-    }
+    // The RMS-reordering variant keeps its M<=5 gate at flat M=20.
+    let (_, launches) = step_launches_hc(4, 5, HcKernels::FusedElementwise);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden(20, 4));
+    assert_eq!(mock::device_copies().len(), 11);
+
+    // The bit-exact subset stays active above five rows (Unit EEE):
+    // the flat M=20 step is exactly the fused-exact golden plan.
+    let (_, launches) = step_launches_hc(4, 5, HcKernels::FusedExact);
+    let actual: Vec<_> = launches
+        .iter()
+        .map(|launch| (launch.name.clone(), launch.grid))
+        .collect();
+    assert_eq!(actual, golden_fused_exact(20, 4));
 }
 
 #[test]
@@ -2673,10 +2685,10 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 29 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + four fused-HC stages + two fused-GDN stages), three prefill variants,
-    // 22 dense variants, and 2 x 11 MoE variants.
-    assert_eq!(resolved, 29 + 3 + 22 + 22);
+    // 32 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
+    // + four fused-HC stages + two fused-GDN stages + three chunk-GDN stages),
+    // three prefill variants, 22 dense variants, and 2 x 11 MoE variants.
+    assert_eq!(resolved, 32 + 3 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -6840,6 +6852,18 @@ fn head_margins_download_one_margin_per_generation_token() {
     // The download is the full logits slab for the request's rows.
     assert!(mock::downloads().contains(&(3 * VOCAB_SIZE * 2)));
     executor.commit(request, 2).unwrap();
+
+    // A prefill step emits only its last row: one margin, one logits row.
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    mock::clear_uploads();
+    let (output, _) = executor
+        .step_generation_timed(&[decode(request, 20)])
+        .unwrap();
+    assert_eq!(output.requests[0].margins.len(), 1);
+    assert!(mock::downloads().contains(&(VOCAB_SIZE * 2)));
+    assert!(!mock::downloads().contains(&(20 * VOCAB_SIZE * 2)));
+    executor.commit(request, 19).unwrap();
 }
 
 #[test]
@@ -7427,6 +7451,117 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
 }
 
 #[test]
+fn perf_step_prefill_runs_an_80_token_generation_chunk() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    executor.kernel_timing = true;
+    let report = perf::run_perf_with_executor(
+        executor,
+        80,
+        1,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .expect("synthetic 80-token prefill perf steps on the mock driver");
+    assert_eq!(report.tokens, 80);
+    assert!(report.prefill, "80 tokens must take the prefill path");
+    assert_eq!(report.benchmark.steps.len(), 2);
+    let kernels = &report.benchmark.steps[0].kernels;
+    // The decode step has 29 launches; prefill drops gdn_conv_history
+    // (final-state-only) and keeps every other family.
+    assert_eq!(kernels.len(), 28, "{kernels:?}");
+    assert!(
+        kernels
+            .iter()
+            .all(|kernel| kernel.name != "gdn_conv_history"),
+        "prefill writes no per-token conv history"
+    );
+    let families: Vec<&str> = kernels.iter().map(|kernel| kernel.family).collect();
+    for expected in [
+        "hc",
+        "gdn_projection",
+        "gdn_conv_recurrent",
+        "router",
+        "moe",
+    ] {
+        assert!(
+            families.contains(&expected),
+            "missing {expected} in {families:?}"
+        );
+    }
+    assert!(!families.contains(&"other"), "{families:?}");
+    // A decode-shaped request cannot masquerade as a prefill bench step.
+    let mut executor = load(&ctx, &package, &directory);
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let decode = DecodeRequest {
+        request,
+        tokens_bf16: vec![0; 5 * HC_WIDTH],
+        token_ids: vec![1; 5],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+    assert!(executor.bench_step_prefill(&[decode]).is_err());
+}
+
+#[test]
+fn chunk_prefill_selects_chunk_kernels_at_80_and_legacy_at_5() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gdn_kernels: GdnKernels::ChunkPrefill,
+        kernel_timing: true,
+        ..ExecutorOptions::default()
+    };
+    for (tokens, chunk) in [(80_usize, true), (5, false)] {
+        let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let report = perf::run_perf_with_executor(
+            executor,
+            tokens,
+            0,
+            1,
+            crate::executor::e1::PhaseTiming::default(),
+        )
+        .unwrap_or_else(|error| panic!("perf step at {tokens} tokens: {error}"));
+        let names: Vec<&str> = report.benchmark.steps[0]
+            .kernels
+            .iter()
+            .map(|kernel| kernel.name.as_str())
+            .collect();
+        assert_eq!(report.prefill, chunk);
+        for name in [
+            "gdn_conv_prefill",
+            "gdn_conv_final_state",
+            "gdn_chunk_prefill",
+        ] {
+            assert_eq!(
+                names.contains(&name),
+                chunk,
+                "{name} at {tokens} tokens in {names:?}"
+            );
+        }
+        for name in [
+            "causal_conv1d_update",
+            "fused_sigmoid_gating_delta_rule_update",
+        ] {
+            assert_eq!(
+                names.contains(&name),
+                !chunk,
+                "{name} at {tokens} tokens in {names:?}"
+            );
+        }
+        // Decode is 29 launches; chunk prefill drops conv history
+        // and swaps conv+recurrent for three launches: also 29.
+        assert_eq!(names.len(), 29);
+    }
+}
+
+#[test]
 fn marlin_backend_repacks_then_launches_all_decode_shapes() {
     let ctx = context();
     let package = tiny_package();
@@ -7614,7 +7749,7 @@ fn gemm_family_parse_and_selection_rules() {
     assert!(MoeBackend::MarlinHybrid.use_marlin_for(80));
 }
 #[test]
-fn marlin_dense_repacks_qkvz_at_load_and_serves_m_up_to_16() {
+fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
@@ -7725,9 +7860,60 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_m_up_to_16() {
         assert_eq!(&gemm.arguments[14..], &[0, 0, 1, 163_900]);
     }
 
-    // Beyond M=16 the Triton W8A16 kernel keeps serving the projection.
-    let launch = w8a16_launch_flat(&mut executor, &[5, 5, 5, 5]);
-    assert!(launch.name.starts_with("w8a16_gem"));
+    // A multi-request decode step above 16 rows keeps the Triton W8A16 kernel.
+    let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests.iter().map(|request| decode(*request, 5)).collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    for request in requests {
+        executor.commit(request, 0).unwrap();
+        executor.release(request).unwrap();
+    }
+    let launches = mock::launches();
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name.starts_with("w8a16_gem"))
+            && !launches
+                .iter()
+                .any(|launch| launch.name.starts_with("marlin_dense_u8_")),
+        "decode at M=20 stays on the Triton W8A16 kernel"
+    );
+
+    // A prefill step beyond M=16 splits into <=16-row Marlin calls (Unit EEE);
+    // M=20 here is 16 + 4, with offset input/output rows.
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(request, 20)]).unwrap();
+    executor.commit(request, 19).unwrap();
+    executor.release(request).unwrap();
+    let launches = mock::launches();
+    assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name.starts_with("w8a16_gem")),
+        "prefill at M=20 must not fall back to the Triton W8A16 kernel"
+    );
+    let gemms: Vec<_> = launches
+        .iter()
+        .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert_eq!(gemms.len(), 2, "M=20 splits into two Marlin calls");
+    assert_eq!(gemms[0].name, "marlin_dense_u8_m16_k128_n128_t256");
+    assert_eq!(&gemms[0].arguments[9..13], &[16, 16_384, 2_560, 2_560]);
+    assert_eq!(gemms[1].name, "marlin_dense_u8_m8_k128_n128_t256");
+    assert_eq!(&gemms[1].arguments[9..13], &[4, 16_384, 2_560, 2_560]);
+    // Second call reads input row 16 (16*2560 BF16 = 81920 bytes on)
+    // and writes output row 16 (16*16384 BF16 elements on).
+    assert_eq!(
+        gemms[1].arguments[0] - gemms[0].arguments[0],
+        16 * 2_560 * 2
+    );
+    assert_eq!(
+        gemms[1].arguments[2] - gemms[0].arguments[2],
+        16 * 16_384 * 2
+    );
 }
 
 #[test]
@@ -7735,10 +7921,14 @@ fn w8a16_backend_parse_and_m_gate() {
     assert_eq!(W8a16Backend::parse("triton"), Ok(W8a16Backend::Triton));
     assert_eq!(W8a16Backend::parse("marlin"), Ok(W8a16Backend::Marlin));
     assert!(W8a16Backend::parse("cublas").is_err());
-    assert!(!W8a16Backend::Triton.use_marlin_for(5));
-    assert!(W8a16Backend::Marlin.use_marlin_for(1));
-    assert!(W8a16Backend::Marlin.use_marlin_for(16));
-    assert!(!W8a16Backend::Marlin.use_marlin_for(17));
+    assert!(!W8a16Backend::Triton.use_marlin_for(5, false));
+    assert!(W8a16Backend::Marlin.use_marlin_for(1, false));
+    assert!(W8a16Backend::Marlin.use_marlin_for(16, false));
+    // Above the 16-row tile only prefill splits; multi-request decode keeps Triton.
+    assert!(!W8a16Backend::Marlin.use_marlin_for(17, false));
+    assert!(W8a16Backend::Marlin.use_marlin_for(17, true));
+    assert!(W8a16Backend::Marlin.use_marlin_for(80, true));
+    assert!(!W8a16Backend::Marlin.use_marlin_for(0, true));
 }
 
 #[test]

@@ -13,7 +13,7 @@ use crate::execution_package::ExecutionPackage;
 use super::e1::{BenchmarkReport, PhaseTiming, TimingSummary, benchmark_report};
 use super::{
     DecodeRequest, ExecutorError, ExecutorOptions, HC_WIDTH, KernelTiming, Layer0Executor,
-    MAX_TOKENS, StepTiming,
+    MAX_STEP_TOKENS, MAX_TOKENS, StepTiming,
 };
 
 /// The launch section a kernel belongs to; set by the executor before each
@@ -78,6 +78,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "fused_sigmoid_gating_delta_rule_update"
         | "gdn_conv_prepare"
         | "gdn_recurrent_prepared"
+        | "gdn_conv_prefill"
+        | "gdn_conv_final_state"
+        | "gdn_chunk_prefill"
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm"
         | "marlin_dense_u8_m8_k128_n128_t256"
@@ -235,6 +238,9 @@ pub fn unaccounted_seconds(steps: &[StepTiming]) -> Option<f64> {
 pub struct PerfReport {
     pub layers: Vec<u32>,
     pub tokens: usize,
+    /// True above `MAX_TOKENS`: steps ran the generation prefill path
+    /// (`bench_step_prefill`), not the decode step.
+    pub prefill: bool,
     pub warmup_steps: usize,
     pub timing: PhaseTiming,
     pub benchmark: BenchmarkReport,
@@ -242,8 +248,11 @@ pub struct PerfReport {
 
 /// Synthetic timing-only steps: one fresh request of `tokens` zero BF16
 /// stream rows (token id 1 for PLE), `warmup_steps` discarded steps, then
-/// `benchmark_steps` timed steps through `bench_step` — no downloads, no
-/// reference compare. Shape-true for every family; MoE routing of zero
+/// `benchmark_steps` timed steps — no downloads, no reference compare.
+/// At `tokens <= MAX_TOKENS` the steps are decode steps (`bench_step`);
+/// above that they are generation prefill chunks (`bench_step_prefill`,
+/// up to `MAX_STEP_TOKENS` = 80), the exact step `sm80-generate --prefill-chunk`
+/// runs. Shape-true for every family; MoE routing of zero
 /// inputs may pick fewer distinct experts than real activations, so read
 /// grouped-MoE medians against a capture-step `--kernel-timing` run.
 pub fn run_perf_step(
@@ -255,10 +264,10 @@ pub fn run_perf_step(
     benchmark_steps: usize,
     options: &ExecutorOptions,
 ) -> Result<PerfReport, ExecutorError> {
-    if !(1..=MAX_TOKENS).contains(&tokens) || benchmark_steps == 0 {
-        return Err(ExecutorError::InvalidBatch(
-            "perf-step needs 1..=5 tokens and at least one benchmark step".to_owned(),
-        ));
+    if !(1..=MAX_STEP_TOKENS).contains(&tokens) || benchmark_steps == 0 {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "perf-step needs 1..={MAX_STEP_TOKENS} tokens and at least one benchmark step"
+        )));
     }
     let mut timing = PhaseTiming::default();
     let package_path = package_path.as_ref();
@@ -308,13 +317,21 @@ pub(super) fn run_perf_with_executor(
         mtp_glue: None,
         device_inputs: false,
     };
+    let prefill = tokens > MAX_TOKENS;
+    let step_once = |executor: &mut Layer0Executor<'_>| -> Result<StepTiming, ExecutorError> {
+        if prefill {
+            executor.bench_step_prefill(std::slice::from_ref(&decode))
+        } else {
+            executor.bench_step(std::slice::from_ref(&decode))
+        }
+    };
     for _ in 0..warmup_steps {
-        executor.bench_step(std::slice::from_ref(&decode))?;
+        step_once(&mut executor)?;
         executor.commit(request, tokens - 1)?;
     }
     let mut steps = Vec::with_capacity(benchmark_steps);
     for _ in 0..benchmark_steps {
-        steps.push(executor.bench_step(std::slice::from_ref(&decode))?);
+        steps.push(step_once(&mut executor)?);
         executor.commit(request, tokens - 1)?;
     }
     executor.release(request)?;
@@ -327,6 +344,7 @@ pub(super) fn run_perf_with_executor(
     Ok(PerfReport {
         layers,
         tokens,
+        prefill,
         warmup_steps,
         timing,
         benchmark,

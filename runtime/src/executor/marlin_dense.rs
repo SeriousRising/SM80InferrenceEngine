@@ -1,6 +1,6 @@
 //! Dense Marlin W8A16 backend (Unit ZZ): vLLM's gptq_marlin kernel
 //! instantiated for BF16 activations and uint8b128 weights with
-//! per-output-channel scales, for M <= 16. The port pattern follows
+//! per-output-channel scales, for M <= 16 per call. The port pattern follows
 //! Unit OO's Marlin MoE backend ([`super::marlin`]); the CUDA sources
 //! live in `kernels/marlin_dense` and build with
 //! `tools/build_kernels.py --set marlin_dense`.
@@ -10,9 +10,19 @@
 //! row. At load each covered tensor is repacked on the GPU into
 //! Marlin's layout (byte + 128 bias, Marlin tile repack, BF16 scales
 //! permuted by upstream's `scale_perm_single`) and stored under a
-//! `.marlin` suffix. The originals stay resident: the Triton W8A16
-//! path still serves M > 16 and the W8A16 tuner, so the backend costs
-//! one extra copy of each repacked weight (see [`repacked_bytes`]).
+//! `.marlin` suffix. The originals stay resident for the W8A16 tuner,
+//! so the backend costs one extra copy of each repacked weight (see
+//! [`repacked_bytes`]).
+//!
+//! Above M = 16 (Unit EEE) the executor splits the GEMM into
+//! [`split_m`] row blocks of at most 16 and launches this backend once
+//! per block with offset input/output pointers — the same row split
+//! upstream's `marlin_mm` performs before its (wider) per-call tiles.
+//! Every launched call is therefore an M <= 16 shape of the kind Unit
+//! ZZ validated on device; the kernel's own internal `parallel`
+//! M-tiling (which needs M to be a multiple of its 16-row block and
+//! the wider `thread_m_blocks` instantiations upstream selects) is
+//! deliberately not used.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,8 +33,22 @@ use crate::execution_package::sha256;
 use super::manifest::{KernelManifest, KernelSpec};
 use super::{ExecutorError, TensorBuffer};
 
-/// Largest M the dense Marlin tiles are instantiated for.
+/// Largest M the dense Marlin tiles are instantiated for, per call.
 pub(crate) const MAX_M: u32 = 16;
+
+/// Row blocks of at most [`MAX_M`] covering `prob_m` in order:
+/// `(row_offset, rows)` pairs. `prob_m = 80` is five full blocks;
+/// a trailing partial block keeps the remainder (27 -> 16 + 11).
+pub(crate) fn split_m(prob_m: u32) -> Vec<(u32, u32)> {
+    let mut blocks = Vec::new();
+    let mut offset = 0;
+    while offset < prob_m {
+        let rows = MAX_M.min(prob_m - offset);
+        blocks.push((offset, rows));
+        offset += rows;
+    }
+    blocks
+}
 /// Suffix of the repacked tensor names; the bare package names keep
 /// the Triton-layout originals.
 pub(crate) const REPACKED_SUFFIX: &str = ".marlin";
@@ -550,6 +574,19 @@ mod tests {
     }
 
     #[test]
+    fn split_m_covers_every_row_once_in_blocks_of_at_most_16() {
+        assert_eq!(split_m(0), Vec::new());
+        assert_eq!(split_m(1), [(0, 1)]);
+        assert_eq!(split_m(16), [(0, 16)]);
+        assert_eq!(split_m(17), [(0, 16), (16, 1)]);
+        assert_eq!(split_m(27), [(0, 16), (16, 11)]);
+        assert_eq!(
+            split_m(80),
+            [(0, 16), (16, 16), (32, 16), (48, 16), (64, 16)]
+        );
+    }
+
+    #[test]
     fn selection_covers_m1_to_m16_and_rejects_beyond() {
         let gemms = gemms();
         for m in 1..=8 {
@@ -562,6 +599,10 @@ mod tests {
         }
         assert!(select_config(&gemms, 74, 100_000, 17, 16_384, 2_560).is_err());
         assert!(select_config(&gemms, 74, 100_000, 0, 16_384, 2_560).is_err());
+        // Every split block of an M=80 prefill GEMM selects a config.
+        for (_, rows) in split_m(80) {
+            select_config(&gemms, 74, 100_000, rows, 16_384, 2_560).unwrap();
+        }
         // N not divisible by any thread_n, and K not divisible by 64.
         assert!(select_config(&gemms, 74, 100_000, 5, 100, 2_560).is_err());
         assert!(select_config(&gemms, 74, 100_000, 5, 16_384, 2_500).is_err());

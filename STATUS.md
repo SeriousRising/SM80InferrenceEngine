@@ -35,6 +35,16 @@ No cold-prefill, long-context, concurrency or quality evaluation has run yet. Th
 
 `--prefill-chunk 80` (sm80-generate and sm80-serve; default 5) lets one request process up to 80 prompt tokens per step, reusing the existing 80-row scratch; prefill steps run eagerly and write only the final GDN conv/recurrent and PLE state (no per-token rollback snapshots); QSA defers raw-index ring writes so large chunks cannot alias the ring; decode and MTP keep their 5-token steps and CUDA graphs. The review found a PLE final-history grid-axis bug (95 % of channels stale after a long chunk) and a QSA ring write race, both reproduced on SM80 and fixed before merge. On SM80 with the full flag set: prefill 27-token prompt 401 -> 290 ms, 29 tokens 406 -> 293 ms, 2,629 tokens 12.7 -> **5.6 s**; generated text identical to 5-token chunks except at the known 1-step near-tie on the steam prompt; the default path's capture and replay gates are unchanged.
 
+## Prefill throughput at 80-token chunks (Unit EEE, merged 2026-11-04)
+
+`layer0-run --perf-step --perf-tokens` now runs 1..=80 (above 5 the step is a single-request prefill chunk), so prefill is itemized per family on both ranks. Under their existing opt-in flags, dense Marlin W8A16 splits prefill GEMMs above M=16 into <=16-row calls (decode above 16 rows stays on Triton) and HC `fused-exact` applies at prefill shapes. `sm80-generate --record-margins` now downloads only the emitted last row of a prefill chunk; before, it pulled all 80 FP32 logits rows (79 MB, ~70 ms per chunk), which inflated every earlier long-prompt figure by ~2.3 s (serve never records margins).
+
+On SM80 (best-known flags, `--prefill-chunk 80`):
+- 80-token step per rank: rank 0 31.2 ms (GDN conv/recurrent 9.9, MoE 8.1, GDN projections 4.8, QSA 4.1, HC 3.6), rank 1 32.7 ms. The ranks run one after the other, so each chunk costs both.
+- 2,629-token prompt: 5.55 s on main -> 5.19 s with EEE -> **2.76 s** with EEE + the margins fix (~950 prompt tok/s). 27/29-token prompts 290/293 -> 275/265 ms.
+- Default-path generated ids vs main: short PASS, steam PASS_NEAR_TIE (token 78, known pair), long PASS. Layers0-3 capture was not rerun (decode unchanged).
+- `--gdn-kernels chunk-prefill` (a fused WY chunked delta-rule kernel, now with an exact forward-substitution inverse) is **slower** on this card: GDN family at 80 tokens 9.9 -> 24.9 ms per rank, 2,629-token prompt 2.76 -> 3.76 s, and its steam output differs at token 97 (1-step margins). Kept opt-in; not recommended. Details in `docs/prefill-throughput.md` §7.
+
 ## Native serving behind the Bend frontend (Unit CCC, merged 2026-11-03)
 
 `sm80-serve` serves the native engine as an OpenAI-compatible HTTP server (`/health`, `/v1/models`, `/v1/chat/completions` with SSE streaming and usage; greedy only, sampling parameters are a 400), sharing engine setup with `sm80-generate` (`serve::engine`). One worker owns the engine; requests queue (16) and reset the engine between requests; any engine error marks the server dead (`/health` 503). `sm80-frontend --policy bend` (milestone 4's Bend admission policy) fronts it unchanged. On VM131 with the best-known flags (Marlin MoE + dense Marlin, UU tuning, fused-exact hc, w8a16 draft head with the 64k draft vocabulary, MTP4, CUDA graphs, peer PP):

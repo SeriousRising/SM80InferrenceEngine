@@ -37,7 +37,9 @@ their old validation rules.
 - Fused HC and fused-exact GDN fall back to their legacy sequences above five flat
   rows. Dense Marlin W8A16 falls back to Triton above M=16. Marlin MoE supports
   M=80; Triton MoE and GEMM grids use the same 80-row scratch. Position and
-  `max_context` validation includes the whole chunk.
+  `max_context` validation includes the whole chunk. (Unit EEE supersedes the
+  last two fallbacks and adds a chunked GDN prefill behind
+  `--gdn-kernels chunk-prefill`: `docs/prefill-throughput.md`.)
 
 The prefill variants are compiled by `tools/build_kernels.py` as the `prefill`
 variant of `causal_conv1d_update`, `fused_sigmoid_gating_delta_rule_update` and

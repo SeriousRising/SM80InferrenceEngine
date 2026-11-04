@@ -42,7 +42,10 @@ measurement to check.
 - Selection: `--w8a16-backend marlin` (default `triton`, unchanged),
   kernels from `--marlin-dense-kernels` (default: sibling
   `marlin_dense` of `--kernels`). Marlin serves the qkvz projection
-  and the W8A16 draft head at M<=16; everything else is unchanged.
+  and the W8A16 draft head in calls of at most 16 rows; above M=16
+  the executor splits into <=16-row calls with offset pointers
+  (Unit EEE, `marlin_dense::split_m`; at M<=16 the launch list is
+  exactly the previous single call). Everything else is unchanged.
 
 ## Weight mapping and memory
 
@@ -66,7 +69,7 @@ repack itself needs 64, K needs 16). qkvz (16384) and both draft
 heads (248320 full vocab; pruned heads are padded to a multiple of 128 rows) need no extra padding.
 
 **What stays resident:** the originals. The Triton W8A16 path still
-serves M>16 and the tuner, so repacked copies live next to them
+serves the tuner, so repacked copies live next to them
 under a `.marlin` tensor suffix. Extra resident memory per rank:
 18 qkvz layers x 16384x2562 B ≈ **756 MB**, plus Marlin workspace
 (~1.3 MB at 74 SMs, ~1.9 MB at 108 SMs). The W8A16 draft head adds

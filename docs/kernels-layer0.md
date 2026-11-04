@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 29 top-level kernels (16 for every layer, three PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, four opt-in HC elementwise stages, and two opt-in GDN stages), plus prefill state variants, 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 32 top-level kernels (16 for every layer, three PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, four opt-in HC elementwise stages, two opt-in fused-GDN stages, and three opt-in chunk-prefill GDN stages), plus prefill state variants, 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -65,11 +65,15 @@ Also validate the manifest ABI through `cuModuleLoadData`: entry symbols, argume
 
 Single-request generation prefill accepts up to 80 rows. The `prefill` variants of `causal_conv1d_update` and `fused_sigmoid_gating_delta_rule_update` retain the decode grids and arithmetic but commit only the final conv/recurrent state; `gdn_conv_history` is skipped. `ple_short_conv_prefill_kernel` preserves the convolution arithmetic without history writes, and `ple_final_history` gathers only the last nine-column window on `(1, cdiv(10240,512))`. The five-position rollback pools and decode builds are unchanged. See [docs/long-prefill.md](long-prefill.md) for exact GDN interpreter evidence, mock coverage, numerics and GPU acceptance.
 
+## Unit EEE: chunked GDN prefill above M=5
+
+`--gdn-kernels chunk-prefill` keeps the legacy sequence at M<=5 and, in single-request prefill chunks, replaces the sequential conv/recurrence with `gdn_conv_prefill` (token-parallel 4-tap conv on `(M, 80)`, bit-exact), `gdn_conv_final_state` (committed three-column window on `(B, 80)`), and `gdn_chunk_prefill` (WY chunked gated delta rule in 16-token sub-chunks on the recurrent kernel's `(1, 4, B*48)` grid and ABI, final FP32 state only). Interpreter evidence: conv exact at T=6/64/80; recurrence BF16-identical core outputs and FP32 state within 2.8e-08 vs the sequential kernel on conditioned inputs. Design, numerics and GPU gates: `docs/prefill-throughput.md`.
+
 ## Unit BBB: exact GDN preprocessing fusion at M<=5
 
 `--gdn-kernels fused-exact` replaces `gdn_conv_history`, `causal_conv1d_update`, and `gdn_unpack_qkv` with `gdn_conv_prepare` on the same `(B,80)` convolution grid. The new kernel writes every legacy history and convolution output plus FP32-prepared Q/K, decay, and beta. `gdn_recurrent_prepared` retains the `(1,4,B*48)` grid and per-token FP32 state snapshots while removing repeated preprocessing. The gated RMS norm is unchanged. The default remains `--gdn-kernels legacy`, with fallback above five flattened tokens. See `docs/gdn-recurrent.md` for the state-traffic analysis, bit-identity evidence, expected gain, and GPU commands.
 
-## Units VV/VV2: elementwise-only HC fusion at M<=5
+## Units VV/VV2: elementwise-only HC fusion at M<=5 (fused-exact extended to M<=80 by Unit EEE)
 
 `--hc-kernels fused-elementwise` keeps both HC projections on the selected GEMM backend and changes only the small kernels around them. `hc_combine_norm_partial` and `hc_combine_norm_finish` use `(M,64)` grids for a deterministic 16-part RMS reduction, `hc_down_epilogue` replaces the low-rank SiLU and two strided split copies, and `hc_gated_mix_chunks` uses `(M,16)` instead of `(M,1)`. VV measured HC 2.96 -> 2.74 ms/rank, but its changed RMS reduction order added a layers0-3 capture failure. `--hc-kernels fused-exact` therefore keeps legacy `hc_combine` and `hc_gemma_rms_norm` unchanged while retaining the down epilogue and wide gated mix. The default remains `--hc-kernels legacy`; PLE, the rank-0 boundary, final head, and MTP drafter retain their special dataflow. Launch accounting, the exact-mode bit-identity argument, CPU evidence, and GPU gates are in `docs/hc-elementwise.md`. Exact-mode GPU results are pending.
 
