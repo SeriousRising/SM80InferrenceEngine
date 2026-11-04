@@ -17,5 +17,6 @@ pub use engine::{
 };
 pub use http::{ServeConfig, Server, WorkerHandle, spawn_worker, spawn_worker_batched};
 pub use tokenizer::{
-    MockTokenizer, PersistentTokenizer, Tokenizer, TokenizerCommand, TokenizerError,
+    ControlledMockTokenizer, DetokControl, MockTokenizer, PersistentTokenizer, Tokenizer,
+    TokenizerCommand, TokenizerError,
 };
