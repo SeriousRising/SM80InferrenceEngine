@@ -89,3 +89,22 @@ prompt before and after a 2,629-token request plus an aborted stream must return
 byte-identical text and generated ids. Also run one default control without the
 flag and the layers0-3 decode capture control; default behavior and the known
 7/8 capture result must be unchanged.
+
+## GPU results (VM131, 2026-11-04)
+
+`.local/run-fff.sh` (9e011de binaries; 818d447/3029664 change only tests,
+timing sums and error paths) and `.local/run-fff-serve.sh`. Best-known flags,
+`--prefill-chunk 80`, MTP4, `--record-margins` (last row only since b5ae9d9).
+
+| prompt | ids serial vs overlap | prefill incl. absorb, serial | overlap |
+|---|---|---|---|
+| short, 27 tokens | IDENTICAL (51) | 298 ms | 298 ms |
+| steam, 29 tokens | IDENTICAL (256) | 297 ms | 304 ms |
+| 2,629 tokens, run 1 | IDENTICAL | 3,073 ms | 2,000 ms |
+| 2,629 tokens, run 2 | IDENTICAL | 3,077 ms | 2,006 ms |
+| 2,629 tokens, `--pp-peer off` | IDENTICAL | 3,081 ms | 2,057 ms |
+
+`sm80-serve --pp-overlap-prefill`: reset check passes (hash prompt reply and
+generated ids identical before and after a 2,629-token request and an aborted
+stream; health 200 throughout); the 2,629-token request takes 1.75 s end to end.
+The layers0-3 capture control was not rerun (decode and kernels unchanged).

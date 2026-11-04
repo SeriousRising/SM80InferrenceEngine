@@ -45,9 +45,16 @@ On SM80 (best-known flags, `--prefill-chunk 80`):
 - Default-path generated ids vs main: short PASS, steam PASS_NEAR_TIE (token 78, known pair), long PASS. Layers0-3 capture was not rerun (decode unchanged).
 - `--gdn-kernels chunk-prefill` (a fused WY chunked delta-rule kernel, now with an exact forward-substitution inverse) is **slower** on this card: GDN family at 80 tokens 9.9 -> 24.9 ms per rank, 2,629-token prompt 2.76 -> 3.76 s, and its steam output differs at token 97 (1-step margins). Kept opt-in; not recommended. Details in `docs/prefill-throughput.md` §7.
 
-## Overlapped two-rank prefill (Unit FFF, CPU complete; GPU pending)
+## Overlapped two-rank prefill (Unit FFF, merged 2026-11-04)
 
-`--pp-overlap-prefill` is an opt-in shared generate/serve flag. A scoped rank-1 worker runs each chunk and its drafter absorb while rank 0 computes the next chunk; per-rank kernels and commits stay in serial order. Peer payload reuse is guarded by a rank-1 copy event waited on by rank 0's next stream, and host staging keeps its existing synchronized download. Mock tests prove three-chunk output and commit equality in host and peer modes, the payload wait, and reset after an injected error. Rust passes 294 tests with 17 ignored across all targets (library: 242 passed, 13 ignored). `sm80-generate` now reports `prefill_including_absorb_ms` in both modes while preserving the `prefill_ms` scope. Design and unrun GPU timing, exact-id, host/peer and serve-reset gates are in `docs/pp-overlap-prefill.md`; no GPU host was touched.
+`--pp-overlap-prefill` (shared by `sm80-generate` and `sm80-serve`, default off) overlaps the two pipeline ranks across prefill chunks: a scoped rank-1 worker runs chunk n, its commit and the MTP drafter absorb while rank 0 computes chunk n+1. Per-rank kernels and commit order are unchanged, so outputs are bit-identical; in peer mode rank 0's stream waits on rank 1's copy-completion event before it rewrites the payload rows. Decode stays serial. `sm80-generate` reports `prefill_including_absorb_ms` (time to first token including drafter absorb) next to `prefill_ms`.
+
+On SM80 (best-known flags, `--prefill-chunk 80`, MTP4):
+- Generated ids **identical** with and without the flag on the short (51 tokens), steam (256) and 2,629-token prompts, in peer and host staging modes.
+- 2,629-token prompt, time to first token including drafter absorb: **3.07 -> 2.00 s** (repeat 3.08 -> 2.01; host staging 3.08 -> 2.06). One-chunk prompts are unchanged (298 ms). About 60 ms per 80-token chunk against a ~50 ms bound (rank 1 + absorb); the ~10 ms gap is unexplained.
+- `sm80-serve` with the flag: the reset check passes (same reply and generated ids before and after a 2,629-token request and an aborted stream); the 2,629-token request takes 1.75 s end to end.
+
+Mock tests cover serial/overlap equality including the drafter (one-hot glue fixture; fails if the drafter gets the wrong next id), the payload wait's stream, event and position, and reset after injected copy/download errors. Design and recipe: `docs/pp-overlap-prefill.md`.
 
 ## Native serving behind the Bend frontend (Unit CCC, merged 2026-11-03)
 
