@@ -488,8 +488,9 @@ Same three layers, extended:
   request (next drafts are drafted for all, discarded for requests the
   round finished). The scheduler keeps each request's drafts with the
   request, emits each round's tokens truncated at the cap and first EOS
-  (the serial engine's rule), reserves K speculative positions in context
-  validation, and releases drafter + target slots together at finish,
+  (the serial engine's rule), reserves max(K, 2K - 2) speculative positions
+  in context validation (the finishing round's wasted draft chain; the
+  serial `--max-batch 1` path reserves K), and releases drafter + target slots together at finish,
   cancel, or disconnect. Acceptance counters accumulate per
   request-round and log every 256 rounds (`mean accepted`, `mean emitted`
   tokens/round) in the serve log.
