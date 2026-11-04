@@ -447,9 +447,10 @@ Gates:
   queue, so a lagging detokenizer delays text delivery (and inflight
   release) but never a GPU round. Startup therefore launches two
   tokenizer helpers in both modes. In serial mode a decode failure
-  is learned from a detok notice at the next emit (or at `finish`),
-  so up to one extra round may generate before the abort lands; its
-  tokens are dropped by the detok thread, never delivered.
+  is learned from a detok notice once the detok thread reaches the
+  failing batch, so rounds keep running until then (up to the end of
+  generation if detokenization lags); those tokens are dropped by the
+  detok thread, never delivered.
 - After a fatal engine error the process reports 503 on `/health`
   and chat until restarted (dead-engine policy above); there is no
   in-process engine reload.

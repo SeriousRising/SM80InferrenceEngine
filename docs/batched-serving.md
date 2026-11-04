@@ -1482,9 +1482,9 @@ Limits: the detok channel is unbounded (bounded by the one running
 request's `max_tokens` plus queued requests' forwarded batches —
 each job forwards only while it runs, so at most one job's tokens
 plus its finish are ever queued from the serial worker); a decode
-failure is learned at the next emit or at `finish`, so up to one
-extra round may generate first (its tokens are dropped by the detok
-thread, never delivered); admission encodes remain on the engine
+failure is learned once the detok thread reaches the failing batch,
+so rounds keep running until then (up to the end of generation if
+detokenization lags; those tokens are dropped, never delivered); admission encodes remain on the engine
 thread, as in stage 5.
 
 ### CPU evidence

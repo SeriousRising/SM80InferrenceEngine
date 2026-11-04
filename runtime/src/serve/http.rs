@@ -216,6 +216,9 @@ where
             if fatal {
                 dead.store(true, Ordering::Relaxed);
             }
+            // Free queued requests now (they get their 500) instead of after
+            // the detok drain below, as the batched worker does.
+            drop(rx);
             // Closing the message channel drains and ends the detok
             // thread (queued finishes/failures still deliver); the
             // join waits out that drain, exactly as in the batched
@@ -467,10 +470,13 @@ fn run_job(
             false
         }
         Ok(GenerateOutcome::Aborted) => match abort {
-            // The detok thread already sent this request's terminal
-            // event (decode Failed, or a dropped stream); nothing to
-            // forward.
-            Some(SerialAbort::DetokNotice) => false,
+            // The detok thread normally already sent this request's
+            // terminal event (decode Failed, or a dropped stream); Abort is
+            // a no-op for a closed id and still terminates a misattributed one.
+            Some(SerialAbort::DetokNotice) => {
+                let _ = detok.send(DetokMsg::Abort { id });
+                false
+            }
             Some(SerialAbort::DetokGone) => {
                 let _ = send(Event::Failed(ApiError::internal(
                     "detokenization thread is not running",
