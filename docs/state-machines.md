@@ -415,8 +415,8 @@ crate-internal APIs can still be misused by a future caller.
 
 ## Refactor scope
 
-The behavior-preserving work targets SM01, SM02, SM12, and SM13. These machines
-are hot and currently permit invalid combinations. SM05 is a separate bug fix.
+The behavior-preserving work targeted SM01, SM02, SM12, and SM13. These machines
+are hot and previously permitted invalid combinations. SM05 is a separate bug fix.
 The other entries either already have an explicit enum, use a natural optional
 or counter with local validation, or are cold enough that restructuring would
 add review risk without reducing a meaningful invariant.
@@ -426,29 +426,50 @@ The target shapes are:
 - `SlotState::{Free, Ready, StepPending(StepKind)}` for executor slots.
 - `StepKind::{Reference, GenerationDecode, GenerationPrefill}` for executor-wide
   launch selection and per-slot commit rules.
-- `MtpPipelineState::{Disabled, Ready, Staged}` with checked fill, finish,
-  drain, and disable transitions.
+- `MtpPipelineState::{Disabled, Ready, Staged(Box<PendingMtpGroup>)}` with
+  checked fill, finish, drain, and disable transitions.
 - `SchedPhase::{Prefilling, Decoding}` with decode-only data carried by the
   decoding variant and a checked last-prefill-chunk transition.
 
 No kernel launch, token order, commit order, scheduler turn, payload route, or
-public serving behavior should change. Existing mock tests are the behavior
-pin. New transition tests cover rejected operations that the old field-level
-representation could not reject as one coherent state.
+public serving behavior changed. Existing mock tests are the behavior pin. The
+new transition tests are `slot_state_rejects_illegal_transitions` at
+`runtime/src/executor/tests.rs:1374`,
+`sched_request_rejects_illegal_phase_transitions` at
+`runtime/src/serve/engine.rs:3229`, and
+`batched_mtp_pipeline_rejects_invalid_staged_transitions` at
+`runtime/src/executor/tests.rs:9233`. They cover rejected operations that the
+old field-level representation could not reject as one coherent state.
 
-## CPU measurement plan
+## CPU measurement
 
-Use a release build and the deterministic mock scheduler path. Time whole
-scheduler steps over mixed prefill, plain decode, MTP rounds, and pipeline
-fill/finish/drain. Include enough iterations to make host work visible, consume
-all emitted tokens, and verify request completion and release counts. Run at
-least five alternating baseline and treatment measurements. Report the median
-and range. A gap inside that spread is no measurable change.
+**No measurable change.** Nine alternating release runs compared benchmark
+commit `0b340e3` with refactor commit `42b5302`. Each process was pinned to core
+8 on a 16-core host. The final load average was 6.58, so the interleaving
+mattered. Each side ran the same ignored tests with this command.
 
-The measurement is CPU-only. It does not predict GPU throughput. Its limiter
-should be the scheduler, backend fakes, allocations, and mock driver work on one
-core, not CUDA execution. Keep the same benchmark binary, iteration count, and
-production release settings on both commits.
+```sh
+cd runtime
+cargo test --release ppp_ -- --ignored --nocapture
+```
+
+| Mock path | Baseline median and range | Refactor median and range | Median delta |
+|---|---:|---:|---:|
+| Scheduler, ns per step | 672, 659-1053 | 670, 655-977 | -0.30% |
+| Two-rank executor, ns per verify | 564,917, 550,763-625,400 | 563,585, 554,735-580,340 | -0.24% |
+
+The scheduler run completed 14,500 steps and emitted 128,000 tokens per run.
+It covered batched prefill, MTP pipeline fills and finishes, drains, and all
+2,000 request releases. The executor run completed 1,000 two-request verify
+steps and emitted 2,000 tokens per run. Both tests checked the emitted counts
+and released every admitted slot. No run failed.
+
+The scheduler limiter was fake-backend work and allocation on one core. The
+executor limiter was the mock CUDA driver, not state transitions or GPU work.
+The ranges overlap and the median deltas are tiny. The correct conclusion is no
+measurable CPU difference, not an improvement. These microbenchmarks do not
+predict SM80 throughput. Existing `StepTiming` and `MtpRoundTiming` fields
+remain the production GPU-phase measurements.
 
 ## GPU recipe for Claude
 

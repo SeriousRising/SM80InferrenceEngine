@@ -3764,7 +3764,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// Timing-only generation prefill step: one request of
     /// `MAX_TOKENS + 1..=MAX_STEP_TOKENS` rows through the same
-    /// `prefill_step` path `sm80-generate` uses (eager, final-state-only
+    /// `StepKind::GenerationPrefill` path `sm80-generate` uses (eager, final-state-only
     /// GDN/PLE writes, deferred QSA ring write, no snapshot copies), but
     /// without the payload/argmax downloads of
     /// [`Self::step_generation_timed`]. The caller commits the whole
