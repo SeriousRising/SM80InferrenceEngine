@@ -544,7 +544,10 @@ pub fn load_engine(
     if !rank0.has_embedding() {
         return Err("rank-0 package has no embed_tokens.weight".into());
     }
-    eprintln!("loaded rank 0 on device {}", config.device0);
+    eprintln!(
+        "loaded rank 0 (layers {}-{}) on device {}",
+        rank0_layers.0, rank0_layers.1, config.device0
+    );
     let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
     require_sm80(context1)?;
     let options1 = ExecutorOptions {
@@ -555,7 +558,10 @@ pub fn load_engine(
         ..config.options.clone()
     };
     let rank1 = load_rank(context1, rank1_package, kernels, &options1)?;
-    eprintln!("loaded rank 1 on device {}", config.device1);
+    eprintln!(
+        "loaded rank 1 (layers {}-{}) on device {}",
+        rank1_layers.0, rank1_layers.1, config.device1
+    );
     let shared_lm_head = if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
         Some(
             rank1

@@ -785,6 +785,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "prefill_ms": milliseconds(prefill_seconds),
         "prefill_including_absorb_ms": milliseconds(prefill_including_absorb_seconds),
         "pp_overlap_prefill": arguments.engine.pp_overlap_prefill,
+        "pp_split": arguments.engine.pp_split,
         "decode": latency_summary(&decode_wall_seconds),
         "decode_warmup": latency_summary(&decode_warmup_seconds),
         "decode_steady_state": latency_summary(&decode_steady_seconds),
