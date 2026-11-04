@@ -10779,3 +10779,64 @@ fn batched_mtp_request_at_the_context_limit_finishes() {
     assert_eq!(tokens, max_tokens);
     assert!(events.contains(&BatchEvent::Finished { id: 1, stop: false }));
 }
+
+/// Batched prefill (Unit JJJ) forces prefill mode for steps of any size; a
+/// <=5-row prefill step under `--gdn-kernels fused-exact` must still take
+/// the final-state-only builds, not the per-token decode kernels whose
+/// snapshots the prefill commit would skip (review finding: tokens 1..n-1
+/// dropped out of GDN state).
+#[test]
+fn small_prefill_steps_under_fused_exact_use_final_state_builds() {
+    let ctx = context();
+    let package = hybrid_package_through(23, true);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let mut executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            gdn_kernels: GdnKernels::FusedExact,
+            ..ple_options(&package, &ple_dir)
+        },
+    )
+    .unwrap();
+    for (requests, tokens) in [(1, 3), (2, 2)] {
+        let slots: Vec<_> = (0..requests)
+            .map(|_| {
+                let request = executor.acquire().unwrap();
+                executor.initialize_fresh(request).unwrap();
+                request
+            })
+            .collect();
+        let batch: Vec<_> = slots
+            .iter()
+            .map(|request| DecodeRequest {
+                tokens_bf16: Vec::new(),
+                token_ids: (1..=tokens as i64).collect(),
+                ..decode(*request, tokens)
+            })
+            .collect();
+        mock::clear_launches();
+        executor.step_generation_prefill_timed(&batch).unwrap();
+        let launches = mock::launches();
+        assert!(
+            !launches.iter().any(|launch| {
+                launch.name == "gdn_conv_prepare_kernel"
+                    || launch.name == "gdn_recurrent_prepared_kernel"
+            }),
+            "{requests}x{tokens} prefill must not use the fused decode kernels"
+        );
+        for request in slots {
+            executor.commit(request, tokens - 1).unwrap();
+            assert_eq!(
+                executor.committed_position(request).unwrap(),
+                tokens as i64 - 1
+            );
+            executor.release(request).unwrap();
+        }
+    }
+}

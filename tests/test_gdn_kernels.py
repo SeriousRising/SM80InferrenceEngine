@@ -565,6 +565,7 @@ def run_checks(gpu=False):
         check_chunk_recurrent(m, 20261200 + m)
     check_chunk_recurrent(64, 20261299, identical_keys=True)
     check_multi_prefill([2, 3, 5], 20261310)
+    check_multi_prefill([2, 3], 20261312)  # a whole step of <= 5 rows
     check_multi_prefill([64, 16], 20261311)
 
 

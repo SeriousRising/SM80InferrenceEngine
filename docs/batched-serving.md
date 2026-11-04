@@ -653,7 +653,8 @@ unchanged. `--max-batch 1` ignores the flag with a log line, and
   decode/MTP rounds.
 - `BatchedGenerator::prefill_chunks` runs one eager step per rank with
   explicit final-state-only prefill semantics even when every request has at
-  most five rows. Host and peer payloads cover all compact rows. Every
+  most five rows (including under `--gdn-kernels fused-exact`, whose fused
+  decode kernels are skipped in prefill steps; review fix). Host and peer payloads cover all compact rows. Every
   request's next token is its own last argmax row, and all chunks commit
   whole through one `commit_many` per rank. No prefill CUDA graph is created.
 - GDN sequential prefill already indexes `cu_seqlens` per request, QSA uses

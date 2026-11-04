@@ -5123,7 +5123,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
-        if self.gdn_kernels == GdnKernels::FusedExact && tokens as usize <= MAX_TOKENS {
+        // Prefill steps (any size since batched prefill) need the final-state-only builds.
+        if self.gdn_kernels == GdnKernels::FusedExact
+            && tokens as usize <= MAX_TOKENS
+            && !self.prefill_step.get()
+        {
             self.launch(
                 "gdn_conv_prepare",
                 tokens,
