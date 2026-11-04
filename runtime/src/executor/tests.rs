@@ -5969,6 +5969,12 @@ const MTP_GLUE_FILE: &str = "mtp-glue.bin";
 
 /// Embedding + glue host tensors for the MTP package, one zeroed file.
 fn mtp_glue_directory() -> (Directory, Vec<String>) {
+    mtp_glue_directory_with(false)
+}
+
+/// `distinct`: one-hot embedding rows (id i -> 1.0 at column i) and unit
+/// norm weights, so the glue output depends on the token id.
+fn mtp_glue_directory_with(distinct: bool) -> (Directory, Vec<String>) {
     let directory = Directory::new();
     let parts: [(&str, String, usize); 3] = [
         (
@@ -5992,6 +5998,20 @@ fn mtp_glue_directory() -> (Directory, Vec<String>) {
     for (name, shape, len) in parts {
         let offset = bytes.len();
         bytes.resize(offset + len, 0);
+        if distinct {
+            let one = 0x3F80u16.to_le_bytes();
+            let part = &mut bytes[offset..];
+            if name == EMBEDDING {
+                for id in 0..TEST_VOCAB.min(HIDDEN_SIZE) {
+                    let at = (id * HIDDEN_SIZE + id) * 2;
+                    part[at..at + 2].copy_from_slice(&one);
+                }
+            } else {
+                for value in part.as_chunks_mut::<2>().0 {
+                    value.copy_from_slice(&one);
+                }
+            }
+        }
         extra.push(format!(
             "host_tensor {name} bf16 {shape} row-major {MTP_GLUE_FILE} {offset} {len} {}",
             digest_hex(sha256(&bytes[offset..]).as_bytes())
@@ -7071,6 +7091,18 @@ fn overlapped_prefill_generator<'ctx>(
     ctx1: &'ctx Context,
     peer: bool,
 ) -> generate::TwoRankGenerator<'ctx, 'ctx> {
+    overlapped_prefill_parts(ctx0, ctx1, peer, false).0
+}
+
+fn overlapped_prefill_parts<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+    with_drafter: bool,
+) -> (
+    generate::TwoRankGenerator<'ctx, 'ctx>,
+    Option<super::mtp::MtpDrafter<'ctx>>,
+) {
     let package0 = hybrid_package_through(23, true);
     let package1 = rank1_package();
     let directory = kernels();
@@ -7099,6 +7131,22 @@ fn overlapped_prefill_generator<'ctx>(
         },
     )
     .unwrap();
+    let drafter = with_drafter.then(|| {
+        let (glue, records) = mtp_glue_directory_with(true);
+        let package_mtp = mtp_package(&records);
+        let options = ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            mtp_head: true,
+            external_lm_head: true,
+            ..ple_options(&package_mtp, &glue)
+        };
+        let host = options.host_tensors.clone().expect("glue hosts");
+        let mut executor = load_range(ctx1, &package_mtp, &directory, &options).unwrap();
+        executor
+            .install_shared_lm_head(executor1.shared_lm_head().expect("rank 1 head"))
+            .unwrap();
+        super::mtp::MtpDrafter::new(executor, host).unwrap()
+    });
     let mut generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
     let request = if peer {
         generate::PpPeerRequest::On
@@ -7107,7 +7155,78 @@ fn overlapped_prefill_generator<'ctx>(
     };
     let probe = generator.peer_access().unwrap();
     generator.configure_payload(request, Some(probe)).unwrap();
-    generator
+    (generator, drafter)
+}
+
+/// The drafter half of overlapped prefill: same uploads (glue embeddings of
+/// each chunk's next ids), drafts and positions as the serial loop, with and
+/// without a drafting last chunk.
+#[test]
+fn two_rank_overlapped_prefill_feeds_the_drafter_like_serial() {
+    let prompt: Vec<i64> = (0..13).map(|index| index % 7 + 1).collect();
+    for draft_after in [false, true] {
+        let run = |overlap: bool| {
+            mock::reset();
+            mock::enable_upload_contents();
+            let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+            let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+            let (mut generator, drafter) = overlapped_prefill_parts(&ctx0, &ctx1, true, true);
+            let mut drafter = drafter.unwrap();
+            mock::clear_uploads();
+            let drafts = if overlap {
+                generator
+                    .run_prefill_overlap(&prompt, 5, Some(&mut drafter), 2, draft_after)
+                    .unwrap()
+                    .drafts
+            } else {
+                let chunks: Vec<&[i64]> = prompt.chunks(5).collect();
+                let mut drafts = Vec::new();
+                for (index, chunk) in chunks.iter().enumerate() {
+                    let step = generator.run_chunk(chunk.to_vec(), Vec::new()).unwrap();
+                    let is_last = index + 1 == chunks.len();
+                    let mut next_ids = chunk[1..].to_vec();
+                    next_ids.push(if is_last {
+                        i64::from(step.next_token)
+                    } else {
+                        chunks[index + 1][0]
+                    });
+                    if is_last && draft_after {
+                        drafts = drafter
+                            .draft_after_target(&next_ids, &step.multi_bf16, 2)
+                            .unwrap()
+                            .drafts;
+                    } else {
+                        drafter.absorb(&next_ids, &step.multi_bf16).unwrap();
+                    }
+                }
+                drafts
+            };
+            let mut uploads = mock::upload_contents();
+            uploads.sort();
+            let state = (
+                drafts,
+                drafter.base_position(),
+                drafter.committed_position().unwrap(),
+                generator.committed_positions().unwrap(),
+                uploads,
+            );
+            drafter.release().unwrap();
+            generator.release().unwrap();
+            state
+        };
+        let serial = run(false);
+        let overlapped = run(true);
+        assert_eq!(overlapped.0, serial.0, "drafts, draft_after={draft_after}");
+        assert_eq!(
+            (overlapped.1, overlapped.2, overlapped.3),
+            (serial.1, serial.2, serial.3),
+            "positions, draft_after={draft_after}"
+        );
+        assert!(
+            overlapped.4 == serial.4,
+            "uploads, draft_after={draft_after}"
+        );
+    }
 }
 
 fn prefill_step_values(chunks: &[generate::PrefillChunk]) -> Vec<(i32, Vec<i32>, Vec<u16>)> {
@@ -7199,6 +7318,56 @@ fn two_rank_overlapped_peer_payload_reuse_waits_for_each_copy() {
     for index in 0..2 {
         assert!(copy_positions[index] < wait_positions[index]);
         assert!(wait_positions[index] < copy_positions[index + 1]);
+    }
+    // Each wait sits on rank 0's stream, waits on the event recorded right
+    // after that copy on the copy's stream, and precedes rank 0's next launch.
+    use mock::StreamOp;
+    let log = mock::stream_log();
+    let copies: Vec<(usize, usize)> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(at, op)| match op {
+            StreamOp::PeerCopy { stream } => Some((at, *stream)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copies.len(), 3);
+    for (index, &(at, copy_stream)) in copies[..2].iter().enumerate() {
+        let event = log[at..]
+            .iter()
+            .find_map(|op| match op {
+                StreamOp::Record { stream, event } if *stream == copy_stream => Some(*event),
+                _ => None,
+            })
+            .expect("completion event recorded after the copy");
+        let (wait_at, wait_stream) = log
+            .iter()
+            .enumerate()
+            .find_map(|(position, op)| match op {
+                StreamOp::Wait {
+                    stream,
+                    event: waited,
+                } if *waited == event && position > at => Some((position, *stream)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no wait on copy {index}'s completion event"));
+        assert_ne!(
+            wait_stream, copy_stream,
+            "rank 0 waits, not the copy stream"
+        );
+        let next_rank0_launch = log[at..]
+            .iter()
+            .position(|op| {
+                *op == StreamOp::Launch {
+                    stream: wait_stream,
+                }
+            })
+            .map(|offset| at + offset)
+            .expect("rank 0 launches the next chunk");
+        assert!(
+            wait_at < next_rank0_launch,
+            "copy {index}: the wait must precede rank 0's next launch"
+        );
     }
     generator.release().unwrap();
 }

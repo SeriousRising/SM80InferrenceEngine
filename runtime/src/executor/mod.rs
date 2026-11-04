@@ -3482,6 +3482,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         let first = self.scratch.output_compact[source_request.slot_index()][0];
+        if (first + tokens) * HC_WIDTH > self.scratch.streams_a.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer payload source range exceeds the payload buffer".into(),
+            ));
+        }
         let byte_offset = first
             .checked_mul(HC_WIDTH * 2)
             .ok_or_else(|| ExecutorError::InvalidBatch("peer payload offset overflow".into()))?;

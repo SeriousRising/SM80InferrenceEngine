@@ -1009,6 +1009,14 @@ pub(crate) mod mock {
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum StreamOp {
+        Launch { stream: usize },
+        PeerCopy { stream: usize },
+        Record { stream: usize, event: usize },
+        Wait { stream: usize, event: usize },
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct DeviceCopy {
         pub source: DevicePointer,
         pub destination: DevicePointer,
@@ -1043,6 +1051,8 @@ pub(crate) mod mock {
         device_copies: Vec<DeviceCopy>,
         peer_copies: Vec<DeviceCopy>,
         stream_waits: Vec<(usize, usize)>,
+        /// Stream-ordered operations in enqueue order, across threads.
+        stream_log: Vec<StreamOp>,
         allocated_bytes: usize,
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
@@ -1152,6 +1162,10 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_peer_copies() {
         STATE.with(|state| state.borrow_mut().peer_copies.clear());
+    }
+
+    pub(crate) fn stream_log() -> Vec<StreamOp> {
+        STATE.with(|state| state.borrow().stream_log.clone())
     }
 
     pub(crate) fn stream_waits() -> Vec<(usize, usize)> {
@@ -1419,6 +1433,10 @@ pub(crate) mod mock {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.stream_waits.push((stream as usize, event as usize));
+                state.stream_log.push(StreamOp::Wait {
+                    stream: stream as usize,
+                    event: event as usize,
+                });
             });
             let stream_result = check_resource(stream as usize);
             if stream_result != 0 {
@@ -1455,6 +1473,12 @@ pub(crate) mod mock {
     unsafe extern "C" fn event_record(event: EventHandle, stream: StreamHandle) -> DriverResult {
         let result = record(Operation::EventRecord);
         if result == 0 {
+            STATE.with(|state| {
+                state.borrow_mut().stream_log.push(StreamOp::Record {
+                    stream: stream as usize,
+                    event: event as usize,
+                })
+            });
             let event_result = check_resource(event as usize);
             if event_result != 0 {
                 event_result
@@ -1656,10 +1680,14 @@ pub(crate) mod mock {
                 return context_result;
             }
             STATE.with(|state| {
-                state.borrow_mut().peer_copies.push(DeviceCopy {
+                let mut state = state.borrow_mut();
+                state.peer_copies.push(DeviceCopy {
                     source,
                     destination,
                     bytes,
+                });
+                state.stream_log.push(StreamOp::PeerCopy {
+                    stream: stream as usize,
                 });
             });
         }
@@ -1854,6 +1882,9 @@ pub(crate) mod mock {
                     arguments,
                 };
                 state.launches.push(record.clone());
+                state.stream_log.push(StreamOp::Launch {
+                    stream: stream as usize,
+                });
                 state.capture_node(CapturedNode::Kernel {
                     function: function as usize,
                     record,

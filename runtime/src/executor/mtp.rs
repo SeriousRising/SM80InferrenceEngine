@@ -365,7 +365,7 @@ impl<'ctx> MtpDrafter<'ctx> {
         let (output, timing) = match self.executor.step_generation_timed(&[decode]) {
             Ok(stepped) => stepped,
             Err(error) => {
-                self.executor.resolve_failed_generation_step(self.request)?;
+                let _ = self.executor.resolve_failed_generation_step(self.request);
                 return Err(error);
             }
         };

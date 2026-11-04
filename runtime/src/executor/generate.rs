@@ -179,7 +179,7 @@ struct Rank1Job {
     payload: Rank0Payload,
     timing0: StepTiming,
     rank0_wall_seconds: f64,
-    commit_rank0_seconds: Option<f64>,
+    commit_rank0_seconds: f64,
 }
 
 struct OverlapRank1Worker<'a, 'ctx> {
@@ -199,6 +199,13 @@ struct OverlapRank1Worker<'a, 'ctx> {
 // `Rc`/`Cell` owner is shared with the parent (peer copies carry only raw
 // CUDA handles), and every executor entry point makes its context current.
 unsafe impl Send for OverlapRank1Worker<'_, '_> {}
+
+// The blanket impl above hides these from the compiler; keep them checked.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Rank1Job>();
+    assert_send::<Sender<usize>>();
+};
 
 impl OverlapRank1Worker<'_, '_> {
     fn run(mut self) -> Result<PrefillOutput, ExecutorError> {
@@ -242,7 +249,8 @@ impl OverlapRank1Worker<'_, '_> {
             let (output1, timing1) = match self.rank1.step_generation_timed(&[input1]) {
                 Ok(stepped) => stepped,
                 Err(error) => {
-                    self.rank1.resolve_failed_generation_step(self.request1)?;
+                    // Keep the step error; a resolve failure is secondary.
+                    let _ = self.rank1.resolve_failed_generation_step(self.request1);
                     return Err(error);
                 }
             };
@@ -261,7 +269,7 @@ impl OverlapRank1Worker<'_, '_> {
             let (next_token, peer_copy_gpu_seconds) = match completed {
                 Ok(completed) => completed,
                 Err(error) => {
-                    self.rank1.commit(self.request1, tokens - 1)?;
+                    let _ = self.rank1.commit(self.request1, tokens - 1);
                     return Err(error);
                 }
             };
@@ -282,7 +290,11 @@ impl OverlapRank1Worker<'_, '_> {
                 peer_enqueue_seconds: peer_enqueue_seconds.unwrap_or(0.0),
                 peer_copy_gpu_seconds,
                 accept_seconds: 0.0,
-                commit_rank0_seconds: job.commit_rank0_seconds.unwrap_or(0.0),
+                commit_rank0_seconds: if self.phase_timing {
+                    job.commit_rank0_seconds
+                } else {
+                    0.0
+                },
                 commit_rank1_seconds: if self.phase_timing {
                     commit_rank1_seconds
                 } else {
@@ -309,8 +321,8 @@ impl OverlapRank1Worker<'_, '_> {
             let work_seconds = step.rank0_wall_seconds
                 + step.peer_enqueue_seconds
                 + step.rank1_wall_seconds
-                + step.commit_rank0_seconds
-                + step.commit_rank1_seconds;
+                + job.commit_rank0_seconds
+                + commit_rank1_seconds;
             chunks.push(PrefillChunk {
                 step,
                 work_seconds,
@@ -592,7 +604,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                     let (mut output0, timing0) = match stepped {
                         Ok(stepped) => stepped,
                         Err(error) => {
-                            rank0.resolve_failed_generation_step(request0)?;
+                            let _ = rank0.resolve_failed_generation_step(request0);
                             return Err(error);
                         }
                     };
@@ -616,7 +628,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                         payload: payload?,
                         timing0,
                         rank0_wall_seconds,
-                        commit_rank0_seconds: phase_timing.then_some(commit_rank0_seconds),
+                        commit_rank0_seconds,
                     };
                     job_tx.send(job).map_err(|_| {
                         ExecutorError::InvalidBatch(
