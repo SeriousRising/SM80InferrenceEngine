@@ -1222,8 +1222,10 @@ impl MtpRoundTiming {
         self.calls += 1;
     }
 
-    /// The decoding set emptied: the next round starts a fresh batch,
-    /// so the idle wait for it is not a gap.
+    /// Every admitted slot was released (prefilling requests count as
+    /// admitted): the next round starts a fresh batch, so the idle wait for
+    /// it is not a gap. A serial prefill that overlaps no decode round still
+    /// counts as one gap.
     fn batch_drained(&mut self) {
         self.last_round_end = None;
     }

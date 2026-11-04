@@ -797,7 +797,9 @@ of the 8x5 verify step (MoE touches most experts at M = 40).
 
 Measured before this unit (SM80, `--max-batch 8 --mtp 4 --batched-prefill`,
 best-known flags, round timing from f09e90b): per round call of ~6.2 requests,
-verify 43 ms, draft 6.7 ms, **gap to next round 12 ms**. The gap was
+verify 43 ms, draft 6.7 ms, **gap to next round 12 ms** (f09e90b's
+cumulative formula, which also counted idle time between batches, so this
+figure is an upper bound; the throughput numbers are unaffected). The gap was
 `run_batched_loop` detokenizing on the engine thread: one synchronous JSON
 round trip to the tokenizer helper per generated token, ~20 per round,
 between GPU rounds. Matched `greedy-nothink` against vLLM: native c8 336.1
