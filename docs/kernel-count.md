@@ -65,7 +65,12 @@ plus the final mixer on rank 1. The default path remains unchanged. Mock tests
 use a one-GDN-layer package: default 29 launches; pre-TTT fused-exact 29; TTT
 fused-exact 27. At the fixed perf-step depth, each rank's six QSA layers use
 `qsa_attention_split` plus `qsa_attention_merge`, adding six launches to every
-row: main's best-known counts are 259/264 and TTT's are 211/215 (rank 0/rank 1).
+row below 64 flattened rows: main's best-known counts are 259/264 and TTT's are
+211/215 (rank 0/rank 1); at 16x5 (80 rows, one split) they are 253/258 and 205/209.
+The fixed depth (decode starts at position 511, so timed steps attend over about
+512-776 positions) is deeper than a short-prompt serving cell, so perf-step
+attention costs more than in decode_c1_256; compare graph-vs-kernel-sum within
+perf-step, not against served GPU numbers.
 
 ## 3. Graph replay GPU recipe
 
@@ -183,7 +188,8 @@ ROOT=$(pwd)
 .local/triton-venv/bin/python tools/build_kernels.py --set layer0 --out build/kernels/layer0
 .local/triton-venv/bin/python tests/test_hc_elementwise_kernels.py --gpu
 git worktree add .worktrees/ttt-main-1ad03fe 1ad03fe
-git -C .worktrees/ttt-main-1ad03fe cherry-pick 24b6754
+git diff 24b6754^ 24b6754 -- runtime | git -C .worktrees/ttt-main-1ad03fe apply --index || exit
+git -C .worktrees/ttt-main-1ad03fe commit -qm "main side: perf-step harness fix 24b6754 (runtime only)" || exit
 (cd .worktrees/ttt-main-1ad03fe && \
   "$ROOT/.local/triton-venv/bin/python" tools/build_kernels.py \
   --set layer0 --out "$ROOT/.local/main-kernels/layer0")
@@ -236,7 +242,7 @@ done
 
 For every graph JSON require `benchmark.graph_replay_steps == 50` and empty
 `benchmark.kernels`. Eager launch counts must be 259/264 on main and 211/215 on
-TTT (rank 0/rank 1), with identical `kernel_launches_per_step_min` and `_max`.
+TTT (rank 0/rank 1; 253/258 and 205/209 at 16x5), with identical `kernel_launches_per_step_min` and `_max`.
 Report HC family time, whole eager GPU, eager kernel sum, `unaccounted_gpu_ms`,
 and graph GPU for every cell. The TTT acceptance target is
 a paired HC and whole-step improvement at both shapes without an unexplained
