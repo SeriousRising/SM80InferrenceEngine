@@ -1,8 +1,11 @@
 //! HTTP front door for sm80-serve: a tokio/hyper server whose chat
 //! requests are handed to one dedicated worker thread that owns the
-//! engine and tokenizer. The engine is single-sequence, so requests run
-//! one at a time; up to `max_queued` more wait, the rest get 429 with
-//! `Retry-After: 1` (the same contract `sm80-frontend` admission uses).
+//! engine and tokenizer. By default the engine is single-sequence and
+//! requests run one at a time; with `--max-batch > 1` the batched
+//! worker (`spawn_worker_batched`) decodes up to that many requests
+//! together. Either way up to `max_queued` more wait and the rest get
+//! 429 with `Retry-After: 1` (the same contract `sm80-frontend`
+//! admission uses).
 
 use std::convert::Infallible;
 use std::error::Error;
@@ -26,7 +29,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::engine::{Engine, GenerateOutcome};
+use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome};
 use super::openai::{
     ApiError, ChatRequest, PrefixDetokenizer, chunk_json, completion_json, models_json,
     parse_chat_request, sse_done, sse_event, usage_chunk_json,
@@ -48,6 +51,10 @@ pub struct ServeConfig {
     pub allow_nongreedy_as_greedy: bool,
     /// Requests waiting behind the running one; beyond this, 429.
     pub max_queued: usize,
+    /// Requests decoded together (Unit GGG). 1 keeps the original
+    /// one-at-a-time worker; the admission limit is `max_batch +
+    /// max_queued` either way.
+    pub max_batch: usize,
 }
 
 impl Default for ServeConfig {
@@ -58,6 +65,7 @@ impl Default for ServeConfig {
             max_context: DEFAULT_MAX_CONTEXT,
             allow_nongreedy_as_greedy: false,
             max_queued: 16,
+            max_batch: 1,
         }
     }
 }
@@ -403,6 +411,304 @@ fn run_job(
     }
 }
 
+/// Per-request state of one admitted job in the batched worker: the
+/// pieces `run_job` keeps as locals, held across scheduler steps.
+struct ActiveJob {
+    id: u64,
+    events: mpsc::UnboundedSender<Event>,
+    cancel: Arc<AtomicBool>,
+    ids: Vec<i32>,
+    detokenizer: WindowDetokenizer,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    started: Instant,
+    _inflight: InFlight,
+}
+
+impl ActiveJob {
+    fn log(&self, status: &str) {
+        eprintln!(
+            "sm80-serve request: status={status} prompt_tokens={} \
+             completion_tokens={} generated_ids={:?} \
+             detokenize_ms={:.3} decode_calls={} total_ms={:.3}",
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.ids,
+            self.detokenizer.decode_time.as_secs_f64() * 1e3,
+            self.detokenizer.decode_calls,
+            self.started.elapsed().as_secs_f64() * 1e3,
+        );
+    }
+}
+
+enum AdmitOutcome {
+    Active(Box<ActiveJob>),
+    /// Job rejected/finished individually; the worker continues.
+    Rejected,
+    /// Engine-level failure during submission; the engine is dead.
+    Fatal(ApiError),
+}
+
+/// The batched form of `run_job`'s prelude: cancelled/tokenizer/
+/// validation outcomes stay per-job HTTP errors (sent before `Started`
+/// would go out), then the job is submitted to the scheduler.
+fn admit_job(
+    job: Job,
+    id: u64,
+    engine: &mut dyn BatchedEngine,
+    tokenizer: &mut dyn Tokenizer,
+) -> AdmitOutcome {
+    let Job {
+        request,
+        events,
+        cancel,
+        _inflight,
+    } = job;
+    let send = |event: Event| events.send(event).is_ok();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = send(Event::Aborted);
+        return AdmitOutcome::Rejected;
+    }
+    let started = Instant::now();
+    let prompt_ids =
+        match tokenizer.encode_chat(&request.messages, request.chat_template_kwargs.as_ref()) {
+            Ok(ids) => ids,
+            Err(error) => {
+                let _ = send(Event::Failed(tokenizer_api_error("tokenization", error)));
+                return AdmitOutcome::Rejected;
+            }
+        };
+    let prompt_tokens = prompt_ids.len();
+    if let Err(error) = engine.validate(prompt_tokens, request.max_tokens) {
+        let _ = send(Event::Failed(error));
+        return AdmitOutcome::Rejected;
+    }
+    if !send(Event::Started { prompt_tokens }) {
+        return AdmitOutcome::Rejected;
+    }
+    match engine.submit(id, prompt_ids, request.max_tokens) {
+        Ok(()) => AdmitOutcome::Active(Box::new(ActiveJob {
+            id,
+            events,
+            cancel,
+            ids: Vec::with_capacity(request.max_tokens.min(1024)),
+            detokenizer: WindowDetokenizer::new(),
+            prompt_tokens,
+            completion_tokens: 0,
+            started,
+            _inflight,
+        })),
+        Err(error) if error.status == 400 => {
+            let _ = send(Event::Failed(error));
+            AdmitOutcome::Rejected
+        }
+        Err(error) => {
+            let _ = send(Event::Failed(error.clone()));
+            AdmitOutcome::Fatal(error)
+        }
+    }
+}
+
+/// Fails every active job and reports the engine dead, mirroring the
+/// single-request worker's fatal path (`/health` 503, operator restart).
+fn fail_all(actives: Vec<ActiveJob>, error: &ApiError) -> bool {
+    eprintln!("sm80-serve: batched engine failed ({error}); marking engine dead");
+    for active in actives {
+        active.log("engine_failed");
+        let _ = active.events.send(Event::Failed(error.clone()));
+    }
+    true
+}
+
+/// Batched worker loop: admit up to engine capacity, then alternate
+/// scheduler steps with cancel sweeps and event dispatch. Jobs past
+/// capacity stay in the channel (their `Started` — and HTTP response —
+/// waits, exactly like queueing behind the single running request
+/// today). Returns true when the engine died fatally.
+fn run_batched_loop(
+    rx: std_mpsc::Receiver<Job>,
+    engine: &mut dyn BatchedEngine,
+    tokenizer: &mut dyn Tokenizer,
+) -> bool {
+    let mut actives: Vec<ActiveJob> = Vec::new();
+    let mut next_id: u64 = 1;
+    let mut channel_closed = false;
+    let mut events: Vec<BatchEvent> = Vec::new();
+    loop {
+        while engine.capacity() > 0 && !channel_closed {
+            let job = if actives.is_empty() {
+                match rx.recv() {
+                    Ok(job) => job,
+                    Err(_) => {
+                        channel_closed = true;
+                        break;
+                    }
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(job) => job,
+                    Err(std_mpsc::TryRecvError::Empty) => break,
+                    Err(std_mpsc::TryRecvError::Disconnected) => {
+                        channel_closed = true;
+                        break;
+                    }
+                }
+            };
+            let id = next_id;
+            next_id += 1;
+            match admit_job(job, id, engine, tokenizer) {
+                AdmitOutcome::Active(active) => actives.push(*active),
+                AdmitOutcome::Rejected => {}
+                AdmitOutcome::Fatal(error) => return fail_all(actives, &error),
+            }
+        }
+        if actives.is_empty() {
+            if channel_closed {
+                return false;
+            }
+            continue;
+        }
+        // Client disconnects release their engine slots before the step.
+        let mut index = 0;
+        while index < actives.len() {
+            if actives[index].cancel.load(Ordering::Relaxed) {
+                let active = actives.remove(index);
+                if let Err(error) = engine.cancel(active.id) {
+                    let _ = active.events.send(Event::Failed(error.clone()));
+                    return fail_all(actives, &error);
+                }
+                active.log("aborted");
+                let _ = active.events.send(Event::Aborted);
+            } else {
+                index += 1;
+            }
+        }
+        if actives.is_empty() {
+            continue;
+        }
+        events.clear();
+        if let Err(error) = engine.step(&mut events) {
+            return fail_all(actives, &error);
+        }
+        for event in events.drain(..) {
+            match event {
+                BatchEvent::Token { id, token } => {
+                    let Some(position) = actives.iter().position(|active| active.id == id) else {
+                        continue;
+                    };
+                    let active = &mut actives[position];
+                    active.ids.push(token);
+                    active.completion_tokens += 1;
+                    // Clone the ids so the detokenizer borrow ends before
+                    // a possible removal below.
+                    let ids = active.ids.clone();
+                    match active.detokenizer.push_batch(&mut *tokenizer, &ids) {
+                        Ok(delta) => {
+                            if !delta.is_empty()
+                                && actives[position].events.send(Event::Delta(delta)).is_err()
+                            {
+                                let active = actives.remove(position);
+                                if let Err(error) = engine.cancel(active.id) {
+                                    return fail_all(actives, &error);
+                                }
+                                active.log("aborted");
+                            }
+                        }
+                        Err(error) => {
+                            let active = actives.remove(position);
+                            if let Err(cancel_error) = engine.cancel(active.id) {
+                                let _ = active.events.send(Event::Failed(cancel_error.clone()));
+                                return fail_all(actives, &cancel_error);
+                            }
+                            active.log("detokenize_failed");
+                            let _ = active
+                                .events
+                                .send(Event::Failed(tokenizer_api_error("detokenization", error)));
+                        }
+                    }
+                }
+                BatchEvent::Finished { id, stop } => {
+                    let Some(position) = actives.iter().position(|active| active.id == id) else {
+                        continue;
+                    };
+                    let mut active = actives.remove(position);
+                    let ids = active.ids.clone();
+                    match active.detokenizer.finish(tokenizer, &ids) {
+                        Ok((text, tail)) => {
+                            active.log(if stop { "stop" } else { "length" });
+                            if !tail.is_empty() && active.events.send(Event::Delta(tail)).is_err() {
+                                continue;
+                            }
+                            let _ = active.events.send(Event::Finished {
+                                finish_reason: if stop { "stop" } else { "length" },
+                                prompt_tokens: active.prompt_tokens,
+                                completion_tokens: active.completion_tokens,
+                                text,
+                            });
+                        }
+                        Err(error) => {
+                            active.log("detokenize_failed");
+                            let _ = active
+                                .events
+                                .send(Event::Failed(tokenizer_api_error("detokenization", error)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Batched counterpart of [`spawn_worker`] (Unit GGG): the worker thread
+/// owns a [`BatchedEngine`] and runs `run_batched_loop`. Same startup
+/// handshake and dead-engine contract as the single-request worker.
+pub fn spawn_worker_batched<F>(factory: F) -> Result<WorkerHandle, String>
+where
+    F: FnOnce() -> Result<(Box<dyn BatchedEngine>, Box<dyn Tokenizer>), String> + Send + 'static,
+{
+    let (tx, rx) = std_mpsc::channel::<Job>();
+    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let dead = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let dead = Arc::clone(&dead);
+        std::thread::spawn(move || {
+            let (mut engine, mut tokenizer) = match factory() {
+                Ok(pair) => {
+                    let _ = ready_tx.send(Ok(()));
+                    pair
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_batched_loop(rx, engine.as_mut(), tokenizer.as_mut())
+            })) {
+                Ok(fatal) => fatal,
+                Err(_) => {
+                    eprintln!("sm80-serve: batched engine worker panicked; marking engine dead");
+                    true
+                }
+            };
+            if fatal {
+                dead.store(true, Ordering::Relaxed);
+            }
+        })
+    };
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(WorkerHandle {
+            jobs: tx,
+            inflight,
+            dead,
+            thread: Some(thread),
+        }),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("engine worker thread died during startup".to_owned()),
+    }
+}
+
 fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -584,13 +890,14 @@ async fn chat(
     let streaming = prepared.stream;
     let include_usage = prepared.include_usage;
 
-    // One running slot plus max_queued waiting; frontend admission keeps
-    // this from being the primary shedder under normal operation.
-    let limit = 1 + state.config.max_queued;
+    // max_batch running slots plus max_queued waiting; frontend
+    // admission keeps this from being the primary shedder under normal
+    // operation.
+    let limit = state.config.max_batch.max(1) + state.config.max_queued;
     if state.inflight.fetch_add(1, Ordering::Relaxed) >= limit {
         state.inflight.fetch_sub(1, Ordering::Relaxed);
         let mut response = api_error_response(&ApiError::too_many_requests(
-            "the native engine runs one request at a time and its queue is full",
+            "the native engine is at capacity and its queue is full",
         ));
         response
             .headers_mut()
@@ -773,7 +1080,7 @@ mod tests {
     use hyper_util::rt::TokioExecutor;
 
     use super::*;
-    use crate::serve::engine::MockEngine;
+    use crate::serve::engine::{FakeBatchBackend, MockEngine};
     use crate::serve::tokenizer::{MOCK_EOS, MockTokenizer, mock_reply_ids};
 
     type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -1177,5 +1484,181 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(ok, "server did not recover after client disconnect");
+    }
+
+    fn make_batched_harness(backend: FakeBatchBackend, config: ServeConfig) -> Harness {
+        use crate::serve::engine::BatchedScheduler;
+        let max_batch = config.max_batch;
+        let worker = spawn_worker_batched(move || {
+            Ok((
+                Box::new(BatchedScheduler::new(
+                    backend,
+                    max_batch,
+                    2,
+                    crate::executor::DEFAULT_MAX_CONTEXT,
+                    vec![i64::from(MOCK_EOS)],
+                )) as Box<dyn BatchedEngine>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
+            ))
+        })
+        .unwrap();
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+        Harness {
+            server,
+            _worker: worker,
+        }
+    }
+
+    fn chat_body_for(content: &str, extra: &str) -> Bytes {
+        Bytes::from(format!(
+            r#"{{"model":"qwen3.8-flash-next","messages":[{{"role":"user","content":"{content}"}}],"temperature":0{extra}}}"#
+        ))
+    }
+
+    #[tokio::test]
+    async fn batched_concurrent_requests_match_sequential_text() {
+        let harness = make_batched_harness(
+            FakeBatchBackend::default(),
+            ServeConfig {
+                max_batch: 3,
+                ..ServeConfig::default()
+            },
+        );
+        let contents = ["alpha prompt", "bravo prompt", "charlie prompt"];
+        // One at a time through the same batched worker first.
+        let mut sequential = Vec::new();
+        for content in contents {
+            let response = post(&harness, chat_body_for(content, "")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            // Fake reply: marker-first prompts give 4 tokens incl. EOS.
+            assert_eq!(value["usage"]["completion_tokens"], 4);
+            sequential.push(value["choices"][0]["message"]["content"].clone());
+        }
+        // Then all three at once: identical per-request text.
+        let (a, b, c) = tokio::join!(
+            post(&harness, chat_body_for(contents[0], "")),
+            post(&harness, chat_body_for(contents[1], "")),
+            post(&harness, chat_body_for(contents[2], "")),
+        );
+        for (response, expected) in [a, b, c].into_iter().zip(&sequential) {
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            assert_eq!(&value["choices"][0]["message"]["content"], expected);
+            assert_eq!(value["usage"]["completion_tokens"], 4);
+        }
+        // Streaming works through the batched worker too.
+        let response = post(&harness, chat_body_for(contents[0], r#","stream":true"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payloads = sse_payloads(&text(response).await);
+        assert_eq!(payloads.last().unwrap(), "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn batched_disconnect_releases_slot_and_server_recovers() {
+        let backend = FakeBatchBackend {
+            decode_delay: Duration::from_millis(30),
+            ..FakeBatchBackend::default()
+        };
+        let harness = make_batched_harness(
+            backend,
+            ServeConfig {
+                max_batch: 2,
+                max_queued: 0,
+                ..ServeConfig::default()
+            },
+        );
+        let first = post(&harness, chat_body(r#","stream":true"#)).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let mut first_body = first.into_body();
+        let _first_frame = first_body.frame().await.unwrap().unwrap();
+        drop(first_body);
+        // The cancelled request's slot comes back; service resumes and
+        // the engine is not dead.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while tokio::time::Instant::now() < deadline {
+            let response = post(&harness, chat_body("")).await;
+            if response.status() == StatusCode::OK {
+                text(response).await;
+                ok = true;
+                break;
+            }
+            text(response).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ok, "batched server did not recover after disconnect");
+        assert!(!harness._worker.is_dead());
+    }
+
+    #[tokio::test]
+    async fn batched_engine_failure_marks_engine_dead_503() {
+        let backend = FakeBatchBackend {
+            fail_decode_on_call: Some(1),
+            ..FakeBatchBackend::default()
+        };
+        let harness = make_batched_harness(
+            backend,
+            ServeConfig {
+                max_batch: 2,
+                ..ServeConfig::default()
+            },
+        );
+        let response = post(&harness, chat_body("")).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        text(response).await;
+        let client = client();
+        let health = client
+            .request(
+                HttpRequest::get(format!("http://{}/health", harness.server.address))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let value: serde_json::Value = serde_json::from_str(&text(health).await).unwrap();
+        assert_eq!(value["status"], "engine_dead");
+        let response = post(&harness, chat_body("")).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        text(response).await;
+        assert!(harness._worker.is_dead());
+    }
+
+    #[tokio::test]
+    async fn batched_capacity_plus_queue_then_429() {
+        let backend = FakeBatchBackend {
+            decode_delay: Duration::from_millis(40),
+            ..FakeBatchBackend::default()
+        };
+        let harness = make_batched_harness(
+            backend,
+            ServeConfig {
+                max_batch: 2,
+                max_queued: 0,
+                ..ServeConfig::default()
+            },
+        );
+        // Hold both batch slots with slow streaming requests.
+        let first = post(&harness, chat_body(r#","stream":true"#)).await;
+        let second = post(&harness, chat_body(r#","stream":true"#)).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        let mut first_body = first.into_body();
+        let mut second_body = second.into_body();
+        let _ = first_body.frame().await.unwrap().unwrap();
+        let _ = second_body.frame().await.unwrap().unwrap();
+        // max_batch (2) + max_queued (0) reached: shed with 429.
+        let rejected = post(&harness, chat_body("")).await;
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            rejected.headers().get(hyper::header::RETRY_AFTER).unwrap(),
+            "1"
+        );
+        text(rejected).await;
+        drop(first_body);
+        drop(second_body);
     }
 }

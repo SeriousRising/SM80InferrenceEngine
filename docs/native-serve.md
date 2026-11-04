@@ -59,8 +59,11 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   worker thread by a factory (`serve::http::spawn_worker`) and never
   moves. The tokio/hyper front door parses and validates requests,
   then hands jobs to that thread over a channel.
-- **One request at a time, bounded queue.** The engine is
-  single-sequence; up to `--max-queued` (default 16) further requests
+- **One request at a time, bounded queue.** By default the engine is
+  single-sequence (`--max-batch 1`); `--max-batch N > 1` switches to
+  the continuous-batching worker of
+  [docs/batched-serving.md](batched-serving.md) (no MTP there). Up to
+  `--max-queued` (default 16) further requests
   wait, beyond that the server returns 429 with `Retry-After: 1` — the
   same shed contract `sm80-frontend` admission uses
   (`docs/worker-contract.md`). In front of the frontend this queue is a

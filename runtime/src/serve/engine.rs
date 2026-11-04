@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use crate::cuda::Context;
 use crate::execution_package::ExecutionPackage;
-use crate::executor::generate::{PeerAccess, PpPayloadMode, PpPeerRequest, TwoRankGenerator};
+use crate::executor::generate::{
+    BatchedGenerator, BatchedRequest, PeerAccess, PpPayloadMode, PpPeerRequest, TwoRankGenerator,
+};
 use crate::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
@@ -956,6 +958,437 @@ impl Engine for MockEngine {
     }
 }
 
+/// One scheduler-visible outcome of a [`BatchedEngine::step`]: a token
+/// committed for a request, or its finish (EOS `stop`, else the cap).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BatchEvent {
+    Token { id: u64, token: i32 },
+    Finished { id: u64, stop: bool },
+}
+
+/// The steppable multi-request engine the batched HTTP worker drives
+/// (Unit GGG). Requests are submitted with caller-chosen ids, prefilled
+/// one at a time between decode steps, and decoded together — one token
+/// per request per step. `step` performs one unit of work (one prefill
+/// chunk or one batched decode step) and appends its events. A `step`
+/// error is fatal to the worker (the engine is marked dead, as with the
+/// single-request path); the backend guarantees no pending executor step
+/// survives it, so `cancel` can still release every slot.
+pub trait BatchedEngine {
+    fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError>;
+    /// Requests that can still be submitted (active + prefilling counted).
+    fn capacity(&self) -> usize;
+    fn submit(&mut self, id: u64, prompt_ids: Vec<i64>, max_tokens: usize) -> Result<(), ApiError>;
+    /// Releases the request's slots; unknown ids are a no-op.
+    fn cancel(&mut self, id: u64) -> Result<(), ApiError>;
+    fn is_idle(&self) -> bool;
+    fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError>;
+}
+
+/// The two-rank operations the scheduler needs, abstracted so the
+/// scheduler is testable against a deterministic fake. Implementations
+/// must leave no pending executor step behind when they return an
+/// error, so `release` always works afterwards.
+pub trait BatchBackend {
+    type Slot: Copy;
+    fn admit(&mut self) -> Result<Self::Slot, ApiError>;
+    /// Steps one prefill chunk and returns the token after its last row.
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
+    /// Steps every `(slot, token)` pair as one batch; next tokens in order.
+    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError>;
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError>;
+}
+
+impl BatchBackend for BatchedGenerator<'static, 'static> {
+    type Slot = BatchedRequest;
+
+    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        BatchedGenerator::admit(self).map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        BatchedGenerator::prefill_chunk(self, slot, token_ids)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
+        BatchedGenerator::decode_step(self, inputs).map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        BatchedGenerator::release(self, slot).map_err(|e| ApiError::internal(e.to_string()))
+    }
+}
+
+struct SchedRequest<S: Copy> {
+    id: u64,
+    slot: S,
+    prompt: Vec<i64>,
+    prefilled: usize,
+    max_tokens: usize,
+    generated: usize,
+    last_token: i32,
+    decoding: bool,
+}
+
+/// Continuous-batching scheduler over a [`BatchBackend`]: FIFO
+/// admission, chunked prefill of one request at a time alternating with
+/// batched decode steps over every decoding request, per-request
+/// release at EOS / the token cap / cancel. No global reset: every
+/// request owns fresh backend slots from `submit` to its release, which
+/// is what makes concurrent outputs scheduling-independent.
+pub struct BatchedScheduler<B: BatchBackend> {
+    backend: B,
+    max_batch: usize,
+    prefill_chunk: usize,
+    max_context: usize,
+    eos_ids: Vec<i64>,
+    requests: Vec<SchedRequest<B::Slot>>,
+    prefill_turn: bool,
+}
+
+impl<B: BatchBackend> BatchedScheduler<B> {
+    pub fn new(
+        backend: B,
+        max_batch: usize,
+        prefill_chunk: usize,
+        max_context: usize,
+        eos_ids: Vec<i64>,
+    ) -> Self {
+        Self {
+            backend,
+            max_batch,
+            prefill_chunk,
+            max_context,
+            eos_ids,
+            requests: Vec::new(),
+            prefill_turn: true,
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    fn finish(
+        &mut self,
+        id: u64,
+        stop: bool,
+        events: &mut Vec<BatchEvent>,
+    ) -> Result<(), ApiError> {
+        let Some(position) = self.requests.iter().position(|request| request.id == id) else {
+            return Ok(());
+        };
+        let request = self.requests.remove(position);
+        self.backend.release(request.slot)?;
+        events.push(BatchEvent::Finished { id, stop });
+        Ok(())
+    }
+}
+
+impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
+    fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
+        let needed = prompt_tokens.checked_add(max_tokens);
+        if needed.is_none_or(|needed| needed > self.max_context) {
+            return Err(ApiError::bad_request(format!(
+                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) \
+                 exceeds the {}-position context",
+                self.max_context
+            )));
+        }
+        Ok(())
+    }
+
+    fn capacity(&self) -> usize {
+        self.max_batch.saturating_sub(self.requests.len())
+    }
+
+    fn submit(&mut self, id: u64, prompt_ids: Vec<i64>, max_tokens: usize) -> Result<(), ApiError> {
+        if prompt_ids.is_empty() || max_tokens == 0 {
+            return Err(ApiError::bad_request(
+                "a batched request needs a nonempty prompt and max_tokens >= 1",
+            ));
+        }
+        if self.capacity() == 0 {
+            return Err(ApiError::internal(
+                "batched scheduler submitted past its capacity",
+            ));
+        }
+        self.validate(prompt_ids.len(), max_tokens)?;
+        let slot = self.backend.admit()?;
+        self.requests.push(SchedRequest {
+            id,
+            slot,
+            prompt: prompt_ids,
+            prefilled: 0,
+            max_tokens,
+            generated: 0,
+            last_token: 0,
+            decoding: false,
+        });
+        Ok(())
+    }
+
+    fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
+        let Some(position) = self.requests.iter().position(|request| request.id == id) else {
+            return Ok(());
+        };
+        let request = self.requests.remove(position);
+        self.backend.release(request.slot)
+    }
+
+    fn is_idle(&self) -> bool {
+        self.requests.is_empty()
+    }
+
+    fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        let has_prefill = self.requests.iter().any(|request| !request.decoding);
+        let has_decode = self.requests.iter().any(|request| request.decoding);
+        if has_prefill && (!has_decode || self.prefill_turn) {
+            self.prefill_turn = false;
+            let index = self
+                .requests
+                .iter()
+                .position(|request| !request.decoding)
+                .expect("has_prefill checked");
+            let (id, slot, start, end) = {
+                let request = &self.requests[index];
+                let end = (request.prefilled + self.prefill_chunk).min(request.prompt.len());
+                (request.id, request.slot, request.prefilled, end)
+            };
+            let chunk: Vec<i64> = self.requests[index].prompt[start..end].to_vec();
+            let next = self.backend.prefill_chunk(slot, &chunk)?;
+            let request = &mut self.requests[index];
+            request.prefilled = end;
+            if end == request.prompt.len() {
+                request.decoding = true;
+                request.generated = 1;
+                request.last_token = next;
+                events.push(BatchEvent::Token { id, token: next });
+                let stop = self.eos_ids.contains(&i64::from(next));
+                if stop || request.generated >= request.max_tokens {
+                    self.finish(id, stop, events)?;
+                }
+            }
+            return Ok(());
+        }
+        if has_decode {
+            self.prefill_turn = true;
+            let inputs: Vec<_> = self
+                .requests
+                .iter()
+                .filter(|request| request.decoding)
+                .map(|request| (request.slot, i64::from(request.last_token)))
+                .collect();
+            let ids: Vec<u64> = self
+                .requests
+                .iter()
+                .filter(|request| request.decoding)
+                .map(|request| request.id)
+                .collect();
+            let next_tokens = self.backend.decode_step(&inputs)?;
+            if next_tokens.len() != ids.len() {
+                return Err(ApiError::internal(
+                    "batched backend returned the wrong token count",
+                ));
+            }
+            let mut finished = Vec::new();
+            for (id, next) in ids.into_iter().zip(next_tokens) {
+                let request = self
+                    .requests
+                    .iter_mut()
+                    .find(|request| request.id == id)
+                    .expect("decoding ids collected from requests");
+                request.generated += 1;
+                request.last_token = next;
+                events.push(BatchEvent::Token { id, token: next });
+                let stop = self.eos_ids.contains(&i64::from(next));
+                if stop || request.generated >= request.max_tokens {
+                    finished.push((id, stop));
+                }
+            }
+            for (id, stop) in finished {
+                self.finish(id, stop, events)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The native batched engine: the scheduler over the two-rank batched
+/// generator. Built from a [`LoadedEngine`] whose MTP drafter must be
+/// absent (batched serving runs without MTP; `sm80-serve` strips it).
+pub type NativeBatchedEngine = BatchedScheduler<BatchedGenerator<'static, 'static>>;
+
+pub fn native_batched_engine(
+    loaded: LoadedEngine,
+    config: &EngineConfig,
+    max_batch: usize,
+    eos_ids: Vec<i64>,
+) -> Result<NativeBatchedEngine, String> {
+    if loaded.drafter.is_some() {
+        return Err("batched serving does not run the MTP drafter".to_owned());
+    }
+    let generator = loaded
+        .generator
+        .into_batched()
+        .map_err(|error| error.to_string())?;
+    Ok(BatchedScheduler::new(
+        generator,
+        max_batch,
+        config.prefill_chunk,
+        config.max_context(),
+        eos_ids,
+    ))
+}
+
+pub struct FakeSlot {
+    pub prompt: Vec<i64>,
+    pub decode_count: usize,
+    /// The token this slot last produced; its next decode input must equal
+    /// it, so a scheduler that feeds one request's token to another fails.
+    pub last_output: Option<i32>,
+}
+
+/// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
+/// --mock-engine --max-batch > 1`. A request's generated tokens are a
+/// pure function of its prompt and the generation index (printable
+/// ASCII, then `eos_token` last), so solo and batched runs must agree
+/// token for token. Call counters witness that decode steps really
+/// batch and that releases really happen.
+pub struct FakeBatchBackend {
+    pub eos_token: i32,
+    /// 1-indexed prefill/decode call that fails once (error-path tests).
+    pub fail_prefill_on_call: Option<usize>,
+    pub fail_decode_on_call: Option<usize>,
+    /// Sleep per decode step (lets HTTP tests observe true concurrency).
+    pub decode_delay: std::time::Duration,
+    pub prefill_calls: usize,
+    pub decode_calls: usize,
+    pub max_decode_batch: usize,
+    pub admitted: usize,
+    pub released: usize,
+    pub slots: std::collections::HashMap<usize, FakeSlot>,
+    pub next_slot: usize,
+}
+
+impl Default for FakeBatchBackend {
+    fn default() -> Self {
+        Self {
+            eos_token: super::tokenizer::MOCK_EOS,
+            fail_prefill_on_call: None,
+            fail_decode_on_call: None,
+            decode_delay: std::time::Duration::ZERO,
+            prefill_calls: 0,
+            decode_calls: 0,
+            max_decode_batch: 0,
+            admitted: 0,
+            released: 0,
+            slots: std::collections::HashMap::new(),
+            next_slot: 0,
+        }
+    }
+}
+
+impl FakeBatchBackend {
+    pub fn live_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn reply_len(prompt: &[i64]) -> usize {
+        3 + (prompt.first().copied().unwrap_or(0).unsigned_abs() % 4) as usize
+    }
+
+    fn token(eos_token: i32, prompt: &[i64], generation: usize) -> i32 {
+        if generation + 1 >= Self::reply_len(prompt) {
+            return eos_token;
+        }
+        let mut hash: u64 = 0x100_0000_01b3;
+        for id in prompt {
+            hash = (hash ^ (*id as u64).wrapping_add(1)).wrapping_mul(0x100_0000_0193);
+        }
+        hash ^= (generation as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        33 + (hash % 90) as i32
+    }
+}
+
+impl BatchBackend for FakeBatchBackend {
+    type Slot = usize;
+
+    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.admitted += 1;
+        self.slots.insert(
+            slot,
+            FakeSlot {
+                prompt: Vec::new(),
+                decode_count: 0,
+                last_output: None,
+            },
+        );
+        Ok(slot)
+    }
+
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        self.prefill_calls += 1;
+        if self.fail_prefill_on_call == Some(self.prefill_calls) {
+            return Err(ApiError::internal("fake backend prefill failure"));
+        }
+        let fake = self
+            .slots
+            .get_mut(&slot)
+            .ok_or_else(|| ApiError::internal("fake backend prefill on a released slot"))?;
+        fake.prompt.extend_from_slice(token_ids);
+        let token = Self::token(self.eos_token, &fake.prompt, 0);
+        fake.last_output = Some(token);
+        Ok(token)
+    }
+
+    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
+        self.decode_calls += 1;
+        self.max_decode_batch = self.max_decode_batch.max(inputs.len());
+        if self.fail_decode_on_call == Some(self.decode_calls) {
+            return Err(ApiError::internal("fake backend decode failure"));
+        }
+        if !self.decode_delay.is_zero() {
+            std::thread::sleep(self.decode_delay);
+        }
+        let mut next = Vec::with_capacity(inputs.len());
+        for (slot, input) in inputs {
+            let fake = self
+                .slots
+                .get_mut(slot)
+                .ok_or_else(|| ApiError::internal("fake backend decode on a released slot"))?;
+            if fake.last_output.map(i64::from) != Some(*input) {
+                return Err(ApiError::internal(
+                    "fake backend decode input is not this slot's last output",
+                ));
+            }
+            fake.decode_count += 1;
+            let token = Self::token(self.eos_token, &fake.prompt, fake.decode_count);
+            fake.last_output = Some(token);
+            next.push(token);
+        }
+        Ok(next)
+    }
+
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        if self.slots.remove(&slot).is_none() {
+            return Err(ApiError::internal("fake backend double release"));
+        }
+        self.released += 1;
+        Ok(())
+    }
+}
+
+/// Mock batched engine for `sm80-serve --mock-engine --max-batch > 1`.
+pub type MockBatchedEngine = BatchedScheduler<FakeBatchBackend>;
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1096,5 +1529,229 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.status, 500);
         assert_eq!(emitted.len(), 2);
+    }
+
+    /// Runs a scheduler to idle, collecting per-request tokens and the
+    /// finish flag. The step cap turns a scheduler wedge into a failure
+    /// instead of a hang.
+    fn run_to_idle(
+        engine: &mut MockBatchedEngine,
+        outputs: &mut std::collections::HashMap<u64, (Vec<i32>, Option<bool>)>,
+    ) {
+        let mut events = Vec::new();
+        for _ in 0..10_000 {
+            if engine.is_idle() {
+                return;
+            }
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                match event {
+                    BatchEvent::Token { id, token } => outputs.entry(id).or_default().0.push(token),
+                    BatchEvent::Finished { id, stop } => {
+                        outputs.entry(id).or_default().1 = Some(stop)
+                    }
+                }
+            }
+        }
+        panic!("scheduler did not go idle");
+    }
+
+    fn mock_scheduler(max_batch: usize) -> MockBatchedEngine {
+        // Prefill chunk 2 forces multi-chunk prefills on the test prompts.
+        BatchedScheduler::new(
+            FakeBatchBackend::default(),
+            max_batch,
+            2,
+            DEFAULT_MAX_CONTEXT,
+            vec![i64::from(super::super::tokenizer::MOCK_EOS)],
+        )
+    }
+
+    /// Solo reference: one request alone on a max_batch=1 scheduler.
+    fn solo_output(prompt: &[i64], max_tokens: usize) -> (Vec<i32>, Option<bool>) {
+        let mut engine = mock_scheduler(1);
+        engine.submit(1, prompt.to_vec(), max_tokens).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(engine.backend().live_slots(), 0);
+        outputs.remove(&1).expect("solo request produced output")
+    }
+
+    #[test]
+    fn batched_scheduler_concurrent_outputs_match_solo_runs() {
+        // Short prompts (two prefill chunks each) and length-6 replies,
+        // so all three are decoding together well before any finishes.
+        let prompts: Vec<Vec<i64>> = vec![vec![7, 10, 11], vec![11, 20, 21], vec![15, 30, 31]];
+        let solo: Vec<_> = prompts
+            .iter()
+            .map(|prompt| solo_output(prompt, 64))
+            .collect();
+        // Sanity: the fake really makes distinct, EOS-terminated replies.
+        assert!(solo.iter().all(|(_, stop)| *stop == Some(true)));
+        assert_ne!(solo[0].0, solo[1].0);
+
+        let mut engine = mock_scheduler(3);
+        for (index, prompt) in prompts.iter().enumerate() {
+            engine.submit(index as u64 + 1, prompt.clone(), 64).unwrap();
+        }
+        assert_eq!(engine.capacity(), 0);
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        for (index, expected) in solo.iter().enumerate() {
+            assert_eq!(
+                outputs.get(&(index as u64 + 1)),
+                Some(expected),
+                "request {} diverged under batching",
+                index + 1
+            );
+        }
+        // The decode steps really batched, and every slot came back.
+        assert_eq!(engine.backend().max_decode_batch, 3);
+        assert_eq!(engine.backend().admitted, 3);
+        assert_eq!(engine.backend().released, 3);
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.capacity(), 3);
+    }
+
+    #[test]
+    fn batched_scheduler_join_and_leave_mid_stream() {
+        let long = vec![7, 40, 41, 42, 43]; // fake reply length 6
+        let short = vec![4, 50, 51]; // fake reply length 3
+        let late = vec![6, 60, 61, 62, 63]; // fake reply length 5
+        let mut engine = mock_scheduler(2);
+        engine.submit(1, long.clone(), 64).unwrap();
+        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+            std::collections::HashMap::new();
+        // Step the long request into decode before anyone joins.
+        let mut events = Vec::new();
+        while outputs.get(&1).map_or(0, |(tokens, _)| tokens.len()) < 2 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs.entry(id).or_default().0.push(token);
+                }
+            }
+        }
+        engine.submit(2, short.clone(), 64).unwrap();
+        // Run until the short request finishes; the long one must still
+        // be mid-stream (it leaves later).
+        let mut short_finished = false;
+        for _ in 0..10_000 {
+            if short_finished {
+                break;
+            }
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                match event {
+                    BatchEvent::Token { id, token } => outputs.entry(id).or_default().0.push(token),
+                    BatchEvent::Finished { id, stop } => {
+                        outputs.entry(id).or_default().1 = Some(stop);
+                        short_finished = id == 2;
+                    }
+                }
+            }
+        }
+        assert!(short_finished);
+        assert_eq!(outputs[&1].1, None, "long request finished too early");
+        assert_eq!(engine.capacity(), 1, "finished slot must free capacity");
+        // A new request joins the still-decoding long request.
+        engine.submit(3, late.clone(), 64).unwrap();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], solo_output(&long, 64));
+        assert_eq!(outputs[&2], solo_output(&short, 64));
+        assert_eq!(outputs[&3], solo_output(&late, 64));
+        assert_eq!(engine.backend().live_slots(), 0);
+    }
+
+    #[test]
+    fn batched_scheduler_cancel_releases_its_slots() {
+        let keep = vec![6, 70, 71, 72];
+        let drop_prompt = vec![7, 80, 81, 82, 83];
+        let mut engine = mock_scheduler(2);
+        engine.submit(1, keep.clone(), 64).unwrap();
+        engine.submit(2, drop_prompt, 64).unwrap();
+        // A few steps in, cancel request 2; request 1 must be unaffected.
+        let mut outputs = std::collections::HashMap::new();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs
+                        .entry(id)
+                        .or_insert((Vec::new(), None))
+                        .0
+                        .push(token);
+                }
+            }
+        }
+        assert_eq!(engine.backend().live_slots(), 2);
+        engine.cancel(2).unwrap();
+        assert_eq!(engine.backend().live_slots(), 1);
+        assert_eq!(engine.backend().released, 1);
+        assert_eq!(engine.capacity(), 1);
+        // Cancelling again (or an unknown id) is a no-op, not an error.
+        engine.cancel(2).unwrap();
+        engine.cancel(99).unwrap();
+        assert_eq!(engine.backend().released, 1);
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], solo_output(&keep, 64));
+        assert!(!outputs.contains_key(&2) || outputs[&2].1.is_none());
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.backend().released, 2);
+    }
+
+    #[test]
+    fn batched_scheduler_error_leaves_engine_resettable() {
+        let prompt_a = vec![6, 90, 91, 92];
+        let prompt_b = vec![5, 95, 96, 97, 98];
+        let mut engine = mock_scheduler(2);
+        engine.backend_mut().fail_decode_on_call = Some(1);
+        engine.submit(1, prompt_a.clone(), 64).unwrap();
+        engine.submit(2, prompt_b.clone(), 64).unwrap();
+        let mut events = Vec::new();
+        let mut error = None;
+        for _ in 0..100 {
+            match engine.step(&mut events) {
+                Ok(()) => events.clear(),
+                Err(failed) => {
+                    error = Some(failed);
+                    break;
+                }
+            }
+        }
+        let error = error.expect("injected decode failure must surface");
+        assert_eq!(error.status, 500);
+        // No pending-step wedge: both slots release cleanly after the
+        // error, capacity returns, and fresh work runs solo-identical.
+        engine.cancel(1).unwrap();
+        engine.cancel(2).unwrap();
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.capacity(), 2);
+        engine.backend_mut().fail_decode_on_call = None;
+        engine.submit(3, prompt_a.clone(), 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&3], solo_output(&prompt_a, 64));
+    }
+
+    #[test]
+    fn batched_scheduler_caps_length_and_validates_context() {
+        let mut engine = mock_scheduler(1);
+        // The cap wins over the fake's longer reply: length, not stop.
+        engine.submit(1, vec![7, 1, 2], 2).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1].0.len(), 2);
+        assert_eq!(outputs[&1].1, Some(false));
+        // Context validation mirrors the single-request engine.
+        assert_eq!(engine.validate(4090, 10).unwrap_err().status, 400);
+        assert_eq!(engine.validate(27, usize::MAX).unwrap_err().status, 400);
+        // Submitting past capacity is an internal error, never a queue.
+        engine.submit(2, vec![1], 4).unwrap();
+        assert_eq!(engine.submit(3, vec![1], 4).unwrap_err().status, 500);
+        engine.cancel(2).unwrap();
+        assert!(engine.submit(4, vec![], 4).is_err());
+        assert!(engine.submit(4, vec![1], 0).is_err());
     }
 }
