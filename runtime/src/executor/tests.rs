@@ -11568,6 +11568,64 @@ fn small_gemm_fused_weights_built_only_when_a_step_can_use_them() {
 }
 
 #[test]
+fn small_gemm_fused_fallbacks_never_touch_the_fused_weight() {
+    // Each fallback (router family, shared family, --shared-int8 at
+    // M=5) must keep the three unfused projections: no cuBLAS matmul
+    // may read the concatenated fused weight.
+    let run = |families: Vec<GemmFamily>, shared_int8: bool| {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            gemm_triton_families: families,
+            shared_int8,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let fused_address = match executor.tensors.get("layers.0.mlp.small_gemm_fused.weight") {
+            Some(TensorBuffer::Bf16(buffer)) => Some(buffer.address()),
+            _ => None,
+        };
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        executor.step(&[decode(request, 5)]).unwrap();
+        let matmul_weights: Vec<u64> = crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .filter_map(|call| match call {
+                crate::cuda::cublaslt::mock::Call::Matmul { a, .. } => Some(*a),
+                _ => None,
+            })
+            .collect();
+        (fused_address, matmul_weights)
+    };
+    for (families, built) in [
+        (vec![GemmFamily::Router], false),
+        (vec![GemmFamily::SharedExpert], false),
+    ] {
+        let (fused_address, matmul_weights) = run(families.clone(), false);
+        assert_eq!(fused_address.is_some(), built, "families {families:?}");
+        if let Some(address) = fused_address {
+            assert!(
+                !matmul_weights.contains(&address),
+                "families {families:?}: a matmul touched the fused weight"
+            );
+        }
+        assert!(!matmul_weights.is_empty(), "step still runs GEMMs");
+    }
+    // --shared-int8 at M=5: the weight is built (M > 5 can fuse) but
+    // this step must run the int8 GEMVs, not the fused GEMM.
+    let (fused_address, matmul_weights) = run(Vec::new(), true);
+    let address = fused_address.expect("fused weight built under --shared-int8");
+    assert!(
+        !matmul_weights.contains(&address),
+        "--shared-int8 at M=5: a matmul touched the fused weight"
+    );
+}
+
+#[test]
 fn small_gemm_triton_step_routes_only_latency_bound_shapes_at_small_m() {
     let run = |requests: usize| {
         let ctx = context();
