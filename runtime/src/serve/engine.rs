@@ -16,8 +16,8 @@ use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, PeerAccess, PpPayloadMode, PpPeerRequest, TwoRankGenerator,
 };
 use crate::executor::mtp::{
-    BatchedMtpDrafter, DraftNextInput, MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook,
-    greedy_accept,
+    BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter,
+    draft_next_round_with_hook, greedy_accept,
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
@@ -998,6 +998,18 @@ pub struct MtpRoundOutcome {
     pub next_drafts: Vec<i32>,
 }
 
+pub struct BatchPrefillInput<'a, S: Copy> {
+    pub slot: S,
+    pub token_ids: &'a [i64],
+    pub next_first: Option<i64>,
+    pub want_drafts: bool,
+}
+
+pub struct BatchPrefillOutcome {
+    pub next_token: i32,
+    pub drafts: Vec<i32>,
+}
+
 /// The two-rank operations the scheduler needs, abstracted so the
 /// scheduler is testable against a deterministic fake. Implementations
 /// must leave no pending executor step behind when they return an
@@ -1034,6 +1046,30 @@ pub trait BatchBackend {
         Ok((self.prefill_chunk(slot, token_ids)?, Vec::new()))
     }
 
+    /// Multi-request prefill. The default is the old serial sequence;
+    /// native backends override it with one flattened step per executor.
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        let mtp = self.draft_count() > 0;
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let (next_token, drafts) = if mtp {
+                self.prefill_chunk_mtp(
+                    input.slot,
+                    input.token_ids,
+                    input.next_first,
+                    input.want_drafts,
+                )?
+            } else {
+                (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
+            };
+            outcomes.push(BatchPrefillOutcome { next_token, drafts });
+        }
+        Ok(outcomes)
+    }
+
     /// One batched MTP round over every `(slot, current, drafts)`
     /// input: a flattened verify step, per-request greedy acceptance
     /// and commits, then a batched drafter step for the next round's
@@ -1059,6 +1095,25 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
         BatchedGenerator::prefill_chunk(self, slot, token_ids)
             .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        let chunks: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.slot, input.token_ids))
+            .collect();
+        let next = BatchedGenerator::prefill_chunks(self, &chunks)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        Ok(next
+            .into_iter()
+            .map(|next_token| BatchPrefillOutcome {
+                next_token,
+                drafts: Vec::new(),
+            })
+            .collect())
     }
 
     fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
@@ -1102,9 +1157,9 @@ impl MtpAcceptanceStats {
 const MTP_STATS_LOG_INTERVAL: u64 = 256;
 
 /// The native batched-MTP backend: the two-rank [`BatchedGenerator`]
-/// plus the multi-slot [`BatchedMtpDrafter`] (Unit III). Prefill stays
-/// serial per request with the drafter absorbing each chunk (the
-/// single-request path's contract); decode rounds run one flattened
+/// plus the multi-slot [`BatchedMtpDrafter`] (Unit III). Prefill is
+/// serial per request by default and flattened under the scheduler's
+/// batched-prefill option; decode rounds run one flattened
 /// verify step and one flattened drafter round across every decoding
 /// request. A verify or drafter error resolves every involved pending
 /// step on all three executors before returning — the generator and
@@ -1225,6 +1280,70 @@ impl BatchBackend for BatchedMtpBackend {
         Ok((chunk.next_token, drafts))
     }
 
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let target_chunks: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.slot.target, input.token_ids))
+            .collect();
+        let chunks = self
+            .generator
+            .prefill_chunks_mtp(&target_chunks)
+            .map_err(internal)?;
+        let next_ids: Vec<Vec<i64>> = inputs
+            .iter()
+            .zip(&chunks)
+            .map(|(input, chunk)| {
+                let mut ids = input.token_ids[1..].to_vec();
+                ids.push(input.next_first.unwrap_or(i64::from(chunk.next_token)));
+                ids
+            })
+            .collect();
+        let absorb: Vec<DraftBatchInput<'_>> = inputs
+            .iter()
+            .zip(&chunks)
+            .zip(&next_ids)
+            .map(|((input, chunk), ids)| DraftBatchInput {
+                request: input.slot.drafter,
+                next_token_ids: ids,
+                target_multi: &chunk.multi_bf16,
+            })
+            .collect();
+        let absorbed = self
+            .drafter
+            .absorb_prefill_batched(&absorb)
+            .map_err(internal)?;
+        let chaining: Vec<_> = inputs
+            .iter()
+            .zip(absorbed)
+            .filter(|(input, _)| input.next_first.is_none() && input.want_drafts)
+            .map(|(input, step)| (input.slot.drafter, step))
+            .collect();
+        let mut chained = if chaining.is_empty() {
+            Vec::new()
+        } else {
+            self.drafter
+                .draft_chains_batched(chaining, self.draft_count)
+                .map_err(internal)?
+        }
+        .into_iter();
+        Ok(inputs
+            .iter()
+            .zip(chunks)
+            .map(|(input, chunk)| BatchPrefillOutcome {
+                next_token: chunk.next_token,
+                drafts: if input.next_first.is_none() && input.want_drafts {
+                    chained.next().expect("one draft chain per requesting slot")
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect())
+    }
+
     fn mtp_round(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
@@ -1294,8 +1413,8 @@ struct SchedRequest<S: Copy> {
 }
 
 /// Continuous-batching scheduler over a [`BatchBackend`]: FIFO
-/// admission, chunked prefill of one request at a time alternating with
-/// batched decode steps over every decoding request, per-request
+/// admission, serial or opt-in multi-request chunked prefill alternating
+/// with batched decode steps over every decoding request, per-request
 /// release at EOS / the token cap / cancel. No global reset: every
 /// request owns fresh backend slots from `submit` to its release, which
 /// is what makes concurrent outputs scheduling-independent.
@@ -1307,6 +1426,7 @@ pub struct BatchedScheduler<B: BatchBackend> {
     eos_ids: Vec<i64>,
     requests: Vec<SchedRequest<B::Slot>>,
     prefill_turn: bool,
+    batched_prefill: bool,
 }
 
 impl<B: BatchBackend> BatchedScheduler<B> {
@@ -1325,7 +1445,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             eos_ids,
             requests: Vec::new(),
             prefill_turn: true,
+            batched_prefill: false,
         }
+    }
+
+    pub fn with_batched_prefill(mut self, enabled: bool) -> Self {
+        self.batched_prefill = enabled;
+        self
     }
 
     pub fn backend(&self) -> &B {
@@ -1348,6 +1474,76 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let request = self.requests.remove(position);
         self.backend.release(request.slot)?;
         events.push(BatchEvent::Finished { id, stop });
+        Ok(())
+    }
+
+    fn step_prefill_batch(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        let mut rows = 0usize;
+        let mut plans = Vec::new();
+        for request in self.requests.iter().filter(|request| !request.decoding) {
+            if rows == MAX_STEP_TOKENS {
+                break;
+            }
+            let start = request.prefilled;
+            let end = (start + self.prefill_chunk)
+                .min(request.prompt.len())
+                .min(start + MAX_STEP_TOKENS - rows);
+            let is_last = end == request.prompt.len();
+            let next_first = (!is_last).then(|| request.prompt[end]);
+            let want_drafts = is_last && request.max_tokens > 1;
+            rows += end - start;
+            plans.push((
+                request.id,
+                request.slot,
+                request.prompt[start..end].to_vec(),
+                end,
+                next_first,
+                want_drafts,
+            ));
+        }
+        let inputs: Vec<_> = plans
+            .iter()
+            .map(
+                |(_, slot, chunk, _, next_first, want_drafts)| BatchPrefillInput {
+                    slot: *slot,
+                    token_ids: chunk,
+                    next_first: *next_first,
+                    want_drafts: *want_drafts,
+                },
+            )
+            .collect();
+        let outcomes = self.backend.prefill_chunks(&inputs)?;
+        if outcomes.len() != plans.len() {
+            return Err(ApiError::internal(
+                "batched prefill backend returned the wrong outcome count",
+            ));
+        }
+        let mut finished = Vec::new();
+        for ((id, _, _, end, _, _), outcome) in plans.into_iter().zip(outcomes) {
+            let request = self
+                .requests
+                .iter_mut()
+                .find(|request| request.id == id)
+                .expect("prefill ids collected from requests");
+            request.prefilled = end;
+            if end == request.prompt.len() {
+                request.decoding = true;
+                request.generated = 1;
+                request.last_token = outcome.next_token;
+                request.drafts = outcome.drafts;
+                events.push(BatchEvent::Token {
+                    id,
+                    token: outcome.next_token,
+                });
+                let stop = self.eos_ids.contains(&i64::from(outcome.next_token));
+                if stop || request.generated >= request.max_tokens {
+                    finished.push((id, stop));
+                }
+            }
+        }
+        for (id, stop) in finished {
+            self.finish(id, stop, events)?;
+        }
         Ok(())
     }
 
@@ -1492,6 +1688,9 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         let has_decode = self.requests.iter().any(|request| request.decoding);
         if has_prefill && (!has_decode || self.prefill_turn) {
             self.prefill_turn = false;
+            if self.batched_prefill {
+                return self.step_prefill_batch(events);
+            }
             let index = self
                 .requests
                 .iter()
@@ -1596,6 +1795,7 @@ pub fn native_batched_engine(
     config: &EngineConfig,
     max_batch: usize,
     pipeline_decode: bool,
+    batched_prefill: bool,
     eos_ids: Vec<i64>,
 ) -> Result<Box<dyn BatchedEngine>, String> {
     let LoadedEngine {
@@ -1608,23 +1808,29 @@ pub fn native_batched_engine(
         Some(drafter) => {
             let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
             let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?;
-            Ok(Box::new(BatchedScheduler::new(
-                backend,
-                max_batch,
-                config.prefill_chunk,
-                config.max_context(),
-                eos_ids,
-            )))
+            Ok(Box::new(
+                BatchedScheduler::new(
+                    backend,
+                    max_batch,
+                    config.prefill_chunk,
+                    config.max_context(),
+                    eos_ids,
+                )
+                .with_batched_prefill(batched_prefill),
+            ))
         }
         None => {
             generator.set_pipeline_decode(pipeline_decode);
-            Ok(Box::new(BatchedScheduler::new(
-                generator,
-                max_batch,
-                config.prefill_chunk,
-                config.max_context(),
-                eos_ids,
-            )))
+            Ok(Box::new(
+                BatchedScheduler::new(
+                    generator,
+                    max_batch,
+                    config.prefill_chunk,
+                    config.max_context(),
+                    eos_ids,
+                )
+                .with_batched_prefill(batched_prefill),
+            ))
         }
     }
 }
@@ -1675,6 +1881,9 @@ pub struct FakeBatchBackend {
     pub mtp_calls: usize,
     pub max_decode_batch: usize,
     pub max_mtp_batch: usize,
+    pub max_prefill_batch: usize,
+    /// Chunk lengths in each multi-request prefill call, in FIFO order.
+    pub prefill_batch_rows: Vec<Vec<usize>>,
     pub admitted: usize,
     pub released: usize,
     pub slots: std::collections::HashMap<usize, FakeSlot>,
@@ -1700,6 +1909,8 @@ impl Default for FakeBatchBackend {
             mtp_calls: 0,
             max_decode_batch: 0,
             max_mtp_batch: 0,
+            max_prefill_batch: 0,
+            prefill_batch_rows: Vec::new(),
             admitted: 0,
             released: 0,
             slots: std::collections::HashMap::new(),
@@ -1876,6 +2087,31 @@ impl BatchBackend for FakeBatchBackend {
         };
         fake.drafts = drafted.clone();
         Ok((token, drafted))
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        self.max_prefill_batch = self.max_prefill_batch.max(inputs.len());
+        self.prefill_batch_rows
+            .push(inputs.iter().map(|input| input.token_ids.len()).collect());
+        let mtp = self.mtp > 0;
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let (next_token, drafts) = if mtp {
+                self.prefill_chunk_mtp(
+                    input.slot,
+                    input.token_ids,
+                    input.next_first,
+                    input.want_drafts,
+                )?
+            } else {
+                (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
+            };
+            outcomes.push(BatchPrefillOutcome { next_token, drafts });
+        }
+        Ok(outcomes)
     }
 
     fn mtp_round(
@@ -2510,6 +2746,189 @@ mod tests {
         assert!(tight.validate(20, 6).is_ok(), "20 + 6 + 6 reserved fits 32");
         assert_eq!(tight.validate(20, 7).unwrap_err().status, 400);
         assert_eq!(tight.validate(27, usize::MAX).unwrap_err().status, 400);
+    }
+
+    fn batched_prefill_scheduler(max_batch: usize, chunk: usize, mtp: usize) -> MockBatchedEngine {
+        BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp,
+                ..FakeBatchBackend::default()
+            },
+            max_batch,
+            chunk,
+            DEFAULT_MAX_CONTEXT,
+            vec![i64::from(super::super::tokenizer::MOCK_EOS)],
+        )
+        .with_batched_prefill(true)
+    }
+
+    #[test]
+    fn batched_prefill_mixed_lengths_match_solo_with_and_without_mtp() {
+        let prompts = [
+            (0..7).map(|index| index + 1).collect::<Vec<_>>(),
+            (0..3).map(|index| 11 + index * 2).collect::<Vec<_>>(),
+            (0..12).map(|index| 21 + index * 3).collect::<Vec<_>>(),
+        ];
+        for mtp in [0, 4] {
+            let mut engine = batched_prefill_scheduler(3, 5, mtp);
+            for (index, prompt) in prompts.iter().enumerate() {
+                engine.submit(index as u64 + 1, prompt.clone(), 64).unwrap();
+            }
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            for (index, prompt) in prompts.iter().enumerate() {
+                let expected = if mtp == 0 {
+                    solo_output(prompt, 64)
+                } else {
+                    solo_output_mtp(prompt, 64)
+                };
+                assert_eq!(outputs[&(index as u64 + 1)], expected, "mtp={mtp}");
+            }
+            let backend = engine.backend();
+            assert_eq!(backend.max_prefill_batch, 3);
+            assert_eq!(backend.prefill_batch_rows[0], [5, 3, 5]);
+            assert!(
+                backend
+                    .prefill_batch_rows
+                    .iter()
+                    .flatten()
+                    .all(|rows| *rows <= 5)
+            );
+            assert!(
+                backend
+                    .prefill_batch_rows
+                    .iter()
+                    .all(|batch| batch.iter().sum::<usize>() <= MAX_STEP_TOKENS)
+            );
+            assert_eq!(backend.live_slots(), 0);
+            if mtp > 0 {
+                for slot in &backend.finished_slots {
+                    assert_eq!(slot.absorb_calls, slot.prompt.len().div_ceil(5));
+                }
+            }
+        }
+        let mut serial = mock_scheduler(3);
+        for (index, prompt) in prompts.iter().enumerate() {
+            serial.submit(index as u64 + 1, prompt.clone(), 64).unwrap();
+        }
+        run_to_idle(&mut serial, &mut std::collections::HashMap::new());
+        assert_eq!(serial.backend().max_prefill_batch, 0);
+        assert!(serial.backend().prefill_batch_rows.is_empty());
+    }
+
+    #[test]
+    fn batched_prefill_packs_exactly_80_rows_and_keeps_one_long_request() {
+        let mut engine = batched_prefill_scheduler(3, 80, 0);
+        for (id, length) in [(1, 50), (2, 50), (3, 90)] {
+            engine.submit(id, vec![id as i64; length], 1).unwrap();
+        }
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(
+            engine.backend().prefill_batch_rows,
+            [vec![50, 30], vec![20, 60], vec![30]]
+        );
+        assert_eq!(engine.backend().max_prefill_batch, 2);
+        for (id, length) in [(1, 50), (2, 50), (3, 90)] {
+            assert_eq!(outputs[&id], solo_output(&vec![id as i64; length], 1));
+        }
+
+        let mut single = batched_prefill_scheduler(2, 80, 4);
+        single.submit(9, vec![7; 90], 1).unwrap();
+        let mut single_output = std::collections::HashMap::new();
+        run_to_idle(&mut single, &mut single_output);
+        assert_eq!(single.backend().prefill_batch_rows, [vec![80], vec![10]]);
+        assert_eq!(single_output[&9], solo_output(&vec![7; 90], 1));
+    }
+
+    #[test]
+    fn batched_prefill_joins_waiting_requests_while_others_decode() {
+        let long = vec![7, 40, 41, 42, 43];
+        let short = vec![4, 50, 51];
+        let late = vec![6, 60, 61, 62, 63];
+        let mut engine = batched_prefill_scheduler(3, 2, 4);
+        engine.submit(1, long.clone(), 64).unwrap();
+        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+            std::collections::HashMap::new();
+        let mut events = Vec::new();
+        while outputs.get(&1).map_or(0, |(tokens, _)| tokens.len()) < 2 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs
+                        .entry(id)
+                        .or_insert((Vec::new(), None))
+                        .0
+                        .push(token);
+                }
+            }
+        }
+        engine.submit(2, short.clone(), 64).unwrap();
+        engine.submit(3, late.clone(), 64).unwrap();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], solo_output_mtp(&long, 64));
+        assert_eq!(outputs[&2], solo_output_mtp(&short, 64));
+        assert_eq!(outputs[&3], solo_output_mtp(&late, 64));
+        assert_eq!(engine.backend().max_prefill_batch, 2);
+        assert!(
+            engine
+                .backend()
+                .prefill_batch_rows
+                .iter()
+                .any(|batch| batch == &[2, 2]),
+            "the two waiting requests join in one prefill step"
+        );
+        assert!(engine.backend().max_mtp_batch >= 2);
+    }
+
+    #[test]
+    fn batched_prefill_cancel_mid_prefill_releases_only_that_request() {
+        let long = vec![7; 12];
+        let keep = vec![4, 50, 51];
+        let mut engine = batched_prefill_scheduler(2, 5, 0);
+        engine.submit(1, long, 64).unwrap();
+        engine.submit(2, keep.clone(), 64).unwrap();
+        let mut events = Vec::new();
+        engine.step(&mut events).unwrap();
+        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+            std::collections::HashMap::new();
+        for event in events.drain(..) {
+            if let BatchEvent::Token { id, token } = event {
+                outputs
+                    .entry(id)
+                    .or_insert((Vec::new(), None))
+                    .0
+                    .push(token);
+            }
+        }
+        assert_eq!(engine.backend().prefill_batch_rows, [vec![5, 3]]);
+        assert_eq!(engine.backend().live_slots(), 2);
+        engine.cancel(1).unwrap();
+        assert_eq!(engine.backend().live_slots(), 1);
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&2], solo_output(&keep, 64));
+        assert!(!outputs.contains_key(&1));
+        assert_eq!(engine.backend().admitted, engine.backend().released);
+    }
+
+    #[test]
+    fn batched_prefill_error_leaves_every_slot_releasable() {
+        let prompt_a = vec![6, 90, 91, 92, 93, 94];
+        let prompt_b = vec![5, 95, 96, 97];
+        let mut engine = batched_prefill_scheduler(2, 5, 4);
+        engine.backend_mut().fail_prefill_on_call = Some(2);
+        engine.submit(1, prompt_a.clone(), 64).unwrap();
+        engine.submit(2, prompt_b.clone(), 64).unwrap();
+        let error = engine.step(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.status, 500);
+        engine.cancel(1).unwrap();
+        engine.cancel(2).unwrap();
+        assert_eq!(engine.backend().live_slots(), 0);
+        engine.backend_mut().fail_prefill_on_call = None;
+        engine.submit(3, prompt_a.clone(), 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&3], solo_output_mtp(&prompt_a, 64));
     }
 
     /// The fake itself is the mutation oracle: a round presenting one

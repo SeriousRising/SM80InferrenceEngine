@@ -408,6 +408,96 @@ def run_checks(gpu=False):
         np.testing.assert_array_equal(conv[1, :, :3], reference_conv[1, :, :3])
         print(f"PASS gdn_conv_prefill/t{length} exact outputs+final window vs sequential conv", flush=True)
 
+    def check_multi_prefill(lengths, seed):
+        rng = np.random.default_rng(seed)
+        bits = lambda shape, scale=0.1: bf16_bits(rng.standard_normal(shape, dtype=np.float32) * scale)  # noqa: E731
+        weight = bits((dim, 4), 0.2)
+        a_log = rng.uniform(0.01, 0.5, size=hv).astype(np.float32)
+        dt_bias = bits((hv,), 0.1)
+
+        def run(qkvz, a_values, b_values, conv, recurrent, query_starts, conv_indices,
+                recurrent_indices, token_request):
+            requests = query_starts.size - 1
+            steps = qkvz.shape[0]
+            conv_output = np.full((steps, dim), 0, dtype=np.uint16)
+            q = np.full((steps, key_dim), 0, dtype=np.uint16)
+            k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
+            v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
+            core = np.full((steps, hv, v), 0, dtype=np.uint16)
+            launch(
+                "causal_conv1d_update", (requests, chunks, 1), prefill=True,
+                x_ptr=qkvz, w_ptr=weight, bias_ptr=weight, conv_state_ptr=conv,
+                conv_state_indices_ptr=conv_indices,
+                num_accepted_tokens_ptr=np.ones(requests, dtype=np.int32),
+                query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
+                initial_state_idx=token_request, o_ptr=conv_output, batch=requests,
+                num_cache_lines=requests + 1, stride_x_token=int(qkvz_stride),
+                stride_o_token=int(dim),
+            )
+            launch(
+                "gdn_unpack_qkv", (steps, chunks, 1), conv_ptr=conv_output,
+                q_ptr=q, k_ptr=k_values, v_ptr=v_values,
+            )
+            launch(
+                "fused_sigmoid_gating_delta_rule_update", (1, 1, requests * hv), prefill=True,
+                A_log=a_log, a=a_values, b=b_values, dt_bias=dt_bias, beta=1.0,
+                threshold=20.0, q=q, k=k_values, v=v_values, o=core,
+                h0=recurrent, ht=recurrent, cu_seqlens=query_starts,
+                ssm_state_indices=recurrent_indices,
+                num_accepted_tokens=np.ones(requests, dtype=np.int32),
+                scale=0.25, N=requests, T=steps,
+            )
+            return conv_output, core, conv, recurrent
+
+        references = []
+        for length in lengths:
+            qkvz = bits((length, qkvz_stride))
+            a_values = bits((length, hv), 0.2)
+            b_values = bits((length, hv), 0.3)
+            conv = bits((2, dim, 7), 0.15)
+            conv[0] = 0
+            recurrent = rng.standard_normal((6, hv, v, k), dtype=np.float32) * 0.02
+            recurrent[0] = 0
+            output = run(
+                qkvz, a_values, b_values, conv.copy(), recurrent.copy(),
+                np.array([0, length], dtype=np.int32), np.array([1], dtype=np.int32),
+                np.arange(1, 6, dtype=np.int32), np.zeros(length, dtype=np.int32),
+            )
+            references.append((qkvz, a_values, b_values, conv, recurrent, output))
+
+        total = sum(lengths)
+        batch = len(lengths)
+        query_starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+        token_request = np.concatenate([
+            np.full(length, request, dtype=np.int32) for request, length in enumerate(lengths)
+        ])
+        conv_indices = np.zeros(batch * 5, dtype=np.int32)
+        conv_indices[::5] = np.arange(1, batch + 1, dtype=np.int32)
+        recurrent_indices = np.arange(1, batch * 5 + 1, dtype=np.int32)
+        initial_conv = np.zeros((batch + 1, dim, 7), dtype=np.uint16)
+        initial_recurrent = np.zeros((1 + batch * 5, hv, v, k), dtype=np.float32)
+        for request, (_, _, _, conv, recurrent, _) in enumerate(references):
+            initial_conv[request + 1] = conv[1]
+            initial_recurrent[1 + request * 5:1 + (request + 1) * 5] = recurrent[1:]
+        expected_conv = initial_conv.copy()
+        expected_recurrent = initial_recurrent.copy()
+        for request, (_, _, _, _, _, output) in enumerate(references):
+            expected_conv[request + 1, :, :3] = output[2][1, :, :3]
+            expected_recurrent[1 + request * 5] = output[3][1]
+        actual = run(
+            np.concatenate([reference[0] for reference in references]),
+            np.concatenate([reference[1] for reference in references]),
+            np.concatenate([reference[2] for reference in references]),
+            initial_conv.copy(), initial_recurrent.copy(), query_starts,
+            conv_indices, recurrent_indices, token_request,
+        )
+        np.testing.assert_array_equal(actual[0], np.concatenate([reference[5][0] for reference in references]))
+        np.testing.assert_array_equal(actual[1], np.concatenate([reference[5][1] for reference in references]))
+        np.testing.assert_array_equal(actual[2], expected_conv)
+        np.testing.assert_array_equal(actual[3], expected_recurrent)
+        assert total <= 80
+        print(f"PASS gdn_multi_prefill/b{batch}/t{total} exact states+outputs vs solo prefill", flush=True)
+
     def check_chunk_recurrent(length, seed, identical_keys=False):
         # WY chunk recurrence vs the sequential prefill kernel on
         # direct, well-conditioned q/k/v inputs. Core outputs are
@@ -474,6 +564,8 @@ def run_checks(gpu=False):
         check_long_prefill(m, 20261130 + m)
         check_chunk_recurrent(m, 20261200 + m)
     check_chunk_recurrent(64, 20261299, identical_keys=True)
+    check_multi_prefill([2, 3, 5], 20261310)
+    check_multi_prefill([64, 16], 20261311)
 
 
 if __name__ == "__main__":

@@ -307,7 +307,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "state_indices_ptr": "*i32", "query_start_ptr": "*i32",
             },
             {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "MAX_TOKENS": 5},
-            4, 2, "(1, cdiv(10240, 512), 1)",
+            4, 2, "(B, cdiv(10240, 512), 1)",
         ),
     )
 

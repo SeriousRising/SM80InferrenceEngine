@@ -3433,7 +3433,7 @@
       },
       "cubin": "ple_final_history.cubin",
       "entry_symbol": "ple_final_history_kernel",
-      "grid": "(1, cdiv(10240, 512), 1)",
+      "grid": "(B, cdiv(10240, 512), 1)",
       "hidden_arguments": [
         {
           "bytes": 0,
@@ -3450,7 +3450,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "ple_final_history.ptx",
-      "sha256": "208a386c067c2df4875ac47236df7da161d130de9dcf9a480d96c11948879297",
+      "sha256": "2a77b46e7a7b4e7377c0e102bedb24f990f1af74f8812545cbe63daa117e5c5a",
       "shared_memory_bytes": 0
     }
   ],

@@ -511,8 +511,8 @@ pub struct DraftNextInput<'a> {
 /// graphed when every request accepted the same count), and each chained
 /// draft position is one flattened
 /// 1-row-per-request step (uniform, so it keys into its own graph
-/// bucket). Prefill absorb stays single-request, so an 80-row prompt
-/// chunk keeps the executor's single-request prefill allowance.
+/// bucket). Opt-in batched prompt absorb uses the same flattened,
+/// final-state-only prefill path as the target, capped at 80 rows total.
 ///
 /// Error contract: a failed step resolves every involved pending step
 /// before the error returns (as [`MtpDrafter::step_rows`] does for one
@@ -573,6 +573,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     fn step_rows_batched(
         &mut self,
         rows: &[(Request, &[i64], &[u16])],
+        prefill: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         if rows.is_empty() || rows.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -605,7 +606,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             });
         }
         let glue_seconds = glue_started.elapsed().as_secs_f64();
-        let (output, timing) = match self.executor.step_generation_timed(&batch) {
+        let stepped = if prefill {
+            self.executor.step_generation_prefill_timed(&batch)
+        } else {
+            self.executor.step_generation_timed(&batch)
+        };
+        let (output, timing) = match stepped {
             Ok(stepped) => stepped,
             Err(error) => {
                 for &(request, _, _) in rows {
@@ -670,6 +676,22 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
     ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode(inputs, false)
+    }
+
+    /// Final-state-only, eager prefill absorb for every listed slot at once.
+    pub fn absorb_prefill_batched(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode(inputs, true)
+    }
+
+    fn absorb_with_mode(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        prefill: bool,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
         for input in inputs {
             let base = self.base_positions[input.request.slot_index()];
             self.executor.rewind(input.request, base)?;
@@ -678,7 +700,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|input| (input.request, input.next_token_ids, input.target_multi))
             .collect();
-        let steps = self.step_rows_batched(&rows)?;
+        let steps = self.step_rows_batched(&rows, prefill)?;
         for input in inputs {
             self.base_positions[input.request.slot_index()] =
                 self.executor.committed_position(input.request)?;
@@ -719,29 +741,57 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "draft count must be in 1..={MAX_DRAFTS}"
             )));
         }
-        let mut steps = self.absorb_batched(inputs)?;
-        let mut drafts: Vec<Vec<i32>> = steps
+        let steps = self.absorb_batched(inputs)?;
+        let absorbed = inputs
             .iter()
-            .map(|step| vec![*step.argmax.last().expect("checked rows")])
+            .map(|input| input.request)
+            .zip(steps)
+            .collect();
+        self.draft_chains_batched(absorbed, draft_count)
+    }
+
+    /// Chains drafts from an absorb that has already committed. The first
+    /// draft is each absorb's last argmax row; later positions step together.
+    pub fn draft_chains_batched(
+        &mut self,
+        mut absorbed: Vec<(Request, DraftStep)>,
+        draft_count: usize,
+    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        if absorbed.is_empty() || absorbed.len() > MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched draft chain needs 1..={MAX_REQUESTS} requests"
+            )));
+        }
+        if draft_count == 0 || draft_count > MAX_DRAFTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "draft count must be in 1..={MAX_DRAFTS}"
+            )));
+        }
+        let mut drafts: Vec<Vec<i32>> = absorbed
+            .iter()
+            .map(|(_, step)| vec![*step.argmax.last().expect("checked rows")])
             .collect();
         for _ in 1..draft_count {
             let tokens: Vec<[i64; 1]> = drafts
                 .iter()
                 .map(|tokens| [i64::from(*tokens.last().expect("drafts"))])
                 .collect();
-            let last_rows: Vec<Vec<u16>> = steps
+            let last_rows: Vec<Vec<u16>> = absorbed
                 .iter()
-                .map(|step| step.multi_bf16[step.multi_bf16.len() - HC_WIDTH..].to_vec())
+                .map(|(_, step)| step.multi_bf16[step.multi_bf16.len() - HC_WIDTH..].to_vec())
                 .collect();
-            let rows: Vec<(Request, &[i64], &[u16])> = inputs
+            let rows: Vec<(Request, &[i64], &[u16])> = absorbed
                 .iter()
                 .zip(&tokens)
                 .zip(&last_rows)
-                .map(|((input, token), row)| (input.request, token.as_slice(), row.as_slice()))
+                .map(|(((request, _), token), row)| (*request, token.as_slice(), row.as_slice()))
                 .collect();
-            steps = self.step_rows_batched(&rows)?;
-            for (tokens, step) in drafts.iter_mut().zip(&steps) {
+            let steps = self.step_rows_batched(&rows, false)?;
+            for ((tokens, (_, previous)), step) in
+                drafts.iter_mut().zip(absorbed.iter_mut()).zip(steps)
+            {
                 tokens.push(step.argmax[0]);
+                *previous = step;
             }
         }
         Ok(drafts)
