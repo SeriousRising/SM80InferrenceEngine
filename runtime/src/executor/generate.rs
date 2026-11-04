@@ -897,6 +897,17 @@ pub struct BatchedVerifyOutcome {
     pub multi_bf16: Vec<u16>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BatchedVerifyTiming {
+    pub rank0: StepTiming,
+    pub rank1: StepTiming,
+    /// Host wall time enqueueing the peer payload copies; zero in host mode.
+    pub peer_copy_seconds: f64,
+    pub accept_seconds: f64,
+    pub commit_rank0_seconds: f64,
+    pub commit_rank1_seconds: f64,
+}
+
 /// Multi-request counterpart of [`TwoRankGenerator`] for continuous
 /// batching (Unit GGG, docs/batched-serving.md). It owns no request up
 /// front: callers [`Self::admit`] up to `MAX_REQUESTS` requests, prefill
@@ -1036,6 +1047,14 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let rank0 = self.rank0.release(request.rank0);
         let rank1 = self.rank1.release(request.rank1);
         rank0.and(rank1)
+    }
+
+    /// Best-effort page-in of this request's next verify rows while its
+    /// drafter runs. Prefixes hash exactly as the full verify step does.
+    pub fn prefetch_rank0_verify(&self, request: BatchedRequest, current: i64, drafts: &[i32]) {
+        let mut ids = vec![current];
+        ids.extend(drafts.iter().map(|id| i64::from(*id)));
+        let _ = self.rank0.prefetch_token_inputs(request.rank0, &ids);
     }
 
     pub fn committed_positions(
@@ -1378,6 +1397,15 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
     ) -> Result<Vec<BatchedVerifyOutcome>, ExecutorError> {
+        self.verify_step_timed(inputs).map(|(outcomes, _)| outcomes)
+    }
+
+    /// [`Self::verify_step`] with the host/GPU phase breakdown used by the
+    /// batched-MTP interval log. Timing adds host `Instant`s only.
+    pub fn verify_step_timed(
+        &mut self,
+        inputs: &[(BatchedRequest, i64, &[i32])],
+    ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
             log_graph_steps(0, &self.rank0);
@@ -1415,7 +1443,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     fn verify_step_inner(
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
-    ) -> Result<Vec<BatchedVerifyOutcome>, ExecutorError> {
+    ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
         let rows = inputs[0].2.len() + 1;
         let token_ids: Vec<Vec<i64>> = inputs
             .iter()
@@ -1440,21 +1468,24 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 device_inputs: false,
             })
             .collect();
-        let (mut output0, _) = if peer {
+        let (mut output0, timing0) = if peer {
             self.rank0.step_generation_timed_keep_payload(&batch0)?
         } else {
             self.rank0.step_generation_timed(&batch0)?
         };
+        let mut peer_copy_seconds = 0.0;
         let (batch1, peer_events) = if peer {
             let peer_rows: Vec<_> = inputs
                 .iter()
                 .map(|(request, _, _)| (request.rank0, rows))
                 .collect();
+            let copy_started = Instant::now();
             let events = self.rank1.copy_peer_payload_into_inputs_batch(
                 &self.rank0,
                 &peer_rows,
                 self.phase_timing,
             )?;
+            peer_copy_seconds = copy_started.elapsed().as_secs_f64();
             let batch1 = inputs
                 .iter()
                 .zip(&token_ids)
@@ -1492,8 +1523,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             }
             (batch1, None)
         };
-        let (output1, _) = self.rank1.step_generation_timed(&batch1)?;
+        let (output1, timing1) = self.rank1.step_generation_timed(&batch1)?;
         let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
+        let accept_started = Instant::now();
         let mut outcomes = Vec::with_capacity(inputs.len());
         let mut commits0 = Vec::with_capacity(inputs.len());
         let mut commits1 = Vec::with_capacity(inputs.len());
@@ -1513,9 +1545,24 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 multi_bf16: output.multi_bf16,
             });
         }
+        let accept_seconds = accept_started.elapsed().as_secs_f64();
+        let commit_started = Instant::now();
         self.rank0.commit_many(&commits0)?;
+        let commit_rank0_seconds = commit_started.elapsed().as_secs_f64();
+        let commit_started = Instant::now();
         self.rank1.commit_many(&commits1)?;
-        Ok(outcomes)
+        let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
+        Ok((
+            outcomes,
+            BatchedVerifyTiming {
+                rank0: timing0,
+                rank1: timing1,
+                peer_copy_seconds,
+                accept_seconds,
+                commit_rank0_seconds,
+                commit_rank1_seconds,
+            },
+        ))
     }
 
     fn decode_step_inner(

@@ -13,7 +13,8 @@ use serde_json::Value;
 use crate::cuda::Context;
 use crate::execution_package::ExecutionPackage;
 use crate::executor::generate::{
-    BatchedGenerator, BatchedRequest, PeerAccess, PpPayloadMode, PpPeerRequest, TwoRankGenerator,
+    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, PeerAccess, PpPayloadMode,
+    PpPeerRequest, TwoRankGenerator,
 };
 use crate::executor::mtp::{
     BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter,
@@ -1156,6 +1157,77 @@ impl MtpAcceptanceStats {
 /// exits by signal, so a shutdown-only log would never appear.
 const MTP_STATS_LOG_INTERVAL: u64 = 256;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct VerifyPhaseTiming {
+    rank0_stage_seconds: f64,
+    rank0_ple_gather_seconds: f64,
+    rank0_ple_dequant_seconds: f64,
+    rank0_ple_upload_seconds: f64,
+    rank0_enqueue_seconds: f64,
+    rank0_gpu_seconds: f64,
+    rank0_wait_seconds: f64,
+    rank0_payload_download_seconds: f64,
+    peer_copy_seconds: f64,
+    rank1_stage_seconds: f64,
+    rank1_enqueue_seconds: f64,
+    rank1_gpu_seconds: f64,
+    rank1_wait_seconds: f64,
+    argmax_download_seconds: f64,
+    multi_download_seconds: f64,
+    accept_seconds: f64,
+    commit_rank0_seconds: f64,
+    commit_rank1_seconds: f64,
+}
+
+impl VerifyPhaseTiming {
+    fn push(&mut self, step: &BatchedVerifyTiming) {
+        self.rank0_stage_seconds += step.rank0.stage_inputs_seconds;
+        self.rank0_ple_gather_seconds += step.rank0.ple.gather_seconds;
+        self.rank0_ple_dequant_seconds += step.rank0.ple.dequant_seconds;
+        self.rank0_ple_upload_seconds += step.rank0.ple.upload_seconds;
+        self.rank0_enqueue_seconds +=
+            step.rank0.host_enqueue_seconds - step.rank0.stage_inputs_seconds;
+        self.rank0_gpu_seconds += step.rank0.gpu_seconds;
+        self.rank0_wait_seconds += step.rank0.wait_seconds;
+        self.rank0_payload_download_seconds += step.rank0.payload_download_seconds;
+        self.peer_copy_seconds += step.peer_copy_seconds;
+        self.rank1_stage_seconds += step.rank1.stage_inputs_seconds;
+        self.rank1_enqueue_seconds +=
+            step.rank1.host_enqueue_seconds - step.rank1.stage_inputs_seconds;
+        self.rank1_gpu_seconds += step.rank1.gpu_seconds;
+        self.rank1_wait_seconds += step.rank1.wait_seconds;
+        self.argmax_download_seconds += step.rank1.argmax_download_seconds;
+        self.multi_download_seconds += step.rank1.multi_download_seconds;
+        self.accept_seconds += step.accept_seconds;
+        self.commit_rank0_seconds += step.commit_rank0_seconds;
+        self.commit_rank1_seconds += step.commit_rank1_seconds;
+    }
+
+    fn per_call_ms(self, calls: u64) -> Self {
+        let scale = 1000.0 / calls.max(1) as f64;
+        Self {
+            rank0_stage_seconds: self.rank0_stage_seconds * scale,
+            rank0_ple_gather_seconds: self.rank0_ple_gather_seconds * scale,
+            rank0_ple_dequant_seconds: self.rank0_ple_dequant_seconds * scale,
+            rank0_ple_upload_seconds: self.rank0_ple_upload_seconds * scale,
+            rank0_enqueue_seconds: self.rank0_enqueue_seconds * scale,
+            rank0_gpu_seconds: self.rank0_gpu_seconds * scale,
+            rank0_wait_seconds: self.rank0_wait_seconds * scale,
+            rank0_payload_download_seconds: self.rank0_payload_download_seconds * scale,
+            peer_copy_seconds: self.peer_copy_seconds * scale,
+            rank1_stage_seconds: self.rank1_stage_seconds * scale,
+            rank1_enqueue_seconds: self.rank1_enqueue_seconds * scale,
+            rank1_gpu_seconds: self.rank1_gpu_seconds * scale,
+            rank1_wait_seconds: self.rank1_wait_seconds * scale,
+            argmax_download_seconds: self.argmax_download_seconds * scale,
+            multi_download_seconds: self.multi_download_seconds * scale,
+            accept_seconds: self.accept_seconds * scale,
+            commit_rank0_seconds: self.commit_rank0_seconds * scale,
+            commit_rank1_seconds: self.commit_rank1_seconds * scale,
+        }
+    }
+}
+
 /// Wall-time accounting for batched MTP round calls. Counters reset at
 /// every acceptance log line (`take_interval`), so the logged
 /// verify/draft/gap means describe the interval since the previous
@@ -1175,6 +1247,7 @@ struct MtpRoundTiming {
     /// `gaps` such intervals in this log interval.
     gap_seconds: f64,
     gaps: u64,
+    verify_phases: VerifyPhaseTiming,
     last_round_end: Option<std::time::Instant>,
 }
 
@@ -1186,6 +1259,7 @@ struct MtpTimingInterval {
     draft_seconds: f64,
     gap_seconds: f64,
     gaps: u64,
+    verify_phases: VerifyPhaseTiming,
 }
 
 impl MtpTimingInterval {
@@ -1215,9 +1289,11 @@ impl MtpRoundTiming {
         verify_started: std::time::Instant,
         draft_started: std::time::Instant,
         round_end: std::time::Instant,
+        verify: &BatchedVerifyTiming,
     ) {
         self.verify_seconds += draft_started.duration_since(verify_started).as_secs_f64();
         self.draft_seconds += round_end.duration_since(draft_started).as_secs_f64();
+        self.verify_phases.push(verify);
         self.last_round_end = Some(round_end);
         self.calls += 1;
     }
@@ -1240,12 +1316,14 @@ impl MtpRoundTiming {
             draft_seconds: self.draft_seconds,
             gap_seconds: self.gap_seconds,
             gaps: self.gaps,
+            verify_phases: self.verify_phases,
         };
         self.calls = 0;
         self.verify_seconds = 0.0;
         self.draft_seconds = 0.0;
         self.gap_seconds = 0.0;
         self.gaps = 0;
+        self.verify_phases = VerifyPhaseTiming::default();
         interval
     }
 }
@@ -1467,9 +1545,9 @@ impl BatchBackend for BatchedMtpBackend {
             .collect();
         let verify_started = std::time::Instant::now();
         self.timing.round_started(verify_started);
-        let verified = self
+        let (verified, verify_timing) = self
             .generator
-            .verify_step(&verify_inputs)
+            .verify_step_timed(&verify_inputs)
             .map_err(internal)?;
         let draft_started = std::time::Instant::now();
         let next_inputs: Vec<DraftNextInput<'_>> = inputs
@@ -1482,13 +1560,36 @@ impl BatchBackend for BatchedMtpBackend {
                 verify_multi_bf16: &outcome.multi_bf16,
             })
             .collect();
+        for ((slot, _, _), outcome) in inputs.iter().zip(&verified) {
+            self.generator.prefetch_rank0_verify(
+                slot.target,
+                i64::from(outcome.accepted.bonus),
+                &[],
+            );
+        }
+        let generator = &self.generator;
         let next_drafts = self
             .drafter
-            .draft_next_round(&next_inputs, self.draft_count)
+            .draft_next_round_with_hook(
+                &next_inputs,
+                self.draft_count,
+                &mut |request, drafts_so_far| {
+                    let ((slot, _, _), outcome) = inputs
+                        .iter()
+                        .zip(&verified)
+                        .find(|((slot, _, _), _)| slot.drafter == request)
+                        .expect("draft hook returned an admitted request");
+                    generator.prefetch_rank0_verify(
+                        slot.target,
+                        i64::from(outcome.accepted.bonus),
+                        drafts_so_far,
+                    );
+                },
+            )
             .map_err(internal)?;
         let round_end = std::time::Instant::now();
         self.timing
-            .round_ended(verify_started, draft_started, round_end);
+            .round_ended(verify_started, draft_started, round_end, &verify_timing);
         let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
         let mut outcomes = Vec::with_capacity(inputs.len());
         for (outcome, drafts) in verified.into_iter().zip(next_drafts) {
@@ -1512,10 +1613,14 @@ impl BatchBackend for BatchedMtpBackend {
             let accepted = self.stats.accepted_drafts - self.logged_stats.accepted_drafts;
             let emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
             self.logged_stats = self.stats;
+            let phases = interval.verify_phases.per_call_ms(interval.calls);
             eprintln!(
                 "sm80-serve: batched MTP acceptance after {} request-rounds (last {}): \
                  mean accepted {:.3}/{}, mean emitted {:.3} tokens/round; \
-                 per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms",
+                 per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms; \
+                 verify phases ms: r0 stage {:.2}, ple gather {:.2}, dequant {:.2}, upload {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}, payload {:.2}; \
+                 peer {:.2}; r1 stage {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}; \
+                 argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}",
                 self.stats.rounds,
                 rounds,
                 accepted as f64 / rounds.max(1) as f64,
@@ -1526,6 +1631,24 @@ impl BatchBackend for BatchedMtpBackend {
                 interval.verify_ms_per_call(),
                 interval.draft_ms_per_call(),
                 interval.gap_ms_per_gap(),
+                phases.rank0_stage_seconds,
+                phases.rank0_ple_gather_seconds,
+                phases.rank0_ple_dequant_seconds,
+                phases.rank0_ple_upload_seconds,
+                phases.rank0_enqueue_seconds,
+                phases.rank0_gpu_seconds,
+                phases.rank0_wait_seconds,
+                phases.rank0_payload_download_seconds,
+                phases.peer_copy_seconds,
+                phases.rank1_stage_seconds,
+                phases.rank1_enqueue_seconds,
+                phases.rank1_gpu_seconds,
+                phases.rank1_wait_seconds,
+                phases.argmax_download_seconds,
+                phases.multi_download_seconds,
+                phases.accept_seconds,
+                phases.commit_rank0_seconds,
+                phases.commit_rank1_seconds,
             );
         }
         Ok(outcomes)
@@ -2344,18 +2467,19 @@ mod tests {
         let base = Instant::now();
         let at = |ms: u64| base + Duration::from_millis(ms);
         let mut timing = MtpRoundTiming::default();
+        let no_phases = BatchedVerifyTiming::default();
         // Round 1: 10 ms verify + 5 ms draft; no predecessor, no gap.
         timing.round_started(at(0));
-        timing.round_ended(at(0), at(10), at(15));
+        timing.round_ended(at(0), at(10), at(15), &no_phases);
         // Round 2: 5 ms after round 1 ended -> one 5 ms gap.
         timing.round_started(at(20));
-        timing.round_ended(at(20), at(30), at(35));
+        timing.round_ended(at(20), at(30), at(35), &no_phases);
         // Batch drains; the next batch arrives an hour later. That
         // idle hour must not become a gap.
         timing.batch_drained();
         let hour = 3_600_000;
         timing.round_started(at(hour));
-        timing.round_ended(at(hour), at(hour + 10), at(hour + 15));
+        timing.round_ended(at(hour), at(hour + 10), at(hour + 15), &no_phases);
 
         let interval = timing.take_interval();
         assert_eq!(interval.calls, 3);
@@ -2368,7 +2492,7 @@ mod tests {
         // and the gap from round 3's end (before the take) to round
         // 4's start is counted here, not lost.
         timing.round_started(at(hour + 22));
-        timing.round_ended(at(hour + 22), at(hour + 32), at(hour + 37));
+        timing.round_ended(at(hour + 22), at(hour + 32), at(hour + 37), &no_phases);
         let interval = timing.take_interval();
         assert_eq!(interval.calls, 1);
         assert_eq!(interval.gaps, 1);
@@ -2377,6 +2501,60 @@ mod tests {
         let interval = timing.take_interval();
         assert_eq!(interval, MtpTimingInterval::default());
         assert_eq!(interval.gap_ms_per_gap(), 0.0);
+    }
+
+    #[test]
+    fn mtp_verify_phase_timing_averages_per_call_and_resets() {
+        let instant = std::time::Instant::now();
+        let mut step = BatchedVerifyTiming::default();
+        step.rank0.stage_inputs_seconds = 0.010;
+        step.rank0.ple.gather_seconds = 0.002;
+        step.rank0.ple.dequant_seconds = 0.001;
+        step.rank0.ple.upload_seconds = 0.0005;
+        step.rank0.host_enqueue_seconds = 0.014;
+        step.rank0.gpu_seconds = 0.020;
+        step.rank0.wait_seconds = 0.021;
+        step.rank0.payload_download_seconds = 0.003;
+        step.peer_copy_seconds = 0.001;
+        step.rank1.stage_inputs_seconds = 0.004;
+        step.rank1.host_enqueue_seconds = 0.006;
+        step.rank1.gpu_seconds = 0.022;
+        step.rank1.wait_seconds = 0.023;
+        step.rank1.argmax_download_seconds = 0.0002;
+        step.rank1.multi_download_seconds = 0.0015;
+        step.accept_seconds = 0.0001;
+        step.commit_rank0_seconds = 0.003;
+        step.commit_rank1_seconds = 0.004;
+
+        let mut timing = MtpRoundTiming::default();
+        timing.round_ended(instant, instant, instant, &step);
+        timing.round_ended(instant, instant, instant, &step);
+        let interval = timing.take_interval();
+        assert_eq!(interval.calls, 2);
+        assert_eq!(
+            interval.verify_phases.per_call_ms(interval.calls),
+            VerifyPhaseTiming {
+                rank0_stage_seconds: 10.0,
+                rank0_ple_gather_seconds: 2.0,
+                rank0_ple_dequant_seconds: 1.0,
+                rank0_ple_upload_seconds: 0.5,
+                rank0_enqueue_seconds: 4.0,
+                rank0_gpu_seconds: 20.0,
+                rank0_wait_seconds: 21.0,
+                rank0_payload_download_seconds: 3.0,
+                peer_copy_seconds: 1.0,
+                rank1_stage_seconds: 4.0,
+                rank1_enqueue_seconds: 2.0,
+                rank1_gpu_seconds: 22.0,
+                rank1_wait_seconds: 23.0,
+                argmax_download_seconds: 0.2,
+                multi_download_seconds: 1.5,
+                accept_seconds: 0.1,
+                commit_rank0_seconds: 3.0,
+                commit_rank1_seconds: 4.0,
+            }
+        );
+        assert_eq!(timing.take_interval(), MtpTimingInterval::default());
     }
 
     #[test]

@@ -511,9 +511,9 @@ Limits: draft count is uniform across the batch (one K for every request);
 an uneven absorb step runs eager (uneven rows cannot capture); next-round
 drafts are computed for requests that finish in the same round (one wasted
 draft round per finished request, which is why validation reserves
-max(K, 2K - 2) positions); rank-0 host-row prefetch during drafting
-(Unit PP's hook) is not wired into the batched drafter yet; prefill still
-alternates serially with rounds as in stage 1.
+max(K, 2K - 2) positions); the two target ranks still run serially inside
+verify; prefill alternates with rounds as in stage 1. Stage 6 wires Unit
+PP's rank-0 host-row prefetch into drafting.
 
 ### CPU evidence
 
@@ -1044,3 +1044,123 @@ Gates:
 
 Do not merge on throughput alone: the gap term, exact-text, reset and
 control gates above are the contract.
+
+## Stage 6 (Unit NNN): batched verify host time
+
+CPU/mock complete; GPU pending Claude. Main `b602d9f` at `--max-batch 8
+--mtp 4 --batched-prefill`, best-known flags and about 7.9 requests per
+round, measured verify 48.5 ms, draft 7.8 ms and gap 2.0 ms. The eager
+`layer0-run --perf-step --perf-requests 8 --perf-tokens 5` comparison is
+17.2 ms on rank 0 and 18.3 ms on rank 1, so at least roughly 13 ms of
+verify is host work or serialization; graph replay may be cheaper. Matched
+`greedy-nothink`: native decode_c1 155.0 tok/s, decode_c8 385.2 aggregate
+with per-user decode median 65.7; vLLM 468.0 / 76.5.
+
+### Design and limits
+
+- `BatchedGenerator::verify_step_timed` returns the existing outcomes plus
+  `BatchedVerifyTiming`. The periodic acceptance line averages every field
+  per round call over the same interval as verify/draft/gap. Rank staging
+  reuses `StepTiming.stage_inputs_seconds` and the PLE gather/dequant/upload
+  fields; enqueue is `host_enqueue - stage`; GPU is the existing step event
+  pair; wait is the host `end.synchronize`; peer is host enqueue time for
+  the payload copies; payload is rank 0's host-mode download; argmax and
+  multi are rank 1's downloads; accept and both `commit_many` calls are
+  separate. These are component timings, not a sum of independent work:
+  wait includes the GPU completing, and PLE parts are inside rank-0 stage.
+- `BatchedMtpDrafter::draft_next_round_with_hook` reports each request's
+  own draft prefix after its absorb and every chained draft step. The
+  backend first hints `[bonus]`, then `[bonus, d1]`, `[bonus, d1, d2]`, …
+  against that request's rank-0 slot, exactly like the single-request Unit
+  PP path. It calls the existing state-free `prefetch_token_inputs`, which
+  hashes PLE n-gram rows against the slot's committed context and issues
+  best-effort `madvise(MADV_WILLNEED)` for PLE and embedding rows. Errors
+  remain dropped hints; drafts, target ids, acceptance and commits cannot
+  change.
+- Multi-request generation downloads each contiguous compact payload kind
+  once instead of synchronizing once per request. Rank 0's host-mode PP
+  payload and rank 1's multi rows each use one D2H copy and one event sync,
+  then split the pinned host slice per request. Argmax was already one
+  compact copy. A one-request step keeps its previous copy sequence, so
+  `--max-batch 1` and `sm80-generate` do not take the new path. Peer mode
+  still copies device-to-device per request and has no rank-0 payload D2H.
+
+The target ranks still run serially; rank-1 staging is not yet overlapped
+with rank-0 GPU work. Argmax and multi remain separate downloads, and
+prefetch is an OS page-in hint rather than a guaranteed cache. These are
+host scheduling/data-movement changes only, so GPU output ids must be
+bit-identical to main, without a near-tie allowance.
+
+### CPU evidence
+
+- `batched_mtp_backend_prefetches_each_requests_own_verify_rows` uses
+  distinct drafts and next drafts for two requests and asserts the complete
+  ordered `(rank-0 slot, token ids)` prefetch log: bonus first, then each
+  request's own growing prefix. It also asserts emitted ids, next drafts
+  and committed positions.
+- `batched_mtp_drafter_hook_matches_unhooked_and_routes_each_prefix` runs
+  the same drafter fixture with and without the hook and requires identical
+  drafts, base positions and committed positions; only the hooked run emits
+  the expected per-request prefixes.
+- `batched_mtp_verify_routes_each_requests_verify_rows` now also requires
+  one compact payload/multi download per rank plus one argmax download in
+  host and peer modes, while retaining per-request byte and commit checks.
+  Existing injected copy/download failure tests still release every target
+  and drafter slot with no pending step.
+- `mtp_verify_phase_timing_averages_per_call_and_resets` checks every phase
+  with synthetic values, including enqueue-minus-stage, per-call averaging
+  and reset. `two_rank_generation_orders_payload_copies_and_commits_every_chunk`
+  retains the single-request two-download sequence.
+- Mutation applied once and reverted: routing every draft-prefix prefetch
+  to request 0's target made
+  `batched_mtp_backend_prefetches_each_requests_own_verify_rows` fail with
+  request 1's prefixes recorded against request 0's slot.
+
+Full Rust/Python gate counts are recorded in STATUS.md. No GPU host was
+touched.
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window and the stage-1 `$ENGINE` plus stage-3 `$MTP`
+environment above. Compare against main `b602d9f` built with identical
+kernels and flags; do not change acceptance or sampling to make a timing
+look better.
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 8 --batched-prefill $MTP $ENGINE > "$GEN/nnn-serve.log" 2>&1 &
+server=$!
+curl -fsS http://127.0.0.1:18431/health || exit
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-nnn --cells decode_c1_256,decode_c8 \
+  --sampling greedy-nothink --output .local/generation/nnn-bench.json) || exit
+grep "batched MTP acceptance" "$GEN/nnn-serve.log" | tail -3
+kill -TERM "$server"; wait "$server" || true
+```
+
+Required gates:
+
+1. **Throughput and phases.** Report decode_c1_256 and decode_c8 aggregate
+   plus per-user decode median against main's 155.0 / 385.2 / 65.7 and
+   vLLM's matched 144.8 / 468.0 / 76.5. Require `errors=0`, health 200 and
+   finished request logs. Compare verify, draft and gap per round call and
+   every new phase against the same measurement on main. The mechanism gate
+   is materially lower rank-0 stage/PLE gather and rank-1 multi download or
+   wait time, with no shift into an unnamed host phase. GPU fields come
+   from step events; wait is host sync time, not extra GPU work.
+2. **Six prompts solo vs concurrent, compared with main.** Run the six
+   stage-3/4 prompts sequentially and six-wide concurrently with exactly
+   main's flags. Text and logged `generated_ids` must be bit-identical to
+   main in both modes. A near-tie is not an accepted explanation for this
+   host-only change. Repeat concurrent mode with `--pp-peer off` to cover
+   the folded host-payload download.
+3. **Reset check.** Run the stage-3 sequence: hash prompt, concurrent
+   2,629-token request, concurrent aborted stream, hash again, then eight
+   concurrent hashes. Replies and logged ids must be byte-identical,
+   `/health` stays 200, and all target/drafter slots remain reusable.
+4. **Unchanged-path controls.** `--max-batch 1` with full MTP flags
+   reproduces main's single-stream smoke, ids and copy behavior;
+   `sm80-generate` short/steam/long outputs and ids match main. Also serve
+   `--max-batch 8` without `--batched-prefill` to cover serial prefill with
+   the new round path.

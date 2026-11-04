@@ -754,8 +754,17 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     /// draft is each absorb's last argmax row; later positions step together.
     pub fn draft_chains_batched(
         &mut self,
+        absorbed: Vec<(Request, DraftStep)>,
+        draft_count: usize,
+    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        self.draft_chains_batched_with_hook(absorbed, draft_count, &mut |_, _| {})
+    }
+
+    fn draft_chains_batched_with_hook(
+        &mut self,
         mut absorbed: Vec<(Request, DraftStep)>,
         draft_count: usize,
+        on_draft: &mut dyn FnMut(Request, &[i32]),
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
         if absorbed.is_empty() || absorbed.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -771,6 +780,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|(_, step)| vec![*step.argmax.last().expect("checked rows")])
             .collect();
+        for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
+            on_draft(*request, tokens);
+        }
         for _ in 1..draft_count {
             let tokens: Vec<[i64; 1]> = drafts
                 .iter()
@@ -793,6 +805,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 tokens.push(step.argmax[0]);
                 *previous = step;
             }
+            for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
+                on_draft(*request, tokens);
+            }
         }
         Ok(drafts)
     }
@@ -806,6 +821,23 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         inputs: &[DraftNextInput<'_>],
         draft_count: usize,
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        self.draft_next_round_with_hook(inputs, draft_count, &mut |_, _| {})
+    }
+
+    /// [`Self::draft_next_round`], reporting each request's own growing
+    /// draft prefix after the absorb and every chained step. The hook is
+    /// observational and cannot change draft or commit semantics.
+    pub fn draft_next_round_with_hook(
+        &mut self,
+        inputs: &[DraftNextInput<'_>],
+        draft_count: usize,
+        on_draft: &mut dyn FnMut(Request, &[i32]),
+    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        if draft_count == 0 || draft_count > MAX_DRAFTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "draft count must be in 1..={MAX_DRAFTS}"
+            )));
+        }
         let mut next_ids: Vec<Vec<i64>> = Vec::with_capacity(inputs.len());
         for input in inputs {
             let rows = input.accepted.count + 1;
@@ -832,7 +864,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 target_multi: &input.verify_multi_bf16[..ids.len() * HC_WIDTH],
             })
             .collect();
-        self.draft_batched(&batch, draft_count)
+        let steps = self.absorb_batched(&batch)?;
+        let absorbed = inputs
+            .iter()
+            .map(|input| input.request)
+            .zip(steps)
+            .collect();
+        self.draft_chains_batched_with_hook(absorbed, draft_count, on_draft)
     }
 }
 

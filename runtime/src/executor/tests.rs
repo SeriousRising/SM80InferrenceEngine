@@ -7574,10 +7574,10 @@ fn batched_generator_concurrent_requests_match_solo_runs() {
                     assert_eq!(
                         mock::downloads()
                             .iter()
-                            .filter(|bytes| **bytes == HC_WIDTH * 2)
+                            .filter(|bytes| **bytes == 2 * HC_WIDTH * 2)
                             .count(),
-                        2,
-                        "one payload download per request"
+                        1,
+                        "one compact payload download for both requests"
                     );
                 }
             }
@@ -7846,12 +7846,17 @@ fn batched_generator_routes_each_requests_input_token_and_payload() {
             mock::enable_upload_contents();
             mock::clear_uploads();
             if !peer {
-                for (index, payload) in payload_rows.iter().enumerate() {
-                    let source_row = if pipeline { index % 2 } else { index };
+                if pipeline {
+                    for group in payload_rows.chunks(2) {
+                        mock::queue_download_contents(
+                            generator.rank0_executor().scratch.streams_a.address(),
+                            group.concat(),
+                        );
+                    }
+                } else {
                     mock::queue_download_contents(
-                        generator.rank0_executor().scratch.streams_a.address()
-                            + (source_row * HC_WIDTH * 2) as u64,
-                        payload.clone(),
+                        generator.rank0_executor().scratch.streams_a.address(),
+                        payload_rows.concat(),
                     );
                 }
             }
@@ -8208,13 +8213,10 @@ fn batched_mtp_verify_routes_each_requests_verify_rows() {
         mock::clear_uploads();
         mock::clear_peer_copies();
         if !peer {
-            for (index, payload) in payload_rows.iter().enumerate() {
-                mock::queue_download_contents(
-                    generator.rank0_executor().scratch.streams_a.address()
-                        + (index * 5 * HC_WIDTH * 2) as u64,
-                    payload.clone(),
-                );
-            }
+            mock::queue_download_contents(
+                generator.rank0_executor().scratch.streams_a.address(),
+                payload_rows.concat(),
+            );
         }
         // A accepts all 4 drafts, B accepts none.
         queue_verify_argmax(&generator, &[1, 2, 3, 4, 5, 0, 0, 0, 0, 0]);
@@ -8226,6 +8228,21 @@ fn batched_mtp_verify_routes_each_requests_verify_rows() {
             .unwrap();
         assert_eq!(outcomes[0].accepted.count, 4, "peer={peer}");
         assert_eq!(outcomes[1].accepted.count, 0, "peer={peer}");
+        let payload_bytes = 2 * 5 * HC_WIDTH * 2;
+        let expected_downloads = if peer {
+            vec![10 * std::mem::size_of::<i32>(), payload_bytes]
+        } else {
+            vec![
+                payload_bytes,
+                10 * std::mem::size_of::<i32>(),
+                payload_bytes,
+            ]
+        };
+        assert_eq!(
+            mock::downloads(),
+            expected_downloads,
+            "one compact payload download per rank plus one argmax: peer={peer}"
+        );
         // Each slot staged its own [current, drafts...] rows on both
         // ranks: a cross-request token/draft swap fails here.
         for (request, rows) in requests.iter().zip([&rows_a, &rows_b]) {
@@ -8704,14 +8721,174 @@ fn queue_drafter_outputs(staging: &DrafterStaging, argmax: &[i32], per_request_m
         staging.head_argmax,
         argmax.iter().flat_map(|id| id.to_le_bytes()).collect(),
     );
-    let mut compact = 0usize;
-    for multi in per_request_multi {
-        mock::queue_download_contents(
-            staging.streams_a + (compact * HC_WIDTH * 2) as u64,
-            bf16_bytes(multi),
+    let multi: Vec<u16> = per_request_multi.concat();
+    mock::queue_download_contents(staging.streams_a, bf16_bytes(&multi));
+}
+
+#[test]
+fn batched_mtp_drafter_hook_matches_unhooked_and_routes_each_prefix() {
+    use super::mtp::{Accepted, DraftNextInput};
+    let run = |hooked: bool| {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let (mut drafter, _, staging) = batched_distinct_drafter(&ctx);
+        let a = drafter.admit().unwrap();
+        let b = drafter.admit().unwrap();
+        let accepted_a = Accepted {
+            count: 0,
+            bonus: 3,
+            emitted: vec![3],
+        };
+        let accepted_b = Accepted {
+            count: 1,
+            bonus: 4,
+            emitted: vec![4, 4],
+        };
+        let verify_a = distinct_multi(60, 4);
+        let verify_b = distinct_multi(61, 4);
+        let inputs = [
+            DraftNextInput {
+                request: a,
+                accepted: &accepted_a,
+                drafts: &[1, 2, 3],
+                verify_multi_bf16: &verify_a,
+            },
+            DraftNextInput {
+                request: b,
+                accepted: &accepted_b,
+                drafts: &[4, 5, 6],
+                verify_multi_bf16: &verify_b,
+            },
+        ];
+        queue_drafter_outputs(
+            &staging,
+            &[1, 0, 4],
+            &[distinct_multi(62, 1), distinct_multi(63, 2)],
         );
-        compact += multi.len() / HC_WIDTH;
+        queue_drafter_outputs(
+            &staging,
+            &[2, 5],
+            &[distinct_multi(64, 1), distinct_multi(65, 1)],
+        );
+        queue_drafter_outputs(
+            &staging,
+            &[3, 6],
+            &[distinct_multi(66, 1), distinct_multi(67, 1)],
+        );
+        let mut calls = Vec::new();
+        let drafts = if hooked {
+            drafter
+                .draft_next_round_with_hook(&inputs, 3, &mut |request, drafts| {
+                    calls.push((request, drafts.to_vec()));
+                })
+                .unwrap()
+        } else {
+            drafter.draft_next_round(&inputs, 3).unwrap()
+        };
+        let positions = [
+            (
+                drafter.base_position(a),
+                drafter.committed_position(a).unwrap(),
+            ),
+            (
+                drafter.base_position(b),
+                drafter.committed_position(b).unwrap(),
+            ),
+        ];
+        drafter.release(a).unwrap();
+        drafter.release(b).unwrap();
+        (drafts, positions, calls)
+    };
+
+    let plain = run(false);
+    let hooked = run(true);
+    assert_eq!(hooked.0, plain.0);
+    assert_eq!(hooked.1, plain.1);
+    assert_eq!(hooked.0, [[1, 2, 3], [4, 5, 6]]);
+    assert!(plain.2.is_empty());
+    let requests: Vec<Request> = hooked.2.iter().map(|(request, _)| *request).collect();
+    let a = requests[0];
+    let b = requests[1];
+    assert_eq!(
+        hooked.2,
+        [
+            (a, vec![1]),
+            (b, vec![4]),
+            (a, vec![1, 2]),
+            (b, vec![4, 5]),
+            (a, vec![1, 2, 3]),
+            (b, vec![4, 5, 6]),
+        ]
+    );
+}
+
+#[test]
+fn batched_mtp_backend_prefetches_each_requests_own_verify_rows() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+    let (drafter, _, staging) = batched_distinct_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+    let a = backend.admit().unwrap();
+    let b = backend.admit().unwrap();
+    let drafts_a = [1, 2, 3, 4];
+    let drafts_b = [2, 3, 4, 5];
+    queue_verify_argmax(backend.generator(), &[1, 2, 7, 0, 0, 2, 3, 4, 5, 6]);
+    queue_drafter_outputs(
+        &staging,
+        &[0, 0, 1, 0, 0, 0, 0, 5],
+        &[distinct_multi(70, 3), distinct_multi(71, 5)],
+    );
+    for (argmax, tag) in [([2, 6], 72), ([3, 7], 74), ([4, 0], 76)] {
+        queue_drafter_outputs(
+            &staging,
+            &argmax,
+            &[distinct_multi(tag, 1), distinct_multi(tag + 1, 1)],
+        );
     }
+    let outcomes = backend
+        .mtp_round(&[(a, 1, drafts_a.to_vec()), (b, 2, drafts_b.to_vec())])
+        .unwrap();
+    assert_eq!(outcomes[0].emitted, [1, 2, 7]);
+    assert_eq!(outcomes[1].emitted, [2, 3, 4, 5, 6]);
+    assert_eq!(outcomes[0].next_drafts, [1, 2, 3, 4]);
+    assert_eq!(outcomes[1].next_drafts, [5, 6, 7, 0]);
+    assert_eq!(
+        backend.generator().committed_positions(a.target).unwrap(),
+        (2, 2)
+    );
+    assert_eq!(
+        backend.generator().committed_positions(b.target).unwrap(),
+        (4, 4)
+    );
+
+    let calls = backend
+        .generator()
+        .rank0_executor()
+        .prefetch_calls
+        .borrow()
+        .clone();
+    assert_eq!(
+        calls,
+        [
+            (a.target.rank0, vec![7]),
+            (b.target.rank0, vec![6]),
+            (a.target.rank0, vec![7, 1]),
+            (b.target.rank0, vec![6, 5]),
+            (a.target.rank0, vec![7, 1, 2]),
+            (b.target.rank0, vec![6, 5, 6]),
+            (a.target.rank0, vec![7, 1, 2, 3]),
+            (b.target.rank0, vec![6, 5, 6, 7]),
+            (a.target.rank0, vec![7, 1, 2, 3, 4]),
+            (b.target.rank0, vec![6, 5, 6, 7, 0]),
+        ]
+    );
+    backend.release(a).unwrap();
+    backend.release(b).unwrap();
 }
 
 /// The batched absorb after a verify (uneven accepts 0/2/4) and every
@@ -9059,15 +9236,10 @@ fn batched_generator_prefill_routes_rows_payload_and_next_tokens() {
         mock::clear_launches();
         mock::clear_peer_copies();
         if !peer {
-            let mut compact = 0usize;
-            for payload in &payloads {
-                mock::queue_download_contents(
-                    generator.rank0_executor().scratch.streams_a.address()
-                        + (compact * HC_WIDTH * 2) as u64,
-                    bf16_bytes(payload),
-                );
-                compact += payload.len() / HC_WIDTH;
-            }
+            mock::queue_download_contents(
+                generator.rank0_executor().scratch.streams_a.address(),
+                bf16_bytes(&payloads.concat()),
+            );
         }
         mock::queue_download_contents(
             generator.rank1_executor().scratch.head_argmax.address(),
@@ -9240,14 +9412,7 @@ fn batched_mtp_backend_prefill_chunks_route_absorb_and_drafts() {
             .flat_map(|id| id.to_le_bytes())
             .collect(),
     );
-    let mut compact = 0usize;
-    for multi in &target_multi {
-        mock::queue_download_contents(
-            rank1_streams + (compact * HC_WIDTH * 2) as u64,
-            bf16_bytes(multi),
-        );
-        compact += multi.len() / HC_WIDTH;
-    }
+    mock::queue_download_contents(rank1_streams, bf16_bytes(&target_multi.concat()));
     let absorbed_multi = [distinct_multi(52, 2), distinct_multi(53, 3)];
     queue_drafter_outputs(&staging, &[1, 2, 3, 4, 5], &absorbed_multi);
     let chained_multi = distinct_multi(54, 1);
