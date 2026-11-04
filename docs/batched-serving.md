@@ -280,3 +280,25 @@ each request zeroed state whatever its slot's previous occupant did.
   code changed (the only executor change is the new batch peer copy
   and the `device_inputs` batch validation, both exercised above in
   peer and host modes).
+
+## GPU results (VM131, 2026-11-04)
+
+`.local/run-ggg.sh` (d34d5b4 binary) and `.local/run-ggg-margins.sh`; best-known
+flags with `--max-batch 8` (MTP and prefill overlap dropped at startup).
+
+- Ids: six prompts run one at a time, then all six at once. Short, poem and TCP
+  are identical. Hash, steam and water diverge at token 43, 78 and 23. A solo
+  `sm80-generate --record-margins` run (no MTP, same flags; its ids equal the
+  solo serve ids) shows each divergence is the solo runner-up at a gap of 0, 1
+  and 1 BF16 steps (steam is the known 264/279 pair). Batched GEMM shapes
+  change rounding; no cross-request leak.
+- Reset check: the hash reply is identical before and after a 2,629-token
+  request (2.48 s; no prefill overlap in batch mode) and an aborted stream.
+- `bench_suite --sampling greedy-nothink`: decode_c1_256 68.7 tok/s (decode
+  median 69.9; prefill 388 prompt tok/s); decode_c8 240.5 tok/s aggregate
+  (per-user decode median 32.9; prefill 155 prompt tok/s). vLLM: ~150 and
+  ~445-460.
+
+Next (stage 2): pipeline micro-batches across the two ranks so neither GPU
+idles inside a decode step, one position upload/sync for all commits in a
+step, one argmax download per step, then batched MTP verify.
