@@ -7415,6 +7415,18 @@ fn batched_test_generator<'ctx>(
     peer: bool,
     cuda_graph: bool,
 ) -> generate::BatchedGenerator<'ctx, 'ctx> {
+    batched_test_generator_opts(ctx0, ctx1, peer, cuda_graph, false)
+}
+
+/// `head_multi`: rank 1 returns per-row argmax + multi rows, as the
+/// MTP verify path requires.
+fn batched_test_generator_opts<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+    cuda_graph: bool,
+    head_multi: bool,
+) -> generate::BatchedGenerator<'ctx, 'ctx> {
     let package0 = hybrid_package_through(23, true);
     let package1 = rank1_package();
     let directory = kernels();
@@ -7439,6 +7451,7 @@ fn batched_test_generator<'ctx>(
         &ExecutorOptions {
             qsa_kernels: Some(qsa.0.clone()),
             final_head: true,
+            head_multi,
             cuda_graph,
             ..ExecutorOptions::default()
         },
@@ -8078,6 +8091,516 @@ fn batched_generator_pipelined_peer_payload_reuse_waits_for_first_group_copy() {
     assert_eq!(generator.committed_positions(b).unwrap(), (3, 3));
     generator.release(a).unwrap();
     generator.release(b).unwrap();
+}
+
+fn queue_verify_argmax(generator: &generate::BatchedGenerator<'_, '_>, rows: &[i32]) {
+    let bytes: Vec<u8> = rows.iter().flat_map(|id| id.to_le_bytes()).collect();
+    mock::queue_download_contents(
+        generator.rank1_executor().scratch.head_argmax.address(),
+        bytes,
+    );
+}
+
+#[test]
+fn batched_mtp_verify_accepts_each_request_and_commits_its_count() {
+    for peer in [false, true] {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut generator = batched_test_generator_opts(&ctx0, &ctx1, peer, false, true);
+        let requests: Vec<_> = (0..3).map(|_| generator.admit().unwrap()).collect();
+        for &request in &requests {
+            let chunk = generator.prefill_chunk_mtp(request, &[1, 2, 3]).unwrap();
+            assert_eq!(chunk.multi_bf16.len(), 3 * HC_WIDTH, "peer={peer}");
+            assert_eq!(generator.committed_positions(request).unwrap(), (2, 2));
+        }
+        let drafts_a = [1, 2, 3, 4];
+        let drafts_b = [2, 3, 4, 5];
+        let drafts_c = [3, 4, 5, 6];
+        // Flattened rank-1 argmax rows in request order: A accepts 0,
+        // B accepts all 4, C accepts 2 — different counts in one step.
+        queue_verify_argmax(&generator, &[5, 0, 0, 0, 0, 2, 3, 4, 5, 6, 3, 4, 7, 0, 0]);
+        mock::clear_launches();
+        mock::clear_peer_copies();
+        let outcomes = generator
+            .verify_step(&[
+                (requests[0], 7, &drafts_a),
+                (requests[1], 6, &drafts_b),
+                (requests[2], 5, &drafts_c),
+            ])
+            .unwrap();
+        assert!(
+            mock::launches()
+                .iter()
+                .any(|launch| { launch.name == "lm_argmax_kernel" && launch.grid == [15, 1, 1] }),
+            "one flattened 15-row step: peer={peer}"
+        );
+        if peer {
+            let copies = mock::peer_copies();
+            assert_eq!(copies.len(), 3, "one peer copy per request");
+            assert!(copies.iter().all(|copy| copy.bytes == 5 * HC_WIDTH * 2));
+        }
+        let counts: Vec<usize> = outcomes.iter().map(|o| o.accepted.count).collect();
+        assert_eq!(counts, [0, 4, 2], "peer={peer}");
+        assert_eq!(outcomes[0].accepted.emitted, [5]);
+        assert_eq!(outcomes[1].accepted.emitted, [2, 3, 4, 5, 6]);
+        assert_eq!(outcomes[2].accepted.emitted, [3, 4, 7]);
+        assert!(outcomes.iter().all(|o| o.multi_bf16.len() == 5 * HC_WIDTH));
+        // Committed position = prefill position (2) + accepted + 1 per
+        // request: a count±1 commit mutation lands on the wrong slot
+        // position here.
+        assert_eq!(generator.committed_positions(requests[0]).unwrap(), (3, 3));
+        assert_eq!(generator.committed_positions(requests[1]).unwrap(), (7, 7));
+        assert_eq!(generator.committed_positions(requests[2]).unwrap(), (5, 5));
+        // A second round on the rolled-back state: all-zero target
+        // rows, so zero drafts all accept.
+        queue_verify_argmax(&generator, &[0; 15]);
+        let zeros = [0, 0, 0, 0];
+        let outcomes = generator
+            .verify_step(&[
+                (requests[0], 5, &zeros),
+                (requests[1], 6, &zeros),
+                (requests[2], 7, &zeros),
+            ])
+            .unwrap();
+        assert!(outcomes.iter().all(|o| o.accepted.count == 4));
+        assert_eq!(generator.committed_positions(requests[0]).unwrap(), (8, 8));
+        assert_eq!(
+            generator.committed_positions(requests[1]).unwrap(),
+            (12, 12)
+        );
+        assert_eq!(
+            generator.committed_positions(requests[2]).unwrap(),
+            (10, 10)
+        );
+        for request in requests {
+            generator.release(request).unwrap();
+        }
+    }
+}
+
+#[test]
+fn batched_mtp_verify_routes_each_requests_verify_rows() {
+    for peer in [false, true] {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut generator = batched_test_generator_opts(&ctx0, &ctx1, peer, false, true);
+        let requests: Vec<_> = (0..2).map(|_| generator.admit().unwrap()).collect();
+        for &request in &requests {
+            generator.prefill_chunk_mtp(request, &[1, 2, 3]).unwrap();
+        }
+        // Distinct verify rows per request: [current, drafts...].
+        let rows_a: Vec<i64> = vec![7, 1, 2, 3, 4];
+        let rows_b: Vec<i64> = vec![6, 5, 4, 3, 2];
+        let payload_rows: Vec<Vec<u8>> = (0..2)
+            .map(|request| {
+                (0..5 * HC_WIDTH)
+                    .flat_map(|column| {
+                        ((request + 1) as u16 * 1000 + (column % 997) as u16).to_le_bytes()
+                    })
+                    .collect()
+            })
+            .collect();
+        mock::enable_upload_contents();
+        mock::clear_uploads();
+        mock::clear_peer_copies();
+        if !peer {
+            for (index, payload) in payload_rows.iter().enumerate() {
+                mock::queue_download_contents(
+                    generator.rank0_executor().scratch.streams_a.address()
+                        + (index * 5 * HC_WIDTH * 2) as u64,
+                    payload.clone(),
+                );
+            }
+        }
+        // A accepts all 4 drafts, B accepts none.
+        queue_verify_argmax(&generator, &[1, 2, 3, 4, 5, 0, 0, 0, 0, 0]);
+        let outcomes = generator
+            .verify_step(&[
+                (requests[0], rows_a[0], &[1, 2, 3, 4]),
+                (requests[1], rows_b[0], &[5, 4, 3, 2]),
+            ])
+            .unwrap();
+        assert_eq!(outcomes[0].accepted.count, 4, "peer={peer}");
+        assert_eq!(outcomes[1].accepted.count, 0, "peer={peer}");
+        // Each slot staged its own [current, drafts...] rows on both
+        // ranks: a cross-request token/draft swap fails here.
+        for (request, rows) in requests.iter().zip([&rows_a, &rows_b]) {
+            assert_eq!(
+                &generator.rank0_executor().slots[request.rank0.slot_index()].step_tokens[..5],
+                rows.as_slice(),
+                "rank-0 staged rows: peer={peer}"
+            );
+            assert_eq!(
+                &generator.rank1_executor().slots[request.rank1.slot_index()].step_tokens[..5],
+                rows.as_slice(),
+                "rank-1 staged rows: peer={peer}"
+            );
+        }
+        let uploads = mock::uploads();
+        let contents = mock::upload_contents();
+        let token_rows = |executor: &Layer0Executor<'_>| {
+            let destination = executor.scratch.token_request.address();
+            uploads
+                .iter()
+                .zip(&contents)
+                .filter(|(upload, _)| upload.destination == destination)
+                .flat_map(|(_, bytes)| {
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| i32::from_le_bytes(*bytes))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for executor in [generator.rank0_executor(), generator.rank1_executor()] {
+            assert_eq!(
+                token_rows(executor),
+                [0, 0, 0, 0, 0, 1, 1, 1, 1, 1],
+                "row-to-request mapping: peer={peer}"
+            );
+        }
+        if peer {
+            let copies = mock::peer_copies();
+            assert_eq!(copies.len(), 2);
+            assert!(copies.iter().all(|copy| copy.bytes == 5 * HC_WIDTH * 2));
+            assert_eq!(
+                copies[1].destination - copies[0].destination,
+                (5 * HC_WIDTH * 2) as u64,
+                "second request lands at compact row 5"
+            );
+        } else {
+            let destination = generator.rank1_executor().scratch.inputs.address();
+            let mut rows = Vec::new();
+            for (upload, bytes) in uploads.iter().zip(&contents) {
+                if upload.destination == destination {
+                    rows.extend(bytes.chunks(HC_WIDTH * 2).map(<[u8]>::to_vec));
+                }
+            }
+            let expected: Vec<Vec<u8>> = payload_rows
+                .iter()
+                .flat_map(|payload| payload.chunks(HC_WIDTH * 2).map(<[u8]>::to_vec))
+                .collect();
+            assert_eq!(rows, expected, "rank-1 payload rows in request order");
+        }
+        for request in requests {
+            generator.release(request).unwrap();
+        }
+    }
+}
+
+#[test]
+fn batched_mtp_verify_error_resolves_pending_steps() {
+    for (peer, operation) in [
+        (false, Operation::CopyDeviceToHost),
+        (true, Operation::CopyPeer),
+    ] {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let mut generator = batched_test_generator_opts(&ctx0, &ctx1, peer, false, true);
+        let a = generator.admit().unwrap();
+        let b = generator.admit().unwrap();
+        for request in [a, b] {
+            generator.prefill_chunk_mtp(request, &[1, 2, 3]).unwrap();
+        }
+        mock::fail_once_with(operation, 700);
+        let drafts = [1, 2, 3, 4];
+        assert!(
+            generator
+                .verify_step(&[(a, 5, &drafts), (b, 6, &drafts)])
+                .is_err(),
+            "peer={peer}"
+        );
+        generator.release(a).unwrap();
+        generator.release(b).unwrap();
+        // The generator keeps working on fresh slots.
+        let c = generator.admit().unwrap();
+        generator.prefill_chunk_mtp(c, &[1, 2, 3]).unwrap();
+        let outcomes = generator.verify_step(&[(c, 5, &drafts)]).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        generator.release(c).unwrap();
+    }
+}
+
+#[test]
+fn batched_mtp_verify_graph_buckets_split_by_shape() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator_opts(&ctx0, &ctx1, false, true, true);
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator.prefill_chunk_mtp(request, &[1, 2, 3]).unwrap();
+    }
+    for _ in 0..2 {
+        generator.decode_step(&[(a, 0), (b, 0)]).unwrap();
+    }
+    let buckets_decode = (
+        generator.rank0_executor().graph_bucket_count(),
+        generator.rank1_executor().graph_bucket_count(),
+    );
+    let zeros = [0, 0, 0, 0];
+    for _ in 0..2 {
+        generator
+            .verify_step(&[(a, 0, &zeros), (b, 0, &zeros)])
+            .unwrap();
+    }
+    // The uniform (batch 2, 5 rows) verify shape captures its own
+    // buckets on both ranks instead of replaying the decode graph.
+    assert!(generator.rank0_executor().graph_bucket_count() > buckets_decode.0);
+    assert!(generator.rank1_executor().graph_bucket_count() > buckets_decode.1);
+    generator.release(a).unwrap();
+    generator.release(b).unwrap();
+}
+
+fn batched_test_drafter(ctx: &Context) -> super::mtp::BatchedMtpDrafter<'_> {
+    use super::mtp::MtpDrafter;
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(ctx, &directory);
+    let mut executor = load_range(ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    // Through the single-request drafter, exercising the conversion
+    // `load_engine`-built engines take.
+    MtpDrafter::new(executor, host)
+        .unwrap()
+        .into_batched()
+        .unwrap()
+}
+
+#[test]
+fn batched_mtp_drafter_slots_absorb_draft_and_rewind_independently() {
+    use super::mtp::{Accepted, DraftBatchInput, DraftNextInput};
+    let ctx = context();
+    let mut drafter = batched_test_drafter(&ctx);
+    let a = drafter.admit().unwrap();
+    let b = drafter.admit().unwrap();
+    assert_ne!(a.slot_index(), b.slot_index());
+    assert_eq!(drafter.base_position(a), -1);
+    assert_eq!(drafter.committed_position(b).unwrap(), -1);
+    let multi = |rows: usize| vec![0u16; rows * HC_WIDTH];
+
+    // One flattened absorb with different row counts per slot.
+    mock::clear_launches();
+    let steps = drafter
+        .absorb_batched(&[
+            DraftBatchInput {
+                request: a,
+                next_token_ids: &[1, 2, 3],
+                target_multi: &multi(3),
+            },
+            DraftBatchInput {
+                request: b,
+                next_token_ids: &[4, 5],
+                target_multi: &multi(2),
+            },
+        ])
+        .unwrap();
+    assert_eq!(steps[0].argmax.len(), 3);
+    assert_eq!(steps[1].argmax.len(), 2);
+    assert!(
+        mock::launches()
+            .iter()
+            .any(|launch| launch.name == "lm_argmax_kernel" && launch.grid == [5, 1, 1]),
+        "absorb is one flattened 5-row step"
+    );
+    assert_eq!((drafter.base_position(a), drafter.base_position(b)), (2, 1));
+    assert_eq!(drafter.committed_position(a).unwrap(), 2);
+    assert_eq!(drafter.committed_position(b).unwrap(), 1);
+
+    // Next round: A absorbed 1 new row, B absorbed 3; both chain to 4
+    // drafts in flattened 1-row steps.
+    let accepted_a = Accepted {
+        count: 0,
+        bonus: 6,
+        emitted: vec![6],
+    };
+    let accepted_b = Accepted {
+        count: 2,
+        bonus: 7,
+        emitted: vec![2, 3, 7],
+    };
+    let drafts = drafter
+        .draft_next_round(
+            &[
+                DraftNextInput {
+                    request: a,
+                    accepted: &accepted_a,
+                    drafts: &[1, 2, 3, 4],
+                    verify_multi_bf16: &multi(5),
+                },
+                DraftNextInput {
+                    request: b,
+                    accepted: &accepted_b,
+                    drafts: &[2, 3, 4, 5],
+                    verify_multi_bf16: &multi(5),
+                },
+            ],
+            4,
+        )
+        .unwrap();
+    assert_eq!(drafts.len(), 2);
+    assert!(drafts.iter().all(|drafts| drafts.len() == 4));
+    assert_eq!((drafter.base_position(a), drafter.base_position(b)), (3, 4));
+    assert_eq!(drafter.committed_position(a).unwrap(), 6);
+    assert_eq!(drafter.committed_position(b).unwrap(), 7);
+
+    // Rewinding A alone leaves B's speculative rows untouched.
+    drafter.absorb(a, &[6], &multi(1)).unwrap();
+    assert_eq!(drafter.base_position(a), 4);
+    assert_eq!(drafter.committed_position(a).unwrap(), 4);
+    assert_eq!(drafter.base_position(b), 4);
+    assert_eq!(drafter.committed_position(b).unwrap(), 7);
+
+    // A released slot comes back fresh; single-slot drafting (the
+    // prefill path) works on it without touching B.
+    drafter.release(a).unwrap();
+    let c = drafter.admit().unwrap();
+    assert_eq!(drafter.base_position(c), -1);
+    assert_eq!(drafter.committed_position(c).unwrap(), -1);
+    let drafted = drafter
+        .draft_after_target(c, &[1, 2], &multi(2), 2)
+        .unwrap();
+    assert_eq!(drafted.len(), 2);
+    assert_eq!(drafter.base_position(c), 1);
+    assert_eq!(drafter.committed_position(b).unwrap(), 7);
+    drafter.release(b).unwrap();
+    drafter.release(c).unwrap();
+}
+
+#[test]
+fn batched_mtp_drafter_error_resolves_pending_steps() {
+    use super::mtp::DraftBatchInput;
+    let ctx = context();
+    let mut drafter = batched_test_drafter(&ctx);
+    let a = drafter.admit().unwrap();
+    let b = drafter.admit().unwrap();
+    let multi = |rows: usize| vec![0u16; rows * HC_WIDTH];
+    drafter.absorb(a, &[1], &multi(1)).unwrap();
+    drafter.absorb(b, &[2], &multi(1)).unwrap();
+    mock::fail_once_with(Operation::CopyDeviceToHost, 700);
+    assert!(
+        drafter
+            .draft_batched(
+                &[
+                    DraftBatchInput {
+                        request: a,
+                        next_token_ids: &[3],
+                        target_multi: &multi(1),
+                    },
+                    DraftBatchInput {
+                        request: b,
+                        next_token_ids: &[4],
+                        target_multi: &multi(1),
+                    },
+                ],
+                2,
+            )
+            .is_err()
+    );
+    // No pending step survives: both slots release, and the drafter
+    // keeps working on a fresh slot.
+    drafter.release(a).unwrap();
+    drafter.release(b).unwrap();
+    let c = drafter.admit().unwrap();
+    drafter.absorb(c, &[1, 2], &multi(2)).unwrap();
+    assert_eq!(drafter.base_position(c), 1);
+    drafter.release(c).unwrap();
+}
+
+/// The whole Unit III stack on the mock: `BatchedMtpBackend` over the
+/// real batched generator + batched drafter — chunked prefill absorb,
+/// one flattened verify round with per-request accepts, acceptance
+/// stats, and an injected failure leaving all three executors'
+/// slots releasable.
+#[test]
+fn batched_mtp_backend_runs_prefill_verify_and_draft_across_slots() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+    let drafter = batched_test_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+    let a = backend.admit().unwrap();
+    let b = backend.admit().unwrap();
+    let mut currents = Vec::new();
+    let mut all_drafts = Vec::new();
+    for slot in [a, b] {
+        backend
+            .prefill_chunk_mtp(slot, &[1, 2], Some(3), false)
+            .unwrap();
+        let (next, drafts) = backend.prefill_chunk_mtp(slot, &[3], None, true).unwrap();
+        assert_eq!(drafts.len(), 4, "last prefill chunk drafts the first round");
+        currents.push(i64::from(next));
+        all_drafts.push(drafts);
+        assert_eq!(backend.drafter().base_position(slot.drafter), 2);
+        assert_eq!(
+            backend
+                .generator()
+                .committed_positions(slot.target)
+                .unwrap(),
+            (2, 2)
+        );
+    }
+    // A accepts all 4 (mock drafts are 0), B accepts 2 then bonus 5.
+    queue_verify_argmax(backend.generator(), &[0, 0, 0, 0, 0, 0, 0, 5, 0, 0]);
+    let outcomes = backend
+        .mtp_round(&[
+            (a, currents[0], all_drafts[0].clone()),
+            (b, currents[1], all_drafts[1].clone()),
+        ])
+        .unwrap();
+    assert_eq!(outcomes[0].accepted, 4);
+    assert_eq!(outcomes[0].emitted, [0, 0, 0, 0, 0]);
+    assert_eq!(outcomes[1].accepted, 2);
+    assert_eq!(outcomes[1].emitted, [0, 0, 5]);
+    assert!(outcomes.iter().all(|o| o.next_drafts.len() == 4));
+    assert_eq!(
+        backend.generator().committed_positions(a.target).unwrap(),
+        (7, 7)
+    );
+    assert_eq!(
+        backend.generator().committed_positions(b.target).unwrap(),
+        (5, 5)
+    );
+    // Drafter bases advanced by each slot's own accepted + 1 rows.
+    assert_eq!(backend.drafter().base_position(a.drafter), 7);
+    assert_eq!(backend.drafter().base_position(b.drafter), 5);
+    let stats = backend.stats();
+    assert_eq!(stats.rounds, 2);
+    assert_eq!(stats.accepted_drafts, 6);
+    assert_eq!(stats.emitted_tokens, 8);
+    assert_eq!(stats.mean_emitted_per_round(), 4.0);
+
+    // An injected failure in the next round leaves no pending step on
+    // rank 0, rank 1, or the drafter: both slots release.
+    mock::fail_once_with(Operation::CopyDeviceToHost, 700);
+    assert!(
+        backend
+            .mtp_round(&[
+                (a, 0, outcomes[0].next_drafts.clone()),
+                (b, 5, outcomes[1].next_drafts.clone()),
+            ])
+            .is_err()
+    );
+    backend.release(a).unwrap();
+    backend.release(b).unwrap();
 }
 
 #[test]

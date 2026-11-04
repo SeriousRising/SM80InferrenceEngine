@@ -10,8 +10,9 @@ use crate::host_tensors::HostTensors;
 
 use super::e1::{bf16_to_f32, f32_to_bf16};
 use super::{
-    DecodeRequest, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE, Layer0Executor,
-    MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER, MtpGlueInput, RMS_EPS, Request, StepTiming,
+    DecodeRequest, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE, Layer0Executor, MAX_FLAT_ROWS,
+    MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER, MtpGlueInput, RMS_EPS, Request,
+    StepTiming,
 };
 
 /// Draft tokens per round at most: a verify step holds `MAX_TOKENS` rows.
@@ -464,6 +465,323 @@ impl<'ctx> MtpDrafter<'ctx> {
         self.executor.initialize_fresh(self.request)?;
         self.base_position = -1;
         Ok(())
+    }
+
+    /// Converts into the batched drafter (Unit III): releases the single
+    /// draft request and hands the executor and glue over unchanged, so
+    /// `load_engine` stays the single construction path (mirrors
+    /// `TwoRankGenerator::into_batched`).
+    pub fn into_batched(mut self) -> Result<BatchedMtpDrafter<'ctx>, ExecutorError> {
+        self.executor.release(self.request)?;
+        Ok(BatchedMtpDrafter {
+            executor: self.executor,
+            glue: self.glue,
+            base_positions: [-1; MAX_REQUESTS],
+        })
+    }
+}
+
+/// One request's inputs to a batched target-hidden (absorb) step: the same
+/// `(next_token_ids, target_multi)` pair [`MtpDrafter::absorb`] takes, for
+/// one drafter slot.
+pub struct DraftBatchInput<'a> {
+    pub request: Request,
+    pub next_token_ids: &'a [i64],
+    pub target_multi: &'a [u16],
+}
+
+/// One request's inputs to [`BatchedMtpDrafter::draft_next_round`]: its
+/// verify outcome, the drafts that were verified, and its verify multi
+/// rows (the batched form of [`draft_next_round`]'s arguments).
+pub struct DraftNextInput<'a> {
+    pub request: Request,
+    pub accepted: &'a Accepted,
+    pub drafts: &'a [i32],
+    pub verify_multi_bf16: &'a [u16],
+}
+
+/// Multi-request counterpart of [`MtpDrafter`] for batched MTP serving
+/// (Unit III, docs/batched-serving.md). The drafter executor's 16 slots
+/// are admitted per served request; each slot carries its own
+/// `base_position` with exactly [`MtpDrafter`]'s rewind semantics.
+///
+/// Drafting flattens across requests: the absorb step is one generation
+/// step whose rows are every request's newly committed positions (row
+/// counts differ per request, so that step stays eager — CUDA graphs
+/// need uniform rows), and each chained draft position is one flattened
+/// 1-row-per-request step (uniform, so it keys into its own graph
+/// bucket). Prefill absorb stays single-request, so an 80-row prompt
+/// chunk keeps the executor's single-request prefill allowance.
+///
+/// Error contract: a failed step resolves every involved pending step
+/// before the error returns (as [`MtpDrafter::step_rows`] does for one
+/// slot), so every involved slot stays releasable.
+pub struct BatchedMtpDrafter<'ctx> {
+    executor: Layer0Executor<'ctx>,
+    glue: MtpGlue,
+    /// Per-slot `base_position`, indexed by `Request::slot_index`;
+    /// `admit` resets the slot it hands out.
+    base_positions: [i64; MAX_REQUESTS],
+}
+
+impl<'ctx> BatchedMtpDrafter<'ctx> {
+    pub fn new(
+        executor: Layer0Executor<'ctx>,
+        host: Arc<HostTensors>,
+    ) -> Result<Self, ExecutorError> {
+        if executor.layers() != [MTP_LAYER] || !executor.has_mtp_head() {
+            return Err(ExecutorError::InvalidPackage(
+                "the MTP drafter needs the layer-48 package with mtp_head".to_owned(),
+            ));
+        }
+        Ok(Self {
+            executor,
+            glue: MtpGlue::from_host(host)?,
+            base_positions: [-1; MAX_REQUESTS],
+        })
+    }
+
+    /// Acquires and zeroes one drafter slot. On failure nothing leaks.
+    pub fn admit(&mut self) -> Result<Request, ExecutorError> {
+        let request = self.executor.acquire()?;
+        if let Err(error) = self.executor.initialize_fresh(request) {
+            let _ = self.executor.release(request);
+            return Err(error);
+        }
+        self.base_positions[request.slot_index()] = -1;
+        Ok(request)
+    }
+
+    pub fn release(&mut self, request: Request) -> Result<(), ExecutorError> {
+        self.executor.release(request)
+    }
+
+    pub fn base_position(&self, request: Request) -> i64 {
+        self.base_positions[request.slot_index()]
+    }
+
+    pub fn committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
+        self.executor.committed_position(request)
+    }
+
+    /// One committed flattened drafter step: every `(request, token_ids,
+    /// multi)` entry contributes its rows to a single generation step,
+    /// then every request commits all of its rows via `commit_many`.
+    /// The caller owns rewind/base accounting. Per-request `DraftStep`s
+    /// share the step's timing (only argmax/multi are consumed batched).
+    fn step_rows_batched(
+        &mut self,
+        rows: &[(Request, &[i64], &[u16])],
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        if rows.is_empty() || rows.len() > MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched draft step needs 1..={MAX_REQUESTS} requests"
+            )));
+        }
+        let total: usize = rows.iter().map(|(_, ids, _)| ids.len()).sum();
+        if total > MAX_FLAT_ROWS
+            || rows
+                .iter()
+                .any(|(_, ids, _)| ids.is_empty() || ids.len() > MAX_STEP_TOKENS)
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched draft step needs 1..={MAX_STEP_TOKENS} rows per request \
+                 and at most {MAX_FLAT_ROWS} flattened rows, got {total}"
+            )));
+        }
+        let started = Instant::now();
+        let glue_started = Instant::now();
+        let mut batch = Vec::with_capacity(rows.len());
+        for &(request, token_ids, multi_bf16) in rows {
+            batch.push(DecodeRequest {
+                request,
+                tokens_bf16: Vec::new(),
+                token_ids: Vec::new(),
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: Some(self.glue.prepare(token_ids, multi_bf16)?),
+                device_inputs: false,
+            });
+        }
+        let glue_seconds = glue_started.elapsed().as_secs_f64();
+        let (output, timing) = match self.executor.step_generation_timed(&batch) {
+            Ok(stepped) => stepped,
+            Err(error) => {
+                for &(request, _, _) in rows {
+                    let _ = self.executor.resolve_failed_generation_step(request);
+                }
+                return Err(error);
+            }
+        };
+        let commits: Vec<(Request, usize)> = rows
+            .iter()
+            .map(|&(request, ids, _)| (request, ids.len() - 1))
+            .collect();
+        for (result, (_, token_ids, _)) in output.requests.iter().zip(rows) {
+            if result.argmax.len() != token_ids.len()
+                || result.multi_bf16.len() != token_ids.len() * HC_WIDTH
+            {
+                self.executor.commit_many(&commits)?;
+                return Err(ExecutorError::InvalidBatch(
+                    "the drafter step returned no per-token argmax/multi rows".to_owned(),
+                ));
+            }
+        }
+        let commit_started = Instant::now();
+        self.executor.commit_many(&commits)?;
+        let commit_seconds = commit_started.elapsed().as_secs_f64();
+        let wall_seconds = started.elapsed().as_secs_f64();
+        Ok(output
+            .requests
+            .iter()
+            .map(|result| DraftStep {
+                argmax: result.argmax.clone(),
+                multi_bf16: result.multi_bf16.clone(),
+                timing: timing.clone(),
+                glue_seconds,
+                commit_seconds,
+                wall_seconds,
+            })
+            .collect())
+    }
+
+    /// [`MtpDrafter::absorb`] for one slot (batched-serving prefill,
+    /// which is serial per request and may carry up to
+    /// `MAX_STEP_TOKENS` rows).
+    pub fn absorb(
+        &mut self,
+        request: Request,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+    ) -> Result<DraftStep, ExecutorError> {
+        let mut steps = self.absorb_batched(&[DraftBatchInput {
+            request,
+            next_token_ids,
+            target_multi,
+        }])?;
+        Ok(steps.pop().expect("one absorb input"))
+    }
+
+    /// The target-hidden step for every listed slot at once: rewinds
+    /// each slot past its speculative rows, steps every request's new
+    /// rows flattened, and advances each slot's `base_position`.
+    pub fn absorb_batched(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        for input in inputs {
+            let base = self.base_positions[input.request.slot_index()];
+            self.executor.rewind(input.request, base)?;
+        }
+        let rows: Vec<(Request, &[i64], &[u16])> = inputs
+            .iter()
+            .map(|input| (input.request, input.next_token_ids, input.target_multi))
+            .collect();
+        let steps = self.step_rows_batched(&rows)?;
+        for input in inputs {
+            self.base_positions[input.request.slot_index()] =
+                self.executor.committed_position(input.request)?;
+        }
+        Ok(steps)
+    }
+
+    /// [`MtpDrafter::draft_after_target`] for one slot; returns only the
+    /// drafts (batched serving keeps no per-step draft timings).
+    pub fn draft_after_target(
+        &mut self,
+        request: Request,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        drafts: usize,
+    ) -> Result<Vec<i32>, ExecutorError> {
+        let mut all = self.draft_batched(
+            &[DraftBatchInput {
+                request,
+                next_token_ids,
+                target_multi,
+            }],
+            drafts,
+        )?;
+        Ok(all.pop().expect("one draft input"))
+    }
+
+    /// Absorbs every listed slot's target rows in one flattened step,
+    /// then chains each further draft position as one flattened
+    /// 1-row-per-request step. Drafts come back in input order.
+    pub fn draft_batched(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        draft_count: usize,
+    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        if draft_count == 0 || draft_count > MAX_DRAFTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "draft count must be in 1..={MAX_DRAFTS}"
+            )));
+        }
+        let mut steps = self.absorb_batched(inputs)?;
+        let mut drafts: Vec<Vec<i32>> = steps
+            .iter()
+            .map(|step| vec![*step.argmax.last().expect("checked rows")])
+            .collect();
+        for _ in 1..draft_count {
+            let tokens: Vec<[i64; 1]> = drafts
+                .iter()
+                .map(|tokens| [i64::from(*tokens.last().expect("drafts"))])
+                .collect();
+            let last_rows: Vec<Vec<u16>> = steps
+                .iter()
+                .map(|step| step.multi_bf16[step.multi_bf16.len() - HC_WIDTH..].to_vec())
+                .collect();
+            let rows: Vec<(Request, &[i64], &[u16])> = inputs
+                .iter()
+                .zip(&tokens)
+                .zip(&last_rows)
+                .map(|((input, token), row)| (input.request, token.as_slice(), row.as_slice()))
+                .collect();
+            steps = self.step_rows_batched(&rows)?;
+            for (tokens, step) in drafts.iter_mut().zip(&steps) {
+                tokens.push(step.argmax[0]);
+            }
+        }
+        Ok(drafts)
+    }
+
+    /// Batched [`draft_next_round`]: every listed slot absorbs its
+    /// `accepted.count + 1` newly committed positions (drafts accepted,
+    /// then the bonus; the verify step's first `count + 1` multi rows),
+    /// then all slots chain to `draft_count` drafts together.
+    pub fn draft_next_round(
+        &mut self,
+        inputs: &[DraftNextInput<'_>],
+        draft_count: usize,
+    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        let mut next_ids: Vec<Vec<i64>> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let rows = input.accepted.count + 1;
+            if input.drafts.len() < input.accepted.count
+                || input.verify_multi_bf16.len() < rows * HC_WIDTH
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "verify step returned too few multi rows to draft from".to_owned(),
+                ));
+            }
+            let mut ids: Vec<i64> = input.drafts[..input.accepted.count]
+                .iter()
+                .map(|id| i64::from(*id))
+                .collect();
+            ids.push(i64::from(input.accepted.bonus));
+            next_ids.push(ids);
+        }
+        let batch: Vec<DraftBatchInput<'_>> = inputs
+            .iter()
+            .zip(&next_ids)
+            .map(|(input, ids)| DraftBatchInput {
+                request: input.request,
+                next_token_ids: ids,
+                target_multi: &input.verify_multi_bf16[..ids.len() * HC_WIDTH],
+            })
+            .collect();
+        self.draft_batched(&batch, draft_count)
     }
 }
 
