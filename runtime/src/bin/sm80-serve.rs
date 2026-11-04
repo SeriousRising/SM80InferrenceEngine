@@ -212,6 +212,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         }) as Box<dyn sm80_runtime::serve::Engine>,
                         Box::new(MockTokenizer::default())
                             as Box<dyn sm80_runtime::serve::Tokenizer>,
+                        Box::new(MockTokenizer::default())
+                            as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                     ))
                 })
                 .map_err(Box::<dyn Error>::from)?,
@@ -282,14 +284,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let config = arguments.engine.clone();
         (
             spawn_worker(eos, move || {
-                // The tokenizer spawns before the (slow) engine load so a
-                // bad --tokenizer-command fails in seconds, not after it.
+                // Two helper processes (Unit QQQ, as in batched mode
+                // since Unit MMM): admission encoding keeps one on the
+                // engine thread; detokenization owns the other on its
+                // own thread. Both spawn before the (slow) engine load
+                // so a bad --tokenizer-command fails in seconds, not
+                // after it.
                 let tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
+                let detok_tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
                 Ok((
                     Box::new(NativeEngine::new(loaded, &config))
                         as Box<dyn sm80_runtime::serve::Engine>,
                     Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
+                    Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                 ))
             })
             .map_err(Box::<dyn Error>::from)?,

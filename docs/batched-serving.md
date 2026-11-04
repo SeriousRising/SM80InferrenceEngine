@@ -860,7 +860,8 @@ Semantics are deliberately unchanged:
   server dead (`/health` 503); only the delivery now goes through the
   detok queue so already-queued deltas precede the failure.
 - Admission (queue + 429), reset, `--max-batch 1` (serial worker,
-  untouched) and `sm80-generate` are unchanged.
+  untouched by this unit; Unit QQQ stage 8 later gives it the same
+  detok thread) and `sm80-generate` are unchanged.
 
 Shutdown: the worker drops the `DetokMsg` sender after the engine loop
 ends (clean channel close, fatal error, or panic), the detok thread drains
@@ -1038,8 +1039,10 @@ Gates:
    text exactly (native-serve.md §0 pattern, capture before starting the
    server).
 5. **Controls.** `--max-batch 1` with the full MTP flags reproduces the
-   single-stream smoke and ids (serial worker untouched, one tokenizer
-   helper); `sm80-generate` short/steam/long ids unchanged from main;
+   single-stream smoke and ids (serial worker untouched by this unit,
+   one tokenizer helper — superseded by Unit QQQ stage 8, which gives
+   the serial worker the same two-helper detok thread);
+   `sm80-generate` short/steam/long ids unchanged from main;
    `--max-batch 8` without `--batched-prefill` still serves (stage-3
    shape, async detok applies to every batched mode).
 
@@ -1422,3 +1425,200 @@ Do not make `--pp-pipeline-mtp` the default on the bench alone: the
 overlap segment in the log, the ids gate and the reset gate are the
 contract, and a c8 regression (the stage-2 lesson: splitting can lose
 when step time does not grow with rows) keeps it opt-in.
+
+## Stage 8 (Unit QQQ): async detokenization for the serial worker
+
+CPU/mock complete; GPU pending Claude. Stage 5 (Unit MMM) moved
+detokenization off the batched engine thread and lifted single-user
+throughput at `--max-batch 8` on `decode_c1_256` from 142.4 to 155.0
+tok/s (vLLM matched greedy-nothink 144.8). The serial `--max-batch 1`
+worker still called the tokenizer helper synchronously for each
+step's tokens on the engine thread; it was last measured at 147.5
+tok/s end to end (2026-11-03, before MMM), and it owns features the
+batched path lacks, notably `--pp-overlap-prefill` (Unit FFF: a
+2,629-token request in ~1.75 s end to end served).
+
+### Design and limits
+
+`spawn_worker` now takes the same factory shape as
+`spawn_worker_batched`: the engine, an admission tokenizer that stays
+on the engine thread (one `encode_chat` per request, before
+`Started`, unchanged error contract), and a second tokenizer moved
+to the **same** detokenization thread machinery as stage 5
+(`spawn_detok_thread` / `run_detok_loop` / `DetokMsg` / `DetokNotice`
+— shared, not copied). The second helper's lifecycle and container
+naming are exactly stage 5's: `PersistentTokenizer::new` per helper,
+`sm80-tok-<pid>-<seq>` containers, both spawned before engine load,
+detok thread drained and joined when the worker exits (clean
+shutdown, fatal error, or panic), with the stage-5 drain bound
+(queued decodes × the helper read timeout in the wedging worst
+case).
+
+`run_job` keeps admission (encode, validate, `Started`) inline, then
+sends `Register` and generates. The emit callback no longer
+detokenizes: it drains detok notices (a notice for the current id
+aborts; stale ids are ignored), checks the disconnect flag, and
+forwards the committed batch as one `Tokens` message — the exact
+batching the old inline `WindowDetokenizer::push_batch` calls used
+per engine batch, so SSE deltas are not even coarser here; they are
+the same deltas, produced on another thread. `Finished` sends
+`Finish` after the last `Tokens` (FIFO order preserved, tail `Delta`
+before `Finished`, same U+FFFD hold-back, usage and stop/length from
+the same ids); a disconnect abort sends `Abort`; an engine error
+sends `FailAll` with the one active id so queued deltas precede the
+`Failed` event and the worker still marks the engine dead (`/health`
+503). A decode failure or failed `Delta` send fails/drops only that
+request from the detok thread and posts a notice; the serial
+callback turns it into an abort at the next emit (there is no
+scheduler slot to release — aborting *is* the release, and the
+engine reset still happens inside the next `generate`, which may now
+start while the previous request's detok work is queued). Queueing
+and 429, `--pp-overlap-prefill`, MTP, and `sm80-generate` are
+unchanged. The per-request log line is printed by the detok thread
+at the request's terminal, fields unchanged; `total_ms` includes
+detok queue lag, as in stage 5.
+
+Limits: the detok channel is unbounded (bounded by the one running
+request's `max_tokens` plus queued requests' forwarded batches —
+each job forwards only while it runs, so at most one job's tokens
+plus its finish are ever queued from the serial worker); a decode
+failure is learned once the detok thread reaches the failing batch,
+so rounds keep running until then (up to the end of generation if
+detokenization lags; those tokens are dropped, never delivered); admission encodes remain on the engine
+thread, as in stage 5.
+
+### CPU evidence
+
+All mock-backed, reusing stage 5's `ControlledMockTokenizer` gate on
+the serial detok instance (admission keeps a plain mock):
+
+- `serial_engine_keeps_stepping_while_detok_blocked`: gate shut.
+  Request A streams; once the detok thread is blocked in `decode`,
+  request B is still admitted (streaming `200`) — only possible if A
+  finished generating and freed the serial engine while
+  detokenization was stuck. After the gate opens both streams
+  complete with the exact mock text.
+- `serial_slow_detok_text_and_usage_match_synchronous_path`: 10 ms
+  per decode; the reference is the synchronous path itself —
+  `WindowDetokenizer` run inline over `MockEngine`'s 4-token batches.
+  The reply is 112 tokens of split multi-byte UTF-8 (past the 32-id
+  window) ending on a truncated lead byte; streamed text, final
+  text, finish reason and usage equal the reference, incl. the
+  held-back U+FFFD arriving as the tail `Delta` before `Finished`.
+- `serial_disconnect_frees_engine_and_next_reply_is_exact`: a slow
+  stream is dropped mid-generation; the next request completes with
+  the exact reply and the engine is not dead. The pre-existing
+  `concurrent_requests_queue_then_429_with_retry_after` (serial
+  queue-full 429 + disconnect recovery) also runs on the new path
+  unchanged.
+- `serial_detok_error_fails_only_that_request`: decode fails on a
+  token in the first reply only; it gets the synchronous path's 400
+  (`detokenization failed` body) after `Started`, the next (clean)
+  reply succeeds with the failure still armed, and the failed reply
+  succeeds once the failure clears.
+- `serial_detok_notice_aborts_never_finishing_engine`: drives
+  `run_job` directly against a fake serial `Engine` that emits
+  forever and never has its cancel flag set; after the decode
+  failure the generation stops only via the notice path in the emit
+  callback (emit count asserted small; `run_job` returns non-fatal).
+- Engine error stays fatal with the error body:
+  `mid_step_engine_failure_marks_engine_dead_503` now asserts the
+  500 body carries the engine's own message (delivered via
+  `FailAll`), and
+  `serial_engine_failure_streaming_sends_sse_error_after_deltas`
+  asserts the SSE error event with that message arrives after the
+  queued content deltas and no finish/`[DONE]` follows; `/health`
+  and later chats 503.
+- Existing serial tests now exercise the async path unchanged:
+  non-streaming/streaming shapes, usage, sampling/context/tokenizer
+  400s, huge-`max_completion_tokens` survival, 413, health/models.
+
+Mutations (applied, observed failing, reverted):
+
+1. **Finished before the last Delta**: detok `Finish` handler sent
+   `Finished` before the tail `Delta` →
+   `detok_thread_routes_per_request_and_orders_finish_after_last_delta`
+   FAILED ("Delta arrived after Finished") and
+   `serial_slow_detok_text_and_usage_match_synchronous_path` FAILED
+   (streamed text missing the final U+FFFD).
+2. **Dropped `FailAll` delivery**: the detok `FailAll` handler
+   dropped states without sending `Event::Failed` →
+   `mid_step_engine_failure_marks_engine_dead_503` FAILED (generic
+   "generation ended without a completion" body) and
+   `serial_engine_failure_streaming_sends_sse_error_after_deltas`
+   FAILED (no SSE error event after the deltas).
+3. **Serial emit ignores every notice**: the `run_job` callback
+   drained notices without acting on them →
+   `serial_detok_notice_aborts_never_finishing_engine` FAILED
+   (`run_job` never returned; the fake engine ran on past the decode
+   failure).
+
+Full Rust suite, fmt and clippy results are in STATUS.md (Unit QQQ).
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window ([docs/execution.md](execution.md));
+nothing below has been executed. Sync and build as in
+[docs/native-serve.md](native-serve.md) §GPU acceptance run, reusing
+the stage-1 `$ENGINE` and stage-3 `$MTP` above. The A/B reference is
+the pre-QQQ `origin/main` serial build (0403df8). Note serial startup
+now spawns **two** tokenizer helpers (two `sm80-tok-*` containers /
+processes), exactly as batched mode has since stage 5; both must
+come up or startup fails.
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+MTP="--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json"
+# Serial path with best-known flags + overlapped prefill. Run the
+# bench once against the 0403df8 build (before) and once against
+# this branch (after), same command and flags.
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 1 --pp-overlap-prefill $MTP $ENGINE \
+  > "$GEN/qqq-serve-serial.log" 2>&1 &
+curl -fsS http://127.0.0.1:18431/health; echo
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-qqq-serial --cells decode_c1_256 \
+  --sampling greedy-nothink --output .local/generation/qqq-bench-serial.json) || exit
+# Same cell on the batched path, for comparison (stage 7 flags):
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 8 --batched-prefill --pp-pipeline-mtp $MTP $ENGINE \
+  > "$GEN/qqq-serve-b8.log" 2>&1 &
+curl -fsS http://127.0.0.1:18431/health; echo
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-qqq-b8 --cells decode_c1_256 \
+  --sampling greedy-nothink --output .local/generation/qqq-bench-b8.json) || exit
+```
+
+Gates:
+
+1. **Single-user throughput on both paths (standing gate).** Report
+   `decode_c1_256` end-to-end + decode median for `--max-batch 1
+   --pp-overlap-prefill` before (0403df8; 147.5 tok/s measured
+   2026-11-03) and after this unit, and for `--max-batch 8 --mtp 4
+   --batched-prefill --pp-pipeline-mtp` (stage-7 reference c1 155.3;
+   vLLM matched greedy-nothink 144.8). The serial number must not
+   regress against its own before run. **Every future serving unit
+   reruns `decode_c1_256` on both the serial and the batched path
+   and reports both numbers.** Any bench `errors>0`, a `/health`
+   503, or a request log line without a finish status is a fail, not
+   a throughput number.
+2. **Text equals `sm80-generate`.** With identical flags, the serial
+   server's greedy text for a bench prompt equals `sm80-generate`'s
+   generated text exactly (native-serve.md §0 pattern, capture
+   before starting the server; this unit changes no numerics — not
+   even near-ties are excused).
+3. **Reset check.** The native-serve.md §4 sequence against the
+   serial server with `--pp-overlap-prefill`: hash prompt,
+   2,629-token request, aborted MTP stream, hash again — replies and
+   logged `generated_ids` byte-identical, `/health` 200 throughout.
+4. **2,629-token request time.** The long request above, end to end
+   with `--pp-overlap-prefill`, stays in the Unit FFF family
+   (~1.75 s served). Report the wall time, not just pass/fail.
+5. **Controls.** `--max-batch 1` without `--pp-overlap-prefill` and
+   without `--mtp` serve the native-serve smokes; batched mode
+   reproduces its stage-7 row and ids; `sm80-generate` short/steam/
+   long ids unchanged from main.
+
+Do not merge on throughput alone: the exact-text, reset and
+long-request gates are the contract.
