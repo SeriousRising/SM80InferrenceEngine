@@ -118,9 +118,12 @@ approach the floor column; the gate measures the actual split.
 
 One flag, three modes, on `layer0-run`, `sm80-generate` and
 `sm80-serve` (shared engine flags): `--small-gemm cublas|fused|triton`.
-Default `cublas`: no launch, weight, scratch or footprint change
-(mock-proven: the golden launch lists and a dedicated A/B mock test
-see identical matmul counts and no fused weight at load).
+Default `cublas`: no launch or weight change; the only scratch /
+footprint delta vs the pre-RRR executor is the fused output's
+1-element dummy allocation (+2 bytes) kept when the buffer is unused
+(zero-length buffers are rejected) (mock-proven: the golden launch
+lists and a dedicated A/B mock test see identical matmul counts and
+no fused weight at load).
 
 Both opt-in modes apply **only** to GEMMs that would otherwise go to
 cuBLASLt. `--gemm triton`, `--gemm-triton-ops` families, the W8A16 /
@@ -142,7 +145,7 @@ copies). The pad rows write zeros into scratch columns no split copy
 reads, so the real rows' results are unchanged. Per step, `launch_fused_mlp` runs
 one cuBLASLt GEMM into `scratch.small_gemm_fused`, then three strided
 copies (`copy_device_strided`, the same primitive the HC/B-A splits
-use) into `router_logits[layer]`, `shared_gate_up` and `shared_gate`
+use) into `router_logits[position]`, `shared_gate_up` and `shared_gate`
 - the exact buffers the three GEMMs wrote, so every consumer
 (`router_top10`, `silu_and_mul`, `moe_reduce_shared_gate`) is
 unchanged. One table, `fused_mlp_slices()` = [(0,512), (512,1280),
@@ -150,7 +153,10 @@ unchanged. One table, `fused_mlp_slices()` = [(0,512), (512,1280),
 
 Active only when cuBLASLt is loaded, the BF16 gate_up path would run
 (not `--shared-int8` at M <= 5), and neither `router` nor `shared` is
-in `--gemm-triton-ops`. Net per layer: 3 GEMMs -> 1 GEMM + 3 small
+in `--gemm-triton-ops`. The executor-static part of that condition
+(`fused_mlp_enabled`) also gates the load-time build, the footprint
+charge and the fused scratch, so under `--gemm-triton-ops
+router|shared|all` (or `--gemm triton`) no fused weight is built. Net per layer: 3 GEMMs -> 1 GEMM + 3 small
 copies (48 fewer matmuls per rank step, 96 per round, +2 on the MTP
 layer). The fused GEMM's perf-step time lands in the `router` family
 (it launches under that section); read router+moe together when
@@ -197,7 +203,10 @@ regenerated manifest: the new kernel's source sits above them in
 `dense.py`, shifting embedded line info only. Old kernel directories
 still load in `cublas`/`fused` modes (the kernel is required only for
 `triton`); a rebuilt kernel directory is needed for `--small-gemm
-triton` (load fails with a manifest error otherwise).
+triton` (load fails with a manifest error otherwise). For `triton`,
+load also checks the builds' manifest constants against the
+executor's tile contract (`BLOCK_M` >= 16, `SPLIT_K` = 8 in both
+`bf16_small_gemm` and the `splitk8` reducer).
 
 ## 4. CPU evidence
 
@@ -211,8 +220,24 @@ Rust mock tests (`runtime/src/executor/tests.rs`):
   one-layer M=5 mock step A/B. Default: 10 cuBLAS matmuls, no fused
   weight. Fused: 8 matmuls, one of them over the concatenated weight
   into the fused scratch, three split copies witnessed by source
-  offset (0/512/1792 rows), destination buffer and byte count;
-  footprint grows by exactly one fused weight.
+  offset (0/512/1792 rows), destination buffer, byte count and copy
+  geometry (source pitch 1800, destination pitch = row length =
+  slice rows, M rows, in elements); footprint grows by exactly one
+  fused weight.
+- `small_gemm_fused_weights_built_only_when_a_step_can_use_them`:
+  under `--gemm-triton-ops router|shared|all` and `--gemm triton` no
+  fused weight is built and neither weights nor scratch footprint
+  grows; under `--shared-int8` it is built (M > 5 can still fuse).
+- `small_gemm_fused_fallbacks_never_touch_the_fused_weight`: router
+  family, shared family and `--shared-int8` at M=5 steps run no
+  matmul over the fused weight.
+- `small_gemm_triton_route_validates_dtype_and_lengths_like_cublas`:
+  short weights, a non-BF16 weight and a short output are rejected
+  with the cuBLAS errors before any `bf16_small_gemm` launch.
+- `small_gemm_triton_load_checks_the_build_tile_constants`: load
+  rejects `BLOCK_M` < 16 and `SPLIT_K` != 8 in either the
+  `bf16_small_gemm` build or the `splitk8` reducer (manifest
+  constants); `BLOCK_M` = 32 loads.
 - `small_gemm_triton_step_routes_only_latency_bound_shapes_at_small_m`:
   M=5 grids in step order (hc 6/160, ba 2, hc 6/160, router 8,
   gate_up 20, down 40, gate 1; all x8 splits), one reducer per GEMM,
@@ -231,6 +256,11 @@ Mutation proof (each applied, observed failing, reverted):
 3. Kernel partial store `split * M` -> `split * N` in
    `bf16_small_gemm_kernel` -> interpreter check FAILED
    ("unwritten partials").
+4. Split-copy source pitch 1800 -> slice rows in `launch_fused_mlp`
+   -> fused-step mock test FAILED on the copy geometry.
+5. Deleting each fallback guard in turn (router family, shared
+   family, `--shared-int8` at M <= 5) -> the fallbacks mock test
+   FAILED each time.
 
 Triton interpreter tests (`tests/test_dense_kernels.py`, run with
 `TRITON_INTERPRET=1` under the triton venv; `--gpu` runs the same
