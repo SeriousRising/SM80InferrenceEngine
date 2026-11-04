@@ -11473,6 +11473,101 @@ fn small_gemm_fused_step_replaces_three_mlp_gemms_with_split_copies() {
 }
 
 #[test]
+fn small_gemm_fused_weights_built_only_when_a_step_can_use_them() {
+    let load_weights = |options: &ExecutorOptions| {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let executor = load_with(&ctx, &package, &directory, options).unwrap();
+        (
+            executor.footprint.weights,
+            executor
+                .tensors
+                .contains_key("layers.0.mlp.small_gemm_fused.weight"),
+            executor.footprint.step_scratch,
+        )
+    };
+    let base = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Cublas,
+        ..ExecutorOptions::default()
+    };
+    let (base_weights, base_present, base_scratch) = load_weights(&base);
+    assert!(!base_present);
+    // (options, fused weight built?) — the one `fused_mlp_enabled`
+    // predicate gates footprint, load build and scratch together.
+    let cases: Vec<(ExecutorOptions, bool)> = vec![
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                ..base.clone()
+            },
+            true,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                shared_int8: true,
+                ..base.clone()
+            },
+            true,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                gemm_triton_families: vec![GemmFamily::Router],
+                ..base.clone()
+            },
+            false,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                gemm_triton_families: vec![GemmFamily::SharedExpert],
+                ..base.clone()
+            },
+            false,
+        ),
+        (
+            ExecutorOptions {
+                small_gemm: SmallGemm::Fused,
+                gemm_triton_families: GemmFamily::ALL.to_vec(),
+                ..base.clone()
+            },
+            false,
+        ),
+        (
+            ExecutorOptions {
+                gemm: GemmBackend::Triton,
+                small_gemm: SmallGemm::Fused,
+                ..base.clone()
+            },
+            false,
+        ),
+    ];
+    for (options, built) in &cases {
+        let (weights, present, scratch) = load_weights(options);
+        assert_eq!(
+            present, *built,
+            "families {:?}",
+            options.gemm_triton_families
+        );
+        let extra = if *built { FUSED_MLP_LAYER_BYTES } else { 0 };
+        let int8 = if options.shared_int8 {
+            SHARED_INT8_LAYER_BYTES
+        } else {
+            0
+        };
+        assert_eq!(weights, base_weights + extra + int8);
+        if *built {
+            assert!(scratch > base_scratch, "fused scratch charged");
+        } else {
+            assert_eq!(scratch, base_scratch, "no fused scratch when unused");
+        }
+    }
+}
+
+#[test]
 fn small_gemm_triton_step_routes_only_latency_bound_shapes_at_small_m() {
     let run = |requests: usize| {
         let ctx = context();

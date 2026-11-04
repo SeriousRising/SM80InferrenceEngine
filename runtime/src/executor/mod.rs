@@ -235,6 +235,19 @@ fn gemm_use_triton(
     !has_blas || family.is_some_and(|family| triton_families.contains(&family))
 }
 
+/// Whether the fused MLP-input GEMM can ever run for this executor:
+/// fused mode with cuBLASLt loaded and neither fused family routed
+/// to Triton per-op. This one executor-static predicate gates the
+/// footprint charge, the load-time weight build, the fused scratch
+/// allocation and (with the per-M int8 guard in `fused_mlp_active`)
+/// the step, so weights are never built for a route no step can take.
+fn fused_mlp_enabled(mode: SmallGemm, has_blas: bool, triton_families: &[GemmFamily]) -> bool {
+    mode == SmallGemm::Fused
+        && has_blas
+        && !triton_families.contains(&GemmFamily::Router)
+        && !triton_families.contains(&GemmFamily::SharedExpert)
+}
+
 /// How the small per-layer BF16 GEMMs run at decode sizes (Unit RRR,
 /// `docs/small-gemm.md`). Applies only to GEMMs that would otherwise go
 /// to cuBLASLt (`--gemm cublas` without the family named in
@@ -2258,9 +2271,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     0
                 }
-                + if options.small_gemm == SmallGemm::Fused
-                    && !matches!(options.gemm, GemmBackend::Triton)
-                {
+                + if fused_mlp_enabled(
+                    options.small_gemm,
+                    !matches!(options.gemm, GemmBackend::Triton),
+                    &options.gemm_triton_families,
+                ) {
                     layers.len() * FUSED_MLP_LAYER_BYTES
                 } else {
                     0
@@ -2290,7 +2305,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 head,
                 options.dump_worst.is_some(),
                 options.gdn_kernels == GdnKernels::FusedExact,
-                options.small_gemm == SmallGemm::Fused,
+                fused_mlp_enabled(
+                    options.small_gemm,
+                    !matches!(options.gemm, GemmBackend::Triton),
+                    &options.gemm_triton_families,
+                ),
             ) + marlin_scratch
                 + marlin_dense_scratch,
             layer_inputs: if options.layer_inputs {
@@ -2683,9 +2702,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--small-gemm triton needs the bf16_gemv_reduce/splitk8 build".to_owned(),
             ));
         }
-        // The fused GEMM runs on cuBLASLt, so under `--gemm triton`
-        // there is nothing to build (steps keep the three Triton GEMMs).
-        if options.small_gemm == SmallGemm::Fused && !matches!(options.gemm, GemmBackend::Triton) {
+        // Build the fused weights only when a step can take the fused
+        // route (`fused_mlp_enabled`); otherwise steps keep the three
+        // per-family GEMMs and nothing is charged or built.
+        if fused_mlp_enabled(
+            options.small_gemm,
+            !matches!(options.gemm, GemmBackend::Triton),
+            &options.gemm_triton_families,
+        ) {
             for &layer in &layers {
                 concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer)?;
             }
@@ -2727,7 +2751,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     head,
                     options.dump_worst.is_some(),
                     options.gdn_kernels == GdnKernels::FusedExact,
-                    options.small_gemm == SmallGemm::Fused,
+                    fused_mlp_enabled(
+                        options.small_gemm,
+                        !matches!(options.gemm, GemmBackend::Triton),
+                        &options.gemm_triton_families,
+                    ),
                 )?,
                 layers,
                 states,
@@ -5808,13 +5836,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// and neither fused family routed to Triton per-op. Static per
     /// (executor, M), and M is fixed per graph bucket.
     fn fused_mlp_active(&self, batch: u32) -> bool {
-        self.small_gemm == SmallGemm::Fused
-            && self.blas.is_some()
-            && !(self.shared_int8 && batch <= GEMV_MAX_M)
-            && !self.gemm_triton_families.contains(&GemmFamily::Router)
-            && !self
-                .gemm_triton_families
-                .contains(&GemmFamily::SharedExpert)
+        fused_mlp_enabled(
+            self.small_gemm,
+            self.blas.is_some(),
+            &self.gemm_triton_families,
+        ) && !(self.shared_int8 && batch <= GEMV_MAX_M)
     }
 
     /// One GEMM over the concatenated router||gate_up||gate weight,
