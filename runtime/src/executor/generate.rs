@@ -6,7 +6,7 @@ use super::mtp::{
 };
 use super::{
     DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
-    StepTiming,
+    StepTiming, validate_pp_layers,
 };
 
 /// `cuDeviceCanAccessPeer` result for the two PP devices, both directions.
@@ -752,13 +752,10 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         mut rank0: Layer0Executor<'ctx0>,
         mut rank1: Layer0Executor<'ctx1>,
     ) -> Result<Self, ExecutorError> {
-        if rank0.layers() != (0..=23).collect::<Vec<_>>()
-            || rank1.layers() != (24..=47).collect::<Vec<_>>()
-            || !rank0.has_pipeline_payload()
-            || !rank1.has_final_head()
-        {
+        validate_pp_layers(rank0.layers(), rank1.layers())?;
+        if !rank0.has_pipeline_payload() || !rank1.has_final_head() {
             return Err(ExecutorError::InvalidPackage(
-                "two-rank generation needs payload on layers 0-23 and the final head on layers 24-47"
+                "two-rank generation needs the PP payload on rank 0 and the final head on rank 1"
                     .to_owned(),
             ));
         }
@@ -1308,13 +1305,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         rank0: Layer0Executor<'ctx0>,
         rank1: Layer0Executor<'ctx1>,
     ) -> Result<Self, ExecutorError> {
-        if rank0.layers() != (0..=23).collect::<Vec<_>>()
-            || rank1.layers() != (24..=47).collect::<Vec<_>>()
-            || !rank0.has_pipeline_payload()
-            || !rank1.has_final_head()
-        {
+        validate_pp_layers(rank0.layers(), rank1.layers())?;
+        if !rank0.has_pipeline_payload() || !rank1.has_final_head() {
             return Err(ExecutorError::InvalidPackage(
-                "two-rank generation needs payload on layers 0-23 and the final head on layers 24-47"
+                "two-rank generation needs the PP payload on rank 0 and the final head on rank 1"
                     .to_owned(),
             ));
         }

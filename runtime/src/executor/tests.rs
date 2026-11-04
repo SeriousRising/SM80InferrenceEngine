@@ -7239,6 +7239,120 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
     generator.release().unwrap();
 }
 
+#[test]
+fn pp_split_ranges_are_complementary_and_keep_ple_on_rank0() {
+    assert_eq!(
+        pp_layer_ranges(DEFAULT_PP_SPLIT).unwrap(),
+        ((0, 23), (24, LAST_LAYER))
+    );
+    assert_eq!(pp_layer_ranges(26).unwrap(), ((0, 25), (26, 47)));
+    assert_eq!(pp_layer_ranges(28).unwrap(), ((0, 27), (28, 47)));
+    for invalid in [0, 1, 48, u32::MAX] {
+        assert!(pp_layer_ranges(invalid).is_err(), "split {invalid}");
+    }
+    assert!(
+        validate_pp_layers(
+            &(0..=25).collect::<Vec<_>>(),
+            &(24..=47).collect::<Vec<_>>()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pp_split_rejects_a_package_without_the_requested_layers() {
+    let ctx = context();
+    let package = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let options = ExecutorOptions {
+        layers: Some((26, 48)),
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        ..ExecutorOptions::default()
+    };
+    assert!(matches!(
+        load_range(&ctx, &package, &directory, &options),
+        Err(ExecutorError::InvalidPackage(message)) if message.contains("outside the package")
+    ));
+}
+
+#[test]
+fn two_rank_generation_routes_pp_payload_at_splits_26_and_28() {
+    let package0 = hybrid_package_through(27, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    for split in [26, 28] {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let (range0, range1) = pp_layer_ranges(split).unwrap();
+        let executor0 = load_range(
+            &ctx0,
+            &package0,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                layers: Some(range0),
+                qsa_kernels: Some(qsa.0.clone()),
+                ..ple_options(&package0, &ple_dir)
+            },
+        )
+        .unwrap();
+        let executor1 = load_range(
+            &ctx1,
+            &package1,
+            &directory,
+            &ExecutorOptions {
+                layers: Some(range1),
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(executor0.layers(), &(0..split).collect::<Vec<_>>());
+        assert_eq!(executor1.layers(), &(split..=47).collect::<Vec<_>>());
+        assert_eq!(
+            executor0.layer_kinds().collect::<Vec<_>>(),
+            (0..split).map(|layer| layer % 4 == 3).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            executor1.layer_kinds().collect::<Vec<_>>(),
+            (split..=47).map(|layer| layer % 4 == 3).collect::<Vec<_>>()
+        );
+        assert!(executor0.has_embedding() && executor0.has_ple());
+        assert!(!executor1.has_embedding() && !executor1.has_ple());
+        let mut generator = generate::TwoRankGenerator::new(executor0, executor1).unwrap();
+        mock::clear_calls();
+        mock::clear_launches();
+        mock::clear_uploads();
+        let step = generator.run_chunk(vec![1, 2], Vec::new()).unwrap();
+        assert_eq!(step.next_token, 0);
+        assert_eq!(generator.committed_positions().unwrap(), (1, 1));
+        assert_eq!(mock::downloads(), [2 * HC_WIDTH * 2, 4]);
+        assert!(
+            mock::uploads()
+                .iter()
+                .any(|upload| upload.bytes == 2 * HC_WIDTH * 2),
+            "rank 1 receives the [T,10240] HC payload at split {split}"
+        );
+        let launches = mock::launches();
+        assert_eq!(launches.last().unwrap().name, "lm_argmax_kernel");
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|launch| launch.name == "qsa_select_kernel")
+                .count(),
+            12,
+            "all and only the model's QSA layers run at split {split}"
+        );
+        generator.release().unwrap();
+    }
+}
+
 fn overlapped_prefill_generator<'ctx>(
     ctx0: &'ctx Context,
     ctx1: &'ctx Context,
