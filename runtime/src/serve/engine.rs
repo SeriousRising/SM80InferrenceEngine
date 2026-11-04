@@ -1169,6 +1169,15 @@ pub struct BatchedMtpBackend {
     drafter: BatchedMtpDrafter<'static>,
     draft_count: usize,
     stats: MtpAcceptanceStats,
+    /// Wall seconds per phase over all `mtp_round` calls (logged with the
+    /// acceptance stats) and the number of calls.
+    round_calls: u64,
+    verify_seconds: f64,
+    draft_seconds: f64,
+    /// Wall time between one round call's end and the next one's start
+    /// (scheduler, HTTP worker, detokenize, interleaved prefill steps).
+    gap_seconds: f64,
+    last_round_end: Option<std::time::Instant>,
 }
 
 impl BatchedMtpBackend {
@@ -1187,6 +1196,11 @@ impl BatchedMtpBackend {
             drafter,
             draft_count,
             stats: MtpAcceptanceStats::default(),
+            round_calls: 0,
+            verify_seconds: 0.0,
+            draft_seconds: 0.0,
+            gap_seconds: 0.0,
+            last_round_end: None,
         })
     }
 
@@ -1353,10 +1367,16 @@ impl BatchBackend for BatchedMtpBackend {
             .iter()
             .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
             .collect();
+        let verify_started = std::time::Instant::now();
+        if let Some(end) = self.last_round_end {
+            self.gap_seconds += (verify_started - end).as_secs_f64();
+        }
         let verified = self
             .generator
             .verify_step(&verify_inputs)
             .map_err(internal)?;
+        let draft_started = std::time::Instant::now();
+        self.verify_seconds += (draft_started - verify_started).as_secs_f64();
         let next_inputs: Vec<DraftNextInput<'_>> = inputs
             .iter()
             .zip(&verified)
@@ -1371,6 +1391,10 @@ impl BatchBackend for BatchedMtpBackend {
             .drafter
             .draft_next_round(&next_inputs, self.draft_count)
             .map_err(internal)?;
+        let round_end = std::time::Instant::now();
+        self.draft_seconds += (round_end - draft_started).as_secs_f64();
+        self.last_round_end = Some(round_end);
+        self.round_calls += 1;
         let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
         let mut outcomes = Vec::with_capacity(inputs.len());
         for (outcome, drafts) in verified.into_iter().zip(next_drafts) {
@@ -1387,11 +1411,17 @@ impl BatchBackend for BatchedMtpBackend {
         if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
             eprintln!(
                 "sm80-serve: batched MTP acceptance after {} request-rounds: \
-                 mean accepted {:.3}/{}, mean emitted {:.3} tokens/round",
+                 mean accepted {:.3}/{}, mean emitted {:.3} tokens/round; \
+                 per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms",
                 self.stats.rounds,
                 self.stats.mean_accepted_per_round(),
                 self.draft_count,
                 self.stats.mean_emitted_per_round(),
+                self.round_calls,
+                self.stats.rounds as f64 / self.round_calls.max(1) as f64,
+                1e3 * self.verify_seconds / self.round_calls.max(1) as f64,
+                1e3 * self.draft_seconds / self.round_calls.max(1) as f64,
+                1e3 * self.gap_seconds / self.round_calls.saturating_sub(1).max(1) as f64,
             );
         }
         Ok(outcomes)
