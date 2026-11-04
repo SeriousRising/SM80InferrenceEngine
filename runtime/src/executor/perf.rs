@@ -13,7 +13,7 @@ use crate::execution_package::ExecutionPackage;
 use super::e1::{BenchmarkReport, PhaseTiming, TimingSummary, benchmark_report};
 use super::{
     DecodeRequest, ExecutorError, ExecutorOptions, HC_WIDTH, KernelTiming, Layer0Executor,
-    MAX_STEP_TOKENS, MAX_TOKENS, StepTiming,
+    MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, StepTiming,
 };
 
 /// The launch section a kernel belongs to; set by the executor before each
@@ -255,11 +255,13 @@ pub struct PerfReport {
 /// runs. Shape-true for every family; MoE routing of zero
 /// inputs may pick fewer distinct experts than real activations, so read
 /// grouped-MoE medians against a capture-step `--kernel-timing` run.
+#[allow(clippy::too_many_arguments)]
 pub fn run_perf_step(
     ctx: &Context,
     package_path: impl AsRef<Path>,
     kernels_dir: impl AsRef<Path>,
     tokens: usize,
+    requests: usize,
     warmup_steps: usize,
     benchmark_steps: usize,
     options: &ExecutorOptions,
@@ -267,6 +269,11 @@ pub fn run_perf_step(
     if !(1..=MAX_STEP_TOKENS).contains(&tokens) || benchmark_steps == 0 {
         return Err(ExecutorError::InvalidBatch(format!(
             "perf-step needs 1..={MAX_STEP_TOKENS} tokens and at least one benchmark step"
+        )));
+    }
+    if requests == 0 || requests > MAX_REQUESTS || (requests > 1 && tokens > MAX_TOKENS) {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "perf-step needs 1..={MAX_REQUESTS} requests; several requests need <= {MAX_TOKENS} tokens each"
         )));
     }
     let mut timing = PhaseTiming::default();
@@ -286,12 +293,20 @@ pub fn run_perf_step(
     let (executor, load_timing) =
         Layer0Executor::load_with_options(ctx, package, kernels_dir, &options)?;
     timing.load = load_timing;
-    run_perf_with_executor(executor, tokens, warmup_steps, benchmark_steps, timing)
+    run_perf_with_executor(
+        executor,
+        tokens,
+        requests,
+        warmup_steps,
+        benchmark_steps,
+        timing,
+    )
 }
 
 pub(super) fn run_perf_with_executor(
     mut executor: Layer0Executor<'_>,
     tokens: usize,
+    requests: usize,
     warmup_steps: usize,
     benchmark_steps: usize,
     mut timing: PhaseTiming,
@@ -306,35 +321,44 @@ pub(super) fn run_perf_with_executor(
             )));
         }
     }
-    let request = executor.acquire()?;
-    executor.initialize_fresh(request)?;
-    let decode = DecodeRequest {
-        request,
-        tokens_bf16: vec![0; tokens * HC_WIDTH],
-        token_ids: vec![1; tokens],
-        entry_pending: None,
-        layer_inputs: Vec::new(),
-        mtp_glue: None,
-        device_inputs: false,
-    };
+    let mut batch = Vec::with_capacity(requests);
+    for _ in 0..requests {
+        let request = executor.acquire()?;
+        executor.initialize_fresh(request)?;
+        batch.push(DecodeRequest {
+            request,
+            tokens_bf16: vec![0; tokens * HC_WIDTH],
+            token_ids: vec![1; tokens],
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: false,
+        });
+    }
     let prefill = tokens > MAX_TOKENS;
+    let commits: Vec<_> = batch
+        .iter()
+        .map(|decode| (decode.request, tokens - 1))
+        .collect();
     let step_once = |executor: &mut Layer0Executor<'_>| -> Result<StepTiming, ExecutorError> {
-        if prefill {
-            executor.bench_step_prefill(std::slice::from_ref(&decode))
+        let timing = if prefill {
+            executor.bench_step_prefill(&batch)
         } else {
-            executor.bench_step(std::slice::from_ref(&decode))
-        }
+            executor.bench_step(&batch)
+        }?;
+        executor.commit_many(&commits)?;
+        Ok(timing)
     };
     for _ in 0..warmup_steps {
         step_once(&mut executor)?;
-        executor.commit(request, tokens - 1)?;
     }
     let mut steps = Vec::with_capacity(benchmark_steps);
     for _ in 0..benchmark_steps {
         steps.push(step_once(&mut executor)?);
-        executor.commit(request, tokens - 1)?;
     }
-    executor.release(request)?;
+    for decode in &batch {
+        executor.release(decode.request)?;
+    }
     let benchmark = benchmark_report(steps);
     timing.step = benchmark
         .steps

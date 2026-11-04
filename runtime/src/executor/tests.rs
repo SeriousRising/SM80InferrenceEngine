@@ -9908,6 +9908,7 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
         executor,
         5,
         1,
+        1,
         2,
         crate::executor::e1::PhaseTiming::default(),
     )
@@ -9961,6 +9962,7 @@ fn perf_step_prefill_runs_an_80_token_generation_chunk() {
     let report = perf::run_perf_with_executor(
         executor,
         80,
+        1,
         1,
         2,
         crate::executor::e1::PhaseTiming::default(),
@@ -10024,6 +10026,7 @@ fn chunk_prefill_selects_chunk_kernels_at_80_and_legacy_at_5() {
         let report = perf::run_perf_with_executor(
             executor,
             tokens,
+            1,
             0,
             1,
             crate::executor::e1::PhaseTiming::default(),
@@ -10839,4 +10842,32 @@ fn small_prefill_steps_under_fused_exact_use_final_state_builds() {
             executor.release(request).unwrap();
         }
     }
+}
+
+/// `--perf-requests N` times one flattened N-request decode step.
+#[test]
+fn perf_step_batches_several_requests() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let executor = load(&ctx, &package, &directory);
+    mock::clear_launches();
+    let report = perf::run_perf_with_executor(
+        executor,
+        5,
+        4,
+        0,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(report.benchmark.steps.len(), 2);
+    // Each timed step is one flattened 4 x 5 = 20-row, 4-request step.
+    let launches: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    let expected = golden(20, 4);
+    assert_eq!(launches.len(), 2 * expected.len());
+    assert_eq!(launches[expected.len()..], expected[..]);
 }
