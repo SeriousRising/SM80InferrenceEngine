@@ -610,3 +610,26 @@ Required gates:
    MTP flag set reproduces the recorded single-stream numbers and ids;
    `sm80-generate` steam/long ids identical to main. `--pp-pipeline-decode`
    with `--mtp 4` logs that it is ignored and still serves correctly.
+
+## Stage 3 GPU results (VM131, 2026-11-04)
+
+`.local/run-iii.sh` (11fd615 binary; later commits change validation, tests
+and docs only) and `.local/run-iii-margins.sh`; `--max-batch 8 --mtp 4`.
+
+- `bench_suite --sampling greedy-nothink`: decode_c1_256 142.1 tok/s (decode
+  median 143.1), decode_c8 308.1 tok/s aggregate (per-user decode median 53.3,
+  range 34.5-66.4; prefill median 130 prompt tok/s). Without MTP (stage 2):
+  69.0 and 252.5. vLLM: ~150 and ~445.
+- Acceptance logged by the server: 2.27 of 4 drafts, 3.27 tokens per
+  request-round (5,888 request-rounds).
+- Ids: solo MTP vs plain greedy (GGG solo) identical on short and TCP; hash
+  (token 43, gap 0), steam (token 78, gap 1), poem (token 27, gap 1) and water
+  (token 47, gap 0) diverge where MTP's 1+K-row verify picked the plain run's
+  runner-up.
+- Reset check passes (hash reply identical around a 2,629-token request, 2.83 s,
+  and an aborted stream).
+- Graphs replay in steady state (rank 0: b1 1,215 replays / 11 eager, b8 393+).
+
+Per-user decode is now close to vLLM; the aggregate gap is the ramp: requests
+prefill one at a time, alternating with decode rounds, so late arrivals start
+decoding late. Batched prefill admission is the next lever.
