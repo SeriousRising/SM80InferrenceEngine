@@ -1557,6 +1557,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batched_mtp_concurrent_requests_match_sequential_text() {
+        // Same concurrent-vs-sequential contract through the batched
+        // MTP rounds (Unit III): the fake backend rejects any round
+        // that hands a slot another request's drafts or token.
+        let harness = make_batched_harness(
+            FakeBatchBackend {
+                mtp: 4,
+                ..FakeBatchBackend::default()
+            },
+            ServeConfig {
+                max_batch: 3,
+                ..ServeConfig::default()
+            },
+        );
+        let contents = ["alpha prompt", "bravo prompt", "charlie prompt"];
+        let mut sequential = Vec::new();
+        for content in contents {
+            let response = post(&harness, chat_body_for(content, "")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            assert_eq!(value["usage"]["completion_tokens"], 4);
+            sequential.push(value["choices"][0]["message"]["content"].clone());
+        }
+        let (a, b, c) = tokio::join!(
+            post(&harness, chat_body_for(contents[0], "")),
+            post(&harness, chat_body_for(contents[1], "")),
+            post(&harness, chat_body_for(contents[2], "")),
+        );
+        for (response, expected) in [a, b, c].into_iter().zip(&sequential) {
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            assert_eq!(&value["choices"][0]["message"]["content"], expected);
+            assert_eq!(value["usage"]["completion_tokens"], 4);
+        }
+        let response = post(&harness, chat_body_for(contents[0], r#","stream":true"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payloads = sse_payloads(&text(response).await);
+        assert_eq!(payloads.last().unwrap(), "[DONE]");
+    }
+
+    #[tokio::test]
     async fn batched_disconnect_releases_slot_and_server_recovers() {
         let backend = FakeBatchBackend {
             decode_delay: Duration::from_millis(30),

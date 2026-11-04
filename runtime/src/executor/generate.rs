@@ -1,7 +1,7 @@
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
-use super::mtp::{Accepted, MtpDrafter, greedy_accept};
+use super::mtp::{Accepted, MAX_DRAFTS, MtpDrafter, greedy_accept};
 use super::{
     DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
     StepTiming,
@@ -878,6 +878,25 @@ pub struct BatchedRequest {
     pub rank1: Request,
 }
 
+/// One committed prefill chunk's drafter-facing outputs (Unit III): the
+/// greedy token after the chunk plus rank 1's pre-mixer multi rows
+/// (`[tokens, 10240]`), the rows a drafter absorb consumes. Requires
+/// rank 1 loaded with `head_multi`; otherwise `multi_bf16` is empty.
+#[derive(Clone, Debug)]
+pub struct BatchedPrefillChunk {
+    pub next_token: i32,
+    pub multi_bf16: Vec<u16>,
+}
+
+/// One request's outcome of a batched MTP verify step: its greedy
+/// acceptance against its own argmax rows, and its `(1 + K)` pre-mixer
+/// multi rows for the next drafter absorb.
+#[derive(Clone, Debug)]
+pub struct BatchedVerifyOutcome {
+    pub accepted: Accepted,
+    pub multi_bf16: Vec<u16>,
+}
+
 /// Multi-request counterpart of [`TwoRankGenerator`] for continuous
 /// batching (Unit GGG, docs/batched-serving.md). It owns no request up
 /// front: callers [`Self::admit`] up to `MAX_REQUESTS` requests, prefill
@@ -1049,26 +1068,59 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         request: BatchedRequest,
         token_ids: &[i64],
     ) -> Result<i32, ExecutorError> {
+        Ok(self
+            .prefill_chunk_checked(request, token_ids, false)?
+            .next_token)
+    }
+
+    /// [`Self::prefill_chunk`], additionally returning rank 1's multi
+    /// rows for the chunk so the caller can absorb them into the
+    /// request's drafter slot (Unit III). Rank 1 must run with
+    /// `head_multi`; an empty or short multi result is an error here
+    /// (after both ranks committed, matching `MtpDrafter::step_rows`),
+    /// never a silent absorb of nothing.
+    pub fn prefill_chunk_mtp(
+        &mut self,
+        request: BatchedRequest,
+        token_ids: &[i64],
+    ) -> Result<BatchedPrefillChunk, ExecutorError> {
+        self.prefill_chunk_checked(request, token_ids, true)
+    }
+
+    fn prefill_chunk_checked(
+        &mut self,
+        request: BatchedRequest,
+        token_ids: &[i64],
+        require_multi: bool,
+    ) -> Result<BatchedPrefillChunk, ExecutorError> {
         if token_ids.is_empty() || token_ids.len() > super::MAX_STEP_TOKENS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "a prefill chunk needs 1..={} tokens",
                 super::MAX_STEP_TOKENS
             )));
         }
-        match self.prefill_chunk_inner(request, token_ids) {
-            Ok(next) => Ok(next),
+        let chunk = match self.prefill_chunk_inner(request, token_ids) {
+            Ok(chunk) => chunk,
             Err(error) => {
                 self.resolve_pending(&[request]);
-                Err(error)
+                return Err(error);
             }
+        };
+        if require_multi && chunk.multi_bf16.len() != token_ids.len() * super::HC_WIDTH {
+            return Err(ExecutorError::InvalidBatch(
+                "rank 1 returned no per-token multi rows for the drafter absorb \
+                 (a head_multi rank 1 is required)"
+                    .to_owned(),
+            ));
         }
+        Ok(chunk)
     }
 
     fn prefill_chunk_inner(
         &mut self,
         request: BatchedRequest,
         token_ids: &[i64],
-    ) -> Result<i32, ExecutorError> {
+    ) -> Result<BatchedPrefillChunk, ExecutorError> {
         let peer = self.payload_mode == PpPayloadMode::Peer;
         let input0 = DecodeRequest {
             request: request.rank0,
@@ -1111,9 +1163,13 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let next_token = output1.requests[0].next_token.ok_or_else(|| {
             ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
         })?;
+        let multi_bf16 = output1.requests[0].multi_bf16.clone();
         self.rank0.commit(request.rank0, token_ids.len() - 1)?;
         self.rank1.commit(request.rank1, token_ids.len() - 1)?;
-        Ok(next_token)
+        Ok(BatchedPrefillChunk {
+            next_token,
+            multi_bf16,
+        })
     }
 
     /// One batched decode step: every `(request, token)` pair contributes
@@ -1148,6 +1204,167 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 Err(error)
             }
         }
+    }
+
+    /// One batched MTP verify step (Unit III): every `(request, current,
+    /// drafts)` input contributes `1 + K` rows (`[current, drafts...]`)
+    /// to a single flattened generation step per rank — `N * (1 + K)`
+    /// rows total, within `MAX_FLAT_ROWS` — then each request's drafts
+    /// are greedily accepted against its own rank-1 argmax rows and both
+    /// ranks commit that request through its accepted count via
+    /// `commit_many` (the exact per-slot state a plain chunk of
+    /// `[current, accepted drafts...]` would leave, rollback snapshots
+    /// included; see [`TwoRankGenerator::verify_round`]).
+    ///
+    /// Every input must carry the same draft count `K` in
+    /// `1..=MAX_DRAFTS`, so the step is uniform and keys into its own
+    /// CUDA-graph bucket per `(batch, 1 + K)` shape. Requires rank 1
+    /// loaded with `head_multi`. The step always runs serially:
+    /// `--pp-pipeline-decode` does not apply to MTP rounds. On error
+    /// every involved pending step is resolved before returning, as
+    /// with [`Self::decode_step`].
+    pub fn verify_step(
+        &mut self,
+        inputs: &[(BatchedRequest, i64, &[i32])],
+    ) -> Result<Vec<BatchedVerifyOutcome>, ExecutorError> {
+        self.decode_steps += 1;
+        if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
+            log_graph_steps(0, &self.rank0);
+            log_graph_steps(1, &self.rank1);
+        }
+        if inputs.is_empty() || inputs.len() > super::MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched verify step needs 1..={} requests",
+                super::MAX_REQUESTS
+            )));
+        }
+        let drafts = inputs[0].2.len();
+        if drafts == 0 || drafts > MAX_DRAFTS || inputs.iter().any(|(_, _, d)| d.len() != drafts) {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched verify step needs a uniform draft count in 1..={MAX_DRAFTS}"
+            )));
+        }
+        if inputs.len() * (drafts + 1) > super::MAX_FLAT_ROWS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched verify step needs at most {} flattened rows, got {}",
+                super::MAX_FLAT_ROWS,
+                inputs.len() * (drafts + 1)
+            )));
+        }
+        match self.verify_step_inner(inputs) {
+            Ok(outcomes) => Ok(outcomes),
+            Err(error) => {
+                let requests: Vec<_> = inputs.iter().map(|(request, _, _)| *request).collect();
+                self.resolve_pending(&requests);
+                Err(error)
+            }
+        }
+    }
+
+    fn verify_step_inner(
+        &mut self,
+        inputs: &[(BatchedRequest, i64, &[i32])],
+    ) -> Result<Vec<BatchedVerifyOutcome>, ExecutorError> {
+        let rows = inputs[0].2.len() + 1;
+        let token_ids: Vec<Vec<i64>> = inputs
+            .iter()
+            .map(|(_, current, drafts)| {
+                let mut ids = Vec::with_capacity(rows);
+                ids.push(*current);
+                ids.extend(drafts.iter().map(|id| i64::from(*id)));
+                ids
+            })
+            .collect();
+        let peer = self.payload_mode == PpPayloadMode::Peer;
+        let batch0: Vec<DecodeRequest> = inputs
+            .iter()
+            .zip(&token_ids)
+            .map(|((request, _, _), ids)| DecodeRequest {
+                request: request.rank0,
+                tokens_bf16: Vec::new(),
+                token_ids: ids.clone(),
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: None,
+                device_inputs: false,
+            })
+            .collect();
+        let (mut output0, _) = if peer {
+            self.rank0.step_generation_timed_keep_payload(&batch0)?
+        } else {
+            self.rank0.step_generation_timed(&batch0)?
+        };
+        let (batch1, peer_events) = if peer {
+            let peer_rows: Vec<_> = inputs
+                .iter()
+                .map(|(request, _, _)| (request.rank0, rows))
+                .collect();
+            let events = self.rank1.copy_peer_payload_into_inputs_batch(
+                &self.rank0,
+                &peer_rows,
+                self.phase_timing,
+            )?;
+            let batch1 = inputs
+                .iter()
+                .zip(&token_ids)
+                .map(|((request, _, _), ids)| DecodeRequest {
+                    request: request.rank1,
+                    tokens_bf16: Vec::new(),
+                    token_ids: ids.clone(),
+                    entry_pending: None,
+                    layer_inputs: Vec::new(),
+                    mtp_glue: None,
+                    device_inputs: true,
+                })
+                .collect();
+            (batch1, events)
+        } else {
+            let mut batch1 = Vec::with_capacity(inputs.len());
+            for (index, ((request, _, _), ids)) in inputs.iter().zip(&token_ids).enumerate() {
+                let payload = std::mem::take(&mut output0.requests[index].payload_bf16);
+                if payload.len() != rows * super::HC_WIDTH {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "rank 0 returned {} payload values for {rows} verify rows, expected {}",
+                        payload.len(),
+                        rows * super::HC_WIDTH
+                    )));
+                }
+                batch1.push(DecodeRequest {
+                    request: request.rank1,
+                    tokens_bf16: payload,
+                    token_ids: ids.clone(),
+                    entry_pending: None,
+                    layer_inputs: Vec::new(),
+                    mtp_glue: None,
+                    device_inputs: false,
+                });
+            }
+            (batch1, None)
+        };
+        let (output1, _) = self.rank1.step_generation_timed(&batch1)?;
+        let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        let mut commits0 = Vec::with_capacity(inputs.len());
+        let mut commits1 = Vec::with_capacity(inputs.len());
+        for ((request, _, drafts), output) in inputs.iter().zip(output1.requests) {
+            if output.multi_bf16.len() != rows * super::HC_WIDTH {
+                return Err(ExecutorError::InvalidBatch(
+                    "rank 1 returned no per-token multi rows for the drafter absorb \
+                     (a head_multi rank 1 is required)"
+                        .to_owned(),
+                ));
+            }
+            let accepted = greedy_accept(drafts, &output.argmax)?;
+            commits0.push((request.rank0, accepted.count));
+            commits1.push((request.rank1, accepted.count));
+            outcomes.push(BatchedVerifyOutcome {
+                accepted,
+                multi_bf16: output.multi_bf16,
+            });
+        }
+        self.rank0.commit_many(&commits0)?;
+        self.rank1.commit_many(&commits1)?;
+        Ok(outcomes)
     }
 
     fn decode_step_inner(

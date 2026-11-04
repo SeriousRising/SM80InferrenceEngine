@@ -15,11 +15,14 @@ use crate::execution_package::ExecutionPackage;
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, PeerAccess, PpPayloadMode, PpPeerRequest, TwoRankGenerator,
 };
-use crate::executor::mtp::{MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook};
+use crate::executor::mtp::{
+    BatchedMtpDrafter, DraftNextInput, MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook,
+    greedy_accept,
+};
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
-    GemmFamily, HcKernels, Layer0Executor, MAX_STEP_TOKENS, MoeBackend, W8A16_LM_HEAD_BYTES,
-    W8a16Backend, open_host_tensors,
+    GemmFamily, HcKernels, Layer0Executor, MAX_STEP_TOKENS, MoeBackend, Request,
+    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
 };
 
 use super::openai::ApiError;
@@ -985,6 +988,16 @@ pub trait BatchedEngine {
     fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError>;
 }
 
+/// One request's outcome of a batched MTP round (Unit III): the tokens
+/// the round emits (accepted drafts, then the bonus), how many drafts
+/// were accepted, and the next round's drafts for the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MtpRoundOutcome {
+    pub emitted: Vec<i32>,
+    pub accepted: usize,
+    pub next_drafts: Vec<i32>,
+}
+
 /// The two-rank operations the scheduler needs, abstracted so the
 /// scheduler is testable against a deterministic fake. Implementations
 /// must leave no pending executor step behind when they return an
@@ -997,6 +1010,43 @@ pub trait BatchBackend {
     /// Steps every `(slot, token)` pair as one batch; next tokens in order.
     fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError>;
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError>;
+
+    /// MTP drafts per round; 0 (the default) runs plain greedy decode.
+    fn draft_count(&self) -> usize {
+        0
+    }
+
+    /// MTP prefill chunk: steps the chunk, absorbs its rows into the
+    /// slot's drafter state, and on the prompt's last chunk
+    /// (`next_first == None`) with `want_drafts` drafts the first round.
+    /// Returns the chunk's next token and those drafts (empty unless
+    /// drafting). `next_first` is the next chunk's first prompt token,
+    /// which the absorb needs as the token after this chunk's last row.
+    /// Only called when `draft_count() > 0`.
+    fn prefill_chunk_mtp(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
+        let _ = (next_first, want_drafts);
+        Ok((self.prefill_chunk(slot, token_ids)?, Vec::new()))
+    }
+
+    /// One batched MTP round over every `(slot, current, drafts)`
+    /// input: a flattened verify step, per-request greedy acceptance
+    /// and commits, then a batched drafter step for the next round's
+    /// drafts (drafted for every input; the scheduler discards them
+    /// for requests the round finished). Only called when
+    /// `draft_count() > 0`, with every `drafts` of that length.
+    fn mtp_round(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        let _ = inputs;
+        Err(ApiError::internal("batched backend has no MTP drafter"))
+    }
 }
 
 impl BatchBackend for BatchedGenerator<'static, 'static> {
@@ -1020,6 +1070,215 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
     }
 }
 
+/// One served request's slots under batched MTP: its two-rank target
+/// pair plus its own drafter slot (Unit III).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchedMtpSlot {
+    pub target: BatchedRequest,
+    pub drafter: Request,
+}
+
+/// Cumulative batched-MTP acceptance counters; `rounds` counts
+/// per-request verify rounds, so the means are per request-round.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MtpAcceptanceStats {
+    pub rounds: u64,
+    pub accepted_drafts: u64,
+    pub emitted_tokens: u64,
+}
+
+impl MtpAcceptanceStats {
+    pub fn mean_accepted_per_round(&self) -> f64 {
+        self.accepted_drafts as f64 / self.rounds.max(1) as f64
+    }
+
+    pub fn mean_emitted_per_round(&self) -> f64 {
+        self.emitted_tokens as f64 / self.rounds.max(1) as f64
+    }
+}
+
+/// Acceptance stats are logged this often (per-request rounds); serve
+/// exits by signal, so a shutdown-only log would never appear.
+const MTP_STATS_LOG_INTERVAL: u64 = 256;
+
+/// The native batched-MTP backend: the two-rank [`BatchedGenerator`]
+/// plus the multi-slot [`BatchedMtpDrafter`] (Unit III). Prefill stays
+/// serial per request with the drafter absorbing each chunk (the
+/// single-request path's contract); decode rounds run one flattened
+/// verify step and one flattened drafter round across every decoding
+/// request. A verify or drafter error resolves every involved pending
+/// step on all three executors before returning — the generator and
+/// drafter each resolve their own — so `release` always works.
+pub struct BatchedMtpBackend {
+    generator: BatchedGenerator<'static, 'static>,
+    drafter: BatchedMtpDrafter<'static>,
+    draft_count: usize,
+    stats: MtpAcceptanceStats,
+}
+
+impl BatchedMtpBackend {
+    pub fn new(
+        generator: BatchedGenerator<'static, 'static>,
+        drafter: BatchedMtpDrafter<'static>,
+        draft_count: usize,
+    ) -> Result<Self, String> {
+        if draft_count == 0 || draft_count > MAX_DRAFTS {
+            return Err(format!(
+                "batched MTP needs a draft count in 1..={MAX_DRAFTS}"
+            ));
+        }
+        Ok(Self {
+            generator,
+            drafter,
+            draft_count,
+            stats: MtpAcceptanceStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> MtpAcceptanceStats {
+        self.stats
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generator(&self) -> &BatchedGenerator<'static, 'static> {
+        &self.generator
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drafter(&self) -> &BatchedMtpDrafter<'static> {
+        &self.drafter
+    }
+}
+
+impl BatchBackend for BatchedMtpBackend {
+    type Slot = BatchedMtpSlot;
+
+    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let target = self.generator.admit().map_err(internal)?;
+        match self.drafter.admit() {
+            Ok(drafter) => Ok(BatchedMtpSlot { target, drafter }),
+            Err(error) => {
+                let _ = self.generator.release(target);
+                Err(internal(error))
+            }
+        }
+    }
+
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        self.generator
+            .prefill_chunk(slot.target, token_ids)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(slot, token)| (slot.target, *token))
+            .collect();
+        self.generator
+            .decode_step(&inputs)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        // Both releases are attempted even when the first fails; the
+        // first error wins (as in `BatchedGenerator::release`).
+        let target = self.generator.release(slot.target);
+        let drafter = self.drafter.release(slot.drafter);
+        target
+            .and(drafter)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn draft_count(&self) -> usize {
+        self.draft_count
+    }
+
+    fn prefill_chunk_mtp(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let chunk = self
+            .generator
+            .prefill_chunk_mtp(slot.target, token_ids)
+            .map_err(internal)?;
+        // The token after each chunk row: the rest of the chunk, then
+        // the next chunk's first token — or, on the last chunk, the
+        // chunk's greedy next token (the serial engine's absorb ids).
+        let mut next_ids: Vec<i64> = token_ids[1..].to_vec();
+        next_ids.push(next_first.unwrap_or(i64::from(chunk.next_token)));
+        let drafts = if next_first.is_none() && want_drafts {
+            self.drafter
+                .draft_after_target(slot.drafter, &next_ids, &chunk.multi_bf16, self.draft_count)
+                .map_err(internal)?
+        } else {
+            self.drafter
+                .absorb(slot.drafter, &next_ids, &chunk.multi_bf16)
+                .map_err(internal)?;
+            Vec::new()
+        };
+        Ok((chunk.next_token, drafts))
+    }
+
+    fn mtp_round(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = inputs
+            .iter()
+            .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
+            .collect();
+        let verified = self
+            .generator
+            .verify_step(&verify_inputs)
+            .map_err(internal)?;
+        let next_inputs: Vec<DraftNextInput<'_>> = inputs
+            .iter()
+            .zip(&verified)
+            .map(|((slot, _, drafts), outcome)| DraftNextInput {
+                request: slot.drafter,
+                accepted: &outcome.accepted,
+                drafts,
+                verify_multi_bf16: &outcome.multi_bf16,
+            })
+            .collect();
+        let next_drafts = self
+            .drafter
+            .draft_next_round(&next_inputs, self.draft_count)
+            .map_err(internal)?;
+        let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        for (outcome, drafts) in verified.into_iter().zip(next_drafts) {
+            self.stats.rounds += 1;
+            self.stats.accepted_drafts += outcome.accepted.count as u64;
+            self.stats.emitted_tokens += outcome.accepted.emitted.len() as u64;
+            outcomes.push(MtpRoundOutcome {
+                emitted: outcome.accepted.emitted,
+                accepted: outcome.accepted.count,
+                next_drafts: drafts,
+            });
+        }
+        // rounds grows by the batch size per call, so log on crossing an interval.
+        if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
+            eprintln!(
+                "sm80-serve: batched MTP acceptance after {} request-rounds: \
+                 mean accepted {:.3}/{}, mean emitted {:.3} tokens/round",
+                self.stats.rounds,
+                self.stats.mean_accepted_per_round(),
+                self.draft_count,
+                self.stats.mean_emitted_per_round(),
+            );
+        }
+        Ok(outcomes)
+    }
+}
+
 struct SchedRequest<S: Copy> {
     id: u64,
     slot: S,
@@ -1029,6 +1288,9 @@ struct SchedRequest<S: Copy> {
     generated: usize,
     last_token: i32,
     decoding: bool,
+    /// This request's drafts for its next MTP round (empty unless the
+    /// backend drafts); owned per request from prefill to release.
+    drafts: Vec<i32>,
 }
 
 /// Continuous-batching scheduler over a [`BatchBackend`]: FIFO
@@ -1088,14 +1350,93 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         events.push(BatchEvent::Finished { id, stop });
         Ok(())
     }
+
+    /// One batched MTP round over every decoding request (Unit III):
+    /// each request verifies its own drafts against its own current
+    /// token, emits the round's tokens truncated at its cap and at (and
+    /// including) its first EOS — the serial engine's per-round
+    /// emission rule — and keeps the next round's drafts the backend
+    /// drafted for it. Finished requests release both their target and
+    /// drafter slots through `finish`.
+    fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        let draft_count = self.backend.draft_count();
+        let mut inputs = Vec::new();
+        let mut ids = Vec::new();
+        for request in self.requests.iter().filter(|request| request.decoding) {
+            if request.drafts.len() != draft_count {
+                return Err(ApiError::internal(
+                    "decoding request has no drafts for its MTP round",
+                ));
+            }
+            ids.push(request.id);
+            inputs.push((
+                request.slot,
+                i64::from(request.last_token),
+                request.drafts.clone(),
+            ));
+        }
+        let outcomes = self.backend.mtp_round(&inputs)?;
+        if outcomes.len() != ids.len() {
+            return Err(ApiError::internal(
+                "batched MTP backend returned the wrong outcome count",
+            ));
+        }
+        let mut finished = Vec::new();
+        for (id, outcome) in ids.into_iter().zip(outcomes) {
+            if outcome.emitted.is_empty() || outcome.accepted >= outcome.emitted.len() {
+                return Err(ApiError::internal(
+                    "batched MTP backend returned an invalid round outcome",
+                ));
+            }
+            let request = self
+                .requests
+                .iter_mut()
+                .find(|request| request.id == id)
+                .expect("decoding ids collected from requests");
+            let remaining = request.max_tokens - request.generated;
+            let mut stop = false;
+            for token in outcome.emitted.iter().take(remaining) {
+                request.generated += 1;
+                request.last_token = *token;
+                events.push(BatchEvent::Token { id, token: *token });
+                if self.eos_ids.contains(&i64::from(*token)) {
+                    stop = true;
+                    break;
+                }
+            }
+            if stop || request.generated >= request.max_tokens {
+                finished.push((id, stop));
+            } else {
+                if outcome.next_drafts.len() != draft_count {
+                    return Err(ApiError::internal(
+                        "batched MTP backend returned the wrong draft count",
+                    ));
+                }
+                request.drafts = outcome.next_drafts;
+            }
+        }
+        for (id, stop) in finished {
+            self.finish(id, stop, events)?;
+        }
+        Ok(())
+    }
 }
 
 impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        let needed = prompt_tokens.checked_add(max_tokens);
+        // MTP verify/draft steps touch speculative positions past the last
+        // emitted token. The batched round also drafts the next round for a
+        // request that is finishing, which reaches prompt + max_tokens +
+        // 2K - 3 when every draft is accepted, so reserve max(K, 2K - 2).
+        // Checked arithmetic throughout.
+        let drafts = self.backend.draft_count();
+        let reserve = drafts.max((2 * drafts).saturating_sub(2));
+        let needed = prompt_tokens
+            .checked_add(max_tokens)
+            .and_then(|sum| sum.checked_add(reserve));
         if needed.is_none_or(|needed| needed > self.max_context) {
             return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) \
+                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus the draft reserve ({reserve}) \
                  exceeds the {}-position context",
                 self.max_context
             )));
@@ -1129,6 +1470,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             generated: 0,
             last_token: 0,
             decoding: false,
+            drafts: Vec::new(),
         });
         Ok(())
     }
@@ -1161,13 +1503,26 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                 (request.id, request.slot, request.prefilled, end)
             };
             let chunk: Vec<i64> = self.requests[index].prompt[start..end].to_vec();
-            let next = self.backend.prefill_chunk(slot, &chunk)?;
+            let (next, drafts) = if self.backend.draft_count() > 0 {
+                // The drafter absorbs every chunk; the last one also
+                // drafts the first round unless the first token already
+                // ends the request (cap 1), as in the serial engine.
+                let request = &self.requests[index];
+                let is_last = end == request.prompt.len();
+                let next_first = (!is_last).then(|| request.prompt[end]);
+                let want_drafts = is_last && request.max_tokens > 1;
+                self.backend
+                    .prefill_chunk_mtp(slot, &chunk, next_first, want_drafts)?
+            } else {
+                (self.backend.prefill_chunk(slot, &chunk)?, Vec::new())
+            };
             let request = &mut self.requests[index];
             request.prefilled = end;
             if end == request.prompt.len() {
                 request.decoding = true;
                 request.generated = 1;
                 request.last_token = next;
+                request.drafts = drafts;
                 events.push(BatchEvent::Token { id, token: next });
                 let stop = self.eos_ids.contains(&i64::from(next));
                 if stop || request.generated >= request.max_tokens {
@@ -1175,6 +1530,10 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                 }
             }
             return Ok(());
+        }
+        if has_decode && self.backend.draft_count() > 0 {
+            self.prefill_turn = true;
+            return self.step_mtp_round(events);
         }
         if has_decode {
             self.prefill_turn = true;
@@ -1219,33 +1578,55 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 }
 
-/// The native batched engine: the scheduler over the two-rank batched
-/// generator. Built from a [`LoadedEngine`] whose MTP drafter must be
-/// absent (batched serving runs without MTP; `sm80-serve` strips it).
+/// The native batched engine without MTP: the scheduler over the
+/// two-rank batched generator.
 pub type NativeBatchedEngine = BatchedScheduler<BatchedGenerator<'static, 'static>>;
 
+/// The native batched engine with MTP (Unit III): the scheduler over
+/// the generator + batched drafter backend.
+pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
+
+/// Builds the batched engine for `sm80-serve --max-batch > 1` from a
+/// normally loaded engine: with a drafter loaded (`--mtp K`) it runs
+/// batched MTP, otherwise plain batched greedy decode. Pipelined
+/// decode applies only without MTP (verify rounds run serially); the
+/// caller logs that combination.
 pub fn native_batched_engine(
     loaded: LoadedEngine,
     config: &EngineConfig,
     max_batch: usize,
     pipeline_decode: bool,
     eos_ids: Vec<i64>,
-) -> Result<NativeBatchedEngine, String> {
-    if loaded.drafter.is_some() {
-        return Err("batched serving does not run the MTP drafter".to_owned());
-    }
-    let mut generator = loaded
-        .generator
+) -> Result<Box<dyn BatchedEngine>, String> {
+    let LoadedEngine {
+        generator, drafter, ..
+    } = loaded;
+    let mut generator = generator
         .into_batched()
         .map_err(|error| error.to_string())?;
-    generator.set_pipeline_decode(pipeline_decode);
-    Ok(BatchedScheduler::new(
-        generator,
-        max_batch,
-        config.prefill_chunk,
-        config.max_context(),
-        eos_ids,
-    ))
+    match drafter {
+        Some(drafter) => {
+            let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
+            let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?;
+            Ok(Box::new(BatchedScheduler::new(
+                backend,
+                max_batch,
+                config.prefill_chunk,
+                config.max_context(),
+                eos_ids,
+            )))
+        }
+        None => {
+            generator.set_pipeline_decode(pipeline_decode);
+            Ok(Box::new(BatchedScheduler::new(
+                generator,
+                max_batch,
+                config.prefill_chunk,
+                config.max_context(),
+                eos_ids,
+            )))
+        }
+    }
 }
 
 pub struct FakeSlot {
@@ -1254,6 +1635,22 @@ pub struct FakeSlot {
     /// The token this slot last produced; its next decode input must equal
     /// it, so a scheduler that feeds one request's token to another fails.
     pub last_output: Option<i32>,
+    /// MTP: the drafts this slot's next round must present, exactly.
+    /// Drafts are prompt-derived, so one request presenting another's
+    /// drafts fails validation.
+    pub drafts: Vec<i32>,
+    /// MTP: the generation index the slot emits next (prefill emits 0).
+    pub generation: usize,
+    /// MTP: committed-position proxy — `prompt_len - 1` after prefill,
+    /// advancing by `accepted + 1` per round, so a wrong accepted
+    /// count committed for the slot diverges from its emitted count.
+    pub position: i64,
+    /// MTP: the accepted count of every round, in order.
+    pub accepts: Vec<usize>,
+    /// MTP: prefill absorb calls witnessed for this slot.
+    pub absorb_calls: usize,
+    /// MTP: rounds completed (drives the planned acceptance cycle).
+    pub round: usize,
 }
 
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
@@ -1264,17 +1661,28 @@ pub struct FakeSlot {
 /// batch and that releases really happen.
 pub struct FakeBatchBackend {
     pub eos_token: i32,
+    /// MTP drafts per round; 0 (the default) keeps plain greedy decode.
+    pub mtp: usize,
     /// 1-indexed prefill/decode call that fails once (error-path tests).
     pub fail_prefill_on_call: Option<usize>,
     pub fail_decode_on_call: Option<usize>,
+    /// 1-indexed MTP round call that fails (error-path tests).
+    pub fail_mtp_on_call: Option<usize>,
     /// Sleep per decode step (lets HTTP tests observe true concurrency).
     pub decode_delay: std::time::Duration,
     pub prefill_calls: usize,
     pub decode_calls: usize,
+    pub mtp_calls: usize,
     pub max_decode_batch: usize,
+    pub max_mtp_batch: usize,
     pub admitted: usize,
     pub released: usize,
     pub slots: std::collections::HashMap<usize, FakeSlot>,
+    /// Slots as they were at release, in release order (test witness
+    /// for per-slot accepts/positions after a request finishes).
+    pub finished_slots: Vec<FakeSlot>,
+    /// Accepted counts of every MTP round call, in call order.
+    pub round_accepts: Vec<Vec<usize>>,
     pub next_slot: usize,
 }
 
@@ -1282,15 +1690,21 @@ impl Default for FakeBatchBackend {
     fn default() -> Self {
         Self {
             eos_token: super::tokenizer::MOCK_EOS,
+            mtp: 0,
             fail_prefill_on_call: None,
             fail_decode_on_call: None,
+            fail_mtp_on_call: None,
             decode_delay: std::time::Duration::ZERO,
             prefill_calls: 0,
             decode_calls: 0,
+            mtp_calls: 0,
             max_decode_batch: 0,
+            max_mtp_batch: 0,
             admitted: 0,
             released: 0,
             slots: std::collections::HashMap::new(),
+            finished_slots: Vec::new(),
+            round_accepts: Vec::new(),
             next_slot: 0,
         }
     }
@@ -1316,6 +1730,36 @@ impl FakeBatchBackend {
         hash ^= (generation as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         33 + (hash % 90) as i32
     }
+
+    /// Drafts the fake drafter produces for a slot about to emit
+    /// generation `generation` in round `round`: the true next tokens
+    /// for a planned prefix, then a token that is certainly wrong, so
+    /// greedy acceptance lands exactly on the planned count. The plan
+    /// cycles through `0..=drafts` across rounds and is offset per
+    /// prompt, so one round mixes different accepted counts and every
+    /// slot's drafts are its own.
+    fn make_drafts(
+        eos_token: i32,
+        prompt: &[i64],
+        generation: usize,
+        round: usize,
+        drafts: usize,
+    ) -> Vec<i32> {
+        let seed = prompt.iter().fold(0usize, |acc, id| {
+            acc.wrapping_add(id.unsigned_abs() as usize)
+        });
+        let planned = (seed + round) % (drafts + 1);
+        (0..drafts)
+            .map(|index| {
+                let target = Self::token(eos_token, prompt, generation + index);
+                if index < planned {
+                    target
+                } else {
+                    target + 1000
+                }
+            })
+            .collect()
+    }
 }
 
 impl BatchBackend for FakeBatchBackend {
@@ -1331,6 +1775,12 @@ impl BatchBackend for FakeBatchBackend {
                 prompt: Vec::new(),
                 decode_count: 0,
                 last_output: None,
+                drafts: Vec::new(),
+                generation: 0,
+                position: -1,
+                accepts: Vec::new(),
+                absorb_calls: 0,
+                round: 0,
             },
         );
         Ok(slot)
@@ -1380,11 +1830,109 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
-        if self.slots.remove(&slot).is_none() {
+        let Some(finished) = self.slots.remove(&slot) else {
             return Err(ApiError::internal("fake backend double release"));
-        }
+        };
+        self.finished_slots.push(finished);
         self.released += 1;
         Ok(())
+    }
+
+    fn draft_count(&self) -> usize {
+        self.mtp
+    }
+
+    fn prefill_chunk_mtp(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
+        self.prefill_calls += 1;
+        if self.fail_prefill_on_call == Some(self.prefill_calls) {
+            return Err(ApiError::internal("fake backend prefill failure"));
+        }
+        let eos = self.eos_token;
+        let drafts = self.mtp;
+        let fake = self
+            .slots
+            .get_mut(&slot)
+            .ok_or_else(|| ApiError::internal("fake backend prefill on a released slot"))?;
+        fake.absorb_calls += 1;
+        fake.prompt.extend_from_slice(token_ids);
+        let token = Self::token(eos, &fake.prompt, 0);
+        if next_first.is_some() {
+            return Ok((token, Vec::new()));
+        }
+        fake.last_output = Some(token);
+        fake.generation = 1;
+        fake.position = fake.prompt.len() as i64 - 1;
+        fake.round = 0;
+        let drafted = if want_drafts {
+            Self::make_drafts(eos, &fake.prompt, 1, 0, drafts)
+        } else {
+            Vec::new()
+        };
+        fake.drafts = drafted.clone();
+        Ok((token, drafted))
+    }
+
+    fn mtp_round(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.mtp_calls += 1;
+        self.max_mtp_batch = self.max_mtp_batch.max(inputs.len());
+        if self.fail_mtp_on_call == Some(self.mtp_calls) {
+            return Err(ApiError::internal("fake backend MTP round failure"));
+        }
+        // Validate every input before mutating any slot: a round that
+        // hands one request another's current token or drafts fails
+        // here, exactly the cross-request mutations the tests inject.
+        for (slot, current, drafts) in inputs {
+            let fake = self
+                .slots
+                .get(slot)
+                .ok_or_else(|| ApiError::internal("fake backend MTP round on a released slot"))?;
+            if fake.last_output.map(i64::from) != Some(*current) {
+                return Err(ApiError::internal(
+                    "fake backend MTP current token is not this slot's last output",
+                ));
+            }
+            if drafts.len() != self.mtp || *drafts != fake.drafts {
+                return Err(ApiError::internal(
+                    "fake backend MTP drafts are not this slot's drafts",
+                ));
+            }
+        }
+        let eos = self.eos_token;
+        let draft_count = self.mtp;
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        for (slot, _, drafts) in inputs {
+            let fake = self.slots.get_mut(slot).expect("validated slot");
+            let target: Vec<i32> = (0..=draft_count)
+                .map(|index| Self::token(eos, &fake.prompt, fake.generation + index))
+                .collect();
+            let accepted = greedy_accept(drafts, &target)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            fake.position += accepted.count as i64 + 1;
+            fake.accepts.push(accepted.count);
+            fake.generation += accepted.emitted.len();
+            fake.last_output = Some(*accepted.emitted.last().expect("round emits"));
+            fake.round += 1;
+            let next_drafts =
+                Self::make_drafts(eos, &fake.prompt, fake.generation, fake.round, draft_count);
+            fake.drafts = next_drafts.clone();
+            outcomes.push(MtpRoundOutcome {
+                emitted: accepted.emitted,
+                accepted: accepted.count,
+                next_drafts,
+            });
+        }
+        self.round_accepts
+            .push(outcomes.iter().map(|outcome| outcome.accepted).collect());
+        Ok(outcomes)
     }
 }
 
@@ -1755,5 +2303,279 @@ mod tests {
         engine.cancel(2).unwrap();
         assert!(engine.submit(4, vec![], 4).is_err());
         assert!(engine.submit(4, vec![1], 0).is_err());
+    }
+
+    fn mock_mtp_scheduler(max_batch: usize) -> MockBatchedEngine {
+        BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 4,
+                ..FakeBatchBackend::default()
+            },
+            max_batch,
+            2,
+            DEFAULT_MAX_CONTEXT,
+            vec![i64::from(super::super::tokenizer::MOCK_EOS)],
+        )
+    }
+
+    /// Single-request MTP reference: one request alone (its rounds run
+    /// with a batch of one), the batched scheduler's serial MTP loop.
+    fn solo_output_mtp(prompt: &[i64], max_tokens: usize) -> (Vec<i32>, Option<bool>) {
+        let mut engine = mock_mtp_scheduler(1);
+        engine.submit(1, prompt.to_vec(), max_tokens).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.backend().max_mtp_batch, 1, "solo run must stay solo");
+        outputs.remove(&1).expect("solo request produced output")
+    }
+
+    #[test]
+    fn batched_mtp_concurrent_matches_solo_mtp_and_plain_greedy() {
+        // Distinct prompts whose fake draft plans start at every
+        // accepted count 0..=4 (seed = prompt sum, plan = seed % 5).
+        let prompts: Vec<Vec<i64>> = vec![
+            vec![7, 10, 11],
+            vec![11, 20, 21],
+            vec![15, 30, 31],
+            vec![4, 50, 51],
+            vec![9, 10, 10],
+            vec![13, 7, 7],
+        ];
+        for count in 2..=6 {
+            let solo_mtp: Vec<_> = prompts[..count]
+                .iter()
+                .map(|prompt| solo_output_mtp(prompt, 64))
+                .collect();
+            // Greedy MTP is lossless: the plain non-MTP solo stream is
+            // the same token for token.
+            for (prompt, expected) in prompts[..count].iter().zip(&solo_mtp) {
+                assert_eq!(*expected, solo_output(prompt, 64), "count={count}");
+            }
+            let mut engine = mock_mtp_scheduler(count);
+            for (index, prompt) in prompts[..count].iter().enumerate() {
+                engine.submit(index as u64 + 1, prompt.clone(), 64).unwrap();
+            }
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            for (index, expected) in solo_mtp.iter().enumerate() {
+                assert_eq!(
+                    outputs.get(&(index as u64 + 1)),
+                    Some(expected),
+                    "request {} of {count} diverged under batched MTP",
+                    index + 1
+                );
+            }
+            let backend = engine.backend();
+            assert_eq!(backend.decode_calls, 0, "MTP mode never plain-decodes");
+            assert_eq!(backend.live_slots(), 0);
+            assert_eq!(backend.released, count);
+            assert_eq!(engine.capacity(), count);
+            // Every request absorbed one drafter call per prefill chunk.
+            for slot in &backend.finished_slots {
+                assert_eq!(slot.absorb_calls, slot.prompt.len().div_ceil(2));
+                // Committed position advances exactly by accepted + 1
+                // per round for this slot.
+                let advanced: i64 = slot.accepts.iter().map(|count| *count as i64 + 1).sum();
+                assert_eq!(slot.position, slot.prompt.len() as i64 - 1 + advanced);
+            }
+            if count == 6 {
+                // Acceptance really varied across the run, including
+                // different counts inside one batched round call.
+                let seen: std::collections::HashSet<usize> =
+                    backend.round_accepts.iter().flatten().copied().collect();
+                assert_eq!(seen, (0..=4).collect(), "every accepted count occurs");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_mtp_join_leave_and_cancel() {
+        // Slow emitter: reply length 6, draft plan starts at 0 accepted
+        // (1, then 2, then 3 tokens per round), so it is still decoding
+        // when the second request's prefill completes and their rounds
+        // really do batch together.
+        let slow = vec![7, 1, 2];
+        let joiner = vec![11, 20, 21];
+        let mut engine = mock_mtp_scheduler(2);
+        engine.submit(1, slow.clone(), 64).unwrap();
+        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+            std::collections::HashMap::new();
+        let mut events = Vec::new();
+        while outputs.get(&1).map_or(0, |(tokens, _)| tokens.len()) < 2 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs.entry(id).or_default().0.push(token);
+                }
+            }
+        }
+        engine.submit(2, joiner.clone(), 64).unwrap();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], solo_output_mtp(&slow, 64));
+        assert_eq!(outputs[&2], solo_output_mtp(&joiner, 64));
+        assert_eq!(
+            engine.backend().max_mtp_batch,
+            2,
+            "the joined requests' rounds must batch: {:?}",
+            engine.backend().round_accepts
+        );
+        assert_eq!(engine.backend().live_slots(), 0);
+
+        // Cancel mid-stream releases the slot; the survivor is
+        // unaffected and a later request reuses the freed slots.
+        let keep = vec![15, 30, 31];
+        let mut engine = mock_mtp_scheduler(2);
+        engine.submit(1, keep.clone(), 64).unwrap();
+        engine.submit(2, vec![9, 10, 10], 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            engine.step(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs
+                        .entry(id)
+                        .or_insert((Vec::new(), None))
+                        .0
+                        .push(token);
+                }
+            }
+        }
+        assert_eq!(engine.backend().live_slots(), 2);
+        engine.cancel(2).unwrap();
+        assert_eq!(engine.backend().live_slots(), 1);
+        assert_eq!(engine.capacity(), 1);
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], solo_output_mtp(&keep, 64));
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.backend().admitted, engine.backend().released);
+    }
+
+    #[test]
+    fn batched_mtp_error_leaves_slots_releasable() {
+        let prompt_a = vec![6, 90, 91, 92];
+        let prompt_b = vec![5, 95, 96, 97, 98];
+        let mut engine = mock_mtp_scheduler(2);
+        engine.backend_mut().fail_mtp_on_call = Some(1);
+        engine.submit(1, prompt_a.clone(), 64).unwrap();
+        engine.submit(2, prompt_b.clone(), 64).unwrap();
+        let mut events = Vec::new();
+        let mut error = None;
+        for _ in 0..100 {
+            match engine.step(&mut events) {
+                Ok(()) => events.clear(),
+                Err(failed) => {
+                    error = Some(failed);
+                    break;
+                }
+            }
+        }
+        assert_eq!(error.expect("injected MTP failure").status, 500);
+        engine.cancel(1).unwrap();
+        engine.cancel(2).unwrap();
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.capacity(), 2);
+        engine.backend_mut().fail_mtp_on_call = None;
+        engine.submit(3, prompt_a.clone(), 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&3], solo_output_mtp(&prompt_a, 64));
+    }
+
+    #[test]
+    fn batched_mtp_caps_length_and_reserves_draft_positions() {
+        // A cap inside a round's emitted tokens truncates exactly.
+        let mut engine = mock_mtp_scheduler(2);
+        engine.submit(1, vec![7, 1, 2], 3).unwrap();
+        engine.submit(2, vec![11, 3, 4], 1).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1].0, solo_output_mtp(&[7, 1, 2], 3).0);
+        assert_eq!(outputs[&1].0.len(), 3);
+        assert_eq!(outputs[&1].1, Some(false), "cap is length, not stop");
+        assert_eq!(outputs[&2].0.len(), 1, "cap 1 ends at the prefill token");
+        // Validation reserves the draft positions the verify touches.
+        let tight = BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 4,
+                ..FakeBatchBackend::default()
+            },
+            2,
+            2,
+            32,
+            vec![i64::from(super::super::tokenizer::MOCK_EOS)],
+        );
+        // K = 4 reserves max(K, 2K - 2) = 6 (the finishing round's draft chain).
+        assert!(tight.validate(20, 6).is_ok(), "20 + 6 + 6 reserved fits 32");
+        assert_eq!(tight.validate(20, 7).unwrap_err().status, 400);
+        assert_eq!(tight.validate(27, usize::MAX).unwrap_err().status, 400);
+    }
+
+    /// The fake itself is the mutation oracle: a round presenting one
+    /// slot with another slot's drafts (or current token) must fail,
+    /// and a correct round must land on each slot's own planned
+    /// accepted count and committed position.
+    #[test]
+    fn fake_mtp_backend_rejects_other_slots_drafts_and_tokens() {
+        let mut backend = FakeBatchBackend {
+            mtp: 4,
+            ..FakeBatchBackend::default()
+        };
+        let a = backend.admit().unwrap();
+        let b = backend.admit().unwrap();
+        let prompt_a = vec![7, 10, 11]; // seed 28: first-round plan 3
+        let prompt_b = vec![11, 20, 21]; // seed 52: first-round plan 2
+        let (token_a, drafts_a) = backend.prefill_chunk_mtp(a, &prompt_a, None, true).unwrap();
+        let (token_b, drafts_b) = backend.prefill_chunk_mtp(b, &prompt_b, None, true).unwrap();
+        assert_ne!(drafts_a, drafts_b);
+        let eos = backend.eos_token;
+        // Swapped drafts and swapped currents are both rejected, and a
+        // rejected round mutates neither slot.
+        assert!(
+            backend
+                .mtp_round(&[
+                    (a, i64::from(token_a), drafts_b.clone()),
+                    (b, i64::from(token_b), drafts_a.clone()),
+                ])
+                .is_err(),
+            "request a carrying request b's drafts must fail"
+        );
+        assert!(
+            backend
+                .mtp_round(&[
+                    (a, i64::from(token_b), drafts_a.clone()),
+                    (b, i64::from(token_a), drafts_b.clone()),
+                ])
+                .is_err(),
+            "request a carrying request b's current token must fail"
+        );
+        assert!(backend.slots[&a].accepts.is_empty());
+        assert_eq!(backend.slots[&a].position, 2);
+        // The correct round accepts each slot's own planned count,
+        // different counts in the same call, and commits each slot's
+        // own position.
+        let outcomes = backend
+            .mtp_round(&[
+                (a, i64::from(token_a), drafts_a),
+                (b, i64::from(token_b), drafts_b),
+            ])
+            .unwrap();
+        assert_eq!(outcomes[0].accepted, 3);
+        assert_eq!(outcomes[1].accepted, 2);
+        let stream_a: Vec<i32> = (1..=4)
+            .map(|generation| FakeBatchBackend::token(eos, &prompt_a, generation))
+            .collect();
+        assert_eq!(
+            outcomes[0].emitted, stream_a,
+            "emitted is the greedy stream"
+        );
+        assert_eq!(backend.slots[&a].position, 2 + 4);
+        assert_eq!(backend.slots[&b].position, 2 + 3);
+        assert_eq!(backend.slots[&a].accepts, [3]);
+        assert_eq!(backend.slots[&b].accepts, [2]);
+        backend.release(a).unwrap();
+        backend.release(b).unwrap();
+        assert_eq!(backend.live_slots(), 0);
     }
 }

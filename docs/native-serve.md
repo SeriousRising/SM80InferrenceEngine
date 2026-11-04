@@ -30,7 +30,8 @@ Generation stops on the checkpoint EOS ids (union of `config.json` and
 `generation_config.json`, or `--eos-id`): `finish_reason` is `"stop"`,
 else `"length"` at the cap. `usage` counts templated prompt tokens and
 every generated token including a terminating EOS, which renders no text.
-Prompt + `max_tokens` + MTP drafts past `--max-context` is a 400 before
+Prompt + `max_tokens` + MTP drafts (K, or max(K, 2K - 2) under
+`--max-batch` > 1) past `--max-context` is a 400 before
 any streaming starts. A `max_tokens`/`max_completion_tokens` above
 `--max-context` at all (including huge values like `2^64-1`) is already
 a 400 at parse time, before allocation; oversized bodies (>8 MiB) are

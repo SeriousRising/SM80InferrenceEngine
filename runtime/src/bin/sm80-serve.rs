@@ -48,8 +48,8 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256)\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
-                     --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time with MTP; >1 runs continuous batching without MTP or --pp-overlap-prefill; docs/batched-serving.md)\n\
-                     --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1; default off)\n\
+                     --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; --pp-overlap-prefill ignored at >1; docs/batched-serving.md)\n\
+                     --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --allow-nongreedy-as-greedy  accept sampling requests (temperature/top_p/top_k/penalties) and run them greedily anyway; default is a 400\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -154,12 +154,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
         if batched {
             let max_batch = arguments.max_batch;
             let prefill_chunk = arguments.engine.prefill_chunk;
-            eprintln!("batched serving: up to {max_batch} concurrent requests");
+            let mtp = arguments.engine.mtp;
+            eprintln!("batched serving: up to {max_batch} concurrent requests, MTP drafts {mtp}");
             (
                 spawn_worker_batched(move || {
                     Ok((
                         Box::new(BatchedScheduler::new(
-                            FakeBatchBackend::default(),
+                            FakeBatchBackend {
+                                mtp,
+                                ..FakeBatchBackend::default()
+                            },
                             max_batch,
                             prefill_chunk,
                             max_context,
@@ -191,29 +195,29 @@ async fn run() -> Result<(), Box<dyn Error>> {
     } else if batched {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
-        // Batched decode has no drafter and prefills serially per
-        // request, so MTP and overlapped prefill do not apply. Strip
-        // them here (after finish() validated the flags as given) so the
-        // load never builds a drafter batched mode would not run.
+        // Batched serving keeps MTP (Unit III): with `--mtp K` the
+        // drafter loads as usual and each request drafts in its own
+        // drafter slot. Prefill is still serial per request, so
+        // overlapped prefill does not apply, and pipelined decode does
+        // not apply to MTP verify rounds (they run serially).
         let mut config = arguments.engine.clone();
-        if config.mtp > 0 {
-            eprintln!(
-                "--max-batch {}: MTP disabled (batched decode runs without a drafter)",
-                arguments.max_batch
-            );
-        }
-        config.mtp = 0;
-        config.mtp_package = None;
-        config.draft_vocab_file = None;
-        config.draft_vocab_size = None;
-        config.options.draft_head = sm80_runtime::executor::DraftHead::Bf16;
         if config.pp_overlap_prefill {
             eprintln!("--max-batch > 1: --pp-overlap-prefill ignored (prefill is serial)");
             config.pp_overlap_prefill = false;
         }
+        if config.mtp > 0 && arguments.pipeline_decode {
+            eprintln!(
+                "--max-batch > 1 with --mtp {}: --pp-pipeline-decode ignored \
+                 (batched MTP verify rounds run serially)",
+                config.mtp
+            );
+        }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, pipeline decode {}",
-            arguments.max_batch, config.prefill_chunk, arguments.pipeline_decode
+            "batched serving: up to {} concurrent requests, prefill chunk {}, pipeline decode {}, MTP drafts {}",
+            arguments.max_batch,
+            config.prefill_chunk,
+            arguments.pipeline_decode && config.mtp == 0,
+            config.mtp
         );
         let max_batch = arguments.max_batch;
         let pipeline_decode = arguments.pipeline_decode;
@@ -229,7 +233,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     eos.clone(),
                 )?;
                 Ok((
-                    Box::new(engine) as Box<dyn sm80_runtime::serve::BatchedEngine>,
+                    engine,
                     Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
                 ))
             })

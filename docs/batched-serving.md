@@ -437,3 +437,199 @@ steps per rank per round double the weight traffic and cancel the overlap.
 Pipelining can only pay off when each group alone is large enough that step
 time grows with M. Keep `--pp-pipeline-decode` off; batched MTP verify
 (1 + k rows per request per weight read) is the next throughput lever.
+
+## Stage 3 (Unit III): batched MTP speculative decoding
+
+CPU/mock complete; no GPU run has been executed. `sm80-serve --max-batch N
+--mtp K` (N > 1) now keeps MTP: the drafter loads exactly as at `--max-batch
+1` (this supersedes stage 1's startup stripping described above), and decode
+rounds verify 1 + K rows per request in one flattened step per weight read —
+the lever the stage-2 result pointed at. Without `--mtp`, batched serving is
+stages 1+2 unchanged. `--max-batch 1` and `sm80-generate` are untouched.
+`--pp-pipeline-decode` with MTP is ignored with a log line (verify rounds
+run serially); without MTP it works as in stage 2.
+
+### Design
+
+Same three layers, extended:
+
+- **`BatchedGenerator::verify_step`** (`runtime/src/executor/generate.rs`)
+  is the batched form of `TwoRankGenerator::verify_round`: every decoding
+  request contributes `[current, drafts...]` (1 + K rows, K uniform across
+  the batch) to one flattened generation step per rank — N · (1 + K) rows,
+  40 at N=8/K=4, at most `MAX_FLAT_ROWS` = 80. The PP payload covers all
+  rows in host and peer (`copy_peer_payload_into_inputs_batch`) modes.
+  Each request's drafts are greedily accepted against its own rank-1
+  per-row argmax (`head_multi`), and both ranks commit that request
+  through its own accepted count via `commit_many`, so the existing
+  per-slot MTP rollback snapshots (GDN conv/recurrent, PLE) restore
+  exactly the state a plain chunk of `[current, accepted drafts...]` would
+  leave, per slot independently. `prefill_chunk_mtp` adds rank 1's
+  per-token multi rows to the serial prefill chunk for the drafter absorb
+  (and errors when they are missing rather than absorbing nothing). The
+  error contract is stage 1's: a failed verify resolves every involved
+  pending step before returning.
+- **`BatchedMtpDrafter`** (`runtime/src/executor/mtp.rs`) is the
+  multi-slot form of `MtpDrafter` over the same layer-48 executor: each
+  served request admits its own drafter slot with its own `base_position`
+  and identical rewind semantics (MtpDrafter::into_batched converts a
+  normally loaded drafter). Drafting flattens across requests instead of
+  one drafter call per request: the absorb step is one generation step
+  holding every request's `accepted + 1` new rows (eager when the counts
+  differ per request, graphed when they are uniform), and each chained draft position is one
+  flattened 1-row-per-request step. Prefill absorb stays single-request,
+  keeping the 80-row prompt-chunk allowance.
+- **`BatchedMtpBackend`** (`runtime/src/serve/engine.rs`) pairs the two
+  behind the scheduler's `BatchBackend`: admission takes a target pair
+  plus a drafter slot (a failed drafter admit releases the target pair);
+  prefill chunks run `prefill_chunk_mtp` and absorb into the request's
+  drafter slot, drafting the first round on the last chunk; an MTP round
+  is one `verify_step` plus one `draft_next_round` across every decoding
+  request (next drafts are drafted for all, discarded for requests the
+  round finished). The scheduler keeps each request's drafts with the
+  request, emits each round's tokens truncated at the cap and first EOS
+  (the serial engine's rule), reserves max(K, 2K - 2) speculative positions
+  in context validation (the finishing round's wasted draft chain; the
+  serial `--max-batch 1` path reserves K), and releases drafter + target slots together at finish,
+  cancel, or disconnect. Acceptance counters accumulate per
+  request-round and log every 256 rounds (`mean accepted`, `mean emitted`
+  tokens/round) in the serve log.
+- CUDA graphs: verify steps are uniform (batch N, 1 + K rows) and draft
+  chain steps are uniform (N, 1 row), so both key into their own buckets
+  under the existing (batch, tokens-per-request) key, 256-bucket cap and
+  1 GiB free-memory floor; absorb steps (uneven rows) and prefill stay
+  eager, as before.
+
+Correctness is the serial MTP argument per request — greedy acceptance is
+lossless up to numerics — plus stage 1's M-dependent-numerics caveat at the
+new flattened row counts (up to M = 80 on the target, M = N on the drafter
+chain): batched-MTP ids must equal the same request's non-MTP greedy ids,
+else diverge only at a proven 1-step near-tie (§Correctness argument).
+
+Limits: draft count is uniform across the batch (one K for every request);
+an uneven absorb step runs eager (uneven rows cannot capture); next-round
+drafts are computed for requests that finish in the same round (one wasted
+draft round per finished request, which is why validation reserves
+max(K, 2K - 2) positions); rank-0 host-row prefetch during drafting
+(Unit PP's hook) is not wired into the batched drafter yet; prefill still
+alternates serially with rounds as in stage 1.
+
+### CPU evidence
+
+Mock-backed, in `cargo test`:
+
+- `executor::tests::batched_mtp_verify_*`: three requests in one verify
+  step accept 0, 4 and 2 drafts against queued per-row argmax (host and
+  peer), committing each slot to prefill + accepted + 1 on both ranks,
+  with a flattened 15-row `lm_argmax` witness and per-request peer copies;
+  a second round runs on the rolled-back state. The routing test asserts
+  each slot's staged `[current, drafts...]` rows on both ranks, the
+  row-to-request map, and per-request payload rows (host uploads) or peer
+  copy offsets. Injected copy/download failures leave every request
+  releasable and the generator reusable; the (batch 2, 5 rows) verify
+  shape captures its own graph buckets.
+- `executor::tests::batched_mtp_drafter_*`: two slots absorb uneven row
+  counts in one flattened step, draft a round with different accepted
+  counts, and rewind independently (absorbing one slot never moves the
+  other's base/committed positions); a released slot re-admits fresh; an
+  injected download failure leaves both slots releasable.
+- `executor::tests::batched_mtp_backend_*`: the full stack (real
+  generator + drafter on the mock driver): chunked prefill absorb, one
+  verify round (accepts 4 and 2), per-slot target and drafter positions,
+  acceptance stats (2 rounds, 6 accepted, 8 emitted), and an injected
+  failure after which both slots release — no pending step on any of the
+  three executors.
+- `serve::engine::tests::batched_mtp_*` (fake backend whose tokens are a
+  pure function of prompt + generation, whose drafts are the true prefix
+  then a certainly-wrong token, and which rejects any slot presented with
+  another slot's drafts or current token): for 2..=6 concurrent requests,
+  batched MTP output equals per-request single-request MTP and equals
+  plain non-MTP greedy; accepted counts cover 0..=4; per-slot committed
+  positions advance by exactly accepted + 1; join mid-stream really
+  batches rounds (`max_mtp_batch` 2); cancel releases and frees capacity;
+  an injected round failure leaves every slot releasable and fresh work
+  solo-identical; caps truncate inside a round and validation reserves
+  the draft positions. `fake_mtp_backend_rejects_other_slots_*` pins the
+  fake as the cross-request mutation oracle directly.
+- `serve::http::tests::batched_mtp_concurrent_*`: concurrent HTTP text
+  equals sequential text (and usage counts) through the MTP fake,
+  including streaming.
+- Mutation checks run during development (reverted after): swapping two
+  requests' drafts in the scheduler fails the join test with the fake's
+  "not this slot's drafts"; committing accepted + 1 in `verify_step`
+  fails the executor position asserts ((4,4) vs (3,3)) and the backend
+  test; rotating verify token rows across requests fails the routing
+  test.
+
+### GPU recipe and gates (not run)
+
+Approved VM131 window, `$ENGINE` from §GPU recipe above plus the MTP flags
+(best-known set from docs/native-serve.md). Build this branch, then:
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+MTP="--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json"
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 8 $MTP $ENGINE > "$GEN/iii-serve-b8-mtp4.log" 2>&1 &
+server=$!
+curl -fsS http://127.0.0.1:18431/health || exit
+(cd .. && python3 tools/bench_suite.py \
+  --base-url http://127.0.0.1:18431/v1 \
+  --label native-iii-b8-mtp4 --cells decode_c1_256,decode_c8 \
+  --sampling greedy-nothink \
+  --output .local/generation/iii-bench-b8-mtp4.json) || exit
+kill -TERM "$server"; wait "$server" || true
+```
+
+Required gates:
+
+1. Throughput: report `decode_c1_256` and `decode_c8` aggregate tok/s
+   against stage 2's 69.0 / 252.5 (no MTP) and vLLM's ~445 c8; the same
+   server log's `batched MTP acceptance` lines give mean accepted per
+   round and mean emitted tokens/round — expect the single-stream
+   regime (~2.4-2.6 accepted, ~3.4-3.6 emitted), and aggregate c8 rising
+   by roughly mean-emitted over the non-MTP row count. Any bench error,
+   `/health` 503, or unfinished request log line is a failure. Also
+   check the periodic graph-counter lines: steady-state verify (b8 at 5
+   rows) and draft-chain shapes must replay after capture; absorb steps
+   staying eager is expected.
+2. Ids: the six prompts solo vs all-concurrent on the `--max-batch 8
+   --mtp 4` server (stage-1 §2 procedure), and solo against
+   `--max-batch 1` with the same MTP flags, and against non-MTP greedy:
+   identical everywhere, else only a proven 1-step `PASS_NEAR_TIE` (solo
+   margins via `sm80-generate --record-margins`, both with and without
+   `--mtp 4`). An unexplained divergence is a slot/routing bug. Repeat
+   the concurrent pass with `--pp-peer off`.
+3. Reset: the stage-1 §3 sequence on the MTP server (hash, concurrent
+   2,629-token request, concurrent aborted stream, hash again, eight
+   concurrent hashes) — byte-identical replies and ids, health 200,
+   every slot (target and drafter) reusable.
+4. Controls: `--max-batch 8` without `--mtp` reproduces stage 2's 252.5
+   row (same binary, MTP flags dropped); `--max-batch 1` with the full
+   MTP flag set reproduces the recorded single-stream numbers and ids;
+   `sm80-generate` steam/long ids identical to main. `--pp-pipeline-decode`
+   with `--mtp 4` logs that it is ignored and still serves correctly.
+
+## Stage 3 GPU results (VM131, 2026-11-04)
+
+`.local/run-iii.sh` (11fd615 binary; later commits change validation, tests
+and docs only) and `.local/run-iii-margins.sh`; `--max-batch 8 --mtp 4`.
+
+- `bench_suite --sampling greedy-nothink`: decode_c1_256 142.1 tok/s (decode
+  median 143.1), decode_c8 308.1 tok/s aggregate (per-user decode median 53.3,
+  range 34.5-66.4; prefill median 130 prompt tok/s). Without MTP (stage 2):
+  69.0 and 252.5. vLLM: ~150 and ~445.
+- Acceptance logged by the server: 2.27 of 4 drafts, 3.27 tokens per
+  request-round (5,888 request-rounds).
+- Ids: solo MTP vs plain greedy (GGG solo) identical on short and TCP; hash
+  (token 43, gap 0), steam (token 78, gap 1), poem (token 27, gap 1) and water
+  (token 47, gap 0) diverge where MTP's 1+K-row verify picked the plain run's
+  runner-up.
+- Reset check passes (hash reply identical around a 2,629-token request, 2.83 s,
+  and an aborted stream).
+- Graphs replay in steady state (rank 0: b1 1,215 replays / 11 eager, b8 393+).
+
+Per-user decode is now close to vLLM; the aggregate gap is the ramp: requests
+prefill one at a time, alternating with decode rounds, so late arrivals start
+decoding late. Batched prefill admission is the next lever.
