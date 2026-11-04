@@ -1,11 +1,14 @@
 //! HTTP front door for sm80-serve: a tokio/hyper server whose chat
 //! requests are handed to one dedicated worker thread that owns the
-//! engine and tokenizer. By default the engine is single-sequence and
-//! requests run one at a time; with `--max-batch > 1` the batched
-//! worker (`spawn_worker_batched`) decodes up to that many requests
-//! together. Either way up to `max_queued` more wait and the rest get
-//! 429 with `Retry-After: 1` (the same contract `sm80-frontend`
-//! admission uses).
+//! engine and the admission tokenizer. By default the engine is
+//! single-sequence and requests run one at a time; with
+//! `--max-batch > 1` the batched worker (`spawn_worker_batched`)
+//! decodes up to that many requests together. Either way a dedicated
+//! detokenization thread owns decode and SSE event delivery, so the
+//! engine thread never waits on the tokenizer between rounds (Unit
+//! MMM batched, Unit QQQ serial), and up to `max_queued` more wait
+//! while the rest get 429 with `Retry-After: 1` (the same contract
+//! `sm80-frontend` admission uses).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -143,9 +146,23 @@ impl Drop for WorkerHandle {
 /// (the native engine is loaded there and never moves: its executors
 /// are not `Send`), and its failure is reported before this returns, so
 /// a bad checkpoint/tokenizer is a startup error, not a dead server.
+/// The factory returns **two** tokenizers (Unit QQQ, as the batched
+/// worker does since Unit MMM): one for prompt encoding, which stays
+/// on the engine thread, and one moved to the detokenization thread,
+/// which owns decode and event delivery so the engine thread never
+/// waits on it between generation rounds. Each is its own helper
+/// process.
 pub fn spawn_worker<F>(eos_ids: Vec<i64>, factory: F) -> Result<WorkerHandle, String>
 where
-    F: FnOnce() -> Result<(Box<dyn Engine>, Box<dyn Tokenizer>), String> + Send + 'static,
+    F: FnOnce() -> Result<
+            (
+                Box<dyn Engine>,
+                Box<dyn Tokenizer>,
+                Box<dyn Tokenizer + Send>,
+            ),
+            String,
+        > + Send
+        + 'static,
 {
     let (tx, rx) = std_mpsc::channel::<Job>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
@@ -154,23 +171,36 @@ where
     let thread = {
         let dead = Arc::clone(&dead);
         std::thread::spawn(move || {
-            let (mut engine, mut tokenizer) = match factory() {
-                Ok(pair) => {
+            let (mut engine, mut tokenizer, detok_tokenizer) = match factory() {
+                Ok(triple) => {
                     let _ = ready_tx.send(Ok(()));
-                    pair
+                    triple
                 }
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
                     return;
                 }
             };
+            let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer);
+            let mut next_id: u64 = 1;
+            let mut fatal = false;
             while let Ok(job) = rx.recv() {
+                let id = next_id;
+                next_id += 1;
                 // A panic (e.g. capacity overflow) or a fatal engine
                 // error stops the worker instead of wedging it: health
                 // goes 503 and later requests get 503, never a process
                 // that looks alive but can only 500.
-                let fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_job(job, engine.as_mut(), tokenizer.as_mut(), &eos_ids)
+                let job_fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_job(
+                        job,
+                        id,
+                        engine.as_mut(),
+                        tokenizer.as_mut(),
+                        &eos_ids,
+                        &detok_tx,
+                        &notice_rx,
+                    )
                 })) {
                     Ok(fatal) => fatal,
                     Err(_) => {
@@ -178,10 +208,25 @@ where
                         true
                     }
                 };
-                if fatal {
-                    dead.store(true, Ordering::Relaxed);
+                if job_fatal {
+                    fatal = true;
                     break;
                 }
+            }
+            if fatal {
+                dead.store(true, Ordering::Relaxed);
+            }
+            // Free queued requests now (they get their 500) instead of after
+            // the detok drain below, as the batched worker does.
+            drop(rx);
+            // Closing the message channel drains and ends the detok
+            // thread (queued finishes/failures still deliver); the
+            // join waits out that drain, exactly as in the batched
+            // worker (see `spawn_worker_batched` for the bound).
+            drop(detok_tx);
+            if detok_thread.join().is_err() {
+                eprintln!("sm80-serve: detokenization thread panicked; marking engine dead");
+                dead.store(true, Ordering::Relaxed);
             }
         })
     };
@@ -302,13 +347,36 @@ impl WindowDetokenizer {
     }
 }
 
-/// Returns true when the engine must be marked dead (executor error:
-/// state may hold an uncommitted step and `reset()` cannot be trusted).
+/// Why the serial emit callback aborted a generation (Unit QQQ). The
+/// callback no longer detokenizes; it forwards each committed batch to
+/// the detokenization thread and aborts on the HTTP disconnect flag,
+/// on a detok notice for this request (its decode failed or its text
+/// could no longer be delivered — the detok thread already sent the
+/// terminal event), or when the detok thread itself is gone.
+enum SerialAbort {
+    Cancel,
+    DetokNotice,
+    DetokGone,
+}
+
+/// Runs one serial job: admission (encode, validate, `Started`) stays
+/// on the engine thread, then every committed batch is forwarded to
+/// the detokenization thread (Unit QQQ) — one `Tokens` per engine
+/// batch, the same grouping the old inline `push_batch` calls used —
+/// and the engine thread steps again immediately. It never calls
+/// `decode`. The engine reset is unchanged: it happens inside the
+/// next `generate`, which may now start while this request's detok
+/// work is still queued. Returns true when the engine must be marked
+/// dead (executor error: state may hold an uncommitted step and
+/// `reset()` cannot be trusted; or the detok thread is gone).
 fn run_job(
     job: Job,
+    id: u64,
     engine: &mut dyn Engine,
     tokenizer: &mut dyn Tokenizer,
     eos_ids: &[i64],
+    detok: &std_mpsc::Sender<DetokMsg>,
+    notices: &std_mpsc::Receiver<DetokNotice>,
 ) -> bool {
     let Job {
         request,
@@ -317,6 +385,10 @@ fn run_job(
         _inflight,
     } = job;
     let send = |event: Event| events.send(event).is_ok();
+    // Notices queued before this job belong to earlier requests whose
+    // engine work already ended; the detok thread already delivered
+    // their terminal events, so they free nothing here.
+    while notices.try_recv().is_ok() {}
     if cancel.load(Ordering::Relaxed) {
         let _ = send(Event::Aborted);
         return false;
@@ -338,75 +410,101 @@ fn run_job(
     if !send(Event::Started { prompt_tokens }) {
         return false;
     }
-    // Capped upfront allocation: max_tokens is parse-bounded by the
-    // context, but never trust it with a raw with_capacity again.
-    let mut ids: Vec<i32> = Vec::with_capacity(request.max_tokens.min(1024));
-    let mut detokenizer = WindowDetokenizer::new();
-    let mut completion_tokens = 0usize;
-    let mut decode_error: Option<TokenizerError> = None;
-    let mut cancelled = false;
+    // Hand text delivery to the detokenization thread. This thread is
+    // the channel's only sender of per-request messages and generates
+    // only after admission, so Register always lands before this
+    // request's first Tokens.
+    let registered = detok.send(DetokMsg::Register {
+        id,
+        events: events.clone(),
+        prompt_tokens,
+        started,
+        inflight: _inflight,
+    });
+    if registered.is_err() {
+        let _ = send(Event::Failed(ApiError::internal(
+            "detokenization thread is not running",
+        )));
+        return true;
+    }
+    let mut abort: Option<SerialAbort> = None;
     let outcome = engine.generate(&prompt_ids, request.max_tokens, eos_ids, &mut |batch| {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
+        // A notice for this request means its slot must free now;
+        // notices for earlier ids are stale and ignored.
+        while let Ok(notice) = notices.try_recv() {
+            if notice.id == id {
+                abort = Some(SerialAbort::DetokNotice);
+            }
+        }
+        if abort.is_some() {
             return false;
         }
-        ids.extend_from_slice(batch);
-        completion_tokens += batch.len();
-        match detokenizer.push_batch(&mut *tokenizer, &ids) {
-            Ok(delta) => delta.is_empty() || events.send(Event::Delta(delta)).is_ok(),
-            Err(error) => {
-                decode_error = Some(error);
+        if cancel.load(Ordering::Relaxed) {
+            abort = Some(SerialAbort::Cancel);
+            return false;
+        }
+        match detok.send(DetokMsg::Tokens {
+            id,
+            tokens: batch.to_vec(),
+        }) {
+            Ok(()) => true,
+            Err(_) => {
+                abort = Some(SerialAbort::DetokGone);
                 false
             }
         }
     });
-    let log = |status: &str, detokenizer: &WindowDetokenizer| {
-        eprintln!(
-            "sm80-serve request: status={status} prompt_tokens={prompt_tokens} \
-             completion_tokens={completion_tokens} generated_ids={ids:?} \
-             detokenize_ms={:.3} decode_calls={} total_ms={:.3}",
-            detokenizer.decode_time.as_secs_f64() * 1e3,
-            detokenizer.decode_calls,
-            started.elapsed().as_secs_f64() * 1e3,
-        );
-    };
     match outcome {
         Ok(GenerateOutcome::Finished { stop }) => {
-            let (text, tail) = match detokenizer.finish(tokenizer, &ids) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    log("detokenize_failed", &detokenizer);
-                    let _ = send(Event::Failed(tokenizer_api_error("detokenization", error)));
-                    return false;
-                }
-            };
-            log(if stop { "stop" } else { "length" }, &detokenizer);
-            if !tail.is_empty() && !send(Event::Delta(tail)) {
-                return false;
-            }
-            let _ = send(Event::Finished {
-                finish_reason: if stop { "stop" } else { "length" },
-                prompt_tokens,
-                completion_tokens,
-                text,
-            });
-            false
-        }
-        Ok(GenerateOutcome::Aborted) => {
-            if let Some(error) = decode_error {
-                log("detokenize_failed", &detokenizer);
-                let _ = send(Event::Failed(tokenizer_api_error("detokenization", error)));
-            } else {
-                let _ = cancelled;
-                log("aborted", &detokenizer);
-                let _ = send(Event::Aborted);
+            // The FIFO channel keeps Finish after this request's last
+            // Tokens batch, so the detok thread's final decode sees
+            // every id. If a decode failure already removed the detok
+            // state, Finish is a no-op there and the client already
+            // has its Failed event.
+            if detok.send(DetokMsg::Finish { id, stop }).is_err() {
+                let _ = send(Event::Failed(ApiError::internal(
+                    "detokenization thread is not running",
+                )));
+                return true;
             }
             false
         }
+        Ok(GenerateOutcome::Aborted) => match abort {
+            // The detok thread normally already sent this request's
+            // terminal event (decode Failed, or a dropped stream); Abort is
+            // a no-op for a closed id and still terminates a misattributed one.
+            Some(SerialAbort::DetokNotice) => {
+                let _ = detok.send(DetokMsg::Abort { id });
+                false
+            }
+            Some(SerialAbort::DetokGone) => {
+                let _ = send(Event::Failed(ApiError::internal(
+                    "detokenization thread is not running",
+                )));
+                true
+            }
+            // Client disconnect (or an engine abort with no recorded
+            // cause): the detok state still needs its terminal.
+            Some(SerialAbort::Cancel) | None => {
+                let _ = detok.send(DetokMsg::Abort { id });
+                false
+            }
+        },
         Err(error) => {
-            log("engine_failed", &detokenizer);
-            eprintln!("sm80-serve: engine failed mid-request ({error}); marking engine dead");
-            let _ = send(Event::Failed(error));
+            // Fatal, delivered through the detok queue so this
+            // request's already-queued deltas precede the failure,
+            // exactly as the batched worker's `fail_all` does. If the
+            // detok thread itself is gone, fail the request directly.
+            if detok
+                .send(DetokMsg::FailAll {
+                    ids: vec![id],
+                    error: error.clone(),
+                })
+                .is_err()
+            {
+                eprintln!("sm80-serve: engine failed mid-request ({error}); marking engine dead");
+                let _ = send(Event::Failed(error));
+            }
             true
         }
     }
@@ -483,13 +581,16 @@ impl DetokState {
     }
 }
 
-/// The detokenization thread: sole owner of its tokenizer instance
-/// (a second helper process; admission encoding keeps its own on the
-/// engine thread). Applies one `WindowDetokenizer::push_batch` per
-/// request per scheduler step — the grouping `run_job` uses per
-/// engine batch — plus one final `finish`. Under MTP a step batch can
-/// hold several tokens, so SSE deltas are coarser than the old
-/// per-token synchronous loop's; the concatenated text is unchanged.
+/// The detokenization thread, shared by the serial worker (Unit QQQ)
+/// and the batched worker (Unit MMM): sole owner of its tokenizer
+/// instance (a second helper process; admission encoding keeps its
+/// own on the engine thread). Applies one
+/// `WindowDetokenizer::push_batch` per `Tokens` message — one engine
+/// batch in the serial worker, one scheduler step's tokens for the
+/// request in the batched worker — plus one final `finish`. Under
+/// batched MTP a step batch can hold several tokens, so SSE deltas
+/// are coarser than the old per-token synchronous loop's; the
+/// concatenated text is unchanged.
 /// Exits when every `DetokMsg` sender drops, after draining queued
 /// messages. Each queued message can cost one decode, bounded by the
 /// tokenizer helper's read timeout, so a helper that keeps wedging
@@ -581,7 +682,7 @@ fn run_detok_loop(
                 }
             }
             DetokMsg::FailAll { ids, error } => {
-                eprintln!("sm80-serve: batched engine failed ({error}); marking engine dead");
+                eprintln!("sm80-serve: engine failed ({error}); marking engine dead");
                 for id in ids {
                     if let Some(state) = states.remove(&id) {
                         state.log("engine_failed");
@@ -1317,10 +1418,27 @@ mod tests {
         tokenizer: MockTokenizer,
         config: ServeConfig,
     ) -> Harness {
+        // `tokenizer` is the admission (encode) instance; detokenization
+        // gets its own plain mock on its own thread (Unit QQQ).
+        make_serial_harness_with_detok(
+            engine,
+            tokenizer,
+            Box::new(MockTokenizer::default()),
+            config,
+        )
+    }
+
+    fn make_serial_harness_with_detok(
+        engine: MockEngine,
+        tokenizer: MockTokenizer,
+        detok_tokenizer: Box<dyn Tokenizer + Send>,
+        config: ServeConfig,
+    ) -> Harness {
         let worker = spawn_worker(vec![i64::from(MOCK_EOS)], move || {
             Ok((
                 Box::new(engine) as Box<dyn Engine>,
                 Box::new(tokenizer) as Box<dyn Tokenizer>,
+                detok_tokenizer,
             ))
         })
         .unwrap();
@@ -1537,7 +1655,16 @@ mod tests {
         );
         let response = post(&harness, chat_body(r#","max_tokens":16"#)).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        text(response).await;
+        // The 500 must carry the engine's own message, delivered via
+        // FailAll -> Failed (Unit QQQ). A dropped FailAll delivery also
+        // yields a 500 here, but with the generic "generation ended
+        // without a completion" body.
+        let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("mock engine failure mid-step"),
+            "error body lost the engine message: {value}"
+        );
         let client = client();
         let health = client
             .request(
@@ -1698,6 +1825,326 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(ok, "server did not recover after client disconnect");
+    }
+
+    /// The QQQ proof: with the detok tokenizer gate shut (decode
+    /// blocked indefinitely), the serial engine still generates
+    /// request A to completion and admits request B (its `Started` /
+    /// streaming `200`) while detokenization is stuck. The old
+    /// synchronous `run_job` could not admit B here: it would still be
+    /// inside A's first `push_batch`.
+    #[tokio::test]
+    async fn serial_engine_keeps_stepping_while_detok_blocked() {
+        let control = DetokControl::new(false);
+        let engine = MockEngine {
+            reply: mock_reply_ids("hello serial"),
+            ..MockEngine::default()
+        };
+        let harness = make_serial_harness_with_detok(
+            engine,
+            MockTokenizer::default(),
+            controlled(&control),
+            ServeConfig::default(),
+        );
+        let first = post(&harness, chat_body(r#","stream":true"#)).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        // Wait until the detok thread is actually blocked in decode.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while control.decode_started.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detok never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // One serial engine: B can only be admitted if A finished
+        // generating (and the worker took B off the queue) while A's
+        // detokenization was still blocked.
+        let second = tokio::time::timeout(
+            Duration::from_secs(10),
+            post(&harness, chat_body(r#","stream":true"#)),
+        )
+        .await
+        .expect(
+            "second request not admitted while detok blocked; engine is stalling on the tokenizer",
+        );
+        assert_eq!(second.status(), StatusCode::OK);
+        control.release_gate();
+        assert_eq!(sse_text(&text(first).await), "hello serial");
+        assert_eq!(sse_text(&text(second).await), "hello serial");
+        assert!(!harness._worker.is_dead());
+    }
+
+    /// Slow (lagging, not blocked) serial detokenization: streamed
+    /// text, the final text and usage equal the synchronous path's,
+    /// computed here by running `WindowDetokenizer` inline over the
+    /// same batches `MockEngine` emits (chunks of four). The reply is
+    /// longer than the 32-id window, splits multi-byte UTF-8 across
+    /// batches, and ends on a truncated lead byte, so the held-back
+    /// U+FFFD must arrive as the tail `Delta` before `Finished` — a
+    /// Finished-before-tail ordering bug loses it and fails here.
+    #[tokio::test]
+    async fn serial_slow_detok_text_and_usage_match_synchronous_path() {
+        let expected = format!("{}\u{fffd}", "café 😀 ".repeat(10));
+        let mut reply = mock_reply_ids(&"café 😀 ".repeat(10));
+        reply.insert(reply.len() - 1, 0xC3);
+        // The synchronous reference: inline WindowDetokenizer over the
+        // engine's batches, exactly what run_job did before Unit QQQ.
+        let (sync_text, sync_streamed) = {
+            let mut tokenizer = MockTokenizer::default();
+            let mut detokenizer = WindowDetokenizer::new();
+            let mut so_far: Vec<i32> = Vec::new();
+            let mut streamed = String::new();
+            for batch in reply.chunks(4) {
+                so_far.extend_from_slice(batch);
+                streamed.push_str(&detokenizer.push_batch(&mut tokenizer, &so_far).unwrap());
+            }
+            let (full, tail) = detokenizer.finish(&mut tokenizer, &so_far).unwrap();
+            streamed.push_str(&tail);
+            (full, streamed)
+        };
+        assert_eq!(sync_text, expected);
+        assert_eq!(sync_streamed, expected);
+
+        let control = DetokControl::new(true);
+        control.set_delay(Duration::from_millis(10));
+        let engine = MockEngine {
+            reply: reply.clone(),
+            ..MockEngine::default()
+        };
+        let harness = make_serial_harness_with_detok(
+            engine,
+            MockTokenizer::default(),
+            controlled(&control),
+            ServeConfig::default(),
+        );
+        let response = post(
+            &harness,
+            chat_body(r#","max_tokens":256,"stream":true,"stream_options":{"include_usage":true}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = text(response).await;
+        assert_eq!(sse_text(&body), sync_streamed);
+        let payloads = sse_payloads(&body);
+        let usage: serde_json::Value = serde_json::from_str(&payloads[payloads.len() - 2]).unwrap();
+        assert_eq!(usage["usage"]["prompt_tokens"], 3);
+        assert_eq!(usage["usage"]["completion_tokens"], reply.len());
+        // Non-streaming: final text and usage from the same detok path.
+        let response = post(&harness, chat_body(r#","max_tokens":256"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], sync_text);
+        assert_eq!(value["choices"][0]["finish_reason"], "stop");
+        assert_eq!(value["usage"]["completion_tokens"], reply.len());
+        assert!(!harness._worker.is_dead());
+    }
+
+    /// A mid-stream disconnect frees the serial engine: the next
+    /// request generates from a reset and replies exactly.
+    #[tokio::test]
+    async fn serial_disconnect_frees_engine_and_next_reply_is_exact() {
+        let engine = MockEngine {
+            reply: mock_reply_ids("slow serial reply here"),
+            token_delay: Duration::from_millis(25),
+            ..MockEngine::default()
+        };
+        let harness = make_harness(engine, ServeConfig::default());
+        let first = post(&harness, chat_body(r#","stream":true"#)).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let mut first_body = first.into_body();
+        let _first_frame = first_body.frame().await.unwrap().unwrap();
+        drop(first_body);
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            post(&harness, chat_body(r#","max_tokens":64"#)),
+        )
+        .await
+        .expect("serial engine did not free after disconnect");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(
+            value["choices"][0]["message"]["content"],
+            "slow serial reply here"
+        );
+        assert!(!harness._worker.is_dead());
+    }
+
+    /// A decode failure for one request's tokens fails only that
+    /// request (same 400 helper error after `Started` as the
+    /// synchronous path gave); the next request succeeds while the
+    /// failure is still armed, and the failed reply succeeds once it
+    /// clears. The engine never dies.
+    #[tokio::test]
+    async fn serial_detok_error_fails_only_that_request() {
+        let control = DetokControl::new(true);
+        control.set_fail_token(Some(i32::from(b'X')));
+        let engine = MockEngine {
+            reply: mock_reply_ids("bad X reply"),
+            replies: [mock_reply_ids("bad X reply"), mock_reply_ids("clean reply")]
+                .into_iter()
+                .collect(),
+            ..MockEngine::default()
+        };
+        let harness = make_serial_harness_with_detok(
+            engine,
+            MockTokenizer::default(),
+            controlled(&control),
+            ServeConfig::default(),
+        );
+        let failing = post(&harness, chat_body(r#","max_tokens":32"#)).await;
+        assert_eq!(failing.status(), StatusCode::BAD_REQUEST);
+        let value: serde_json::Value = serde_json::from_str(&text(failing).await).unwrap();
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("detokenization failed"),
+            "error body is not the detokenization failure: {value}"
+        );
+        let surviving = post(&harness, chat_body(r#","max_tokens":32"#)).await;
+        assert_eq!(surviving.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&text(surviving).await).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], "clean reply");
+        assert!(!harness._worker.is_dead());
+        control.set_fail_token(None);
+        let recovered = post(&harness, chat_body(r#","max_tokens":32"#)).await;
+        assert_eq!(recovered.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&text(recovered).await).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], "bad X reply");
+    }
+
+    /// Streaming variant of the serial engine-death path: the SSE
+    /// error event carrying the engine's message arrives *after* the
+    /// content deltas already queued for the request, and no finish
+    /// chunk follows. A `FailAll` that drops the detok state without
+    /// sending `Failed` just ends the stream after the deltas, so the
+    /// error-event assertion is what catches it.
+    #[tokio::test]
+    async fn serial_engine_failure_streaming_sends_sse_error_after_deltas() {
+        let engine = MockEngine {
+            reply: mock_reply_ids("abcdefghij"),
+            fail_after: Some(6),
+            ..MockEngine::default()
+        };
+        let harness = make_harness(engine, ServeConfig::default());
+        let response = post(&harness, chat_body(r#","stream":true"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payloads = sse_payloads(&text(response).await);
+        assert!(
+            !payloads.iter().any(|payload| payload == "[DONE]"),
+            "a failed stream must not end with [DONE]: {payloads:?}"
+        );
+        let chunks: Vec<serde_json::Value> = payloads
+            .iter()
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        let mut streamed = String::new();
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(
+                chunk["choices"][0]["finish_reason"].is_null(),
+                "finish chunk before the error event: {chunk}"
+            );
+            if let Some(content) = chunk["choices"][0]["delta"]["content"].as_str() {
+                streamed.push_str(content);
+            }
+        }
+        assert_eq!(streamed, "abcdef", "queued deltas must precede the error");
+        let error = chunks.last().unwrap();
+        let message = error["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("mock engine failure mid-step"),
+            "last SSE event is not the engine error: {error}"
+        );
+        assert!(harness._worker.is_dead());
+    }
+
+    /// A serial `Engine` that emits one `X` token per round forever
+    /// (bounded only so a broken abort path fails by count instead of
+    /// hanging), counting its emits. It can only stop when the emit
+    /// callback refuses, which is what lets the test below prove the
+    /// detok notice — not the client cancel flag, never set here —
+    /// aborts the generation after a decode failure.
+    struct NeverFinishSerialEngine {
+        emits: Arc<AtomicUsize>,
+    }
+
+    impl Engine for NeverFinishSerialEngine {
+        fn generate(
+            &mut self,
+            _prompt_ids: &[i64],
+            _max_tokens: usize,
+            _eos_ids: &[i64],
+            emit: &mut dyn FnMut(&[i32]) -> bool,
+        ) -> Result<GenerateOutcome, ApiError> {
+            loop {
+                let count = self.emits.fetch_add(1, Ordering::Relaxed) + 1;
+                if count > 5_000 {
+                    return Ok(GenerateOutcome::Finished { stop: false });
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                if !emit(&[i32::from(b'X')]) {
+                    return Ok(GenerateOutcome::Aborted);
+                }
+            }
+        }
+    }
+
+    /// Drives `run_job` directly (no HTTP layer, so no disconnect
+    /// lease can trip the cancel flag) against a never-finishing
+    /// engine whose tokens fail to decode: the detok notice is the
+    /// only path that aborts the generation and frees the engine. An
+    /// emit callback that ignores notices runs to the 5,000-emit
+    /// bound and fails the count assertion.
+    #[test]
+    fn serial_detok_notice_aborts_never_finishing_engine() {
+        let control = DetokControl::new(true);
+        control.set_fail_token(Some(i32::from(b'X')));
+        let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(controlled(&control));
+        let emits = Arc::new(AtomicUsize::new(0));
+        let (job, mut events) = direct_job(Arc::new(AtomicBool::new(false)));
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let thread_emits = Arc::clone(&emits);
+        std::thread::spawn(move || {
+            let mut engine = NeverFinishSerialEngine {
+                emits: thread_emits,
+            };
+            let mut tokenizer = MockTokenizer::default();
+            let eos = [i64::from(MOCK_EOS)];
+            let fatal = run_job(
+                job,
+                1,
+                &mut engine,
+                &mut tokenizer,
+                &eos,
+                &detok_tx,
+                &notice_rx,
+            );
+            drop(detok_tx);
+            let _ = done_tx.send(fatal);
+        });
+        match events.blocking_recv() {
+            Some(Event::Started { .. }) => {}
+            _ => panic!("expected Started"),
+        }
+        match events.blocking_recv() {
+            Some(Event::Failed(error)) => {
+                assert!(error.message.contains("detokenization failed"), "{error}");
+            }
+            _ => panic!("expected Failed after the decode failure"),
+        }
+        let fatal = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("run_job did not return after the decode failure");
+        detok_thread.join().unwrap();
+        let count = emits.load(Ordering::Relaxed);
+        assert!(
+            count < 100,
+            "detok notice did not abort the generation ({count} emits)"
+        );
+        assert!(
+            !fatal,
+            "a per-request decode failure must not kill the engine"
+        );
     }
 
     fn make_batched_harness(backend: FakeBatchBackend, config: ServeConfig) -> Harness {

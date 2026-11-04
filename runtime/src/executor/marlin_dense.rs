@@ -1,6 +1,6 @@
 //! Dense Marlin W8A16 backend (Unit ZZ): vLLM's gptq_marlin kernel
 //! instantiated for BF16 activations and uint8b128 weights with
-//! per-output-channel scales, for M <= 16 per call. The port pattern follows
+//! per-output-channel scales. The port pattern follows
 //! Unit OO's Marlin MoE backend ([`super::marlin`]); the CUDA sources
 //! live in `kernels/marlin_dense` and build with
 //! `tools/build_kernels.py --set marlin_dense`.
@@ -14,15 +14,15 @@
 //! so the backend costs one extra copy of each repacked weight (see
 //! [`repacked_bytes`]).
 //!
-//! Above M = 16 (Unit EEE) the executor splits the GEMM into
-//! [`split_m`] row blocks of at most 16 and launches this backend once
-//! per block with offset input/output pointers — the same row split
-//! upstream's `marlin_mm` performs before its (wider) per-call tiles.
-//! Every launched call is therefore an M <= 16 shape of the kind Unit
-//! ZZ validated on device; the kernel's own internal `parallel`
-//! M-tiling (which needs M to be a multiple of its 16-row block and
-//! the wider `thread_m_blocks` instantiations upstream selects) is
-//! deliberately not used.
+//! The executor launches one call per [`split_m`] row block with offset
+//! input/output pointers. [`MarlinDenseTiles::Narrow`] (the default,
+//! Unit EEE) keeps every call at M <= 16, the m8/m16 tiles Unit ZZ
+//! validated on device, so each 16 rows re-read the whole weight.
+//! [`MarlinDenseTiles::Wide`] (Unit SSS) is upstream `marlin_mm`'s own
+//! split: whole 64-row slots go into one call that the kernel's
+//! `parallel` M-tiling runs as 64-row tiles (thread_m_blocks 4), and a
+//! remainder below 64 rows is one call on the m32/m48/m64 tile
+//! (thread_m_blocks 2..4) with upstream's large-batch thread configs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,17 +33,50 @@ use crate::execution_package::sha256;
 use super::manifest::{KernelManifest, KernelSpec};
 use super::{ExecutorError, TensorBuffer};
 
-/// Largest M the dense Marlin tiles are instantiated for, per call.
+/// Largest M of one narrow-tile (m8/m16) call.
 pub(crate) const MAX_M: u32 = 16;
+/// Rows of the widest tile (thread_m_blocks 4), and of one `parallel`
+/// slot of a wide call above it.
+pub(crate) const WIDE_M: u32 = 64;
 
-/// Row blocks of at most [`MAX_M`] covering `prob_m` in order:
-/// `(row_offset, rows)` pairs. `prob_m = 80` is five full blocks;
-/// a trailing partial block keeps the remainder (27 -> 16 + 11).
-pub(crate) fn split_m(prob_m: u32) -> Vec<(u32, u32)> {
+/// Which M tiles serve the dense Marlin GEMM (`--marlin-dense-tiles`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MarlinDenseTiles {
+    /// Calls of at most 16 rows (Unit EEE): M = 80 is five calls.
+    #[default]
+    Narrow,
+    /// Upstream `marlin_mm`'s split onto 32/48/64-row tiles (Unit SSS):
+    /// M = 40 is one call, M = 80 is 64 + 16.
+    Wide,
+}
+
+impl MarlinDenseTiles {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "narrow" => Ok(Self::Narrow),
+            "wide" => Ok(Self::Wide),
+            _ => Err("--marlin-dense-tiles must be narrow or wide".to_owned()),
+        }
+    }
+}
+
+/// Calls covering `prob_m` rows in order: `(row_offset, rows)` pairs.
+/// Narrow: blocks of at most [`MAX_M`] (27 -> 16 + 11). Wide: upstream
+/// `marlin_mm` — `rest / 64` whole slots (capped at its `max_par`) as one
+/// call, else the whole remainder below 64 (80 -> 64 + 16, 128 -> 128).
+pub(crate) fn split_m(prob_m: u32, prob_n: u32, tiles: MarlinDenseTiles) -> Vec<(u32, u32)> {
+    let max_par = if prob_n <= 4096 { 16 * 8 } else { 16 };
     let mut blocks = Vec::new();
     let mut offset = 0;
     while offset < prob_m {
-        let rows = MAX_M.min(prob_m - offset);
+        let rest = prob_m - offset;
+        let rows = match tiles {
+            MarlinDenseTiles::Narrow => MAX_M.min(rest),
+            MarlinDenseTiles::Wide => match (rest / WIDE_M).min(max_par) {
+                0 => rest,
+                slots => slots * WIDE_M,
+            },
+        };
         blocks.push((offset, rows));
         offset += rows;
     }
@@ -57,13 +90,24 @@ const STAGES: u32 = 4;
 /// of a 16x64 tile of packed words (8 * 4 * 16 int4).
 const REPACK_SHARED_BYTES: u32 = 8192;
 
-const GEMM_NAMES: [&str; 6] = [
+/// Upstream's priority order within each tile: small-batch thread
+/// configs at thread_m_blocks 1, large-batch configs above.
+pub(crate) const GEMM_NAMES: [&str; 15] = [
     "marlin_dense_u8_m8_k128_n128_t256",
     "marlin_dense_u8_m8_k64_n128_t128",
     "marlin_dense_u8_m8_k128_n64_t128",
     "marlin_dense_u8_m16_k128_n128_t256",
     "marlin_dense_u8_m16_k64_n128_t128",
     "marlin_dense_u8_m16_k128_n64_t128",
+    "marlin_dense_u8_m32_k64_n256_t256",
+    "marlin_dense_u8_m32_k64_n128_t128",
+    "marlin_dense_u8_m32_k128_n64_t128",
+    "marlin_dense_u8_m48_k64_n256_t256",
+    "marlin_dense_u8_m48_k64_n128_t128",
+    "marlin_dense_u8_m48_k128_n64_t128",
+    "marlin_dense_u8_m64_k64_n256_t256",
+    "marlin_dense_u8_m64_k64_n128_t128",
+    "marlin_dense_u8_m64_k128_n64_t128",
 ];
 const PREPROCESS_NAMES: [&str; 4] = [
     "marlin_dense_pack_u8",
@@ -94,6 +138,7 @@ pub(crate) struct MarlinDenseBackend<'ctx> {
     functions: HashMap<String, Function<'ctx>>,
     sms: i32,
     max_shared: i32,
+    tiles: MarlinDenseTiles,
     locks: DeviceBuffer<'ctx, i32>,
     c_tmp: DeviceBuffer<'ctx, f32>,
 }
@@ -108,15 +153,17 @@ pub(crate) struct MarlinDenseLaunch<'a, 'ctx> {
 impl<'ctx> MarlinDenseBackend<'ctx> {
     /// Locks hold `sms * 4` i32 entries (all zeroed; Unit OO's lock bug
     /// was zeroing fewer) plus the FP32 reduce buffer upstream sizes
-    /// as `sms * min(round_up_16(M), 64) * max_thread_n` at M = 16.
-    pub fn device_bytes(sms: i32) -> usize {
-        sms as usize * 4 * 4 + c_tmp_elements(sms) * 4
+    /// as `sms * min(round_up_16(M), 64) * max_thread_n`: M = 16 for
+    /// narrow tiles, 64 for wide.
+    pub fn device_bytes(sms: i32, tiles: MarlinDenseTiles) -> usize {
+        sms as usize * 4 * 4 + c_tmp_elements(sms, tiles) * 4
     }
 
     pub fn load(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
         directory: &Path,
+        tiles: MarlinDenseTiles,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -192,18 +239,25 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             functions,
             sms,
             max_shared,
+            tiles,
             locks: ctx.allocate(sms as usize * 4)?,
-            c_tmp: ctx.allocate(c_tmp_elements(sms))?,
+            c_tmp: ctx.allocate(c_tmp_elements(sms, tiles))?,
         };
         backend.launch_zero(stream, &backend.locks)?;
         stream.synchronize()?;
         Ok(backend)
     }
 
-    /// Upstream's small-batch selection (`determine_exec_config` plus
-    /// the small-work override in `marlin_mm`): the first valid config
-    /// in priority order, downgraded to the narrow-N config when the
-    /// whole problem cannot fill the SMs. One block per SM.
+    /// The calls of one `prob_m`-row GEMM under this backend's tiles.
+    pub fn split(&self, prob_m: u32, prob_n: u32) -> Vec<(u32, u32)> {
+        split_m(prob_m, prob_n, self.tiles)
+    }
+
+    /// Upstream's selection (`determine_exec_config` plus the
+    /// small-work override in `marlin_mm`) for one [`Self::split`] call:
+    /// the first valid config of its tile in priority order, downgraded
+    /// to the narrow-N config when the whole problem cannot fill the
+    /// SMs. One block per SM.
     pub fn select(
         &self,
         prob_m: u32,
@@ -337,8 +391,24 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
     }
 }
 
-fn c_tmp_elements(sms: i32) -> usize {
-    sms as usize * 16 * 256
+fn c_tmp_elements(sms: i32, tiles: MarlinDenseTiles) -> usize {
+    let rows = match tiles {
+        MarlinDenseTiles::Narrow => MAX_M,
+        MarlinDenseTiles::Wide => WIDE_M,
+    };
+    sms as usize * rows as usize * 256
+}
+
+/// Upstream `thread_m_blocks` for one call: `min(ceil(M / 16), 4)`.
+/// A call above 64 rows runs `M / 64` parallel 64-row slots, which
+/// drops rows unless M is a whole number of slots, so it gets `None`.
+fn thread_m_blocks(prob_m: u32) -> Option<u32> {
+    match prob_m {
+        0 => None,
+        1..=WIDE_M => Some(prob_m.div_ceil(16)),
+        _ if prob_m.is_multiple_of(WIDE_M) => Some(WIDE_M / 16),
+        _ => None,
+    }
 }
 
 fn select_config(
@@ -349,21 +419,22 @@ fn select_config(
     prob_n: u32,
     prob_k: u32,
 ) -> Result<&KernelSpec, ExecutorError> {
-    if !(1..=MAX_M).contains(&prob_m) {
+    let Some(m_blocks) = thread_m_blocks(prob_m) else {
         return Err(ExecutorError::Manifest(format!(
-            "Marlin dense covers M=1..={MAX_M}, got M={prob_m}"
+            "Marlin dense covers M=1..={WIDE_M} or multiples of {WIDE_M} per call, got M={prob_m}"
         )));
-    }
+    };
     let m8 = u32::from(prob_m <= 8);
     let valid = |spec: &KernelSpec| {
         spec.constexprs["M_BLOCK_8"] == m8
+            && spec.constexprs["M_BLOCKS"] == m_blocks
             && prob_k.is_multiple_of(spec.constexprs["THREAD_K"])
             && prob_n.is_multiple_of(spec.constexprs["THREAD_N"])
             && spec.shared_memory_bytes as i32 <= max_shared - 512
     };
     let mut selected = gemms.iter().find(|spec| valid(spec));
     if let Some(spec) = selected {
-        let work = prob_n / spec.constexprs["THREAD_N"] * prob_m.div_ceil(16) * 4;
+        let work = prob_n / spec.constexprs["THREAD_N"] * prob_m.div_ceil(16 * m_blocks) * 4;
         if work <= sms as u32
             && let Some(narrow) = gemms
                 .iter()
@@ -403,9 +474,12 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     let thread_k = spec.constexprs["THREAD_K"];
     let thread_n = spec.constexprs["THREAD_N"];
     let threads = spec.constexprs["THREADS"];
+    let m_blocks = spec.constexprs.get("M_BLOCKS").copied().unwrap_or(0);
     if spec.constexprs["PER_CHANNEL"] != 1
         || spec.constexprs["STAGES"] != STAGES
         || spec.constexprs["M_BLOCK_8"] > 1
+        || !(1..=4).contains(&m_blocks)
+        || (m_blocks > 1 && spec.constexprs["M_BLOCK_8"] != 0)
         || spec.num_warps * 32 != threads
         || thread_k < 64
         || !(64..=256).contains(&thread_n)
@@ -416,7 +490,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
             spec.name
         )));
     }
-    let cache = kernel_cache_size(thread_k, thread_n);
+    let cache = kernel_cache_size(thread_k, thread_n, m_blocks);
     if cache != spec.shared_memory_bytes || cache as i32 > max_shared {
         return Err(ExecutorError::Manifest(format!(
             "wrong Marlin dense shared-memory size for {}",
@@ -427,11 +501,12 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
 }
 
 /// Upstream `get_kernel_cache_size` for BF16 activations, 8-bit
-/// weights (pack factor 4), group_size -1, one 16-row M tile.
-fn kernel_cache_size(thread_k: u32, thread_n: u32) -> u32 {
+/// weights (pack factor 4), group_size -1, `m_blocks` 16-row M tiles.
+fn kernel_cache_size(thread_k: u32, thread_n: u32, m_blocks: u32) -> u32 {
+    let tb_m = 16 * m_blocks;
     let sh_b = STAGES * (thread_k * thread_n / 4) * 4;
-    let sh_a = STAGES * 16 * thread_k * 2;
-    let sh_red = 16 * (thread_n + 8) * 2;
+    let sh_a = STAGES * tb_m * thread_k * 2;
+    let sh_red = tb_m * (thread_n + 8) * 2;
     let sh_bias = thread_n * 2;
     let tmp = sh_b.max(sh_red).max(sh_b.min(sh_red) + sh_bias);
     let sh_s = thread_n * 2 * STAGES;
@@ -507,19 +582,27 @@ mod tests {
 
     #[test]
     fn cache_sizes_match_vllm_formula() {
-        assert_eq!(kernel_cache_size(128, 128), 82_944);
-        assert_eq!(kernel_cache_size(64, 128), 41_984);
-        assert_eq!(kernel_cache_size(128, 64), 49_664);
+        assert_eq!(kernel_cache_size(128, 128, 1), 82_944);
+        assert_eq!(kernel_cache_size(64, 128, 1), 41_984);
+        assert_eq!(kernel_cache_size(128, 64, 1), 49_664);
+        // sh_a and sh_red scale with tb_m = 16 * thread_m_blocks.
+        assert_eq!(kernel_cache_size(64, 128, 2), 50_176);
+        assert_eq!(kernel_cache_size(64, 256, 4), 100_352);
     }
 
     #[test]
     fn workspace_and_repack_bytes_are_the_upstream_bounds() {
         // sms=74 (the mock device): locks 74*4 i32 fully counted.
         assert_eq!(
-            MarlinDenseBackend::device_bytes(74),
+            MarlinDenseBackend::device_bytes(74, MarlinDenseTiles::Narrow),
             74 * 16 + 74 * 16 * 256 * 4
         );
-        assert_eq!(c_tmp_elements(74), 303_104);
+        assert_eq!(c_tmp_elements(74, MarlinDenseTiles::Narrow), 303_104);
+        // Wide tiles reduce up to 64 rows x thread_n 256 per lock slot.
+        assert_eq!(
+            MarlinDenseBackend::device_bytes(74, MarlinDenseTiles::Wide),
+            74 * 16 + 74 * 64 * 256 * 4
+        );
         // qkvz: [16384, 2560] needs no padding.
         assert_eq!(repacked_bytes(16_384, 2_560), 16_384 * 2_562);
         assert_eq!(padded_n(16_384), 16_384);
@@ -527,7 +610,14 @@ mod tests {
         assert_eq!(padded_n(100), 128);
     }
 
-    fn spec(name: &str, m8: u32, thread_k: u32, thread_n: u32, threads: u32) -> KernelSpec {
+    fn spec(
+        name: &str,
+        m8: u32,
+        m_blocks: u32,
+        thread_k: u32,
+        thread_n: u32,
+        threads: u32,
+    ) -> KernelSpec {
         KernelSpec {
             name: name.to_owned(),
             entry_symbol: name.to_owned(),
@@ -536,10 +626,11 @@ mod tests {
             cubin: "marlin_dense.cubin".to_owned(),
             sha256: [0; 32],
             num_warps: threads / 32,
-            shared_memory_bytes: kernel_cache_size(thread_k, thread_n),
+            shared_memory_bytes: kernel_cache_size(thread_k, thread_n, m_blocks),
             variants: Vec::new(),
             constexprs: [
                 ("M_BLOCK_8".to_owned(), m8),
+                ("M_BLOCKS".to_owned(), m_blocks),
                 ("THREAD_K".to_owned(), thread_k),
                 ("THREAD_N".to_owned(), thread_n),
                 ("THREADS".to_owned(), threads),
@@ -551,61 +642,174 @@ mod tests {
         }
     }
 
+    /// The manifest entries `tools/marlin_dense.py` emits, from the names.
     fn gemms() -> Vec<KernelSpec> {
         GEMM_NAMES
             .iter()
             .map(|name| {
                 let (thread_k, thread_n, threads) = if name.contains("k128_n128") {
                     (128, 128, 256)
+                } else if name.contains("k64_n256") {
+                    (64, 256, 256)
                 } else if name.contains("k64_n128") {
                     (64, 128, 128)
                 } else {
                     (128, 64, 128)
                 };
-                spec(
+                let tile: u32 = name["marlin_dense_u8_m".len()..]
+                    .split('_')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let m_blocks = tile.div_ceil(16);
+                let gemm = spec(
                     name,
-                    u32::from(name.contains("_m8_")),
+                    u32::from(tile == 8),
+                    m_blocks,
                     thread_k,
                     thread_n,
                     threads,
-                )
+                );
+                validate_gemm_config(&gemm, 163_900 - 512).unwrap();
+                gemm
+            })
+            .collect()
+    }
+
+    const QKVZ: (u32, u32) = (16_384, 2_560);
+
+    static GEMMS: std::sync::LazyLock<Vec<KernelSpec>> = std::sync::LazyLock::new(gemms);
+
+    /// `(offset, rows, kernel)` of every call of one GEMM.
+    fn name(m: u32, n: u32, tiles: MarlinDenseTiles) -> Vec<(u32, u32, &'static str)> {
+        split_m(m, n, tiles)
+            .into_iter()
+            .map(|(offset, rows)| {
+                let spec = select_config(&GEMMS, 74, 163_900, rows, n, QKVZ.1).unwrap();
+                (offset, rows, spec.name.as_str())
             })
             .collect()
     }
 
     #[test]
-    fn split_m_covers_every_row_once_in_blocks_of_at_most_16() {
-        assert_eq!(split_m(0), Vec::new());
-        assert_eq!(split_m(1), [(0, 1)]);
-        assert_eq!(split_m(16), [(0, 16)]);
-        assert_eq!(split_m(17), [(0, 16), (16, 1)]);
-        assert_eq!(split_m(27), [(0, 16), (16, 11)]);
-        assert_eq!(
-            split_m(80),
-            [(0, 16), (16, 16), (32, 16), (48, 16), (64, 16)]
-        );
+    fn narrow_split_covers_every_row_once_in_blocks_of_at_most_16() {
+        let split = |m| split_m(m, QKVZ.0, MarlinDenseTiles::Narrow);
+        assert_eq!(split(0), Vec::new());
+        assert_eq!(split(1), [(0, 1)]);
+        assert_eq!(split(16), [(0, 16)]);
+        assert_eq!(split(17), [(0, 16), (16, 1)]);
+        assert_eq!(split(27), [(0, 16), (16, 11)]);
+        assert_eq!(split(40), [(0, 16), (16, 16), (32, 8)]);
+        assert_eq!(split(80), [(0, 16), (16, 16), (32, 16), (48, 16), (64, 16)]);
+        assert_eq!(MarlinDenseTiles::default(), MarlinDenseTiles::Narrow);
     }
 
     #[test]
-    fn selection_covers_m1_to_m16_and_rejects_beyond() {
+    fn wide_split_is_upstream_marlin_mm() {
+        let split = |m| split_m(m, QKVZ.0, MarlinDenseTiles::Wide);
+        assert_eq!(split(0), Vec::new());
+        assert_eq!(split(5), [(0, 5)]);
+        assert_eq!(split(16), [(0, 16)]);
+        assert_eq!(split(17), [(0, 17)]);
+        assert_eq!(split(40), [(0, 40)]);
+        assert_eq!(split(64), [(0, 64)]);
+        assert_eq!(split(65), [(0, 64), (64, 1)]);
+        assert_eq!(split(80), [(0, 64), (64, 16)]);
+        // Whole 64-row slots share one call (the kernel's `parallel`).
+        assert_eq!(split(128), [(0, 128)]);
+        assert_eq!(split(200), [(0, 192), (192, 8)]);
+        // max_par: 16 slots per call above N = 4096, 128 at or below.
+        assert_eq!(split(64 * 20), [(0, 1024), (1024, 256)]);
+        assert_eq!(split_m(64 * 20, 4096, MarlinDenseTiles::Wide), [(0, 1280)]);
+        assert_eq!(MarlinDenseTiles::parse("wide"), Ok(MarlinDenseTiles::Wide));
+        assert_eq!(
+            MarlinDenseTiles::parse("narrow"),
+            Ok(MarlinDenseTiles::Narrow)
+        );
+        assert!(MarlinDenseTiles::parse("m64").is_err());
+    }
+
+    #[test]
+    fn every_split_call_is_contiguous_and_selectable() {
         let gemms = gemms();
-        for m in 1..=8 {
-            let spec = select_config(&gemms, 74, 100_000, m, 16_384, 2_560).unwrap();
-            assert_eq!(spec.name, "marlin_dense_u8_m8_k128_n128_t256", "M={m}");
+        for tiles in [MarlinDenseTiles::Narrow, MarlinDenseTiles::Wide] {
+            for n in [QKVZ.0, 65_664, 1_024] {
+                for m in 1..=600 {
+                    let mut next = 0;
+                    for (offset, rows) in split_m(m, n, tiles) {
+                        assert_eq!(offset, next, "{tiles:?} M={m}");
+                        let spec = select_config(&gemms, 74, 163_900, rows, n, QKVZ.1)
+                            .unwrap_or_else(|error| panic!("{tiles:?} M={m}: {error}"));
+                        let tile = 16 * spec.constexprs["M_BLOCKS"];
+                        // The tile covers the call: within one tile, or whole slots of it.
+                        assert!(rows <= tile || rows.is_multiple_of(tile), "M={m}");
+                        if tiles == MarlinDenseTiles::Narrow {
+                            assert!(rows <= MAX_M && tile == 16, "M={m}");
+                        }
+                        next += rows;
+                    }
+                    assert_eq!(next, m, "{tiles:?} M={m}");
+                }
+            }
         }
-        for m in 9..=16 {
-            let spec = select_config(&gemms, 74, 100_000, m, 16_384, 2_560).unwrap();
-            assert_eq!(spec.name, "marlin_dense_u8_m16_k128_n128_t256", "M={m}");
+    }
+
+    #[test]
+    fn selection_covers_each_tile_and_rejects_partial_slots() {
+        let gemms = gemms();
+        let select = |m| select_config(&gemms, 74, 163_900, m, QKVZ.0, QKVZ.1);
+        for (range, expected) in [
+            (1..=8, "marlin_dense_u8_m8_k128_n128_t256"),
+            (9..=16, "marlin_dense_u8_m16_k128_n128_t256"),
+            (17..=32, "marlin_dense_u8_m32_k64_n256_t256"),
+            (33..=48, "marlin_dense_u8_m48_k64_n256_t256"),
+            (49..=64, "marlin_dense_u8_m64_k64_n256_t256"),
+        ] {
+            for m in range {
+                assert_eq!(select(m).unwrap().name, expected, "M={m}");
+            }
         }
-        assert!(select_config(&gemms, 74, 100_000, 17, 16_384, 2_560).is_err());
-        assert!(select_config(&gemms, 74, 100_000, 0, 16_384, 2_560).is_err());
-        // Every split block of an M=80 prefill GEMM selects a config.
-        for (_, rows) in split_m(80) {
-            select_config(&gemms, 74, 100_000, rows, 16_384, 2_560).unwrap();
+        assert_eq!(
+            select(128).unwrap().name,
+            "marlin_dense_u8_m64_k64_n256_t256"
+        );
+        // A single call above 64 rows must be whole 64-row slots.
+        for m in [0, 65, 80, 127, 129] {
+            assert!(select(m).is_err(), "M={m}");
         }
         // N not divisible by any thread_n, and K not divisible by 64.
-        assert!(select_config(&gemms, 74, 100_000, 5, 100, 2_560).is_err());
-        assert!(select_config(&gemms, 74, 100_000, 5, 16_384, 2_500).is_err());
+        assert!(select_config(&gemms, 74, 163_900, 5, 100, 2_560).is_err());
+        assert!(select_config(&gemms, 74, 163_900, 40, 16_384, 2_500).is_err());
+    }
+
+    #[test]
+    fn calls_per_gemm_family_shape() {
+        use MarlinDenseTiles::{Narrow, Wide};
+        // 8 requests x 5 verify rows: three narrow calls, one m48 call.
+        assert_eq!(
+            name(40, QKVZ.0, Narrow),
+            [
+                (0, 16, "marlin_dense_u8_m16_k128_n128_t256"),
+                (16, 16, "marlin_dense_u8_m16_k128_n128_t256"),
+                (32, 8, "marlin_dense_u8_m8_k128_n128_t256"),
+            ]
+        );
+        assert_eq!(
+            name(40, QKVZ.0, Wide),
+            [(0, 40, "marlin_dense_u8_m48_k64_n256_t256")]
+        );
+        // An 80-row prefill chunk: five narrow calls, 64 + 16 wide.
+        assert_eq!(name(80, QKVZ.0, Narrow).len(), 5);
+        assert_eq!(
+            name(80, QKVZ.0, Wide),
+            [
+                (0, 64, "marlin_dense_u8_m64_k64_n256_t256"),
+                (64, 16, "marlin_dense_u8_m16_k128_n128_t256"),
+            ]
+        );
+        // 16 requests x 5 rows is the same 80-row shape.
+        assert_eq!(name(16 * 5, QKVZ.0, Wide).len(), 2);
     }
 
     #[test]
@@ -615,8 +819,30 @@ mod tests {
         // the narrow-N config to spread work.
         let spec = select_config(&gemms, 74, 100_000, 1, 128, 2_560).unwrap();
         assert_eq!(spec.name, "marlin_dense_u8_m8_k128_n64_t128");
+        // Wide: N=256 at M=40: 256/256 * ceil(40/48) * 4 = 4 <= 74.
+        let spec = select_config(&gemms, 74, 100_000, 40, 256, 2_560).unwrap();
+        assert_eq!(spec.name, "marlin_dense_u8_m48_k128_n64_t128");
         // 50 KiB of shared memory excludes the 82_944-byte config.
         let spec = select_config(&gemms, 74, 50_000 + 512, 5, 16_384, 2_560).unwrap();
         assert_eq!(spec.name, "marlin_dense_u8_m8_k64_n128_t128");
+        // 100_352 + 512 bytes fit the m64 n256 config exactly; one byte less does not.
+        let spec = select_config(&gemms, 74, 100_352 + 512, 64, 16_384, 2_560).unwrap();
+        assert_eq!(spec.name, "marlin_dense_u8_m64_k64_n256_t256");
+        let spec = select_config(&gemms, 74, 100_352 + 511, 64, 16_384, 2_560).unwrap();
+        assert_eq!(spec.name, "marlin_dense_u8_m64_k64_n128_t128");
+    }
+
+    #[test]
+    fn manifest_validation_rejects_wrong_m_tiles() {
+        let mut wide = gemms().remove(6);
+        assert_eq!(wide.name, "marlin_dense_u8_m32_k64_n256_t256");
+        wide.constexprs.insert("M_BLOCK_8".to_owned(), 1);
+        assert!(validate_gemm_config(&wide, 163_900).is_err());
+        let mut missing = gemms().remove(0);
+        missing.constexprs.remove("M_BLOCKS");
+        assert!(validate_gemm_config(&missing, 163_900).is_err());
+        let mut too_wide = gemms().remove(12);
+        too_wide.constexprs.insert("M_BLOCKS".to_owned(), 5);
+        assert!(validate_gemm_config(&too_wide, 163_900).is_err());
     }
 }

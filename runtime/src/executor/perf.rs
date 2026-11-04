@@ -82,13 +82,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_conv_final_state"
         | "gdn_chunk_prefill"
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
-        "w8a16_gemm"
-        | "marlin_dense_u8_m8_k128_n128_t256"
-        | "marlin_dense_u8_m8_k64_n128_t128"
-        | "marlin_dense_u8_m8_k128_n64_t128"
-        | "marlin_dense_u8_m16_k128_n128_t256"
-        | "marlin_dense_u8_m16_k64_n128_t128"
-        | "marlin_dense_u8_m16_k128_n64_t128" => "gdn_projection",
+        "w8a16_gemm" => "gdn_projection",
+        name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
         "qsa_qk_norm_rope_cache"
         | "qsa_index_prep"
         | "qsa_index_scores"

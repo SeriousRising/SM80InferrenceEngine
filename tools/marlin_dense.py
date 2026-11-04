@@ -38,30 +38,43 @@ STAGES = 4
 PACK_FACTOR = 4  # 32 / 8 bits
 
 
-def kernel_cache_size(thread_k: int, thread_n: int) -> int:
+def kernel_cache_size(thread_k: int, thread_n: int, m_blocks: int = 1) -> int:
     """Upstream `get_kernel_cache_size` for BF16 acts, 8-bit weights,
-    group_size -1 (one scale group), no zero-points, one 16-row M tile."""
-    sh_a = STAGES * 16 * thread_k * 2
+    group_size -1 (one scale group), no zero-points, `m_blocks` 16-row
+    M tiles (the m8 variant counts as one)."""
+    tb_m = 16 * m_blocks
+    sh_a = STAGES * tb_m * thread_k * 2
     sh_b = STAGES * (thread_k * thread_n // PACK_FACTOR) * 4
-    sh_red = 16 * (thread_n + 8) * 2
+    sh_red = tb_m * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
     sh_s = thread_n * 2 * STAGES
     return tmp + sh_a + sh_s
 
 
-# (name suffix, thread_k, thread_n, threads): upstream
-# small_batch_thread_configs, emitted for both M tiles.
+# (name suffix, thread_k, thread_n, threads), in upstream's priority
+# order: small_batch_thread_configs for the m8/m16 tiles,
+# large_batch_thread_configs for thread_m_blocks > 1 (Unit SSS).
 THREAD_CONFIGS = [
     ("k128_n128_t256", 128, 128, 256),
     ("k64_n128_t128", 64, 128, 128),
     ("k128_n64_t128", 128, 64, 128),
 ]
+WIDE_THREAD_CONFIGS = [
+    ("k64_n256_t256", 64, 256, 256),
+    ("k64_n128_t128", 64, 128, 128),
+    ("k128_n64_t128", 128, 64, 128),
+]
 
+# (name, thread_k, thread_n, threads, m_block_size_8, thread_m_blocks)
 GEMM_CONFIGS = [
-    (f"marlin_dense_u8_{tile}_{suffix}", thread_k, thread_n, threads, tile == "m8")
+    (f"marlin_dense_u8_{tile}_{suffix}", thread_k, thread_n, threads, tile == "m8", 1)
     for tile in ("m8", "m16")
     for suffix, thread_k, thread_n, threads in THREAD_CONFIGS
+] + [
+    (f"marlin_dense_u8_m{16 * m_blocks}_{suffix}", thread_k, thread_n, threads, False, m_blocks)
+    for m_blocks in (2, 3, 4)
+    for suffix, thread_k, thread_n, threads in WIDE_THREAD_CONFIGS
 ]
 
 PREPROCESS_CONFIGS = [
@@ -149,15 +162,16 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         digests[f"{stem}.cubin"] = hashlib.sha256(cubin.read_bytes()).hexdigest()
 
     kernels = []
-    for name, thread_k, thread_n, threads, m8 in GEMM_CONFIGS:
+    for name, thread_k, thread_n, threads, m8, m_blocks in GEMM_CONFIGS:
         entry = kernel_entry(
             name,
             "marlin_dense.cubin",
             GEMM_ARGUMENTS,
             threads // 32,
-            kernel_cache_size(thread_k, thread_n),
+            kernel_cache_size(thread_k, thread_n, m_blocks),
             {
                 "M_BLOCK_8": 1 if m8 else 0,
+                "M_BLOCKS": m_blocks,
                 "THREAD_K": thread_k,
                 "THREAD_N": thread_n,
                 "THREADS": threads,

@@ -45,7 +45,11 @@ measurement to check.
   and the W8A16 draft head in calls of at most 16 rows; above M=16
   the executor splits into <=16-row calls with offset pointers
   (Unit EEE, `marlin_dense::split_m`; at M<=16 the launch list is
-  exactly the previous single call). Everything else is unchanged.
+  exactly the previous single call). `--marlin-dense-tiles wide`
+  (Unit SSS, default `narrow`) instead uses upstream `marlin_mm`'s
+  split onto m32/m48/m64 tiles (`thread_m_blocks` 2..4, large-batch
+  thread configs; docs/batched-serving.md §Stage 9). Everything else
+  is unchanged.
 
 ## Weight mapping and memory
 

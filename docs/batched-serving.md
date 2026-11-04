@@ -860,7 +860,8 @@ Semantics are deliberately unchanged:
   server dead (`/health` 503); only the delivery now goes through the
   detok queue so already-queued deltas precede the failure.
 - Admission (queue + 429), reset, `--max-batch 1` (serial worker,
-  untouched) and `sm80-generate` are unchanged.
+  untouched by this unit; Unit QQQ stage 8 later gives it the same
+  detok thread) and `sm80-generate` are unchanged.
 
 Shutdown: the worker drops the `DetokMsg` sender after the engine loop
 ends (clean channel close, fatal error, or panic), the detok thread drains
@@ -1038,8 +1039,10 @@ Gates:
    text exactly (native-serve.md §0 pattern, capture before starting the
    server).
 5. **Controls.** `--max-batch 1` with the full MTP flags reproduces the
-   single-stream smoke and ids (serial worker untouched, one tokenizer
-   helper); `sm80-generate` short/steam/long ids unchanged from main;
+   single-stream smoke and ids (serial worker untouched by this unit,
+   one tokenizer helper — superseded by Unit QQQ stage 8, which gives
+   the serial worker the same two-helper detok thread);
+   `sm80-generate` short/steam/long ids unchanged from main;
    `--max-batch 8` without `--batched-prefill` still serves (stage-3
    shape, async detok applies to every batched mode).
 
@@ -1422,3 +1425,413 @@ Do not make `--pp-pipeline-mtp` the default on the bench alone: the
 overlap segment in the log, the ids gate and the reset gate are the
 contract, and a c8 regression (the stage-2 lesson: splitting can lose
 when step time does not grow with rows) keeps it opt-in.
+
+## Stage 8 (Unit QQQ): async detokenization for the serial worker
+
+CPU/mock complete; GPU pending Claude. Stage 5 (Unit MMM) moved
+detokenization off the batched engine thread and lifted single-user
+throughput at `--max-batch 8` on `decode_c1_256` from 142.4 to 155.0
+tok/s (vLLM matched greedy-nothink 144.8). The serial `--max-batch 1`
+worker still called the tokenizer helper synchronously for each
+step's tokens on the engine thread; it was last measured at 147.5
+tok/s end to end (2026-11-03, before MMM), and it owns features the
+batched path lacks, notably `--pp-overlap-prefill` (Unit FFF: a
+2,629-token request in ~1.75 s end to end served).
+
+### Design and limits
+
+`spawn_worker` now takes the same factory shape as
+`spawn_worker_batched`: the engine, an admission tokenizer that stays
+on the engine thread (one `encode_chat` per request, before
+`Started`, unchanged error contract), and a second tokenizer moved
+to the **same** detokenization thread machinery as stage 5
+(`spawn_detok_thread` / `run_detok_loop` / `DetokMsg` / `DetokNotice`
+— shared, not copied). The second helper's lifecycle and container
+naming are exactly stage 5's: `PersistentTokenizer::new` per helper,
+`sm80-tok-<pid>-<seq>` containers, both spawned before engine load,
+detok thread drained and joined when the worker exits (clean
+shutdown, fatal error, or panic), with the stage-5 drain bound
+(queued decodes × the helper read timeout in the wedging worst
+case).
+
+`run_job` keeps admission (encode, validate, `Started`) inline, then
+sends `Register` and generates. The emit callback no longer
+detokenizes: it drains detok notices (a notice for the current id
+aborts; stale ids are ignored), checks the disconnect flag, and
+forwards the committed batch as one `Tokens` message — the exact
+batching the old inline `WindowDetokenizer::push_batch` calls used
+per engine batch, so SSE deltas are not even coarser here; they are
+the same deltas, produced on another thread. `Finished` sends
+`Finish` after the last `Tokens` (FIFO order preserved, tail `Delta`
+before `Finished`, same U+FFFD hold-back, usage and stop/length from
+the same ids); a disconnect abort sends `Abort`; an engine error
+sends `FailAll` with the one active id so queued deltas precede the
+`Failed` event and the worker still marks the engine dead (`/health`
+503). A decode failure or failed `Delta` send fails/drops only that
+request from the detok thread and posts a notice; the serial
+callback turns it into an abort at the next emit (there is no
+scheduler slot to release — aborting *is* the release, and the
+engine reset still happens inside the next `generate`, which may now
+start while the previous request's detok work is queued). Queueing
+and 429, `--pp-overlap-prefill`, MTP, and `sm80-generate` are
+unchanged. The per-request log line is printed by the detok thread
+at the request's terminal, fields unchanged; `total_ms` includes
+detok queue lag, as in stage 5.
+
+Limits: the detok channel is unbounded (bounded by the one running
+request's `max_tokens` plus queued requests' forwarded batches —
+each job forwards only while it runs, so at most one job's tokens
+plus its finish are ever queued from the serial worker); a decode
+failure is learned once the detok thread reaches the failing batch,
+so rounds keep running until then (up to the end of generation if
+detokenization lags; those tokens are dropped, never delivered); admission encodes remain on the engine
+thread, as in stage 5.
+
+### CPU evidence
+
+All mock-backed, reusing stage 5's `ControlledMockTokenizer` gate on
+the serial detok instance (admission keeps a plain mock):
+
+- `serial_engine_keeps_stepping_while_detok_blocked`: gate shut.
+  Request A streams; once the detok thread is blocked in `decode`,
+  request B is still admitted (streaming `200`) — only possible if A
+  finished generating and freed the serial engine while
+  detokenization was stuck. After the gate opens both streams
+  complete with the exact mock text.
+- `serial_slow_detok_text_and_usage_match_synchronous_path`: 10 ms
+  per decode; the reference is the synchronous path itself —
+  `WindowDetokenizer` run inline over `MockEngine`'s 4-token batches.
+  The reply is 112 tokens of split multi-byte UTF-8 (past the 32-id
+  window) ending on a truncated lead byte; streamed text, final
+  text, finish reason and usage equal the reference, incl. the
+  held-back U+FFFD arriving as the tail `Delta` before `Finished`.
+- `serial_disconnect_frees_engine_and_next_reply_is_exact`: a slow
+  stream is dropped mid-generation; the next request completes with
+  the exact reply and the engine is not dead. The pre-existing
+  `concurrent_requests_queue_then_429_with_retry_after` (serial
+  queue-full 429 + disconnect recovery) also runs on the new path
+  unchanged.
+- `serial_detok_error_fails_only_that_request`: decode fails on a
+  token in the first reply only; it gets the synchronous path's 400
+  (`detokenization failed` body) after `Started`, the next (clean)
+  reply succeeds with the failure still armed, and the failed reply
+  succeeds once the failure clears.
+- `serial_detok_notice_aborts_never_finishing_engine`: drives
+  `run_job` directly against a fake serial `Engine` that emits
+  forever and never has its cancel flag set; after the decode
+  failure the generation stops only via the notice path in the emit
+  callback (emit count asserted small; `run_job` returns non-fatal).
+- Engine error stays fatal with the error body:
+  `mid_step_engine_failure_marks_engine_dead_503` now asserts the
+  500 body carries the engine's own message (delivered via
+  `FailAll`), and
+  `serial_engine_failure_streaming_sends_sse_error_after_deltas`
+  asserts the SSE error event with that message arrives after the
+  queued content deltas and no finish/`[DONE]` follows; `/health`
+  and later chats 503.
+- Existing serial tests now exercise the async path unchanged:
+  non-streaming/streaming shapes, usage, sampling/context/tokenizer
+  400s, huge-`max_completion_tokens` survival, 413, health/models.
+
+Mutations (applied, observed failing, reverted):
+
+1. **Finished before the last Delta**: detok `Finish` handler sent
+   `Finished` before the tail `Delta` →
+   `detok_thread_routes_per_request_and_orders_finish_after_last_delta`
+   FAILED ("Delta arrived after Finished") and
+   `serial_slow_detok_text_and_usage_match_synchronous_path` FAILED
+   (streamed text missing the final U+FFFD).
+2. **Dropped `FailAll` delivery**: the detok `FailAll` handler
+   dropped states without sending `Event::Failed` →
+   `mid_step_engine_failure_marks_engine_dead_503` FAILED (generic
+   "generation ended without a completion" body) and
+   `serial_engine_failure_streaming_sends_sse_error_after_deltas`
+   FAILED (no SSE error event after the deltas).
+3. **Serial emit ignores every notice**: the `run_job` callback
+   drained notices without acting on them →
+   `serial_detok_notice_aborts_never_finishing_engine` FAILED
+   (`run_job` never returned; the fake engine ran on past the decode
+   failure).
+
+Full Rust suite, fmt and clippy results are in STATUS.md (Unit QQQ).
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window ([docs/execution.md](execution.md));
+nothing below has been executed. Sync and build as in
+[docs/native-serve.md](native-serve.md) §GPU acceptance run, reusing
+the stage-1 `$ENGINE` and stage-3 `$MTP` above. The A/B reference is
+the pre-QQQ `origin/main` serial build (0403df8). Note serial startup
+now spawns **two** tokenizer helpers (two `sm80-tok-*` containers /
+processes), exactly as batched mode has since stage 5; both must
+come up or startup fails.
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+MTP="--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
+  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json"
+# Serial path with best-known flags + overlapped prefill. Run the
+# bench once against the 0403df8 build (before) and once against
+# this branch (after), same command and flags.
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 1 --pp-overlap-prefill $MTP $ENGINE \
+  > "$GEN/qqq-serve-serial.log" 2>&1 &
+curl -fsS http://127.0.0.1:18431/health; echo
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-qqq-serial --cells decode_c1_256 \
+  --sampling greedy-nothink --output .local/generation/qqq-bench-serial.json) || exit
+# Same cell on the batched path, for comparison (stage 7 flags):
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 8 --batched-prefill --pp-pipeline-mtp $MTP $ENGINE \
+  > "$GEN/qqq-serve-b8.log" 2>&1 &
+curl -fsS http://127.0.0.1:18431/health; echo
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-qqq-b8 --cells decode_c1_256 \
+  --sampling greedy-nothink --output .local/generation/qqq-bench-b8.json) || exit
+```
+
+Gates:
+
+1. **Single-user throughput on both paths (standing gate).** Report
+   `decode_c1_256` end-to-end + decode median for `--max-batch 1
+   --pp-overlap-prefill` before (0403df8; 147.5 tok/s measured
+   2026-11-03) and after this unit, and for `--max-batch 8 --mtp 4
+   --batched-prefill --pp-pipeline-mtp` (stage-7 reference c1 155.3;
+   vLLM matched greedy-nothink 144.8). The serial number must not
+   regress against its own before run. **Every future serving unit
+   reruns `decode_c1_256` on both the serial and the batched path
+   and reports both numbers.** Any bench `errors>0`, a `/health`
+   503, or a request log line without a finish status is a fail, not
+   a throughput number.
+2. **Text equals `sm80-generate`.** With identical flags, the serial
+   server's greedy text for a bench prompt equals `sm80-generate`'s
+   generated text exactly (native-serve.md §0 pattern, capture
+   before starting the server; this unit changes no numerics — not
+   even near-ties are excused).
+3. **Reset check.** The native-serve.md §4 sequence against the
+   serial server with `--pp-overlap-prefill`: hash prompt,
+   2,629-token request, aborted MTP stream, hash again — replies and
+   logged `generated_ids` byte-identical, `/health` 200 throughout.
+4. **2,629-token request time.** The long request above, end to end
+   with `--pp-overlap-prefill`, stays in the Unit FFF family
+   (~1.75 s served). Report the wall time, not just pass/fail.
+5. **Controls.** `--max-batch 1` without `--pp-overlap-prefill` and
+   without `--mtp` serve the native-serve smokes; batched mode
+   reproduces its stage-7 row and ids; `sm80-generate` short/steam/
+   long ids unchanged from main.
+
+Do not merge on throughput alone: the exact-text, reset and
+long-request gates are the contract.
+
+## Stage 9 (Unit SSS): wide dense-Marlin W8A16 tiles
+
+CPU/mock complete; GPU pending Claude. Nothing below has been run on a
+GPU, and the cubins have not been built (no nvcc on the CPU host).
+
+On SM80 the int8 qkvz projection runs on dense Marlin
+(`--w8a16-backend marlin`). Since Units EEE/KKK every call is at most
+16 rows, so each 16 rows re-read the whole 42 MB weight. Per-rank
+`gdn_projection` is 1.76 ms at 1x5 rows, 3.25 ms at 8x5 (40 rows,
+three calls) and 4.83 ms at an 80-row prefill chunk (five calls).
+Native is at 0.95x vLLM at 8 users (444.9 vs 468.0 tok/s) and 0.79x
+at 16 users (563.2 vs 713.1).
+
+### Design and limits
+
+- `--marlin-dense-tiles narrow|wide` (`sm80-serve`, `sm80-generate`
+  through the shared engine options, and `layer0-run`). The default
+  is `narrow`, which is exactly the Unit EEE/KKK split. It stays the
+  default until the GPU timing below shows `wide` is faster and the
+  ids gate passes.
+- `wide` is upstream `marlin_mm`'s own M tiling (vLLM a5a30471). Of
+  the remaining rows, `rest / 64` whole 64-row slots go into one
+  call, capped at `max_par` (16 slots above N=4096, else 128). The
+  kernel's `parallel` M-tiling runs them as 64-row tiles. A
+  remainder below 64 rows is one call with
+  `thread_m_blocks = ceil(rows / 16)`. So 40 rows (8x5 verify) is one
+  m48 call, 80 rows is 64 + 16, and 128 rows is one call with
+  `parallel = 2`. `marlin_dense::split_m` implements this, and
+  `select_config` rejects a single call above 64 rows that is not a
+  whole number of slots, because the kernel would silently drop the
+  remainder.
+- New instantiations: `thread_m_blocks` 2, 3 and 4 (tiles m32/m48/m64)
+  with upstream's `large_batch_thread_configs` in priority order:
+  `k64_n256_t256`, `k64_n128_t128` and `k128_n64_t128`. These are the
+  configurations upstream `generate_kernels.py` emits for those
+  tiles. With them the manifest has 15 GEMMs. Shared memory follows
+  upstream's `get_kernel_cache_size`, where `sh_a` and `sh_red` scale
+  with `16 * thread_m_blocks`. The m64 n256 tile takes 100,352 B.
+  Calls of 16 rows or fewer keep the small-batch m8/m16 selection
+  unchanged, so the M<=16 launch list is identical under either flag
+  (mock-tested). The small-work override (narrow-N config when
+  `N/thread_n * ceil(M/tile) * 4 <= SMs`) is generalized to the tile,
+  as upstream does.
+- The repack layout and scales are unchanged. Only the GEMM entries
+  and the FP32 reduce buffer change: `c_tmp` is `sms * 64 * 256` FP32
+  under `wide` (upstream's `min(round16(M), 64) * max_thread_n` bound;
+  about 7 MB at 108 SMs) and stays `sms * 16 * 256` under `narrow`.
+  Locks are unchanged (`sms * 4`).
+- CUDA graphs: the tile choice is static per executor and a function
+  of total M, which `GraphKey` already fixes through batch x
+  tokens_per_request. No key change is needed, and the mock test
+  captures and replays the 8x5 bucket with one m48 call.
+- Numerics: Marlin accumulates in FP32 per tile. For rows in a full
+  16-row block, the per-output K order inside one threadblock is the
+  same, but the cross-SM K split is not. Upstream's wide configs use
+  `thread_k = 64` and `thread_n = 256` (k_tiles 40, n_tiles 64 for
+  qkvz) where the narrow `k128_n128` config uses k_tiles 20 and
+  n_tiles 128. The stripe partition and the FP32 slice-reduction
+  order therefore differ, and rare BF16 rounding flips are expected,
+  so wide is **not expected to be bit-identical** to narrow. Narrow's
+  `m8` remainder (a different MMA arrangement) is a second source. The
+  device test reports the differing count and the max difference, and
+  it requires wide to stay within ZZ's W8A16 tolerance
+  (`0.02 + 0.02 |ref|`) of narrow, of Triton and of the float
+  reference. If the ids gate shows non-near-tie divergence, the
+  follow-up is a wide `k128_n128_t256` instantiation, which keeps
+  narrow's K partition (m64 needs 132,096 B and fits). Upstream does
+  not emit that instantiation, so it is not built here.
+- Not done: no per-M timing table baked into the runtime. Selection is
+  upstream's rule. If the GPU table shows a crossover (for example
+  narrow winning at M=17), a minimum-M threshold in `split_m` is a
+  one-line follow-up. The W8A16 draft head runs at M <= 16 (one row
+  per request), so `wide` does not change it in practice, though the
+  device test still covers its shapes.
+
+### CPU evidence
+
+- `cargo fmt --check`, `cargo clippy --all-targets -D warnings` and
+  `cargo test` pass: 332 lib tests and 13 ignored. The new tests are
+  in `executor::marlin_dense::tests` and `executor::tests`.
+  `python3 -m unittest discover -s tests` passes: 160 tests and 19
+  skipped.
+- Selection: each tile's M range maps to its expected kernel (1..8
+  m8, 9..16 m16, 17..32 m32, 33..48 m48, 49..64 m64, 128 m64 with
+  `parallel`). M = 0, 65, 80, 127 and 129 are rejected as single
+  calls. The small-work and shared-memory downgrades are tested at the
+  exact 100,352 + 512 byte boundary.
+- Split: for both flags and N in {16384, 65664, 1024}, every M in
+  1..=600 splits into contiguous calls that cover M exactly, and each
+  call is selectable on a tile that covers it. The upstream cases
+  (80 -> 64+16, 65 -> 64+1, 1280 -> 1024+256 above N=4096, one call at
+  N=4096) and narrow's Unit EEE cases are unchanged.
+- Executor (mock, tiny package): under `wide`, 1x5, 4x4, 4x5, 8x5,
+  16x5 decode steps and 64/65/80-row prefill steps launch the expected
+  kernels with input and output pointers offset by `offset * 2560` and
+  `offset * 16384` BF16 elements. The prob_m/N/K/lda, c_tmp and locks
+  arguments are checked, and so are the grid, the block and the
+  dynamic shared memory. Narrow on the same shapes is ceil(M/16)
+  calls. At M <= 16 wide and narrow launch the same kernel with the
+  same arguments. `ExecutorOptions::default()` is `narrow`. The wide
+  footprint budgets the larger c_tmp.
+- CUDA graph (mock): the 8x5 bucket captures one m48 call and replays
+  with one graph launch. 4x5 is a second bucket with one m32 call.
+- Build: `tools/marlin_dense.py` emits 15 GEMMs whose
+  `M_BLOCKS`/`M_BLOCK_8` constexprs and shared-memory sizes match the
+  formula. Every `MARLIN_DENSE_U8_ENTRY` in `marlin_dense.cu` is in
+  the manifest and vice versa (tests/test_build_kernels.py, mock
+  nvcc).
+- Mutations applied, observed failing, then reverted:
+  1. The second call's input offset was taken from `rows` instead of
+     `row_offset`. Two executor tests fail.
+  2. A single call was allowed to be a partial 64-row slot (M=65..127
+     on m64). The selection test fails.
+  3. The 80-row remainder rule was dropped (80 became one call). Four
+     tests fail.
+  4. `thread_m_blocks` was off by one (`M/16 + 1`). Five tests fail.
+  5. c_tmp was left narrow under `wide`. The workspace test and the
+     executor test fail.
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window and the stage-1 `$ENGINE` with the stage-3
+`$MTP` environment, changing only `--marlin-dense-kernels` to the new
+build. Main's binary rejects the 15-GEMM manifest ("unexpected
+entries"), so keep the main build in `build/kernels/marlin_dense` and
+build this branch's kernels beside it:
+
+```sh
+cd ~/SM80InferrenceEngine
+docker run --rm --network none --env NVCC=/usr/local/cuda/bin/nvcc --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/build_kernels.py --set marlin_dense --out build/kernels/marlin_dense_sss || exit
+
+# 1. Kernel numerics and per-M timing. The existing M=1..5,16 checks run
+#    first, then wide vs narrow at M=17,24,32,40,48,64,65,80 for qkvz
+#    [16384x2560], the padded N=1000, and the 65664/248320 draft-head
+#    rows: the bit-identical count and max difference against narrow,
+#    and the tolerance against narrow, Triton and the float reference.
+#    It ends with a narrow vs wide microsecond table (qkvz and 65664).
+docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
+  -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
+  tools/test_marlin_dense.py --kernels build/kernels/marlin_dense_sss --device 0 --bench 50 \
+  | tee .local/timing/sss-device-test.txt
+```
+
+```sh
+# 2. Per-family A/B on both ranks (same binary, narrow vs wide):
+#    8x5 verify and the 80-row prefill chunk.
+cd ~/SM80InferrenceEngine/runtime
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+COMMON="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE \
+  --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin \
+  --marlin-kernels ../build/kernels/marlin_moe --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json \
+  --hc-kernels fused-exact --gdn-kernels fused-exact \
+  --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense_sss"
+for shape in "--perf-requests 8 --perf-tokens 5" "--perf-tokens 80"; do
+  tag=$(echo $shape | tr -dc '0-9')
+  for tiles in narrow wide; do
+    cargo run --release --bin layer0-run -- --package ../.local/packages/layers0-23.ref.qep $COMMON \
+      --marlin-dense-tiles $tiles --layers 0-23 --perf-step $shape --bench 50 \
+      --timing-json ../.local/timing/sss-rank0-$tag-$tiles.json || exit
+    cargo run --release --bin layer0-run -- --package ../.local/packages/layers24-47.ref.qep $COMMON \
+      --marlin-dense-tiles $tiles --layers 24-47 --final-head --device 1 --perf-step $shape --bench 50 \
+      --timing-json ../.local/timing/sss-rank1-$tag-$tiles.json || exit
+  done
+done
+# Also --perf-requests 16 --perf-tokens 5 (the c16 verify shape, 80 rows).
+```
+
+```sh
+# 3. Serving A/B: narrow vs wide on this binary, c1/c8 at --max-batch 8 and
+#    c16 at --max-batch 16, with the full MTP pipelined flag set.
+ENGINE_SSS=${ENGINE/marlin_dense /marlin_dense_sss }
+for batch in 8 16; do
+  cells=decode_c1_256,decode_c8; [ $batch = 16 ] && cells=decode_c16
+  for tiles in narrow wide; do
+    cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+      --max-batch $batch --batched-prefill --pp-pipeline-mtp $MTP $ENGINE_SSS \
+      --marlin-dense-tiles $tiles > "$GEN/sss-serve-b$batch-$tiles.log" 2>&1 &
+    server=$!
+    curl -fsS http://127.0.0.1:18431/health || exit
+    (cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+      --label native-sss-b$batch-$tiles --cells $cells --sampling greedy-nothink \
+      --output .local/generation/sss-bench-b$batch-$tiles.json) || exit
+    kill -TERM "$server"; wait "$server" || true
+  done
+done
+```
+
+Required gates:
+
+1. **Kernel numerics.** The device test passes at every N and M. The
+   wide vs narrow differing count and max difference go in the
+   results, and any difference must be within tolerance.
+2. **Family time.** The rank-0 and rank-1 `gdn_projection` family at
+   8x5, 16x5 and t80, narrow vs wide. The reference numbers are
+   3.25 ms (8x5) and 4.83 ms (t80) per rank. Record the per-M kernel
+   table from step 1 beside them.
+3. **Throughput.** decode_c1_256 must be unchanged within noise, since
+   M <= 16 is the same launch. Report decode_c8 aggregate and
+   per-user median against 444.9 / 75.2 (vLLM 468.0 / 76.5) and
+   decode_c16 against 563.2 (vLLM 713.1). A bench `errors>0` or a
+   `/health` 503 is a fail.
+4. **Ids against main.** Run the six stage-3/4 prompts solo and
+   concurrently on the `wide` server, on the `narrow` server and on a
+   main-binary server (old kernel dir). `narrow` must equal main
+   exactly. `wide` must equal `narrow`, or diverge only at proven
+   1-step near-ties (`sm80-generate --record-margins`). Also run
+   `sm80-generate` steam/long with `--marlin-dense-tiles wide` against
+   main.
+5. **Default.** Make `wide` the default only if gates 2-3 show it is
+   faster and gate 4 passes. Otherwise it stays opt-in.

@@ -16,18 +16,30 @@
  */
 
 // SM80 BF16/U8B128 instantiations of vLLM's dense Marlin kernel, pinned
-// at a5a30471ff2bb7f0824f2da10e358af98d304472. Only upstream's
-// small-batch thread configurations and the M<=16 tiles are emitted:
-// the m8 variants (m_block_size_8) cover prob_m <= 8, the m16 variants
-// cover prob_m in 9..16. Weights are symmetric per-output-channel int8
-// mapped to uint8b128 by the repack (value + 128); scales are BF16 and
+// at a5a30471ff2bb7f0824f2da10e358af98d304472. Upstream's small-batch
+// thread configurations in the M<=16 tiles: the m8 variants
+// (m_block_size_8) cover prob_m <= 8, the m16 variants prob_m in 9..16.
+// Its large-batch configurations in the m32/m48/m64 tiles (Unit SSS)
+// cover 17..64 rows, or multiples of 64 through the kernel's `parallel`
+// slots. Weights are symmetric per-output-channel int8 mapped to uint8b128 by the repack (value + 128); scales are BF16 and
 // permuted with upstream's scale_perm_single (group_size -1).
 #include "kernel.h"
 #include "marlin_template.h"
 
-MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k128_n128_t256, 256, 8, 8, true)
-MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k64_n128_t128, 128, 8, 4, true)
-MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k128_n64_t128, 128, 4, 8, true)
-MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m16_k128_n128_t256, 256, 8, 8, false)
-MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m16_k64_n128_t128, 128, 8, 4, false)
-MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m16_k128_n64_t128, 128, 4, 8, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k128_n128_t256, 256, 1, 8, 8, true)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k64_n128_t128, 128, 1, 8, 4, true)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k128_n64_t128, 128, 1, 4, 8, true)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m16_k128_n128_t256, 256, 1, 8, 8, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m16_k64_n128_t128, 128, 1, 8, 4, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m16_k128_n64_t128, 128, 1, 4, 8, false)
+// Unit SSS: thread_m_blocks 2..4 (32/48/64-row tiles) with upstream's
+// large_batch_thread_configs, the set generate_kernels.py emits there.
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m32_k64_n256_t256, 256, 2, 16, 4, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m32_k64_n128_t128, 128, 2, 8, 4, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m32_k128_n64_t128, 128, 2, 4, 8, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m48_k64_n256_t256, 256, 3, 16, 4, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m48_k64_n128_t128, 128, 3, 8, 4, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m48_k128_n64_t128, 128, 3, 4, 8, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m64_k64_n256_t256, 256, 4, 16, 4, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m64_k64_n128_t128, 128, 4, 8, 4, false)
+MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m64_k128_n64_t128, 128, 4, 4, 8, false)

@@ -431,32 +431,148 @@ fn marlin_dense_kernels() -> Directory {
     ]);
     let mut entries = Vec::new();
     let dense_digest = digest_hex(sha256(b"marlin dense mock cubin").as_bytes());
-    for (name, m8, k, n, threads, shared) in [
+    // Every GEMM `tools/marlin_dense.py` emits, with its shared-memory size.
+    for (name, m8, m_blocks, k, n, threads, shared) in [
         (
             "marlin_dense_u8_m8_k128_n128_t256",
+            1,
             1,
             128,
             128,
             256,
             82_944,
         ),
-        ("marlin_dense_u8_m8_k64_n128_t128", 1, 64, 128, 128, 41_984),
-        ("marlin_dense_u8_m8_k128_n64_t128", 1, 128, 64, 128, 49_664),
+        (
+            "marlin_dense_u8_m8_k64_n128_t128",
+            1,
+            1,
+            64,
+            128,
+            128,
+            41_984,
+        ),
+        (
+            "marlin_dense_u8_m8_k128_n64_t128",
+            1,
+            1,
+            128,
+            64,
+            128,
+            49_664,
+        ),
         (
             "marlin_dense_u8_m16_k128_n128_t256",
             0,
+            1,
             128,
             128,
             256,
             82_944,
         ),
-        ("marlin_dense_u8_m16_k64_n128_t128", 0, 64, 128, 128, 41_984),
-        ("marlin_dense_u8_m16_k128_n64_t128", 0, 128, 64, 128, 49_664),
+        (
+            "marlin_dense_u8_m16_k64_n128_t128",
+            0,
+            1,
+            64,
+            128,
+            128,
+            41_984,
+        ),
+        (
+            "marlin_dense_u8_m16_k128_n64_t128",
+            0,
+            1,
+            128,
+            64,
+            128,
+            49_664,
+        ),
+        (
+            "marlin_dense_u8_m32_k64_n256_t256",
+            0,
+            2,
+            64,
+            256,
+            256,
+            83_968,
+        ),
+        (
+            "marlin_dense_u8_m32_k64_n128_t128",
+            0,
+            2,
+            64,
+            128,
+            128,
+            50_176,
+        ),
+        (
+            "marlin_dense_u8_m32_k128_n64_t128",
+            0,
+            2,
+            128,
+            64,
+            128,
+            66_048,
+        ),
+        (
+            "marlin_dense_u8_m48_k64_n256_t256",
+            0,
+            3,
+            64,
+            256,
+            256,
+            92_160,
+        ),
+        (
+            "marlin_dense_u8_m48_k64_n128_t128",
+            0,
+            3,
+            64,
+            128,
+            128,
+            58_368,
+        ),
+        (
+            "marlin_dense_u8_m48_k128_n64_t128",
+            0,
+            3,
+            128,
+            64,
+            128,
+            82_432,
+        ),
+        (
+            "marlin_dense_u8_m64_k64_n256_t256",
+            0,
+            4,
+            64,
+            256,
+            256,
+            100_352,
+        ),
+        (
+            "marlin_dense_u8_m64_k64_n128_t128",
+            0,
+            4,
+            64,
+            128,
+            128,
+            66_560,
+        ),
+        (
+            "marlin_dense_u8_m64_k128_n64_t128",
+            0,
+            4,
+            128,
+            64,
+            128,
+            98_816,
+        ),
     ] {
         entries.push(serde_json::json!({
             "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
             "hidden_arguments": [], "constexprs": {
-                "M_BLOCK_8": m8, "THREAD_K": k, "THREAD_N": n,
+                "M_BLOCK_8": m8, "M_BLOCKS": m_blocks, "THREAD_K": k, "THREAD_N": n,
                 "THREADS": threads, "STAGES": 4, "PER_CHANNEL": 1
             },
             "num_warps": threads / 32, "num_stages": 4,
@@ -11061,7 +11177,10 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     assert!(executor.footprint.weights >= marlin_dense::repacked_bytes(16_384, 2_560));
-    assert!(executor.footprint.step_scratch >= marlin_dense::MarlinDenseBackend::device_bytes(74));
+    assert!(
+        executor.footprint.step_scratch
+            >= marlin_dense::MarlinDenseBackend::device_bytes(74, MarlinDenseTiles::Narrow)
+    );
     // The Triton-layout originals stay resident for M > 16 and the tuner.
     assert!(
         executor
@@ -11219,6 +11338,205 @@ fn marlin_dense_repacks_qkvz_at_load_and_serves_all_m_by_splitting() {
         gemms[1].arguments[2] - gemms[0].arguments[2],
         16 * 16_384 * 2
     );
+}
+
+/// Dense Marlin GEMM launches of one decode step of `requests` x `tokens` rows
+/// (`tokens > 5` runs a single-request prefill bench step instead).
+fn marlin_dense_step(
+    executor: &mut Layer0Executor<'_>,
+    requests: usize,
+    tokens: usize,
+) -> Vec<mock::LaunchRecord> {
+    let ids: Vec<_> = (0..requests).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = ids.iter().map(|id| decode(*id, tokens)).collect();
+    mock::clear_launches();
+    if tokens > MAX_TOKENS {
+        executor.initialize_fresh(ids[0]).unwrap();
+        executor.bench_step_prefill(&decodes).unwrap();
+    } else {
+        executor.step(&decodes).unwrap();
+    }
+    for id in ids {
+        executor.commit(id, tokens - 1).unwrap();
+        executor.release(id).unwrap();
+    }
+    let launches = mock::launches();
+    assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name.starts_with("w8a16_gem")),
+        "{requests}x{tokens} must not use the Triton W8A16 kernel"
+    );
+    launches
+        .into_iter()
+        .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+        .collect()
+}
+
+#[test]
+fn marlin_dense_wide_tiles_cover_batched_verify_and_prefill_in_fewest_calls() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let dense_directory = marlin_dense_kernels();
+    let load = |tiles| {
+        let options = ExecutorOptions {
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_directory.0.clone()),
+            marlin_dense_tiles: tiles,
+            ..ExecutorOptions::default()
+        };
+        load_with(&ctx, &package, &directory, &options).unwrap()
+    };
+    assert_eq!(
+        ExecutorOptions::default().marlin_dense_tiles,
+        MarlinDenseTiles::Narrow
+    );
+    let mut narrow = load(MarlinDenseTiles::Narrow);
+    let mut wide = load(MarlinDenseTiles::Wide);
+    // Wide tiles reduce up to 64 rows per lock slot: c_tmp is 4x the narrow one.
+    assert_eq!(
+        wide.marlin_dense.as_ref().unwrap().c_tmp_buffer().len(),
+        4 * narrow.marlin_dense.as_ref().unwrap().c_tmp_buffer().len()
+    );
+    assert!(
+        wide.footprint.step_scratch - narrow.footprint.step_scratch
+            >= marlin_dense::MarlinDenseBackend::device_bytes(74, MarlinDenseTiles::Wide)
+                - marlin_dense::MarlinDenseBackend::device_bytes(74, MarlinDenseTiles::Narrow)
+    );
+
+    // (requests, tokens) -> wide calls as (row offset, rows, kernel).
+    type Call = (u64, u64, &'static str);
+    let cases: &[(usize, usize, &[Call])] = &[
+        // M <= 16: the launch is the Unit ZZ call under either flag.
+        (1, 5, &[(0, 5, "marlin_dense_u8_m8_k128_n128_t256")]),
+        (4, 4, &[(0, 16, "marlin_dense_u8_m16_k128_n128_t256")]),
+        (4, 5, &[(0, 20, "marlin_dense_u8_m32_k64_n256_t256")]),
+        // 8 users x (1 + 4 MTP drafts): one m48 call instead of 16 + 16 + 8.
+        (8, 5, &[(0, 40, "marlin_dense_u8_m48_k64_n256_t256")]),
+        (1, 64, &[(0, 64, "marlin_dense_u8_m64_k64_n256_t256")]),
+        (
+            1,
+            65,
+            &[
+                (0, 64, "marlin_dense_u8_m64_k64_n256_t256"),
+                (64, 1, "marlin_dense_u8_m8_k128_n128_t256"),
+            ],
+        ),
+        // 16 users x 5 rows and an 80-row prefill chunk: 64 + 16 instead of 5 x 16.
+        (
+            16,
+            5,
+            &[
+                (0, 64, "marlin_dense_u8_m64_k64_n256_t256"),
+                (64, 16, "marlin_dense_u8_m16_k128_n128_t256"),
+            ],
+        ),
+        (
+            1,
+            80,
+            &[
+                (0, 64, "marlin_dense_u8_m64_k64_n256_t256"),
+                (64, 16, "marlin_dense_u8_m16_k128_n128_t256"),
+            ],
+        ),
+    ];
+    for &(requests, tokens, expected) in cases {
+        let m = (requests * tokens) as u64;
+        let narrow_gemms = marlin_dense_step(&mut narrow, requests, tokens);
+        let gemms = marlin_dense_step(&mut wide, requests, tokens);
+        // One qkvz projection per GDN layer in the tiny package.
+        assert_eq!(
+            narrow_gemms.len() as u64,
+            m.div_ceil(16),
+            "{requests}x{tokens}"
+        );
+        assert_eq!(gemms.len(), expected.len(), "{requests}x{tokens}");
+        let base = (gemms[0].arguments[0], gemms[0].arguments[2]);
+        let dense = wide.marlin_dense.as_ref().unwrap();
+        for (gemm, &(offset, rows, name)) in gemms.iter().zip(expected) {
+            assert_eq!(gemm.name, name, "{requests}x{tokens}");
+            // Input row r is r*2560 BF16 on, output row r is r*16384 BF16 on.
+            assert_eq!(gemm.arguments[0] - base.0, offset * 2_560 * 2);
+            assert_eq!(gemm.arguments[2] - base.1, offset * 16_384 * 2);
+            assert_eq!(&gemm.arguments[9..13], &[rows, 16_384, 2_560, 2_560]);
+            assert_eq!(gemm.arguments[3], dense.c_tmp_buffer().address());
+            assert_eq!(gemm.arguments[13], dense.locks_buffer().address());
+            assert_eq!(&gemm.arguments[14..], &[0, 0, 1, 163_900]);
+            assert_eq!(gemm.grid, [74, 1, 1]);
+            assert_eq!(gemm.shared_memory_bytes, 163_900);
+            assert_eq!(
+                gemm.block,
+                [if name.contains("_t256") { 256 } else { 128 }, 1, 1]
+            );
+        }
+        if m <= 16 {
+            let shape = |gemm: &mock::LaunchRecord| {
+                (
+                    gemm.name.clone(),
+                    gemm.grid,
+                    gemm.block,
+                    [&gemm.arguments[9..13], &gemm.arguments[14..]].concat(),
+                )
+            };
+            assert_eq!(
+                gemms.iter().map(shape).collect::<Vec<_>>(),
+                narrow_gemms.iter().map(shape).collect::<Vec<_>>(),
+                "M={m} must launch exactly the narrow call"
+            );
+        }
+    }
+}
+
+#[test]
+fn marlin_dense_wide_tiles_capture_one_graph_bucket_per_shape() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let dense_directory = marlin_dense_kernels();
+    let options = ExecutorOptions {
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_directory.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    // The tile choice is static per executor and a function of total M,
+    // which GraphKey already fixes through batch x tokens_per_request.
+    // Round 0 captures the bucket, round 1 replays it with one graph launch.
+    for round in 0..2 {
+        mock::clear_graph_launches();
+        marlin_dense_step(&mut executor, 8, 5);
+        assert_eq!(executor.graph_bucket_count(), 1);
+        assert_eq!(mock::graph_launch_count(), round, "round {round}");
+    }
+    let captured: Vec<_> = mock::captured_launches()
+        .into_iter()
+        .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].name, "marlin_dense_u8_m48_k64_n256_t256");
+    assert_eq!(captured[0].arguments[9], 40);
+    // A different total M is a different bucket with its own split.
+    marlin_dense_step(&mut executor, 4, 5);
+    assert_eq!(executor.graph_bucket_count(), 2);
+    let captured: Vec<_> = mock::captured_launches()
+        .into_iter()
+        .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].name, "marlin_dense_u8_m32_k64_n256_t256");
+}
+
+#[test]
+fn marlin_dense_tiles_parse() {
+    assert_eq!(
+        MarlinDenseTiles::parse("narrow"),
+        Ok(MarlinDenseTiles::Narrow)
+    );
+    assert_eq!(MarlinDenseTiles::parse("wide"), Ok(MarlinDenseTiles::Wide));
+    assert!(MarlinDenseTiles::parse("m64").is_err());
 }
 
 #[test]

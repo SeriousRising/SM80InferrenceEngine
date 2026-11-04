@@ -95,16 +95,19 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   `sm80-generate`, accepts 1..=80 and defaults to 5. Larger chunks are eager,
   use final-state-only GDN/PLE kernels and leave decode/MTP at five rows. See
   [docs/long-prefill.md](long-prefill.md) for numerics and the GPU gate.
-- **Async detokenization in batched mode (Unit MMM).** With
-  `--max-batch > 1` a dedicated detokenization thread owns a *second*
-  tokenizer helper and all `decode` + event delivery; the engine thread
-  forwards one token batch per request per scheduler step and steps
-  again immediately, so it never waits on tokenizer IPC between GPU
-  rounds (that was a measured 12 ms gap per round). Admission keeps the
-  first helper on the engine thread for one `encode_chat` per request.
-  Ordering, error and disconnect semantics are unchanged; `--max-batch 1`
-  keeps the one-helper serial worker. Design and gates:
-  [docs/batched-serving.md](batched-serving.md) stage 5.
+- **Async detokenization in both modes (Units MMM + QQQ).** A dedicated
+  detokenization thread owns a *second* tokenizer helper and all
+  `decode` + event delivery. The batched engine thread forwards one
+  token batch per request per scheduler step (Unit MMM; that was a
+  measured 12 ms gap per round); the serial (`--max-batch 1`) engine
+  thread forwards each committed batch from its emit callback and
+  steps again immediately, aborting only on the disconnect flag or a
+  detok notice (Unit QQQ). Either way the engine thread never waits on
+  tokenizer IPC between GPU rounds. Admission keeps the first helper
+  on the engine thread for one `encode_chat` per request. Ordering,
+  error and disconnect semantics are unchanged, including the serial
+  path's `--pp-overlap-prefill` and MTP. Design and gates:
+  [docs/batched-serving.md](batched-serving.md) stages 5 and 8.
 - **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
   which now passes `-i` to docker in this mode) speaks JSON lines:
@@ -128,8 +131,9 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   at the commit boundary defers the commit a few ids); deltas still go
   through `PrefixDetokenizer`, so split multi-byte UTF-8 never leaks a
   half-character into SSE (the frontend UTF-8-decodes every frame). In
-  batched mode the same `WindowDetokenizer` calls run on the
-  detokenization thread (above); the serial worker runs them inline.
+  both modes the same `WindowDetokenizer` calls run on the
+  detokenization thread (above), one `push_batch` per forwarded batch —
+  the exact grouping the old serial inline calls used per engine batch.
   One authoritative whole-prefix decode at finish produces the final
   text. Total decode work is O(n · window); the per-request server log
   (`sm80-serve request: ... detokenize_ms= decode_calls=
@@ -169,6 +173,16 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   decode gate (`ControlledMockTokenizer`), slow-detok concurrent ==
   sequential text/usage, a decode error failing only its request, and
   detok drain + join on shutdown — see batched-serving.md stage 5.
+  Serial async detok (Unit QQQ), same detok thread: engine keeps
+  stepping behind the blocked gate (a second request is admitted
+  while the first detokenizes), slow-detok streamed/final text and
+  usage equal the synchronous `WindowDetokenizer` reference over split
+  multi-byte UTF-8 incl. the held-back U+FFFD tail, disconnect frees
+  the engine and the next reply is exact, a decode error fails only
+  that request, a detok notice aborts a never-finishing engine, and
+  an engine error stays fatal with its own message in the 500 body
+  and the SSE error event after the queued deltas — see
+  batched-serving.md stage 8.
 - `sm80-frontend`: upstream 400/429 pass through unchanged (status,
   body, `Retry-After`) while 5xx stays 502; the reservation reads
   `max_completion_tokens` with precedence over `max_tokens`.
@@ -352,6 +366,69 @@ Pass criteria:
 Teardown is the operator's usual window close: stop both processes and
 restore the paused workload per `docs/execution.md`.
 
+### Unit QQQ gates (serial async detok; standing single-user gates)
+
+Serial startup now spawns **two** tokenizer helpers (two `sm80-tok-*`
+containers / processes), exactly as batched mode has since Unit MMM;
+both must come up or startup fails. Run these in the same approved
+window, reusing `$ENGINE` above plus the best-known additions from
+STATUS.md (`--gdn-kernels fused-exact --prefill-chunk 80`). The A/B
+reference is the pre-QQQ `origin/main` serial build (0403df8), last
+measured at 147.5 tok/s end to end on 2026-11-03 (before Unit MMM;
+vLLM matched greedy-nothink c1 144.8).
+
+```sh
+# Serial path, best-known flags + overlapped prefill, before and after
+# (build once from 0403df8 as qqq-before, once from this branch):
+BEST="$ENGINE --gdn-kernels fused-exact --prefill-chunk 80 --pp-overlap-prefill"
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 1 $BEST > ../.local/generation/qqq-serial-serve.log 2>&1 &
+curl -fsS http://127.0.0.1:18431/health; echo
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-qqq-serial --cells decode_c1_256 \
+  --sampling greedy-nothink --output .local/generation/qqq-bench-serial.json) || exit
+# Same cell on the batched path, for comparison (Unit OOO flags):
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 8 --mtp 4 --batched-prefill --pp-pipeline-mtp $BEST \
+  > ../.local/generation/qqq-batched-serve.log 2>&1 &
+curl -fsS http://127.0.0.1:18431/health; echo
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-qqq-batched8 --cells decode_c1_256 \
+  --sampling greedy-nothink --output .local/generation/qqq-bench-batched8.json) || exit
+```
+
+(`$BEST` already carries `--mtp 4` from `$ENGINE`; on the batched
+server `--pp-overlap-prefill` is ignored with a log line, as before.)
+
+Gates:
+
+1. **Single-user throughput, both paths (standing).** Report
+   `decode_c1_256` end-to-end + decode median for `--max-batch 1`
+   before (0403df8) and after this unit, with `--pp-overlap-prefill`
+   on, and for `--max-batch 8 --mtp 4 --batched-prefill
+   --pp-pipeline-mtp` (Unit OOO reference: c1 155.3; vLLM matched
+   144.8). The serial number must not regress against its own before
+   run; the mechanism expectation is the per-request log's
+   `detokenize_ms` no longer sitting between rounds. **Every future
+   serving unit reruns this cell on both paths and reports both
+   numbers** — the single-user figure is not batched-only any more.
+   Any bench `errors>0`, a `/health` 503, or a request log line
+   without a finish status is a fail, not a throughput number.
+2. **Text equals `sm80-generate`.** Step 0 vs the serial server with
+   identical flags: byte-identical text (Unit QQQ changes no
+   numerics — a divergence is a serving bug, not a near-tie).
+3. **Reset check.** Step 4's sequence against the serial server with
+   `--pp-overlap-prefill`: identical text and logged `generated_ids`
+   before/after the 2,629-token request and the aborted stream.
+4. **2,629-token request time.** The step-4 long request end to end
+   with `--pp-overlap-prefill` stays in the Unit FFF family
+   (~1.75 s served; time to first token incl. drafter absorb ~2.0 s
+   in `sm80-generate`). Report the wall time from the bench/log, not
+   just pass/fail.
+5. **Controls.** `--max-batch 1` without `--pp-overlap-prefill` and
+   without `--mtp` still serve the steps 2–3 smokes; batched mode is
+   unchanged (stage 5/7 gates); `sm80-generate` ids unchanged.
+
 ## Known limitations
 
 - Single sequence, greedy only, no tools/logprobs/stop strings (all
@@ -365,10 +442,15 @@ restore the paused workload per `docs/execution.md`.
   vLLM's headers-first streaming). Detokenization is one decode per
   committed batch over a ≤32-id window (O(n · window) total; see
   Design), attributed per request in the server log as
-  `detokenize_ms`; in batched mode it runs on its own thread with its
-  own helper (Unit MMM), behind an unbounded queue, so a lagging
-  detokenizer delays text delivery (and inflight release) but never a
-  GPU round. Batched startup therefore launches two tokenizer helpers.
+  `detokenize_ms`; in both modes it runs on its own thread with its
+  own helper (Unit MMM batched, Unit QQQ serial), behind an unbounded
+  queue, so a lagging detokenizer delays text delivery (and inflight
+  release) but never a GPU round. Startup therefore launches two
+  tokenizer helpers in both modes. In serial mode a decode failure
+  is learned from a detok notice once the detok thread reaches the
+  failing batch, so rounds keep running until then (up to the end of
+  generation if detokenization lags); those tokens are dropped by the
+  detok thread, never delivered.
 - After a fatal engine error the process reports 503 on `/health`
   and chat until restarted (dead-engine policy above); there is no
   in-process engine reload.

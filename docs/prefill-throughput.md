@@ -95,6 +95,24 @@ layer (72/rank/step) against Marlin's measured per-byte advantage
 Marlin beats one Triton M=80 launch is a measurement (below);
 BF16 projections already use cuBLASLt at M=80 under `--gemm cublas`.
 
+**Unit SSS: wide tiles (opt-in, GPU pending).**
+`--marlin-dense-tiles wide` replaces the 16-row split above M=16 with
+upstream `marlin_mm`'s own M-tiling, using new `thread_m_blocks` 2..4
+(m32/m48/m64) instantiations with upstream's large-batch thread
+configs. Whole 64-row slots go into one call, which the kernel's
+`parallel` tiling runs. A remainder below 64 rows is one call on the
+matching tile. An 80-row prefill chunk is 64 + 16 (2 weight reads
+instead of 5), and a 40-row 8x5 verify step is one m48 call (1
+instead of 3). `c_tmp` grows to upstream's `sms * 64 * 256` FP32
+bound under `wide` only. The repack layout, scales and the M<=16
+launch are unchanged, and the default (`narrow`) is exactly the split
+above. Wide is not expected to be bit-identical to narrow, because
+the wide configs change the cross-SM K partition. The device test
+quantifies the difference against ZZ's tolerance. Design, CPU
+evidence and the GPU recipe (device test with a per-M timing table,
+`--perf-step` 8x5/16x5/t80 A/B on both ranks, bench c1/c8/c16 and an
+ids check against main) are in `docs/batched-serving.md` §Stage 9.
+
 ## 4. HC fused-exact above M=5
 
 `--hc-kernels fused-exact` now applies at every flattened shape,

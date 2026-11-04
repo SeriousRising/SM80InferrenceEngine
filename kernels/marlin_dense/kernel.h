@@ -19,13 +19,14 @@
 
 // One SM80 BF16/U8B128 instantiation: per-output-channel scales
 // (group_blocks = -1, i.e. group_size -1 upstream), 4 pipeline stages,
-// one 16-row threadblock M tile. `m8` selects upstream's m_block_size_8
-// variant, used when prob_m <= 8; the plain variant covers 9..16.
-#define MARLIN_DENSE_U8_ENTRY(symbol, threads, n_blocks, k_blocks, m8)         \
+// `m_blocks` 16-row threadblock M tiles. `m8` selects upstream's
+// m_block_size_8 variant (m_blocks 1 only), used when prob_m <= 8.
+#define MARLIN_DENSE_U8_ENTRY(symbol, threads, m_blocks, n_blocks, k_blocks,   \
+                              m8)                                              \
   extern "C" __global__ void symbol(MARLIN_DENSE_KERNEL_PARAMS) {              \
     marlin::MarlinDevice<vllm::kBFloat16.id(), vllm::kU8B128.id(),             \
                          vllm::kBFloat16.id(), vllm::kBFloat16.id(), threads,  \
-                         1, n_blocks, k_blocks, m8, 4, -1, false>(             \
+                         m_blocks, n_blocks, k_blocks, m8, 4, -1, false>(      \
         A, B, C, C_tmp, b_bias_ptr, a_scales_ptr, scales_ptr,                  \
         global_scale_ptr, zp_ptr, prob_m, prob_n, prob_k, lda, locks,          \
         has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
