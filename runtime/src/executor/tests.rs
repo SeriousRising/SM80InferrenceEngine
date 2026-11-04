@@ -11626,6 +11626,77 @@ fn small_gemm_fused_fallbacks_never_touch_the_fused_weight() {
 }
 
 #[test]
+fn small_gemm_triton_route_validates_dtype_and_lengths_like_cublas() {
+    // A short (placeholder) weight must be rejected before the Triton
+    // route launches anything, with the cuBLAS validation error.
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Triton,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    assert!(matches!(
+        executor.step(&[decode(request, 5)]),
+        Err(ExecutorError::Cuda(CudaError::InvalidLength {
+            what: "GEMM weight",
+            ..
+        }))
+    ));
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|launch| launch.name != "bf16_small_gemm_kernel"),
+        "no small-GEMM launch on an invalid GEMM"
+    );
+
+    // Direct calls at an eligible shape: a non-BF16 weight and an
+    // undersized output are both rejected before routing.
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    mock::clear_launches();
+    let err = executor
+        .gemm(
+            &executor.scratch.mlp_input,
+            "layers.0.mlp.experts.w13_weight",
+            &executor.scratch.shared_gate_up,
+            5,
+            512,
+            2560,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExecutorError::InvalidPackage(message) if message.contains("not a BF16 tensor")),
+        "{err}"
+    );
+    assert!(matches!(
+        executor.gemm(
+            &executor.scratch.mlp_input,
+            "layers.0.mlp.gate.weight",
+            &executor.scratch.shared_gate,
+            5,
+            512,
+            2560,
+        ),
+        Err(ExecutorError::Cuda(CudaError::InvalidLength {
+            what: "GEMM output",
+            ..
+        }))
+    ));
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|launch| launch.name != "bf16_small_gemm_kernel")
+    );
+}
+
+#[test]
 fn small_gemm_triton_step_routes_only_latency_bound_shapes_at_small_m() {
     let run = |requests: usize| {
         let ctx = context();

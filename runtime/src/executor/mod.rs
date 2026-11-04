@@ -6226,6 +6226,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             );
         }
+        // Validate exactly as `Blas::gemm_bf16` does, before any
+        // rerouting: the Triton route below must not launch on a
+        // non-BF16 or undersized buffer the cuBLAS path would reject.
+        let TensorBuffer::Bf16(weight_buffer) = self.tensor(weight)? else {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "{weight} is not a BF16 tensor"
+            )));
+        };
+        if m == 0 || n == 0 || k == 0 {
+            return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero").into());
+        }
+        for (what, actual, rows, cols) in [
+            ("GEMM input", input.len(), m, k),
+            ("GEMM weight", weight_buffer.len(), n, k),
+            ("GEMM output", output.len(), m, n),
+        ] {
+            let needed = (rows as usize)
+                .checked_mul(cols as usize)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            if actual < needed {
+                return Err(CudaError::InvalidLength {
+                    what,
+                    expected: needed,
+                    actual,
+                }
+                .into());
+            }
+        }
         // Unit RRR Triton route: only GEMMs bound for cuBLASLt, only
         // the latency-bound shapes at decode M (docs/small-gemm.md).
         // Static per (executor, shape), and M is fixed per graph
@@ -6237,11 +6265,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             return self.launch_small_gemm_splitk(input, weight, output, m, n, k);
         }
         let (blas, workspace) = self.blas.as_ref().expect("cuBLAS loaded");
-        let TensorBuffer::Bf16(weight) = self.tensor(weight)? else {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "{weight} is not a BF16 tensor"
-            )));
-        };
+        let weight = weight_buffer;
         self.timed(
             || "cublas_bf16_gemm".to_owned(),
             || Ok(blas.gemm_bf16(&self.stream, workspace, input, weight, output, m, n, k)?),
