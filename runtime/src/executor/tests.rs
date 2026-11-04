@@ -1371,6 +1371,35 @@ fn slot_exhaustion_and_double_release_are_typed_errors() {
 }
 
 #[test]
+fn slot_state_rejects_illegal_transitions() {
+    let mut slot = Slot {
+        state: SlotState::Ready,
+        ..Slot::FREE
+    };
+    assert!(matches!(slot.finish_step(), Err(ExecutorError::NoStep)));
+    slot.begin_step(StepKind::GenerationPrefill).unwrap();
+    assert_eq!(slot.pending_kind().unwrap(), StepKind::GenerationPrefill);
+    assert!(matches!(
+        slot.begin_step(StepKind::GenerationDecode),
+        Err(ExecutorError::StepPending)
+    ));
+    slot.abort_step().unwrap();
+    slot.begin_step(StepKind::GenerationDecode).unwrap();
+    slot.finish_step().unwrap();
+    assert!(matches!(slot.finish_step(), Err(ExecutorError::NoStep)));
+
+    let mut free = Slot::FREE;
+    assert!(matches!(
+        free.begin_step(StepKind::Reference),
+        Err(ExecutorError::DoubleRelease)
+    ));
+    assert!(matches!(
+        free.abort_step(),
+        Err(ExecutorError::DoubleRelease)
+    ));
+}
+
+#[test]
 fn commit_selects_only_the_requested_snapshot() {
     let ctx = context();
     let package = tiny_package();
@@ -1393,7 +1422,7 @@ fn commit_selects_only_the_requested_snapshot() {
     let slot = executor.slots[0];
     assert_eq!(slot.recurrent_index, 2);
     assert_eq!(slot.position, 3);
-    assert!(!slot.pending_step);
+    assert!(!slot.is_pending());
     let copies = mock::device_copies();
     assert_eq!(copies.len(), 1);
     let source = executor.states[0].gdn().unwrap().conv_snapshots.address()
@@ -3437,7 +3466,7 @@ fn stage_breakdown_accounts_for_staging_and_prefetch_is_state_free() {
             assert_eq!(slot.ngram_context, context, "prefetch must not move state");
             assert_eq!(slot.position, position);
             assert_eq!(slot.step_tokens, step_tokens);
-            assert!(!slot.pending_step);
+            assert!(!slot.is_pending());
             assert!(executor.prefetch_token_inputs(request, &[]).is_err());
             executor.prefetch_token_inputs(request, &[1; 80]).unwrap();
             assert!(executor.prefetch_token_inputs(request, &[1; 81]).is_err());
@@ -10198,7 +10227,7 @@ fn commit_many_validates_every_entry_before_mutating_state() {
         .iter()
         .map(|slot| {
             (
-                slot.pending_step,
+                slot.is_pending(),
                 slot.recurrent_index,
                 slot.position,
                 slot.ngram_context,
@@ -10221,7 +10250,7 @@ fn commit_many_validates_every_entry_before_mutating_state() {
         .iter()
         .map(|slot| {
             (
-                slot.pending_step,
+                slot.is_pending(),
                 slot.recurrent_index,
                 slot.position,
                 slot.ngram_context,
