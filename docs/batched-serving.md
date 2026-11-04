@@ -1164,3 +1164,21 @@ Required gates:
    `sm80-generate` short/steam/long outputs and ids match main. Also serve
    `--max-batch 8` without `--batched-prefill` to cover serial prefill with
    the new round path.
+
+## Stage 6 GPU results (VM131, 2026-11-04)
+
+`.local/run-nnn.sh` (c440341), `--max-batch 8 --mtp 4 --batched-prefill`.
+Ids: sm80-generate steam (256) and long identical to main; solo replies identical
+to Unit MMM; concurrent identical to MMM at batch 8; reset passes. Throughput:
+c1 153.8, c8 379.1 (MMM 385-387), c16 459.6 (MMM 471.5). Per round call at
+~7.9 requests: verify 50.0 ms (r0 stage 1.22 incl. PLE gather 0.24 / dequant
+0.06 / upload 0.01, r0 GPU 21.35, r0 wait 21.73, peer 0.06, r1 stage 0.08,
+r1 GPU 20.94, r1 wait 22.29, argmax 0.02, multi 0.99, commits 1.74 / 1.78),
+draft 9.63 ms, gap 2.71 ms.
+
+The rank-0 prefetch during batched drafting was removed after this run: it
+cost ~1.8 ms per draft phase (MMM's draft was 7.8 ms) for a PLE gather that
+takes ~0.25 ms. The folded downloads and the breakdown stay. The remaining
+cost is the two ranks running back to back; device 1 carries rank 1 plus
+the drafter (~30 ms per round) against device 0's ~21 ms, so pipelining two
+request groups across the devices is the next lever.

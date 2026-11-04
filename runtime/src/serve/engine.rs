@@ -1560,32 +1560,12 @@ impl BatchBackend for BatchedMtpBackend {
                 verify_multi_bf16: &outcome.multi_bf16,
             })
             .collect();
-        for ((slot, _, _), outcome) in inputs.iter().zip(&verified) {
-            self.generator.prefetch_rank0_verify(
-                slot.target,
-                i64::from(outcome.accepted.bonus),
-                &[],
-            );
-        }
-        let generator = &self.generator;
+        // No rank-0 prefetch here: measured on SM80 (Unit NNN) the PLE gather is
+        // ~0.25 ms per verify, while per-prefix madvise hints added ~1.8 ms to
+        // every batched draft phase.
         let next_drafts = self
             .drafter
-            .draft_next_round_with_hook(
-                &next_inputs,
-                self.draft_count,
-                &mut |request, drafts_so_far| {
-                    let ((slot, _, _), outcome) = inputs
-                        .iter()
-                        .zip(&verified)
-                        .find(|((slot, _, _), _)| slot.drafter == request)
-                        .expect("draft hook returned an admitted request");
-                    generator.prefetch_rank0_verify(
-                        slot.target,
-                        i64::from(outcome.accepted.bonus),
-                        drafts_so_far,
-                    );
-                },
-            )
+            .draft_next_round(&next_inputs, self.draft_count)
             .map_err(internal)?;
         let round_end = std::time::Instant::now();
         self.timing
