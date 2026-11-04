@@ -823,8 +823,10 @@ The engine thread forwards over one FIFO `std::sync::mpsc` channel
 (`DetokMsg`): `Register` at admission (event sender, prompt-token count,
 inflight lease), one `Tokens` message per request per scheduler step
 carrying *all* of that step's tokens for the request (so one
-`WindowDetokenizer::push_batch` — at most a 32-id window decode, same calls
-as the synchronous loop made per token batch), then exactly one terminal:
+`WindowDetokenizer::push_batch` per request per step — at most a 32-id
+window decode, the grouping `run_job` uses per engine batch, not the
+per-token `push_batch` calls the old synchronous batched loop made), then
+exactly one terminal:
 `Finish` (final whole-prefix decode; tail `Delta` then `Finished`),
 `Abort` (engine cancel sweep saw the disconnect flag), or one `FailAll`
 listing every engine-active id on the fatal path. The engine thread sends
@@ -839,7 +841,10 @@ The detok thread owns the per-request ids, `WindowDetokenizer`, event
 sender and inflight lease; the engine thread keeps only (id, cancel flag).
 Semantics are deliberately unchanged:
 
-- Streamed text is byte-identical: same `push_batch`/`finish` calls, same
+- Concatenated streamed text is byte-identical: one `push_batch` per
+  request per step plus one final `finish`, so under MTP one SSE delta
+  can carry a whole round's tokens — the deltas are coarser than the old
+  per-token grouping, but they concatenate to the same text. Same
   U+FFFD hold-back via `PrefixDetokenizer`, EOS still decodes to nothing,
   stop/length reasons and usage/completion counts come from the same ids.
 - A decode failure fails only that request (`Failed` from the detok
@@ -856,9 +861,12 @@ Semantics are deliberately unchanged:
 
 Shutdown: the worker drops the `DetokMsg` sender after the engine loop
 ends (clean channel close, fatal error, or panic), the detok thread drains
-queued finishes/failures and exits, and the worker joins it. The join is
-bounded by one in-flight decode, itself bounded by the helper's read
-timeout (default 30 s); a wedged helper cannot block shutdown past that.
+queued finishes/failures and exits, and the worker joins it. The join
+waits out the whole drain, not one decode: each queued `Tokens`/`Finish`
+can cost one decode, each bounded by the helper's read timeout (default
+30 s), and a helper that keeps wedging (killed and respawned after every
+timeout) can make every one of those decodes take the full timeout — so
+the worst case is roughly (queued decode calls) × 30 s.
 
 Limits: the channel is unbounded, so a detok thread that lags the engine
 queues token batches in memory (bounded by total completion tokens across
@@ -902,6 +910,35 @@ test can prove a decode is blocked):
 - `batched_engine_failure_marks_engine_dead_503` still passes: the fatal
   error is delivered through the detok queue, `/health` goes 503, later
   requests get 503.
+- Review-fix round: `batched_concurrent_requests_decode_together_in_one_step`
+  (and the MTP concurrent test, retuned to whole-prompt chunks +
+  batched prefill) — the fake backend counts decode steps carrying
+  more than one request and the tests assert that count is nonzero, so
+  the concurrent text/usage assertions cover a step that carries
+  several requests' tokens at once. With the original 2-token prefill
+  chunks against long fake prompts no two requests ever decoded in the
+  same step.
+- Review-fix round: `detok_notice_cancels_never_finishing_request_after_decode_failure`
+  drives `run_batched_loop` directly against a fake `BatchedEngine`
+  that records `cancel(id)` and never finishes; after a decode failure
+  the request leaves the engine only via the notice sweep's
+  `engine.cancel` (its client cancel flag is never set).
+  `cancel_sweep_failure_still_aborts_the_removed_request` covers
+  `engine.cancel` itself failing in the disconnect sweep: the removed
+  request now gets `DetokMsg::Abort` before `fail_all`, so it always
+  sees a terminal event.
+- Review-fix round: the engine-death test asserts the 500 body carries
+  the engine's own message, and
+  `batched_engine_failure_streaming_sends_sse_error_after_deltas`
+  asserts the SSE error event with that message arrives after the
+  queued content deltas and no finish/`[DONE]` follows.
+- Review-fix round: `gap to next` accounting (`MtpRoundTiming`) stops
+  counting when the last slot releases (batch drained), so idle time
+  waiting for the next request is excluded, and the acceptance log
+  line reports per-interval deltas since the previous line instead of
+  totals since startup. `mtp_round_timing_excludes_idle_and_reports_per_interval`
+  checks both with synthetic instants, including an hour of post-drain
+  idle contributing no gap.
 - `detok_thread_drains_and_joins_on_sender_drop`: queued `Finish` is
   delivered and the thread joins within a bounded wait after every
   sender drops.
@@ -919,6 +956,22 @@ Mutations (applied, observed failing, reverted):
    messages before its `Tokens` batches →
    `batched_concurrent_requests_match_sequential_text` and
    `batched_slow_detok_concurrent_text_and_usage_match_sequential` FAILED.
+4. **Step tokens under the first id (review M5)**: every step's `Tokens`
+   batches sent under the first active id — survived the original suite
+   (no step ever carried two requests), now →
+   `batched_concurrent_requests_decode_together_in_one_step` and
+   `batched_mtp_concurrent_requests_match_sequential_text` FAILED.
+5. **Notice sweep ignores every notice (review M2)**: survived the
+   original suite (the failed request finished on its own anyway), now →
+   `detok_notice_cancels_never_finishing_request_after_decode_failure`
+   FAILED (recorded cancels stayed empty).
+6. **`FailAll` without `Failed` (review M4)**: the detok `FailAll`
+   handler dropped states without sending `Event::Failed` — survived the
+   original suite (status-only assertions still saw 500/503), now →
+   `batched_engine_failure_marks_engine_dead_503` FAILED (generic
+   "generation ended without a completion" body) and
+   `batched_engine_failure_streaming_sends_sse_error_after_deltas`
+   FAILED (stream ended on a content delta, no error event).
 
 Full Rust suite, fmt and clippy results are in STATUS.md (Unit MMM).
 
@@ -954,9 +1007,13 @@ Gates:
    and vLLM's matched 144.8 / 468.0 / 76.5. The mechanism gate is the
    acceptance log line's `gap to next` term: it must fall from 12 ms to
    well under it (residual = scheduler + admission encodes + prefill
-   steps, expect low single-digit ms at steady state; early lines still
-   include admission/prefill). `verify`/`draft` terms and acceptance must
-   be unchanged. Any bench `errors>0`, a `/health` 503, or a request log
+   steps, expect low single-digit ms at steady state). The line's
+   values are per-interval (since the previous line) and the gap stops
+   counting once the batch drains, so idle time between benches does
+   not pollute it; the first line of a burst still includes that
+   burst's admission/prefill gaps between rounds. `verify`/`draft`
+   terms and acceptance must be unchanged. Any bench `errors>0`, a
+   `/health` 503, or a request log
    line without a finish status is a fail, not a throughput number.
 2. **Six prompts solo vs concurrent, vs the previous output.** The six
    stage-3/4 prompts, sequential then 6-wide concurrent against the same

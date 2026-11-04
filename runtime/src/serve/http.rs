@@ -485,11 +485,16 @@ impl DetokState {
 
 /// The detokenization thread: sole owner of its tokenizer instance
 /// (a second helper process; admission encoding keeps its own on the
-/// engine thread). Applies the same `WindowDetokenizer` calls the
-/// synchronous loop did — one `push_batch` per step batch, one final
-/// `finish` — so streamed text is byte-identical. Exits when every
-/// `DetokMsg` sender drops, after draining queued messages; a blocked
-/// in-flight decode is bounded by the tokenizer helper's read timeout.
+/// engine thread). Applies one `WindowDetokenizer::push_batch` per
+/// request per scheduler step — the grouping `run_job` uses per
+/// engine batch — plus one final `finish`. Under MTP a step batch can
+/// hold several tokens, so SSE deltas are coarser than the old
+/// per-token synchronous loop's; the concatenated text is unchanged.
+/// Exits when every `DetokMsg` sender drops, after draining queued
+/// messages. Each queued message can cost one decode, bounded by the
+/// tokenizer helper's read timeout, so a helper that keeps wedging
+/// (killed and respawned per timeout) bounds the drain at roughly
+/// the queued decode count × that timeout, not one timeout.
 fn run_detok_loop(
     rx: std_mpsc::Receiver<DetokMsg>,
     tokenizer: &mut dyn Tokenizer,
@@ -772,6 +777,10 @@ fn run_batched_loop(
             if actives[index].cancel.load(Ordering::Relaxed) {
                 let active = actives.remove(index);
                 if let Err(error) = engine.cancel(active.id) {
+                    // The removed request is not in `actives`, so
+                    // `fail_all` would never reach its detok state;
+                    // give it its terminal message first.
+                    let _ = detok.send(DetokMsg::Abort { id: active.id });
                     return fail_all(actives, detok, error);
                 }
                 let _ = detok.send(DetokMsg::Abort { id: active.id });
@@ -887,10 +896,14 @@ where
                 dead.store(true, Ordering::Relaxed);
             }
             // Closing the message channel drains and ends the detok
-            // thread (queued finishes/failures still deliver); the
-            // join is bounded by one in-flight decode, itself bounded
-            // by the tokenizer helper read timeout. It runs on both
-            // the clean-shutdown and engine-death paths.
+            // thread (queued finishes/failures still deliver). The
+            // join waits out that drain: each queued message can cost
+            // one decode, each bounded by the tokenizer helper read
+            // timeout, so a helper that keeps wedging (killed and
+            // respawned per timeout) puts the bound at roughly the
+            // queued decode count × that timeout, not one timeout.
+            // It runs on both the clean-shutdown and engine-death
+            // paths.
             drop(detok_tx);
             if detok_thread.join().is_err() {
                 eprintln!("sm80-serve: detokenization thread panicked; marking engine dead");
@@ -1702,16 +1715,36 @@ mod tests {
         scheduler_batch: usize,
         config: ServeConfig,
     ) -> Harness {
+        make_batched_harness_tuned(backend, detok_tokenizer, scheduler_batch, 2, false, config)
+    }
+
+    /// Like `make_batched_harness_with`, but with the scheduler's
+    /// prefill chunk and batched-prefill switch exposed. The default
+    /// chunk of 2 against multi-token fake prompts serializes prefill
+    /// so strictly that no two requests ever decode in the same step;
+    /// tests that need a genuinely multi-request step pass a chunk
+    /// that covers the whole prompt and/or batched prefill.
+    fn make_batched_harness_tuned(
+        backend: FakeBatchBackend,
+        detok_tokenizer: Box<dyn Tokenizer + Send>,
+        scheduler_batch: usize,
+        prefill_chunk: usize,
+        batched_prefill: bool,
+        config: ServeConfig,
+    ) -> Harness {
         use crate::serve::engine::BatchedScheduler;
         let worker = spawn_worker_batched(move || {
             Ok((
-                Box::new(BatchedScheduler::new(
-                    backend,
-                    scheduler_batch,
-                    2,
-                    crate::executor::DEFAULT_MAX_CONTEXT,
-                    vec![i64::from(MOCK_EOS)],
-                )) as Box<dyn BatchedEngine>,
+                Box::new(
+                    BatchedScheduler::new(
+                        backend,
+                        scheduler_batch,
+                        prefill_chunk,
+                        crate::executor::DEFAULT_MAX_CONTEXT,
+                        vec![i64::from(MOCK_EOS)],
+                    )
+                    .with_batched_prefill(batched_prefill),
+                ) as Box<dyn BatchedEngine>,
                 Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
                 detok_tokenizer,
             ))
@@ -1771,16 +1804,95 @@ mod tests {
         assert_eq!(payloads.last().unwrap(), "[DONE]");
     }
 
+    /// A step that carries tokens for several requests at once: with
+    /// whole-prompt prefill chunks, batched prefill and short prompts,
+    /// all three requests are decoding together, and the fake backend
+    /// counts decode steps with more than one row to prove it. The
+    /// per-request text/usage assertions then also cover the engine
+    /// loop's per-step token grouping: routing every step's tokens to
+    /// the first request (mutation M5) leaves the others empty and
+    /// mangles the first, so it cannot pass here.
+    #[tokio::test]
+    async fn batched_concurrent_requests_decode_together_in_one_step() {
+        let multi_decode_steps = Arc::new(AtomicUsize::new(0));
+        let backend = FakeBatchBackend {
+            // Steps take long enough that all three HTTP jobs reach
+            // the worker before the first request can finish alone.
+            decode_delay: Duration::from_millis(30),
+            shared_multi_decode_steps: Some(Arc::clone(&multi_decode_steps)),
+            ..FakeBatchBackend::default()
+        };
+        let harness = make_batched_harness_tuned(
+            backend,
+            Box::new(MockTokenizer::default()),
+            3,
+            64,
+            true,
+            ServeConfig {
+                max_batch: 3,
+                ..ServeConfig::default()
+            },
+        );
+        let contents = ["a", "b", "c"];
+        // Sequential first: single-request steps only.
+        let mut sequential = Vec::new();
+        for content in contents {
+            let response = post(&harness, chat_body_for(content, "")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            assert_eq!(value["usage"]["completion_tokens"], 4);
+            sequential.push(value["choices"][0]["message"]["content"].clone());
+        }
+        assert_eq!(
+            multi_decode_steps.load(Ordering::Relaxed),
+            0,
+            "sequential requests must not share a decode step"
+        );
+        // Concurrent: identical per-request text and usage, and at
+        // least one decode step really carried several requests.
+        let (a, b, c) = tokio::join!(
+            post(&harness, chat_body_for(contents[0], "")),
+            post(&harness, chat_body_for(contents[1], "")),
+            post(&harness, chat_body_for(contents[2], "")),
+        );
+        for (response, expected) in [a, b, c].into_iter().zip(&sequential) {
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            assert_eq!(&value["choices"][0]["message"]["content"], expected);
+            assert_eq!(value["usage"]["completion_tokens"], 4);
+        }
+        assert!(
+            multi_decode_steps.load(Ordering::Relaxed) > 0,
+            "no decode step carried more than one request; the concurrent \
+             assertions above would not catch cross-request routing"
+        );
+    }
+
     #[tokio::test]
     async fn batched_mtp_concurrent_requests_match_sequential_text() {
         // Same concurrent-vs-sequential contract through the batched
         // MTP rounds (Unit III): the fake backend rejects any round
         // that hands a slot another request's drafts or token.
-        let harness = make_batched_harness(
+        // Whole-prompt chunks + batched prefill + slow rounds make the
+        // concurrent phase run MTP rounds over several requests at
+        // once (counted by the backend and asserted below), so the
+        // text assertions cover a step carrying several requests'
+        // tokens — with the default 2-token chunks the requests would
+        // never decode together.
+        let multi_decode_steps = Arc::new(AtomicUsize::new(0));
+        let harness = make_batched_harness_tuned(
             FakeBatchBackend {
                 mtp: 4,
+                decode_delay: Duration::from_millis(30),
+                shared_multi_decode_steps: Some(Arc::clone(&multi_decode_steps)),
                 ..FakeBatchBackend::default()
             },
+            Box::new(MockTokenizer::default()),
+            3,
+            64,
+            true,
             ServeConfig {
                 max_batch: 3,
                 ..ServeConfig::default()
@@ -1808,6 +1920,11 @@ mod tests {
             assert_eq!(&value["choices"][0]["message"]["content"], expected);
             assert_eq!(value["usage"]["completion_tokens"], 4);
         }
+        assert!(
+            multi_decode_steps.load(Ordering::Relaxed) > 0,
+            "no MTP round carried more than one request; the concurrent \
+             assertions above would not catch cross-request routing"
+        );
         let response = post(&harness, chat_body_for(contents[0], r#","stream":true"#)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let payloads = sse_payloads(&text(response).await);
@@ -1866,7 +1983,16 @@ mod tests {
         );
         let response = post(&harness, chat_body("")).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        text(response).await;
+        // The 500 must carry the engine's own message, delivered via
+        // FailAll -> Failed. A FailAll that merely drops the detok
+        // state (mutation M4) also yields a 500 here, but with the
+        // generic "generation ended without a completion" body.
+        let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("fake backend decode failure"),
+            "error body lost the engine message: {value}"
+        );
         let client = client();
         let health = client
             .request(
@@ -1882,6 +2008,60 @@ mod tests {
         let response = post(&harness, chat_body("")).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         text(response).await;
+        assert!(harness._worker.is_dead());
+    }
+
+    /// Streaming variant of the engine-death path: the SSE error
+    /// event carrying the engine's message arrives *after* the
+    /// content deltas already queued for the request, and no finish
+    /// chunk follows. A FailAll that drops states without sending
+    /// `Failed` (mutation M4) just ends the stream after the deltas,
+    /// so the error-event assertion is what catches it.
+    #[tokio::test]
+    async fn batched_engine_failure_streaming_sends_sse_error_after_deltas() {
+        let backend = FakeBatchBackend {
+            // Prefill emits one token, decode call 1 another, call 2 fails.
+            fail_decode_on_call: Some(2),
+            ..FakeBatchBackend::default()
+        };
+        let harness = make_batched_harness(
+            backend,
+            ServeConfig {
+                max_batch: 2,
+                ..ServeConfig::default()
+            },
+        );
+        let response = post(&harness, chat_body(r#","stream":true"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payloads = sse_payloads(&text(response).await);
+        assert!(
+            !payloads.iter().any(|payload| payload == "[DONE]"),
+            "a failed stream must not end with [DONE]: {payloads:?}"
+        );
+        let chunks: Vec<serde_json::Value> = payloads
+            .iter()
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        // Content deltas before the failure, none carrying a finish.
+        let mut streamed = String::new();
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(
+                chunk["choices"][0]["finish_reason"].is_null(),
+                "finish chunk before the error event: {chunk}"
+            );
+            if let Some(content) = chunk["choices"][0]["delta"]["content"].as_str() {
+                streamed.push_str(content);
+            }
+        }
+        assert!(!streamed.is_empty(), "expected deltas before the error");
+        // Last event: the engine's error, after those deltas.
+        let error = chunks.last().unwrap();
+        let message = error["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("fake backend decode failure"),
+            "last SSE event is not the engine error: {error}"
+        );
         assert!(harness._worker.is_dead());
     }
 
@@ -2202,5 +2382,206 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
         assert_eq!(value["choices"][0]["message"]["content"], texts[0]);
+    }
+
+    /// A `BatchedEngine` that emits one `X` token per step for every
+    /// active request and never finishes any of them, recording every
+    /// `cancel(id)` the worker loop makes. A request on it can only
+    /// leave the engine through a cancel, which is what lets the
+    /// tests below tell the detok-notice and cancel-flag sweeps apart.
+    struct NeverFinishEngine {
+        active: Vec<u64>,
+        cancelled: Arc<std::sync::Mutex<Vec<u64>>>,
+        fail_cancel: bool,
+    }
+
+    impl BatchedEngine for NeverFinishEngine {
+        fn validate(&self, _prompt_tokens: usize, _max_tokens: usize) -> Result<(), ApiError> {
+            Ok(())
+        }
+
+        fn capacity(&self) -> usize {
+            4usize.saturating_sub(self.active.len())
+        }
+
+        fn submit(
+            &mut self,
+            id: u64,
+            _prompt_ids: Vec<i64>,
+            _max_tokens: usize,
+        ) -> Result<(), ApiError> {
+            self.active.push(id);
+            Ok(())
+        }
+
+        fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
+            self.cancelled.lock().unwrap().push(id);
+            if self.fail_cancel {
+                return Err(ApiError::internal("fake cancel failure"));
+            }
+            self.active.retain(|active| *active != id);
+            Ok(())
+        }
+
+        fn is_idle(&self) -> bool {
+            self.active.is_empty()
+        }
+
+        fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+            std::thread::sleep(Duration::from_millis(2));
+            for id in &self.active {
+                events.push(BatchEvent::Token {
+                    id: *id,
+                    token: i32::from(b'X'),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs `run_batched_loop` directly (no HTTP layer, so no
+    /// client-disconnect lease can trip the job's cancel flag) over a
+    /// `NeverFinishEngine`. The loop thread drops the detok sender
+    /// when it returns, so join it before the detok thread.
+    fn spawn_batched_loop_direct(
+        engine: NeverFinishEngine,
+        detok_tokenizer: Box<dyn Tokenizer + Send>,
+    ) -> (
+        std_mpsc::Sender<Job>,
+        std::thread::JoinHandle<bool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer);
+        let (jobs_tx, jobs_rx) = std_mpsc::channel::<Job>();
+        let loop_thread = std::thread::spawn(move || {
+            let mut engine = engine;
+            let mut tokenizer = MockTokenizer::default();
+            let fatal =
+                run_batched_loop(jobs_rx, &mut engine, &mut tokenizer, &detok_tx, &notice_rx);
+            drop(detok_tx);
+            fatal
+        });
+        (jobs_tx, loop_thread, detok_thread)
+    }
+
+    fn direct_job(cancel: Arc<AtomicBool>) -> (Job, mpsc::UnboundedReceiver<Event>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let request = parse_chat_request(
+            &chat_body(""),
+            "qwen3.8-flash-next",
+            256,
+            crate::executor::DEFAULT_MAX_CONTEXT,
+            false,
+        )
+        .unwrap();
+        (
+            Job {
+                request,
+                events,
+                cancel,
+                _inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+            },
+            rx,
+        )
+    }
+
+    /// The detok notice frees the engine slot: the request's decode
+    /// fails, it can never finish on its own (the fake engine emits
+    /// forever), and its cancel flag is never set by the client, so
+    /// the notice sweep's `engine.cancel` is the only way it leaves
+    /// the engine. An ignored notice (mutation M2) leaves the
+    /// recorded cancels empty and the request stepping forever.
+    #[test]
+    fn detok_notice_cancels_never_finishing_request_after_decode_failure() {
+        let control = DetokControl::new(true);
+        control.set_fail_token(Some(i32::from(b'X')));
+        let cancelled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = NeverFinishEngine {
+            active: Vec::new(),
+            cancelled: Arc::clone(&cancelled),
+            fail_cancel: false,
+        };
+        let (jobs, loop_thread, detok_thread) =
+            spawn_batched_loop_direct(engine, controlled(&control));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (job, mut events) = direct_job(Arc::clone(&cancel));
+        jobs.send(job).unwrap();
+        match events.blocking_recv() {
+            Some(Event::Started { .. }) => {}
+            _ => panic!("expected Started"),
+        }
+        match events.blocking_recv() {
+            Some(Event::Failed(error)) => {
+                assert!(error.message.contains("detokenization failed"), "{error}");
+            }
+            _ => panic!("expected Failed after the decode failure"),
+        }
+        // Only the notice sweep can cancel this request now.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut noticed = Vec::new();
+        while Instant::now() < deadline {
+            noticed = cancelled.lock().unwrap().clone();
+            if !noticed.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Cleanup that also works if the notice was ignored: trip the
+        // cancel flag so the loop can exit once the job channel closes.
+        cancel.store(true, Ordering::Relaxed);
+        drop(jobs);
+        let fatal = loop_thread.join().unwrap();
+        detok_thread.join().unwrap();
+        assert_eq!(
+            noticed,
+            vec![1],
+            "detok notice did not free the engine slot via engine.cancel"
+        );
+        assert!(
+            !fatal,
+            "a per-request decode failure must not kill the engine"
+        );
+    }
+
+    /// When `engine.cancel` fails during the cancel-flag sweep, the
+    /// removed request is not part of the `actives` handed to
+    /// `fail_all`; it must still get a terminal message (`Abort`)
+    /// instead of hanging until the detok channel closes.
+    #[test]
+    fn cancel_sweep_failure_still_aborts_the_removed_request() {
+        let cancelled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = NeverFinishEngine {
+            active: Vec::new(),
+            cancelled: Arc::clone(&cancelled),
+            fail_cancel: true,
+        };
+        let (jobs, loop_thread, detok_thread) =
+            spawn_batched_loop_direct(engine, Box::new(MockTokenizer::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (job, mut events) = direct_job(Arc::clone(&cancel));
+        jobs.send(job).unwrap();
+        match events.blocking_recv() {
+            Some(Event::Started { .. }) => {}
+            _ => panic!("expected Started"),
+        }
+        // Client disconnects; the sweep's engine.cancel then fails.
+        cancel.store(true, Ordering::Relaxed);
+        let mut saw_aborted = false;
+        while let Some(event) = events.blocking_recv() {
+            saw_aborted |= matches!(event, Event::Aborted);
+        }
+        drop(jobs);
+        let fatal = loop_thread.join().unwrap();
+        detok_thread.join().unwrap();
+        assert_eq!(
+            *cancelled.lock().unwrap(),
+            vec![1],
+            "the sweep must attempt engine.cancel"
+        );
+        assert!(
+            saw_aborted,
+            "removed request never got a terminal message when engine.cancel failed"
+        );
+        assert!(fatal, "a cancel failure is fatal to the engine");
     }
 }
