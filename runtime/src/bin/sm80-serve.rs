@@ -27,6 +27,7 @@ struct Arguments {
     serve: ServeConfig,
     mock_engine: bool,
     max_batch: usize,
+    pipeline_decode: bool,
     engine: EngineConfig,
 }
 
@@ -35,6 +36,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut serve = ServeConfig::default();
     let mut mock_engine = false;
     let mut max_batch: usize = 1;
+    let mut pipeline_decode = false;
     let mut engine = EngineConfig::default();
     let mut args = raw_args.into_iter();
     while let Some(argument) = args.next() {
@@ -47,6 +49,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --default-max-tokens N       completion cap when the request sets none (default 256)\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
                      --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time with MTP; >1 runs continuous batching without MTP or --pp-overlap-prefill; docs/batched-serving.md)\n\
+                     --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1; default off)\n\
                      --allow-nongreedy-as-greedy  accept sampling requests (temperature/top_p/top_k/penalties) and run them greedily anyway; default is a 400\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -55,6 +58,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
             "--mock-engine" => mock_engine = true,
+            "--pp-pipeline-decode" => pipeline_decode = true,
             "--listen" | "--model" | "--default-max-tokens" | "--max-queued" | "--max-batch" => {
                 let value = args
                     .next()
@@ -114,6 +118,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         serve,
         mock_engine,
         max_batch,
+        pipeline_decode,
         engine,
     }))
 }
@@ -140,6 +145,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     arguments.serve.max_context = arguments.engine.max_context();
     let max_context = arguments.serve.max_context;
     let batched = arguments.max_batch > 1;
+    if arguments.pipeline_decode && !batched {
+        eprintln!("--pp-pipeline-decode ignored without --max-batch > 1");
+    }
     let (worker, mode) = if arguments.mock_engine {
         eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode)");
         let eos = arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS));
@@ -204,15 +212,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
             config.pp_overlap_prefill = false;
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}",
-            arguments.max_batch, config.prefill_chunk
+            "batched serving: up to {} concurrent requests, prefill chunk {}, pipeline decode {}",
+            arguments.max_batch, config.prefill_chunk, arguments.pipeline_decode
         );
         let max_batch = arguments.max_batch;
+        let pipeline_decode = arguments.pipeline_decode;
         (
             spawn_worker_batched(move || {
                 let tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
-                let engine = native_batched_engine(loaded, &config, max_batch, eos.clone())?;
+                let engine = native_batched_engine(
+                    loaded,
+                    &config,
+                    max_batch,
+                    pipeline_decode,
+                    eos.clone(),
+                )?;
                 Ok((
                     Box::new(engine) as Box<dyn sm80_runtime::serve::BatchedEngine>,
                     Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
@@ -309,11 +324,13 @@ mod tests {
         let default = parse(&["--mock-engine"]).unwrap().unwrap();
         assert_eq!(default.max_batch, 1, "default keeps today's path");
         assert_eq!(default.serve.max_batch, 1);
-        let batched = parse(&["--mock-engine", "--max-batch", "8"])
+        assert!(!default.pipeline_decode);
+        let batched = parse(&["--mock-engine", "--max-batch", "8", "--pp-pipeline-decode"])
             .unwrap()
             .unwrap();
         assert_eq!(batched.max_batch, 8);
         assert_eq!(batched.serve.max_batch, 8);
+        assert!(batched.pipeline_decode);
         let max = parse(&["--mock-engine", "--max-batch", "16"])
             .unwrap()
             .unwrap();

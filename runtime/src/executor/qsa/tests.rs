@@ -8,6 +8,7 @@ fn step(tokens: u32, requests: u32, max_position: u32, splits: u32) -> QsaStep {
         max_context: 4096,
         splits,
         prefill: false,
+        cuda_graph: false,
     }
 }
 
@@ -78,7 +79,7 @@ fn over_budget_context_scores_every_visible_block() {
         golden(&[
             ("qsa_qk_norm_rope_cache", 1),
             ("qsa_index_prep", 1),
-            ("qsa_index_scores", 750),
+            ("qsa_index_scores", 3001 / COMPRESS_RATIO as u32),
             ("qsa_select", 1),
             ("qsa_attention", 1),
         ])
@@ -86,6 +87,39 @@ fn over_budget_context_scores_every_visible_block() {
     assert_eq!(default_splits(80, 3000), 1);
     assert_eq!(default_splits(1, 0), 1);
     assert_eq!(default_splits(1, 4000), 16);
+}
+
+#[test]
+fn graphed_decode_scores_the_full_context_but_graphed_prefill_does_not() {
+    let score_grid = |step: QsaStep| {
+        attention_ops(&step)
+            .unwrap()
+            .iter()
+            .find_map(|op| match op {
+                Op::Launch {
+                    kernel: "qsa_index_scores",
+                    n,
+                    ..
+                } => Some(*n),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        score_grid(QsaStep {
+            cuda_graph: true,
+            ..step(1, 1, 3000, 1)
+        }),
+        4096 / COMPRESS_RATIO as u32
+    );
+    assert_eq!(
+        score_grid(QsaStep {
+            cuda_graph: true,
+            prefill: true,
+            ..step(1, 1, 3000, 1)
+        }),
+        3001 / COMPRESS_RATIO as u32
+    );
 }
 
 #[test]

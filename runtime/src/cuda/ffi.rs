@@ -947,7 +947,7 @@ unsafe extern "C" {
 pub(crate) mod mock {
     use super::*;
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1059,6 +1059,7 @@ pub(crate) mod mock {
         uploads: Vec<Upload>,
         downloads: Vec<usize>,
         upload_contents: Vec<Vec<u8>>,
+        download_contents: VecDeque<(DevicePointer, Vec<u8>)>,
         record_upload_contents: bool,
         capturing: bool,
         captured: Vec<CapturedNode>,
@@ -1180,12 +1181,22 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow().downloads.clone())
     }
 
+    pub(crate) fn queue_download_contents(destination: DevicePointer, contents: Vec<u8>) {
+        STATE.with(|state| {
+            state
+                .borrow_mut()
+                .download_contents
+                .push_back((destination, contents));
+        });
+    }
+
     pub(crate) fn clear_uploads() {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.uploads.clear();
             state.downloads.clear();
             state.upload_contents.clear();
+            state.download_contents.clear();
         });
     }
 
@@ -1623,8 +1634,8 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn copy_device_to_host(
-        _: *mut c_void,
-        _: DevicePointer,
+        destination: *mut c_void,
+        source: DevicePointer,
         bytes: usize,
         stream: StreamHandle,
     ) -> DriverResult {
@@ -1634,7 +1645,25 @@ pub(crate) mod mock {
             if context_result != 0 {
                 return context_result;
             }
-            STATE.with(|state| state.borrow_mut().downloads.push(bytes));
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.downloads.push(bytes);
+                let matching = state
+                    .download_contents
+                    .iter()
+                    .position(|(wanted, contents)| *wanted == source && contents.len() == bytes);
+                if let Some(index) = matching {
+                    let (_, contents) = state.download_contents.remove(index).unwrap();
+                    // SAFETY: the queued byte count equals this live destination copy's length.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            contents.as_ptr(),
+                            destination.cast::<u8>(),
+                            bytes,
+                        );
+                    }
+                }
+            });
         }
         result
     }
