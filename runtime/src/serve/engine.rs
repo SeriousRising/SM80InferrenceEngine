@@ -1156,6 +1156,100 @@ impl MtpAcceptanceStats {
 /// exits by signal, so a shutdown-only log would never appear.
 const MTP_STATS_LOG_INTERVAL: u64 = 256;
 
+/// Wall-time accounting for batched MTP round calls. Counters reset at
+/// every acceptance log line (`take_interval`), so the logged
+/// verify/draft/gap means describe the interval since the previous
+/// line, not the whole run. The gap between one round's end and the
+/// next round's start is only counted while a batch is live:
+/// `batch_drained` (the last slot released) clears the remembered
+/// round end, so idle time spent waiting for the next request never
+/// lands in `gap to next`.
+#[derive(Clone, Copy, Debug, Default)]
+struct MtpRoundTiming {
+    /// Round calls completed in this interval.
+    calls: u64,
+    verify_seconds: f64,
+    draft_seconds: f64,
+    /// Wall time between one round call's end and the next one's start
+    /// (scheduler, HTTP worker, interleaved prefill steps), over
+    /// `gaps` such intervals in this log interval.
+    gap_seconds: f64,
+    gaps: u64,
+    last_round_end: Option<std::time::Instant>,
+}
+
+/// One log interval of [`MtpRoundTiming`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MtpTimingInterval {
+    calls: u64,
+    verify_seconds: f64,
+    draft_seconds: f64,
+    gap_seconds: f64,
+    gaps: u64,
+}
+
+impl MtpTimingInterval {
+    fn verify_ms_per_call(&self) -> f64 {
+        1e3 * self.verify_seconds / self.calls.max(1) as f64
+    }
+
+    fn draft_ms_per_call(&self) -> f64 {
+        1e3 * self.draft_seconds / self.calls.max(1) as f64
+    }
+
+    fn gap_ms_per_gap(&self) -> f64 {
+        1e3 * self.gap_seconds / self.gaps.max(1) as f64
+    }
+}
+
+impl MtpRoundTiming {
+    fn round_started(&mut self, started: std::time::Instant) {
+        if let Some(end) = self.last_round_end {
+            self.gap_seconds += started.duration_since(end).as_secs_f64();
+            self.gaps += 1;
+        }
+    }
+
+    fn round_ended(
+        &mut self,
+        verify_started: std::time::Instant,
+        draft_started: std::time::Instant,
+        round_end: std::time::Instant,
+    ) {
+        self.verify_seconds += draft_started.duration_since(verify_started).as_secs_f64();
+        self.draft_seconds += round_end.duration_since(draft_started).as_secs_f64();
+        self.last_round_end = Some(round_end);
+        self.calls += 1;
+    }
+
+    /// Every admitted slot was released (prefilling requests count as
+    /// admitted): the next round starts a fresh batch, so the idle wait for
+    /// it is not a gap. A serial prefill that overlaps no decode round still
+    /// counts as one gap.
+    fn batch_drained(&mut self) {
+        self.last_round_end = None;
+    }
+
+    /// Snapshot and reset the interval counters. `last_round_end`
+    /// survives: a gap spanning the log line belongs to the next
+    /// interval, where its round start lands.
+    fn take_interval(&mut self) -> MtpTimingInterval {
+        let interval = MtpTimingInterval {
+            calls: self.calls,
+            verify_seconds: self.verify_seconds,
+            draft_seconds: self.draft_seconds,
+            gap_seconds: self.gap_seconds,
+            gaps: self.gaps,
+        };
+        self.calls = 0;
+        self.verify_seconds = 0.0;
+        self.draft_seconds = 0.0;
+        self.gap_seconds = 0.0;
+        self.gaps = 0;
+        interval
+    }
+}
+
 /// The native batched-MTP backend: the two-rank [`BatchedGenerator`]
 /// plus the multi-slot [`BatchedMtpDrafter`] (Unit III). Prefill is
 /// serial per request by default and flattened under the scheduler's
@@ -1169,6 +1263,14 @@ pub struct BatchedMtpBackend {
     drafter: BatchedMtpDrafter<'static>,
     draft_count: usize,
     stats: MtpAcceptanceStats,
+    /// `stats` as of the last log line; the line prints the delta.
+    logged_stats: MtpAcceptanceStats,
+    /// Per-interval verify/draft/gap wall times (logged with the
+    /// acceptance stats).
+    timing: MtpRoundTiming,
+    /// Admitted slots not yet released; reaching zero means the batch
+    /// drained, which ends gap accounting until the next batch.
+    live_slots: usize,
 }
 
 impl BatchedMtpBackend {
@@ -1187,6 +1289,9 @@ impl BatchedMtpBackend {
             drafter,
             draft_count,
             stats: MtpAcceptanceStats::default(),
+            logged_stats: MtpAcceptanceStats::default(),
+            timing: MtpRoundTiming::default(),
+            live_slots: 0,
         })
     }
 
@@ -1212,7 +1317,10 @@ impl BatchBackend for BatchedMtpBackend {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let target = self.generator.admit().map_err(internal)?;
         match self.drafter.admit() {
-            Ok(drafter) => Ok(BatchedMtpSlot { target, drafter }),
+            Ok(drafter) => {
+                self.live_slots += 1;
+                Ok(BatchedMtpSlot { target, drafter })
+            }
             Err(error) => {
                 let _ = self.generator.release(target);
                 Err(internal(error))
@@ -1241,6 +1349,10 @@ impl BatchBackend for BatchedMtpBackend {
         // first error wins (as in `BatchedGenerator::release`).
         let target = self.generator.release(slot.target);
         let drafter = self.drafter.release(slot.drafter);
+        self.live_slots = self.live_slots.saturating_sub(1);
+        if self.live_slots == 0 {
+            self.timing.batch_drained();
+        }
         target
             .and(drafter)
             .map_err(|e| ApiError::internal(e.to_string()))
@@ -1353,10 +1465,13 @@ impl BatchBackend for BatchedMtpBackend {
             .iter()
             .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
             .collect();
+        let verify_started = std::time::Instant::now();
+        self.timing.round_started(verify_started);
         let verified = self
             .generator
             .verify_step(&verify_inputs)
             .map_err(internal)?;
+        let draft_started = std::time::Instant::now();
         let next_inputs: Vec<DraftNextInput<'_>> = inputs
             .iter()
             .zip(&verified)
@@ -1371,6 +1486,9 @@ impl BatchBackend for BatchedMtpBackend {
             .drafter
             .draft_next_round(&next_inputs, self.draft_count)
             .map_err(internal)?;
+        let round_end = std::time::Instant::now();
+        self.timing
+            .round_ended(verify_started, draft_started, round_end);
         let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
         let mut outcomes = Vec::with_capacity(inputs.len());
         for (outcome, drafts) in verified.into_iter().zip(next_drafts) {
@@ -1383,15 +1501,31 @@ impl BatchBackend for BatchedMtpBackend {
                 next_drafts: drafts,
             });
         }
-        // rounds grows by the batch size per call, so log on crossing an interval.
+        // rounds grows by the batch size per call, so log on crossing an
+        // interval. Values are the delta since the previous log line
+        // (except the leading cumulative round count), and gaps only
+        // span live batches, so an idle period between batches never
+        // inflates `gap to next`.
         if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
+            let interval = self.timing.take_interval();
+            let rounds = self.stats.rounds - self.logged_stats.rounds;
+            let accepted = self.stats.accepted_drafts - self.logged_stats.accepted_drafts;
+            let emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
+            self.logged_stats = self.stats;
             eprintln!(
-                "sm80-serve: batched MTP acceptance after {} request-rounds: \
-                 mean accepted {:.3}/{}, mean emitted {:.3} tokens/round",
+                "sm80-serve: batched MTP acceptance after {} request-rounds (last {}): \
+                 mean accepted {:.3}/{}, mean emitted {:.3} tokens/round; \
+                 per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms",
                 self.stats.rounds,
-                self.stats.mean_accepted_per_round(),
+                rounds,
+                accepted as f64 / rounds.max(1) as f64,
                 self.draft_count,
-                self.stats.mean_emitted_per_round(),
+                emitted as f64 / rounds.max(1) as f64,
+                interval.calls,
+                rounds as f64 / interval.calls.max(1) as f64,
+                interval.verify_ms_per_call(),
+                interval.draft_ms_per_call(),
+                interval.gap_ms_per_gap(),
             );
         }
         Ok(outcomes)
@@ -1879,6 +2013,10 @@ pub struct FakeBatchBackend {
     pub prefill_calls: usize,
     pub decode_calls: usize,
     pub mtp_calls: usize,
+    /// Decode/MTP calls that carried more than one request, shared
+    /// with the test that owns the backend through a worker thread
+    /// (where the plain counters above are unreachable).
+    pub shared_multi_decode_steps: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub max_decode_batch: usize,
     pub max_mtp_batch: usize,
     pub max_prefill_batch: usize,
@@ -1907,6 +2045,7 @@ impl Default for FakeBatchBackend {
             prefill_calls: 0,
             decode_calls: 0,
             mtp_calls: 0,
+            shared_multi_decode_steps: None,
             max_decode_batch: 0,
             max_mtp_batch: 0,
             max_prefill_batch: 0,
@@ -2015,6 +2154,11 @@ impl BatchBackend for FakeBatchBackend {
     fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
         self.decode_calls += 1;
         self.max_decode_batch = self.max_decode_batch.max(inputs.len());
+        if inputs.len() > 1
+            && let Some(counter) = &self.shared_multi_decode_steps
+        {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.fail_decode_on_call == Some(self.decode_calls) {
             return Err(ApiError::internal("fake backend decode failure"));
         }
@@ -2120,8 +2264,16 @@ impl BatchBackend for FakeBatchBackend {
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         self.mtp_calls += 1;
         self.max_mtp_batch = self.max_mtp_batch.max(inputs.len());
+        if inputs.len() > 1
+            && let Some(counter) = &self.shared_multi_decode_steps
+        {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.fail_mtp_on_call == Some(self.mtp_calls) {
             return Err(ApiError::internal("fake backend MTP round failure"));
+        }
+        if !self.decode_delay.is_zero() {
+            std::thread::sleep(self.decode_delay);
         }
         // Validate every input before mutating any slot: a round that
         // hands one request another's current token or drafts fails
@@ -2180,6 +2332,52 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Gap accounting with synthetic instants (a fake clock: offsets
+    /// from one base `Instant`, so durations are exact): an hour of
+    /// idle between a drained batch and the next batch contributes no
+    /// gap, and `take_interval` reports only the delta since the last
+    /// take while a gap spanning the take lands in the next interval.
+    #[test]
+    fn mtp_round_timing_excludes_idle_and_reports_per_interval() {
+        use std::time::{Duration, Instant};
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut timing = MtpRoundTiming::default();
+        // Round 1: 10 ms verify + 5 ms draft; no predecessor, no gap.
+        timing.round_started(at(0));
+        timing.round_ended(at(0), at(10), at(15));
+        // Round 2: 5 ms after round 1 ended -> one 5 ms gap.
+        timing.round_started(at(20));
+        timing.round_ended(at(20), at(30), at(35));
+        // Batch drains; the next batch arrives an hour later. That
+        // idle hour must not become a gap.
+        timing.batch_drained();
+        let hour = 3_600_000;
+        timing.round_started(at(hour));
+        timing.round_ended(at(hour), at(hour + 10), at(hour + 15));
+
+        let interval = timing.take_interval();
+        assert_eq!(interval.calls, 3);
+        assert_eq!(interval.gaps, 1, "idle after a drain is not a gap");
+        assert!((interval.gap_ms_per_gap() - 5.0).abs() < 1e-9);
+        assert!((interval.verify_ms_per_call() - 10.0).abs() < 1e-9);
+        assert!((interval.draft_ms_per_call() - 5.0).abs() < 1e-9);
+
+        // Per-interval: the next take sees only what happened after,
+        // and the gap from round 3's end (before the take) to round
+        // 4's start is counted here, not lost.
+        timing.round_started(at(hour + 22));
+        timing.round_ended(at(hour + 22), at(hour + 32), at(hour + 37));
+        let interval = timing.take_interval();
+        assert_eq!(interval.calls, 1);
+        assert_eq!(interval.gaps, 1);
+        assert!((interval.gap_ms_per_gap() - 7.0).abs() < 1e-9);
+        // Nothing since: an empty interval, with zero means.
+        let interval = timing.take_interval();
+        assert_eq!(interval, MtpTimingInterval::default());
+        assert_eq!(interval.gap_ms_per_gap(), 0.0);
+    }
 
     #[test]
     fn engine_flags_parse_and_cross_check() {

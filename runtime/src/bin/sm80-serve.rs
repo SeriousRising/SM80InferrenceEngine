@@ -183,6 +183,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         ) as Box<dyn sm80_runtime::serve::BatchedEngine>,
                         Box::new(MockTokenizer::default())
                             as Box<dyn sm80_runtime::serve::Tokenizer>,
+                        Box::new(MockTokenizer::default())
+                            as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                     ))
                 })
                 .map_err(Box::<dyn Error>::from)?,
@@ -236,7 +238,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let pipeline_decode = arguments.pipeline_decode;
         (
             spawn_worker_batched(move || {
+                // Two helper processes (Unit MMM): admission encoding
+                // keeps one on the engine thread; detokenization owns
+                // the other on its own thread.
                 let tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
+                let detok_tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
                 let engine = native_batched_engine(
                     loaded,
@@ -249,6 +255,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 Ok((
                     engine,
                     Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
+                    Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                 ))
             })
             .map_err(Box::<dyn Error>::from)?,

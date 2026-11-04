@@ -427,6 +427,88 @@ impl Tokenizer for MockTokenizer {
     }
 }
 
+/// Shared control for [`ControlledMockTokenizer`]: tests hold an `Arc`
+/// to gate, delay, or fail `decode` calls while the tokenizer itself is
+/// owned by the (possibly separate) detokenization thread. Encoding is
+/// never gated, so admission stays fast while detokenization lags.
+pub struct DetokControl {
+    gate_open: std::sync::Mutex<bool>,
+    gate_cvar: std::sync::Condvar,
+    fail_token: std::sync::Mutex<Option<i32>>,
+    delay: std::sync::Mutex<Duration>,
+    pub decode_started: AtomicU64,
+}
+
+impl DetokControl {
+    pub fn new(gate_open: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            gate_open: std::sync::Mutex::new(gate_open),
+            gate_cvar: std::sync::Condvar::new(),
+            fail_token: std::sync::Mutex::new(None),
+            delay: std::sync::Mutex::new(Duration::ZERO),
+            decode_started: AtomicU64::new(0),
+        })
+    }
+
+    pub fn release_gate(&self) {
+        *self.gate_open.lock().unwrap() = true;
+        self.gate_cvar.notify_all();
+    }
+
+    pub fn set_fail_token(&self, token: Option<i32>) {
+        *self.fail_token.lock().unwrap() = token;
+    }
+
+    pub fn set_delay(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
+
+    fn wait_gate(&self) {
+        let mut open = self.gate_open.lock().unwrap();
+        while !*open {
+            open = self.gate_cvar.wait(open).unwrap();
+        }
+    }
+}
+
+/// A [`MockTokenizer`] whose `decode` can block, sleep, or fail on a
+/// chosen token id, driven through a shared [`DetokControl`]. Failing on
+/// a token fails only requests whose decode window contains it, which
+/// lets HTTP tests fail exactly one concurrent request. Every `decode`
+/// increments `control.decode_started` *before* waiting on the gate, so
+/// a test can prove detokenization is blocked while other work proceeds.
+pub struct ControlledMockTokenizer {
+    pub inner: MockTokenizer,
+    pub control: std::sync::Arc<DetokControl>,
+}
+
+impl Tokenizer for ControlledMockTokenizer {
+    fn encode_chat(
+        &mut self,
+        messages: &[Message],
+        chat_template_kwargs: Option<&Value>,
+    ) -> Result<Vec<i64>, TokenizerError> {
+        self.inner.encode_chat(messages, chat_template_kwargs)
+    }
+
+    fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+        self.control.decode_started.fetch_add(1, Ordering::Relaxed);
+        self.control.wait_gate();
+        let delay = *self.control.delay.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if let Some(token) = *self.control.fail_token.lock().unwrap()
+            && ids.contains(&token)
+        {
+            return Err(TokenizerError::helper(
+                "controlled mock decode failure".to_owned(),
+            ));
+        }
+        self.inner.decode(ids)
+    }
+}
+
 /// Token ids for a mock reply string plus a trailing mock EOS.
 pub fn mock_reply_ids(text: &str) -> Vec<i32> {
     let mut ids: Vec<i32> = text.bytes().map(i32::from).collect();

@@ -95,6 +95,16 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   `sm80-generate`, accepts 1..=80 and defaults to 5. Larger chunks are eager,
   use final-state-only GDN/PLE kernels and leave decode/MTP at five rows. See
   [docs/long-prefill.md](long-prefill.md) for numerics and the GPU gate.
+- **Async detokenization in batched mode (Unit MMM).** With
+  `--max-batch > 1` a dedicated detokenization thread owns a *second*
+  tokenizer helper and all `decode` + event delivery; the engine thread
+  forwards one token batch per request per scheduler step and steps
+  again immediately, so it never waits on tokenizer IPC between GPU
+  rounds (that was a measured 12 ms gap per round). Admission keeps the
+  first helper on the engine thread for one `encode_chat` per request.
+  Ordering, error and disconnect semantics are unchanged; `--max-batch 1`
+  keeps the one-helper serial worker. Design and gates:
+  [docs/batched-serving.md](batched-serving.md) stage 5.
 - **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
   which now passes `-i` to docker in this mode) speaks JSON lines:
@@ -117,7 +127,9 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   verifies as an exact prefix of the window decode (a character split
   at the commit boundary defers the commit a few ids); deltas still go
   through `PrefixDetokenizer`, so split multi-byte UTF-8 never leaks a
-  half-character into SSE (the frontend UTF-8-decodes every frame).
+  half-character into SSE (the frontend UTF-8-decodes every frame). In
+  batched mode the same `WindowDetokenizer` calls run on the
+  detokenization thread (above); the serial worker runs them inline.
   One authoritative whole-prefix decode at finish produces the final
   text. Total decode work is O(n · window); the per-request server log
   (`sm80-serve request: ... detokenize_ms= decode_calls=
@@ -151,7 +163,12 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   `max_completion_tokens` (2^64-1) as a survivable 400, mid-step
   engine failure → 500 then `/health` 503 + chat 503 (dead-engine
   policy), 413 oversized bodies, and bounded-window detokenize
-  exactness/total-decode bounds over split UTF-8.
+  exactness/total-decode bounds over split UTF-8. Batched async detok
+  (Unit MMM): per-request routing/ordering over split UTF-8 direct
+  against the detok thread, engine keeps stepping behind a blocked
+  decode gate (`ControlledMockTokenizer`), slow-detok concurrent ==
+  sequential text/usage, a decode error failing only its request, and
+  detok drain + join on shutdown — see batched-serving.md stage 5.
 - `sm80-frontend`: upstream 400/429 pass through unchanged (status,
   body, `Retry-After`) while 5xx stays 502; the reservation reads
   `max_completion_tokens` with precedence over `max_tokens`.
@@ -341,13 +358,17 @@ restore the paused workload per `docs/execution.md`.
   400, above). `reasoning_content` fields are never produced; turning
   `enable_thinking` on through `chat_template_kwargs` puts any thinking
   text in `content` as the template renders it — untested on GPU.
-- A worker thread that also tokenizes: long-prompt tokenization
-  delays the next queued request's headers, and nothing is sent to the
-  client until tokenization + context validation pass (deliberate:
-  those stay HTTP errors, unlike vLLM's headers-first streaming).
-  Detokenization is one decode per committed batch over a ≤32-id
-  window (O(n · window) total; see Design), attributed per request in
-  the server log as `detokenize_ms`.
+- Prompt tokenization stays on the worker/engine thread (both
+  workers): long-prompt tokenization delays the next queued request's
+  headers, and nothing is sent to the client until tokenization +
+  context validation pass (deliberate: those stay HTTP errors, unlike
+  vLLM's headers-first streaming). Detokenization is one decode per
+  committed batch over a ≤32-id window (O(n · window) total; see
+  Design), attributed per request in the server log as
+  `detokenize_ms`; in batched mode it runs on its own thread with its
+  own helper (Unit MMM), behind an unbounded queue, so a lagging
+  detokenizer delays text delivery (and inflight release) but never a
+  GPU round. Batched startup therefore launches two tokenizer helpers.
 - After a fatal engine error the process reports 503 on `/health`
   and chat until restarted (dead-engine policy above); there is no
   in-process engine reload.

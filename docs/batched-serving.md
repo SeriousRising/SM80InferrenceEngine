@@ -792,3 +792,255 @@ The ramp was a small part of the gap. A batch-8 MTP4 verify round (40 rows)
 takes ~65 ms against ~23 ms for one request's 5 rows, and per-user rates span
 34-64 tok/s, so the slowest users set the aggregate. Next: a per-family profile
 of the 8x5 verify step (MoE touches most experts at M = 40).
+
+## Stage 5 (Unit MMM): detokenization and SSE delivery off the engine thread
+
+Measured before this unit (SM80, `--max-batch 8 --mtp 4 --batched-prefill`,
+best-known flags, round timing from f09e90b): per round call of ~6.2 requests,
+verify 43 ms, draft 6.7 ms, **gap to next round 12 ms** (f09e90b's
+cumulative formula, which also counted idle time between batches, so this
+figure is an upper bound; the throughput numbers are unaffected). The gap was
+`run_batched_loop` detokenizing on the engine thread: one synchronous JSON
+round trip to the tokenizer helper per generated token, ~20 per round,
+between GPU rounds. Matched `greedy-nothink` against vLLM: native c8 336.1
+tok/s aggregate (per-user decode median 55.7) vs vLLM 468.0 (76.5); c1 142.4
+vs 144.8.
+
+### Design and limits
+
+`spawn_worker_batched`'s factory now returns two tokenizer instances:
+
+- **Admission tokenizer (engine thread).** `admit_job` still encodes the
+  prompt synchronously — one `encode_chat` per request, before `Started`
+  and engine submission, exactly as before. That cost was never per-token
+  or per-round; keeping it inline preserves the
+  tokenizer-failure-is-an-HTTP-error-before-`Started` contract. An admission
+  burst still sits between rounds (one encode per *new* request, bounded by
+  `--tokenizer-timeout-secs`).
+- **Detokenization tokenizer (its own thread).** A second helper process
+  (native) or second mock, moved to the detok thread at worker startup.
+  The engine thread never calls `decode`.
+
+The engine thread forwards over one FIFO `std::sync::mpsc` channel
+(`DetokMsg`): `Register` at admission (event sender, prompt-token count,
+inflight lease), one `Tokens` message per request per scheduler step
+carrying *all* of that step's tokens for the request (so one
+`WindowDetokenizer::push_batch` per request per step — at most a 32-id
+window decode, the grouping `run_job` uses per engine batch, not the
+per-token `push_batch` calls the old synchronous batched loop made), then
+exactly one terminal:
+`Finish` (final whole-prefix decode; tail `Delta` then `Finished`),
+`Abort` (engine cancel sweep saw the disconnect flag), or one `FailAll`
+listing every engine-active id on the fatal path. The engine thread sends
+every step's `Tokens` batches before that step's `Finish` messages, and
+the FIFO channel preserves per-request order end to end, so `Finished`
+(and its usage counts) always follows that request's last `Delta`. A
+`FailAll` queued after a request's `Finish` does not fail it — the state
+is already gone — matching the synchronous loop, which flushed a finish
+before the next step could fail.
+
+The detok thread owns the per-request ids, `WindowDetokenizer`, event
+sender and inflight lease; the engine thread keeps only (id, cancel flag).
+Semantics are deliberately unchanged:
+
+- Concatenated streamed text is byte-identical: one `push_batch` per
+  request per step plus one final `finish`, so under MTP one SSE delta
+  can carry a whole round's tokens — the deltas are coarser than the old
+  per-token grouping, but they concatenate to the same text. Same
+  U+FFFD hold-back via `PrefixDetokenizer`, EOS still decodes to nothing,
+  stop/length reasons and usage/completion counts come from the same ids.
+- A decode failure fails only that request (`Failed` from the detok
+  thread) and a failed `Delta` send (client gone) drops it; both post a
+  `DetokNotice`, and the engine thread releases that slot with
+  `engine.cancel` on its next sweep (before the next step). The HTTP
+  disconnect flag sweep also still runs every loop, so disconnects cancel
+  promptly by whichever path fires first; the other is a no-op.
+- An engine error is still fatal for every active request and marks the
+  server dead (`/health` 503); only the delivery now goes through the
+  detok queue so already-queued deltas precede the failure.
+- Admission (queue + 429), reset, `--max-batch 1` (serial worker,
+  untouched) and `sm80-generate` are unchanged.
+
+Shutdown: the worker drops the `DetokMsg` sender after the engine loop
+ends (clean channel close, fatal error, or panic), the detok thread drains
+queued finishes/failures and exits, and the worker joins it. The join
+waits out the whole drain, not one decode: each queued `Tokens`/`Finish`
+can cost one decode, each bounded by the helper's read timeout (default
+30 s), and a helper that keeps wedging (killed and respawned after every
+timeout) can make every one of those decodes take the full timeout — so
+the worst case is roughly (queued decode calls) × 30 s.
+
+Limits: the channel is unbounded, so a detok thread that lags the engine
+queues token batches in memory (bounded by total completion tokens across
+in-flight requests, each capped by `max_tokens`); there is one detok
+thread for the whole batch, so total decode IPC throughput (~20 calls per
+round before, now ~1 per request per round plus window commits) is serial
+— per-request ordering needs no more. Admission encodes remain on the
+engine thread (above). The per-request log line is now printed by the
+detok thread at the request's terminal; its fields are unchanged.
+`total_ms` now includes any detok queue lag.
+
+### CPU evidence
+
+All mock-backed (`MockTokenizer`, plus the new `ControlledMockTokenizer`
+whose shared `DetokControl` can gate `decode` shut, delay it, or fail it
+on a chosen token id; `decode_started` counts calls *before* the gate so a
+test can prove a decode is blocked):
+
+- `detok_thread_routes_per_request_and_orders_finish_after_last_delta`:
+  two requests, tokens interleaved one at a time with multi-byte UTF-8
+  split across messages and one request ending on a truncated lead byte
+  (held-back U+FFFD delivered as the final tail delta): each receiver's
+  deltas concatenate to exactly its own text, `Finished` carries its own
+  prompt/completion counts and reason, and no `Delta` follows `Finished`.
+- `batched_engine_keeps_stepping_while_detok_blocked`: gate shut,
+  scheduler batch 1. Request A streams; once the detok thread is blocked
+  in `decode`, request B is still admitted (`200`) — only possible if A
+  finished generating and freed the only slot while detokenization was
+  stuck. After the gate opens both streams complete with identical text.
+- `batched_slow_detok_concurrent_text_and_usage_match_sequential`:
+  25 ms per decode, MTP-2 fake rounds; concurrent text and usage equal
+  the sequential run for three prompts.
+- `batched_detok_error_fails_only_that_request`: decode fails on a token
+  byte unique to one of two concurrent replies; that request gets the
+  same status the synchronous path gave (400 helper error after
+  `Started`), the other completes byte-identical, the engine is not dead,
+  and the failed request succeeds once the failure clears (slot freed).
+- Existing batched tests now exercise the async path unchanged:
+  concurrent == sequential (plain and MTP), disconnect frees slots and
+  the server recovers, capacity + queue then 429.
+- `batched_engine_failure_marks_engine_dead_503` still passes: the fatal
+  error is delivered through the detok queue, `/health` goes 503, later
+  requests get 503.
+- Review-fix round: `batched_concurrent_requests_decode_together_in_one_step`
+  (and the MTP concurrent test, retuned to whole-prompt chunks +
+  batched prefill) — the fake backend counts decode steps carrying
+  more than one request and the tests assert that count is nonzero, so
+  the concurrent text/usage assertions cover a step that carries
+  several requests' tokens at once. With the original 2-token prefill
+  chunks against long fake prompts no two requests ever decoded in the
+  same step.
+- Review-fix round: `detok_notice_cancels_never_finishing_request_after_decode_failure`
+  drives `run_batched_loop` directly against a fake `BatchedEngine`
+  that records `cancel(id)` and never finishes; after a decode failure
+  the request leaves the engine only via the notice sweep's
+  `engine.cancel` (its client cancel flag is never set).
+  `cancel_sweep_failure_still_aborts_the_removed_request` covers
+  `engine.cancel` itself failing in the disconnect sweep: the removed
+  request now gets `DetokMsg::Abort` before `fail_all`, so it always
+  sees a terminal event.
+- Review-fix round: the engine-death test asserts the 500 body carries
+  the engine's own message, and
+  `batched_engine_failure_streaming_sends_sse_error_after_deltas`
+  asserts the SSE error event with that message arrives after the
+  queued content deltas and no finish/`[DONE]` follows.
+- Review-fix round: `gap to next` accounting (`MtpRoundTiming`) stops
+  counting when the last slot releases (batch drained), so idle time
+  waiting for the next request is excluded, and the acceptance log
+  line reports per-interval deltas since the previous line instead of
+  totals since startup. `mtp_round_timing_excludes_idle_and_reports_per_interval`
+  checks both with synthetic instants, including an hour of post-drain
+  idle contributing no gap.
+- `detok_thread_drains_and_joins_on_sender_drop`: queued `Finish` is
+  delivered and the thread joins within a bounded wait after every
+  sender drops.
+
+Mutations (applied, observed failing, reverted):
+
+1. **Cross-request routing**: detok `Tokens` handler took
+   `states.values_mut().next()` instead of the addressed id's state →
+   `detok_thread_routes_per_request_and_orders_finish_after_last_delta`
+   FAILED.
+2. **Finished before last Delta**: detok `Finish` handler sent
+   `Finished` before the tail `Delta` → the same test FAILED ("Delta
+   arrived after Finished").
+3. **Engine-side ordering**: `run_batched_loop` sent the step's `Finish`
+   messages before its `Tokens` batches →
+   `batched_concurrent_requests_match_sequential_text` and
+   `batched_slow_detok_concurrent_text_and_usage_match_sequential` FAILED.
+4. **Step tokens under the first id (review M5)**: every step's `Tokens`
+   batches sent under the first active id — survived the original suite
+   (no step ever carried two requests), now →
+   `batched_concurrent_requests_decode_together_in_one_step` and
+   `batched_mtp_concurrent_requests_match_sequential_text` FAILED.
+5. **Notice sweep ignores every notice (review M2)**: survived the
+   original suite (the failed request finished on its own anyway), now →
+   `detok_notice_cancels_never_finishing_request_after_decode_failure`
+   FAILED (recorded cancels stayed empty).
+6. **`FailAll` without `Failed` (review M4)**: the detok `FailAll`
+   handler dropped states without sending `Event::Failed` — survived the
+   original suite (status-only assertions still saw 500/503), now →
+   `batched_engine_failure_marks_engine_dead_503` FAILED (generic
+   "generation ended without a completion" body) and
+   `batched_engine_failure_streaming_sends_sse_error_after_deltas`
+   FAILED (stream ended on a content delta, no error event).
+
+Full Rust suite, fmt and clippy results are in STATUS.md (Unit MMM).
+
+### GPU recipe and gates (not run)
+
+Use an approved VM131 window ([docs/execution.md](execution.md)); nothing
+below has been executed. Sync and build as in
+[docs/native-serve.md](native-serve.md) §GPU acceptance run, reusing the
+stage-1 `$ENGINE` and stage-3 `$MTP` above. The A/B reference is
+`origin/main` (44aa3e5 + f09e90b's timing line if gap numbers are needed
+from the synchronous build; this branch already contains f09e90b, so for
+the before/after gap build the old server from `44aa3e5` with f09e90b
+cherry-picked, and the new one from this branch).
+
+Note startup now spawns **two** tokenizer helpers (two
+`sm80-tok-*` containers / processes); both must come up or startup fails.
+
+```sh
+cd ~/SM80InferrenceEngine/runtime
+cargo run --release --bin sm80-serve -- --listen 127.0.0.1:18431 \
+  --max-batch 8 --batched-prefill $MTP $ENGINE > "$GEN/mmm-serve.log" 2>&1 &
+curl -fsS http://127.0.0.1:18431/health; echo
+(cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+  --label native-mmm --cells decode_c1_256,decode_c8 \
+  --sampling greedy-nothink --output .local/generation/mmm-bench.json) || exit
+grep "batched MTP acceptance" "$GEN/mmm-serve.log" | tail -3
+```
+
+Gates:
+
+1. **Throughput and gap.** Report `decode_c1_256` and `decode_c8`
+   aggregate + per-user decode median against main's 142.4 / 336.1 / 55.7
+   and vLLM's matched 144.8 / 468.0 / 76.5. The mechanism gate is the
+   acceptance log line's `gap to next` term: it must fall from 12 ms to
+   well under it (residual = scheduler + admission encodes + prefill
+   steps, expect low single-digit ms at steady state). The line's
+   values are per-interval (since the previous line) and the gap stops
+   counting once the batch drains, so idle time between benches does
+   not pollute it; the first line of a burst still includes that
+   burst's admission/prefill gaps between rounds. `verify`/`draft`
+   terms and acceptance must be unchanged. Any bench `errors>0`, a
+   `/health` 503, or a request log
+   line without a finish status is a fail, not a throughput number.
+2. **Six prompts solo vs concurrent, vs the previous output.** The six
+   stage-3/4 prompts, sequential then 6-wide concurrent against the same
+   server; replies and logged `generated_ids` must match the Unit
+   JJJ/KKK outputs exactly (this unit changes no numerics — not even
+   near-ties are excused; a divergence is a serving bug). Note the
+   per-request log lines are printed by the detok thread at terminal, so
+   concurrent lines may interleave in completion order; match by
+   `prompt_tokens=`/ids as in §2.
+3. **Reset check.** Stage-3 sequence: hash prompt, concurrent
+   2,629-token request, concurrent aborted stream (`curl --max-time 1`
+   amid other traffic, then confirm remaining requests still complete
+   and a later request is admitted — the slot came back through either
+   the cancel-flag sweep or the detok failed-send notice), hash again,
+   then eight concurrent hashes. Replies and logged ids byte-identical,
+   `/health` 200 throughout.
+4. **Text equals `sm80-generate`.** With identical flags, the served
+   greedy text for a bench prompt equals `sm80-generate`'s generated
+   text exactly (native-serve.md §0 pattern, capture before starting the
+   server).
+5. **Controls.** `--max-batch 1` with the full MTP flags reproduces the
+   single-stream smoke and ids (serial worker untouched, one tokenizer
+   helper); `sm80-generate` short/steam/long ids unchanged from main;
+   `--max-batch 8` without `--batched-prefill` still serves (stage-3
+   shape, async detok applies to every batched mode).
+
+Do not merge on throughput alone: the gap term, exact-text, reset and
+control gates above are the contract.
