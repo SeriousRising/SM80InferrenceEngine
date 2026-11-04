@@ -8622,6 +8622,613 @@ fn batched_mtp_backend_runs_prefill_verify_and_draft_across_slots() {
     backend.release(b).unwrap();
 }
 
+/// One request's full record of a mock backend MTP run (Unit OOO):
+/// per round the emitted tokens, accepted count and next drafts,
+/// plus all three executors' positions right after that round.
+#[derive(Debug, PartialEq)]
+struct PipelineRoundRecord {
+    emitted: Vec<i32>,
+    accepted: usize,
+    next_drafts: Vec<i32>,
+    target: (i64, i64),
+    drafter_base: i64,
+    drafter_committed: i64,
+}
+
+/// Drives `n` requests through 3 MTP rounds on the real backend
+/// (mock CUDA), unpipelined or pipelined. Drafts are a distinct
+/// rotation per (request, round); queued rank-1 argmax rows plan
+/// accepted counts `(i + r) % 5`, so one round mixes 0..=4 accepts.
+/// Groups are admit order (smaller group first): group 0 is the
+/// even indices, group 1 the odd ones.
+fn backend_mtp_pipeline_run(
+    peer: bool,
+    pipelined: bool,
+    n: usize,
+) -> Vec<Vec<PipelineRoundRecord>> {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, peer, false, true);
+    let drafter = batched_test_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+    backend.set_pipeline_mtp(pipelined);
+    let slots: Vec<_> = (0..n).map(|_| backend.admit().unwrap()).collect();
+    for slot in &slots {
+        backend
+            .prefill_chunk_mtp(*slot, &[1, 2], Some(3), false)
+            .unwrap();
+        backend.prefill_chunk_mtp(*slot, &[3], None, true).unwrap();
+    }
+    let drafts_of =
+        |i: usize, r: usize| -> Vec<i32> { (0..4).map(|j| ((i + r + j) % 8) as i32).collect() };
+    let planned = |i: usize, r: usize| (i + r) % 5;
+    let argmax_rows = |i: usize, r: usize| -> Vec<i32> {
+        let drafts = drafts_of(i, r);
+        let accept = planned(i, r);
+        let mut rows = vec![0; 5];
+        rows[..accept].copy_from_slice(&drafts[..accept]);
+        rows[accept] = if accept < 4 {
+            (drafts[accept] + 1) % 8
+        } else {
+            (drafts[3] + 3) % 8
+        };
+        rows
+    };
+    let queue_group_argmax = |backend: &BatchedMtpBackend, members: &[usize], rounds: &[usize]| {
+        let rows: Vec<i32> = members
+            .iter()
+            .flat_map(|&i| argmax_rows(i, rounds[i]))
+            .collect();
+        queue_verify_argmax(backend.generator(), &rows);
+    };
+    let rounds_total = 3;
+    let mut records: Vec<Vec<PipelineRoundRecord>> = (0..n).map(|_| Vec::new()).collect();
+    let mut current = vec![0_i64; n];
+    let mut round = vec![0_usize; n];
+    // Mirrors the backend's staging: which group (by index parity)
+    // is staged, if any.
+    let mut staged: Option<usize> = None;
+    let mut guard = 0;
+    while round.iter().any(|&r| r < rounds_total) {
+        guard += 1;
+        assert!(guard < 60, "pipeline run must make progress");
+        let active: Vec<usize> = (0..n).filter(|&i| round[i] < rounds_total).collect();
+        let inputs: Vec<_> = active
+            .iter()
+            .map(|&i| (slots[i], current[i], drafts_of(i, round[i])))
+            .collect();
+        let outcomes = if pipelined {
+            if let Some(group) = staged {
+                let members: Vec<usize> =
+                    active.iter().copied().filter(|i| i % 2 == group).collect();
+                queue_group_argmax(&backend, &members, &round);
+            }
+            let outcomes = backend.mtp_round_pipelined(&inputs).unwrap();
+            let other = active.iter().any(|i| i % 2 != staged.unwrap_or(2));
+            staged = match staged {
+                None => Some(if active.iter().any(|i| i % 2 == 0) {
+                    0
+                } else {
+                    1
+                }),
+                Some(group) if other => Some(1 - group),
+                _ => None,
+            };
+            outcomes
+        } else {
+            queue_group_argmax(&backend, &active, &round);
+            slots_rounds_zip(&active, backend.mtp_round(&inputs).unwrap(), &slots)
+        };
+        for (slot, outcome) in outcomes {
+            let i = slots.iter().position(|s| *s == slot).expect("own slot");
+            assert_eq!(outcome.accepted, planned(i, round[i]), "request {i}");
+            current[i] = i64::from(*outcome.emitted.last().expect("emitted"));
+            records[i].push(PipelineRoundRecord {
+                emitted: outcome.emitted,
+                accepted: outcome.accepted,
+                next_drafts: outcome.next_drafts,
+                target: backend
+                    .generator()
+                    .committed_positions(slot.target)
+                    .unwrap(),
+                drafter_base: backend.drafter().base_position(slot.drafter),
+                drafter_committed: backend.drafter().committed_position(slot.drafter).unwrap(),
+            });
+            round[i] += 1;
+        }
+    }
+    assert!(!backend.mtp_pipeline_pending());
+    // Independent position oracle: prompt length 3 (position 2),
+    // each round commits accepted + 1 on both target ranks and the
+    // drafter base; the drafter then holds 3 chained draft rows.
+    for (i, slot) in slots.iter().enumerate() {
+        let advanced: i64 = (0..rounds_total).map(|r| planned(i, r) as i64 + 1).sum();
+        assert_eq!(records[i].len(), rounds_total);
+        assert_eq!(
+            records[i][rounds_total - 1].target,
+            (2 + advanced, 2 + advanced)
+        );
+        assert_eq!(records[i][rounds_total - 1].drafter_base, 2 + advanced);
+        assert_eq!(
+            records[i][rounds_total - 1].drafter_committed,
+            2 + advanced + 3
+        );
+        backend.release(*slot).unwrap();
+    }
+    let stats = backend.stats();
+    assert_eq!(stats.rounds as usize, n * rounds_total);
+    records
+}
+
+fn slots_rounds_zip(
+    active: &[usize],
+    outcomes: Vec<crate::serve::engine::MtpRoundOutcome>,
+    slots: &[crate::serve::engine::BatchedMtpSlot],
+) -> Vec<(
+    crate::serve::engine::BatchedMtpSlot,
+    crate::serve::engine::MtpRoundOutcome,
+)> {
+    active.iter().map(|&i| slots[i]).zip(outcomes).collect()
+}
+
+#[test]
+fn batched_mtp_pipeline_matches_unpipelined_per_request() {
+    for n in 2..=6 {
+        let expected = backend_mtp_pipeline_run(false, false, n);
+        for peer in [false, true] {
+            let pipelined = backend_mtp_pipeline_run(peer, true, n);
+            assert_eq!(pipelined, expected, "n={n} peer={peer}");
+        }
+    }
+}
+
+/// Builds a pipelined backend with 4 prefilled slots for the routing
+/// and error tests. Groups are indices {0, 2} and {1, 3}.
+fn pipeline_test_backend(
+    peer: bool,
+) -> (
+    crate::serve::engine::BatchedMtpBackend,
+    Vec<crate::serve::engine::BatchedMtpSlot>,
+) {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, peer, false, true);
+    let drafter = batched_test_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+    backend.set_pipeline_mtp(true);
+    let slots: Vec<_> = (0..4).map(|_| backend.admit().unwrap()).collect();
+    for slot in &slots {
+        backend
+            .prefill_chunk_mtp(*slot, &[1, 2], Some(3), false)
+            .unwrap();
+        backend.prefill_chunk_mtp(*slot, &[3], None, true).unwrap();
+    }
+    (backend, slots)
+}
+
+#[test]
+fn batched_mtp_pipeline_routes_rows_and_waits_on_peer_payload() {
+    use crate::serve::engine::BatchBackend;
+    // Distinct verify rows per request: [current, drafts...].
+    let currents = [7_i64, 6, 5, 4];
+    let drafts: Vec<Vec<i32>> = (0..4)
+        .map(|i| (0..4).map(|j| (i + j) % 8).collect())
+        .collect();
+    for peer in [false, true] {
+        let (mut backend, slots) = pipeline_test_backend(peer);
+        let inputs: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| (*slot, currents[i], drafts[i].clone()))
+            .collect();
+        // Every draft matches its queued argmax row, bonus in row 4.
+        let group_argmax = |members: &[usize]| -> Vec<i32> {
+            members
+                .iter()
+                .flat_map(|&i| {
+                    let mut rows = drafts[i].clone();
+                    rows.push(1);
+                    rows
+                })
+                .collect()
+        };
+        let payload_of = |i: usize| -> Vec<u8> {
+            (0..5 * HC_WIDTH)
+                .flat_map(|column| ((i + 1) as u16 * 1000 + (column % 997) as u16).to_le_bytes())
+                .collect()
+        };
+        mock::enable_upload_contents();
+        mock::clear_uploads();
+        mock::clear_peer_copies();
+        let stream_start = mock::stream_log().len();
+        if !peer {
+            mock::queue_download_contents(
+                backend
+                    .generator()
+                    .rank0_executor()
+                    .scratch
+                    .streams_a
+                    .address(),
+                [payload_of(0), payload_of(2)].concat(),
+            );
+        }
+        // Call 1 stages group {0, 2} on rank 0 only.
+        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        assert!(backend.mtp_pipeline_pending());
+        queue_verify_argmax(backend.generator(), &group_argmax(&[0, 2]));
+        if !peer {
+            mock::queue_download_contents(
+                backend
+                    .generator()
+                    .rank0_executor()
+                    .scratch
+                    .streams_a
+                    .address(),
+                [payload_of(1), payload_of(3)].concat(),
+            );
+        }
+        // Call 2 finishes {0, 2} on device 1 while staging {1, 3}.
+        let finished = backend.mtp_round_pipelined(&inputs).unwrap();
+        assert_eq!(finished.len(), 2);
+        assert!(finished.iter().all(|(_, outcome)| outcome.accepted == 4));
+        queue_verify_argmax(backend.generator(), &group_argmax(&[1, 3]));
+        let drained = backend.mtp_pipeline_drain().unwrap();
+        assert_eq!(drained.len(), 2);
+        assert!(!backend.mtp_pipeline_pending());
+
+        // Each slot staged its own verify rows on both ranks.
+        for (i, slot) in slots.iter().enumerate() {
+            let mut rows = vec![currents[i]];
+            rows.extend(drafts[i].iter().map(|id| i64::from(*id)));
+            assert_eq!(
+                &backend.generator().rank0_executor().slots[slot.target.rank0.slot_index()]
+                    .step_tokens[..5],
+                rows.as_slice(),
+                "rank-0 rows request {i}: peer={peer}"
+            );
+            assert_eq!(
+                &backend.generator().rank1_executor().slots[slot.target.rank1.slot_index()]
+                    .step_tokens[..5],
+                rows.as_slice(),
+                "rank-1 rows request {i}: peer={peer}"
+            );
+            assert_eq!(
+                backend
+                    .generator()
+                    .committed_positions(slot.target)
+                    .unwrap(),
+                (7, 7),
+                "peer={peer}"
+            );
+        }
+        let uploads = mock::uploads();
+        let contents = mock::upload_contents();
+        let token_rows = |executor: &Layer0Executor<'_>| {
+            let destination = executor.scratch.token_request.address();
+            uploads
+                .iter()
+                .zip(&contents)
+                .filter(|(upload, _)| upload.destination == destination)
+                .flat_map(|(_, bytes)| {
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| i32::from_le_bytes(*bytes))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Two group steps per rank, each mapping its 10 rows to its
+        // own two requests in group order.
+        let expected_map = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+        assert_eq!(
+            token_rows(backend.generator().rank0_executor()),
+            expected_map,
+            "rank-0 row map: peer={peer}"
+        );
+        assert_eq!(
+            token_rows(backend.generator().rank1_executor()),
+            expected_map,
+            "rank-1 row map: peer={peer}"
+        );
+        if peer {
+            use mock::StreamOp;
+            let copies = mock::peer_copies();
+            assert_eq!(copies.len(), 2, "one contiguous copy per finished group");
+            assert!(copies.iter().all(|copy| copy.bytes == 10 * HC_WIDTH * 2));
+            assert_eq!(copies[0].source, copies[1].source);
+            assert_eq!(copies[0].destination, copies[1].destination);
+            let full_log = mock::stream_log();
+            let log = &full_log[stream_start..];
+            let copy_positions: Vec<usize> = log
+                .iter()
+                .enumerate()
+                .filter_map(|(index, op)| matches!(op, StreamOp::PeerCopy { .. }).then_some(index))
+                .collect();
+            assert_eq!(copy_positions.len(), 2);
+            let waits: Vec<usize> = log
+                .iter()
+                .enumerate()
+                .filter_map(|(index, op)| matches!(op, StreamOp::Wait { .. }).then_some(index))
+                .collect();
+            assert_eq!(
+                waits.len(),
+                1,
+                "rank 0 waits once, before reusing the payload"
+            );
+            let (copy_stream, record_at, event) = log[copy_positions[0]..]
+                .iter()
+                .enumerate()
+                .find_map(|(offset, op)| match op {
+                    StreamOp::Record { stream, event } => {
+                        Some((*stream, copy_positions[0] + offset, *event))
+                    }
+                    _ => None,
+                })
+                .expect("first group copy has a completion event");
+            let StreamOp::Wait {
+                stream: wait_stream,
+                event: waited,
+            } = log[waits[0]]
+            else {
+                unreachable!()
+            };
+            assert_eq!(waited, event, "rank 0 waits on the first copy's event");
+            assert_ne!(wait_stream, copy_stream);
+            assert!(copy_positions[0] < record_at && record_at < waits[0]);
+            assert!(waits[0] < copy_positions[1]);
+            assert!(
+                log[waits[0]..copy_positions[1]].contains(&StreamOp::Launch {
+                    stream: wait_stream
+                }),
+                "rank 0 launches the next group only after the wait"
+            );
+        } else {
+            let destination = backend
+                .generator()
+                .rank1_executor()
+                .scratch
+                .inputs
+                .address();
+            let mut rows = Vec::new();
+            for (upload, bytes) in uploads.iter().zip(&contents) {
+                if upload.destination == destination {
+                    rows.extend(bytes.chunks(HC_WIDTH * 2).map(<[u8]>::to_vec));
+                }
+            }
+            let expected: Vec<Vec<u8>> = [0, 2, 1, 3]
+                .iter()
+                .flat_map(|&i| {
+                    payload_of(i)
+                        .chunks(HC_WIDTH * 2)
+                        .map(<[u8]>::to_vec)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                rows, expected,
+                "rank-1 payload rows arrive per group in order"
+            );
+        }
+        for slot in slots {
+            backend.release(slot).unwrap();
+        }
+    }
+}
+
+#[test]
+fn batched_mtp_pipeline_peer_copy_event_outlives_rank0_wait() {
+    use crate::serve::engine::BatchBackend;
+    use mock::StreamOp;
+    // The rank-1 worker publishes the peer copy's raw completion
+    // event, and the parent later enqueues `cuStreamWaitEvent` on
+    // it. The event must stay alive between its Record and that
+    // Wait: not destroyed and not recycled (re-recorded under the
+    // same handle after a drop into the stream's spare pool). The
+    // ack handshake (`PeerCopyAck`) orders the drop after the wait.
+    let (mut backend, slots) = pipeline_test_backend(true);
+    let currents = [7_i64, 6, 5, 4];
+    let drafts: Vec<Vec<i32>> = (0..4)
+        .map(|i| (0..4).map(|j| (i + j) % 8).collect())
+        .collect();
+    let inputs: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| (*slot, currents[i], drafts[i].clone()))
+        .collect();
+    let group_argmax = |members: &[usize]| -> Vec<i32> {
+        members
+            .iter()
+            .flat_map(|&i| {
+                let mut rows = drafts[i].clone();
+                rows.push(1);
+                rows
+            })
+            .collect()
+    };
+    let stream_start = mock::stream_log().len();
+    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    queue_verify_argmax(backend.generator(), &group_argmax(&[0, 2]));
+    let finished = backend.mtp_round_pipelined(&inputs).unwrap();
+    assert_eq!(finished.len(), 2);
+
+    let full_log = mock::stream_log();
+    let log = &full_log[stream_start..];
+    let copy_at = log
+        .iter()
+        .position(|op| matches!(op, StreamOp::PeerCopy { .. }))
+        .expect("the concurrent step copies the finished group's payload");
+    let (record_at, event) = log[copy_at..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, op)| match op {
+            StreamOp::Record { event, .. } => Some((copy_at + offset, *event)),
+            _ => None,
+        })
+        .expect("completion event recorded after the copy");
+    let wait_at = log
+        .iter()
+        .enumerate()
+        .find_map(|(position, op)| match op {
+            StreamOp::Wait { event: waited, .. } if *waited == event && position > record_at => {
+                Some(position)
+            }
+            _ => None,
+        })
+        .expect("rank 0 waits on the copy's completion event");
+    for op in &log[record_at + 1..wait_at] {
+        assert_ne!(
+            *op,
+            StreamOp::EventDestroy { event },
+            "copy event destroyed before rank 0 waited on it"
+        );
+        assert!(
+            !matches!(op, StreamOp::Record { event: again, .. } if *again == event),
+            "copy event recycled (re-recorded) before rank 0 waited on it"
+        );
+    }
+
+    queue_verify_argmax(backend.generator(), &group_argmax(&[1, 3]));
+    assert_eq!(backend.mtp_pipeline_drain().unwrap().len(), 2);
+    for slot in slots {
+        backend.release(slot).unwrap();
+    }
+}
+
+#[test]
+fn batched_mtp_pipeline_fill_alternates_groups_after_drain() {
+    use crate::serve::engine::BatchBackend;
+    // A fill after a drain must stage the other group, not group 0
+    // again: with drains between fills, always-group-0 starves
+    // group 1.
+    let (mut backend, slots) = pipeline_test_backend(false);
+    let currents = [7_i64, 6, 5, 4];
+    let drafts: Vec<Vec<i32>> = (0..4)
+        .map(|i| (0..4).map(|j| (i + j) % 8).collect())
+        .collect();
+    let mut inputs: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| (*slot, currents[i], drafts[i].clone()))
+        .collect();
+    let group_argmax = |members: &[usize]| -> Vec<i32> {
+        members
+            .iter()
+            .flat_map(|&i| {
+                let mut rows = drafts[i].clone();
+                rows.push(1);
+                rows
+            })
+            .collect()
+    };
+    // Fill 1 stages group {0, 2}; the drain completes exactly it.
+    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    queue_verify_argmax(backend.generator(), &group_argmax(&[0, 2]));
+    let drained = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(
+        drained.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+        [slots[0], slots[2]],
+        "first fill stages group 0"
+    );
+    for (slot, outcome) in drained {
+        let position = inputs.iter().position(|(s, _, _)| *s == slot).unwrap();
+        inputs[position] = (
+            slot,
+            i64::from(*outcome.emitted.last().expect("round emits")),
+            outcome.next_drafts,
+        );
+    }
+    // Fill 2 must stage group {1, 3}.
+    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    queue_verify_argmax(backend.generator(), &group_argmax(&[1, 3]));
+    let drained = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(
+        drained.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+        [slots[1], slots[3]],
+        "the fill after a drain alternates to group 1"
+    );
+    for slot in slots {
+        backend.release(slot).unwrap();
+    }
+}
+
+#[test]
+fn batched_mtp_pipeline_error_leaves_no_pending_step() {
+    use crate::serve::engine::BatchBackend;
+    for (peer, operation) in [
+        (false, Operation::CopyDeviceToHost),
+        (true, Operation::CopyPeer),
+    ] {
+        // Failure inside the concurrent step (either thread).
+        let (mut backend, slots) = pipeline_test_backend(peer);
+        let drafts = vec![1, 2, 3, 4];
+        let inputs: Vec<_> = slots
+            .iter()
+            .map(|slot| (*slot, 0, drafts.clone()))
+            .collect();
+        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        mock::fail_once_with(operation, 700);
+        assert!(backend.mtp_round_pipelined(&inputs).is_err(), "peer={peer}");
+        assert!(!backend.mtp_pipeline_pending(), "peer={peer}");
+        for slot in &slots {
+            backend.release(*slot).unwrap();
+        }
+        // The backend keeps working: a fresh slot runs a full
+        // staged + drained round on all three executors.
+        let fresh = backend.admit().unwrap();
+        backend
+            .prefill_chunk_mtp(fresh, &[1, 2], Some(3), false)
+            .unwrap();
+        backend.prefill_chunk_mtp(fresh, &[3], None, true).unwrap();
+        assert!(
+            backend
+                .mtp_round_pipelined(&[(fresh, 0, drafts.clone())])
+                .unwrap()
+                .is_empty()
+        );
+        queue_verify_argmax(backend.generator(), &[1, 2, 3, 4, 5]);
+        let drained = backend.mtp_pipeline_drain().unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].1.accepted, 4);
+        backend.release(fresh).unwrap();
+
+        // Failure inside the drain itself.
+        let (mut backend, slots) = pipeline_test_backend(peer);
+        let inputs: Vec<_> = slots
+            .iter()
+            .map(|slot| (*slot, 0, drafts.clone()))
+            .collect();
+        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        mock::fail_once_with(operation, 700);
+        assert!(backend.mtp_pipeline_drain().is_err(), "peer={peer}");
+        assert!(!backend.mtp_pipeline_pending(), "peer={peer}");
+        for slot in &slots {
+            backend.release(*slot).unwrap();
+        }
+    }
+    // Failure while staging (host payload download on rank 0).
+    let (mut backend, slots) = pipeline_test_backend(false);
+    let inputs: Vec<_> = slots
+        .iter()
+        .map(|slot| (*slot, 0, vec![1, 2, 3, 4]))
+        .collect();
+    mock::fail_once_with(Operation::CopyDeviceToHost, 700);
+    assert!(backend.mtp_round_pipelined(&inputs).is_err());
+    assert!(!backend.mtp_pipeline_pending());
+    for slot in &slots {
+        backend.release(*slot).unwrap();
+    }
+}
+
 struct DrafterStaging {
     normed: u64,
     attn_input: u64,
