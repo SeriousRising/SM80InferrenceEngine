@@ -506,9 +506,10 @@ pub struct DraftNextInput<'a> {
 /// `base_position` with exactly [`MtpDrafter`]'s rewind semantics.
 ///
 /// Drafting flattens across requests: the absorb step is one generation
-/// step whose rows are every request's newly committed positions (row
-/// counts differ per request, so that step stays eager — CUDA graphs
-/// need uniform rows), and each chained draft position is one flattened
+/// step whose rows are every request's newly committed positions (eager
+/// when the counts differ per request — CUDA graphs need uniform rows;
+/// graphed when every request accepted the same count), and each chained
+/// draft position is one flattened
 /// 1-row-per-request step (uniform, so it keys into its own graph
 /// bucket). Prefill absorb stays single-request, so an 80-row prompt
 /// chunk keeps the executor's single-request prefill allowance.

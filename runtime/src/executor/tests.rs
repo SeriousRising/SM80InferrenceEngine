@@ -9939,3 +9939,96 @@ fn mismatched_token_ids_without_ple_are_rejected() {
     executor.commit(request, 0).unwrap();
     executor.release(request).unwrap();
 }
+
+/// A request sized right at the batched validation limit must run to its
+/// cap without the final (wasted) draft chain stepping past `max_context`:
+/// with every draft accepted the drafter reaches prompt + max_tokens +
+/// 2K - 3, so validation reserves max(K, 2K - 2) positions (Unit III
+/// review finding 1; reserving only K killed the engine at 64/K=4).
+#[test]
+fn batched_mtp_request_at_the_context_limit_finishes() {
+    use super::mtp::MtpDrafter;
+    use crate::serve::engine::{BatchEvent, BatchedEngine, BatchedMtpBackend, BatchedScheduler};
+    const CONTEXT: usize = 64;
+    const K: usize = 4;
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let package0 = hybrid_package_through(23, true);
+    let ple_dir = embedding_directory();
+    let executor0 = load_range(
+        ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            max_context: Some(CONTEXT),
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        ctx1,
+        &rank1_package(),
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            max_context: Some(CONTEXT),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    let probe = generator.peer_access().unwrap();
+    generator
+        .configure_payload(generate::PpPeerRequest::Off, Some(probe))
+        .unwrap();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        max_context: Some(CONTEXT),
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(ctx1, &directory);
+    let mut executor = load_range(ctx1, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let drafter = MtpDrafter::new(executor, host)
+        .unwrap()
+        .into_batched()
+        .unwrap();
+    let backend = BatchedMtpBackend::new(generator, drafter, K).unwrap();
+    // No EOS id is ever produced by the mock (argmax 0), and mock drafts are
+    // 0 too, so every round accepts all K drafts.
+    let mut engine = BatchedScheduler::new(backend, 2, 80, CONTEXT, vec![-1]);
+    // 6 + 52 + 6 = 64 and (52 - 1) % (K + 1) == 1: the last round has one
+    // token of budget left, so its draft chain wastes the most positions.
+    let prompt: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
+    let reserve = K.max(2 * K - 2);
+    let max_tokens = CONTEXT - prompt.len() - reserve;
+    assert!(engine.validate(prompt.len(), max_tokens + 1).is_err());
+    engine.submit(1, prompt, max_tokens).unwrap();
+    let mut events = Vec::new();
+    let mut steps = 0;
+    while !engine.is_idle() {
+        engine.step(&mut events).unwrap();
+        steps += 1;
+        assert!(steps < 1000, "scheduler did not go idle");
+    }
+    let tokens = events
+        .iter()
+        .filter(|event| matches!(event, BatchEvent::Token { id: 1, .. }))
+        .count();
+    assert_eq!(tokens, max_tokens);
+    assert!(events.contains(&BatchEvent::Finished { id: 1, stop: false }));
+}

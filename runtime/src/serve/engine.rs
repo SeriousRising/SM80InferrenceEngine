@@ -1252,6 +1252,7 @@ impl BatchBackend for BatchedMtpBackend {
             .drafter
             .draft_next_round(&next_inputs, self.draft_count)
             .map_err(internal)?;
+        let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
         let mut outcomes = Vec::with_capacity(inputs.len());
         for (outcome, drafts) in verified.into_iter().zip(next_drafts) {
             self.stats.rounds += 1;
@@ -1263,7 +1264,8 @@ impl BatchBackend for BatchedMtpBackend {
                 next_drafts: drafts,
             });
         }
-        if self.stats.rounds.is_multiple_of(MTP_STATS_LOG_INTERVAL) {
+        // rounds grows by the batch size per call, so log on crossing an interval.
+        if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
             eprintln!(
                 "sm80-serve: batched MTP acceptance after {} request-rounds: \
                  mean accepted {:.3}/{}, mean emitted {:.3} tokens/round",
@@ -1422,16 +1424,19 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
 impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        // MTP verify/draft steps touch up to `draft_count` speculative
-        // positions past the last emitted token (the serial engine
-        // reserves them too). Checked arithmetic throughout.
+        // MTP verify/draft steps touch speculative positions past the last
+        // emitted token. The batched round also drafts the next round for a
+        // request that is finishing, which reaches prompt + max_tokens +
+        // 2K - 3 when every draft is accepted, so reserve max(K, 2K - 2).
+        // Checked arithmetic throughout.
         let drafts = self.backend.draft_count();
+        let reserve = drafts.max((2 * drafts).saturating_sub(2));
         let needed = prompt_tokens
             .checked_add(max_tokens)
-            .and_then(|sum| sum.checked_add(drafts));
+            .and_then(|sum| sum.checked_add(reserve));
         if needed.is_none_or(|needed| needed > self.max_context) {
             return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus drafts ({drafts}) \
+                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus the draft reserve ({reserve}) \
                  exceeds the {}-position context",
                 self.max_context
             )));
@@ -2501,8 +2506,9 @@ mod tests {
             32,
             vec![i64::from(super::super::tokenizer::MOCK_EOS)],
         );
-        assert!(tight.validate(20, 8).is_ok(), "20 + 8 + 4 drafts fits 32");
-        assert_eq!(tight.validate(20, 9).unwrap_err().status, 400);
+        // K = 4 reserves max(K, 2K - 2) = 6 (the finishing round's draft chain).
+        assert!(tight.validate(20, 6).is_ok(), "20 + 6 + 6 reserved fits 32");
+        assert_eq!(tight.validate(20, 7).unwrap_err().status, 400);
         assert_eq!(tight.validate(27, usize::MAX).unwrap_err().status, 400);
     }
 

@@ -475,8 +475,8 @@ Same three layers, extended:
   and identical rewind semantics (MtpDrafter::into_batched converts a
   normally loaded drafter). Drafting flattens across requests instead of
   one drafter call per request: the absorb step is one generation step
-  holding every request's `accepted + 1` new rows (counts differ per
-  request, so it stays eager), and each chained draft position is one
+  holding every request's `accepted + 1` new rows (eager when the counts
+  differ per request, graphed when they are uniform), and each chained draft position is one
   flattened 1-row-per-request step. Prefill absorb stays single-request,
   keeping the 80-row prompt-chunk allowance.
 - **`BatchedMtpBackend`** (`runtime/src/serve/engine.rs`) pairs the two
@@ -506,9 +506,10 @@ chain): batched-MTP ids must equal the same request's non-MTP greedy ids,
 else diverge only at a proven 1-step near-tie (§Correctness argument).
 
 Limits: draft count is uniform across the batch (one K for every request);
-the absorb step is eager (uneven rows cannot capture); next-round drafts
-are computed for requests that finish in the same round (one wasted draft
-round per finished request); rank-0 host-row prefetch during drafting
+an uneven absorb step runs eager (uneven rows cannot capture); next-round
+drafts are computed for requests that finish in the same round (one wasted
+draft round per finished request, which is why validation reserves
+max(K, 2K - 2) positions); rank-0 host-row prefetch during drafting
 (Unit PP's hook) is not wired into the batched drafter yet; prefill still
 alternates serially with rounds as in stage 1.
 
