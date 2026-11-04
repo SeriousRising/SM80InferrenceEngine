@@ -8603,6 +8603,322 @@ fn batched_mtp_backend_runs_prefill_verify_and_draft_across_slots() {
     backend.release(b).unwrap();
 }
 
+struct DrafterStaging {
+    normed: u64,
+    attn_input: u64,
+    streams_a: u64,
+    head_argmax: u64,
+}
+
+/// A batched drafter over the one-hot glue fixture, plus an independent
+/// `MtpGlue` oracle and the executor's staging addresses (captured
+/// before the executor moves into the drafter).
+fn batched_distinct_drafter(
+    ctx: &Context,
+) -> (
+    super::mtp::BatchedMtpDrafter<'_>,
+    super::mtp::MtpGlue,
+    DrafterStaging,
+) {
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let oracle = super::mtp::MtpGlue::from_host(host.clone()).unwrap();
+    let shared = donor_lm_head(ctx, &directory);
+    let mut executor = load_range(ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let staging = DrafterStaging {
+        normed: executor.scratch.normed.address(),
+        attn_input: executor.scratch.attn_input.address(),
+        streams_a: executor.scratch.streams_a.address(),
+        head_argmax: executor.scratch.head_argmax.address(),
+    };
+    let drafter = super::mtp::BatchedMtpDrafter::new(executor, host).unwrap();
+    (drafter, oracle, staging)
+}
+
+/// Multi rows whose normed form differs per (tag, row): each stream
+/// quarter is filled with a tag/row/stream-dependent power of two, so
+/// the RMS-norm ratios (not just the scale) differ between rows.
+fn distinct_multi(tag: usize, rows: usize) -> Vec<u16> {
+    let mut multi = vec![0u16; rows * HC_WIDTH];
+    for row in 0..rows {
+        for stream in 0..HC_STREAMS {
+            let shift = (tag * 3 + row * 5 + stream * 2) % 10;
+            let value = e1::f32_to_bf16((1u32 << shift) as f32 * 0.0625);
+            multi[(row * HC_STREAMS + stream) * HIDDEN_SIZE
+                ..(row * HC_STREAMS + stream + 1) * HIDDEN_SIZE]
+                .fill(value);
+        }
+    }
+    multi
+}
+
+fn bf16_bytes(values: &[u16]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// Every recorded upload to `destination`, in order.
+fn staged_uploads(destination: u64) -> Vec<Vec<u8>> {
+    let uploads = mock::uploads();
+    let contents = mock::upload_contents();
+    assert_eq!(uploads.len(), contents.len(), "upload contents enabled");
+    uploads
+        .iter()
+        .zip(&contents)
+        .filter(|(upload, _)| upload.destination == destination)
+        .map(|(_, bytes)| bytes.clone())
+        .collect()
+}
+
+/// The bytes one flattened drafter step must stage: each request's own
+/// `prepare` output concatenated in compact (input) order. Returns
+/// (normed hidden for `scratch.normed`, normed embed for `attn_input`).
+fn expected_glue_step(
+    glue: &super::mtp::MtpGlue,
+    per_request: &[(&[i64], &[u16])],
+) -> (Vec<u8>, Vec<u8>) {
+    let (mut hidden, mut embed) = (Vec::new(), Vec::new());
+    for &(ids, multi) in per_request {
+        let prepared = glue.prepare(ids, multi).unwrap();
+        hidden.extend(bf16_bytes(&prepared.normed_hidden_bf16));
+        embed.extend(bf16_bytes(&prepared.normed_embed_bf16));
+    }
+    (hidden, embed)
+}
+
+fn queue_drafter_outputs(staging: &DrafterStaging, argmax: &[i32], per_request_multi: &[Vec<u16>]) {
+    mock::queue_download_contents(
+        staging.head_argmax,
+        argmax.iter().flat_map(|id| id.to_le_bytes()).collect(),
+    );
+    let mut compact = 0usize;
+    for multi in per_request_multi {
+        mock::queue_download_contents(
+            staging.streams_a + (compact * HC_WIDTH * 2) as u64,
+            bf16_bytes(multi),
+        );
+        compact += multi.len() / HC_WIDTH;
+    }
+}
+
+/// The batched absorb after a verify (uneven accepts 0/2/4) and every
+/// chained draft position stage each request's own glue rows: normed
+/// hidden from that request's verify/chained multi rows, normed embed
+/// from that request's own next-token ids, at its compact offset.
+#[test]
+fn batched_mtp_drafter_stages_each_requests_own_glue_rows() {
+    use super::mtp::{Accepted, DraftNextInput};
+    let ctx = context();
+    let (mut drafter, glue, staging) = batched_distinct_drafter(&ctx);
+    let slots: Vec<_> = (0..3).map(|_| drafter.admit().unwrap()).collect();
+
+    // Six verify rows per request (one past the 1+K a real verify
+    // returns) so a one-row window shift stays in bounds and must be
+    // caught by the byte assertions below, not by a slice panic.
+    let verify: Vec<Vec<u16>> = (0..3).map(|tag| distinct_multi(tag + 1, 6)).collect();
+    let accepted = [
+        Accepted {
+            count: 0,
+            bonus: 5,
+            emitted: vec![5],
+        },
+        Accepted {
+            count: 2,
+            bonus: 3,
+            emitted: vec![6, 7, 3],
+        },
+        Accepted {
+            count: 4,
+            bonus: 1,
+            emitted: vec![4, 5, 6, 7, 1],
+        },
+    ];
+    let old_drafts: [&[i32]; 3] = [&[1, 2, 3, 4], &[6, 7, 1, 2], &[4, 5, 6, 7]];
+    let next_ids: [&[i64]; 3] = [&[5], &[6, 7, 3], &[4, 5, 6, 7, 1]];
+    let rows = [1usize, 3, 5];
+
+    // Fixture sanity: the requests' first normed hidden rows differ,
+    // so substituting one request's rows for another's cannot pass.
+    let first_rows: Vec<Vec<u8>> = next_ids
+        .iter()
+        .zip(&verify)
+        .map(|(ids, multi)| {
+            let prepared = glue.prepare(&ids[..1], &multi[..HC_WIDTH]).unwrap();
+            bf16_bytes(&prepared.normed_hidden_bf16)
+        })
+        .collect();
+    assert_ne!(first_rows[0], first_rows[1]);
+    assert_ne!(first_rows[0], first_rows[2]);
+    assert_ne!(first_rows[1], first_rows[2]);
+
+    // Absorb outputs: argmax rows end each request's block with its
+    // first draft; multi rows are distinct per request.
+    let mut chained_multi: Vec<Vec<u16>> = (0..3)
+        .map(|index| distinct_multi(10 + index, rows[index]))
+        .collect();
+    // Chained positions 2..=4: distinct argmax and multi per request.
+    let chained_argmax: [[i32; 3]; 3] = [[4, 6, 7], [5, 7, 1], [6, 1, 2]];
+    let chained_steps: Vec<Vec<Vec<u16>>> = (0..3)
+        .map(|position| {
+            (0..3)
+                .map(|index| distinct_multi(20 + position * 3 + index, 1))
+                .collect()
+        })
+        .collect();
+
+    mock::enable_upload_contents();
+    mock::clear_uploads();
+    queue_drafter_outputs(&staging, &[2, 3, 4, 5, 6, 7, 1, 2, 3], &chained_multi);
+    for (argmax, multi) in chained_argmax.iter().zip(&chained_steps) {
+        queue_drafter_outputs(&staging, argmax, multi);
+    }
+    let inputs: Vec<DraftNextInput<'_>> = slots
+        .iter()
+        .zip(&accepted)
+        .zip(old_drafts)
+        .zip(&verify)
+        .map(|(((request, accepted), drafts), verify)| DraftNextInput {
+            request: *request,
+            accepted,
+            drafts,
+            verify_multi_bf16: verify,
+        })
+        .collect();
+    let drafts = drafter.draft_next_round(&inputs, 4).unwrap();
+    assert_eq!(drafts, [[2, 4, 5, 6], [5, 6, 7, 1], [3, 7, 1, 2]]);
+
+    let hidden_uploads = staged_uploads(staging.normed);
+    let embed_uploads = staged_uploads(staging.attn_input);
+    assert_eq!(hidden_uploads.len(), 4, "absorb + 3 chained steps");
+    assert_eq!(embed_uploads.len(), 4, "absorb + 3 chained steps");
+
+    // (a) The absorb step: each request's first count+1 verify rows
+    // with its own next ids (accepted drafts, then its bonus).
+    let absorb: Vec<(&[i64], &[u16])> = next_ids
+        .iter()
+        .zip(&verify)
+        .zip(rows)
+        .map(|((ids, multi), rows)| (*ids, &multi[..rows * HC_WIDTH]))
+        .collect();
+    let (hidden, embed) = expected_glue_step(&glue, &absorb);
+    assert_eq!(hidden_uploads[0], hidden, "absorb normed hidden");
+    assert_eq!(embed_uploads[0], embed, "absorb normed embed");
+
+    // (b) Each chained position: the token is that request's previous
+    // draft, the hidden row is that request's own last multi row.
+    let mut previous: Vec<i64> = drafts.iter().map(|drafts| i64::from(drafts[0])).collect();
+    for (position, multi_out) in chained_steps.iter().enumerate() {
+        let tokens: Vec<[i64; 1]> = previous.iter().map(|token| [*token]).collect();
+        let step: Vec<(&[i64], &[u16])> = tokens
+            .iter()
+            .zip(&chained_multi)
+            .map(|(token, multi)| (token.as_slice(), &multi[multi.len() - HC_WIDTH..]))
+            .collect();
+        let (hidden, embed) = expected_glue_step(&glue, &step);
+        assert_eq!(
+            hidden_uploads[position + 1],
+            hidden,
+            "chained position {} normed hidden",
+            position + 2
+        );
+        assert_eq!(
+            embed_uploads[position + 1],
+            embed,
+            "chained position {} normed embed",
+            position + 2
+        );
+        previous = drafts
+            .iter()
+            .map(|drafts| i64::from(drafts[position + 1]))
+            .collect();
+        chained_multi = multi_out.clone();
+    }
+    for slot in slots {
+        drafter.release(slot).unwrap();
+    }
+}
+
+/// Multi-chunk prefill absorb: a non-final chunk's last glue row pairs
+/// its last hidden row with the *next chunk's first token*, not the
+/// chunk's greedy next token; the final chunk pairs it with the
+/// greedy next token.
+#[test]
+fn batched_mtp_backend_prefill_absorb_uses_next_chunk_first_token() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+    let (drafter, glue, staging) = batched_distinct_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+    let slot = backend.admit().unwrap();
+    let rank1_argmax = backend
+        .generator()
+        .rank1_executor()
+        .scratch
+        .head_argmax
+        .address();
+    let rank1_streams = backend
+        .generator()
+        .rank1_executor()
+        .scratch
+        .streams_a
+        .address();
+
+    mock::enable_upload_contents();
+    // Chunk [1, 2], next chunk starts at 3; the chunk's greedy next
+    // token is queued as 7, so confusing the two changes the embed row.
+    let chunk_multi = distinct_multi(40, 2);
+    mock::clear_uploads();
+    mock::queue_download_contents(
+        rank1_argmax,
+        [7i32, 7].iter().flat_map(|id| id.to_le_bytes()).collect(),
+    );
+    mock::queue_download_contents(rank1_streams, bf16_bytes(&chunk_multi));
+    let (next, drafts) = backend
+        .prefill_chunk_mtp(slot, &[1, 2], Some(3), false)
+        .unwrap();
+    assert_eq!(next, 7, "queued greedy token reached the backend");
+    assert!(drafts.is_empty());
+    let (hidden, embed) = expected_glue_step(&glue, &[(&[2, 3], &chunk_multi)]);
+    assert_eq!(staged_uploads(staging.normed), [hidden], "chunk 1 hidden");
+    assert_eq!(staged_uploads(staging.attn_input), [embed], "chunk 1 embed");
+
+    // Final chunk [3]: greedy next token 6 becomes the absorb id.
+    let last_multi = distinct_multi(41, 1);
+    mock::clear_uploads();
+    mock::queue_download_contents(rank1_argmax, 6i32.to_le_bytes().to_vec());
+    mock::queue_download_contents(rank1_streams, bf16_bytes(&last_multi));
+    let (next, drafts) = backend.prefill_chunk_mtp(slot, &[3], None, true).unwrap();
+    assert_eq!(next, 6);
+    assert_eq!(drafts.len(), 4);
+    let (hidden, embed) = expected_glue_step(&glue, &[(&[6], &last_multi)]);
+    assert_eq!(
+        staged_uploads(staging.normed)[0],
+        hidden,
+        "last chunk hidden"
+    );
+    assert_eq!(
+        staged_uploads(staging.attn_input)[0],
+        embed,
+        "last chunk embed"
+    );
+    backend.release(slot).unwrap();
+}
+
 #[test]
 fn commit_many_matches_sequential_commits() {
     let ctx = context();
