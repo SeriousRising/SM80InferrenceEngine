@@ -52,9 +52,34 @@ def patch_interpreter_vector_load():
     interpreter.InterpreterBuilder.create_inline_asm = create_inline_asm
 
 
+def patch_interpreter_bf16_dot():
+    """Triton 3.7.1's interpreter hands BF16 dot operands to numpy as raw
+    uint16 bits; widen them to float32 (exact) so the interpreter
+    computes what the GPU MMA does with FP32 accumulation. Same patch as
+    tests/test_qsa_kernels.py; it touches only create_dot, so the GEMV
+    vector-load patch above is unaffected."""
+    from triton.runtime import interpreter
+
+    original = interpreter.InterpreterBuilder.create_dot
+
+    def widen_bits(bits):
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
+        def widen(handle):
+            if handle.dtype.scalar == interpreter.tl.bfloat16:
+                return interpreter.TensorHandle(widen_bits(handle.data), interpreter.tl.float32)
+            return handle
+
+        return original(self, widen(a), widen(b), d, input_precision, max_num_imprecise_acc)
+
+    interpreter.InterpreterBuilder.create_dot = create_dot
+
+
 def run_checks(gpu=False):
     if not gpu:
         patch_interpreter_vector_load()
+        patch_interpreter_bf16_dot()
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tests"))
     from kernels.layer0 import dense
@@ -127,6 +152,44 @@ def run_checks(gpu=False):
         )
         expected = bf16_round(from_bf16(x) @ from_bf16(w).T)
         check_close(label, out, expected)
+
+    def check_small_gemm(label, x, w, m, n, k):
+        # Unit RRR small-M split-K GEMM plus the shared deterministic
+        # reducer (SPLIT_K=8 build). Partials start as NaN: every split,
+        # including ones past the last K tile, must store a value, and a
+        # second run must be bit-identical (fixed reduction order).
+        outs = []
+        for _ in range(2):
+            partials = np.full((8, m, n), np.nan, dtype=np.float32)
+            launch(
+                dense.bf16_small_gemm_kernel,
+                (-(-n // 64), 8),
+                [x, w, partials],
+                2,
+                M=m,
+                N=n,
+                K=k,
+                BLOCK_M=16,
+                BLOCK_N=64,
+                BLOCK_K=64,
+                SPLIT_K=8,
+            )
+            assert np.isfinite(partials).all(), f"{label}: unwritten partials"
+            out = np.full((m, n), 0x7E7E, dtype=np.uint16)
+            launch(
+                dense.bf16_gemv_reduce_kernel,
+                ((m * n + 255) // 256,),
+                [partials, out],
+                1,
+                M=m,
+                N=n,
+                BLOCK_OUT=256,
+                SPLIT_K=8,
+            )
+            outs.append(out.copy())
+        np.testing.assert_array_equal(outs[0], outs[1], err_msg=f"{label}: nondeterministic")
+        expected = bf16_round(from_bf16(x) @ from_bf16(w).T)
+        check_close(label, outs[0], expected)
 
     for m in range(1, 6):
         rng = np.random.default_rng(20261102 + m)
@@ -211,6 +274,25 @@ def run_checks(gpu=False):
             )
             expected = bf16_round(from_bf16(x) @ from_bf16(qkvz_w).T)
             check_close(f"bf16_qkvz/m{m}", qkvz_out, expected)
+
+    # Unit RRR: the latency-bound per-layer shapes at decode M, including
+    # odd N (336, 96, 1), short K (320: fewer K tiles than splits), and
+    # the M=16 routing ceiling.
+    for m in (1, 5, 16):
+        rng = np.random.default_rng(20261104 + m)
+        for label, n, k in [
+            ("hc_down", 336, 10240),
+            ("hc_up", 1024, 320),
+            ("ba", 96, 2560),
+            ("router", 512, 2560),
+            ("shared_gate_up", 1280, 2560),
+            ("shared_down", 2560, 640),
+            ("shared_gate", 1, 2560),
+            ("mtp_fc", 2560, 2560),
+        ]:
+            x = to_bf16(rng.normal(0, 0.2, (m, k)).astype(np.float32))
+            w = to_bf16(rng.normal(0, 0.02, (n, k)).astype(np.float32))
+            check_small_gemm(f"small_{label}/m{m}", x, w, m, n, k)
 
 
 if __name__ == "__main__":

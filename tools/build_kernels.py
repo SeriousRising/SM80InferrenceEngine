@@ -95,6 +95,12 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             "(cdiv(M * N, 256), 1, 1)",
         ),
         KernelSpec(
+            "bf16_small_gemm", dense.bf16_small_gemm_kernel,
+            {"x_ptr": "*bf16", "w_ptr": "*bf16", "partial_ptr": "*fp32", "M": "i32", "N": "i32", "K": "i32"},
+            {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 8}, 4, 3,
+            "(cdiv(N, 64), 8, 1)",
+        ),
+        KernelSpec(
             "hc_lowrank_silu", hc.hc_lowrank_silu_kernel,
             {"x_ptr": "*bf16", "out_ptr": "*bf16"},
             {"R": 320, "HC": 4, "BLOCK_R": 512}, 4, 2, "(M, 1, 1)",
