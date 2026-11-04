@@ -48,6 +48,46 @@ def hc_gemma_rms_norm_kernel(
 
 
 @triton.jit
+def hc_combine_norm_kernel(
+    streams_ptr,
+    block_ptr,
+    injection_ptr,
+    has_pending_ptr,
+    weight_ptr,
+    combined_out_ptr,
+    normed_out_ptr,
+    combine,
+    eps,
+    H: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0)
+    stream = tl.program_id(1)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    offset = (token * HC + stream) * H + offs
+    x = tl.load(streams_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+    if combine != 0:
+        if tl.load(has_pending_ptr + token) != 0:
+            block = tl.load(block_ptr + token * H + offs, mask=mask, other=0.0).to(tl.float32)
+            injection = tl.load(injection_ptr + token * HC + stream).to(tl.float32)
+            weight = 2.0 * tl.sigmoid(injection / HC)
+            x += weight * block
+    combined = x.to(tl.bfloat16)
+    if combine != 0:
+        tl.store(combined_out_ptr + offset, combined, mask=mask)
+    combined_f32 = combined.to(tl.float32)
+    weight = tl.load(weight_ptr + stream * H + offs, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.rsqrt(tl.sum(combined_f32 * combined_f32, axis=0) / H + eps)
+    tl.store(
+        normed_out_ptr + offset,
+        (combined_f32 * scale * (1.0 + weight)).to(tl.bfloat16),
+        mask=mask,
+    )
+
+
+@triton.jit
 def hc_combine_norm_partial_kernel(
     streams_ptr,
     block_ptr,

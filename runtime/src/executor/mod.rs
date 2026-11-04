@@ -2470,7 +2470,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
         let fused_hc_kernels: &[&str] = match options.hc_kernels {
-            HcKernels::FusedElementwise => &FUSED_HC_KERNEL_NAMES,
+            HcKernels::FusedElementwise => &FUSED_HC_KERNEL_NAMES[..4],
             HcKernels::FusedExact => &FUSED_HC_KERNEL_NAMES[2..],
             HcKernels::Legacy => &[],
         };
@@ -4983,8 +4983,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             HcKernels::Legacy => false,
             // The RMS-reordering variant stays validated-shape only.
             HcKernels::FusedElementwise => tokens as usize <= MAX_TOKENS,
-            // FusedExact keeps legacy combine+RMS and per-element
-            // epilogue/mix math (bit-identical argument in
+            // FusedExact preserves legacy combine/RMS arithmetic and
+            // per-element epilogue/mix math (bit-identity argument in
             // docs/hc-elementwise.md); its kernels are row-parallel
             // with flat-sized scratch, so prefill chunks to 80 rows
             // take it too instead of the (M,1) legacy mix (Unit EEE).
@@ -5009,24 +5009,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
         if self.hc_kernels == HcKernels::FusedExact {
-            if combine {
-                self.launch(
-                    "hc_combine",
-                    tokens,
-                    tokens,
-                    1,
-                    &[streams, block, injection, has_pending, combined.as_arg()],
-                )?;
-            }
             self.launch(
-                "hc_gemma_rms_norm",
+                "hc_combine_norm",
                 tokens,
                 tokens,
                 1,
                 &[
-                    combined.as_arg(),
+                    streams,
+                    block,
+                    injection,
+                    has_pending,
                     self.tensor(norm_weight)?.as_arg(),
+                    combined.as_arg(),
                     self.scratch.normed.as_arg(),
+                    i32::from(combine).into(),
                     RMS_EPS.into(),
                 ],
             )?;

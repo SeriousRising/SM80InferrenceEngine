@@ -93,6 +93,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_attention_merge" => "qsa_attention",
         "hc_combine"
         | "hc_gemma_rms_norm"
+        | "hc_combine_norm"
         | "hc_combine_norm_partial"
         | "hc_combine_norm_finish"
         | "hc_lowrank_silu"

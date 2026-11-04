@@ -52,7 +52,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 32)
+        self.assertEqual(len(self.manifest["kernels"]), 33)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -199,6 +199,7 @@ class KernelManifestTest(unittest.TestCase):
     def test_fused_hc_builds_are_elementwise_and_wide(self):
         kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
         for name, grid in (
+            ("hc_combine_norm", "(M, 4, 1)"),
             ("hc_combine_norm_partial", "(M, 64, 1)"),
             ("hc_combine_norm_finish", "(M, 64, 1)"),
             ("hc_down_epilogue", "(M, 1, 1)"),

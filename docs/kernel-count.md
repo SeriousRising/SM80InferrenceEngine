@@ -1,7 +1,6 @@
 # Kernel count and graph-step timing (Unit TTT)
 
-Status: CPU implementation in progress; all GPU results are pending. No GPU host
-was touched for this unit.
+Status: CPU complete; GPU pending Claude. No GPU host was touched for this unit.
 
 ## 1. Measurement design
 
@@ -49,9 +48,9 @@ other D2D copies are not kernels and are listed separately. RRR is not included.
 | fused-exact HC + legacy GDN | 289 | 294 | 0 |
 | legacy HC + fused-exact GDN | 253 | 258 | 96 |
 | fused-exact HC + fused-exact GDN (pre-TTT best-known) | 253 | 258 | 0 |
-| fused-exact HC + fused-exact GDN (TTT target) | 205 | 209 | 0 |
+| fused-exact HC + fused-exact GDN (TTT) | 205 | 209 | 0 |
 
-The TTT target removes one launch from each of the 48 layer HC mixes per rank,
+TTT removes one launch from each of the 48 layer HC mixes per rank,
 plus the final mixer on rank 1. The default path remains unchanged. Mock tests
 use a one-GDN-layer package: default 29 launches; pre-TTT fused-exact 29; TTT
 fused-exact 27.
@@ -87,3 +86,226 @@ Check eager `benchmark.kernel_launches_per_step` against the inventory, graph
 `benchmark.graph_replay_steps == 50`, and graph `benchmark.kernels == []`.
 Record whole GPU, kernel sum, unaccounted time and graph GPU at 1x5 and 8x5 on
 both ranks. These are measurements to collect, not results claimed here.
+
+## 4. Fusion design
+
+`--hc-kernels fused-exact` gains one Triton kernel, `hc_combine_norm`; the default
+`legacy` mode and the non-exact `fused-elementwise` mode are unchanged. A normal
+exact HC mix now launches:
+
+1. `hc_combine_norm`;
+2. the existing down GEMM (336x10240, or 320x10240 at the final mixer);
+3. `hc_down_epilogue`;
+4. the existing up GEMM (10240x320);
+5. `hc_gated_mix_chunks`.
+
+The new kernel uses the legacy combine arithmetic, stores the combined row as
+BF16, converts those exact values back to FP32 for the same padded 4096-lane
+`tl.sum`, and applies the legacy Gemma RMS operation order. It writes both the
+combined and normed outputs. PLE keeps its standalone entry combine and calls the
+new kernel with `combine=0`, reading but not writing the materialized combined
+buffer. The rank-0 PP boundary also keeps its standalone combine.
+
+This is an extension of exact mode rather than a new flag. It does not change any
+GEMM shape, backend, launch site, weight, or reduction order, so it does not
+overlap RRR's router/shared/small-GEMM work. The two per-layer HC mixes cannot be
+merged: GDN/QSA and MoE work sits between them. Likewise the down and up GEMMs
+are sequential through the SiLU low-rank output. No SiLU/shared-GEMM or
+router/align fusion is included because there is no measured CPU justification
+for expanding this unit.
+
+The launch saving is 48 kernels per rank from layer mixes, plus one at rank 1's
+final mixer. Exact mode still removes all 96 HC split copies per rank as VV2 did.
+At the current best-known fused-GDN setting the totals are 205 rank-0 and 209
+rank-1 kernels per step, down from 253 and 258. The remaining exact combine/norm
+grid is only `(M,4)`, so the launch-latency saving must be weighed on SM80 against
+occupancy and the removed global-memory read; no speed-up is claimed yet.
+
+## 5. CPU evidence and mutation checks
+
+- The 33-kernel AOT build succeeds and `docs/kernels-layer0.manifest.json` is
+  regenerated with the project's triton-venv.
+- All eight direct `TRITON_INTERPRET=1` HC cases pass. Combined, normed,
+  projection, low-rank, gates, injection and final mixed output are bit-identical
+  to the legacy sequence at M=1..5, with `combine=0`, and with the final mixer's
+  320-column projection. The focused build/HC unittest wrappers pass 12 tests.
+- Mock tests cover the 27-launch one-layer exact plan and the unchanged
+  29-launch default, flat M=20, PLE's 58-launch two-layer plan and combine flags,
+  the seven-launch final-head tail, producer/consumer buffer identities, cuBLAS
+  selection and CUDA graph replay.
+- Four focused `--perf-step` tests pass: generation decode skips reference
+  snapshots, launch counts are reported, multi-request shapes work, prefill keeps
+  its existing path, and graph warmup produces replay-only benchmark steps with
+  no per-kernel events.
+- Mutation 1 changed the new kernel's RMS input from the BF16-rounded combined
+  row back to unrounded FP32 `x`. The interpreter failed the exact normed check
+  (one-BF16-step differences), proving that the rounding boundary is tested.
+  The mutation was reverted.
+- Mutation 2 swapped Rust's combined and normed output pointers.
+  `fused_exact_step_fuses_combine_and_rms_with_exact_epilogues` failed its
+  combined-buffer assertion. The mutation was reverted.
+
+Full Rust/Python gate counts are in STATUS.md. No device result is available.
+
+## 6. SM80 recipe and acceptance gates
+
+Run only in an approved GPU window. Build the layer-0 kernels and all three
+binaries on the TTT head. Also save `layer0-run`, `sm80-generate` and `sm80-serve`
+built from `1ad03fe`, the pre-fusion measurement commit, under
+`../.local/main-bin/`; its generation numerics are identical to main `f996b63`,
+and its synthetic steps include the same generation-decode measurement fix as
+TTT. Use the same kernel directories for both sides.
+
+```sh
+# Repository root:
+.local/triton-venv/bin/python tools/build_kernels.py --set layer0 --out build/kernels/layer0
+.local/triton-venv/bin/python tests/test_hc_elementwise_kernels.py --gpu
+cd runtime
+cargo build --release --bin layer0-run --bin sm80-generate --bin sm80-serve
+mkdir -p ../.local/ttt-bin
+cp "$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"/release/{layer0-run,sm80-generate,sm80-serve} ../.local/ttt-bin/
+
+PLE=/mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+COMMON="--kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa --checkpoint-dir $PLE --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin --marlin-kernels ../build/kernels/marlin_moe --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense --marlin-dense-tiles wide --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json"
+MTP="--mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json"
+GEN="$COMMON $MTP --cuda-graph --prefill-chunk 80 --pp-peer on --tokenizer-command ../tools/tokenize_image.sh"
+```
+
+The HC device test must print eight `PASS hc_elementwise/...` cases, all with
+`fused_exact=bit-identical`. Any exact-mode difference is a failure, not a
+near-tie to waive.
+
+### 6.1 Perf-step and graph A/B, both ranks at 1x5 and 8x5
+
+```sh
+for side in main ttt; do
+  bin="../.local/$side-bin/layer0-run"
+  for req in 1 8; do
+    for kind in eager graph; do
+      extra=""; [ "$kind" = graph ] && extra="--cuda-graph"
+      "$bin" --package ../.local/packages/layers0-23.ref.qep $COMMON \
+        --layers 0-23 --hc-kernels fused-exact --gdn-kernels fused-exact \
+        --perf-step --perf-requests "$req" --perf-tokens 5 --bench 50 $extra \
+        --timing-json "../.local/timing/ttt-$side-$kind-rank0-r$req.json" || exit
+      "$bin" --package ../.local/packages/layers24-47.ref.qep $COMMON \
+        --layers 24-47 --final-head --device 1 \
+        --hc-kernels fused-exact --gdn-kernels fused-exact \
+        --perf-step --perf-requests "$req" --perf-tokens 5 --bench 50 $extra \
+        --timing-json "../.local/timing/ttt-$side-$kind-rank1-r$req.json" || exit
+    done
+  done
+done
+```
+
+For every graph JSON require `benchmark.graph_replay_steps == 50` and empty
+`benchmark.kernels`. Eager launch counts must be 253/258 on main and 205/209 on
+TTT (rank 0/rank 1). Report HC family time, whole eager GPU, eager kernel sum,
+`unaccounted_gpu_ms`, and graph GPU for every cell. The TTT acceptance target is
+a paired HC and whole-step improvement at both shapes without an unexplained
+regression on either rank. Also compare main graph GPU minus main eager kernel
+sum with the previously observed 21.7 ms serving GPU versus 17.2 ms kernel sum;
+keep PP/host phases out of that explanation.
+
+### 6.2 Layers0-3 capture
+
+```sh
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 ../.local/ttt-bin/layer0-run \
+    --package ../.local/packages/layers0-3.ref.qep $COMMON \
+    --layers 0-3 --hc-kernels fused-exact --gdn-kernels fused-exact \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --bench 10 --kernel-timing \
+    --timing-json "../.local/timing/ttt-gate-$step.json"
+done
+unset SM80_QKVZ_BF16
+# Graph/eager bit parity for every step:
+for step in decode_00000{0..7}; do
+  SM80_QKVZ_BF16=1 ../.local/ttt-bin/layer0-run \
+    --package ../.local/packages/layers0-3.ref.qep $COMMON \
+    --layers 0-3 --hc-kernels fused-exact --gdn-kernels fused-exact \
+    --capture ../.local/captures/layers0-3-20261101 --step "$step" \
+    --cuda-graph --compare-eager || exit
+done
+unset SM80_QKVZ_BF16
+```
+
+Inspect all eight verdicts rather than using the first loop's exit status.
+Isolated must be 8/8 PASS; chained must be 7/8 with only the known
+`decode_000005` failure. Every graph parity run must be bit-identical with at
+least two replayed steps.
+
+### 6.3 Generated ids against main
+
+```sh
+SHORT='List the integers from 1 through 20, separated by spaces.'
+STEAM='Explain in detail how a steam turbine converts heat into electricity, step by step.'
+for name in short steam; do
+  prompt="$SHORT"; [ "$name" = steam ] && prompt="$STEAM"
+  for side in main ttt; do
+    "../.local/$side-bin/sm80-generate" \
+      --rank0-package ../.local/packages/layers0-23.ref.qep \
+      --rank1-package ../.local/packages/layers24-47.ref.qep $GEN \
+      --hc-kernels fused-exact --gdn-kernels fused-exact \
+      --device0 0 --device1 1 --max-context 4096 --max-tokens 256 \
+      --record-margins --prompt "$prompt" \
+      --output "../.local/generation/ttt-$side-$name.json" || exit
+  done
+  python3 ../tools/compare_generation.py \
+    "../.local/generation/ttt-main-$name.json" \
+    "../.local/generation/ttt-ttt-$name.json" \
+    --output "../.local/generation/ttt-compare-$name.json" || exit
+done
+```
+
+Both comparisons must report PASS or PASS_NEAR_TIE. Exact mode is intended to be
+bit-identical, so investigate any near-tie rather than assuming it is expected.
+
+### 6.4 Serving throughput and reset
+
+Run each server alone, wait for `/health`, run the cell, then terminate it before
+starting the next. The c8/c16 configuration is exactly `--max-batch N --mtp 4
+--batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide`.
+
+```sh
+for side in main ttt; do
+  for batch in 8 16; do
+    cells=decode_c1_256,decode_c8
+    [ "$batch" = 16 ] && cells=decode_c16
+    "../.local/$side-bin/sm80-serve" --listen 127.0.0.1:18431 \
+      --rank0-package ../.local/packages/layers0-23.ref.qep \
+      --rank1-package ../.local/packages/layers24-47.ref.qep $GEN \
+      --hc-kernels fused-exact --gdn-kernels fused-exact \
+      --max-batch "$batch" --batched-prefill --pp-pipeline-mtp \
+      > "../.local/generation/ttt-$side-serve-b$batch.log" 2>&1 &
+    server=$!
+    curl -fsS http://127.0.0.1:18431/health || exit
+    (cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+      --label "ttt-$side-b$batch" --cells "$cells" --sampling greedy-nothink \
+      --output ".local/generation/ttt-bench-$side-b$batch.json") || exit
+    kill -TERM "$server"; wait "$server" || true
+  done
+  "../.local/$side-bin/sm80-serve" --listen 127.0.0.1:18431 \
+    --rank0-package ../.local/packages/layers0-23.ref.qep \
+    --rank1-package ../.local/packages/layers24-47.ref.qep $GEN \
+    --hc-kernels fused-exact --gdn-kernels fused-exact \
+    --max-batch 1 --pp-overlap-prefill \
+    > "../.local/generation/ttt-$side-serve-serial.log" 2>&1 &
+  server=$!
+  curl -fsS http://127.0.0.1:18431/health || exit
+  (cd .. && python3 tools/bench_suite.py --base-url http://127.0.0.1:18431/v1 \
+    --label "ttt-$side-serial" --cells decode_c1_256 --sampling greedy-nothink \
+    --output ".local/generation/ttt-bench-$side-serial.json") || exit
+  kill -TERM "$server"; wait "$server" || true
+done
+```
+
+Report paired c1/c8, c16 and serial c1 against main's 155.6, 452.9, 581.2 and
+153.7 tok/s reference points (matched vLLM: 144.8, 468.0, 713.1). Any bench error
+or `/health` 503 fails. Run the standing reset check from `docs/native-serve.md`
+on the TTT server: the same prompt before and after a long request and an aborted
+stream must return byte-identical text and generated ids.
+
+Graduate the TTT fused-exact change only if device bit-identity and capture/ids
+gates pass and paired perf/throughput improves without an unexplained regression.
+Otherwise keep the exact mode opt-in and record the losing measurements; do not
+change the default.
