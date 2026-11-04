@@ -22,8 +22,8 @@ use crate::executor::mtp::{
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
-    GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS, MoeBackend, Request,
-    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
+    GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles,
+    MoeBackend, Request, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
 };
 
 use super::openai::ApiError;
@@ -96,6 +96,7 @@ pub const ENGINE_USAGE: &str = "\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
+ --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
  --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
  --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16; verify stays full BF16)\n\
@@ -150,6 +151,7 @@ impl EngineConfig {
             | "--marlin-kernels"
             | "--w8a16-backend"
             | "--marlin-dense-kernels"
+            | "--marlin-dense-tiles"
             | "--checkpoint-dir"
             | "--ple-dir"
             | "--qsa-kernels"
@@ -267,6 +269,9 @@ impl EngineConfig {
             "--w8a16-backend" => self.options.w8a16_backend = W8a16Backend::parse(&value)?,
             "--marlin-dense-kernels" => {
                 self.options.marlin_dense_kernels = Some(PathBuf::from(value))
+            }
+            "--marlin-dense-tiles" => {
+                self.options.marlin_dense_tiles = MarlinDenseTiles::parse(&value)?
             }
             "--checkpoint-dir" | "--ple-dir" => self.options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => self.options.qsa_kernels = Some(PathBuf::from(value)),

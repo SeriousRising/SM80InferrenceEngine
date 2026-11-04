@@ -7,6 +7,13 @@ marlin_permute_scales), then compares the Marlin GEMM against the
 existing Triton W8A16 kernel and a float reference at M=1..5 and 16
 for the qkvz shape [16384 x 2560] and a padded draft-head shape
 (N=1000 real rows, padded to 1024 by the pack kernels).
+
+Unit SSS: at M = 17, 24, 32, 40, 48, 64, 65, 80 the wide tiles
+(upstream marlin_mm's split onto thread_m_blocks 2..4, the runtime's
+`--marlin-dense-tiles wide`) are compared against the narrow <=16-row
+split (bit-exact count and max difference) and against Triton and the
+float reference, for qkvz, the padded shape and both draft-head row
+counts; then a narrow vs wide timing table per M.
 """
 
 from __future__ import annotations
@@ -25,6 +32,10 @@ sys.path.insert(0, str(ROOT))
 
 QKVZ_N, K = 16384, 2560
 PAD_N = 1000
+# Pruned (65,545 ids -> 65,664 rows) and full-vocabulary W8A16 draft heads.
+DRAFT_NS = (65664, 248320)
+WIDE_MS = (17, 24, 32, 40, 48, 64, 65, 80)
+MAX_M, WIDE_M = 16, 64
 
 
 class Driver:
@@ -185,12 +196,37 @@ GEMM_CONFIGS = [
     ("k64_n128_t128", 64, 128),
     ("k128_n64_t128", 128, 64),
 ]
+WIDE_GEMM_CONFIGS = [
+    ("k64_n256_t256", 64, 256),
+    ("k64_n128_t128", 64, 128),
+    ("k128_n64_t128", 128, 64),
+]
+
+
+def split_m(prob_m, prob_n, tiles):
+    """Transcription of runtime/src/executor/marlin_dense.rs split_m."""
+    max_par = 16 * 8 if prob_n <= 4096 else 16
+    blocks, offset = [], 0
+    while offset < prob_m:
+        rest = prob_m - offset
+        if tiles == "narrow":
+            rows = min(MAX_M, rest)
+        else:
+            slots = min(rest // WIDE_M, max_par)
+            rows = slots * WIDE_M if slots else rest
+        blocks.append((offset, rows))
+        offset += rows
+    return blocks
 
 
 def choose(functions, prob_m, prob_n, prob_k, sms, max_shared):
-    tile = "m8" if prob_m <= 8 else "m16"
+    """Transcription of marlin_dense.rs select_config for one call."""
+    assert 1 <= prob_m <= WIDE_M or prob_m % WIDE_M == 0, prob_m
+    m_blocks = min((prob_m + 15) // 16, 4)
+    tile = "m8" if prob_m <= 8 else f"m{16 * m_blocks}"
+    configs = GEMM_CONFIGS if m_blocks == 1 else WIDE_GEMM_CONFIGS
     selected = None
-    for suffix, thread_k, thread_n in GEMM_CONFIGS:
+    for suffix, thread_k, thread_n in configs:
         name = f"marlin_dense_u8_{tile}_{suffix}"
         spec, _ = functions[name]
         if prob_k % thread_k or prob_n % thread_n:
@@ -201,11 +237,27 @@ def choose(functions, prob_m, prob_n, prob_k, sms, max_shared):
         break
     assert selected is not None
     name, thread_n = selected
-    if prob_n // thread_n * ((prob_m + 15) // 16) * 4 <= sms:
+    if prob_n // thread_n * ((prob_m + 16 * m_blocks - 1) // (16 * m_blocks)) * 4 <= sms:
         narrow = f"marlin_dense_u8_{tile}_k128_n64_t128"
         if prob_n % 64 == 0 and prob_k % 128 == 0:
             name = narrow
     return name
+
+
+def marlin_gemm(driver, functions, x, weight, scales, out, tiles, sms, max_shared,
+                locks, c_tmp, stream):
+    """The executor's launch_marlin_dense_gemm: one call per split block
+    with input/output pointers offset by the block's first row."""
+    tokens, padded = x.shape[0], out.shape[1]
+    names = []
+    for offset, rows in split_m(tokens, padded, tiles):
+        name = choose(functions, rows, padded, K, sms, max_shared)
+        names.append(name)
+        launch(driver, functions, name, (sms, 1, 1),
+               functions[name][0]["num_warps"] * 32, max_shared,
+               [x[offset:].data_ptr(), weight, out[offset:].data_ptr(), c_tmp, weight, c_tmp,
+                scales, c_tmp, weight, rows, padded, K, K, locks, 0, 0, 1, max_shared], stream)
+    return names
 
 
 def check_gemm(driver, functions, sms, max_shared, stream, device):
@@ -213,7 +265,10 @@ def check_gemm(driver, functions, sms, max_shared, stream, device):
 
     torch.manual_seed(20261104)
     locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
-    c_tmp = torch.empty(sms * 16 * 256, dtype=torch.float32, device=device)
+    c_tmp = torch.empty(sms * WIDE_M * 256, dtype=torch.float32, device=device)
+    for spec, function in functions.values():
+        if spec["name"].startswith("marlin_dense_u8_"):
+            driver.check(driver.lib.cuFuncSetAttribute(function, 8, max_shared))
     for size_n in (QKVZ_N, PAD_N):
         weight = torch.randint(-127, 128, (size_n, K), dtype=torch.int8, device=device)
         scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
@@ -230,13 +285,8 @@ def check_gemm(driver, functions, sms, max_shared, stream, device):
             )
             marlin_out = torch.full((tokens, padded), float("nan"),
                                     dtype=torch.bfloat16, device=device)
-            name = choose(functions, tokens, padded, K, sms, max_shared)
-            driver.check(driver.lib.cuFuncSetAttribute(functions[name][1], 8, max_shared))
-            launch(driver, functions, name, (sms, 1, 1),
-                   functions[name][0]["num_warps"] * 32, max_shared,
-                   [x, marlin_weight, marlin_out, c_tmp, marlin_weight, c_tmp,
-                    marlin_scales, c_tmp, marlin_weight,
-                    tokens, padded, K, K, locks, 0, 0, 1, max_shared], stream)
+            (name,) = marlin_gemm(driver, functions, x, marlin_weight, marlin_scales,
+                                  marlin_out, "narrow", sms, max_shared, locks, c_tmp, stream)
             torch.cuda.synchronize()
             actual = marlin_out[:, :size_n].float()
             # Padded columns carry zero scales, hence exact zeros.
@@ -257,10 +307,104 @@ def check_gemm(driver, functions, sms, max_shared, stream, device):
                   flush=True)
 
 
+def check_close(label, actual, expected, size_n, tokens):
+    difference = (actual - expected).abs()
+    tolerance = 0.02 + 0.02 * expected.abs()
+    assert bool((difference <= tolerance).all()), (
+        f"N={size_n} M={tokens} vs {label}: max={difference.max().item():.6g}, "
+        f"failing={int((difference > tolerance).sum())}/{difference.numel()}, "
+        f"max|ref|={expected.abs().max().item():.6g}"
+    )
+
+
+def check_wide(driver, functions, sms, max_shared, stream, device, bench):
+    """Unit SSS: wide tiles vs the narrow split, Triton and the float
+    reference at every WIDE_MS row count; then per-M GPU timing."""
+    from kernels.layer0 import dense
+
+    torch.manual_seed(20261105)
+    locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
+    c_tmp = torch.empty(sms * WIDE_M * 256, dtype=torch.float32, device=device)
+    timings = []
+    inexact = []
+    for size_n in (QKVZ_N, PAD_N, *DRAFT_NS):
+        weight = torch.randint(-127, 128, (size_n, K), dtype=torch.int8, device=device)
+        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
+        _, marlin_weight, marlin_scales, padded = repack(
+            driver, functions, weight, scales, sms, stream
+        )
+        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
+        for tokens in WIDE_MS:
+            x = (torch.rand(tokens, K, dtype=torch.float32, device=device) - 0.5).to(torch.bfloat16)
+            outputs, names = {}, {}
+            for tiles in ("narrow", "wide"):
+                out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
+                names[tiles] = marlin_gemm(driver, functions, x, marlin_weight, marlin_scales, out,
+                                           tiles, sms, max_shared, locks, c_tmp, stream)
+                outputs[tiles] = out
+            torch.cuda.synchronize()
+            narrow, wide = outputs["narrow"], outputs["wide"]
+            assert not torch.isnan(wide).any(), f"N={size_n} M={tokens}: wide left rows unwritten"
+            if padded > size_n:
+                assert bool((wide[:, size_n:] == 0).all()), \
+                    f"N={size_n} M={tokens}: padded columns are not zero"
+            different = int((wide != narrow).sum())
+            max_vs_narrow = (wide.float() - narrow.float()).abs().max().item()
+            if different:
+                inexact.append((size_n, tokens, different, max_vs_narrow))
+            actual = wide[:, :size_n].float()
+            check_close("narrow", actual, narrow[:, :size_n].float(), size_n, tokens)
+            triton_out = torch.empty(tokens, size_n, dtype=torch.bfloat16, device=device)
+            dense.w8a16_gemm_kernel[((tokens + 15) // 16, (size_n + 63) // 64)](
+                x, weight, scales, triton_out, tokens, size_n, K,
+                BLOCK_M=16, BLOCK_N=64, BLOCK_K=128, num_warps=4, num_stages=3,
+            )
+            reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
+            check_close("triton", actual, triton_out.float(), size_n, tokens)
+            check_close("reference", actual, reference, size_n, tokens)
+            print(f"PASS wide N={size_n} (padded {padded}) M={tokens}: "
+                  f"{len(names['narrow'])} narrow calls -> {'+'.join(names['wide'])}; "
+                  f"vs narrow differing={different}/{wide.numel()} max_abs={max_vs_narrow:.6g}; "
+                  f"max_abs_vs_triton={(actual - triton_out.float()).abs().max().item():.6g}",
+                  flush=True)
+            if bench and size_n in (QKVZ_N, DRAFT_NS[0]):
+                row = [size_n, tokens]
+                for tiles in ("narrow", "wide"):
+                    out = outputs[tiles]
+                    run = lambda: marlin_gemm(driver, functions, x, marlin_weight, marlin_scales,
+                                              out, tiles, sms, max_shared, locks, c_tmp, stream)
+                    for _ in range(5):
+                        run()
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    for _ in range(bench):
+                        run()
+                    end.record()
+                    end.synchronize()
+                    row.append(start.elapsed_time(end) * 1000 / bench)
+                timings.append(row)
+        del weight, marlin_weight, dequantized
+        torch.cuda.empty_cache()
+    if inexact:
+        print("NOTE wide is not bit-identical to narrow at (N, M, differing, max_abs): "
+              f"{inexact}; all within the 0.02 + 0.02|ref| W8A16 tolerance", flush=True)
+    else:
+        print("PASS wide is bit-identical to the narrow split at every N and M", flush=True)
+    if timings:
+        print(f"\n| N | M | narrow us | wide us | wide/narrow |  ({bench} reps, CUDA events)")
+        print("|---|---|---|---|---|")
+        for size_n, tokens, narrow_us, wide_us in timings:
+            print(f"| {size_n} | {tokens} | {narrow_us:.1f} | {wide_us:.1f} | "
+                  f"{wide_us / narrow_us:.3f} |", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_dense")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--bench", type=int, default=50,
+                        help="timing reps per M for the narrow vs wide table (0 skips it)")
     args = parser.parse_args()
     torch.cuda.set_device(args.device)
     torch.cuda.init()
@@ -274,6 +418,9 @@ def main():
     check_gemm(driver, functions, sms, max_shared, stream, args.device)
     print("PASS dense Marlin W8A16 M=1..5,16 against Triton W8A16 and the float reference",
           flush=True)
+    check_wide(driver, functions, sms, max_shared, stream, args.device, args.bench)
+    print(f"PASS dense Marlin wide tiles M={','.join(map(str, WIDE_MS))} against the narrow "
+          "split, Triton W8A16 and the float reference", flush=True)
 
 
 if __name__ == "__main__":
