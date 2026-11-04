@@ -244,10 +244,11 @@ pub struct PerfReport {
 /// Synthetic timing-only steps: one fresh request of `tokens` zero BF16
 /// stream rows (token id 1 for PLE), `warmup_steps` discarded steps, then
 /// `benchmark_steps` timed steps — no downloads, no reference compare.
-/// At `tokens <= MAX_TOKENS` the steps are decode steps (`bench_step`);
-/// above that they are generation prefill chunks (`bench_step_prefill`,
-/// up to `MAX_STEP_TOKENS` = 80), the exact step `sm80-generate --prefill-chunk`
-/// runs. Shape-true for every family; MoE routing of zero
+/// At `tokens <= MAX_TOKENS` the steps are generation decode steps
+/// (`bench_step_generation`); above that they are generation prefill chunks
+/// (`bench_step_prefill`, up to `MAX_STEP_TOKENS` = 80), the exact step
+/// `sm80-generate --prefill-chunk` runs. Both omit output downloads and
+/// reference-only snapshots. Shape-true for every family; MoE routing of zero
 /// inputs may pick fewer distinct experts than real activations, so read
 /// grouped-MoE medians against a capture-step `--kernel-timing` run.
 #[allow(clippy::too_many_arguments)]
@@ -339,7 +340,7 @@ pub(super) fn run_perf_with_executor(
         let timing = if prefill {
             executor.bench_step_prefill(&batch)
         } else {
-            executor.bench_step(&batch)
+            executor.bench_step_generation(&batch)
         }?;
         executor.commit_many(&commits)?;
         Ok(timing)

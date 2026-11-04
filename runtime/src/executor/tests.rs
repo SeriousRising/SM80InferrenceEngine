@@ -10816,6 +10816,7 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
     // load through the options path the CLI uses, minus strict shapes.
     let mut executor = load(&ctx, &package, &directory);
     executor.kernel_timing = true;
+    mock::clear_device_copies();
     let report = perf::run_perf_with_executor(
         executor,
         5,
@@ -10827,6 +10828,12 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
     .expect("synthetic perf steps on the mock driver");
     assert_eq!(report.tokens, 5);
     assert_eq!(report.benchmark.steps.len(), 2);
+    assert_eq!(report.benchmark.kernel_launches_per_step, Some(29));
+    assert_eq!(
+        mock::device_copies().len(),
+        3 * 7,
+        "generation decode keeps HC/B-A copies but skips reference snapshots"
+    );
     let kernels = &report.benchmark.steps[0].kernels;
     assert_eq!(kernels.len(), 29, "one stamped timing per launch");
     assert!(kernels.iter().all(|kernel| kernel.layer == Some(0)));
@@ -10862,6 +10869,34 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
         .find(|kernel| kernel.name == "fused_sigmoid_gating_delta_rule_update")
         .unwrap();
     assert_eq!(recurrent.family, "gdn_conv_recurrent");
+}
+
+#[test]
+fn perf_step_cuda_graph_times_replays_without_kernel_events() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let report = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        1,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(report.benchmark.graph_replay_steps, 2);
+    assert_eq!(report.benchmark.kernel_launches_per_step, None);
+    assert!(report.benchmark.steps.iter().all(|step| {
+        step.graph.replay
+            && step.graph.nodes.is_some_and(|nodes| nodes > 0)
+            && step.kernels.is_empty()
+    }));
 }
 
 #[test]

@@ -3774,6 +3774,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.run_timed(batch)
     }
 
+    /// Timing-only generation decode step, without output downloads or
+    /// reference-only snapshot copies. The caller commits the accepted rows.
+    pub fn bench_step_generation(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<StepTiming, ExecutorError> {
+        self.step_kind.set(StepKind::GenerationDecode);
+        let result = self.run_timed(batch);
+        self.step_kind.set(StepKind::Reference);
+        result
+    }
+
     /// Timing-only generation prefill step: one request of
     /// `MAX_TOKENS + 1..=MAX_STEP_TOKENS` rows through the same
     /// `StepKind::GenerationPrefill` path `sm80-generate` uses (eager, final-state-only
