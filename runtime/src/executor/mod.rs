@@ -3402,6 +3402,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         // kind once, then split the pinned host slice per request below; one
         // request keeps its original copy sequence.
         let mut payload_download_seconds = 0.0;
+        // The folded copies land device rows [first(batch[0])..] at host[0..] and
+        // each request reads host[first*HC..]: correct only because stage_inputs
+        // numbers compact rows from 0.
+        debug_assert!(
+            !batched || self.scratch.output_compact[batch[0].request.slot_index()][0] == 0,
+            "folded downloads assume compact rows start at 0"
+        );
         if batched
             && download_payload
             && let Some(host) = &self.generation_payload
