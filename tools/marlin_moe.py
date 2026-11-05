@@ -99,7 +99,7 @@ DECODE_ARGUMENTS = [
     ("global_scale", "*fp32"), ("sorted", "*i32"), ("experts", "*i32"),
     ("padded", "*i32"), ("routing", "*fp32"), ("output", "*bf16"), ("tokens", "i32"),
 ]
-DECODE_CONFIGS = [("marlin_decode_w13", 34848), ("marlin_decode_w2", 11040)]
+DECODE_CONFIGS = [("marlin_decode_w13", 10688), ("marlin_decode_w2", 6080)]
 DECODE_CONSTANTS = {"MAX_M": 5, "TILE_N": 64, "TILE_K": 64, "THREADS": 128}
 
 

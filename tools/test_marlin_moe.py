@@ -7,8 +7,11 @@ import argparse
 import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import torch
@@ -283,6 +286,27 @@ def check_align(driver, functions, stream, device, kernel="marlin_moe_align8"):
           flush=True)
 
 
+def check_decode_dequant(driver, stream, device):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        cubin = root / "dequant.cubin"
+        subprocess.run([os.environ.get("NVCC", "nvcc"), "-std=c++17", "-O3", "-arch=sm_80",
+                        "-cubin", str(ROOT / "kernels/marlin_moe/decode_dequant_test.cu"),
+                        "-o", str(cubin)], check=True)
+        (root / "manifest.json").write_text(json.dumps({"kernels": [{
+            "name": "check_decode_dequant", "entry_symbol": "check_decode_dequant",
+            "cubin": cubin.name, "sha256": hashlib.sha256(cubin.read_bytes()).hexdigest(),
+            "arguments": [{"name": "output", "type": "*i32"}],
+        }]}))
+        _, functions = driver.modules(root)
+        output = torch.empty((120 * 256, 2), dtype=torch.int32, device=device)
+        launch(driver, functions, "check_decode_dequant", (240, 1, 1), 128, 0, [output], stream)
+        torch.cuda.synchronize()
+        assert torch.equal(output[:, 0], output[:, 1]), "BF16/legacy dequant bits differ"
+        print("PASS BF16/legacy dequant: all 30,720 code-pair/scale combinations, including signed zero",
+              flush=True)
+
+
 def check_decode(driver, functions, stream, tokens, modulus, x, ids, weights,
                  marlin13, marlin2, sorted_ids, expert_ids, padded,
                  marlin_act, marlin_out, reference_act, reference_out):
@@ -473,6 +497,8 @@ def main():
     sms = driver.attribute(args.device, 16)
     max_shared = driver.attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    if args.decode_fused:
+        check_decode_dequant(driver, stream, args.device)
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_align(driver, functions, stream, args.device)
     check_align(driver, functions, stream, args.device, "marlin_moe_align8_warp")

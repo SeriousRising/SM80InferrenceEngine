@@ -13355,7 +13355,7 @@ fn add_decode_entries(directory: &Directory) {
     warp["name"] = serde_json::json!("marlin_moe_align8_warp");
     warp["entry_symbol"] = serde_json::json!("marlin_moe_align8_warp");
     entries.push(warp);
-    for (name, shared) in [("marlin_decode_w13", 34848), ("marlin_decode_w2", 11040)] {
+    for (name, shared) in [("marlin_decode_w13", 10688), ("marlin_decode_w2", 6080)] {
         entries.push(serde_json::json!({
             "name":name, "entry_symbol":name, "cubin":"decode.cubin",
             "sha256":digest_hex(sha256(b"decode mock cubin").as_bytes()),

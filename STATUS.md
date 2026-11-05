@@ -34,24 +34,38 @@ experts and the final top-10 reduction stay unchanged. Defaults, prefill, and
 M>5 retain their existing paths. No second expert copy or persistent scratch;
 the Marlin manifest grows from ten to twelve entries, layer0 stays at 34.
 
-Rust fmt/clippy pass and **424 tests passed / 19 ignored**. System Python
-ran **166 tests, 144 passed / 22 skipped**. Three focused Triton-venv checks
-pass. The compiled CPU simulation executes the actual CUDA loop/epilogue at
-M=1..5 against an independent ModelOpt reference, checks all valid scale/FP4
-pairs, and rejects a wrong output-column mutation. Mocks cover flags, manifests,
-buffer flow, graph replay, short-prefill fallback and r2/r8 fallback. All five
-recipe shell blocks parse; twelve dummy SIGTERM cells tolerate wait status 143.
+The fix round pins the MTP drafter to Marlin, with a configuration test for
+`--mtp 4`; drafter fusion is out of scope. Each 64-K chunk now stages its
+padded activation slices with 16-byte async copies after requesting weights.
+W13/W2 use **10,688/6,080 static shared bytes**, **45/32 registers**, and zero
+spills in local nvcc 13.0.88. Counting allocation rounding, the 1 KiB per-CTA
+reservation and register limits gives **10/16 CTAs per SM at 164 KiB** or
+**8/13 at 96 KiB**. On 74 SMs useful M=1 grids take one wave each; M=5 at
+44.5 experts takes one W13 and two W2 waves under either resource bound.
+These are resource estimates, not measured GPU occupancy or latency.
 
-A CPU-only full Marlin build with local nvcc 13.0.88 passes with twelve hashed
-entries. W13/W2 use 53/32 registers, 34,848/11,040 static shared bytes and zero
-spills. No GPU host was accessed; the serving-image build, device correctness
-and speed are unverified. Numerics are near-tie class, not Marlin bit identity.
-The unmeasured rank-0 r1t5 design target is **3.5-4.1 ms MoE** against the supplied 4.5 ms and
-2.87 ms weight floor; r2t5/r8t5 intentionally remain Marlin controls.
-[docs/fused-moe-small-m.md](docs/fused-moe-small-m.md) has the design arithmetic,
-both-card native tests, S=28 both-rank random-input ABBA, capture 8/8, and
-c1/serial/c8/c16 ids plus margin gates. Keep this opt-in until the operator's
-GPU gates pass.
+The kernel pads activation rows and swizzles output ownership to remove the
+reported shared-bank conflicts. Weights/scales use `cp.async.cg` with an L2
+evict-first hint. BF16 dequant removes conversion/pack instructions and
+preserves old operand bits in 30,720 CPU code-pair/scale comparisons, including
+signed zero. Two BF16 multiplies preserve normal MMA operands. Local SASS
+loop counts are 388/225 versus 436/249 with legacy dequant on this schedule.
+
+Rust fmt/clippy pass and **425 tests passed / 19 ignored**. System Python
+ran **167 tests, 145 passed / 22 skipped**. All **14 focused Triton-venv checks**
+pass. The compiled CPU simulation checks the CUDA loop/epilogue at M=1..5
+against scalar ModelOpt sums. The fixture packs with production layout helpers;
+separate inverse-repack checks cover those helpers. All **15 arithmetic/layout
+mutations** were killed; deleting the sixth-pair trap was also killed (**16/16**).
+Mocks retain flag, manifest, buffer, graph, short-prefill and r2/r8 checks.
+
+The CPU-only full Marlin build still has twelve hashed entries. No GPU host
+was accessed. The `103e5a6` kernel is retained in Git for the operator's parallel
+baseline. Serving-image build, device correctness and speed remain unverified.
+Numerics are near-tie class, not Marlin bit identity. The updated
+[GPU recipe](docs/fused-moe-small-m.md) records drafter ms and acceptance via
+`--phase-timing`. Capture/E1 short reference prefill can select fused (F8),
+while serving prefill always uses Marlin. Keep this opt-in until GPU gates pass.
 
 ## MTP draft depth at c16 (experiment, 2026-11-05)
 

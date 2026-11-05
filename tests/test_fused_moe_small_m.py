@@ -5,6 +5,7 @@ not certify native MMA layout, cp.async ordering, occupancy, or device speed.
 """
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -31,7 +32,7 @@ HEADER = r'''
 #define __device__
 #define __global__
 #define __shared__ static
-#define __launch_bounds__(x)
+#define __launch_bounds__(...)
 struct Index { int x, y; };
 thread_local Index threadIdx;
 Index blockIdx{0, 0}, blockDim{128, 1};
@@ -53,6 +54,10 @@ __nv_bfloat16 __float2bfloat16(float x) { return __float2bfloat16_rn(x); }
 float __bfloat162float(__nv_bfloat16 x) { return std::bit_cast<float>(uint32_t(x.bits) << 16); }
 __nv_bfloat162 __floats2bfloat162_rn(float x, float y) {
     return {__float2bfloat16_rn(x), __float2bfloat16_rn(y)};
+}
+__nv_bfloat162 __hmul2(__nv_bfloat162 a, __nv_bfloat162 b) {
+    return __floats2bfloat162_rn(__bfloat162float(a.x)*__bfloat162float(b.x),
+                               __bfloat162float(a.y)*__bfloat162float(b.y));
 }
 std::barrier block_barrier(128);
 void __syncthreads() { block_barrier.arrive_and_wait(); }
@@ -83,7 +88,24 @@ float fp4(int x) {
     constexpr float values[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
     return x & 8 ? -values[x & 7] : values[x];
 }
-int main() {
+int main(int argc, char**) {
+    if (argc > 1) {
+        std::array<int,8> sorted{0,1,2,3,4,5,10,10};
+        int expert=0, padded=8;
+        std::vector<__nv_bfloat16> input(2560), output(10*640);
+        std::vector<uint32_t> weight(1280*2560/8);
+        std::vector<uint8_t> scales(1280*2560/16);
+        float global=0;
+        std::array<float,10> routing{};
+        std::vector<std::thread> workers;
+        for (int tid=0; tid<128; ++tid) workers.emplace_back([&,tid] {
+            threadIdx={tid,0};
+            marlin_decode_w13(input.data(),weight.data(),scales.data(),&global,
+                sorted.data(),&expert,&padded,routing.data(),output.data(),1);
+        });
+        for (auto& worker:workers) worker.join();
+        return 0;
+    }
     std::mt19937 rng(20261105);
     // Check the production inverse permutation against the independent repack mapping.
     for (int k = 0; k < 2560; ++k) for (int n = 0; n < 1280; ++n) {
@@ -105,6 +127,18 @@ int main() {
         for (int x=0; x<16; ++x) for (int y=0; y<16; ++y) {
             const uint32_t actual=sm80_decode::scaled_pair((uint32_t(x)<<12)|(uint32_t(y)<<28), s<<7);
             assert(bf(actual,0)==fp4(x)*scale && bf(actual,1)==fp4(y)*scale);
+            assert(actual==sm80_decode::legacy_scaled_pair((uint32_t(x)<<12)|(uint32_t(y)<<28), s<<7));
+        }
+    }
+    for (int warp=0; warp<4; ++warp) {
+        std::array<bool,32> banks{};
+        for (int lane=0; lane<32; ++lane) {
+            const int wi=warp*32+lane/16*16+lane%4*4+lane/4%4;
+            assert(!banks[wi%32]); banks[wi%32]=true;
+            for (int half=0; half<2; ++half) {
+                const int n=lane/4%4*16+warp*2+lane/16+half*8;
+                assert(wi==sm80_decode::word_index(0,0,(n%8)*4+lane%4,n/16,64));
+            }
         }
     }
     for (bool gate : {true, false}) for (int m=1; m<=5; ++m) {
@@ -170,30 +204,42 @@ int main() {
 
 
 class FusedMoeCpuTest(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("g++"), "requires g++ for CUDA body simulation")
-    def test_native_schedule_against_modelopt(self):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("g++"):
+            raise unittest.SkipTest("requires g++ for CUDA body simulation")
         source = (ROOT / "kernels/marlin_moe/decode.cu").read_text()
         start = source.index("__device__ inline void copy16")
         end = source.index("__device__ inline uint32_t scaled_pair")
-        source = source[:start] + "void copy16(void* t, const void* s) { std::memcpy(t,s,16); }\n" + source[end:]
+        source = source[:start] + "void copy16(void* t, const void* s, bool valid = true, bool = true) { if (valid) std::memcpy(t,s,16); else std::memset(t,0,16); }\n" + source[end:]
         start = source.index("__device__ inline void mma")
         end = source.index("template <bool gate_up>")
         source = source[:start] + "void mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) { simulate_mma(c,a,b0,b1); }\n" + source[end:]
         for instruction in ("cp.async.commit_group;", "cp.async.wait_group 1;", "cp.async.wait_group 0;"):
             source = source.replace(f'asm volatile("{instruction}");', "")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "cuda_bf16.h").write_text(HEADER)
-            (root / "cuda_fp16.h").write_text('#include "cuda_bf16.h"\n')
-            (root / "test.cpp").write_text(source + MAIN)
-            exe = root / "check"
-            compiled = subprocess.run(["g++", "-std=c++20", "-O2", "-fno-strict-aliasing", "-pthread",
-                            f"-I{root}", f"-I{ROOT / 'kernels/marlin_moe'}", str(root / "test.cpp"),
-                            "-o", str(exe)], capture_output=True, text=True)
-            self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=240)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.count("PASS M="), 10)
+        reference = (ROOT / "kernels/marlin_moe/decode_dequant_test.cu").read_text()
+        reference = reference[reference.index("namespace sm80_decode {"):reference.index('extern "C"')]
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.directory.cleanup)
+        root = Path(cls.directory.name)
+        (root / "cuda_bf16.h").write_text(HEADER)
+        (root / "cuda_fp16.h").write_text('#include "cuda_bf16.h"\n')
+        (root / "test.cpp").write_text(source + reference + MAIN)
+        cls.exe = root / "check"
+        compiled = subprocess.run(["g++", "-std=c++20", "-O2", "-fno-strict-aliasing", "-pthread",
+                        f"-I{root}", f"-I{ROOT / 'kernels/marlin_moe'}", str(root / "test.cpp"),
+                        "-o", str(cls.exe)], capture_output=True, text=True)
+        if compiled.returncode:
+            raise AssertionError(compiled.stderr)
+
+    def test_native_schedule_against_modelopt(self):
+        result = subprocess.run([str(self.exe)], capture_output=True, text=True, timeout=240)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("PASS M="), 10)
+
+    def test_sixth_expert_pair_aborts(self):
+        result = subprocess.run([str(self.exe), "sixth-pair"], capture_output=True, text=True, timeout=240)
+        self.assertEqual(result.returncode, -signal.SIGABRT, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

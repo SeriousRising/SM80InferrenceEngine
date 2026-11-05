@@ -7,23 +7,30 @@
 #include "decode_layout.h"
 
 namespace sm80_decode {
-__device__ inline void copy16(void* target, const void* source) {
+__device__ inline void copy16(void* target, const void* source, bool valid = true, bool streaming = true) {
   const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(target));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(address), "l"(source));
+  if (streaming) {
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+                 :: "r"(address), "l"(source), "r"(valid ? 16 : 0), "l"(policy));
+  } else {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                 :: "r"(address), "l"(source), "r"(valid ? 16 : 0));
+  }
 }
 
 __device__ inline uint32_t scaled_pair(uint32_t q, unsigned scale_bits) {
-  const unsigned raw = (q & 0x80008000u) | ((q & 0x70007000u) >> 3);
-  const __half2 fp4 = *reinterpret_cast<const __half2*>(&raw);
-  const __half scale = __ushort_as_half(static_cast<unsigned short>(scale_bits));
-  const __half2 product = __hmul2(fp4, __halves2half2(scale, scale));
-  const uint32_t correction = 0x58005800u;  // Two exact FP16 128 factors.
-  const float2 normal = __half22float2(
-      __hmul2(product, *reinterpret_cast<const __half2*>(&correction)));
-  // FP4 is biased by 2^-14 and the processed scale by 2^7. Undo 2^-7
-  // here and undo the global scale's 2^119 bias once in the epilogue.
-  const __nv_bfloat162 result = __floats2bfloat162_rn(normal.x, normal.y);
-  return *reinterpret_cast<const uint32_t*>(&result);
+  const uint32_t raw = (q & 0x80008000u) | ((q & 0x70007000u) >> 6);
+  const uint32_t s = scale_bits == 0 ? 0 : (scale_bits >> 3) + 0x3800u;
+  const uint32_t packed_scale = s | (s << 16);
+  const uint32_t correction = 0x7b007b00u;  // Two exact BF16 2^119 factors.
+  // Normalize before MMA to preserve the legacy operands and FP32 sum range.
+  const __nv_bfloat162 normal = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw),
+                                       *reinterpret_cast<const __nv_bfloat162*>(&correction));
+  const __nv_bfloat162 product = __hmul2(normal,
+                                        *reinterpret_cast<const __nv_bfloat162*>(&packed_scale));
+  return *reinterpret_cast<const uint32_t*>(&product);
 }
 
 __device__ inline void mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -52,19 +59,14 @@ __device__ void run(const __nv_bfloat16* input, const uint32_t* weight,
   const int lane = tid % 32;
   const int warp = tid / 32;
   const int n64 = blockIdx.x;
-  __shared__ __align__(16) __nv_bfloat16 activations[max_m * size_k];
+  constexpr int activation_stride = tile_k + 8;
+  __shared__ __align__(16) __nv_bfloat16 activations[2][max_m * activation_stride];
   __shared__ __align__(16) uint32_t weights[2][weight_stage_words];
   __shared__ __align__(16) uint8_t block_scales[2][projections * 4 * 64];
   __shared__ int pairs[8];
   if (tid < 8) pairs[tid] = sorted[group * 8 + tid];
   __syncthreads();
   if (pairs[5] < tokens * topk) __trap();
-  for (int i = tid; i < max_m * size_k; i += threads) {
-    const int row = i / size_k;
-    const int pair = pairs[row];
-    activations[i] = pair < tokens * topk ?
-        input[(gate_up ? pair / topk : pair) * size_k + i % size_k] : __float2bfloat16(0.f);
-  }
   const uint32_t* expert_weight = weight + static_cast<int64_t>(expert) * size_n * size_k / 8;
   const uint8_t* expert_scales = scales + static_cast<int64_t>(expert) * size_n * size_k / 16;
 
@@ -86,6 +88,15 @@ __device__ void run(const __nv_bfloat16* input, const uint32_t* weight,
                  expert_scales + (tile * 4 + sk) * size_n + n * 64 + sn);
         }
       }
+      if (tid < max_m * tile_k / 8) {
+        const int row = tid / (tile_k / 8);
+        const int k = tid % (tile_k / 8) * 8;
+        const int pair = pairs[row];
+        const bool valid = pair < tokens * topk;
+        const int src_row = valid ? (gate_up ? pair / topk : pair) : 0;
+        copy16(&activations[stage][row * activation_stride + k],
+               input + src_row * size_k + tile * tile_k + k, valid, false);
+      }
     }
     asm volatile("cp.async.commit_group;");
   };
@@ -103,19 +114,21 @@ __device__ void run(const __nv_bfloat16* input, const uint32_t* weight,
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
       const int row = lane / 4;
-      const int k = tile * tile_k + kk * 16 + lane % 4 * 2;
+      const int k = kk * 16 + lane % 4 * 2;
       uint32_t a[4] = {};
       if (row < max_m) {
-        a[0] = *reinterpret_cast<const uint32_t*>(&activations[row * size_k + k]);
-        a[2] = *reinterpret_cast<const uint32_t*>(&activations[row * size_k + k + 8]);
+        a[0] = *reinterpret_cast<const uint32_t*>(&activations[stage][row * activation_stride + k]);
+        a[2] = *reinterpret_cast<const uint32_t*>(&activations[stage][row * activation_stride + k + 8]);
       }
 #pragma unroll
       for (int p = 0; p < projections; ++p) {
-        const uint32_t q = weights[stage][p * 512 + kk * 128 + lane * 4 + warp];
+        // Swizzle output ownership so each warp reads 32 distinct banks.
+        const int wi = warp * 32 + lane / 16 * 16 + lane % 4 * 4 + lane / 4 % 4;
+        const uint32_t q = weights[stage][p * 512 + kk * 128 + wi];
         uint32_t b[4];
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
-          const int n = warp * 16 + lane / 4 + half * 8;
+          const int n = lane / 4 % 4 * 16 + warp * 2 + lane / 16 + half * 8;
           const int si = scale_index(0, n, 64);
           const unsigned s = static_cast<unsigned>(block_scales[stage][p * 256 + kk * 64 + si]) << 7;
           const uint32_t shifted = half == 0 ? q << 8 : q;
@@ -148,7 +161,7 @@ __device__ void run(const __nv_bfloat16* input, const uint32_t* weight,
         const float factor = __bfloat162float(__float2bfloat16_rn(routing[pair] * global));
         result = c[0][reg] * factor;
       }
-      const int n = n64 * 64 + warp * 16 + lane / 4 + part * 8;
+      const int n = n64 * 64 + lane / 4 % 4 * 16 + warp * 2 + lane / 16 + part * 8;
       output[pair * (gate_up ? 640 : 2560) + n] = __float2bfloat16_rn(result);
     }
   }
@@ -162,6 +175,6 @@ __device__ void run(const __nv_bfloat16* input, const uint32_t* weight,
 extern "C" __global__ __launch_bounds__(128) void marlin_decode_w13(DECODE_ARGS) {
   sm80_decode::run<true>(DECODE_PASS);
 }
-extern "C" __global__ __launch_bounds__(128) void marlin_decode_w2(DECODE_ARGS) {
+extern "C" __global__ __launch_bounds__(128, 16) void marlin_decode_w2(DECODE_ARGS) {
   sm80_decode::run<false>(DECODE_PASS);
 }

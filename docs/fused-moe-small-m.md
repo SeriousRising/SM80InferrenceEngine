@@ -4,13 +4,18 @@ The goal is faster single-user and serial decode on the best S=28 stack.
 `--moe-backend marlin --moe-decode fused --moe-align warp` opts into two
 native CUDA expert launches at **1 <= flattened M <= 5**. The default stays
 unchanged. Prefill, including short prefill, and M > 5 use the existing
-Marlin path and selected alignment. `marlin-hybrid` and Triton reject the
+Marlin path and selected alignment in serving. `marlin-hybrid` and Triton reject the
 fused flag. Shared experts, router, and the final top-10 reduction are unchanged.
-The same flag reaches the MTP draft executor and qualifies by its own flattened M.
+The MTP drafter is pinned to `MoeDecode::Marlin`, even with `--mtp 4`.
+Drafter fusion and changes to draft numerics are out of scope. Capture and E1
+reference replays classify steps of at most five rows as decode, so their short
+reference prefill steps can run fused. Serving marks prefill explicitly and
+never fuses it, including short prompts (F8).
 
-Implementation starts at `217c652`. The source baseline is retained in Git;
-private source rollback is also in `.local/aaaa-baseline/`. No GPU host was
-accessed. A local CPU-only nvcc 13.0.88 build passes for all twelve entries,
+Implementation starts at `217c652`; `103e5a6` retains the pre-review kernel
+for the operator's parallel GPU baseline. Both are reproducible from Git.
+This fix round accessed no GPU host. A local CPU-only nvcc 13.0.88 build
+passes for all twelve entries,
 with matching cubin hashes. The prescribed serving-image build, device
 numerics, capture, and performance remain unverified. This is an experimental
 implementation, not a recommendation or a measured speedup.
@@ -35,8 +40,9 @@ actual padded count and retire absent blocks before reading an expert.
 
 Each W13 CTA owns 64 gate columns and their matching 64 up columns for one
 expert. Four warps each compute 16 output columns for all selected rows in
-that expert. The CTA stages the at-most-five BF16 input rows once, then
-streams full K in 64-element chunks. Each chunk asynchronously copies four
+that expert. The CTA streams full K in 64-element chunks, staging at most
+five BF16 activation slices with each chunk's weights and scales. Each chunk
+asynchronously copies four
 contiguous Marlin 16-K/64-N tiles per projection and their scales into two
 alternating shared-memory buffers. Register dequantization feeds transposed
 `mma.sync.m16n8k16` with BF16 operands and FP32 accumulators. The 8-token side
@@ -46,9 +52,8 @@ BF16 activation directly to its original pair slot. It saves the standalone
 routed SiLU launch and the gate/up global round trip.
 
 The next stream launch is the grid-wide handoff. Each W2 CTA owns 64 output
-columns of one expert, stages that expert's selected BF16 activation rows,
-and streams its full K similarly. It writes router-weighted BF16 pair
-partials to the existing buffer. The existing final kernel sums top-10 pairs
+columns of one expert and streams its selected activation slices and full K
+similarly. It writes router-weighted BF16 pair partials to the existing buffer. The existing final kernel sums top-10 pairs
 in rank order and combines the unchanged shared expert. There are no output
 atomics, locks, or stream-K reductions in the new expert kernels.
 
@@ -78,38 +83,66 @@ number of selected rows. W13 has ten CTAs per expert and W2 has forty. At
 At M=1 it is 100 and 400, or 1.35 and 5.41 per SM. The launch upper bounds
 are `(10, M*10, 1)` and `(40, M*10, 1)`. For r1t5 they launch 500 and 2,000
 CTAs. About 11% retire without reading weights under the observed routing.
-All active experts enter one grid per projection. These grids take several
-hardware waves; this is not a claim that every CTA is simultaneously resident.
+All active experts enter one grid per projection. These counts describe useful
+CTAs; absent expert blocks retire before fetching weights.
 
-W13 uses 34,848 static shared bytes per CTA: 25,600 for five input rows,
-8,192 for two weight stages, 1,024 for scale stages, and 32 for pair ids.
-W2 uses 11,040 bytes: 6,400 + 4,096 + 512 + 32. With a 96 KiB per-SM budget,
-shared memory permits two W13 and eight W2 CTAs; with 164 KiB it permits
-four and fifteen. The 128-thread block and device register/thread/block
-limits can lower those bounds. At 64 registers per thread, a 65,536-register
-SM permits eight CTAs, so shared memory would limit W13 and registers could
-limit W2. Local nvcc 13.0.88 reports 53 registers for W13 and 32 for W2, no spills,
-and exactly the declared static shared sizes. The cubin contains BF16 HMMA
-and async LDGSTS instructions. Runtime occupancy and achieved bandwidth
-still need device receipts. With a 96 KiB budget Marlin's three 32 KiB CTA
-reservations fit where the candidate's W13 permits only two; W2 gains a
-smaller shared footprint. Fusion trades W13 residency for simpler full-K
-scheduling and lower W2 overhead. Neither projection can be assumed faster. At M=1 W13 has less than two
-CTAs per SM; losing Marlin's stream-K tail balancing is a specific regression risk.
+Each stage holds five 64-BF16 activation slices with an eight-BF16 pad per row,
+or 720 bytes. Two stages use 1,440 bytes. W13 adds 8,192 weight bytes, 1,024
+scale bytes and 32 pair-id bytes, totaling **10,688 static shared bytes**.
+W2 adds 4,096 + 512 + 32, totaling **6,080 bytes**. Each chunk issues its
+weight copies before activation copies, all in the same async commit group.
+Weight and scale copies use 16-byte `cp.async.cg` with an L2 evict-first policy;
+activation copies use `.ca` for reuse across column slices. Invalid rows use
+source-size-zero copies, avoiding out-of-bounds pointers and scalar clearing.
+Two stages keep the requested approximately 10 KiB W13 footprint. Three or
+four stages would add shared memory and require a device timing decision.
+
+Local nvcc 13.0.88 reports W13/W2 **45/32 registers**, no stack or spills, and
+the exact static shared sizes above. W2's launch bound requests 16 resident
+CTAs and reaches 32 registers without spilling. Count the 1 KiB per-CTA shared
+reservation as well as allocation rounding: shared reservations are 11,776
+and 7,168 bytes. Shared-memory limits are 8/13 CTAs at 96 KiB and 14/23 at
+164 KiB. The old W2 footprint allowed 13 at 164 KiB, not fifteen.
+With 256-register allocation per warp, W13's 45 registers round to 48,
+allowing ten CTAs per 65,536-register SM. W2 allows sixteen, also the
+2,048-thread limit for 128-thread CTAs. The resulting resource bounds are:
+
+| Projection | Static shared bytes | CTAs/SM, 96 / 164 KiB | M=1 useful CTAs | M=1 waves, 96 / 164 KiB | M=5 useful CTAs | M=5 waves, 96 / 164 KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W13 | 10,688 | 8 / 10 | 100 | 1 / 1 | 445 | 1 / 1 |
+| W2 | 6,080 | 13 / 16 | 400 | 1 / 1 | 1,780 | 2 / 2 |
+
+Waves are `ceil(useful CTAs / (74 * CTAs per SM))` under the supplied average
+44.5-expert routing at M=5. At 164 KiB the fractional loads are 0.135/0.338
+waves at M=1 and 0.601/1.503 at M=5 for W13/W2. The launch upper bounds
+include short-lived absent blocks; these are idealized resource bounds,
+not measured scheduling, occupancy or latency. W13 now fits a useful r1t5
+grid in one wave even at 96 KiB. M=1 still supplies only 1.35 W13 CTAs per SM,
+so more residency cannot fix that parallelism limit.
 
 Full-K loops have forty W13 and ten W2 64-K stages. Double buffering overlaps
 the next chunk's copies with four MMA K16 steps of the current chunk. Each
-packed word supplies eight values to all expert rows. FP4 fragments use
-packed half2 bit operations and scale multiplication, then convert to normal
-BF16 operands. Processed half scales are zero or at least two; nonzero
-FP4-scale products stay normal in FP16 and have at most five significant bits.
-This avoids per-value scalar LUT gathers and BF16 conversion on each FMA.
-The 2^119 global-scale compensation is removed once in each epilogue.
-There is still substantial conversion/issue work; async copies do not make it
-free. At M=5 the upper bound on repeated input staging is 5.12 MB per layer:
+packed word supplies eight values to all expert rows. The padded activation
+stride is 144 bytes, with distinct banks for each accessed row's four words.
+A swizzle of output-column ownership replaces `lane*4+warp` weight reads with
+32 distinct shared banks per warp. Global weights remain unchanged and
+16-byte copies remain aligned. Scale lookup and the single-writer epilogue
+use the same column ownership.
+
+FP4 fragments now use vendored BF16 bit extraction and a BF16 scale multiply.
+A second BF16 multiply first normalizes the FP4 values by 2^119, preserving
+the old normal MMA operands and FP32 accumulation range. Using only the
+biased product would change operand bits by 2^-119 and risk underflow for
+small activations. The two-multiply version is bit-identical to the old
+FP16 route across every E2M1 code pair and all 120 valid processed scales
+(zero and encodings 128..246), including signed zero: **30,720 comparisons**.
+It removes the FP16-to-FP32 conversion and BF16 pack. The 2^119 global-scale
+compensation is still removed once in each epilogue. The standalone device
+test repeats the exact-bit comparison before projection checks.
+
+At M=5 the upper bound on repeated input staging remains 5.12 MB per layer:
 `50 * 10 * 5120` W13 bytes plus `50 * 40 * 1280` W2 bytes. Inputs and
 activations fit easily in cache, but cache hits are not assumed as measured.
-Absent expert rows write shared zeros without fetching an input row.
 At r1t5 about 6.124 billion weights must be decoded and about 98 GFLOP
 of padded m8 MMA work runs over the rank. Reaching the weight floor needs
 roughly 2.13 trillion decoded values/s and 34.1 TFLOP/s of MMA work. Native
@@ -129,27 +162,17 @@ The larger opportunity is one fewer serial launch per layer and removal of
 stream-K work. At an assumed 2-4 us GPU launch boundary, eliminating 28 nodes
 saves about 0.056-0.112 ms. It does not explain a millisecond by itself.
 
-The local SASS audit gives 403 and 223 instructions in the W13 and W2
-main-loop spans after unrolling their four K16 steps. Moving the exact 128
-correction into packed half2 arithmetic reduced those spans from 435 and 239
-and reduced W13 registers from 54 to 53, with the CPU oracle still exact.
-A direct BF16 LUT candidate increased the spans to 525 and 287 and was
-rejected before device testing. These are static instruction counts, not timings.
-Counting every instruction in the retained spans as issued gives about
-`28 * 4 * (445 * 40 * 403 + 1780 * 10 * 223) = 1.248e9` warp instructions.
-At an assumed four issue slots per SM and 1.2-1.4 GHz that budgets about
-3.0-3.5 ms for these loops, versus the 2.87 ms byte floor. Branch paths,
-uniform instructions, pipelines and device clocks differ, so this is not
-a measured latency or a hard lower bound. It explains why conversion/issue
-work may limit the candidate even with enough CTAs.
-
-**Unmeasured design target:** rank-0 r1t5 MoE family 3.5-4.1 ms, saving
-0.4-1.0 ms against the supplied 4.5 ms, or roughly 70-82% of the weight-only
-ceiling. This narrows the initial 3.2-3.8 ms hypothesis after native-code inspection.
-The fixed shared/alignment work and conversion throughput can prevent it.
-The operator must reject the candidate if whole-step or serving performance
-fails to improve. r2t5 and r8t5 have M=10 and 40 and intentionally remain
-Marlin controls. Several requests totaling at most five decode rows qualify.
+The fix-round local SASS audit gives 388 and 225 instructions in the W13 and
+W2 main-loop spans, including the staged copies and four unrolled K16 steps.
+On this same schedule, the legacy dequant gives 436 and 249. The BF16 change
+therefore removes 48/24 loop instructions; total function instructions drop
+from 944/528 to 896/504. The `103e5a6` full-row schedule had 403/223 loop
+instructions; the new per-chunk activation copies add work while removing
+startup staging and reducing shared memory. These are static counts, not
+GPU timings. The old 3.5-4.1 ms target is not a measured prediction for this
+revision. The operator must reject the candidate if whole-step or serving
+performance fails to improve. r2t5 and r8t5 have M=10 and 40 and intentionally
+remain Marlin controls. Several requests totaling at most five decode rows qualify.
 
 ## Numerical contract and CPU evidence
 
@@ -158,9 +181,11 @@ The mathematical reference is the same NVFP4 values and processed scales,
 with BF16 projection operands, FP32 accumulation, BF16 gate/up boundaries,
 BF16 activation, BF16 routed partials, and fixed rank-order final reduction.
 It retains preprocessing's zeroed small scales. CPU tests compare the actual
-CUDA loop/epilogue against independently packed ModelOpt weights and scalar
-FP32 sums, exactly in that simulation. Native tensor-core accumulation order
-is not certified by the simulation.
+CUDA loop/epilogue against scalar FP32 sums over ModelOpt values. The fixture
+packs weights and scales with the production `word_index`, `nibble_index`, and
+`scale_index` helpers, whose mappings are checked separately against inverse
+repack formulas. It is not an independently packed fixture. Native tensor-core
+accumulation order is not certified by the simulation.
 
 The full-K CTA accumulation removes Marlin's block/stream-K FP32 reductions.
 The normal-operand exponent compensation and W2 weighting also differ from
@@ -174,25 +199,40 @@ Only native copy/MMA/intrinsic plumbing is simulated. It checks the repack
 index mapping exhaustively, all FP4 nibble pairs against every valid processed
 scale encoding, and both projections at M=1..5 with five-way shared routing,
 non-consecutive pair slots, and first/last N slices. Every written result must
-be finite, nontrivial, and equal to the independent scalar reference. A wrong
-output-column mutation fails and was reverted. This harness cannot verify
-PTX, native MMA arithmetic, cp.async visibility, register spills, or speed.
+be finite, nontrivial, and equal to the scalar reference. It also checks the
+weight bank swizzle and requires SIGABRT when a sixth valid expert pair is
+present, even at M=1. The fix-round mutation results are recorded below.
+This harness cannot verify PTX, native MMA arithmetic, cp.async visibility,
+register spills, or speed.
 
-The full native build uses the project builder and a SHA256-verified standalone
-CUDA 13.0.2 redistribution under `.local/toolchains/`, with nvcc 13.0.88.
-The manifest has twelve entries whose hashes match all three built cubins.
-The compiler logs, SASS and source/cubin receipt are private artifacts under
-`.local/aaaa-native/`. No device was initialized. The image build below is
-still required to match the operator's production toolchain.
+The full native build uses the project builder and the prior SHA256-verified
+standalone CUDA 13.0.2 redistribution, with nvcc 13.0.88. This worktree reused
+that toolchain read-only from the original implementation worktree. The
+manifest has twelve entries whose hashes match all three built cubins.
+Fix-round compiler logs, SASS, cubins and receipts are under `.local/aaaa-fix/`;
+the prior build is under the original worktree's `.local/aaaa-native/`.
+The standalone device dequant test also compiles. No device was initialized.
+The image build below is still required to match the production toolchain.
 
 Rust mock tests cover defaults, incompatible flags, missing/partial/invalid
 manifests, tensor arguments, M=1..5 grids, the unchanged shared expert and
 final reduction, graph capture/replay, short-prefill fallback, and r2/r8
 fallback. Python build tests check twelve entries, hashes, ABI, tile constants,
-and shared sizes. Full gate counts are recorded in STATUS. System discovery passes 144 tests
-with 22 skips out of 166; three focused venv checks pass. An additional full
-venv discovery was interrupted in the existing dense-kernel interpreter test;
-that optional sweep is not claimed as passing.
+and shared sizes. Rust fmt and clippy pass, with **425 tests passed and 19
+ignored**. System discovery passes 145 tests with 22 skips out of 167; all
+14 focused venv checks pass. The initial implementation's additional full venv
+discovery was interrupted in the existing dense-kernel interpreter test;
+this fix round does not claim that optional sweep.
+
+The fix round killed **15/15 arithmetic/layout mutations**: nibble order,
+scale byte index, SiLU/gate swap, token row mapping, scale interleave, the old
+128 correction's equivalent BF16 normalization, output column, W13 up tile,
+activation K chunk, router factor, gate/up/factor BF16 boundaries, global
+correction and weight interleave. Deleting the sixth-pair trap was also
+killed, for **16/16 total**. Each mutation ran on an isolated source copy;
+the production files retained their original hashes. Async ordering is not
+certified by this CPU mutation suite. Private logs and compiler/SASS receipts
+are in `.local/aaaa-fix/`.
 
 `tools/test_marlin_moe.py --decode-fused` tests the native chain at M=1..5
 against both Marlin and Triton, including spread routing and all five rows
@@ -206,7 +246,8 @@ must pass the existing margin-evidenced `PASS_NEAR_TIE` rule.
 ## GPU recipe (operator only)
 
 Read `docs/execution.md` and reserve an execution window first. Preserve
-baseline `217c652`, its runtime binary, cubins, flags, and timing receipts.
+baseline `217c652` and the operator's `103e5a6` kernel, with their runtime
+binaries, cubins, flags, and timing receipts.
 Preserve the actual currently used release binaries under `.local/aaaa-baseline/`
 before rebuilding, including any `CARGO_TARGET_DIR` override. Run these commands
 from the operator's repository root. This unit does not
@@ -225,7 +266,8 @@ docker run --rm --network none --env NVCC=/usr/local/cuda/bin/nvcc \
   tools/build_kernels.py --set marlin_moe --out build/kernels/marlin_moe-aaaa \
   > .local/timing/aaaa-build.log 2>&1
 for device in 0 1; do
-  docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
+  docker run --rm --network none --gpus all --env NVCC=/usr/local/cuda/bin/nvcc \
+    --entrypoint /opt/v/bin/python \
     -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt tools/test_marlin_moe.py \
     --kernels build/kernels/marlin_moe-aaaa --device "$device" --decode-fused \
     > ".local/timing/aaaa-device$device.log" 2>&1
@@ -301,6 +343,8 @@ separate. Also run r1 at t1..4 to verify each fused row bucket before serving.
 
 Run all eight layers0-3 capture steps in each configuration. Require 8/8
 with the current fused small-GEMM stack in both modes. Keep the existing envelopes.
+Reference capture/E1 steps with at most five rows can select fused even if the
+source step was prefill (F8); this is a replay-only difference from serving.
 
 ```sh
 for cfg in A B; do
@@ -318,7 +362,10 @@ done
 ```
 
 For serving, use normal c1, serial c1, c8, and c16 with the same S=28 best
-stack. Run at least three ABBA blocks per cell. This loop waits only for
+stack. Run at least three ABBA blocks per cell with `--phase-timing`. Preserve draft
+ms per round call, accepted drafts out of four and emitted tokens per round
+from the server logs alongside throughput. The drafter must stay on Marlin
+in both configurations. This loop waits only for
 its own process and tolerates SIGTERM exit 143 under `set -e`, including
 cleanup after a failed benchmark. Do not use `--record-margins` for timing.
 
@@ -327,7 +374,7 @@ ENGINE=(--pp-split 28 --rank0-package ../.local/packages/layers0-27.ref.qep
   --rank1-package ../.local/packages/layers24-47.ref.qep "${COMMON[@]}"
   --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep --draft-head w8a16
   --draft-vocab ../.local/draft-ids-65536.json --prefill-chunk 80
-  --cuda-graph --pp-peer on --device0 0 --device1 1
+  --cuda-graph --phase-timing --pp-peer on --device0 0 --device1 1
   --tokenizer-command ../tools/tokenize_image.sh)
 for mode in c1 serial c8 c16; do
   batch=1; cells=decode_c1_256
@@ -361,6 +408,7 @@ for mode in c1 serial c8 c16; do
       kill -TERM "$server"
       wait "$server" || [ $? -eq 143 ]
       trap - EXIT
+      grep -E 'batched MTP acceptance|verify phases|draft.*ms' "$log" > "$log.phases"
       if grep -qiE 'panic|panicked' "$log"; then exit 1; fi
     done
   done

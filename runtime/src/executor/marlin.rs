@@ -525,9 +525,9 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         ]
     } else if DECODE_NAMES.contains(&spec.name.as_str()) {
         let shared = if spec.name == "marlin_decode_w13" {
-            34848
+            10688
         } else {
-            11040
+            6080
         };
         if spec.num_warps != 4
             || spec.shared_memory_bytes != shared

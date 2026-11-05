@@ -116,6 +116,16 @@ pub const ENGINE_USAGE: &str = "\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
 
 impl EngineConfig {
+    fn drafter_options(&self, draft_vocab: Option<Arc<DraftVocab>>) -> ExecutorOptions {
+        ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            draft_vocab,
+            moe_decode: MoeDecode::Marlin,
+            ..self.options.clone()
+        }
+    }
+
     /// Consumes one engine flag (and its value, if any) from `args`.
     /// Returns false when `argument` is not an engine flag so the caller
     /// can handle its own flags.
@@ -586,12 +596,7 @@ pub fn load_engine(
     let drafter = match &config.mtp_package {
         Some(package) => {
             let bytes = std::fs::read(package)?;
-            let options = ExecutorOptions {
-                mtp_head: true,
-                external_lm_head: true,
-                draft_vocab: draft_vocab.clone(),
-                ..config.options.clone()
-            };
+            let options = config.drafter_options(draft_vocab.clone());
             let (options, _) = open_host_tensors(&bytes, &options)?;
             let host = options
                 .host_tensors
@@ -3544,6 +3549,30 @@ mod tests {
                 .apply("--listen", &mut empty)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn fused_target_keeps_mtp4_drafter_on_marlin() {
+        let mut config = EngineConfig::default();
+        for (flag, value) in [
+            ("--moe-backend", "marlin"),
+            ("--moe-decode", "fused"),
+            ("--moe-align", "warp"),
+            ("--mtp", "4"),
+        ] {
+            assert!(
+                config
+                    .apply(flag, &mut [value.to_owned()].into_iter())
+                    .unwrap()
+            );
+        }
+        let options = config.drafter_options(None);
+        assert_eq!(config.mtp, 4);
+        assert_eq!(config.options.moe_decode, MoeDecode::Fused);
+        assert_eq!(options.moe_decode, MoeDecode::Marlin);
+        assert_eq!(options.moe_backend, MoeBackend::Marlin);
+        assert_eq!(options.moe_align, MoeAlign::Warp);
+        assert!(options.mtp_head && options.external_lm_head);
     }
 
     #[test]
