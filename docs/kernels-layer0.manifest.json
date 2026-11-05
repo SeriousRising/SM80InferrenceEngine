@@ -1902,6 +1902,7 @@
       ],
       "constexprs": {
         "BLOCK_N": 128,
+        "DOUBLE_INPUTS": false,
         "H": 16,
         "HV": 48,
         "K": 128,
@@ -1934,12 +1935,13 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "gdn_conv_prepare.ptx",
-      "sha256": "ec3ef5b7e462d766ab0d97d4a41b757156574a5c3a04f996d3f5dfc741b9fea8",
+      "sha256": "92c67f11931b52ce6f14418bc2d9394879bf02275bc723680990aa1e416b4bd4",
       "shared_memory_bytes": 2048,
       "variants": [
         {
           "constexprs": {
             "BLOCK_N": 128,
+            "DOUBLE_INPUTS": false,
             "H": 16,
             "HV": 48,
             "K": 128,
@@ -1972,7 +1974,46 @@
           "num_stages": 2,
           "num_warps": 4,
           "ptx": "gdn_conv_prepare.final.ptx",
-          "sha256": "4af0924e7f1d7878f0075fdb534ccfaab9bf52ea3cf7572043a767776705d158",
+          "sha256": "a14a005c1fb36e18637a88fffd2248dc080a1cab1a9d43c4a502306ac3918ab5",
+          "shared_memory_bytes": 2048
+        },
+        {
+          "constexprs": {
+            "BLOCK_N": 128,
+            "DOUBLE_INPUTS": true,
+            "H": 16,
+            "HV": 48,
+            "K": 128,
+            "NP2_STATELEN": 8,
+            "SLOT_INPUTS": true,
+            "SNAPSHOT_TOKENS": 5,
+            "V": 128,
+            "dim": 10240,
+            "seqlen": 5,
+            "state_len": 7,
+            "stride_conv_state_seq": 71680,
+            "stride_state_indices": 5
+          },
+          "cubin": "gdn_conv_prepare.deferred.cubin",
+          "entry_symbol": "gdn_conv_prepare_kernel",
+          "grid": "(B, cdiv(10240, 128), 1)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "deferred",
+          "num_stages": 2,
+          "num_warps": 4,
+          "ptx": "gdn_conv_prepare.deferred.ptx",
+          "sha256": "06a0cb7df21d958022e43f958c094a6b2244ad4cd51fb676c2cc69827bdd074b",
           "shared_memory_bytes": 2048
         }
       ]
@@ -2036,6 +2077,8 @@
         "B": 1,
         "BK": 128,
         "BV": 32,
+        "DEFERRED": false,
+        "DOUBLE_INPUTS": false,
         "FINAL_STATE_ONLY": false,
         "H": 16,
         "HV": 48,
@@ -2067,7 +2110,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "gdn_recurrent_prepared.ptx",
-      "sha256": "fa5edfe7fd0893b627c984126eeed11b6e0c77f11a5974005240ce9220d9a09e",
+      "sha256": "7307051401abbfa7bec2d61522f069d9383edfe91292e8ef0710ef77d62e0c19",
       "shared_memory_bytes": 512,
       "variants": [
         {
@@ -2075,6 +2118,8 @@
             "B": 1,
             "BK": 128,
             "BV": 16,
+            "DEFERRED": false,
+            "DOUBLE_INPUTS": false,
             "FINAL_STATE_ONLY": false,
             "H": 16,
             "HV": 48,
@@ -2106,7 +2151,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "gdn_recurrent_prepared.batch.ptx",
-          "sha256": "57ad026d74f1ba4919f55d8c6214107f73748ae614eac930ba8fc5c41ee8a4d9",
+          "sha256": "1f5e2c6f4efe62c52041955c34d32be89b00fb55bda8ca98e02b9b02119b56ac",
           "shared_memory_bytes": 256
         }
       ]
@@ -2170,6 +2215,8 @@
         "B": 1,
         "BK": 128,
         "BV": 32,
+        "DEFERRED": false,
+        "DOUBLE_INPUTS": false,
         "FINAL_STATE_ONLY": true,
         "H": 16,
         "HV": 48,
@@ -2201,7 +2248,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "gdn_recurrent_final.ptx",
-      "sha256": "53cdbd5d723ea6e6590e8cf2d49485c55cbaf3ac44bc1760a0307ed72368b37b",
+      "sha256": "e2b09088db3bc5354a46a7fff3a5ef14fc6bfbca868f00028c8c5d125317c1f9",
       "shared_memory_bytes": 512
     },
     {
@@ -2263,6 +2310,8 @@
         "B": 1,
         "BK": 128,
         "BV": 32,
+        "DEFERRED": false,
+        "DOUBLE_INPUTS": false,
         "FINAL_STATE_ONLY": true,
         "H": 16,
         "HV": 48,
@@ -2294,7 +2343,145 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "gdn_recurrent_replay.ptx",
-      "sha256": "9f366ed0798aae8a40e267c73020e7cc65519f32ae8f63245ecf176c6bef9fab",
+      "sha256": "75d8361bbf199435a4015d4918867a68bfdd36b4c66137404b3436e410fc035b",
+      "shared_memory_bytes": 512,
+      "variants": [
+        {
+          "constexprs": {
+            "B": 1,
+            "BK": 128,
+            "BV": 32,
+            "DEFERRED": false,
+            "DOUBLE_INPUTS": true,
+            "FINAL_STATE_ONLY": true,
+            "H": 16,
+            "HV": 48,
+            "K": 128,
+            "REPLAY": true,
+            "SNAPSHOT_TOKENS": 5,
+            "V": 128,
+            "stride_final_state_token": 786432,
+            "stride_indices_seq": 5,
+            "stride_indices_tok": 1,
+            "stride_init_state_token": 786432
+          },
+          "cubin": "gdn_recurrent_replay.deferred.cubin",
+          "entry_symbol": "gdn_recurrent_prepared_kernel",
+          "grid": "(1, 4, B * 48)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "deferred",
+          "num_stages": 3,
+          "num_warps": 4,
+          "ptx": "gdn_recurrent_replay.deferred.ptx",
+          "sha256": "844fe6b2af83352a817862579dd4b962b2464c23b764555e1244f554bf60dbfb",
+          "shared_memory_bytes": 512
+        }
+      ]
+    },
+    {
+      "arguments": [
+        {
+          "name": "decay",
+          "type": "*fp32"
+        },
+        {
+          "name": "beta",
+          "type": "*fp32"
+        },
+        {
+          "name": "q",
+          "type": "*fp32"
+        },
+        {
+          "name": "k",
+          "type": "*fp32"
+        },
+        {
+          "name": "v",
+          "type": "*bf16"
+        },
+        {
+          "name": "o",
+          "type": "*bf16"
+        },
+        {
+          "name": "h0",
+          "type": "*fp32"
+        },
+        {
+          "name": "ht",
+          "type": "*fp32"
+        },
+        {
+          "name": "cu_seqlens",
+          "type": "*i32"
+        },
+        {
+          "name": "ssm_state_indices",
+          "type": "*i32"
+        },
+        {
+          "name": "num_accepted_tokens",
+          "type": "*i32"
+        },
+        {
+          "name": "N",
+          "type": "i64"
+        },
+        {
+          "name": "T",
+          "type": "i64"
+        }
+      ],
+      "constexprs": {
+        "B": 1,
+        "BK": 128,
+        "BV": 32,
+        "DEFERRED": true,
+        "DOUBLE_INPUTS": true,
+        "FINAL_STATE_ONLY": true,
+        "H": 16,
+        "HV": 48,
+        "K": 128,
+        "REPLAY": false,
+        "SNAPSHOT_TOKENS": 5,
+        "V": 128,
+        "stride_final_state_token": 786432,
+        "stride_indices_seq": 5,
+        "stride_indices_tok": 1,
+        "stride_init_state_token": 786432
+      },
+      "cubin": "gdn_recurrent_deferred.cubin",
+      "entry_symbol": "gdn_recurrent_prepared_kernel",
+      "grid": "(1, 4, B * 48)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "gdn_recurrent_deferred",
+      "num_stages": 3,
+      "num_warps": 4,
+      "ptx": "gdn_recurrent_deferred.ptx",
+      "sha256": "1276dc847768e86560dda56f9e5458f09f98d191b749a882a39e7190fb430b92",
       "shared_memory_bytes": 512
     },
     {

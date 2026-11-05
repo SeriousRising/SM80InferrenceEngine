@@ -196,7 +196,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "dim": 10240, "seqlen": 5, "state_len": 7, "H": 16, "HV": 48,
                 "K": 128, "V": 128, "stride_conv_state_seq": 71680,
                 "stride_state_indices": 5, "SNAPSHOT_TOKENS": 5,
-                "NP2_STATELEN": 8, "BLOCK_N": 128, "SLOT_INPUTS": False,
+                "NP2_STATELEN": 8, "BLOCK_N": 128, "SLOT_INPUTS": False, "DOUBLE_INPUTS": False,
             }, 4, 2, "(B, cdiv(10240, 128), 1)",
         ),
         KernelSpec(
@@ -212,6 +212,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "stride_init_state_token": 786432, "stride_final_state_token": 786432,
                 "stride_indices_seq": 5, "stride_indices_tok": 1,
                 "FINAL_STATE_ONLY": False, "REPLAY": False, "SNAPSHOT_TOKENS": 5,
+                "DOUBLE_INPUTS": False, "DEFERRED": False,
             }, 4, 3, "(1, 4, B * 48)",
         ),
         KernelSpec(
@@ -227,6 +228,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "stride_init_state_token": 786432, "stride_final_state_token": 786432,
                 "stride_indices_seq": 5, "stride_indices_tok": 1,
                 "FINAL_STATE_ONLY": True, "REPLAY": False, "SNAPSHOT_TOKENS": 5,
+                "DOUBLE_INPUTS": False, "DEFERRED": False,
             }, 4, 3, "(1, 4, B * 48)",
         ),
         KernelSpec(
@@ -242,6 +244,23 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
                 "stride_init_state_token": 786432, "stride_final_state_token": 786432,
                 "stride_indices_seq": 5, "stride_indices_tok": 1,
                 "FINAL_STATE_ONLY": True, "REPLAY": True, "SNAPSHOT_TOKENS": 5,
+                "DOUBLE_INPUTS": False, "DEFERRED": False,
+            }, 4, 3, "(1, 4, B * 48)",
+        ),
+        KernelSpec(
+            "gdn_recurrent_deferred", gdn_fast.gdn_recurrent_prepared_kernel,
+            {
+                "decay": "*fp32", "beta": "*fp32", "q": "*fp32", "k": "*fp32",
+                "v": "*bf16", "o": "*bf16", "h0": "*fp32", "ht": "*fp32",
+                "cu_seqlens": "*i32", "ssm_state_indices": "*i32",
+                "num_accepted_tokens": "*i32", "N": "i64", "T": "i64",
+            },
+            {
+                "B": 1, "H": 16, "HV": 48, "K": 128, "V": 128, "BK": 128, "BV": 32,
+                "stride_init_state_token": 786432, "stride_final_state_token": 786432,
+                "stride_indices_seq": 5, "stride_indices_tok": 1,
+                "FINAL_STATE_ONLY": True, "REPLAY": False, "SNAPSHOT_TOKENS": 5,
+                "DOUBLE_INPUTS": True, "DEFERRED": True,
             }, 4, 3, "(1, 4, B * 48)",
         ),
         KernelSpec(
@@ -663,7 +682,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         elif spec.name == "gdn_recurrent_prepared":
             variants = [("batch", gdn_batch_variant(spec))]
         elif spec.name == "gdn_conv_prepare":
-            variants = [("final", replace(spec, constants={**spec.constants, "SLOT_INPUTS": True}))]
+            variants = [("final", replace(spec, constants={**spec.constants, "SLOT_INPUTS": True})),
+                        ("deferred", replace(spec, constants={**spec.constants, "SLOT_INPUTS": True, "DOUBLE_INPUTS": True}))]
+        elif spec.name == "gdn_recurrent_replay":
+            variants = [("deferred", replace(spec, constants={**spec.constants, "DOUBLE_INPUTS": True}))]
         elif spec.name == "ple_short_conv":
             from kernels.layer0 import ple
 

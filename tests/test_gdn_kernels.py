@@ -112,6 +112,9 @@ class GdnAotCompileTest(unittest.TestCase):
             for name in ("gdn_conv_prepare", "gdn_recurrent_prepared", "fused_sigmoid_gating_delta_rule_update"):
                 gate.compile(specs[name])
             gate.compile(gdn_batch_variant(specs["gdn_recurrent_prepared"]), "batch")
+            gate.compile(specs["gdn_recurrent_deferred"])
+            gate.compile(replace(specs["gdn_conv_prepare"], constants={**specs["gdn_conv_prepare"].constants, "SLOT_INPUTS": True, "DOUBLE_INPUTS": True}), "deferred")
+            gate.compile(replace(specs["gdn_recurrent_replay"], constants={**specs["gdn_recurrent_replay"].constants, "DOUBLE_INPUTS": True}), "deferred")
             gate.compiled.clear()
             recurrent = next(k for k in gate.manifest["kernels"] if k["name"] == "gdn_recurrent_prepared")
             recurrent["variants"][0]["sha256"] = "0" * 64
@@ -175,6 +178,9 @@ class GdnKernelInterpreterTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def test_deferred_recurrent_sequences_match_all(self):
+        self.check_interpreter("--deferred-only")
+
     def test_recurrent_snapshots_match_all(self):
         self.check_interpreter("--recurrent-only")
 
@@ -187,7 +193,7 @@ class GdnKernelInterpreterTest(unittest.TestCase):
             )
 
 
-def run_checks(gpu=False, batch_checks=False, aot=None, manifest=None, snapshots_only=False, recurrent_only=False):
+def run_checks(gpu=False, batch_checks=False, aot=None, snapshots_only=False, recurrent_only=False, deferred_only=False):
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
     from build_kernels import gdn_batch_variant, kernel_specs
@@ -275,15 +281,20 @@ def run_checks(gpu=False, batch_checks=False, aot=None, manifest=None, snapshots
         for name in ("causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update")
     }
 
-    for name in ("gdn_recurrent_final", "gdn_recurrent_replay"):
+    for name in ("gdn_recurrent_final", "gdn_recurrent_replay", "gdn_recurrent_deferred"):
         specs[name] = replace(base[name], constants={**specs["gdn_recurrent_prepared"].constants,
-            "FINAL_STATE_ONLY": True, "REPLAY": name.endswith("replay"), "SNAPSHOT_TOKENS": 5})
+            "FINAL_STATE_ONLY": True, "REPLAY": name.endswith("replay"), "SNAPSHOT_TOKENS": 5,
+            "DOUBLE_INPUTS": name.endswith("deferred"), "DEFERRED": name.endswith("deferred")})
     final_conv = replace(specs["gdn_conv_prepare"], constants={**specs["gdn_conv_prepare"].constants, "SLOT_INPUTS": True})
 
-    def launch(name, grid, prefill=False, final=False, tiled=False, **arguments):
+    def launch(name, grid, prefill=False, final=False, tiled=False, double_replay=False, double_prepare=False, **arguments):
         spec = final_conv if final else prefill_specs[name] if prefill else specs[name]
         if tiled:
             spec = gdn_batch_variant(spec)
+        if double_prepare:
+            spec = replace(final_conv, constants={**final_conv.constants, "DOUBLE_INPUTS": True})
+        if double_replay:
+            spec = replace(spec, constants={**spec.constants, "DOUBLE_INPUTS": True})
         if list(arguments) != list(spec.types):
             raise AssertionError(f"{name}: arguments {list(arguments)} != {list(spec.types)}")
         if not gpu:
@@ -308,7 +319,7 @@ def run_checks(gpu=False, batch_checks=False, aot=None, manifest=None, snapshots
             return allocated[identity]
 
         tensors = {key: device(value) if isinstance(value, np.ndarray) else value for key, value in arguments.items()}
-        variant = "batch" if tiled else "final" if final else "prefill" if prefill else None
+        variant = "deferred" if double_replay or double_prepare else "batch" if tiled else "final" if final else "prefill" if prefill else None
         aot.launch(spec, grid, tensors, variant)
         torch.cuda.synchronize()
         for key, array in arguments.items():
@@ -400,6 +411,117 @@ def run_checks(gpu=False, batch_checks=False, aot=None, manifest=None, snapshots
                 np.testing.assert_array_equal(replayed[source].view(np.uint32), initial_banks[source].view(np.uint32))
             np.testing.assert_array_equal(replayed[0].view(np.uint32), initial_banks[0].view(np.uint32))
         print(f"PASS gdn_recurrent_only/m{m}/b{batch} finite exact final and replay 0..{max(lengths)} plus mixed", flush=True)
+
+    def check_deferred(batch, prefix, new_rows, uneven=False):
+        rng = np.random.default_rng(20261500 + batch * 31 + prefix * 7 + new_rows)
+        slots = np.arange(batch, dtype=np.int32)[::-1].copy()
+        banks = np.arange(batch, dtype=np.int32) % 2
+        input_banks = np.arange(batch, dtype=np.int32) % 2
+        pending = (np.arange(batch, dtype=np.int32) + prefix) % 5
+        if batch == 1:
+            pending[:] = prefix
+        state_shape = (hv, v, k)
+        logical = rng.standard_normal((batch, *state_shape), dtype=np.float32) * 0.05
+        states = np.full((1 + batch * 2, *state_shape), -0.125, np.float32)
+        states[1 + slots * 2 + banks] = logical
+        retained = [np.zeros((batch * 2 * 5, width), dtype)
+                    for width, dtype in ((hv, np.float32), (hv, np.float32),
+                                         (key_dim, np.float32), (key_dim, np.float32), (value_dim, np.uint16))]
+
+        def inputs(count):
+            keys = rng.standard_normal((count, h, k), dtype=np.float32)
+            keys /= np.linalg.norm(keys, axis=-1, keepdims=True)
+            arrays = [rng.uniform(0.2, 0.99, (count, hv)).astype(np.float32),
+                      rng.uniform(0.2, 0.8, (count, hv)).astype(np.float32),
+                      rng.standard_normal((count, key_dim), dtype=np.float32) * 0.18,
+                      keys.reshape(count, key_dim),
+                      bf16_bits(rng.standard_normal((count, value_dim), dtype=np.float32) * 0.5)]
+            for array in arrays:
+                values = (array.astype(np.uint32) << 16).view(np.float32) if array.dtype == np.uint16 else array
+                assert np.isfinite(values).all() and np.any(values != 0), "nontrivial finite prepared inputs required"
+            require_prepared_k(arrays[3])
+            return arrays
+
+        def oracle(arrays, lengths, initial):
+            total = sum(lengths)
+            starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+            snapshots = np.zeros((1 + batch * 5, *state_shape), np.float32)
+            snapshots[1::5] = initial
+            core = np.zeros((total, hv, v), np.uint16)
+            launch("gdn_recurrent_prepared", (1, tiles, batch * hv),
+                   decay=arrays[0], beta=arrays[1], q=arrays[2], k=arrays[3], v=arrays[4], o=core,
+                   h0=snapshots, ht=snapshots, cu_seqlens=starts,
+                   ssm_state_indices=np.arange(1, batch * 5 + 1, dtype=np.int32),
+                   num_accepted_tokens=np.ones(batch, np.int32), N=int(batch), T=int(total))
+            assert np.isfinite(snapshots).all() and np.any(snapshots != 0)
+            return snapshots, core
+
+        def retain(arrays, lengths, parity):
+            start = 0
+            for request, length in enumerate(lengths):
+                offset = (slots[request] * 2 + parity[request]) * 5
+                for target, source in zip(retained, arrays):
+                    target[offset:offset + length] = source[start:start + length]
+                start += length
+
+        old = inputs(batch * 5)
+        retain(old, [5] * batch, input_banks)
+        old_states, _ = oracle(old, [5] * batch, logical)
+        for request, count in enumerate(pending):
+            if count:
+                logical[request] = old_states[request * 5 + count]
+
+        # Partial then full then partial commits exercise both base materialization and bank adoption.
+        for step in range(3):
+            lengths = np.full(batch, new_rows, np.int32)
+            if uneven:
+                lengths = 1 + (np.arange(batch, dtype=np.int32) + new_rows - 1 + step) % 5
+            arrays = inputs(sum(lengths))
+            write_banks = 1 - input_banks
+            retain(arrays, lengths, write_banks)
+            starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+            indices = np.zeros((batch, 5), np.int32)
+            indices[:, 0] = 1 + slots * 2 + banks
+            indices[:, 1] = 1 + slots * 2 + 1 - banks
+            indices[:, 2] = write_banks
+            indices[:, 3] = input_banks
+            indices[:, 4] = pending
+            before = states.copy()
+            expected, expected_core = oracle(arrays, lengths, logical)
+            core = np.zeros_like(expected_core)
+            launch("gdn_recurrent_deferred", (1, tiles, batch * hv),
+                   decay=retained[0], beta=retained[1], q=retained[2], k=retained[3], v=retained[4], o=core,
+                   h0=states, ht=states, cu_seqlens=starts, ssm_state_indices=indices,
+                   num_accepted_tokens=np.ones(batch, np.int32), N=int(batch), T=int(sum(lengths)))
+            assert_bits(core, expected_core, "folded core bits")
+            assert np.isfinite(states).all()
+            for request, length in enumerate(lengths):
+                assert_bits(states[indices[request, 0]], logical[request], "folded committed base")
+                assert_bits(states[indices[request, 1]], expected[request * 5 + length], "folded candidate")
+                if pending[request] == 0:
+                    assert_bits(states[indices[request, 0]], before[indices[request, 0]], "zero prefix leaves base untouched")
+            input_banks = write_banks
+            accepts = lengths if step == 1 else 1 + (np.arange(batch) + prefix + step) % lengths
+            for request, count in enumerate(accepts):
+                logical[request] = expected[request * 5 + count]
+                if count == lengths[request]:
+                    banks[request] = 1 - banks[request]
+                    pending[request] = 0
+                else:
+                    pending[request] = count
+            # Materialize only a copy for inspection; the next verify must consume the retained prefix itself.
+            inspected = states.copy()
+            replay_indices = np.zeros((batch, 5), np.int32)
+            replay_indices[:, 0] = 1 + slots * 2 + banks
+            replay_indices[:, 1] = replay_indices[:, 0]
+            replay_indices[:, 2] = input_banks
+            launch("gdn_recurrent_replay", (1, tiles, batch * hv), double_replay=True,
+                   decay=retained[0], beta=retained[1], q=retained[2], k=retained[3], v=retained[4], o=core,
+                   h0=inspected, ht=inspected, cu_seqlens=starts, ssm_state_indices=replay_indices,
+                   num_accepted_tokens=pending, N=int(batch), T=1)
+            for request in range(batch):
+                assert_bits(inspected[replay_indices[request, 0]], logical[request], "committed state bits after mixed accept")
+        print(f"PASS gdn_deferred/b{batch}/prefix{prefix}/rows{new_rows}/uneven{uneven} three-step chain exact", flush=True)
 
     def check_case(lengths, seed):
         batch = len(lengths)
@@ -580,6 +702,7 @@ def run_checks(gpu=False, batch_checks=False, aot=None, manifest=None, snapshots
         final_conv_state = initial_conv.copy()
         for request, slot in enumerate(slots):
             final_conv_state[slot + 1] = initial_conv[request + 1]
+        initial_final_conv = final_conv_state.copy()
         conv_snapshots = np.zeros((batch * 5, dim, 3), np.uint16)
         conv_output = np.zeros((m, dim), np.uint16)
         launch(
@@ -593,6 +716,30 @@ def run_checks(gpu=False, batch_checks=False, aot=None, manifest=None, snapshots
         )
         for slot, length in zip(slots, lengths):
             require_prepared_k(pk[slot * 5:slot * 5 + length])
+        doubled = [np.full((batch * 2 * 5, *array.shape[1:]), 0, array.dtype)
+                   for array in (decay, beta, pq, pk, pv)]
+        double_conv = initial_final_conv.copy()
+        double_history = np.zeros_like(conv_snapshots)
+        double_output = np.zeros_like(conv_output)
+        double_indices = final_conv_indices.copy()
+        double_indices[:, 1] = np.arange(batch) % 2
+        launch(
+            "gdn_conv_prepare", (batch, chunks, 1), double_prepare=True, x_ptr=qkvz, w_ptr=weight,
+            conv_state_ptr=double_conv, conv_state_indices_ptr=double_indices,
+            num_accepted_tokens_ptr=np.ones(batch, np.int32), query_start_loc_ptr=query_starts,
+            snapshot_ptr=double_history, o_ptr=double_output, q_ptr=doubled[2], k_ptr=doubled[3], v_ptr=doubled[4],
+            A_log=a_log, a_ptr=a, b_ptr=b, dt_bias_ptr=dt_bias, decay_ptr=doubled[0], beta_ptr=doubled[1],
+            scale=float(k ** -0.5), softplus_beta=1.0, softplus_threshold=20.0, batch=batch,
+            num_cache_lines=batch + 1, stride_x_token=int(qkvz_stride), stride_o_token=int(dim),
+        )
+        assert_bits(double_conv, final_conv_state)
+        assert_bits(double_history, conv_snapshots)
+        assert_bits(double_output, conv_output)
+        for request, (slot, length) in enumerate(zip(slots, lengths)):
+            offset = (slot * 2 + double_indices[request, 1]) * 5
+            for actual, expected in zip(doubled, (decay, beta, pq, pk, pv)):
+                assert_bits(actual[offset:offset + length], expected[slot * 5:slot * 5 + length], "double-buffered prepare")
+        print(f"PASS gdn_deferred_prepare/m{m}/b{batch} exact slot/input-bank addressing", flush=True)
         def final_recurrence(name, counts, states, core):
             launch(name, (1, tiles, batch * hv), decay=decay, beta=beta, q=pq, k=pk, v=pv,
                    o=core, h0=states, ht=states, cu_seqlens=query_starts,
@@ -953,6 +1100,14 @@ def run_checks(gpu=False, batch_checks=False, aot=None, manifest=None, snapshots
         assert_bits(recurrent[2:], initial_recurrent[2:])
         print(f"PASS gdn_chunk/t{length} recurrent within tolerance vs sequential", flush=True)
 
+    if not batch_checks and (deferred_only or gpu):
+        for batch, uneven in ((1, False), (16, False), (5, True)):
+            for prefix in range(5):
+                for rows in range(1, 6):
+                    check_deferred(batch, prefix, rows, uneven)
+        if deferred_only:
+            return
+
     if batch_checks:
         for batch in (1, 2, 8, 16):
             for lengths in ([5] * batch, [1 + (request * 3) % 5 for request in range(batch)]):
@@ -998,8 +1153,8 @@ if __name__ == "__main__":
             run_checks(gpu=True, aot=aot)
             run_checks(gpu=True, batch_checks=True, aot=aot)
     elif os.environ.get("TRITON_INTERPRET") == "1":
-        run_checks(recurrent_only="--recurrent-only" in sys.argv)
-        if "--recurrent-only" not in sys.argv:
+        run_checks(recurrent_only="--recurrent-only" in sys.argv, deferred_only="--deferred-only" in sys.argv)
+        if not {"--recurrent-only", "--deferred-only"}.intersection(sys.argv):
             run_checks(batch_checks=True)
     else:
         unittest.main()

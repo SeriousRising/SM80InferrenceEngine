@@ -13741,3 +13741,385 @@ fn final_gdn_diagnostic_rejects_verify_replay_bit_mismatch() {
         assert!(executor.slots[0].is_pending());
     }
 }
+
+fn deferred_snapshot_options() -> ExecutorOptions {
+    ExecutorOptions {
+        gdn_snapshots: GdnSnapshots::FinalDeferred,
+        ..ExecutorOptions::default()
+    }
+}
+
+#[test]
+fn deferred_gdn_flags_memory_and_required_builds() {
+    assert_eq!(
+        GdnSnapshots::parse("final-deferred").unwrap(),
+        GdnSnapshots::FinalDeferred
+    );
+    let ctx = context();
+    let dir = kernels();
+    let executor = load_with(&ctx, &tiny_package(), &dir, &deferred_snapshot_options()).unwrap();
+    assert_eq!(executor.footprint().allocated(), mock::allocated_bytes());
+    assert_eq!(
+        executor.footprint().gdn_state,
+        StatePools::device_bytes(GdnSnapshots::FinalDeferred)
+    );
+    let pool = executor.states[0].gdn().unwrap();
+    assert_eq!(pool.replay.as_ref().unwrap().k.len(), 16 * 2 * 5 * 2048);
+    assert_eq!(
+        StatePools::device_bytes(GdnSnapshots::FinalDeferred)
+            - StatePools::device_bytes(GdnSnapshots::Final),
+        ReplayInputs::DEVICE_BYTES
+    );
+    drop(executor);
+    let path = dir.0.join("manifest.json");
+    let original = std::fs::read_to_string(&path).unwrap();
+    for name in [
+        "gdn_conv_prepare",
+        "gdn_recurrent_replay",
+        "gdn_recurrent_deferred",
+    ] {
+        let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
+        if name == "gdn_recurrent_deferred" {
+            manifest["kernels"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|kernel| kernel["name"] != name);
+        } else {
+            let kernel = manifest["kernels"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|kernel| kernel["name"] == name)
+                .unwrap();
+            kernel["variants"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|build| build["name"] != "deferred");
+        }
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        assert!(
+            matches!(
+                load_with(&ctx, &tiny_package(), &dir, &deferred_snapshot_options()),
+                Err(ExecutorError::Manifest(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn deferred_gdn_chains_graph_inputs_without_commit_launches() {
+    for graph in [false, true] {
+        let ctx = context();
+        let dir = kernels();
+        let options = ExecutorOptions {
+            cuda_graph: graph,
+            gdn_kernels: GdnKernels::FusedBatch,
+            ..deferred_snapshot_options()
+        };
+        let mut executor = load_with(&ctx, &tiny_package(), &dir, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        mock::enable_upload_contents();
+        let mut bank = 0;
+        let mut prefix = 0;
+        for (round, accepted) in [0, 1, 4, 2, 4, 3, 4].into_iter().enumerate() {
+            mock::clear_launches();
+            mock::clear_uploads();
+            let timing = executor.bench_step(&[decode(request, 5)]).unwrap();
+            let input_bank = (round + 1) % 2;
+            let expected = [1 + bank, 2 - bank, input_bank, 1 - input_bank, prefix];
+            assert_eq!(
+                &executor.staging.recurrent_indices.as_slice().unwrap()[..5],
+                expected.map(|v| v as i32)
+            );
+            assert_eq!(
+                executor.staging.causal_conv_indices.as_slice().unwrap()[1],
+                input_bank as i32
+            );
+            let uploaded = staged_uploads(executor.scratch.recurrent_indices.address());
+            assert_eq!(uploaded.len(), 1);
+            let bytes: Vec<_> = expected
+                .iter()
+                .flat_map(|&v| (v as i32).to_le_bytes())
+                .collect();
+            assert_eq!(&uploaded[0][..20], bytes);
+            assert_eq!(executor.slots[0].replay.prefix, 0);
+            assert_eq!(executor.slots[0].replay.input_bank, input_bank);
+            assert_eq!(timing.graph.replay, graph && round > 0);
+            if !graph || round == 0 {
+                let spec = &executor.kernels["gdn_recurrent_deferred"];
+                let recurrences: Vec<_> = mock::launches()
+                    .into_iter()
+                    .filter(|launch| {
+                        launch.function == executor.functions[&spec.cubin].test_handle()
+                    })
+                    .collect();
+                assert_eq!(recurrences.len(), if graph { 2 } else { 1 });
+                let inputs = executor.states[0].gdn().unwrap().replay.as_ref().unwrap();
+                assert_eq!(
+                    recurrences[0].arguments[..5],
+                    [
+                        inputs.decay.address(),
+                        inputs.beta.address(),
+                        inputs.q.address(),
+                        inputs.k.address(),
+                        inputs.v.address()
+                    ]
+                );
+                assert_eq!(
+                    recurrences[0].arguments[9],
+                    executor.scratch.recurrent_indices.address()
+                );
+                let conv = executor.kernels["gdn_conv_prepare"]
+                    .variants
+                    .iter()
+                    .find(|build| build.name == "deferred")
+                    .unwrap();
+                let launches = mock::launches();
+                let conv = launches
+                    .iter()
+                    .find(|launch| launch.function == executor.functions[&conv.cubin].test_handle())
+                    .unwrap();
+                assert_eq!(
+                    conv.arguments[8..11],
+                    [inputs.q.address(), inputs.k.address(), inputs.v.address()]
+                );
+                assert_eq!(
+                    conv.arguments[3],
+                    executor.scratch.causal_conv_indices.address()
+                );
+            }
+            mock::clear_launches();
+            mock::clear_device_copies();
+            executor.commit(request, accepted).unwrap();
+            assert!(mock::launches().is_empty(), "commit must launch no replay");
+            assert!(
+                mock::device_copies()
+                    .iter()
+                    .all(|copy| copy.bytes < RECURRENT_STATE_ELEMENTS * 4)
+            );
+            if accepted == 4 {
+                bank = 1 - bank;
+                prefix = 0;
+            } else {
+                prefix = accepted + 1;
+            }
+            assert_eq!(executor.slots[0].recurrent_index, bank);
+            assert_eq!(executor.slots[0].replay.prefix, prefix);
+        }
+        assert_eq!(executor.graph_bucket_count(), usize::from(graph));
+    }
+}
+
+#[test]
+fn deferred_gdn_interleaved_groups_and_mixed_commits_keep_input_ownership() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor = load_with(
+        &ctx,
+        &range_package(2, false),
+        &dir,
+        &deferred_snapshot_options(),
+    )
+    .unwrap();
+    let ids: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+    for round in 0..4 {
+        executor
+            .bench_step(&[decode(ids[1], 3), decode(ids[0], 5)])
+            .unwrap();
+        executor
+            .bench_step(&[decode(ids[3], 4), decode(ids[2], 5)])
+            .unwrap();
+        let staged = executor
+            .staging
+            .recurrent_indices
+            .as_slice()
+            .unwrap()
+            .to_vec();
+        let starts = executor.staging.query_starts.as_slice().unwrap().to_vec();
+        mock::clear_launches();
+        executor.commit_many(&[(ids[0], 1), (ids[1], 2)]).unwrap();
+        assert!(mock::launches().is_empty());
+        assert_eq!(
+            executor.staging.recurrent_indices.as_slice().unwrap(),
+            staged
+        );
+        assert_eq!(executor.staging.query_starts.as_slice().unwrap(), starts);
+        assert!(executor.slots[2].is_pending() && executor.slots[3].is_pending());
+        executor.commit_many(&[(ids[3], 0), (ids[2], 4)]).unwrap();
+        assert!(mock::launches().is_empty());
+        assert_eq!(executor.slots[0].replay.prefix, 2);
+        assert_eq!(executor.slots[1].replay.prefix, 0);
+        assert_eq!(executor.slots[2].replay.prefix, 0);
+        assert_eq!(executor.slots[3].replay.prefix, 1);
+        for slot in &executor.slots[..4] {
+            assert_eq!(slot.replay.input_bank, (round + 1) % 2);
+        }
+        assert_eq!(executor.slots[0].recurrent_index, 0);
+        assert_eq!(executor.slots[1].recurrent_index, (round + 1) % 2);
+        assert_eq!(executor.slots[2].recurrent_index, (round + 1) % 2);
+        assert_eq!(executor.slots[3].recurrent_index, 0);
+    }
+    executor
+        .bench_step(&[decode(ids[3], 2), decode(ids[0], 1)])
+        .unwrap();
+    assert_eq!(
+        &executor.staging.recurrent_indices.as_slice().unwrap()[..10],
+        &[7, 8, 1, 0, 1, 1, 2, 1, 0, 2]
+    );
+    executor.commit_many(&[(ids[0], 0), (ids[3], 1)]).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    assert_eq!(executor.slots[3].recurrent_index, 1);
+}
+
+#[test]
+fn deferred_gdn_prefill_and_position_reset_materialize_pending_prefix() {
+    for prefill in [false, true] {
+        let ctx = context();
+        let dir = kernels();
+        let mut executor =
+            load_with(&ctx, &tiny_package(), &dir, &deferred_snapshot_options()).unwrap();
+        let request = executor.acquire().unwrap();
+        executor.bench_step(&[decode(request, 5)]).unwrap();
+        executor.commit(request, 2).unwrap();
+        mock::clear_launches();
+        if prefill {
+            executor.bench_step_prefill(&[decode(request, 20)]).unwrap();
+        } else {
+            executor.initialize_fresh(request).unwrap();
+        }
+        let spec = executor.kernels["gdn_recurrent_replay"]
+            .variants
+            .iter()
+            .find(|build| build.name == "deferred")
+            .unwrap();
+        let launches = mock::launches();
+        assert!(
+            !launches.is_empty(),
+            "pending prefix must be applied before prefill or position reset"
+        );
+        assert_eq!(
+            launches[0].function,
+            executor.functions[&spec.cubin].test_handle()
+        );
+        assert_eq!(executor.staging.replay_lengths.as_slice().unwrap()[0], 3);
+        assert_eq!(
+            &executor.staging.replay_indices.as_slice().unwrap()[..3],
+            &[1, 1, 1]
+        );
+        assert_eq!(executor.slots[0].recurrent_index, 0);
+        assert_eq!(executor.slots[0].replay.prefix, 0);
+        if prefill {
+            executor.commit(request, 19).unwrap();
+        }
+        mock::clear_launches();
+        executor.initialize_fresh(request).unwrap();
+        assert!(mock::launches().is_empty(), "prefix must be consumed once");
+    }
+}
+
+#[test]
+fn deferred_gdn_cancel_reset_and_reuse_discard_pending_prefix() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor =
+        load_with(&ctx, &tiny_package(), &dir, &deferred_snapshot_options()).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.bench_step(&[decode(request, 5)]).unwrap();
+    executor.commit(request, 1).unwrap();
+    assert_eq!(executor.slots[0].replay.prefix, 2);
+    mock::clear_launches();
+    executor.release(request).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.bench_step(&[decode(request, 5)]).unwrap();
+    assert_eq!(
+        &executor.staging.recurrent_indices.as_slice().unwrap()[..5],
+        &[1, 2, 1, 0, 0]
+    );
+    assert!(matches!(
+        executor.release(request),
+        Err(ExecutorError::StepPending)
+    ));
+    executor.resolve_failed_generation_step(request).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    executor.bench_step(&[decode(request, 5)]).unwrap();
+    executor.commit(request, 0).unwrap();
+    assert_eq!(executor.slots[0].replay.prefix, 1);
+    executor
+        .initialize(request, &fresh_state_for(&[false]))
+        .unwrap();
+    assert_eq!(executor.slots[0].replay.prefix, 0);
+    assert_eq!(executor.slots[0].replay.input_bank, 0);
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+    executor.bench_step(&[decode(request, 2)]).unwrap();
+    assert_eq!(
+        &executor.staging.recurrent_indices.as_slice().unwrap()[..5],
+        &[1, 2, 1, 0, 0]
+    );
+}
+
+#[test]
+fn deferred_gdn_diagnostics_use_current_inputs_after_folding() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor =
+        load_with(&ctx, &tiny_package(), &dir, &deferred_snapshot_options()).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.bench_step(&[decode(request, 5)]).unwrap();
+    executor.commit(request, 1).unwrap();
+    mock::clear_launches();
+    let output = executor.step(&[decode(request, 3)]).unwrap();
+    assert_eq!(output.layers[0].requests[0].snapshots.len(), 3);
+    let spec = executor.kernels["gdn_recurrent_replay"]
+        .variants
+        .iter()
+        .find(|build| build.name == "deferred")
+        .unwrap();
+    let replays: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|launch| launch.function == executor.functions[&spec.cubin].test_handle())
+        .collect();
+    assert_eq!(replays.len(), 3);
+    assert!(
+        replays
+            .iter()
+            .all(|launch| launch.arguments[6] != launch.arguments[7])
+    );
+    assert_eq!(
+        &executor.staging.replay_indices.as_slice().unwrap()[..3],
+        &[1, 0, 0]
+    );
+    assert_eq!(executor.slots[0].replay.prefix, 0);
+    assert_eq!(executor.slots[0].replay.input_bank, 0);
+    executor.commit(request, 0).unwrap();
+    assert_eq!(executor.slots[0].replay.prefix, 1);
+}
+
+#[test]
+fn deferred_gdn_invalid_commit_and_failed_step_preserve_ownership() {
+    let ctx = context();
+    let dir = kernels();
+    let mut executor =
+        load_with(&ctx, &tiny_package(), &dir, &deferred_snapshot_options()).unwrap();
+    let a = executor.acquire().unwrap();
+    let b = executor.acquire().unwrap();
+    executor.bench_step(&[decode(a, 5), decode(b, 3)]).unwrap();
+    mock::clear_launches();
+    assert!(executor.commit_many(&[(a, 1), (b, 3)]).is_err());
+    assert!(executor.commit_many(&[(a, 1), (a, 2)]).is_err());
+    assert!(mock::launches().is_empty());
+    assert!(executor.slots[0].is_pending() && executor.slots[1].is_pending());
+    executor.commit_many(&[(a, 1), (b, 2)]).unwrap();
+    mock::fail_once(Operation::LaunchKernel);
+    assert!(executor.bench_step(&[decode(a, 5)]).is_err());
+    assert_eq!(executor.slots[0].replay.prefix, 2);
+    assert_eq!(executor.slots[0].replay.input_bank, 1);
+    assert!(!executor.slots[0].is_pending());
+    executor.release(a).unwrap();
+    let fresh = executor.acquire().unwrap();
+    executor.bench_step(&[decode(fresh, 5)]).unwrap();
+    assert_eq!(
+        &executor.staging.recurrent_indices.as_slice().unwrap()[..5],
+        &[1, 2, 1, 0, 0]
+    );
+}

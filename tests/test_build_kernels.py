@@ -52,7 +52,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 36)
+        self.assertEqual(len(self.manifest["kernels"]), 37)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -63,7 +63,7 @@ class KernelManifestTest(unittest.TestCase):
                 "bf16_gemm", "bf16_gemv_splitk", "bf16_gemv_reduce",
                 "w8a16_gemm", "nvfp4_gate_up", "nvfp4_down",
                 "causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update", "ple_short_conv",
-                "gdn_recurrent_prepared", "gdn_conv_prepare",
+                "gdn_recurrent_prepared", "gdn_conv_prepare", "gdn_recurrent_replay",
             } else set()
             self.assertEqual(set(kernel), build | {"arguments"} | extra)
             for argument in kernel["arguments"]:
@@ -238,6 +238,23 @@ class KernelManifestTest(unittest.TestCase):
         self.assertEqual(batch["num_warps"], recurrent["num_warps"])
         self.assertEqual(batch["entry_symbol"], recurrent["entry_symbol"])
         self.assertNotIn("mma.sync", (self.out / batch["ptx"]).read_text())
+
+    def test_deferred_gdn_uses_dynamic_prefix_and_double_inputs(self):
+        kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
+        folded = kernels["gdn_recurrent_deferred"]
+        self.assertEqual(folded["arguments"], kernels["gdn_recurrent_prepared"]["arguments"])
+        self.assertEqual(folded["grid"], kernels["gdn_recurrent_final"]["grid"])
+        self.assertTrue(folded["constexprs"]["DEFERRED"])
+        self.assertTrue(folded["constexprs"]["DOUBLE_INPUTS"])
+        self.assertTrue(folded["constexprs"]["FINAL_STATE_ONLY"])
+        self.assertFalse(folded["constexprs"]["REPLAY"])
+        for name in ("gdn_conv_prepare", "gdn_recurrent_replay"):
+            deferred = next(build for build in kernels[name]["variants"] if build["name"] == "deferred")
+            self.assertTrue(deferred["constexprs"]["DOUBLE_INPUTS"])
+            if name == "gdn_recurrent_replay":
+                self.assertFalse(deferred["constexprs"]["DEFERRED"])
+                self.assertTrue(deferred["constexprs"]["REPLAY"])
+        self.assertNotIn("prefix_count", folded["constexprs"])
 
     def test_final_gdn_builds_use_two_banks_and_exact_replay(self):
         kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}

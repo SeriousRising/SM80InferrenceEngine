@@ -47,6 +47,7 @@ def gdn_conv_prepare_kernel(
     NP2_STATELEN: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SLOT_INPUTS: tl.constexpr = False,
+    DOUBLE_INPUTS: tl.constexpr = False,
 ):
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
@@ -140,7 +141,10 @@ def gdn_conv_prepare_kernel(
         rounded = acc.to(tl.bfloat16).to(tl.float32)
         prepared_token = token
         if SLOT_INPUTS:
-            prepared_token = (conv_state_idx - 1) * SNAPSHOT_TOKENS + idx_token
+            input_slot = conv_state_idx - 1
+            if DOUBLE_INPUTS:
+                input_slot = input_slot * 2 + tl.load(conv_state_indices_ptr + idx_seq * stride_state_indices + 1)
+            prepared_token = input_slot * SNAPSHOT_TOKENS + idx_token
         if chunk < 2 * H:
             normalized = rounded * tl.rsqrt(tl.sum(rounded * rounded) + 1e-6)
             head = chunk
@@ -194,6 +198,8 @@ def gdn_recurrent_prepared_kernel(
     stride_indices_tok: tl.constexpr,
     FINAL_STATE_ONLY: tl.constexpr = False,
     REPLAY: tl.constexpr = False,
+    DOUBLE_INPUTS: tl.constexpr = False,
+    DEFERRED: tl.constexpr = False,
     SNAPSHOT_TOKENS: tl.constexpr = 5,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -224,7 +230,10 @@ def gdn_recurrent_prepared_kernel(
         return
     prepared_bos = bos
     if FINAL_STATE_ONLY:
-        prepared_bos = ((state_idx - 1) // 2) * SNAPSHOT_TOKENS
+        input_slot = (state_idx - 1) // 2
+        if DOUBLE_INPUTS:
+            input_slot = input_slot * 2 + tl.load(ssm_state_indices + i_n * stride_indices_seq + 2)
+        prepared_bos = input_slot * SNAPSHOT_TOKENS
     p_q = q + (prepared_bos * H + i_h) * K + o_k
     p_k = k + (prepared_bos * H + i_h) * K + o_k
     p_v = v + (prepared_bos * HV + i_hv) * V + o_v
@@ -235,6 +244,22 @@ def gdn_recurrent_prepared_kernel(
     p_h0 = h0 + state_idx * stride_init_state_token
     p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     b_h = tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+
+    if DEFERRED:
+        prefix_count = tl.load(ssm_state_indices + i_n * stride_indices_seq + 4)
+        prefix_bank = tl.load(ssm_state_indices + i_n * stride_indices_seq + 3)
+        prefix_bos = (((state_idx - 1) // 2) * 2 + prefix_bank) * SNAPSHOT_TOKENS
+        for prefix_t in range(0, prefix_count):
+            token = prefix_bos + prefix_t
+            b_k = tl.load(k + (token * H + i_h) * K + o_k, mask=mask_k, other=0).to(tl.float32)
+            b_v = tl.load(v + (token * HV + i_hv) * V + o_v, mask=mask_v, other=0).to(tl.float32)
+            b_h *= tl.load(decay + token * HV + i_hv)
+            b_v -= tl.sum(b_h * b_k[None, :], 1)
+            b_v *= tl.load(beta + token * HV + i_hv)
+            b_h += b_v[:, None] * b_k[None, :]
+        if prefix_count > 0:
+            # A later partial accept needs the base after this prefix, before the new rows.
+            tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
 
     for i_t in range(0, T):
         if not REPLAY:

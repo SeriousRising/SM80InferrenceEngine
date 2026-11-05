@@ -334,9 +334,10 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "gdn_unpack_qkv" => Some(UNPACK),
         "fused_sigmoid_gating_delta_rule_update" => Some(RECURRENT),
         "gdn_conv_prepare" => Some(GDN_CONV_PREPARE),
-        "gdn_recurrent_prepared" | "gdn_recurrent_final" | "gdn_recurrent_replay" => {
-            Some(GDN_RECURRENT_PREPARED)
-        }
+        "gdn_recurrent_prepared"
+        | "gdn_recurrent_deferred"
+        | "gdn_recurrent_final"
+        | "gdn_recurrent_replay" => Some(GDN_RECURRENT_PREPARED),
         "gdn_conv_prefill" => Some(CONV),
         "gdn_conv_final_state" => Some(GDN_CONV_FINAL_STATE),
         "gdn_chunk_prefill" => Some(RECURRENT),

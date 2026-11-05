@@ -456,6 +456,7 @@ pub enum GdnSnapshots {
     #[default]
     All,
     Final,
+    FinalDeferred,
 }
 
 impl GdnSnapshots {
@@ -463,14 +464,23 @@ impl GdnSnapshots {
         match text {
             "all" => Ok(Self::All),
             "final" => Ok(Self::Final),
-            _ => Err("--gdn-snapshots must be all or final".to_owned()),
+            "final-deferred" => Ok(Self::FinalDeferred),
+            _ => Err("--gdn-snapshots must be all, final, or final-deferred".to_owned()),
         }
+    }
+
+    fn final_only(self) -> bool {
+        self != Self::All
+    }
+
+    fn input_banks(self) -> usize {
+        if self == Self::FinalDeferred { 2 } else { 1 }
     }
 
     fn depth(self) -> usize {
         match self {
             Self::All => MAX_TOKENS,
-            Self::Final => 2,
+            Self::Final | Self::FinalDeferred => 2,
         }
     }
 }
@@ -1929,10 +1939,24 @@ enum SlotState {
     StepPending(StepKind),
 }
 
+#[derive(Clone, Copy)]
+enum ReplayTarget {
+    Candidate,
+    Diagnostic,
+    Committed,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RecurrentReplay {
+    input_bank: usize,
+    prefix: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     state: SlotState,
     recurrent_index: usize,
+    replay: RecurrentReplay,
     position: i64,
     ngram_context: [i64; 2],
     step_tokens: [i64; MAX_STEP_TOKENS],
@@ -1942,6 +1966,10 @@ impl Slot {
     const FREE: Self = Self {
         state: SlotState::Free,
         recurrent_index: 0,
+        replay: RecurrentReplay {
+            input_bank: 0,
+            prefix: 0,
+        },
         position: 0,
         ngram_context: [0; 2],
         step_tokens: [0; MAX_STEP_TOKENS],
@@ -2496,10 +2524,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             reserve: DEVICE_RESERVE_BYTES,
         };
-        if options.gdn_snapshots == GdnSnapshots::Final && layers.len() > qsa_count {
+        if options.gdn_snapshots.final_only() && layers.len() > qsa_count {
             let count = layers.len() - qsa_count;
             eprintln!(
-                "GDN snapshots final memory check: gdn_state all={} bytes, final={} bytes (includes per-slot replay inputs)",
+                "GDN final snapshots memory check: gdn_state all={} bytes, final={} bytes (includes per-slot replay inputs)",
                 count * StatePools::device_bytes(GdnSnapshots::All),
                 footprint.gdn_state
             );
@@ -2743,7 +2771,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
-        let final_gdn_kernels: &[&str] = if options.gdn_snapshots == GdnSnapshots::Final {
+        let final_gdn_kernels: &[&str] = if options.gdn_snapshots.final_only() {
             &[
                 "gdn_conv_prepare",
                 "gdn_recurrent_final",
@@ -2804,7 +2832,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             })?;
             load_qsa_kernels(ctx, directory, &mut functions, &mut kernels)?;
         }
-        if options.gdn_snapshots == GdnSnapshots::Final
+        if options.gdn_snapshots.final_only()
             && !kernels["gdn_conv_prepare"]
                 .variants
                 .iter()
@@ -2813,6 +2841,24 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::Manifest(
                 "--gdn-snapshots final needs gdn_conv_prepare/final".to_owned(),
             ));
+        }
+        if options.gdn_snapshots == GdnSnapshots::FinalDeferred {
+            for name in ["gdn_conv_prepare", "gdn_recurrent_replay"] {
+                if !kernels[name]
+                    .variants
+                    .iter()
+                    .any(|build| build.name == "deferred")
+                {
+                    return Err(ExecutorError::Manifest(format!(
+                        "{name} needs the deferred build"
+                    )));
+                }
+            }
+            if !kernels.contains_key("gdn_recurrent_deferred") {
+                return Err(ExecutorError::Manifest(
+                    "missing gdn_recurrent_deferred".to_owned(),
+                ));
+            }
         }
         let w8a16_tuning = options
             .w8a16_tuning
@@ -3464,6 +3510,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "initial position {initial_position} is outside the request context"
             )));
         }
+        self.apply_deferred_prefixes(&[index])?;
         let mut position = self.stream.allocate_pinned::<i64>(1)?;
         position.as_mut_slice()?[0] = initial_position;
         for pool in self.states.iter().filter_map(LayerPools::gdn) {
@@ -3627,6 +3674,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .copy_from_host_range(&position, &pool.position, index)?;
         }
         self.slots[index].recurrent_index = 0;
+        self.slots[index].replay = RecurrentReplay::default();
         self.slots[index].position = initial.position;
         self.slots[index].ngram_context = ngram_context;
         Ok(())
@@ -3644,6 +3692,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
+        self.slots[index].replay = RecurrentReplay::default();
         self.slots[index].state = SlotState::Free;
         self.generations[index] = self.generations[index]
             .checked_add(1)
@@ -3719,6 +3768,13 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn step(&mut self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
         self.context.make_current()?;
         self.validate_batch(batch)?;
+        if self.step_kind.get().is_prefill() {
+            let slots: Vec<_> = batch
+                .iter()
+                .map(|decode| decode.request.slot_index())
+                .collect();
+            self.apply_deferred_prefixes(&slots)?;
+        }
         for decode in batch {
             let index = decode.request.slot_index();
             self.slots[index].begin_step(StepKind::Reference)?;
@@ -3727,7 +3783,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.synchronize()?;
             Ok(())
         }) {
-            if self.gdn_snapshots == GdnSnapshots::Final {
+            if self.gdn_snapshots.final_only() {
                 let _ = self.stream.synchronize();
             }
             for decode in batch {
@@ -3736,6 +3792,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             return Err(error);
         }
+        self.finish_recurrent_verify(batch);
         self.collect_outputs(batch)
     }
 
@@ -4191,6 +4248,13 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<StepTiming, ExecutorError> {
         self.context.make_current()?;
         self.validate_batch(batch)?;
+        if self.step_kind.get().is_prefill() {
+            let slots: Vec<_> = batch
+                .iter()
+                .map(|decode| decode.request.slot_index())
+                .collect();
+            self.apply_deferred_prefixes(&slots)?;
+        }
         for decode in batch {
             let index = decode.request.slot_index();
             self.slots[index].begin_step(self.step_kind.get())?;
@@ -4256,7 +4320,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.mtp_step.set(false);
         if let Err(error) = result {
             self.timed_kernels.borrow_mut().clear();
-            if self.gdn_snapshots == GdnSnapshots::Final {
+            if self.gdn_snapshots.final_only() {
                 let _ = self.stream.synchronize();
             }
             for decode in batch {
@@ -4265,6 +4329,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             return Err(error);
         }
+        self.finish_recurrent_verify(batch);
         result
     }
 
@@ -4622,7 +4687,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 slot_index as i32 + 1;
             self.staging.conv_accepted.as_mut_slice()?[request_index] = 1;
             self.staging.recurrent_accepted.as_mut_slice()?[request_index] =
-                if self.gdn_snapshots == GdnSnapshots::Final {
+                if self.gdn_snapshots.final_only() {
                     1
                 } else {
                     slot.recurrent_index as i32 + 1
@@ -4631,7 +4696,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.staging.recurrent_indices.as_mut_slice()?
                     [request_index * MAX_TOKENS + logical] = (1
                     + slot_index * self.gdn_snapshots.depth()
-                    + if self.gdn_snapshots == GdnSnapshots::Final {
+                    + if self.gdn_snapshots.final_only() {
                         if logical == 1 {
                             1 - slot.recurrent_index
                         } else {
@@ -4640,6 +4705,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                     } else {
                         logical
                     }) as i32;
+            }
+            if self.gdn_snapshots == GdnSnapshots::FinalDeferred
+                && !self.step_kind.get().is_prefill()
+            {
+                let next = 1 - slot.replay.input_bank;
+                self.staging.causal_conv_indices.as_mut_slice()?[request_index * MAX_TOKENS + 1] =
+                    next as i32;
+                self.staging.recurrent_indices.as_mut_slice()?
+                    [request_index * MAX_TOKENS + 2..request_index * MAX_TOKENS + 5]
+                    .copy_from_slice(&[
+                        next as i32,
+                        slot.replay.input_bank as i32,
+                        slot.replay.prefix as i32,
+                    ]);
             }
             for token in 0..token_count {
                 let target = &mut self.staging.inputs.as_mut_slice()?
@@ -5640,7 +5719,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if (matches!(
             self.gdn_kernels,
             GdnKernels::FusedExact | GdnKernels::FusedBatch
-        ) || self.gdn_snapshots == GdnSnapshots::Final)
+        ) || self.gdn_snapshots.final_only())
             && !self.step_kind.get().is_prefill()
         {
             let replay = states.replay.as_ref();
@@ -5658,7 +5737,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.kernels["gdn_conv_prepare"]
                     .variants
                     .iter()
-                    .find(|build| build.name == "final")
+                    .find(|build| {
+                        build.name
+                            == if self.gdn_snapshots == GdnSnapshots::FinalDeferred {
+                                "deferred"
+                            } else {
+                                "final"
+                            }
+                    })
                     .ok_or_else(|| {
                         ExecutorError::Manifest("gdn_conv_prepare needs the final build".to_owned())
                     })?
@@ -5698,7 +5784,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (CONV_DIM as i64).into(),
                 ],
             )?;
-            let recurrent_name = if replay.is_some() {
+            let recurrent_name = if self.gdn_snapshots == GdnSnapshots::FinalDeferred {
+                "gdn_recurrent_deferred"
+            } else if replay.is_some() {
                 "gdn_recurrent_final"
             } else {
                 "gdn_recurrent_prepared"
@@ -7195,34 +7283,33 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let slot_index = decode.request.slot_index();
                 let slot = self.slots[slot_index];
                 let token_count = decode.token_count();
-                let diagnostic = if self.gdn_snapshots == GdnSnapshots::Final
-                    && !slot.pending_kind()?.is_prefill()
-                {
-                    if let Some(pool) = self.states[position].gdn() {
-                        let candidate = read_range::<f32>(
-                            &self.stream,
-                            &pool.recurrent,
-                            (1 + slot_index * 2 + 1 - slot.recurrent_index)
-                                * RECURRENT_STATE_ELEMENTS,
-                            RECURRENT_STATE_ELEMENTS,
-                        )?;
-                        Some((
-                            candidate,
-                            self.context.allocate::<f32>(RECURRENT_STATE_ELEMENTS)?,
-                        ))
+                let diagnostic =
+                    if self.gdn_snapshots.final_only() && !slot.pending_kind()?.is_prefill() {
+                        if let Some(pool) = self.states[position].gdn() {
+                            let candidate = read_range::<f32>(
+                                &self.stream,
+                                &pool.recurrent,
+                                (1 + slot_index * 2 + 1 - slot.recurrent_index)
+                                    * RECURRENT_STATE_ELEMENTS,
+                                RECURRENT_STATE_ELEMENTS,
+                            )?;
+                            Some((
+                                candidate,
+                                self.context.allocate::<f32>(RECURRENT_STATE_ELEMENTS)?,
+                            ))
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
+                    };
                 let mut snapshots = Vec::with_capacity(token_count);
                 for token in 0..token_count {
                     let compact = self.scratch.output_compact[slot_index][token];
                     let output = position * MAX_REQUESTS * MAX_TOKENS + compact;
-                    let final_only = self.gdn_snapshots == GdnSnapshots::Final;
+                    let final_only = self.gdn_snapshots.final_only();
                     let diagnostic_row = if let Some((candidate, replayed)) = &diagnostic {
-                        self.stage_replay(&[(slot_index, token + 1)], true)?;
+                        self.stage_replay(&[(slot_index, token + 1)], ReplayTarget::Diagnostic)?;
                         self.launch_replay(self.states[position].gdn().expect("GDN"), 1, replayed)?;
                         let row =
                             read_range::<f32>(&self.stream, replayed, 0, RECURRENT_STATE_ELEMENTS)?;
@@ -7477,12 +7564,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 })
                 .collect();
             if !rejected.is_empty() {
-                let replayed = self.stage_replay(&rejected, false).and_then(|()| {
-                    for pool in self.states.iter().filter_map(LayerPools::gdn) {
-                        self.launch_replay(pool, rejected.len() as u32, &pool.recurrent)?;
-                    }
-                    Ok(())
-                });
+                let replayed = self
+                    .stage_replay(&rejected, ReplayTarget::Candidate)
+                    .and_then(|()| {
+                        for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                            self.launch_replay(pool, rejected.len() as u32, &pool.recurrent)?;
+                        }
+                        Ok(())
+                    });
                 if let Err(error) = replayed {
                     let _ = self.stream.synchronize();
                     return Err(error);
@@ -7518,21 +7607,61 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
+    fn finish_recurrent_verify(&mut self, batch: &[DecodeRequest]) {
+        if self.gdn_snapshots == GdnSnapshots::FinalDeferred && !self.step_kind.get().is_prefill() {
+            for decode in batch {
+                let replay = &mut self.slots[decode.request.slot_index()].replay;
+                replay.input_bank = 1 - replay.input_bank;
+                replay.prefix = 0;
+            }
+        }
+    }
+
+    fn apply_deferred_prefixes(&mut self, slots: &[usize]) -> Result<(), ExecutorError> {
+        let rows: Vec<_> = slots
+            .iter()
+            .filter_map(|&slot| {
+                let count = self.slots[slot].replay.prefix;
+                (count > 0).then_some((slot, count))
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let result = (|| {
+            self.stage_replay(&rows, ReplayTarget::Committed)?;
+            for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                self.launch_replay(pool, rows.len() as u32, &pool.recurrent)?;
+            }
+            self.stream.synchronize()?;
+            Ok::<_, ExecutorError>(())
+        })();
+        if let Err(error) = result {
+            let _ = self.stream.synchronize();
+            return Err(error);
+        }
+        for (slot, _) in rows {
+            self.slots[slot].replay.prefix = 0;
+        }
+        Ok(())
+    }
+
     fn stage_replay(
         &mut self,
         rows: &[(usize, usize)],
-        diagnostic: bool,
+        target: ReplayTarget,
     ) -> Result<(), ExecutorError> {
         let indices = self.staging.replay_indices.as_mut_slice()?;
         let lengths = self.staging.replay_lengths.as_mut_slice()?;
         for (row, &(slot, count)) in rows.iter().enumerate() {
             let bank = self.slots[slot].recurrent_index;
             indices[row * MAX_TOKENS] = (1 + slot * 2 + bank) as i32;
-            indices[row * MAX_TOKENS + 1] = if diagnostic {
-                0
-            } else {
-                (1 + slot * 2 + 1 - bank) as i32
+            indices[row * MAX_TOKENS + 1] = match target {
+                ReplayTarget::Candidate => (1 + slot * 2 + 1 - bank) as i32,
+                ReplayTarget::Diagnostic => 0,
+                ReplayTarget::Committed => indices[row * MAX_TOKENS],
             };
+            indices[row * MAX_TOKENS + 2] = self.slots[slot].replay.input_bank as i32;
             lengths[row] = count as i32;
         }
         self.stream
@@ -7549,8 +7678,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         target: &DeviceBuffer<'ctx, f32>,
     ) -> Result<(), ExecutorError> {
         let inputs = pool.replay.as_ref().expect("final storage");
-        self.launch(
+        let spec = &self.kernels["gdn_recurrent_replay"];
+        let spec = if self.gdn_snapshots == GdnSnapshots::FinalDeferred {
+            spec.variants
+                .iter()
+                .find(|build| build.name == "deferred")
+                .expect("validated deferred replay")
+        } else {
+            spec
+        };
+        self.launch_spec(
             "gdn_recurrent_replay",
+            spec,
             1,
             batch,
             1,
@@ -7619,8 +7758,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot.ngram_context.copy_from_slice(&context);
         }
         let slot = &mut self.slots[index];
-        slot.recurrent_index = if self.gdn_snapshots == GdnSnapshots::Final {
-            if prefill {
+        let deferred = self.gdn_snapshots == GdnSnapshots::FinalDeferred;
+        let partial = !prefill && accepted + 1 < self.scratch.output_tokens[index];
+        slot.replay.prefix = if deferred && partial { accepted + 1 } else { 0 };
+        slot.recurrent_index = if self.gdn_snapshots.final_only() {
+            if prefill || (deferred && partial) {
                 slot.recurrent_index
             } else {
                 1 - slot.recurrent_index
@@ -8282,8 +8424,8 @@ impl<'ctx> StatePools<'ctx> {
             + 4 * ((1 + MAX_REQUESTS * snapshots.depth()) * RECURRENT_STATE_ELEMENTS
                 + snapshots.depth() * RECURRENT_STATE_ELEMENTS)
             + 8 * (MAX_REQUESTS + 1)
-            + if snapshots == GdnSnapshots::Final {
-                ReplayInputs::DEVICE_BYTES
+            + if snapshots.final_only() {
+                ReplayInputs::DEVICE_BYTES * snapshots.input_banks()
             } else {
                 0
             }
@@ -8292,13 +8434,14 @@ impl<'ctx> StatePools<'ctx> {
     fn new(ctx: &'ctx Context, snapshots: GdnSnapshots) -> Result<Self, ExecutorError> {
         Ok(Self {
             snapshots,
-            replay: if snapshots == GdnSnapshots::Final {
+            replay: if snapshots.final_only() {
                 Some(ReplayInputs {
-                    q: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 2048)?,
-                    k: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 2048)?,
-                    v: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 6144)?,
-                    decay: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 48)?,
-                    beta: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 48)?,
+                    q: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 2048 * snapshots.input_banks())?,
+                    k: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 2048 * snapshots.input_banks())?,
+                    v: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 6144 * snapshots.input_banks())?,
+                    decay: ctx
+                        .allocate(MAX_REQUESTS * MAX_TOKENS * 48 * snapshots.input_banks())?,
+                    beta: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 48 * snapshots.input_banks())?,
                 })
             } else {
                 None
