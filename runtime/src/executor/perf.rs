@@ -232,7 +232,7 @@ pub fn unaccounted_seconds(steps: &[StepTiming]) -> Option<f64> {
 }
 
 /// Synthetic hidden-state source. Random mode probes the model router before
-/// falling back to seeded uniform routing if all rows pick the same expert set.
+/// falling back to seeded uniform routing below half the uniform expectation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PerfInputs {
     #[default]
@@ -302,6 +302,21 @@ pub struct LayerRouting {
     pub layer: u32,
     pub pairs: usize,
     pub distinct_experts: usize,
+    pub expected_distinct_experts: f64,
+}
+
+impl LayerRouting {
+    pub fn uniform_expectation_fraction(&self) -> f64 {
+        self.distinct_experts as f64 / self.expected_distinct_experts
+    }
+
+    pub fn status(&self) -> &'static str {
+        if self.uniform_expectation_fraction() < 0.5 {
+            "partial-collapse"
+        } else {
+            "uniform-range"
+        }
+    }
 }
 
 fn routing_count(layer: u32, ids: &[i32]) -> Result<LayerRouting, ExecutorError> {
@@ -318,6 +333,7 @@ fn routing_count(layer: u32, ids: &[i32]) -> Result<LayerRouting, ExecutorError>
         layer,
         pairs: ids.len(),
         distinct_experts: seen.iter().filter(|&&x| x).count(),
+        expected_distinct_experts: 512.0 * (1.0 - (511.0_f64 / 512.0).powf(ids.len() as f64)),
     })
 }
 
@@ -329,6 +345,8 @@ pub struct PerfReport {
     pub routing_source: &'static str,
     /// One untimed eager probe after the benchmark, using the same input rows.
     pub routing: Vec<LayerRouting>,
+    /// Discarded model-router trial, retained when seeded fallback is used.
+    pub model_router_routing: Vec<LayerRouting>,
     /// True above `MAX_TOKENS`: steps ran the generation prefill path
     /// (`bench_step_prefill`), not the decode step.
     pub prefill: bool,
@@ -488,10 +506,7 @@ pub(super) fn run_perf_with_executor(
         )?;
         let logits = super::read_range(
             &executor.stream,
-            executor
-                .perf_router_logits
-                .get(position)
-                .unwrap_or(&executor.scratch.router_logits[position]),
+            &executor.scratch.router_logits[position],
             0,
             requests * tokens * 512,
         )?;
@@ -502,6 +517,26 @@ pub(super) fn run_perf_with_executor(
         }
         routing.push(routing_count(layer, &ids)?);
     }
+    let streams = if executor.pipeline_payload || executor.head_active() {
+        &executor.scratch.streams_a
+    } else {
+        &executor.scratch.streams_b
+    };
+    for (name, buffer, width) in [
+        ("final streams", streams, HC_WIDTH),
+        (
+            "last layer MoE output",
+            &executor.scratch.pending_block,
+            super::HIDDEN_SIZE,
+        ),
+    ] {
+        let rows = super::read_range(&executor.stream, buffer, 0, requests * tokens * width)?;
+        if rows.iter().any(|bits| bits & 0x7f80 == 0x7f80) {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "perf routing: non-finite {name}"
+            )));
+        }
+    }
     executor.commit_many(&commits)?;
     for decode in &batch {
         executor.release(decode.request)?;
@@ -509,12 +544,12 @@ pub(super) fn run_perf_with_executor(
     let fallback = inputs == PerfInputs::Random
         && executor.perf_router_logits.is_empty()
         && requests * tokens > 1
-        && routing.iter().any(|row| row.distinct_experts <= 10);
+        && routing.iter().any(|row| row.status() == "partial-collapse");
     if fallback {
         // Discard the degenerate timings and restart fresh requests and graph buckets.
         // Keep the real router GEMM cost, but give top10 seeded synthetic logits.
         eprintln!(
-            "perf random routing collapsed to <=10 experts in a layer; restarting with seeded uniform top10 routing"
+            "perf random routing partial-collapse below 50% of uniform expectation; restarting with seeded uniform top10 routing"
         );
         executor.graphs.clear();
         executor.cuda_graph = cuda_graph;
@@ -530,7 +565,7 @@ pub(super) fn run_perf_with_executor(
             executor.footprint.step_scratch += logits.len() * 2;
             executor.perf_router_logits.push(buffer);
         }
-        return run_perf_with_executor(
+        let mut report = run_perf_with_executor(
             executor,
             tokens,
             requests,
@@ -538,7 +573,9 @@ pub(super) fn run_perf_with_executor(
             warmup_steps,
             benchmark_steps,
             timing,
-        );
+        )?;
+        report.model_router_routing = routing;
+        return Ok(report);
     }
     let routing_source = if executor.perf_router_logits.is_empty() {
         "model-router"
@@ -557,6 +594,7 @@ pub(super) fn run_perf_with_executor(
         inputs,
         routing_source,
         routing,
+        model_router_routing: Vec::new(),
         prefill,
         warmup_steps,
         timing,
@@ -762,6 +800,23 @@ mod input_tests {
         }
         assert!(routing_count(0, &ids).unwrap().distinct_experts > 380);
         assert_ne!(logits, uniform_router_logits(80, &mut state));
+    }
+
+    #[test]
+    fn routing_expectation_labels_partial_collapse_at_large_m() {
+        for (rows, expected) in [(5, 47.6805), (40, 277.7683), (80, 404.8428)] {
+            let ids: Vec<_> = (0..rows * 10).map(|p| p % 512).collect();
+            let row = routing_count(0, &ids).unwrap();
+            assert!((row.expected_distinct_experts - expected).abs() < 0.0001);
+            assert_eq!(row.status(), "uniform-range");
+            let below = (row.expected_distinct_experts * 0.5).floor() as i32;
+            let ids: Vec<_> = (0..rows * 10).map(|p| p % below).collect();
+            assert_eq!(routing_count(0, &ids).unwrap().status(), "partial-collapse");
+            let ids: Vec<_> = (0..rows * 10).map(|p| p % (below + 1)).collect();
+            assert_eq!(routing_count(0, &ids).unwrap().status(), "uniform-range");
+        }
+        let ids: Vec<_> = (0..800).map(|p| p % 40).collect();
+        assert_eq!(routing_count(0, &ids).unwrap().status(), "partial-collapse");
     }
 
     #[test]

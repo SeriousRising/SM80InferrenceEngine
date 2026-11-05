@@ -36,7 +36,14 @@ These are arithmetic estimates, not observed routing or measured bandwidth.
 Floors use 1.2 TB/s and exclude activations and split-K traffic. Uniform-routing
 rank floors exceed the measured zero-input times. This invalidates that traffic
 model for those receipts; it does not prove bandwidth above the hardware limit.
-Obtain observed distinct-expert counts before estimating a new rank floor.
+At 2,764,800 bytes per expert, the per-rank uniform floors are 2.66 ms
+(M=5, 24 layers), 15.45 ms (M=40, 24 layers), and 26.21 ms (M=80, 28 layers),
+against zero-input measurements of 1.21, 3.15, and 6.86 ms. Under this one-fetch
+weight-traffic model, those zero-input times permit at most about 22, 57, and
+106 distinct experts per layer on average, respectively. These are inferred
+upper bounds, not observed routing counts. Record zero-mode counts at r1, r8,
+and r16 before estimating a new rank floor. Do not report percent-of-floor
+from zero-input runs against a uniform-routing floor.
 Actual traffic can also exceed distinct-expert bytes through repeated tiles,
 K-slice boundaries, and cache misses. A distinct-expert floor assumes each
 matrix and scale is fetched once from HBM, without claiming that happens.
@@ -129,6 +136,8 @@ of earlier matching lanes in its own warp. Thus rank reads fall to
 18/2,304/9,600 at M=5/40/80. The expert-count phase adds
 512 * ceil(P/32) packed-count reads, and shared initialization grows with P.
 There are five block barriers. The declared static shared arrays total 27,684 bytes.
+A device trap rejects more than 800 pairs or a block size other than 256;
+a Rust compile-time assertion keeps `MAX_PAIRS` within that capacity.
 The extra histogram work is why even the small-M gain needs measurement.
 
 This candidate changes integer metadata only. Readable sorted ids, block
@@ -167,15 +176,29 @@ sample of real prompts or a learned hidden-state distribution.
 
 After timed steps, one extra eager, untimed step copies the actual selected ids
 into existing per-layer history scratch. The harness downloads that sample and
-checks router logits are finite. No diagnostic copy or download appears in a
+checks the real router GEMM logits in every layer, final stream rows, and the
+last layer's MoE output are finite, including when synthetic fallback supplies
+top10's logits. No diagnostic copy or download appears in a
 measured step or captured graph. JSON adds `perf_inputs`, `perf_input_seed`,
 `routing_source`, `routing_sample="untimed_post_benchmark"`, and `routing` rows
-with `layer`, `pairs`, and `distinct_experts`. The log prints the same source
-and per-layer counts. The probe is a separate state-advanced sample, not a
-claim that every timed step had identical routing. Context capacity includes
+with `layer`, `pairs`, `distinct_experts`, `expected_distinct_experts`,
+`uniform_expectation_fraction`, and `status`. The log prints the same source,
+counts, expectation, fraction, and status for every layer. JSON also retains
+the discarded trial's rows in `model_router_routing` when fallback is used.
+The probe is a separate state-advanced sample, not a claim that every timed step had identical routing. Context capacity includes
 this one extra step.
 
-If random mode's multi-row probe touches <=10 experts in any layer, the
+The collapse gate uses the independent-pair uniform expectation
+`512 * (1 - (511/512)^(10*M))`, which gives 47.7, 277.8, and 404.8 experts at
+M=5, 40, and 80. The distinct-top10-per-token expectation used in the traffic
+table is slightly higher at 48.1, 279.4, and 406.3. These formulas describe
+different sampling assumptions. Both show why 40 distinct experts at 800 pairs
+is collapsed, despite exceeding the old ten-expert threshold.
+
+Each layer below 50% of the independent-pair expectation is labeled
+`status="partial-collapse"`; the others are `uniform-range`. This threshold
+screens concentration, not proof that model activations follow a uniform law.
+If random mode's multi-row probe has partial collapse in any layer, the
 harness discards that entire trial and restarts fresh requests. It clears
 existing graphs and preuploads seeded synthetic router logits for every layer.
 Partial Fisher-Yates sampling chooses ten distinct experts per row, without
@@ -190,9 +213,12 @@ Fallback buffers cost `layers * M * 512 * 2` bytes, at most 2,293,760 bytes for
 One-row trials cannot diagnose cross-row collapse and keep the model router.
 
 Only the post-benchmark sample is inspected. Less extreme expert concentration
-is reported, not flattened. Compare counts and sources between A and B and
-with captured traffic before extrapolating to serving. Fallback changes the
-synthetic workload, not serving numerics or the meaning of zero-input history.
+is reported, not flattened. A returned fallback sample below the threshold is
+still labeled `partial-collapse` and fails the recipe's realistic-routing gate.
+The discarded model-router sample remains in JSON and the log as collapse
+evidence; fallback never makes that original sample realistic. Compare counts
+and sources between A and B and with captured traffic before extrapolating to
+serving. Fallback changes the synthetic workload, not serving numerics or the meaning of zero-input history.
 
 ## CPU evidence and remaining device checks
 
@@ -200,10 +226,26 @@ Rust mocks cover flag defaults, invalid combinations, random row generation,
 finite fallback logits, distinct selections and weight ranges, observed counts,
 fallback graph recapture, unchanged timed launch plans, both manifest versions,
 and Marlin argument flow at M=5/40/80. `tests/test_marlin_alignment.py` compiles
-the actual new CUDA function body as C++20 with cooperative-block CPU intrinsic
-shims. Sixty layouts cover every loop boundary, repeated experts, adjacent
-packed halves, invalid ids, all-invalid input, stable order, and poisoned tails.
+the actual new CUDA function body as C++20 with CPU intrinsic shims using
+separate 32-thread warp barriers and explicit 256-thread block barriers. Sixty
+layouts cover every loop boundary, repeated experts, adjacent packed halves, invalid ids, all-invalid input, stable order, and poisoned tails.
 This checks integer logic, not CUDA code generation or GPU memory ordering.
+
+The fix round killed and reverted all three requested mutations. Removing the
+pre-scatter barrier failed the stable sorted-id assertion (SIGABRT); removing
+either `expert < experts` guard failed at runtime (SIGSEGV). Pattern 4 includes
+invalid ids -1, 512, 70000, and -5. The restored kernel passes all 60 layouts.
+New Rust regressions reject real non-finite router logits during fallback,
+non-finite final streams, and non-finite last-layer MoE output. They retain the
+40-of-800 collapsed model sample after fallback and check both sides of the
+50% threshold at M=5/40/80. A download-count assertion confines downloads to
+the untimed probe.
+
+A local dummy-process check reproduced the original first-cell exit status
+143. The corrected serving recipe completed all 12 cells, preserved a benchmark
+failure's status 7 through EXIT cleanup, and rejected a panic log. All six
+shell blocks passed `bash -n`; the routing gate rejected 40-of-800 and accepted
+400-of-800. This did not start an inference server or access a GPU host.
 
 `tools/test_marlin_moe.py` checks both device aligns against the serial layout
 oracle, including 800-pair collisions and seeded distinct-top10 routing. It
@@ -215,7 +257,7 @@ broken interpreter BF16-product path. A CPU mock does not certify those gates.
 
 The final CPU gates passed with the requested Cargo homes and
 `CARGO_TARGET_DIR=.../.local/cargo-target-yyy`: fmt, clippy with warnings denied,
-and Rust 415 passed / 19 ignored across all suites. Python discovery ran 165
+and Rust 419 passed / 19 ignored across all suites. Python discovery ran 165
 checks, with 143 passed and 22 skipped. The Triton venv ran 13 focused
 kernel/manifest checks, including the 60-layout CPU CUDA-body test. GPU tests
 and CUDA compilation were not run because this checkout has no nvcc and the
@@ -283,6 +325,21 @@ for requests in 1 8 16; do
           --perf-tokens 5 --perf-requests "$requests" --perf-warmup 3 --bench 20 \
           --timing-json "../.local/timing/yyy-rank$rank-r$requests-$timing-$order.json" \
           > "../.local/timing/yyy-rank$rank-r$requests-$timing-$order.log" 2>&1
+        python3 - "../.local/timing/yyy-rank$rank-r$requests-$timing-$order.json" <<'PY_GATE'
+import json, math, sys
+profile = json.load(open(sys.argv[1]))
+assert profile["perf_inputs"] == "random"
+for trial in ("model_router_routing", "routing"):
+    for row in profile[trial]:
+        expected = 512 * (1 - (511 / 512) ** row["pairs"])
+        print(trial, row["layer"], row["distinct_experts"], expected, row["status"])
+        assert math.isclose(row["expected_distinct_experts"], expected)
+        collapsed = row["distinct_experts"] < 0.5 * expected
+        assert (row["status"] == "partial-collapse") == collapsed
+        if trial == "routing":
+            assert not collapsed, "partial-collapse is not realistic routing"
+assert profile["routing"], "missing observed routing"
+PY_GATE
       done
     done
   done
@@ -293,9 +350,37 @@ Require the same routing source, seed, and sample counts for each A/B cell.
 Record eager align median, expert GEMM median, MoE family, whole-step median,
 launch counts, and unaccounted time. Graph runs must have 20/20 timed replays
 and empty per-kernel arrays. Repeat ABBA before accepting a win. Rerun the
-zero-input control once per shape to connect to the historical receipts, but
-do not combine it with random rows in one speedup. Do not claim improvement
-from lower align time alone if whole-step or serving regresses.
+zero-input control on both ranks at r1/r8/r16 t5 to connect to the historical
+receipts. Retain and print every layer's observed routing counts from each
+JSON. Do not combine zero inputs with random rows in one speedup and do not
+claim percent-of-floor from the zero-input controls.
+
+```sh
+for requests in 1 8 16; do
+  for rank in 0 1; do
+    RANGE=(--package ../.local/packages/layers0-27.ref.qep --layers 0-27 --device 0)
+    if [ "$rank" = 1 ]; then
+      RANGE=(--package ../.local/packages/layers24-47.ref.qep --layers 28-47 --final-head --device 1)
+    fi
+    out="../.local/timing/yyy-zero-rank$rank-r$requests"
+    cargo run --release --bin layer0-run -- "${COMMON[@]}" "${RANGE[@]}" \
+      --moe-align legacy --perf-step --perf-inputs zero --perf-tokens 5 \
+      --perf-requests "$requests" --perf-warmup 3 --bench 20 \
+      --timing-json "$out.json" > "$out.log" 2>&1
+    python3 - "$out.json" <<'PY_ZERO'
+import json, sys
+profile = json.load(open(sys.argv[1]))
+assert profile["perf_inputs"] == "zero" and profile["routing_source"] == "model-router"
+assert profile["routing"], "missing zero-mode routing evidence"
+for row in profile["routing"]:
+    print(sys.argv[1], row["layer"], row["pairs"], row["distinct_experts"],
+          row["expected_distinct_experts"], row["status"])
+PY_ZERO
+  done
+done
+```
+
+Do not claim improvement from lower align time alone if whole-step or serving regresses.
 
 Run the same eight layers0-3 captures in both modes. This flag must preserve
 all verdicts and native outputs relative to legacy. Under the current best
@@ -339,11 +424,11 @@ for batch in 1 8 16; do
       echo 'Port 18431 already has a healthy server; choose a private port.' >&2
       exit 1
     fi
-    cargo run --release --bin sm80-serve -- "${ENGINE[@]}" --moe-align "$align" \
+    "${CARGO_TARGET_DIR:-target}/release/sm80-serve" "${ENGINE[@]}" --moe-align "$align" \
       --listen 127.0.0.1:18431 --max-batch "$batch" --batched-prefill --pp-pipeline-mtp \
       > "$log" 2>&1 &
     server=$!
-    trap 'kill -TERM "$server" 2>/dev/null || true' EXIT
+    trap 'kill -TERM "$server" 2>/dev/null || true; wait "$server" || [ $? -eq 143 ]' EXIT
     healthy=0
     for attempt in $(seq 1 600); do
       if curl -fsS http://127.0.0.1:18431/health >/dev/null; then healthy=1; break; fi
@@ -355,19 +440,23 @@ for batch in 1 8 16; do
       --label "native-yyy-b$batch-$order" --cells "$cells" --sampling greedy-nothink \
       --output ".local/generation/yyy-bench-b$batch-$order.json")
     kill -TERM "$server"
-    wait "$server"
+    wait "$server" || [ $? -eq 143 ]
     trap - EXIT
+    if rg -i 'panic|panicked' "$log"; then exit 1; fi
   done
 done
 ```
 
-Require errors=0, healthy shutdown, memory headroom on both ranks, and no
-material c1 regression. Record c1/c8/c16 aggregate tok/s, per-user decode
-median, acceptance, and graph counters. Capture the server's `generated_ids`
+Require errors=0, exited by SIGTERM, no panic in log, memory headroom on both
+ranks, and no material c1 regression. Record c1/c8/c16 aggregate tok/s, per-user
+decode median, acceptance, and graph counters. Capture the server's `generated_ids`
 for every prompt and compare the six solo replies exactly between legacy and
 warp. Compare concurrent ids within repeated controls as well; batch timing can
 vary even within one mode. Any cross-mode divergence needs a same-shape replay
 with recorded margins, rather than attributing a mismatch to concurrency.
+Both normal shutdown and the failure-path EXIT trap reap only the server
+started by this cell and accept SIGTERM's wait status 143 under `set -e`.
+An early process death still fails the health or benchmark gate.
 Run exact same-prompt sm80-generate controls with and without MTP:
 
 ```sh

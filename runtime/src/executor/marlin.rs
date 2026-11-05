@@ -226,6 +226,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         align: MoeAlign,
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
+        const _: () = assert!(MAX_PAIRS <= 800);
         self.launch_preprocess(
             stream,
             align.kernel(),

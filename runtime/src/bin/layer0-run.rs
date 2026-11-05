@@ -752,11 +752,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                 PERF_INPUT_SEED,
                 report.routing_source
             );
-            for row in &report.routing {
-                eprintln!(
-                    "perf routing layer={} pairs={} distinct_experts={}",
-                    row.layer, row.pairs, row.distinct_experts
-                );
+            for (trial, rows) in [
+                ("measured", &report.routing),
+                ("discarded-model-router", &report.model_router_routing),
+            ] {
+                for row in rows {
+                    eprintln!(
+                        "perf routing trial={} layer={} pairs={} distinct_experts={} expected_distinct_experts={:.1} uniform_expectation_fraction={:.3} status={}",
+                        trial,
+                        row.layer,
+                        row.pairs,
+                        row.distinct_experts,
+                        row.expected_distinct_experts,
+                        row.uniform_expectation_fraction(),
+                        row.status()
+                    );
+                }
             }
             if let Some(path) = arguments.timing_json {
                 let mut value = timing_json(&report.timing, Some(&report.benchmark));
@@ -765,9 +776,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 value["perf_input_seed"] = json!(PERF_INPUT_SEED);
                 value["routing_sample"] = json!("untimed_post_benchmark");
                 value["routing_source"] = json!(report.routing_source);
-                value["routing"] = json!(report.routing.iter().map(|row| json!({
-                    "layer": row.layer, "pairs": row.pairs, "distinct_experts": row.distinct_experts,
-                })).collect::<Vec<_>>());
+                for (key, rows) in [
+                    ("routing", &report.routing),
+                    ("model_router_routing", &report.model_router_routing),
+                ] {
+                    value[key] = json!(rows.iter().map(|row| json!({
+                        "layer": row.layer, "pairs": row.pairs, "distinct_experts": row.distinct_experts,
+                        "expected_distinct_experts": row.expected_distinct_experts,
+                        "uniform_expectation_fraction": row.uniform_expectation_fraction(),
+                        "status": row.status(),
+                    })).collect::<Vec<_>>());
+                }
                 value["layers"] = json!(report.layers);
                 value["tokens"] = json!(report.tokens);
                 value["requests"] = json!(requests);

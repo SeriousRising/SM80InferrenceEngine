@@ -318,6 +318,7 @@ extern "C" __global__ void marlin_moe_align8_warp(
   __shared__ int offsets[experts + 1];
   __shared__ int warp_sums[8];
   const int pairs = tokens * 10;
+  if (pairs > max_warps * 32 || blockDim.x != 256) __trap();
   const int warps = (pairs + 31) / 32;
   const int tid = threadIdx.x;
   const int lane = tid % 32;

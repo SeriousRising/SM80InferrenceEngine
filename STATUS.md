@@ -25,9 +25,17 @@ No cold-prefill, long-context, concurrency or quality evaluation has run yet. Th
 
 ## Stable Marlin alignment and seeded perf routing (Unit YYY, CPU complete)
 
-`--perf-step --perf-inputs random` stages seeded finite BF16 rows, reports observed distinct experts per layer, and restarts collapsed trials with explicitly labeled seeded uniform top-10 routing. Zero inputs remain byte-identical. `--moe-align warp` is opt-in on all three runners and preserves the legacy sorted/padded layout while replacing the quadratic stable-rank scan with warp histograms. Marlin GEMM arithmetic, configs, and reduction order are unchanged. The default remains Unit RR's align, including support for old nine-entry Marlin manifests. Layer0 stays at 34 kernels; the new Marlin set has ten entries.
+The review fix round checks real router logits during fallback plus final
+streams and the last MoE output. JSON retains discarded model routing and
+labels layers below half the uniform expectation `partial-collapse`. The
+operator recipe gates routing, records zero-mode r1/r8/r16 counts, and reaps
+SIGTERM exits without stopping after its first cell. Warp capacity is guarded
+on device and at Rust compile time. All three requested alignment mutations
+were killed and reverted with the per-warp CPU shims and expanded invalid ids.
 
-The diagnosis corrects Unit XXX's comparison of per-layer expected MoE traffic with per-rank measured times. Its 9.1/20.4/13.7% ratios are not rank bandwidth efficiencies, and zero-input routing needs observation before a new floor is credible. The align's supplied 0.9114 ms at M=80 is a savings ceiling, not a measured gain. Rust fmt/clippy pass with 415 tests passed/19 ignored. Python ran 165 tests, with 143 passed/22 skipped; 13 focused kernel/manifest checks pass in the Triton venv, including 60 CPU executions of the actual new CUDA align body against a serial layout oracle. Native CUDA build and exact chain parity remain unverified. No GPU host was accessed. [docs/moe-large-m.md](docs/moe-large-m.md) contains the arithmetic, fallback contract, S=28 both-rank ABBA r1/r8/r16 t5 recipe, layers0-3 gates, and c1/c8/c16 ids checks.
+`--perf-step --perf-inputs random` stages seeded finite BF16 rows, reports observed distinct experts per layer, and restarts collapsed trials with explicitly labeled seeded uniform top-10 routing. Zero mode retains byte-identical inputs and timed steps. The untimed probe adds downloads, rejects non-finite real router logits and final outputs, and needs one more step of `--max-context` positions. `--moe-align warp` is opt-in on all three runners and preserves the legacy sorted/padded layout while replacing the quadratic stable-rank scan with warp histograms. Marlin GEMM arithmetic, configs, and reduction order are unchanged. The default remains Unit RR's align, including support for old nine-entry Marlin manifests. Layer0 stays at 34 kernels; the new Marlin set has ten entries.
+
+The diagnosis corrects Unit XXX's comparison of per-layer expected MoE traffic with per-rank measured times. Its 9.1/20.4/13.7% ratios are not rank bandwidth efficiencies, and zero-input routing needs observation before a new floor is credible. The align's supplied 0.9114 ms at M=80 is a savings ceiling, not a measured gain. Rust fmt/clippy pass with 419 tests passed/19 ignored. Python ran 165 tests, with 143 passed/22 skipped; 13 focused kernel/manifest checks pass in the Triton venv, including 60 CPU executions of the actual new CUDA align body against a serial layout oracle. Native CUDA build and exact chain parity remain unverified. No GPU host was accessed. [docs/moe-large-m.md](docs/moe-large-m.md) contains the arithmetic, fallback contract, S=28 both-rank ABBA r1/r8/r16 t5 recipe, layers0-3 gates, and c1/c8/c16 ids checks.
 
 ## Configurable PP layer split (Unit VVV, merged 2026-11-05)
 

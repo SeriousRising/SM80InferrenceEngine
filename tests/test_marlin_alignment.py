@@ -20,6 +20,7 @@ HOST = r'''
 #include <bit>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -29,7 +30,12 @@ HOST = r'''
 #define __shared__ static
 struct Index { int x; };
 thread_local Index threadIdx;
+Index blockDim{256};
+void __trap() { std::abort(); }
 std::barrier block_barrier(256);
+std::barrier<> warp_barriers[] = {
+    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32),
+    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32)};
 std::array<int, 256> exchange;
 void __syncthreads() { block_barrier.arrive_and_wait(); }
 unsigned atomicAdd(uint32_t* p, unsigned x) {
@@ -40,19 +46,19 @@ int __ffs(unsigned x) { return std::countr_zero(x) + 1; }
 unsigned __match_any_sync(unsigned mask, int value) {
     assert(mask == 0xffffffff);
     exchange[threadIdx.x] = value;
-    __syncthreads();
+    warp_barriers[threadIdx.x / 32].arrive_and_wait();
     unsigned peers = 0;
     for (int lane = 0; lane < 32; ++lane)
         if (exchange[threadIdx.x / 32 * 32 + lane] == value) peers |= 1u << lane;
-    __syncthreads();
+    warp_barriers[threadIdx.x / 32].arrive_and_wait();
     return peers;
 }
 int __shfl_up_sync(unsigned mask, int value, int delta) {
     assert(mask == 0xffffffff);
     exchange[threadIdx.x] = value;
-    __syncthreads();
+    warp_barriers[threadIdx.x / 32].arrive_and_wait();
     int result = threadIdx.x % 32 >= delta ? exchange[threadIdx.x - delta] : value;
-    __syncthreads();
+    warp_barriers[threadIdx.x / 32].arrive_and_wait();
     return result;
 }
 #include "align_kernel.inc"
@@ -67,7 +73,7 @@ int main() {
             for (int p = 0; p < pairs; ++p) {
                 ids[p] = pattern == 0 ? rng() % 512 : pattern == 1 ? 511 :
                          pattern == 2 ? p % 2 : pattern == 3 ? p / 32 :
-                         pattern == 4 ? (p % 7 == 0 ? -1 : (p * 37) % 512) : -1;
+                         pattern == 4 ? (p % 7 < 4 ? std::array{-1, 512, 70000, -5}[p % 7] : (p * 37) % 512) : -1;
             }
             std::array<std::vector<int>, 512> by_expert;
             for (int p = 0; p < pairs; ++p)
