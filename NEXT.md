@@ -2,6 +2,10 @@
 
 Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA compute) with Kimi K3.1 Pro (high) delegates; hourly updates. GPU windows on VM131 need Cody's explicit approval (Maya serves his agents); until then all work is CPU-side and GPU checks are prepared as ready-to-run steps.
 
+## State (2026-11-05 14:30Z): consolidation (Cody chose option B)
+
+Final stack, main a81c176 re-measured fresh: c1 162.2, c8 494.2, c16 630.7, serial 160.0 tok/s vs vLLM 144.8 / 468.0 / 713.1 (1.12x / 1.05x / 0.88x), ids identical, reset PASS. Report: docs/program-report-2026-11.md. How to run: docs/serving-best.md. No unit in flight; open directions (expert-parallel c16, new small-M MoE kernel) are not started. Remaining program time: small low-risk units only.
+
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 
 | id | milestone | unit | evidence that proves done | state |
