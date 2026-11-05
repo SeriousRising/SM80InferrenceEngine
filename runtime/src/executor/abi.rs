@@ -26,11 +26,12 @@ pub(crate) const PLE_KERNEL_NAMES: [&str; 3] = ["ple_gate", "ple_short_conv", "p
 /// Required only when the final head (docs/rank1.md) is enabled.
 pub(crate) const HEAD_KERNEL_NAMES: [&str; 1] = ["lm_argmax"];
 
-pub(crate) const FUSED_HC_KERNEL_NAMES: [&str; 4] = [
+pub(crate) const FUSED_HC_KERNEL_NAMES: [&str; 5] = [
     "hc_combine_norm_partial",
     "hc_combine_norm_finish",
     "hc_down_epilogue",
     "hc_gated_mix_chunks",
+    "hc_combine_norm",
 ];
 
 pub(crate) const FUSED_GDN_KERNEL_NAMES: [&str; 2] = ["gdn_conv_prepare", "gdn_recurrent_prepared"];
@@ -57,6 +58,17 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("x_ptr", "*bf16"),
         ("weight_ptr", "*bf16"),
         ("out_ptr", "*bf16"),
+        ("eps", "fp32"),
+    ];
+    const HC_COMBINE_NORM: &[(&str, &str)] = &[
+        ("streams_ptr", "*bf16"),
+        ("block_ptr", "*bf16"),
+        ("injection_ptr", "*bf16"),
+        ("has_pending_ptr", "*i32"),
+        ("weight_ptr", "*bf16"),
+        ("combined_out_ptr", "*bf16"),
+        ("normed_out_ptr", "*bf16"),
+        ("combine", "i32"),
         ("eps", "fp32"),
     ];
     const HC_COMBINE_NORM_PARTIAL: &[(&str, &str)] = &[
@@ -305,6 +317,7 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "ple_final_history" => Some(PLE_FINAL_HISTORY),
         "hc_combine" => Some(HC_COMBINE),
         "hc_gemma_rms_norm" => Some(HC_NORM),
+        "hc_combine_norm" => Some(HC_COMBINE_NORM),
         "hc_combine_norm_partial" => Some(HC_COMBINE_NORM_PARTIAL),
         "hc_combine_norm_finish" => Some(HC_COMBINE_NORM_FINISH),
         "bf16_gemm" => Some(BF16_GEMM),

@@ -2630,7 +2630,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let head_kernels: &[&str] = if head { &HEAD_KERNEL_NAMES } else { &[] };
         let fused_hc_kernels: &[&str] = match options.hc_kernels {
-            HcKernels::FusedElementwise => &FUSED_HC_KERNEL_NAMES,
+            HcKernels::FusedElementwise => &FUSED_HC_KERNEL_NAMES[..4],
             HcKernels::FusedExact => &FUSED_HC_KERNEL_NAMES[2..],
             HcKernels::Legacy => &[],
         };
@@ -3294,18 +3294,36 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// Starts a newly acquired, zeroed request at position -1 without uploading reference state.
     pub fn initialize_fresh(&mut self, request: Request) -> Result<(), ExecutorError> {
+        self.initialize_fresh_at(request, -1)
+    }
+
+    fn initialize_fresh_at(
+        &mut self,
+        request: Request,
+        initial_position: i64,
+    ) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
         if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
+        if initial_position < -1
+            || self
+                .qsa
+                .as_ref()
+                .is_some_and(|qsa| initial_position >= qsa.max_context as i64)
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "initial position {initial_position} is outside the request context"
+            )));
+        }
         let mut position = self.stream.allocate_pinned::<i64>(1)?;
-        position.as_mut_slice()?[0] = -1;
+        position.as_mut_slice()?[0] = initial_position;
         for pool in self.states.iter().filter_map(LayerPools::gdn) {
             self.stream
                 .copy_from_host_range(&position, &pool.position, index)?;
         }
-        self.slots[index].position = -1;
+        self.slots[index].position = initial_position;
         for (target, slot) in self
             .staging
             .position
@@ -3959,6 +3977,18 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
         self.run_timed(batch)
+    }
+
+    /// Timing-only generation decode step, without output downloads or
+    /// reference-only snapshot copies. The caller commits the accepted rows.
+    pub fn bench_step_generation(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<StepTiming, ExecutorError> {
+        self.step_kind.set(StepKind::GenerationDecode);
+        let result = self.run_timed(batch);
+        self.step_kind.set(StepKind::Reference);
+        result
     }
 
     /// Timing-only generation prefill step: one request of
@@ -5159,8 +5189,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             HcKernels::Legacy => false,
             // The RMS-reordering variant stays validated-shape only.
             HcKernels::FusedElementwise => tokens as usize <= MAX_TOKENS,
-            // FusedExact keeps legacy combine+RMS and per-element
-            // epilogue/mix math (bit-identical argument in
+            // FusedExact preserves legacy combine/RMS arithmetic and
+            // per-element epilogue/mix math (bit-identity argument in
             // docs/hc-elementwise.md); its kernels are row-parallel
             // with flat-sized scratch, so prefill chunks to 80 rows
             // take it too instead of the (M,1) legacy mix (Unit EEE).
@@ -5185,24 +5215,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
         if self.hc_kernels == HcKernels::FusedExact {
-            if combine {
-                self.launch(
-                    "hc_combine",
-                    tokens,
-                    tokens,
-                    1,
-                    &[streams, block, injection, has_pending, combined.as_arg()],
-                )?;
-            }
             self.launch(
-                "hc_gemma_rms_norm",
+                "hc_combine_norm",
                 tokens,
                 tokens,
                 1,
                 &[
-                    combined.as_arg(),
+                    streams,
+                    block,
+                    injection,
+                    has_pending,
                     self.tensor(norm_weight)?.as_arg(),
+                    combined.as_arg(),
                     self.scratch.normed.as_arg(),
+                    i32::from(combine).into(),
                     RMS_EPS.into(),
                 ],
             )?;

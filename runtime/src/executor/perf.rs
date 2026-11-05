@@ -93,6 +93,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_attention_merge" => "qsa_attention",
         "hc_combine"
         | "hc_gemma_rms_norm"
+        | "hc_combine_norm"
         | "hc_combine_norm_partial"
         | "hc_combine_norm_finish"
         | "hc_lowrank_silu"
@@ -244,10 +245,11 @@ pub struct PerfReport {
 /// Synthetic timing-only steps: one fresh request of `tokens` zero BF16
 /// stream rows (token id 1 for PLE), `warmup_steps` discarded steps, then
 /// `benchmark_steps` timed steps — no downloads, no reference compare.
-/// At `tokens <= MAX_TOKENS` the steps are decode steps (`bench_step`);
-/// above that they are generation prefill chunks (`bench_step_prefill`,
-/// up to `MAX_STEP_TOKENS` = 80), the exact step `sm80-generate --prefill-chunk`
-/// runs. Shape-true for every family; MoE routing of zero
+/// At `tokens <= MAX_TOKENS` the steps are generation decode steps
+/// (`bench_step_generation`); above that they are generation prefill chunks
+/// (`bench_step_prefill`, up to `MAX_STEP_TOKENS` = 80), the exact step
+/// `sm80-generate --prefill-chunk` runs. Both omit output downloads and
+/// reference-only snapshots. Shape-true for every family; MoE routing of zero
 /// inputs may pick fewer distinct experts than real activations, so read
 /// grouped-MoE medians against a capture-step `--kernel-timing` run.
 #[allow(clippy::too_many_arguments)]
@@ -307,19 +309,25 @@ pub(super) fn run_perf_with_executor(
     mut timing: PhaseTiming,
 ) -> Result<PerfReport, ExecutorError> {
     let layers = executor.layers().to_vec();
+    let prefill = tokens > MAX_TOKENS;
+    // Sixteen 32-position tiles saturate the split count at every decode shape,
+    // including one flattened row. Starting there keeps one QSA graph bucket
+    // throughout warmup and timing instead of measuring new bucket captures.
+    let initial_position = if prefill { -1 } else { 511 };
     if let Some(qsa) = &executor.qsa {
-        let needed = (warmup_steps + benchmark_steps) * tokens;
-        if needed >= qsa.max_context {
+        let step_positions = (warmup_steps + benchmark_steps) * tokens;
+        let needed = initial_position + step_positions as i64;
+        if needed >= qsa.max_context as i64 {
             return Err(ExecutorError::InvalidBatch(format!(
-                "--perf-step needs {needed} positions ((warmup + bench) x tokens); \
-                 raise --max-context above {needed} or lower --bench"
+                "--perf-step needs positions through {needed} (initial position plus \
+                 (warmup + bench) x tokens); raise --max-context above {needed} or lower --bench"
             )));
         }
     }
     let mut batch = Vec::with_capacity(requests);
     for _ in 0..requests {
         let request = executor.acquire()?;
-        executor.initialize_fresh(request)?;
+        executor.initialize_fresh_at(request, initial_position)?;
         batch.push(DecodeRequest {
             request,
             tokens_bf16: vec![0; tokens * HC_WIDTH],
@@ -330,7 +338,6 @@ pub(super) fn run_perf_with_executor(
             device_inputs: false,
         });
     }
-    let prefill = tokens > MAX_TOKENS;
     let commits: Vec<_> = batch
         .iter()
         .map(|decode| (decode.request, tokens - 1))
@@ -339,7 +346,7 @@ pub(super) fn run_perf_with_executor(
         let timing = if prefill {
             executor.bench_step_prefill(&batch)
         } else {
-            executor.bench_step(&batch)
+            executor.bench_step_generation(&batch)
         }?;
         executor.commit_many(&commits)?;
         Ok(timing)
@@ -353,6 +360,15 @@ pub(super) fn run_perf_with_executor(
     }
     for decode in &batch {
         executor.release(decode.request)?;
+    }
+    if executor.cuda_graph {
+        let eager_steps = steps.iter().filter(|step| !step.graph.replay).count();
+        if eager_steps != 0 {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "--perf-step --cuda-graph ran {eager_steps} of {benchmark_steps} timed steps \
+                 eagerly; every timed step must replay (increase --perf-warmup for a new shape)"
+            )));
+        }
     }
     let benchmark = benchmark_report(steps);
     timing.step = benchmark

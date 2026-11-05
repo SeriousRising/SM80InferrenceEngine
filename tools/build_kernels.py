@@ -57,6 +57,15 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",
         ),
         KernelSpec(
+            "hc_combine_norm", hc.hc_combine_norm_kernel,
+            {
+                "streams_ptr": "*bf16", "block_ptr": "*bf16", "injection_ptr": "*bf16",
+                "has_pending_ptr": "*i32", "weight_ptr": "*bf16", "combined_out_ptr": "*bf16",
+                "normed_out_ptr": "*bf16", "combine": "i32", "eps": "fp32",
+            },
+            {"H": 2560, "HC": 4, "BLOCK_H": 4096}, 4, 2, "(M, 4, 1)",
+        ),
+        KernelSpec(
             "hc_combine_norm_partial", hc.hc_combine_norm_partial_kernel,
             {
                 "streams_ptr": "*bf16", "block_ptr": "*bf16", "injection_ptr": "*bf16",

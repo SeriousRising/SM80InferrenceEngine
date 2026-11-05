@@ -127,8 +127,28 @@ def _margin_at(report, index, side):
     return margin
 
 
-def compare_native(first, second, limit):
+def compare_native(first, second, limit, require_identical_margins=False):
     """MTP-vs-greedy A/B between two sm80-generate reports (docs/mtp.md)."""
+    if require_identical_margins:
+        if first["generated_ids"] != second["generated_ids"]:
+            return {
+                "format": "sm80-generation-comparison/v1",
+                "mode": "native-vs-native",
+                "status": "FAIL",
+                "exact_match": False,
+                "reason": "generated_ids differ",
+            }
+        for index in range(len(first["generated_ids"])):
+            _margin_at(first, index, "first")
+            _margin_at(second, index, "second")
+        if first["margins"] != second["margins"]:
+            return {
+                "format": "sm80-generation-comparison/v1",
+                "mode": "native-vs-native",
+                "status": "FAIL",
+                "exact_match": False,
+                "reason": "recorded margins differ",
+            }
     if first["prompt_ids"] != second["prompt_ids"]:
         return {
             "format": "sm80-generation-comparison/v1",
@@ -213,6 +233,11 @@ def main():
         default=[],
         help="explicit zero-based near-tie mismatch to waive; repeat as needed",
     )
+    parser.add_argument(
+        "--require-identical-margins",
+        action="store_true",
+        help="native-vs-native: require identical generated ids and every recorded margin",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     allowed = set(args.allow_mismatch)
@@ -223,8 +248,10 @@ def main():
     if "generated_ids" in second:
         if allowed:
             parser.error("--allow-mismatch is vLLM-mode only; native mode judges margins")
-        report = compare_native(first, second, args.tokens)
+        report = compare_native(first, second, args.tokens, args.require_identical_margins)
     else:
+        if args.require_identical_margins:
+            parser.error("--require-identical-margins needs two sm80-generate reports")
         report = compare(first, second, args.tokens, allowed)
     encoded = json.dumps(report, indent=2) + "\n"
     if args.output:

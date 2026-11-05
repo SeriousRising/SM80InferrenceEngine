@@ -162,17 +162,15 @@ def run_checks(gpu=False):
         np.testing.assert_array_equal(actual, direct_output, "chunked gated mix on identical input")
 
         exact_combined = np.zeros_like(streams)
-        if combine:
-            launch(
-                "hc_combine", m, m, 1, streams_ptr=streams, block_ptr=block,
-                injection_ptr=injection, has_pending_ptr=has_pending, out_ptr=exact_combined,
-            )
-        else:
-            exact_combined[...] = streams
+        if not combine:
+            exact_combined[...] = combined
         exact_normed = np.zeros_like(streams)
         launch(
-            "hc_gemma_rms_norm", m, m, 1, x_ptr=exact_combined, weight_ptr=norm,
-            out_ptr=exact_normed, eps=1e-6,
+            "hc_combine_norm", m, m, 1,
+            streams_ptr=streams if combine else combined, block_ptr=block,
+            injection_ptr=injection, has_pending_ptr=has_pending, weight_ptr=norm,
+            combined_out_ptr=exact_combined, normed_out_ptr=exact_normed,
+            combine=int(combine), eps=1e-6,
         )
         exact_projected = np.zeros((m, down_n), np.uint16)
         launch(
