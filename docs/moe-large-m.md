@@ -188,12 +188,11 @@ the discarded trial's rows in `model_router_routing` when fallback is used.
 The probe is a separate state-advanced sample, not a claim that every timed step had identical routing. Context capacity includes
 this one extra step.
 
-The collapse gate uses the independent-pair uniform expectation
-`512 * (1 - (511/512)^(10*M))`, which gives 47.7, 277.8, and 404.8 experts at
-M=5, 40, and 80. The distinct-top10-per-token expectation used in the traffic
-table is slightly higher at 48.1, 279.4, and 406.3. These formulas describe
-different sampling assumptions. Both show why 40 distinct experts at 800 pairs
-is collapsed, despite exceeding the old ten-expert threshold.
+The collapse gate uses the distinct-top10-per-token uniform expectation
+`512 * (1 - (502/512)^M)` (each token picks 10 distinct experts), which gives
+48.1, 279.4, and 406.3 experts at M=5, 40, and 80, the same values as the
+traffic table. 40 distinct experts at 800 pairs is therefore collapsed, despite
+exceeding the old ten-expert threshold.
 
 Each layer below 50% of the independent-pair expectation is labeled
 `status="partial-collapse"`; the others are `uniform-range`. This threshold
@@ -331,7 +330,7 @@ profile = json.load(open(sys.argv[1]))
 assert profile["perf_inputs"] == "random"
 for trial in ("model_router_routing", "routing"):
     for row in profile[trial]:
-        expected = 512 * (1 - (511 / 512) ** row["pairs"])
+        expected = 512 * (1 - (502 / 512) ** (row["pairs"] / 10))
         print(trial, row["layer"], row["distinct_experts"], expected, row["status"])
         assert math.isclose(row["expected_distinct_experts"], expected)
         collapsed = row["distinct_experts"] < 0.5 * expected
@@ -442,7 +441,7 @@ for batch in 1 8 16; do
     kill -TERM "$server"
     wait "$server" || [ $? -eq 143 ]
     trap - EXIT
-    if rg -i 'panic|panicked' "$log"; then exit 1; fi
+    if grep -qiE 'panic|panicked' "$log"; then exit 1; fi
   done
 done
 ```

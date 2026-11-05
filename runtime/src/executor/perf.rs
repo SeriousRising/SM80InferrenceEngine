@@ -333,7 +333,9 @@ fn routing_count(layer: u32, ids: &[i32]) -> Result<LayerRouting, ExecutorError>
         layer,
         pairs: ids.len(),
         distinct_experts: seen.iter().filter(|&&x| x).count(),
-        expected_distinct_experts: 512.0 * (1.0 - (511.0_f64 / 512.0).powf(ids.len() as f64)),
+        // Top-10 picks distinct experts per token: P(expert unused by one token) = 502/512.
+        expected_distinct_experts: 512.0
+            * (1.0 - (502.0_f64 / 512.0).powf(ids.len() as f64 / 10.0)),
     })
 }
 
@@ -804,7 +806,7 @@ mod input_tests {
 
     #[test]
     fn routing_expectation_labels_partial_collapse_at_large_m() {
-        for (rows, expected) in [(5, 47.6805), (40, 277.7683), (80, 404.8428)] {
+        for (rows, expected) in [(5, 48.0847), (40, 279.3944), (80, 406.3254)] {
             let ids: Vec<_> = (0..rows * 10).map(|p| p % 512).collect();
             let row = routing_count(0, &ids).unwrap();
             assert!((row.expected_distinct_experts - expected).abs() < 0.0001);
