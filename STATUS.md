@@ -2,7 +2,7 @@
 
 ## Current best serving stack (updated per merge)
 
-`sm80-serve --max-batch N --mtp 4 --batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide --small-gemm fused --hc-kernels fused-exact --gdn-kernels fused-batch --prefill-chunk 80 --cuda-graph --pp-peer on` (plus the Marlin MoE/dense, W8A16 tuning, draft-head and draft-vocab flags in `.local/run-*.sh`); `--max-batch 1 --pp-overlap-prefill` for the serial path. Main after UUU (greedy-nothink, tok/s): c1 159.8, c8 458.3, c16 592.5, serial c1 158.1; matched vLLM 144.8 / 468.0 / 713.1. Unit VVV `--pp-split 26` reached c8 479.5 / c16 611.2 on its branch (S=28 c16 625.2).
+`sm80-serve --pp-split 28 --rank0-package layers0-27.ref.qep --max-batch N --mtp 4 --batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide --small-gemm fused --hc-kernels fused-exact --gdn-kernels fused-batch --prefill-chunk 80 --cuda-graph --pp-peer on` (plus the Marlin MoE/dense, W8A16 tuning, draft-head and draft-vocab flags in `.local/run-*.sh`); `--max-batch 1 --pp-overlap-prefill` for the serial path. Measured per unit (greedy-nothink, tok/s; each on main of its time, not yet re-measured as one stack): VVV S=28 c1 159.4, c8 495.0, c16 625.2, serial 157.4; UUU fused-batch c8 458.3, c16 592.5; TTT c8 455.0, c16 586.7. Matched vLLM 144.8 / 468.0 / 713.1.
 
 ## Large-M roofline and `fused-large` BF16 GEMMs (Unit XXX, CPU complete)
 
@@ -28,6 +28,14 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
+
+## Configurable PP layer split (Unit VVV, merged 2026-11-05)
+
+GPU (VM131, f7837dc, RRR flags): `layers0-27.ref.qep` exported in docker (908,328,896 bytes, sha256 4711d8d6...). Per rank r16t5 (rank 0 / rank 1, device 1 also runs the drafter): S=24 27.22/28.24, S=26 29.78/25.80, S=28 31.87/23.30 ms. Serving solo ids identical to RRR at S=26 and S=28 in pipe, pipe16 and serial (concurrent ids vary run to run with batch timing, as in every earlier unit); reset PASS at both. tok/s: S=26 c1 159.0, c8 479.5, c16 611.2; **S=28 c1 159.4, c8 495.0, c16 625.2, serial 157.4** (RRR S=24: 159.3 / 453.5 / 583.5 / 157.1; vLLM c8 468.0, c16 713.1). Default stays 24; recommended `--pp-split 28 --rank0-package layers0-27.ref.qep`.
+
+`sm80-generate`, `sm80-serve`, and `layer0-run` now accept `--pp-split S` (2..=47, default 24). Rank 0 runs layers 0..S-1 with embedding, PLE, and the HC payload. Rank 1 runs S..47 with the final head, and the MTP drafter stays on device 1 with rank 1's `lm_head`. Both generator types validate complementary contiguous ranges. The existing subrange loader preserves GDN/QSA selection, package provenance and hashes, and selected-range memory checks. The default selects the same layer indices as before.
+
+S=26 and S=28 reuse `layers24-47.ref.qep` and `mtp.ref.qep`, but need one new `layers0-27.ref.qep` because an executor cannot combine packages. `docs/pp-split.md` has the exact VM131 export command, estimated 0.91 GB size and 30-70 second export time, plus per-rank S=24/26/28 profiles, full-flag c1/c8/c16 benches, exact-id comparisons, reset, and memory gates. Mock tests cover the unchanged S=24 golden step, S=26/28 payload routing and layer kinds, invalid and mismatched splits, and package-range rejection. Rust 400 passed/20 ignored across all suites, Python 141 passed/19 skipped, fmt/clippy clean. No GPU host was touched; numerics, generated ids, memory fit, and throughput remain unverified.
 
 ## Exact HC combine/RMS fusion and graph-step timing (Unit TTT, merged 2026-11-04)
 
