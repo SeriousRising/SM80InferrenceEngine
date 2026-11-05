@@ -16,12 +16,13 @@
  */
 
 // SM80 BF16/NVFP4 instantiations of vLLM's Marlin MoE kernel, pinned at
-// a5a30471ff2bb7f0824f2da10e358af98d304472. Only the M=8 decode tile and
-// its three small-batch thread configurations are emitted; this tile also
-// covers the executor's fallback through M=80.
+// a5a30471ff2bb7f0824f2da10e358af98d304472. Only the M=8 decode tile,
+// its three small-batch thread configurations, and the opt-in large-M
+// four-warp K128 configuration are emitted; this tile covers M=1..80.
 #include "kernel.h"
 #include "marlin_template.h"
 
 MARLIN_NVFP4_ENTRY(marlin_nvfp4_m8_k128_n128_t256, 256, 8, 8)
 MARLIN_NVFP4_ENTRY(marlin_nvfp4_m8_k64_n128_t128, 128, 8, 4)
 MARLIN_NVFP4_ENTRY(marlin_nvfp4_m8_k128_n64_t128, 128, 4, 8)
+MARLIN_NVFP4_ENTRY(marlin_nvfp4_m8_k128_n128_t128, 128, 8, 8)

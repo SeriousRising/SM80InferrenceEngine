@@ -23,8 +23,8 @@ use crate::executor::mtp::{
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
     GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS,
-    MarlinDenseTiles, MoeAlign, MoeBackend, Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend,
-    open_host_tensors, pp_layer_ranges,
+    MarlinDenseTiles, MarlinMoeSchedule, MoeAlign, MoeBackend, Request, SmallGemm,
+    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors, pp_layer_ranges,
 };
 
 use super::openai::ApiError;
@@ -99,6 +99,7 @@ pub const ENGINE_USAGE: &str = "\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
+ --marlin-moe-sched auto|large-m  Marlin tile schedule at M>=40 (default auto; large-m needs rebuilt kernels)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
@@ -157,6 +158,7 @@ impl EngineConfig {
             | "--moe-tuning"
             | "--moe-backend"
             | "--moe-align"
+            | "--marlin-moe-sched"
             | "--marlin-kernels"
             | "--w8a16-backend"
             | "--marlin-dense-kernels"
@@ -283,6 +285,9 @@ impl EngineConfig {
                 }
             }
             "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
+            "--marlin-moe-sched" => {
+                self.options.marlin_moe_schedule = MarlinMoeSchedule::parse(&value)?
+            }
             "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
             "--w8a16-backend" => self.options.w8a16_backend = W8a16Backend::parse(&value)?,
             "--marlin-dense-kernels" => {
@@ -333,6 +338,11 @@ impl EngineConfig {
             && self.options.moe_backend == MoeBackend::Triton
         {
             return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
+        }
+        if self.options.marlin_moe_schedule == MarlinMoeSchedule::LargeM
+            && self.options.moe_backend == MoeBackend::Triton
+        {
+            return Err("--marlin-moe-sched large-m requires a Marlin MoE backend".to_owned());
         }
         if self.mtp == 0 && self.options.draft_head != DraftHead::Bf16 {
             return Err("--draft-head w8a16 requires --mtp".to_owned());
@@ -3463,6 +3473,8 @@ mod tests {
             "marlin",
             "--moe-align",
             "warp",
+            "--marlin-moe-sched",
+            "large-m",
             "--prefill-chunk",
             "80",
             "--pp-overlap-prefill",
@@ -3493,7 +3505,15 @@ mod tests {
         assert_eq!(config.pp_split, 28);
         assert_eq!(config.options.small_gemm, SmallGemm::Fused);
         assert_eq!(config.options.moe_align, MoeAlign::Warp);
+        assert_eq!(
+            config.options.marlin_moe_schedule,
+            MarlinMoeSchedule::LargeM
+        );
         assert_eq!(EngineConfig::default().options.moe_align, MoeAlign::Legacy);
+        assert_eq!(
+            EngineConfig::default().options.marlin_moe_schedule,
+            MarlinMoeSchedule::Auto
+        );
         assert_eq!(
             EngineConfig::default().options.small_gemm,
             SmallGemm::Cublas

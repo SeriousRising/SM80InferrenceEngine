@@ -320,6 +320,7 @@ fn marlin_kernels() -> Directory {
         ("marlin_nvfp4_m8_k128_n128_t256", 128, 128, 256, 57_600),
         ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28_928),
         ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37_120),
+        ("marlin_nvfp4_m8_k128_n128_t128", 128, 128, 128, 57_600),
     ] {
         entries.push(serde_json::json!({
             "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
@@ -13170,6 +13171,101 @@ fn marlin_warp_alignment_keeps_gemm_arguments_and_accepts_legacy_manifests() {
     assert_eq!(MoeAlign::default(), MoeAlign::Legacy);
     assert_eq!(MoeAlign::parse("warp").unwrap(), MoeAlign::Warp);
     assert!(MoeAlign::parse("atomic").is_err());
+}
+
+#[test]
+fn marlin_large_m_schedule_is_opt_in_and_preserves_small_m_launch_plans() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let mut options = ExecutorOptions {
+        moe_backend: MoeBackend::Marlin,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    for (schedule, small_name, small_grid, small_shared) in [
+        (
+            MarlinMoeSchedule::Auto,
+            "marlin_nvfp4_m8_k64_n128_t128",
+            222,
+            53_609,
+        ),
+        (
+            MarlinMoeSchedule::LargeM,
+            "marlin_nvfp4_m8_k64_n128_t128",
+            222,
+            53_609,
+        ),
+    ] {
+        options.marlin_moe_schedule = schedule;
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        for tokens in [5, 40, 80] {
+            mock::clear_launches();
+            if tokens > 5 {
+                executor
+                    .bench_step_prefill(&[decode(request, tokens)])
+                    .unwrap();
+            } else {
+                executor.step(&[decode(request, tokens)]).unwrap();
+            }
+            let gemms: Vec<_> = mock::launches()
+                .into_iter()
+                .filter(|launch| launch.name.starts_with("marlin_nvfp4_m8_"))
+                .collect();
+            assert_eq!(gemms.len(), 2);
+            let large = schedule == MarlinMoeSchedule::LargeM && tokens >= 40;
+            let expected_name = if large {
+                "marlin_nvfp4_m8_k128_n128_t128"
+            } else {
+                small_name
+            };
+            for gemm in gemms {
+                assert_eq!(gemm.name, expected_name);
+                assert_eq!(gemm.grid, [if large { 148 } else { small_grid }, 1, 1]);
+                assert_eq!(gemm.block, [128, 1, 1]);
+                assert_eq!(
+                    gemm.shared_memory_bytes,
+                    if large { 80_926 } else { small_shared }
+                );
+            }
+            executor.commit(request, tokens - 1).unwrap();
+        }
+    }
+
+    let manifest_path = marlin_directory.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|kernel| kernel["name"] != "marlin_nvfp4_m8_k128_n128_t128");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    options.marlin_moe_schedule = MarlinMoeSchedule::Auto;
+    load_with(&ctx, &package, &directory, &options).unwrap();
+    options.marlin_moe_schedule = MarlinMoeSchedule::LargeM;
+    assert!(
+        load_with(&ctx, &package, &directory, &options)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("large-m needs a rebuilt")
+    );
+    options.moe_backend = MoeBackend::Triton;
+    assert!(
+        load_with(&ctx, &package, &directory, &options)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("large-m requires a Marlin")
+    );
+    assert_eq!(MarlinMoeSchedule::default(), MarlinMoeSchedule::Auto);
+    assert_eq!(
+        MarlinMoeSchedule::parse("large-m").unwrap(),
+        MarlinMoeSchedule::LargeM
+    );
+    assert!(MarlinMoeSchedule::parse("always").is_err());
 }
 
 #[test]

@@ -42,6 +42,7 @@ GEMM_CONFIGS = [
     ("marlin_nvfp4_m8_k128_n128_t256", 128, 128, 256, 57600),
     ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28928),
     ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37120),
+    ("marlin_nvfp4_m8_k128_n128_t128", 128, 128, 128, 57600),
 ]
 
 PREPROCESS_CONFIGS = [

@@ -5,7 +5,7 @@ use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stre
 use crate::execution_package::sha256;
 
 use super::manifest::{KernelManifest, KernelSpec};
-use super::{ExecutorError, MoeAlign, TensorBuffer};
+use super::{ExecutorError, MarlinMoeSchedule, MoeAlign, TensorBuffer};
 
 pub(crate) const EXPERTS: usize = 512;
 pub(crate) const MAX_PAIRS: usize = 800;
@@ -28,6 +28,12 @@ const GEMM_NAMES: [&str; 3] = [
     "marlin_nvfp4_m8_k64_n128_t128",
     "marlin_nvfp4_m8_k128_n64_t128",
 ];
+const LARGE_M_GEMM: &str = "marlin_nvfp4_m8_k128_n128_t128";
+const LARGE_M_MIN_PAIRS: u32 = 400;
+
+fn is_gemm(name: &str) -> bool {
+    GEMM_NAMES.contains(&name) || name == LARGE_M_GEMM
+}
 const PREPROCESS_NAMES: [&str; 6] = [
     "marlin_repack_nvfp4",
     "marlin_zero_i32",
@@ -75,6 +81,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         stream: &Stream<'ctx>,
         directory: &Path,
         align: MoeAlign,
+        schedule: MarlinMoeSchedule,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -99,7 +106,13 @@ impl<'ctx> MarlinBackend<'ctx> {
                 "--moe-align warp needs a rebuilt marlin_moe kernel set".to_owned(),
             ));
         }
-        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp"));
+        if schedule == MarlinMoeSchedule::LargeM && !specs.contains_key(LARGE_M_GEMM) {
+            return Err(ExecutorError::Manifest(
+                "--marlin-moe-sched large-m needs a rebuilt marlin_moe kernel set".to_owned(),
+            ));
+        }
+        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp"))
+            + usize::from(specs.contains_key(LARGE_M_GEMM));
         if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional {
             return Err(ExecutorError::Manifest(
                 "Marlin kernel set has unexpected entries".to_owned(),
@@ -133,15 +146,17 @@ impl<'ctx> MarlinBackend<'ctx> {
                 modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            if GEMM_NAMES.contains(&spec.name.as_str()) {
+            if is_gemm(&spec.name) {
                 function.set_max_dynamic_shared_memory(max_shared as u32)?;
             }
             functions.insert(spec.name.clone(), function);
         }
 
         let mut gemms = Vec::new();
-        for name in GEMM_NAMES {
-            let spec = specs[name].clone();
+        for name in GEMM_NAMES.into_iter().chain([LARGE_M_GEMM]) {
+            let Some(spec) = specs.get(name).cloned() else {
+                continue;
+            };
             let registers = functions[name].num_registers()?;
             validate_gemm_config(&spec, max_shared - 512)?;
             gemms.push(GemmConfig { spec, registers });
@@ -172,14 +187,20 @@ impl<'ctx> MarlinBackend<'ctx> {
 
     pub fn select(
         &self,
+        schedule: MarlinMoeSchedule,
         prob_m: u32,
         prob_n: u32,
         prob_k: u32,
         top_k: u32,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        let large_m = schedule == MarlinMoeSchedule::LargeM
+            && prob_m.saturating_mul(top_k) >= LARGE_M_MIN_PAIRS;
         let mut best: Option<MarlinLaunch<'_, 'ctx>> = None;
         let mut best_count = 0;
         for config in &self.gemms {
+            if (config.spec.name == LARGE_M_GEMM) != large_m {
+                continue;
+            }
             let thread_k = config.spec.constexprs["THREAD_K"];
             let thread_n = config.spec.constexprs["THREAD_N"];
             let threads = config.spec.constexprs["THREADS"];
@@ -466,7 +487,7 @@ fn kernel_cache_size(thread_k: u32, thread_n: u32, _threads: u32) -> u32 {
 }
 
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
-    let expected: &[(&str, &str)] = if GEMM_NAMES.contains(&spec.name.as_str()) {
+    let expected: &[(&str, &str)] = if is_gemm(&spec.name) {
         &[
             ("A", "*bf16"),
             ("B", "*u8"),

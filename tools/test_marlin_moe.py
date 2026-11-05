@@ -155,14 +155,18 @@ def check_preprocessing(driver, functions, sms, stream, device):
     print("PASS preprocessing: byte-exact weights/scales and exact global scales", flush=True)
 
 
-def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared):
+def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared, schedule="auto"):
     best = None
     best_count = 0
+    large_m = schedule == "large-m" and prob_m * top_k >= 400
     for name, thread_k, thread_n in (
         ("marlin_nvfp4_m8_k128_n128_t256", 128, 128),
         ("marlin_nvfp4_m8_k64_n128_t128", 64, 128),
         ("marlin_nvfp4_m8_k128_n64_t128", 128, 64),
+        ("marlin_nvfp4_m8_k128_n128_t128", 128, 128),
     ):
+        if (name == "marlin_nvfp4_m8_k128_n128_t128") != large_m:
+            continue
         spec, function = functions[name]
         if prob_k % thread_k or prob_n % thread_n:
             continue
@@ -380,6 +384,42 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
             assert bool(torch.count_nonzero(actual)), f"M={tokens} warp {label}: trivial zeros"
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), f"M={tokens} warp {label}: bits differ"
         print(f"PASS M={tokens} modulus={modulus} warp alignment preserves Marlin chain bits", flush=True)
+        if tokens in (40, 80):
+            name13, grid13, shared13 = choose(
+                driver, functions, tokens, 2 * N, K, TOPK, sms, max_shared, "large-m"
+            )
+            name2, grid2, shared2 = choose(
+                driver, functions, pairs, K, N, 1, sms, max_shared, "large-m"
+            )
+            assert name13 == name2 == "marlin_nvfp4_m8_k128_n128_t128"
+            for value in (gate_up, act, chained):
+                value.fill_(float("nan"))
+            launch(driver, functions, name13, (grid13, 1, 1),
+                   functions[name13][0]["num_warps"] * 32, shared13,
+                   [x, marlin13[0], gate_up, c_tmp, marlin13[0], marlin13[2], marlin13[1],
+                    marlin13[2], marlin13[0], sorted_ids, expert_ids, padded, weights,
+                    TOPK, 0, tokens, 2 * N, K, locks, 0, 0, 1], stream)
+            moe.silu_and_mul_kernel[(pairs,)](gate_up, act, N=N, BLOCK_N=1024,
+                                              num_warps=4, num_stages=2)
+            launch(driver, functions, name2, (grid2, 1, 1),
+                   functions[name2][0]["num_warps"] * 32, shared2,
+                   [act, marlin2[0], chained, c_tmp, marlin2[0], marlin2[2], marlin2[1],
+                    marlin2[2], marlin2[0], sorted_ids, expert_ids, padded, weights,
+                    1, 1, pairs, K, N, locks, 0, 0, 1], stream)
+            torch.cuda.synchronize()
+            for label, actual, expected in zip(("gate_up", "act", "chained"), (gate_up, act, chained), baseline):
+                assert bool(torch.isfinite(actual).all()), f"M={tokens} large-m {label}: non-finite"
+                assert bool(torch.count_nonzero(actual)), f"M={tokens} large-m {label}: trivial zeros"
+                difference = (actual.float() - expected.float()).abs()
+                tolerance = 0.02 + 0.02 * expected.float().abs()
+                assert bool((difference <= tolerance).all()), (
+                    f"M={tokens} large-m {label}: max={difference.max().item():.6g}, "
+                    f"failing={int((difference > tolerance).sum())}/{difference.numel()}"
+                )
+                changed = int((actual.view(torch.int16) != expected.view(torch.int16)).sum())
+                print(f"PASS M={tokens} modulus={modulus} large-m {label}: "
+                      f"max_abs={difference.max().item():.6g}, changed_bits={changed}/{actual.numel()} "
+                      "(near-tie schedule, not bit equality)", flush=True)
         drift = (chained.float() - reference_out.float()).abs()
         print(f"INFO M={tokens} chained down: max_abs={drift.max().item():.6g} "
               f"mean_abs={drift.mean().item():.4g} mean|ref|={reference_out.float().abs().mean().item():.4g}", flush=True)

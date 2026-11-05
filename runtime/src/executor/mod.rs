@@ -506,6 +506,23 @@ impl MoeAlign {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MarlinMoeSchedule {
+    #[default]
+    Auto,
+    LargeM,
+}
+
+impl MarlinMoeSchedule {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "large-m" => Ok(Self::LargeM),
+            _ => Err("--marlin-moe-sched must be auto or large-m".to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MoeBackend {
     #[default]
     Triton,
@@ -656,6 +673,8 @@ pub struct ExecutorOptions {
     pub moe_backend: MoeBackend,
     /// Stable warp-histogram alignment for Marlin only. Default keeps Unit RR.
     pub moe_align: MoeAlign,
+    /// Marlin tile selection at M >= 40; the default keeps the occupancy heuristic.
+    pub marlin_moe_schedule: MarlinMoeSchedule,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
     pub marlin_kernels: Option<PathBuf>,
     /// W8A16 dense GEMM implementation; the default remains the Triton kernels.
@@ -2033,6 +2052,7 @@ pub struct Layer0Executor<'ctx> {
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
     moe_align: MoeAlign,
+    marlin_moe_schedule: MarlinMoeSchedule,
     perf_routing_probe: bool,
     perf_router_logits: Vec<DeviceBuffer<'ctx, u16>>,
     moe_backend: MoeBackend,
@@ -2782,6 +2802,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--moe-align warp requires a Marlin MoE backend".to_owned(),
             ));
         }
+        if options.marlin_moe_schedule == MarlinMoeSchedule::LargeM
+            && !options.moe_backend.uses_marlin()
+        {
+            return Err(ExecutorError::Manifest(
+                "--marlin-moe-sched large-m requires a Marlin MoE backend".to_owned(),
+            ));
+        }
         let marlin = if options.moe_backend.uses_marlin() {
             if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
                 return Err(ExecutorError::Tuning(
@@ -2795,7 +2822,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_moe")
             });
-            let backend = marlin::MarlinBackend::load(ctx, &stream, &directory, options.moe_align)?;
+            let backend = marlin::MarlinBackend::load(
+                ctx,
+                &stream,
+                &directory,
+                options.moe_align,
+                options.marlin_moe_schedule,
+            )?;
             let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
             for &layer in &layers {
                 backend.preprocess_layer(&stream, &mut tensors, layer, keep_original)?;
@@ -2894,6 +2927,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 moe_tuning,
                 shared_int8: options.shared_int8,
                 moe_align: options.moe_align,
+                marlin_moe_schedule: options.marlin_moe_schedule,
                 perf_routing_probe: false,
                 perf_router_logits: Vec::new(),
                 moe_backend: options.moe_backend,
@@ -6288,7 +6322,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
-        let selected = marlin.select(prob_m, prob_n, prob_k, top_k)?;
+        let selected = marlin.select(self.marlin_moe_schedule, prob_m, prob_n, prob_k, top_k)?;
         let arguments = [
             input.as_arg(),
             weight.as_arg(),

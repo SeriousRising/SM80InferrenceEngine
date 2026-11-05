@@ -304,7 +304,18 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_marlin(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 10)
+            self.assertEqual(len(manifest["kernels"]), 11)
+            large = next(
+                kernel for kernel in manifest["kernels"]
+                if kernel["name"] == "marlin_nvfp4_m8_k128_n128_t128"
+            )
+            self.assertEqual(large["num_warps"], 4)
+            self.assertEqual(large["shared_memory_bytes"], 57_600)
+            self.assertEqual(large["constexprs"]["THREAD_K"], 128)
+            self.assertEqual(large["constexprs"]["THREAD_N"], 128)
+            source = (Path(__file__).resolve().parents[1] / "kernels/marlin_moe/marlin_moe.cu").read_text()
+            entries = set(re.findall(r"MARLIN_NVFP4_ENTRY\((\w+),", source))
+            self.assertEqual(entries, {name for name, *_ in GEMM_CONFIGS})
             align = {k["name"]: k for k in manifest["kernels"] if k["name"].startswith("marlin_moe_align8")}
             self.assertEqual(set(align), {"marlin_moe_align8", "marlin_moe_align8_warp"})
             self.assertEqual(align["marlin_moe_align8"]["arguments"], align["marlin_moe_align8_warp"]["arguments"])
