@@ -2,7 +2,7 @@
 
 ## Current best serving stack (updated per merge)
 
-`sm80-serve --pp-split 28 --rank0-package layers0-27.ref.qep --max-batch N --mtp 4 --batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide --small-gemm fused --hc-kernels fused-exact --gdn-kernels fused-batch --prefill-chunk 80 --cuda-graph --pp-peer on` (plus the Marlin MoE/dense, W8A16 tuning, draft-head and draft-vocab flags in `.local/run-*.sh`); `--max-batch 1 --pp-overlap-prefill` for the serial path. Combined stack measured 2026-11-05 on main 764f52e (greedy-nothink, tok/s; solo ids identical to RRR in pipe/pipe16/serial, reset PASS): **c1 160.3, c8 495.6, c16 628.9, serial c1 158.8**. Matched vLLM 144.8 / 468.0 / 713.1: ahead at c1 (+10.7%) and c8 (+5.9%), behind at c16 (-11.8%). Unit gains did not simply add (VVV alone: c8 495.0, c16 625.2).
+`sm80-serve --pp-split 28 --rank0-package layers0-27.ref.qep --max-batch N --mtp 4 --batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide --small-gemm fused --hc-kernels fused-exact --gdn-kernels fused-batch --moe-align warp --prefill-chunk 80 --cuda-graph --pp-peer on` (plus the Marlin MoE/dense, W8A16 tuning, draft-head and draft-vocab flags in `.local/run-*.sh`); `--max-batch 1 --pp-overlap-prefill` for the serial path. Combined stack measured 2026-11-05 on main 764f52e (greedy-nothink, tok/s; solo ids identical to RRR in pipe/pipe16/serial, reset PASS): **c1 160.3, c8 495.6, c16 628.9, serial c1 158.8**. Matched vLLM 144.8 / 468.0 / 713.1: ahead at c1 (+10.7%) and c8 (+5.9%), behind at c16 (-11.8%). Unit gains did not simply add (VVV alone: c8 495.0, c16 625.2).
 
 Retained Qwen baseline reproduced once (smoke only); no optimization measured yet.
 
@@ -22,6 +22,22 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
+
+## Stable Marlin alignment and seeded perf routing (Unit YYY, merged 2026-11-05)
+
+GPU (VM131, a7b714e): `tools/test_marlin_moe.py` PASS on both cards; warp align bit-identical to the serial kernel. **Zero-input perf-step routes only ~10 distinct experts per layer** (r1/r8/r16 mean 10.2/10.4/10.6), so every earlier `--perf-step` MoE figure is under-routed. With `--perf-inputs random` (model router, uniform-range) on rank 0 S=28: r1t5 44.5 distinct experts/layer, step 15.2 ms, MoE 4.6 ms (zero-input 13.2 / 2.6); r8t5 217.5, 34.3, 17.1; r16t5 306, 50.8, 24.8 (zero-input 32.6 / 8.9). At r16 MoE is ~80% of its weight-read floor (306 x 2.76 MB x 28 layers ~ 19.7 ms at 1.2 TB/s); at r1 ~63% of 2.9 ms. Warp align: rank 0 r1 0.31 -> 0.23 ms, r8 0.54 -> 0.32, r16 1.01 -> 0.38 (rank 1 r16 0.71 -> 0.27). Capture layers0-3 8/8 with warp. Serving on the combined stack + `--moe-align warp`: solo ids identical, reset PASS; c1 162.2, c8 493.4, c16 640.2, serial 160.4 tok/s (stack 160.3 / 495.6 / 628.9 / 158.8).
+
+The review fix round checks real router logits during fallback plus final
+streams and the last MoE output. JSON retains discarded model routing and
+labels layers below half the uniform expectation `partial-collapse`. The
+operator recipe gates routing, records zero-mode r1/r8/r16 counts, and reaps
+SIGTERM exits without stopping after its first cell. Warp capacity is guarded
+on device and at Rust compile time. All three requested alignment mutations
+were killed and reverted with the per-warp CPU shims and expanded invalid ids.
+
+`--perf-step --perf-inputs random` stages seeded finite BF16 rows, reports observed distinct experts per layer, and restarts collapsed trials with explicitly labeled seeded uniform top-10 routing. Zero mode retains byte-identical inputs and timed steps. The untimed probe adds downloads, rejects non-finite real router logits and final outputs, and needs one more step of `--max-context` positions. `--moe-align warp` is opt-in on all three runners and preserves the legacy sorted/padded layout while replacing the quadratic stable-rank scan with warp histograms. Marlin GEMM arithmetic, configs, and reduction order are unchanged. The default remains Unit RR's align, including support for old nine-entry Marlin manifests. Layer0 stays at 34 kernels; the new Marlin set has ten entries.
+
+The diagnosis corrects Unit XXX's comparison of per-layer expected MoE traffic with per-rank measured times. Its 9.1/20.4/13.7% ratios are not rank bandwidth efficiencies, and zero-input routing needs observation before a new floor is credible. The align's supplied 0.9114 ms at M=80 is a savings ceiling, not a measured gain. Rust fmt/clippy pass with 419 tests passed/19 ignored. Python ran 165 tests, with 143 passed/22 skipped; 13 focused kernel/manifest checks pass in the Triton venv, including 60 CPU executions of the actual new CUDA align body against a serial layout oracle. Native CUDA build and exact chain parity remain unverified. No GPU host was accessed. [docs/moe-large-m.md](docs/moe-large-m.md) contains the arithmetic, fallback contract, S=28 both-rank ABBA r1/r8/r16 t5 recipe, layers0-3 gates, and c1/c8/c16 ids checks.
 
 ## Configurable PP layer split (Unit VVV, merged 2026-11-05)
 

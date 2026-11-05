@@ -303,3 +303,84 @@ extern "C" __global__ void marlin_moe_align8(
     sorted_token_ids[offsets[expert] + rank] = pair;
   }
 }
+
+// Packed per-warp histograms bound stable ranking to at most 24 earlier
+// warps, instead of scanning up to 799 earlier pairs on each thread.
+extern "C" __global__ void marlin_moe_align8_warp(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded, int max_num_m_blocks) {
+  constexpr int experts = 512;
+  constexpr int max_warps = 25;  // ceil(80 * 10 / 32)
+  __shared__ uint32_t counts[max_warps][experts / 2];
+  __shared__ int offsets[experts + 1];
+  __shared__ int warp_sums[8];
+  const int pairs = tokens * 10;
+  if (pairs > max_warps * 32 || blockDim.x != 256) __trap();
+  const int warps = (pairs + 31) / 32;
+  const int tid = threadIdx.x;
+  const int lane = tid % 32;
+  (void)max_num_tokens_padded;
+  (void)max_num_m_blocks;
+
+  for (int w = 0; w < warps; ++w) counts[w][tid] = 0;
+  __syncthreads();
+  for (int base = 0; base < pairs; base += 256) {
+    const int pair = base + tid;
+    const int expert = pair < pairs ? topk_ids[pair] : -1;
+    const unsigned peers = __match_any_sync(0xffffffff, expert);
+    if (expert >= 0 && expert < experts && lane == __ffs(peers) - 1) {
+      // Each half-word holds <= 32. Atomic additions cannot carry into
+      // the adjacent expert's half-word, even when both share a word.
+      atomicAdd(&counts[pair / 32][expert / 2],
+                static_cast<unsigned>(__popc(peers)) << ((expert % 2) * 16));
+    }
+  }
+  __syncthreads();
+  int padded[2] = {0, 0};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    int count = 0;
+    for (int w = 0; w < warps; ++w)
+      count += (counts[w][tid] >> (half * 16)) & 0xffff;
+    padded[half] = (count + 7) / 8 * 8;
+  }
+  const int local = padded[0] + padded[1];
+  int inclusive = local;
+#pragma unroll
+  for (int delta = 1; delta < 32; delta *= 2) {
+    const int previous = __shfl_up_sync(0xffffffff, inclusive, delta);
+    if (lane >= delta) inclusive += previous;
+  }
+  if (lane == 31) warp_sums[tid / 32] = inclusive;
+  __syncthreads();
+  int offset = inclusive - local;
+  for (int w = 0; w < tid / 32; ++w) offset += warp_sums[w];
+  offsets[2 * tid] = offset;
+  offsets[2 * tid + 1] = offset + padded[0];
+  if (tid == 255) {
+    offsets[experts] = offset + local;
+    *total_tokens_post_pad = offset + local;
+  }
+  __syncthreads();
+  const int total = offsets[experts];
+  for (int index = tid; index < total; index += 256)
+    sorted_token_ids[index] = pairs;
+  for (int expert = tid; expert < experts; expert += 256)
+    for (int index = offsets[expert]; index < offsets[expert + 1]; index += 8)
+      expert_ids[index / 8] = expert;
+  __syncthreads();
+  for (int base = 0; base < pairs; base += 256) {
+    const int pair = base + tid;
+    const int expert = pair < pairs ? topk_ids[pair] : -1;
+    const unsigned peers = __match_any_sync(0xffffffff, expert);
+    if (expert >= 0 && expert < experts) {
+      int rank = __popc(peers & ((1u << lane) - 1));
+      for (int w = 0; w < pair / 32; ++w)
+        rank += (counts[w][expert / 2] >> ((expert % 2) * 16)) & 0xffff;
+      sorted_token_ids[offsets[expert] + rank] = pair;
+    }
+  }
+}

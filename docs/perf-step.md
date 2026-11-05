@@ -9,14 +9,25 @@ step 61-67 ms. vLLM runs the whole 5-token step in ~22 ms on the same cards.
 ## The tool: `layer0-run --perf-step`
 
 Synthetic timing-only steps through a full rank: one fresh request of
-`--perf-tokens 1..80` zero BF16 stream rows (token id 1 for PLE),
+`--perf-tokens 1..80` BF16 stream rows (token id 1 for PLE),
 `--perf-warmup` discarded steps (default 3), then `--bench` steps (default 50).
+`--perf-inputs zero|random` defaults to the same zero BF16 bytes. Random draws
+seeded finite, approximately unit-RMS hidden states and reports observed
+per-layer distinct experts. A separate untimed post-benchmark probe supplies
+`routing` rows in JSON and the log. If all rows of a multi-row random trial
+collapse to <=10 experts in any layer, its timings are discarded and rerun
+with seeded distinct-top10 routing and nonuniform weights. JSON labels this
+`routing_source=seeded-uniform-fallback`; normal trials use `model-router`.
+The real router GEMM still runs in the fallback. Downloads and probe copies
+never enter measured steps or graphs. Allow one extra step in `--max-context`
+for the probe. See [MoE at large M](moe-large-m.md) for seeds, limits, the
+traffic-scope correction to Unit XXX, and the S=28 ABBA recipe.
 Decode requests start at committed position 511 so QSA split counts and graph
 buckets stay fixed as the synthetic position advances. Eager mode uses
 per-kernel CUDA events; `--cuda-graph` instead replays the same step with only
 step-boundary events and fails if any timed step runs eagerly. Graph mode is
 rejected above five tokens because prefill is always eager. No E1/capture files,
-no downloads, no compare — a rank loads once and the timed part takes seconds.
+no timed downloads, no compare — a rank loads once and the timed part takes seconds.
 Numbers from before Unit TTT are not baselines: generation decode now skips five
 reference-only snapshot copies per layer and uses the fixed QSA depth above.
 Per-kernel events inflate eager host enqueue, so read `gpu_ms` and the
@@ -27,7 +38,7 @@ Above 5 tokens (Unit EEE) the step is a single-request generation
 **prefill chunk** through the same `prefill_step` path
 `sm80-generate --prefill-chunk` uses (`bench_step_prefill`), and the
 JSON/status line carry `"prefill": true`; at 80 tokens keep
-(warmup + bench) x 80 under `--max-context` (e.g. `--bench 20` at
+(warmup + bench + 1) x 80 under `--max-context` (e.g. `--bench 20` at
 the 4096 default). Commands: `docs/prefill-throughput.md` §6.1.
 
 Every timed kernel now carries a family, layer and layer kind (stamped by
