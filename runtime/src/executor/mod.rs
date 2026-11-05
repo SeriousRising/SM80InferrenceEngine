@@ -2763,7 +2763,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         let moe_tuning = options
             .moe_tuning
             .as_deref()
-            .map(|path| load_moe_tuning(path, &kernels["nvfp4_gate_up"], &kernels["nvfp4_down"]))
+            .map(|path| {
+                load_moe_tuning(
+                    path,
+                    &kernels["nvfp4_gate_up"],
+                    &kernels["nvfp4_down"],
+                    options.moe_backend,
+                )
+            })
             .transpose()?;
         let blas = match &options.gemm {
             GemmBackend::Triton => None,
@@ -2783,12 +2790,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         let marlin = if options.moe_backend.uses_marlin() {
-            if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
-                return Err(ExecutorError::Tuning(
-                    "--moe-tuning applies only to the Triton and marlin-hybrid MoE backends"
-                        .to_owned(),
-                ));
-            }
             let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
                     .parent()
@@ -6288,7 +6289,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
-        let selected = marlin.select(prob_m, prob_n, prob_k, top_k)?;
+        // W2's ABI counts token-expert pairs; tuning buckets count original rows for both projections.
+        let (kernel, rows) = if top_k == 10 {
+            ("marlin_gate_up", prob_m)
+        } else {
+            ("marlin_down", prob_m / 10)
+        };
+        let variant = self
+            .moe_tuning
+            .as_ref()
+            .and_then(|table| table.select(kernel, rows));
+        let selected = marlin.select(prob_m, prob_n, prob_k, top_k, variant)?;
         let arguments = [
             input.as_arg(),
             weight.as_arg(),
@@ -7574,6 +7585,7 @@ fn load_moe_tuning(
     path: &Path,
     gate_up: &KernelSpec,
     down: &KernelSpec,
+    backend: MoeBackend,
 ) -> Result<MoeTuning, ExecutorError> {
     let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
         path: path.to_owned(),
@@ -7581,6 +7593,28 @@ fn load_moe_tuning(
     })?;
     let tuning = MoeTuning::parse(&text)?;
     for entry in &tuning.entries {
+        if matches!(entry.kernel.as_str(), "marlin_gate_up" | "marlin_down") {
+            if !backend.uses_marlin() {
+                return Err(ExecutorError::Tuning(
+                    "Marlin tuning requires a Marlin MoE backend".to_owned(),
+                ));
+            }
+            if entry.m_max > 8
+                || (entry.variant != DEFAULT_VARIANT
+                    && !marlin::GEMM_NAMES.contains(&entry.variant.as_str()))
+            {
+                return Err(ExecutorError::Tuning(format!(
+                    "invalid small-M Marlin tuning entry {} M={} variant {}",
+                    entry.kernel, entry.m_max, entry.variant
+                )));
+            }
+            continue;
+        }
+        if backend == MoeBackend::Marlin {
+            return Err(ExecutorError::Tuning(
+                "pure Marlin needs marlin_gate_up/marlin_down tuning entries".to_owned(),
+            ));
+        }
         let spec = match entry.kernel.as_str() {
             "nvfp4_gate_up" => gate_up,
             "nvfp4_down" => down,

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
 from typing import Any
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "marlin_moe"
@@ -92,6 +94,33 @@ PREPROCESS_CONFIGS = [
         0,
     ),
 ]
+
+
+def small_m_table(measurements: list[dict[str, Any]]) -> dict[str, Any]:
+    """Keep a measured tile only when it wins both cold-cache ABBA pairs by 3%."""
+    entries = []
+    names = {config[0] for config in GEMM_CONFIGS}
+    for kernel in ("marlin_gate_up", "marlin_down"):
+        for rows in range(1, 6):
+            cell = [m for m in measurements if m["kernel"] == kernel and m["m"] == rows]
+            if len(cell) != len(names) or {m["variant"] for m in cell} != names:
+                raise ValueError(f"missing or duplicate measurements for {kernel} M={rows}")
+            for measurement in cell:
+                times = measurement["abba_ms"]
+                if len(times) != 4 or not all(math.isfinite(t) and t > 0 for t in times):
+                    raise ValueError("ABBA timings must be four positive finite medians")
+            defaults = {m["default_variant"] for m in cell}
+            if len(defaults) != 1 or not defaults <= names:
+                raise ValueError("inconsistent default Marlin config")
+            # Each candidate has its own A/B/B/A control to avoid treating drift as a tile win.
+            winners = [m for m in cell if m["variant"] != m["default_variant"]
+                       and m["abba_ms"][1] < 0.97 * m["abba_ms"][0]
+                       and m["abba_ms"][2] < 0.97 * m["abba_ms"][3]]
+            best = min(winners, key=lambda m: sum(m["abba_ms"][1:3]), default=None)
+            entries.append({"kernel": kernel, "m_max": rows,
+                            "variant": best["variant"] if best else "default"})
+    return {"format": "sm80-moe-tuning/v1", "entries": entries,
+            "measurements": measurements}
 
 
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:

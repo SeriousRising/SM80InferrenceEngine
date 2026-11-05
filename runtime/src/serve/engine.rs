@@ -97,7 +97,8 @@ pub const ENGINE_USAGE: &str = "\
  --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill  GDN kernels: exact fusion or smaller value tiles for decode, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
- --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+ --moe-tuning TABLE.json  Triton variants or small-M Marlin tiles (docs/moe-small-m.md)\n\
+ --cuda-graph --max-context N\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
@@ -3463,6 +3464,8 @@ mod tests {
             "marlin",
             "--moe-align",
             "warp",
+            "--moe-tuning",
+            "small-m.json",
             "--prefill-chunk",
             "80",
             "--pp-overlap-prefill",
@@ -3493,6 +3496,7 @@ mod tests {
         assert_eq!(config.pp_split, 28);
         assert_eq!(config.options.small_gemm, SmallGemm::Fused);
         assert_eq!(config.options.moe_align, MoeAlign::Warp);
+        assert_eq!(config.options.moe_tuning, Some("small-m.json".into()));
         assert_eq!(EngineConfig::default().options.moe_align, MoeAlign::Legacy);
         assert_eq!(
             EngineConfig::default().options.small_gemm,

@@ -12871,12 +12871,18 @@ fn marlin_hybrid_keeps_both_layouts_and_splits_at_m1() {
 }
 
 #[test]
-fn moe_tuning_is_rejected_for_pure_marlin_but_loaded_for_hybrid() {
+fn triton_moe_tuning_is_rejected_for_pure_marlin_but_loaded_for_hybrid() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
     let marlin_directory = marlin_kernels();
-    let mut options = write_moe_tuning(&directory, &[("nvfp4_gate_up", 1, "default")]);
+    let mut options = write_moe_tuning(
+        &directory,
+        &[
+            ("nvfp4_gate_up", 1, "default"),
+            ("marlin_down", 5, "marlin_nvfp4_m8_k128_n64_t128"),
+        ],
+    );
     options.marlin_kernels = Some(marlin_directory.0.clone());
 
     options.moe_backend = MoeBackend::Marlin;
@@ -12888,6 +12894,102 @@ fn moe_tuning_is_rejected_for_pure_marlin_but_loaded_for_hybrid() {
     options.moe_backend = MoeBackend::MarlinHybrid;
     let executor = load_with(&ctx, &package, &directory, &options).unwrap();
     assert!(executor.moe_tuning.is_some());
+}
+
+#[test]
+fn marlin_tuning_routes_projections_by_original_rows_and_preserves_launch_abi() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let options = ExecutorOptions {
+        moe_backend: MoeBackend::Marlin,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        ..write_moe_tuning(
+            &directory,
+            &[
+                ("marlin_gate_up", 1, "default"),
+                ("marlin_gate_up", 5, "marlin_nvfp4_m8_k128_n64_t128"),
+                ("marlin_down", 5, "marlin_nvfp4_m8_k128_n128_t256"),
+            ],
+        )
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    for rows in [1, 2, 3, 4, 5, 8, 40, 80] {
+        let table = executor.moe_tuning.take();
+        mock::clear_launches();
+        executor
+            .launch_marlin_experts(
+                executor.marlin.as_ref().unwrap(),
+                0,
+                rows,
+                &executor.scratch.mlp_input,
+            )
+            .unwrap();
+        let baseline = mock::launches();
+        executor.moe_tuning = table;
+        mock::clear_launches();
+        executor
+            .launch_marlin_experts(
+                executor.marlin.as_ref().unwrap(),
+                0,
+                rows,
+                &executor.scratch.mlp_input,
+            )
+            .unwrap();
+        let tuned = mock::launches();
+        assert_eq!(tuned.len(), baseline.len());
+        for (actual, expected) in tuned.iter().zip(&baseline) {
+            assert_eq!(actual.arguments, expected.arguments, "M={rows}");
+        }
+        let gemms: Vec<_> = tuned
+            .iter()
+            .filter(|l| l.name.starts_with("marlin_nvfp4_"))
+            .collect();
+        assert_eq!(gemms.len(), 2);
+        assert_eq!(
+            gemms[0].name,
+            if rows == 1 || rows > 5 {
+                "marlin_nvfp4_m8_k64_n128_t128"
+            } else {
+                "marlin_nvfp4_m8_k128_n64_t128"
+            }
+        );
+        assert_eq!(
+            gemms[1].name,
+            if rows > 5 {
+                "marlin_nvfp4_m8_k64_n128_t128"
+            } else {
+                "marlin_nvfp4_m8_k128_n128_t256"
+            }
+        );
+        assert_eq!(gemms[0].block, [128, 1, 1]);
+        assert_eq!(gemms[1].block, [if rows > 5 { 128 } else { 256 }, 1, 1]);
+    }
+}
+
+#[test]
+fn marlin_tuning_rejects_invalid_config_backend_and_large_m_buckets() {
+    for (kernel, rows, variant, backend) in [
+        ("marlin_down", 5, "missing", MoeBackend::Marlin),
+        ("marlin_down", 9, "default", MoeBackend::Marlin),
+        ("marlin_gate_up", 5, "default", MoeBackend::Triton),
+        ("nvfp4_down", 5, "default", MoeBackend::Marlin),
+        ("marlin_typo", 5, "default", MoeBackend::MarlinHybrid),
+    ] {
+        let ctx = context();
+        let directory = kernels();
+        let marlin_directory = marlin_kernels();
+        let options = ExecutorOptions {
+            moe_backend: backend,
+            marlin_kernels: Some(marlin_directory.0.clone()),
+            ..write_moe_tuning(&directory, &[(kernel, rows, variant)])
+        };
+        assert!(matches!(
+            load_with(&ctx, &tiny_package(), &directory, &options),
+            Err(ExecutorError::Tuning(_))
+        ));
+    }
 }
 
 /// Token ids staged without PLE must still be one per row: a mismatch is a
@@ -13105,7 +13207,10 @@ fn marlin_warp_alignment_keeps_gemm_arguments_and_accepts_legacy_manifests() {
         moe_backend: MoeBackend::Marlin,
         marlin_kernels: Some(marlin_directory.0.clone()),
         moe_align: MoeAlign::Warp,
-        ..ExecutorOptions::default()
+        ..write_moe_tuning(
+            &directory,
+            &[("marlin_down", 5, "marlin_nvfp4_m8_k128_n64_t128")],
+        )
     };
     let error = load_with(&ctx, &package, &directory, &options)
         .err()
@@ -13149,6 +13254,14 @@ fn marlin_warp_alignment_keeps_gemm_arguments_and_accepts_legacy_manifests() {
             .filter(|l| l.name.starts_with("marlin_nvfp4_m8_"))
             .collect();
         assert_eq!(gemms.len(), 2);
+        assert_eq!(
+            gemms[1].name,
+            if tokens == 5 {
+                "marlin_nvfp4_m8_k128_n64_t128"
+            } else {
+                "marlin_nvfp4_m8_k64_n128_t128"
+            }
+        );
         assert_eq!(
             &gemms[0].arguments[13..18],
             &[10, 0, tokens as u64, 1280, 2560]

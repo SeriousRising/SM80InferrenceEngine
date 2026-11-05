@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import statistics
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -15,6 +16,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from tools.marlin_moe import GEMM_CONFIGS, small_m_table
 
 E, TOPK, K, N = 512, 10, 2560, 640
 MAX_PAIRS = 800
@@ -155,14 +158,12 @@ def check_preprocessing(driver, functions, sms, stream, device):
     print("PASS preprocessing: byte-exact weights/scales and exact global scales", flush=True)
 
 
-def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared):
+def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared, variant=None):
     best = None
     best_count = 0
-    for name, thread_k, thread_n in (
-        ("marlin_nvfp4_m8_k128_n128_t256", 128, 128),
-        ("marlin_nvfp4_m8_k64_n128_t128", 64, 128),
-        ("marlin_nvfp4_m8_k128_n64_t128", 128, 64),
-    ):
+    for name, thread_k, thread_n, _, _ in GEMM_CONFIGS:
+        if variant not in (None, "default", name):
+            continue
         spec, function = functions[name]
         if prob_k % thread_k or prob_n % thread_n:
             continue
@@ -182,6 +183,40 @@ def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared):
     assert best is not None
     driver.check(driver.lib.cuFuncSetAttribute(functions[best[0]][1], 8, max_shared))
     return best[0], sms * best_count, best[1]
+
+
+def finite_nonzero(value, label):
+    assert bool(torch.isfinite(value).all()), f"{label}: non-finite"
+    assert bool(torch.count_nonzero(value)), f"{label}: trivial zeros"
+
+
+def close_projection(actual, expected, label):
+    finite_nonzero(actual, label)
+    finite_nonzero(expected, f"{label} reference")
+    difference = (actual.float() - expected.float()).abs()
+    assert bool((difference <= 0.02 + 0.02 * expected.float().abs()).all()), (
+        f"{label}: max_abs={difference.max().item():.6g}")
+
+
+def cold_median_ms(call, flush, output):
+    # One GEMM per replay; flushing outside its event interval prevents a hot-expert L2 win.
+    graph = torch.cuda.CUDAGraph()
+    call(ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        call(ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    samples = []
+    for _ in range(12):
+        output.fill_(float("nan"))
+        flush.zero_()
+        start, end = torch.cuda.Event(True), torch.cuda.Event(True)
+        start.record()
+        graph.replay()
+        end.record()
+        samples.append((start, end))
+    torch.cuda.synchronize()
+    finite_nonzero(output, "timed graph output")
+    return statistics.median(start.elapsed_time(end) for start, end in samples[3:])
 
 
 def align_reference(ids, tokens):
@@ -283,7 +318,7 @@ def check_align(driver, functions, stream, device, kernel="marlin_moe_align8"):
           flush=True)
 
 
-def check_moe(driver, functions, sms, max_shared, stream, device):
+def check_moe(driver, functions, sms, max_shared, stream, device, tuning_output=None):
     from kernels.layer0 import moe
 
     torch.manual_seed(20261103)
@@ -304,13 +339,19 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
     dummy_sorted = torch.zeros(1, dtype=torch.int32, device=device)
     dummy_blocks = torch.zeros(1, dtype=torch.int32, device=device)
     dummy_count = torch.zeros(1, dtype=torch.int32, device=device)
+    measurements = []
+    flush = (torch.empty(max(64 << 20, 2 * driver.attribute(device, 38)),
+                         dtype=torch.uint8, device=device) if tuning_output else None)
 
     # Last case shares experts across tokens (37 is odd, so a token's 10 ids stay distinct mod 64).
-    for tokens, modulus in [(t, E) for t in (*range(1, 6), 40, 80)] + [(5, 64), (80, 64)]:
+    for tokens, modulus in ([(t, E) for t in (*range(1, 6), 40, 80)]
+                           + [(t, 0) for t in (*range(1, 6), 40, 80)] + [(5, 64), (80, 64)]):
         pairs = tokens * TOPK
         x = (torch.rand(tokens, K, dtype=torch.float32, device=device) * 0.5 - 0.25).to(torch.bfloat16)
         ids = ((torch.arange(pairs, dtype=torch.int64, device=device) * 37
-                + torch.arange(pairs, dtype=torch.int64, device=device) // 10 * 11) % modulus).to(torch.int32)
+                + torch.arange(pairs, dtype=torch.int64, device=device) // 10 * 11) % (modulus or E)).to(torch.int32)
+        if modulus == 0:
+            ids = torch.stack([torch.randperm(E, device=device)[:TOPK] for _ in range(tokens)]).flatten().to(torch.int32)
         weights = torch.rand(pairs, dtype=torch.float32, device=device) * 0.9 + 0.05
         reference_act = torch.empty(pairs, N, dtype=torch.bfloat16, device=device)
         reference_out = torch.empty(pairs, K, dtype=torch.bfloat16, device=device)
@@ -380,6 +421,10 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
             assert bool(torch.count_nonzero(actual)), f"M={tokens} warp {label}: trivial zeros"
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), f"M={tokens} warp {label}: bits differ"
         print(f"PASS M={tokens} modulus={modulus} warp alignment preserves Marlin chain bits", flush=True)
+        check_configs(driver, functions, sms, max_shared, stream, tokens, modulus,
+                      x, marlin13, marlin2, weights, sorted_ids, expert_ids, padded,
+                      locks, c_tmp, gate_up, act, out, chained, reference_act,
+                      reference_out, baseline, measurements, flush)
         drift = (chained.float() - reference_out.float()).abs()
         print(f"INFO M={tokens} chained down: max_abs={drift.max().item():.6g} "
               f"mean_abs={drift.mean().item():.4g} mean|ref|={reference_out.float().abs().mean().item():.4g}", flush=True)
@@ -395,12 +440,85 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
                 f"worst_rel={(difference / expected.float().abs().clamp_min(1e-3)).max().item():.4g}"
             )
             print(f"PASS M={tokens}{'' if modulus == E else ' shared-experts'} {label}: max_abs={difference.max().item():.6g}", flush=True)
+    if tuning_output:
+        table = small_m_table(measurements)
+        table["device"] = {"ordinal": device, "name": torch.cuda.get_device_name(device),
+                           "sms": sms, "max_shared": max_shared,
+                           "l2_bytes": driver.attribute(device, 38), "seed": 20261103}
+        tuning_output.write_text(json.dumps(table, indent=2) + "\n")
+
+
+def check_configs(driver, functions, sms, max_shared, stream, tokens, modulus,
+                  x, marlin13, marlin2, weights, sorted_ids, expert_ids, padded,
+                  locks, c_tmp, gate_up, act, out, chained, reference_act,
+                  reference_out, baseline, measurements, flush):
+    from kernels.layer0 import moe
+
+    pairs = tokens * TOPK
+    for variant, *_ in GEMM_CONFIGS:
+        def gemm(is_down, source, target, forced=variant, launch_stream=None):
+            m, n, k, topk = (pairs, K, N, 1) if is_down else (tokens, 2 * N, K, TOPK)
+            weight, scale, global_scale, _ = marlin2 if is_down else marlin13
+            name, grid, shared = choose(driver, functions, m, n, k, topk, sms, max_shared, forced)
+            launch(driver, functions, name, (grid, 1, 1), functions[name][0]["num_warps"] * 32, shared,
+                   [source, weight, target, c_tmp, weight, global_scale, scale, global_scale,
+                    weight, sorted_ids, expert_ids, padded, weights, topk, int(is_down),
+                    m, n, k, locks, 0, 0, 1], launch_stream or stream)
+
+        for value in (gate_up, act, out, chained):
+            value.fill_(float("nan"))
+        gemm(False, x, gate_up)
+        moe.silu_and_mul_kernel[(pairs, 5)](gate_up, act, N=N, BLOCK_N=128, num_warps=4, num_stages=2)
+        gemm(True, reference_act, out)
+        gemm(True, act, chained)
+        torch.cuda.synchronize()
+        finite_nonzero(gate_up, f"{variant} W13")
+        close_projection(act, reference_act, f"M={tokens} {variant} activation")
+        close_projection(out, reference_out, f"M={tokens} {variant} isolated W2")
+        finite_nonzero(chained, f"{variant} chain")
+        expected = [v.clone() for v in (gate_up, act, chained)]
+        gemm(False, x, gate_up)
+        moe.silu_and_mul_kernel[(pairs, 5)](gate_up, act, N=N, BLOCK_N=128, num_warps=4, num_stages=2)
+        gemm(True, act, chained)
+        torch.cuda.synchronize()
+        assert bool((locks == 0).all()), f"M={tokens} {variant}: locks not released"
+        for actual, reference in zip((gate_up, act, chained), expected, strict=True):
+            finite_nonzero(actual, f"{variant} repeat")
+            assert torch.equal(actual.view(torch.int16), reference.view(torch.int16)), f"{variant}: nondeterministic"
+        changed = [int((a.view(torch.int16) != b.view(torch.int16)).sum())
+                   for a, b in zip((gate_up, act, chained), baseline, strict=True)]
+        print(f"PASS M={tokens} modulus={modulus} {variant}: finite, deterministic, projection gates; "
+              f"W13/act/chain changed bits={changed}", flush=True)
+        if flush is not None and tokens <= 5 and modulus == 0:
+            for is_down, kernel, source, target in (
+                (False, "marlin_gate_up", x, gate_up), (True, "marlin_down", reference_act, out)
+            ):
+                m, n, k, topk = (pairs, K, N, 1) if is_down else (tokens, 2 * N, K, TOPK)
+                default = choose(driver, functions, m, n, k, topk, sms, max_shared)[0]
+                selected = choose(driver, functions, m, n, k, topk, sms, max_shared, variant)
+                times = [cold_median_ms(lambda captured_stream: gemm(is_down, source, target, forced, captured_stream), flush, target)
+                         for forced in (default, variant, variant, default)]
+                measurements.append({"kernel": kernel, "m": tokens, "variant": variant,
+                                     "default_variant": default, "abba_ms": times,
+                                     "distinct_experts": int(ids_count(expert_ids, padded)),
+                                     "grid": selected[1], "shared_memory": selected[2],
+                                     "registers": driver.registers(functions[variant][1]),
+                                     "routing": "seeded-distinct-top10", "cache": "cold"})
+    gate_up.copy_(baseline[0])
+    act.copy_(baseline[1])
+    chained.copy_(baseline[2])
+
+
+def ids_count(expert_ids, padded):
+    return expert_ids[:int(padded.item()) // 8].unique().numel()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_moe")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--tuning-output", type=Path,
+                        help="write opt-in M=1..5 Marlin choices from cold-cache graph ABBA trials")
     args = parser.parse_args()
     torch.cuda.set_device(args.device)
     torch.cuda.init()
@@ -413,7 +531,7 @@ def main():
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_align(driver, functions, stream, args.device)
     check_align(driver, functions, stream, args.device, "marlin_moe_align8_warp")
-    check_moe(driver, functions, sms, max_shared, stream, args.device)
+    check_moe(driver, functions, sms, max_shared, stream, args.device, args.tuning_output)
     print("PASS Marlin MoE M=1..5/40/80 against the existing Triton reference", flush=True)
 
 

@@ -23,7 +23,7 @@ pub(crate) const HYBRID_SUFFIX: &str = ".marlin";
 const STAGES: u32 = 4;
 const GROUP_SIZE: u32 = 16;
 
-const GEMM_NAMES: [&str; 3] = [
+pub(crate) const GEMM_NAMES: [&str; 3] = [
     "marlin_nvfp4_m8_k128_n128_t256",
     "marlin_nvfp4_m8_k64_n128_t128",
     "marlin_nvfp4_m8_k128_n64_t128",
@@ -176,10 +176,14 @@ impl<'ctx> MarlinBackend<'ctx> {
         prob_n: u32,
         prob_k: u32,
         top_k: u32,
+        variant: Option<&str>,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         let mut best: Option<MarlinLaunch<'_, 'ctx>> = None;
         let mut best_count = 0;
         for config in &self.gemms {
+            if variant.is_some_and(|name| name != "default" && name != config.spec.name) {
+                continue;
+            }
             let thread_k = config.spec.constexprs["THREAD_K"];
             let thread_n = config.spec.constexprs["THREAD_N"];
             let threads = config.spec.constexprs["THREADS"];
