@@ -10,11 +10,19 @@ step 61-67 ms. vLLM runs the whole 5-token step in ~22 ms on the same cards.
 
 Synthetic timing-only steps through a full rank: one fresh request of
 `--perf-tokens 1..80` zero BF16 stream rows (token id 1 for PLE),
-`--perf-warmup` discarded steps (default 3), then `--bench` steps (default 50)
-with per-kernel CUDA events. No E1/capture files, no downloads, no compare —
-a rank loads once and the timed part takes seconds. It forces
-`--kernel-timing` (so no `--cuda-graph`); per-kernel events inflate host
-enqueue, so read `gpu_ms` and the families, not host time, from this mode.
+`--perf-warmup` discarded steps (default 3), then `--bench` steps (default 50).
+Decode requests start at committed position 511 so QSA split counts and graph
+buckets stay fixed as the synthetic position advances. Eager mode uses
+per-kernel CUDA events; `--cuda-graph` instead replays the same step with only
+step-boundary events and fails if any timed step runs eagerly. Graph mode is
+rejected above five tokens because prefill is always eager. No E1/capture files,
+no downloads, no compare — a rank loads once and the timed part takes seconds.
+Numbers from before Unit TTT are not baselines: generation decode now skips five
+reference-only snapshot copies per layer and uses the fixed QSA depth above.
+Per-kernel events inflate eager host enqueue, so read `gpu_ms` and the
+families, not host time, from that mode. Graph JSON reports replay count and
+graph nodes; eager JSON reports `benchmark.kernel_launches_per_step` when stable
+and always reports `benchmark.kernel_launches_per_step_min` and `_max`.
 Above 5 tokens (Unit EEE) the step is a single-request generation
 **prefill chunk** through the same `prefill_step` path
 `sm80-generate --prefill-chunk` uses (`bench_step_prefill`), and the
@@ -103,9 +111,10 @@ kernels. Rank totals at 5 tokens should land near 20 ms per rank in replay
    this change. `unaccounted_gpu_ms` now measures their bucket. Unit NN
    did the generation follow-up: `step_generation_timed` skips
    `save_snapshots` (the flag is in the CUDA-graph bucket key, as noted
-   here). `--perf-step` uses `bench_step` and still pays them, so its
-   `unaccounted_gpu_ms` now overstates a generation step by the snapshot
-   share; the HC/B/A split copies remain in both paths.
+   here). `--perf-step` now uses `bench_step_generation`, so it skips those
+   reference-only snapshots just like serving. Its `unaccounted_gpu_ms`
+   contains only the remaining HC/B/A copies and launch gaps; graph mode has
+   no per-kernel sum and therefore leaves this field null.
 7. **Host staging (fixed in this branch).** `stage_inputs` zeroed and uploaded
    the full 16x5 staging buffers every step (~2.5 MB: inputs 1.64 MB,
    pending block 0.41 MB, PLE embeddings 0.41 MB) and then waited on an event

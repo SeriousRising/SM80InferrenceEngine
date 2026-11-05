@@ -1,52 +1,55 @@
 # Elementwise-only hyper-connection fusion
 
 Unit VV added `--hc-kernels fused-elementwise` for flattened token counts M <= 5.
-Unit VV2 adds `--hc-kernels fused-exact`; the default remains `--hc-kernels legacy`,
-and larger steps always use the legacy sequence. Both fused modes keep VV's down
-GEMM epilogue and wide gated mix. Only `fused-exact` retains the unchanged legacy
-combine and RMS kernels.
+Unit VV2 added `--hc-kernels fused-exact`; the default remains `--hc-kernels legacy`.
+Both fused modes keep VV's down GEMM epilogue and wide gated mix. Unit TTT extends
+exact mode with `hc_combine_norm`, which combines and normalizes a stream in one
+launch while preserving the legacy arithmetic and BF16 rounding boundary. Exact
+mode covers every step shape through 80-row prefill chunks; elementwise mode stays
+at M <= 5.
 
 VV measured HC 2.96 -> 2.74 ms per rank and MTP4 round 27.8 -> 27.0 ms in paired
 SM80 A/B runs, but its split RMS changed reduction order and added a layers0-3
-`decode_000004` failure. No VV2 GPU measurement has run; the legacy path remains
-the default until the gates below pass on the branch head.
+`decode_000004` failure. VV2 later measured exact mode bit-identical on SM80.
+TTT has no GPU measurement yet; the legacy path remains the default.
 
 The two HC projections stay on the selected GEMM backend. In particular,
 `--gemm cublas` keeps every down and up projection on cuBLASLt with its original
 M/N/K shape and BF16 output. The wrapper has no SiLU, injection-split, gated-mix,
 or strided-output epilogue support, so it is unchanged. These modes do not use
-the Triton GEMM/GEMV replacements from Units QQ, TT, or RR.
+the Triton GEMM/GEMV replacements from Units QQ, TT, RR, or RRR.
 
 ## Launches and occupancy
 
-Each normal `fused-exact` mix has six launches: `hc_combine`,
-`hc_gemma_rms_norm`, down GEMM, `hc_down_epilogue`, up GEMM, and
-`hc_gated_mix_chunks`. The down epilogue replaces the legacy SiLU launch and both
-strided split copies. Thus exact mode removes copies without changing kernel count.
+Each normal `fused-exact` mix now has five launches: `hc_combine_norm`, down GEMM,
+`hc_down_epilogue`, up GEMM, and `hc_gated_mix_chunks`. The down epilogue replaces
+the legacy SiLU launch and both strided split copies. TTT removes one kernel per
+mix in addition to VV2's copy removal.
 
 | scope | legacy kernels + HC D2D copies | fused-elementwise | fused-exact |
 | --- | ---: | ---: | ---: |
-| one normal mix, including its combine | 6 + 2 | 6 + 0 | 6 + 0 |
+| one normal mix, including its combine | 6 + 2 | 6 + 0 | 5 + 0 |
 | PLE attention mix, including its entry combine | 6 + 2 | 7 + 0 | 6 + 0 |
-| two normal mixes in one layer | 12 + 4 | 12 + 0 | 12 + 0 |
-| final-head HC mixer | 6 + 0 | 6 + 0 | 6 + 0 |
+| two normal mixes in one layer | 12 + 4 | 12 + 0 | 10 + 0 |
+| final-head HC mixer | 6 + 0 | 6 + 0 | 5 + 0 |
 | rank-0 pipeline-boundary combine | 1 + 0 | 1 + 0 | 1 + 0 |
-| rank 0, 24 layers plus boundary | 289 + 96 | 290 + 0 | 289 + 0 |
-| rank 1, 24 layers plus final mixer | 294 + 96 | 294 + 0 | 294 + 0 |
+| rank 0, 24 layers plus boundary, legacy GDN | 289 + 96 | 290 + 0 | 241 + 0 |
+| rank 1, 24 layers plus final mixer, legacy GDN | 294 + 96 | 294 + 0 | 245 + 0 |
 
 The PLE layer needs materialized combined streams for its in-place residual.
 Elementwise mode retains the entry `hc_combine` and runs its RMS stages with
-`combine=0`; exact mode reuses that same combined buffer for `hc_gemma_rms_norm`.
-The rank-0 boundary has no following norm and retains its standalone combine.
-The final head and MTP drafter use the same fused helper with a 320-column
-projection and no injection output. Counting kernels and HC split copies as
-dispatch operations, exact mode drops a normal mix from 8 to 6, rank 0 from 385
-to 289, and rank 1 from 390 to 294.
+`combine=0`; exact mode reuses that same combined buffer as `hc_combine_norm`'s
+input with `combine=0`, so the combined output pointer may alias its input but is
+not written. The rank-0 boundary has no following norm and retains its standalone
+combine. The final head and MTP drafter use the same fused helper with a
+320-column projection and no injection output. Counting kernels and HC split
+copies as dispatch operations, exact mode drops a normal mix from 8 to 5, rank 0
+from 385 to 241, and rank 1 from 390 to 245 before GDN fusion.
 
 | operation | legacy grid | fused-elementwise grid | fused-exact grid |
 | --- | --- | --- | --- |
-| combine + BF16 store + RMS sum of squares | `hc_combine` `(M,4)` | `hc_combine_norm_partial` `(M,64)` | `hc_combine` `(M,4)` |
-| RMS scale + BF16 normalized store | `hc_gemma_rms_norm` `(M,4)` | `hc_combine_norm_finish` `(M,64)` | `hc_gemma_rms_norm` `(M,4)` |
+| combine + BF16 store + RMS sum of squares | `hc_combine` `(M,4)` | `hc_combine_norm_partial` `(M,64)` | `hc_combine_norm` `(M,4)` |
+| RMS scale + BF16 normalized store | `hc_gemma_rms_norm` `(M,4)` | `hc_combine_norm_finish` `(M,64)` | same `hc_combine_norm` `(M,4)` |
 | down GEMM | unchanged | unchanged | unchanged |
 | SiLU + low-rank/injection split | `hc_lowrank_silu` `(M,1)` plus 2 copies | `hc_down_epilogue` `(M,1)` | `hc_down_epilogue` `(M,1)` |
 | up GEMM | unchanged | unchanged | unchanged |
@@ -54,18 +57,18 @@ to 289, and rank 1 from 390 to 294.
 
 There are 16 chunks per 2560-wide stream, 160 elements per chunk. Elementwise
 combine/norm uses 64 programs per token, and both fused modes use 16 gated-mix
-programs per token. At M=5 these are 320 and 80 programs, enough to occupy the
-74-SM device. Each elementwise RMS finish program sums the same 16 partials for
-its row and then normalizes only its own chunk.
+programs per token. Exact combine/norm retains the legacy four-program-per-token
+grid and padded 4096-lane reduction. Each elementwise RMS finish program sums the
+same 16 partials for its row and then normalizes only its own chunk.
 
-No fused launch reads and writes one buffer. Combined streams use the existing
-ping-pong destinations. Only elementwise RMS borrows the stream-ordered FP32
-split-K scratch; its finish launch consumes the partials before later MoE/GDN
-work reuses that allocation. Exact mode does not borrow it. The down epilogue
-reads the BF16 projection and writes separate low-rank and pending-injection
-buffers. Mock tests assert buffer identities and producer/consumer equalities in
-ordinary layers, PLE, the final head, and MTP prefill/draft steps, as well as
-pointer disjointness, graph capture/replay, and cuBLAS selection.
+Combined streams use the existing ping-pong destinations. Only elementwise RMS
+borrows the stream-ordered FP32 split-K scratch; its finish launch consumes the
+partials before later MoE/GDN work reuses that allocation. Exact mode does not
+borrow it. The down epilogue reads the BF16 projection and writes separate
+low-rank and pending-injection buffers. Mock tests assert buffer identities and
+producer/consumer equalities in ordinary layers, PLE, the final head, and MTP
+prefill/draft steps, as well as pointer disjointness, graph capture/replay, and
+cuBLAS selection.
 
 ## Numerics and bit identity
 
@@ -83,9 +86,10 @@ for the resulting projection and final-output comparisons.
 
 Exact mode has a direct inductive bit-identity argument:
 
-1. It launches the unchanged `hc_combine` and `hc_gemma_rms_norm` kernels with the
-   legacy inputs, weights, grid, and BF16 intermediate stores. There is no new
-   reduction implementation or `tl.sum` tree to reason about.
+1. `hc_combine_norm` uses the legacy combine arithmetic, casts the combined row to
+   BF16 before the RMS reduction, converts those stored values back to FP32, and
+   uses the legacy padded 4096-lane `tl.sum` and normalization operation order.
+   It writes the same combined and normed BF16 values as the two legacy launches.
 2. Identical normed bits enter the identical down GEMM. On its BF16 output,
    `hc_down_epilogue` performs the legacy SiLU operations and writes the same
    low-rank and injection values as the two strided copies plus `hc_lowrank_silu`.
@@ -94,7 +98,7 @@ Exact mode has a direct inductive bit-identity argument:
    and BF16 store, so its output bits equal `hc_gated_mix`.
 4. Every subsequent layer or head therefore receives the legacy bits. Repeating
    this argument through the step makes final outputs and greedy ids identical,
-   not merely within a numerical tolerance.
+   not merely within a numerical tolerance. Device bit-identity remains a GPU gate.
 
 `tests/test_hc_elementwise_kernels.py` covers M=1..5, the no-combine PLE form,
 and the final head at M=1 and M=5. It initializes elementwise RMS partials to
@@ -106,10 +110,10 @@ interpreter evidence, not a substitute for the SM80 device and end-to-end gates.
 ## Performance evidence and remaining measurement
 
 VV's measured 0.22 ms/rank HC saving and 0.8 ms MTP4-round saving belong only to
-`fused-elementwise`. Exact mode retains legacy combine/RMS latency, so its gain
-should come only from removing 96 HC split copies per rank, avoiding their
-low-rank round trip, and widening gated mix. No exact-mode performance claim is
-made before the both-rank t1/t5 A/B below.
+`fused-elementwise`; VV2's measured exact-mode saving belongs to the pre-TTT six-
+launch sequence. TTT should additionally remove 48 combine/RMS launches per rank,
+plus the final-mixer launch on rank 1, without changing GEMMs. No TTT performance
+claim is made before the both-rank 1x5 and 8x5 A/B in `docs/kernel-count.md`.
 
 ## CPU checks
 
@@ -127,11 +131,11 @@ cd ..
 python3 -m unittest discover -s tests -v
 ```
 
-Current results: all 8 direct interpreter cases pass with exact-mode bit identity;
-the focused Triton manifest/unittest wrapper passes 7 tests. Cargo reports 190
-passed and 13 ignored in the library suite, with all binary and integration
-suites also passing. Python discovery reports 150 passed and 14 skipped. Format
-and clippy are clean. GPU checks remain pending.
+Current TTT results: all 8 direct interpreter cases pass with exact-mode bit
+identity; the focused Triton manifest/unittest wrappers pass 12 tests. Mock tests
+cover the 27-launch one-layer exact plan, unchanged 29-launch default, PLE and
+final-head variants, buffer flow and graph replay. GPU checks remain pending;
+the full-suite counts are recorded in STATUS.md and `docs/kernel-count.md`.
 
 ## GPU build and device test
 
@@ -153,9 +157,10 @@ docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
 
 Use the same binary, Marlin backend, and Unit UU W8A16 table on both sides.
 Compare `benchmark.families.hc`, per-kernel entries, total `gpu_ms`, and
-`unaccounted_gpu_ms`. Inspect the launch counts above rather than expecting the
-RMS stage count to decrease. Report legacy vs `fused-exact` at t1 and t5 on both
-ranks; do not reuse VV's elementwise timing as exact-mode evidence.
+`unaccounted_gpu_ms`. Legacy vs `fused-exact` at t1 and t5 covers the whole VV2
+plus TTT change; the isolated TTT A/B is pre-TTT `fused-exact` on main versus the
+branch head at 1x5 and 8x5, including graph replay, in `docs/kernel-count.md`.
+Do not reuse VV or VV2 timings as TTT evidence.
 
 ```sh
 cd runtime

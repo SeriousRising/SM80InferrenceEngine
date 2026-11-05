@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::execution_package::ExecutionPackage;
 use sm80_runtime::executor::capture::{
-    run_capture_comparison_with_bench, run_capture_graph_parity,
+    run_capture_comparison_with_bench, run_capture_graph_parity, run_capture_hc_parity,
 };
 use sm80_runtime::executor::e1::{
     BenchmarkReport, PhaseTiming, TimingSummary, run_e1_comparison_with_bench,
@@ -58,6 +58,7 @@ struct Arguments {
     bench: usize,
     timing_json: Option<PathBuf>,
     compare_eager: bool,
+    compare_hc_legacy: bool,
     options: ExecutorOptions,
 }
 
@@ -77,6 +78,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     let mut tune = None;
     let mut tune_moe = None;
     let mut compare_eager = false;
+    let mut compare_hc_legacy = false;
     let mut perf_step = false;
     let mut perf_tokens = 5usize;
     let mut perf_requests = 1usize;
@@ -87,7 +89,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-tokens 1..80] [--perf-requests 1..16] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic timing-only steps with per-family GPU breakdown (docs/perf-step.md); forces --kernel-timing, no reference compare;\n    --perf-tokens above 5 runs a single-request generation prefill chunk (the --prefill-chunk step), not a decode step;\n    --perf-requests N steps N requests of --perf-tokens (<= 5) rows each together (a batched decode/verify step)\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N | --pp-split S] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --pp-split S selects layers 0..S-1, or S..47 with --final-head (2..=47; cannot combine with --layers);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] selects the HC elementwise sequence (default legacy; projections unchanged; fused-exact keeps legacy combine+RMS and covers prefill chunks to M=80; fused-elementwise stays at M<=5).\nGDN: [--gdn-kernels legacy|fused-exact|chunk-prefill] selects exact history/convolution/preprocessing fusion at M<=5 or the chunked WY recurrence for prefill chunks above 5 (default legacy).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--gemm-triton-ops LIST] [--small-gemm cublas|fused|triton] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--marlin-kernels DIR] [--w8a16-backend triton|marlin] [--marlin-dense-kernels DIR] [--marlin-dense-tiles narrow|wide] [--shared-int8]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --w8a16-backend marlin runs the int8 qkvz projection (and W8A16 draft head) on dense Marlin in <=16-row calls (larger M splits; default triton); --marlin-dense-kernels defaults to DIR/../marlin_dense.\n  --marlin-dense-tiles wide serves Marlin calls above 16 rows on 32/48/64-row tiles (upstream marlin_mm split: M=40 one call, M=80 64+16; default narrow, docs/prefill-throughput.md §3).\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --small-gemm cublas|fused|triton selects small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-tokens 1..80] [--perf-requests 1..16] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic generation steps with per-family GPU breakdown (docs/perf-step.md); eager forces --kernel-timing, --cuda-graph times whole-step replay without per-kernel events;\n    --perf-tokens above 5 runs a single-request generation prefill chunk (the --prefill-chunk step), not a decode step; --cuda-graph accepts only 1..=5 because prefill is always eager;\n    --perf-requests N steps N requests of --perf-tokens (<= 5) rows each together (a batched decode/verify step)\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--compare-hc-legacy] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in perf-step, E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --compare-hc-legacy (capture-step mode only) runs legacy and fused-exact AOT executors on identical inputs and requires bit-identical outputs.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N | --pp-split S] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --pp-split S selects layers 0..S-1, or S..47 with --final-head (2..=47; cannot combine with --layers);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] selects the HC elementwise sequence (default legacy; projections unchanged; fused-exact fuses exact combine+RMS and covers prefill chunks to M=80; fused-elementwise stays at M<=5).\nGDN: [--gdn-kernels legacy|fused-exact|chunk-prefill] selects exact history/convolution/preprocessing fusion at M<=5 or the chunked WY recurrence for prefill chunks above 5 (default legacy).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--gemm-triton-ops LIST] [--small-gemm cublas|fused|triton] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--marlin-kernels DIR] [--w8a16-backend triton|marlin] [--marlin-dense-kernels DIR] [--marlin-dense-tiles narrow|wide] [--shared-int8]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --w8a16-backend marlin runs the int8 qkvz projection (and W8A16 draft head) on dense Marlin in <=16-row calls (larger M splits; default triton); --marlin-dense-kernels defaults to DIR/../marlin_dense.\n  --marlin-dense-tiles wide serves Marlin calls above 16 rows on 32/48/64-row tiles (upstream marlin_mm split: M=40 one call, M=80 64+16; default narrow, docs/prefill-throughput.md §3).\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --small-gemm cublas|fused|triton selects small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -101,6 +103,10 @@ fn arguments() -> Result<Option<Arguments>, String> {
         }
         if argument == "--compare-eager" {
             compare_eager = true;
+            continue;
+        }
+        if argument == "--compare-hc-legacy" {
+            compare_hc_legacy = true;
             continue;
         }
         if argument == "--perf-step" {
@@ -235,19 +241,23 @@ fn arguments() -> Result<Option<Arguments>, String> {
     if compare_eager && (capture.is_none() || step.is_none()) {
         return Err("--compare-eager needs capture-step mode (--capture with --step)".to_owned());
     }
+    if compare_hc_legacy && (capture.is_none() || step.is_none()) {
+        return Err(
+            "--compare-hc-legacy needs capture-step mode (--capture with --step)".to_owned(),
+        );
+    }
+    if compare_eager && compare_hc_legacy {
+        return Err("--compare-eager cannot combine with --compare-hc-legacy".to_owned());
+    }
     if options.dump_worst.is_some() && capture.is_none() {
         return Err("--dump-worst needs capture-step or replay mode (--capture)".to_owned());
     }
-    if options.dump_worst.is_some() && compare_eager {
-        return Err("--dump-worst cannot combine with --compare-eager".to_owned());
+    if options.dump_worst.is_some() && (compare_eager || compare_hc_legacy) {
+        return Err("--dump-worst cannot combine with capture parity modes".to_owned());
     }
+    validate_perf_step_graph(perf_step, options.cuda_graph, perf_tokens)?;
     if perf_step {
-        if options.cuda_graph {
-            return Err(
-                "--perf-step needs per-kernel events, so it cannot use --cuda-graph".to_owned(),
-            );
-        }
-        options.kernel_timing = true;
+        options.kernel_timing = !options.cuda_graph;
     }
     let mode = match (
         input, expected, capture, step, replay, tune, tune_moe, perf_step,
@@ -291,8 +301,23 @@ fn arguments() -> Result<Option<Arguments>, String> {
         bench,
         timing_json,
         compare_eager,
+        compare_hc_legacy,
         options,
     }))
+}
+
+fn validate_perf_step_graph(
+    perf_step: bool,
+    cuda_graph: bool,
+    perf_tokens: usize,
+) -> Result<(), String> {
+    if perf_step && cuda_graph && perf_tokens > 5 {
+        return Err(
+            "--perf-step --cuda-graph supports only --perf-tokens 1..=5; prefill always runs eagerly"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// `A..B` (exclusive), `A..=B`, `A-B` (inclusive) or `N`, as an inclusive pair.
@@ -378,6 +403,9 @@ fn timing_json(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) -> Val
             "gpu_ms": summary_json(&benchmark.gpu),
             "graph_instantiate_ms": benchmark.graph_instantiate_seconds.map(milliseconds),
             "graph_replay_steps": benchmark.graph_replay_steps,
+            "kernel_launches_per_step": benchmark.kernel_launches_per_step,
+            "kernel_launches_per_step_min": benchmark.kernel_launches_per_step_min,
+            "kernel_launches_per_step_max": benchmark.kernel_launches_per_step_max,
             "kernels": benchmark.kernels.iter().map(|kernel| json!({
                 "name": kernel.name,
                 "gpu_ms": summary_json(&kernel.gpu),
@@ -469,6 +497,15 @@ fn print_timing(timing: &PhaseTiming, benchmark: Option<&BenchmarkReport>) {
                     |seconds| format!("{:.3}", milliseconds(seconds))
                 )
             );
+        }
+        if let Some(launches) = benchmark.kernel_launches_per_step {
+            eprintln!("timing bench_kernel_launches_per_step={launches}");
+        }
+        if let (Some(min), Some(max)) = (
+            benchmark.kernel_launches_per_step_min,
+            benchmark.kernel_launches_per_step_max,
+        ) {
+            eprintln!("timing bench_kernel_launches_per_step_min={min} max={max}");
         }
         for (name, summary) in &benchmark.host_split {
             eprintln!(
@@ -565,6 +602,32 @@ fn run() -> Result<(), Box<dyn Error>> {
                 verdict(report.vllm_envelope_passed),
             );
             finish(passed, &report.failures);
+        }
+        Mode::Capture { directory, step } if arguments.compare_hc_legacy => {
+            let report = run_capture_hc_parity(
+                &context,
+                arguments.package,
+                arguments.kernels,
+                directory,
+                &step,
+                &arguments.options,
+            )?;
+            let passed = report.first_difference.is_none();
+            println!(
+                "{{\"status\":\"{}\",\"step\":\"{}\",\"steps_compared\":{},\"first_difference\":{}}}",
+                if passed { "passed" } else { "failed" },
+                step,
+                report.steps_compared,
+                report
+                    .first_difference
+                    .as_ref()
+                    .map_or_else(|| "null".to_owned(), |found| format!("\"{found}\"")),
+            );
+            let failures: Vec<String> = report
+                .first_difference
+                .map(|found| vec![format!("fused-exact AOT differs from legacy at {found}")])
+                .unwrap_or_default();
+            finish(passed, &failures);
         }
         Mode::Capture { directory, step } if arguments.compare_eager => {
             let report = run_capture_graph_parity(
@@ -772,7 +835,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_layers;
+    use super::{parse_layers, validate_perf_step_graph};
+
+    #[test]
+    fn graph_perf_rejects_prefill_instead_of_silent_eager_timing() {
+        let error = validate_perf_step_graph(true, true, 6).unwrap_err();
+        assert!(error.contains("prefill always runs eagerly"));
+        assert!(validate_perf_step_graph(true, true, 80).is_err());
+        assert!(validate_perf_step_graph(true, true, 5).is_ok());
+        assert!(validate_perf_step_graph(true, false, 80).is_ok());
+        assert!(validate_perf_step_graph(false, true, 80).is_ok());
+    }
 
     #[test]
     fn layer_ranges_accept_rust_and_dash_forms() {

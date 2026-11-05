@@ -759,8 +759,7 @@ fn golden_fused_exact(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
     let legacy = golden(m, batch);
     let tiles = m.div_ceil(16);
     let fused_mix: Vec<(String, [u32; 3])> = [
-        ("hc_combine_kernel", [m, 4, 1]),
-        ("hc_gemma_rms_norm_kernel", [m, 4, 1]),
+        ("hc_combine_norm_kernel", [m, 4, 1]),
         ("bf16_gemm_kernel", [tiles, 11, 1]),
         ("hc_down_epilogue_kernel", [m, 1, 1]),
         ("bf16_gemm_kernel", [tiles, 320, 1]),
@@ -948,6 +947,7 @@ fn assert_fused_buffers(
 ) {
     let shape = |name: &str| -> Option<(&'static [usize], &'static [usize])> {
         match name {
+            "hc_combine_norm_kernel" => Some((&[0, 1, 2, 3, 4], &[5, 6])),
             "hc_combine_norm_partial_kernel" => Some((&[0, 1, 2, 3], &[4, 5])),
             "hc_combine_norm_finish_kernel" => Some((&[0, 1, 2], &[3])),
             "hc_down_epilogue_kernel" => Some((&[0], &[1, 2])),
@@ -980,6 +980,13 @@ fn assert_fused_buffers(
         };
         fused += 1;
         match launch.name.as_str() {
+            "hc_combine_norm_kernel" => {
+                assert!(buffers.is_combined(launch.arguments[5]));
+                assert_eq!(launch.arguments[6], buffers.normed);
+                if launch.arguments[7] == 0 {
+                    assert_eq!(launch.arguments[0], launch.arguments[5]);
+                }
+            }
             "hc_combine_norm_partial_kernel" => {
                 assert_eq!(launch.arguments[5], buffers.partials);
                 if launch.arguments[6] == 0 {
@@ -1023,6 +1030,13 @@ fn assert_fused_buffers(
         }
         for &output in outputs {
             for &input in inputs {
+                if launch.name == "hc_combine_norm_kernel"
+                    && launch.arguments[7] == 0
+                    && output == 5
+                    && input == 0
+                {
+                    continue;
+                }
                 assert_ne!(
                     launch.arguments[output], launch.arguments[input],
                     "{} output arg {output} aliases input arg {input}",
@@ -1059,7 +1073,7 @@ fn fused_hc_step_preserves_kernel_count_and_removes_split_copies() {
 }
 
 #[test]
-fn fused_exact_step_keeps_legacy_combine_and_rms_with_fused_epilogues() {
+fn fused_exact_step_fuses_combine_and_rms_with_exact_epilogues() {
     for tokens in [1, 5] {
         let (buffers, launches) = step_launches_hc(1, tokens, HcKernels::FusedExact);
         let actual: Vec<_> = launches
@@ -1067,16 +1081,18 @@ fn fused_exact_step_keeps_legacy_combine_and_rms_with_fused_epilogues() {
             .map(|launch| (launch.name.clone(), launch.grid))
             .collect();
         assert_eq!(actual, golden_fused_exact(tokens as u32, 1));
-        assert_eq!(actual.len(), 29);
+        assert_eq!(actual.len(), 27);
         assert_eq!(mock::device_copies().len(), 7);
         assert!(launches.iter().all(|launch| !matches!(
             launch.name.as_str(),
-            "hc_combine_norm_partial_kernel"
+            "hc_combine_kernel"
+                | "hc_gemma_rms_norm_kernel"
+                | "hc_combine_norm_partial_kernel"
                 | "hc_combine_norm_finish_kernel"
                 | "hc_lowrank_silu_kernel"
                 | "hc_gated_mix_kernel"
         )));
-        assert_fused_buffers(&buffers, &launches, 8);
+        assert_fused_buffers(&buffers, &launches, 6);
     }
 }
 
@@ -1155,7 +1171,7 @@ fn fused_hc_ple_keeps_the_materialized_entry_combine() {
 }
 
 #[test]
-fn fused_exact_ple_reuses_the_materialized_combine_for_legacy_rms() {
+fn fused_exact_ple_reuses_the_materialized_combine_for_exact_fused_norm() {
     let ctx = context();
     let package = range_package(1, true);
     let directory = kernels();
@@ -1170,22 +1186,36 @@ fn fused_exact_ple_reuses_the_materialized_combine_for_legacy_rms() {
     mock::clear_device_copies();
     executor.step(&[decode(request, 5)]).unwrap();
     let launches = mock::launches();
-    assert_eq!(launches.len(), 61);
-    for name in ["hc_combine_kernel", "hc_gemma_rms_norm_kernel"] {
-        assert_eq!(
-            launches.iter().filter(|launch| launch.name == name).count(),
-            4
-        );
-    }
+    assert_eq!(launches.len(), 58);
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name == "hc_combine_kernel")
+            .count(),
+        1
+    );
+    let combine_norms: Vec<_> = launches
+        .iter()
+        .filter(|launch| launch.name == "hc_combine_norm_kernel")
+        .collect();
+    assert_eq!(combine_norms.len(), 4);
+    assert_eq!(
+        combine_norms
+            .iter()
+            .map(|launch| launch.arguments[7])
+            .collect::<Vec<_>>(),
+        [1, 1, 0, 1]
+    );
     assert!(launches.iter().all(|launch| !matches!(
         launch.name.as_str(),
-        "hc_combine_norm_partial_kernel"
+        "hc_gemma_rms_norm_kernel"
+            | "hc_combine_norm_partial_kernel"
             | "hc_combine_norm_finish_kernel"
             | "hc_lowrank_silu_kernel"
             | "hc_gated_mix_kernel"
     )));
     assert_eq!(mock::device_copies().len(), 14);
-    assert_fused_buffers(&FusedBuffers::of(&executor), &launches, 16);
+    assert_fused_buffers(&FusedBuffers::of(&executor), &launches, 13);
 }
 
 #[test]
@@ -2193,6 +2223,53 @@ fn capture_graph_parity_compares_eager_and_replay_bit_for_bit() {
 }
 
 #[test]
+fn capture_hc_parity_compares_legacy_and_fused_exact_bit_for_bit() {
+    let ctx = context();
+    let package = tiny_package();
+    let kernels = kernels();
+    let captures = Directory::new();
+    write_spec_capture(&captures.0);
+    let legacy = load_with(
+        &ctx,
+        &package,
+        &kernels,
+        &ExecutorOptions {
+            hc_kernels: HcKernels::Legacy,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let fused = load_with(
+        &ctx,
+        &package,
+        &kernels,
+        &ExecutorOptions {
+            hc_kernels: HcKernels::FusedExact,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    mock::clear_launches();
+    let report =
+        super::capture::hc_parity_with_executors(legacy, fused, &captures.0, "decode_000003")
+            .unwrap();
+    assert_eq!(report.steps_compared, 1);
+    assert_eq!(report.first_difference, None);
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 56);
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == "hc_combine_kernel")
+    );
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == "hc_combine_norm_kernel")
+    );
+}
+
+#[test]
 fn e1_mock_path_reports_both_profiles() {
     let ctx = context();
     let package = tiny_package();
@@ -2832,11 +2909,11 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 33 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + the small-GEMM split-K stage + four fused-HC stages + two fused-GDN stages
+    // 34 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
+    // + the small-GEMM split-K stage + five fused-HC stages + two fused-GDN stages
     // + three chunk-GDN stages), three prefill variants, 22 dense variants, and
     // 2 x 11 MoE variants.
-    assert_eq!(resolved, 33 + 3 + 22 + 22);
+    assert_eq!(resolved, 34 + 3 + 22 + 22);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -5805,16 +5882,33 @@ fn gather_quantize_matches_quantizing_the_gathered_rows() {
 
 #[test]
 fn fused_hc_final_head_uses_the_320_column_mixer_and_proven_buffers() {
-    for (hc_kernels, combine, norm) in [
+    for (hc_kernels, expected_names, fused_count) in [
         (
             HcKernels::FusedElementwise,
-            "hc_combine_norm_partial_kernel",
-            "hc_combine_norm_finish_kernel",
+            vec![
+                "hc_combine_norm_partial_kernel",
+                "hc_combine_norm_finish_kernel",
+                "bf16_gemm_kernel",
+                "hc_down_epilogue_kernel",
+                "bf16_gemm_kernel",
+                "hc_gated_mix_chunks_kernel",
+                "bf16_gemm_kernel",
+                "lm_argmax_kernel",
+            ],
+            4,
         ),
         (
             HcKernels::FusedExact,
-            "hc_combine_kernel",
-            "hc_gemma_rms_norm_kernel",
+            vec![
+                "hc_combine_norm_kernel",
+                "bf16_gemm_kernel",
+                "hc_down_epilogue_kernel",
+                "bf16_gemm_kernel",
+                "hc_gated_mix_chunks_kernel",
+                "bf16_gemm_kernel",
+                "lm_argmax_kernel",
+            ],
+            3,
         ),
     ] {
         let ctx = context();
@@ -5837,24 +5931,13 @@ fn fused_hc_final_head_uses_the_320_column_mixer_and_proven_buffers() {
         mock::clear_launches();
         let output = executor.step(&[decode(request, 2)]).unwrap();
         let launches = mock::launches();
-        let tail = &launches[launches.len() - 8..];
+        let tail = &launches[launches.len() - expected_names.len()..];
         let names: Vec<&str> = tail.iter().map(|launch| launch.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                combine,
-                norm,
-                "bf16_gemm_kernel",
-                "hc_down_epilogue_kernel",
-                "bf16_gemm_kernel",
-                "hc_gated_mix_chunks_kernel",
-                "bf16_gemm_kernel",
-                "lm_argmax_kernel",
-            ]
-        );
-        assert_eq!(tail[2].grid, [1, 10, 1]);
-        assert_eq!(tail[3].arguments[3], 320);
-        assert_fused_buffers(&FusedBuffers::of(&executor), tail, 4);
+        assert_eq!(names, expected_names);
+        let down = tail.len() - 6;
+        assert_eq!(tail[down].grid, [1, 10, 1]);
+        assert_eq!(tail[down + 1].arguments[3], 320);
+        assert_fused_buffers(&FusedBuffers::of(&executor), tail, fused_count);
         assert_eq!(output.head[0].sample_bf16.len(), 2 * HIDDEN_SIZE);
         assert_eq!(output.head[0].argmax.len(), 2);
     }
@@ -10935,6 +11018,7 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
     // load through the options path the CLI uses, minus strict shapes.
     let mut executor = load(&ctx, &package, &directory);
     executor.kernel_timing = true;
+    mock::clear_device_copies();
     let report = perf::run_perf_with_executor(
         executor,
         5,
@@ -10946,6 +11030,12 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
     .expect("synthetic perf steps on the mock driver");
     assert_eq!(report.tokens, 5);
     assert_eq!(report.benchmark.steps.len(), 2);
+    assert_eq!(report.benchmark.kernel_launches_per_step, Some(29));
+    assert_eq!(
+        mock::device_copies().len(),
+        3 * 7,
+        "generation decode keeps HC/B-A copies but skips reference snapshots"
+    );
     let kernels = &report.benchmark.steps[0].kernels;
     assert_eq!(kernels.len(), 29, "one stamped timing per launch");
     assert!(kernels.iter().all(|kernel| kernel.layer == Some(0)));
@@ -10981,6 +11071,98 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
         .find(|kernel| kernel.name == "fused_sigmoid_gating_delta_rule_update")
         .unwrap();
     assert_eq!(recurrent.family, "gdn_conv_recurrent");
+}
+
+#[test]
+fn perf_step_cuda_graph_times_replays_without_kernel_events() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let report = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        1,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(report.benchmark.graph_replay_steps, 2);
+    assert_eq!(report.benchmark.kernel_launches_per_step, None);
+    assert!(report.benchmark.steps.iter().all(|step| {
+        step.graph.replay
+            && step.graph.nodes.is_some_and(|nodes| nodes > 0)
+            && step.kernels.is_empty()
+    }));
+}
+
+#[test]
+fn perf_step_qsa_keeps_timed_graph_replays_and_launch_counts_stable() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let graph_options = ExecutorOptions {
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &directory, &graph_options).unwrap();
+    let graph = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        3,
+        50,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.benchmark.graph_replay_steps, 50);
+    assert!(graph.benchmark.steps.iter().all(|step| {
+        step.graph.replay && step.graph.nodes == graph.benchmark.steps[0].graph.nodes
+    }));
+
+    let eager_options = ExecutorOptions {
+        kernel_timing: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let executor = load_range(&ctx, &package, &directory, &eager_options).unwrap();
+    let eager = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        3,
+        50,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(eager.benchmark.kernel_launches_per_step_min, Some(118));
+    assert_eq!(eager.benchmark.kernel_launches_per_step_max, Some(118));
+    assert_eq!(eager.benchmark.kernel_launches_per_step, Some(118));
+    assert!(eager.benchmark.steps.iter().all(|step| {
+        step.kernels
+            .iter()
+            .any(|kernel| kernel.name == "qsa_attention_split")
+            && step
+                .kernels
+                .iter()
+                .all(|kernel| kernel.name != "qsa_attention")
+    }));
+
+    let executor = load_range(&ctx, &package, &directory, &graph_options).unwrap();
+    let error = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        0,
+        1,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("every timed step must replay"));
 }
 
 #[test]
