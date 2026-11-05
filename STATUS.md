@@ -23,6 +23,10 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## c16 full-16 vs pipelined (experiment, 2026-11-05)
+
+Kimi's research (docs/c16-gap.md on t3/c16-gap-research): vLLM verifies all 16 requests in one 80-row forward per rank, reading ~729 MB of routed-expert weights per generated token vs native ~1,110 with two 40-row groups. Direct A/B on main + warp (ABBA): pipelined 634.3 / 634.4 tok/s vs full-16 without request-group pipelining 503.6 / 503.5 (-21%); solo ids identical. Pipelining stays. Graph replay vs eager on rank 0 (random routing): r8 34.3 -> 29.7 ms, r16 50.6 -> 45.8 ms.
+
 ## MTP draft depth at c16 (experiment, 2026-11-05)
 
 Drafter quality at c16 (same stack, MTP 4): pruned 64k int8 head (current) 628.8 tok/s, 3.08-3.39 tokens emitted per round, draft 5.6-8.0 ms per round call; full-vocab int8 611.9, 3.28-3.37, 6.4-9.3 ms; full-vocab BF16 583.6, 3.23-3.49, 8.1-10.7 ms (c1 139.1, c8 438.3). vLLM emits 3.48 per round at c16, so acceptance is not the c16 gap; verify cost is. Keep the pruned int8 drafter.
