@@ -25,6 +25,8 @@ No cold-prefill, long-context, concurrency or quality evaluation has run yet. Th
 
 ## MTP draft depth at c16 (experiment, 2026-11-05)
 
+Drafter quality at c16 (same stack, MTP 4): pruned 64k int8 head (current) 628.8 tok/s, 3.08-3.39 tokens emitted per round, draft 5.6-8.0 ms per round call; full-vocab int8 611.9, 3.28-3.37, 6.4-9.3 ms; full-vocab BF16 583.6, 3.23-3.49, 8.1-10.7 ms (c1 139.1, c8 438.3). vLLM emits 3.48 per round at c16, so acceptance is not the c16 gap; verify cost is. Keep the pruned int8 drafter.
+
 On main + `--moe-align warp` (S=28, pipelined batched MTP), `--mtp 4/3/2` gave c16 634.3 / 642.1 / 639.0 tok/s and c8 (k3) 502.2 vs ~494 at k4: within noise. Fewer draft rows touch fewer experts per step but emit fewer tokens per round (c16 acceptance 2.2-2.3 of 4 vs 1.9-2.0 of 3), so per-token MoE bytes barely move. Solo ids differ at k != 4 (verify row count changes GEMM shapes; near-tie class, not margin-checked). Keep `--mtp 4`. Marlin vs Triton LUT16 MoE with realistic routing (r1t5, 44.5 experts): Marlin 4.50 ms vs LUT16 10.79 (r2t5: 6.9 vs 21.0), so Unit KK's zero-input "LUT16 wins at M=1" no longer holds.
 
 ## Stable Marlin alignment and seeded perf routing (Unit YYY, merged 2026-11-05)
