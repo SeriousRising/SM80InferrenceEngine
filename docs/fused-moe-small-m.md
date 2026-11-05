@@ -14,11 +14,189 @@ never fuses it, including short prompts (F8).
 
 Implementation starts at `217c652`; `103e5a6` retains the pre-review kernel
 for the operator's parallel GPU baseline. Both are reproducible from Git.
-This fix round accessed no GPU host. A local CPU-only nvcc 13.0.88 build
-passes for all twelve entries,
-with matching cubin hashes. The prescribed serving-image build, device
-numerics, capture, and performance remain unverified. This is an experimental
-implementation, not a recommendation or a measured speedup.
+The operator's first GPU run of `6c60cee` builds all twelve entries without
+spills but regresses at r1t5. The data-driven iteration below leaves the CUDA
+schedule unchanged and recommends parking it. Its device-test correction is
+CPU-verified; the updated device gate, capture, and serving remain unverified.
+This iteration accessed no GPU host. Fusion remains experimental and opt-in.
+
+## First GPU result and decision, 2026-11-05
+
+**Park this schedule.** Reading each expert tile once does not make these
+kernels faster than Marlin. Both projections lose at the measured M=5 shape.
+The available receipts do not support a speedup from a deeper pipeline or
+more residency. No CUDA, launch-plan, manifest, or numerical-contract change
+is made in this iteration. This is a decision about the current design, not
+proof that every possible deterministic fused kernel must lose at M=1..5.
+No GPU performance measurement for M=1..4 is supplied.
+
+The private evidence directory is
+`/home/charrison/Projects/SM80InferrenceEngine/.local/aaaa-gpu/`.
+It contains `aaaa-build.log`, `aaaa-device0.log`, and four timing JSONs named
+`aaaa-r{0,1}-b1-{0-marlin,1-fused}.json`. Each JSON has twenty measured eager
+steps after three warmups, random inputs, one request, and five rows.
+The operator reports ABBA ordering; these files contain one A/B pair per
+rank, not the remaining repetitions, graph results, or the M=10 control.
+The timing-only run performs no output/reference comparison. Its speed
+numbers do not establish numerical correctness.
+
+For each `benchmark.steps[*]`, filter `kernels` to `family == "moe"` and
+group by layer, preserving launch order. The first and second expert
+projection launches are W13 and W2. Sum each category over layers within a
+step, then take its median across the twenty steps. This is necessary because
+Marlin uses `marlin_nvfp4_m8_k64_n128_t128` for **both** projections; the
+name-aggregated kernel median cannot split them. Do not use the separate
+single warmup `step` as the benchmark. Other includes alignment, routed SiLU
+when present, shared-expert SiLU/GEMM, and final reduction.
+
+All times below are milliseconds per rank step. Brackets give observed
+minimum and maximum across the twenty steps, not confidence intervals.
+
+| Rank / path | W13 median [min, max] | W2 median [min, max] | Other MoE median [min, max] | MoE family median |
+| --- | ---: | ---: | ---: | ---: |
+| 0 / Marlin | 2.085888 [2.071552, 2.099200] | 1.341952 [1.335296, 1.358848] | 1.082880 [1.074176, 1.122304] | 4.510720 |
+| 0 / fused | 2.636800 [2.621440, 2.678784] | 1.602048 [1.591296, 1.636352] | 0.861696 [0.854016, 0.876544] | 5.101568 |
+| 1 / Marlin | 1.480704 [1.470464, 1.503232] | 0.971264 [0.961536, 0.985088] | 0.818176 [0.809984, 0.829440] | 3.268608 |
+| 1 / fused | 1.920512 [1.903616, 1.941504] | 1.143296 [1.128448, 1.170432] | 0.659968 [0.647168, 0.665600] | 3.722240 |
+
+Medians of separate categories need not add to the median of their sum.
+Rank 0 loses 0.550912 in W13 and 0.260096 in W2, recovering only 0.221184 in
+other launches. Rank 1 loses 0.439808 and 0.172032, recovering 0.158208.
+The family regressions are 13.10% and 13.88%. Whole-step medians in these
+specific files are 15.169856 to 15.566080 on rank 0 and 11.943968 to
+12.267968 on rank 1. They differ slightly from the operator's rounded ABBA
+summary. The family p10/p90 intervals are 4.497408/4.529152 versus
+5.084160/5.154816 on rank 0, and 3.262464/3.288064 versus
+3.704832/3.736576 on rank 1. The observed gaps exceed the within-run spread;
+independent-run variation is not established by four files.
+
+All four receipts use `model-router`, not seeded routing fallback.
+Mean distinct expert counts are 44.535714/44.571429 for rank-0 A/B and
+43.95/43.85 for rank-1 A/B. Router results differ slightly because the
+changed expert outputs feed later layers. Rank 0 B reads about 0.08% more
+expert bytes and rank 1 B about 0.23% fewer. Neither explains a 13% family
+regression. The build confirms W13/W2 use 45/32 registers, 10,688/6,080
+static shared bytes, zero stack, and zero spills. Marlin uses 122 registers
+in the selected entry and also has zero spills. Register occupancy alone
+does not predict the faster schedule.
+
+### Outstanding bytes are necessary but insufficient
+
+Using 44.5 experts and 74 SMs, compulsory rank-0 W13/W2 traffic is
+2.2966272/1.1483136 GB. Their 1.2 TB/s floors are 1.913856/0.956928 ms.
+The fused medians achieve approximately 0.871/0.717 TB/s, while Marlin
+achieves 1.101/0.856 TB/s. These are effective weight-byte rates, not measured
+DRAM counters. Cache traffic, activations, events, and launch gaps are not
+included in the byte numerator. Saving the gate/up round trip removes only
+0.256 MB per layer, about 0.006 ms across rank 0 at that bandwidth.
+
+Little's law requires `bandwidth * latency` outstanding bytes. At
+1.2 TB/s and an **assumed**, realistic 400–800 ns DRAM latency, this is
+480–960 KB across the chip, or 6.33–12.67 KiB per SM. There is no latency
+counter in these receipts. W13 stages 4,608 weight/scale bytes per 64-K
+chunk, W2 stages 2,304. Double buffering has one future chunk beyond the
+chunk being consumed. At M=5, W13 has `445/74 = 6.014` useful CTAs per SM,
+so that future stage alone represents 27.1 KiB per SM. W2's resource bound
+of 13–16 resident CTAs represents 29.25–36 KiB. Counting both stage buffers
+would double these storage amounts, but would incorrectly count a consumed
+stage as a future DRAM request. Bytes are an upper bound on available
+concurrency, not proof that requests are continuously outstanding.
+
+At M=1 the W13 average is only `100/74 = 1.351` CTAs per SM, providing
+6.08 KiB in the future stage. That can be marginal at the high-latency end.
+A deeper pipeline could help that shape; no measurement here establishes
+its effect. At M=5 the one-W13/two-W2 resource waves already provide ample
+aggregate capacity. Four stages would raise static shared memory to roughly
+21,344/12,128 bytes, lowering residency from 10/16 to 7/12 CTAs at 164 KiB
+and from 8/13 to 4/7 at 96 KiB, including the 1 KiB reservation and rounding.
+That adds W13 waves at 96 KiB and W2 waves at both bounds. Wider N tiles
+also reduce W13's already limited CTA count at M=1. Fewer persistent CTAs
+would reduce available independent work unless paired with a new schedule.
+
+The resource model follows NVIDIA's [Ampere tuning guide](https://docs.nvidia.com/cuda/archive/13.0.0/ampere-tuning-guide/index.html).
+The four-scheduler assumption follows its [GA100 SM diagram](https://images.nvidia.com/aem-dam/en-zz/Solutions/data-center/nvidia-ampere-architecture-whitepaper.pdf).
+The latency and example clocks above are assumptions, not specifications for this run.
+
+The current schedule also pays native instruction issue and dependency costs.
+The prior CPU-only SASS audit counts 388/225 instructions in the W13/W2
+64-K loop spans, including copies, indexing, shared loads, dequantization,
+barriers, and four K16 steps. Each warp issues only eight/four logical MMA
+operations per chunk. At M=5, `445 * 40 == 1780 * 10 == 17,800` CTA chunks
+per layer produce about 0.774/0.449 billion warp instruction slots across
+28 layers using those static counts. At an illustrative 1 GHz and four warp
+schedulers per SM, the ideal slot budget is 296 billion/s, or
+2.613/1.515 ms. At 1.2 GHz it is 2.178/1.263 ms. Actual clocks and dynamic
+issued instructions were not recorded. Branches, predicates, uniform issue,
+functional-unit throughput, and dependencies mean this is a scale estimate,
+not a measured utilization or a rigorous timing lower bound. It does explain
+why a weight-only 2.87 ms family target ignores substantial work.
+
+The native schedule repeatedly decodes scale bytes, normalizes packed BF16
+operands, loads shared fragments, and synchronizes every 64 K. Marlin instead
+pipelines shared-to-register fragments with dequant/MMA work and distributes
+K across CTAs with its stream-K reduction. Reading a tile once does not remove
+those costs, and Marlin also reuses each tile across its padded m8 rows.
+The observed W13/W2 regressions, ample modeled M=5 outstanding-byte capacity,
+and this instruction burden favor a future load/dequant/register-schedule
+redesign over blindly adding stages. Such a redesign needs another measured
+GPU experiment. It is outside this final CPU-only iteration. The exact mix
+of DRAM stalls and instruction/dependency stalls remains unmeasured.
+
+### The device failure compares different rounding contracts
+
+The supplied log stops at M=1, modulus 512. Fused activation/Marlin has
+`max_abs=1.66893e-06`, fused activation/Triton has `max_abs=0.5`, and both
+isolated W2/Marlin and chain/Marlin have `max_abs=1` and pass. Fused
+chain/Triton has `max_abs=2` and fails 2,038 of 25,600 elements. The log
+contains no Marlin-chain/Triton failure count; claiming the same device count
+for Marlin would be unsupported.
+
+`decode.cu` and the Marlin chain round each W13 gate and up projection to
+BF16 before FP32 SiLU/multiply, then round the activation to BF16. In
+`nvfp4_gate_up_kernel`, Triton retains FP32 gate and up through SiLU/multiply
+and rounds only the activation. All W2 inputs are BF16, but they therefore
+hold different numbers. Cancellation in a 640-term W2 dot can magnify a
+small activation difference where the final reference is near zero.
+The W2 router/global factor and Marlin's partial-sum rounding also differ,
+as described in the numerical contract below.
+
+A CPU arithmetic example isolates the missing boundary. With gate values
+`[4.01, 4.0]`, up values `[1, 1]`, and W2 weights `[100, -99.75]`, rounding
+gate/up first gives BF16 activations `[3.921875, 3.921875]`; keeping FP32
+projections gives `[3.9375, 3.921875]`. Their BF16 chain outputs are
+0.98046875 and 2.546875. The difference is 1.56640625, while the unchanged
+`0.02 + 0.02*abs(reference)` tolerance is only 0.0709375. A correct Marlin
+contract can thus fail this full-chain Triton comparison. This example is
+not a reproduction of native tensor-core accumulation or the device RNG.
+
+The test now applies the existing projection-isolation contract consistently.
+It gates fused activation against Marlin and Triton, isolated W2 against
+Marlin, **fused W2 against Triton on the exact same fused BF16 activation**,
+and the complete fused chain against Marlin. Every required comparison keeps
+`0.02 + 0.02*abs(reference)`, finite/nonzero checks, deterministic repeats,
+and absent-grid retirement. Both Marlin-chain/Triton and fused-chain/Triton
+are reported at that same tolerance as explicit diagnostics. This fixes an
+inconsistent test contract; it does not make the chains numerically identical
+or relax any capture/serving envelope. The original Marlin test already gated
+W2 on the reference activation and only reported full-chain drift.
+
+Comparison assertions are collected, so one failed comparison does not hide
+later comparisons or repeats. Shape-level assertion failures are reported
+and the test proceeds to the next shape, including every M=1..5 for both
+spread and shared routing. The final assertion fails if any required check
+failed. CUDA/runtime errors still stop execution because an invalid device
+context cannot safely run later cases. CPU tests cover failure aggregation,
+unchanged tolerance, finite/nonzero rejection, and diagnostic-only semantics.
+
+Current CPU verification passes Rust fmt and clippy, **425 Rust tests with
+19 ignored**, system Python discovery **170 total, 148 passed and 22 skipped**,
+and all **17 focused venv tests**. Private extraction and gate receipts are
+under this worktree's `.local/aaaa-data/`. CUDA source hashes match `6c60cee`.
+
+The device verdict remains **pending operator rerun**. The supplied run is a
+failure under the old inconsistent chain gate, not evidence that the new
+required gates all pass. No kernel restructuring occurred, so the existing
+16/16 mutation record remains historical evidence; mutations were not rerun.
 
 ## Design and alternatives
 
@@ -212,7 +390,8 @@ manifest has twelve entries whose hashes match all three built cubins.
 Fix-round compiler logs, SASS, cubins and receipts are under `.local/aaaa-fix/`;
 the prior build is under the original worktree's `.local/aaaa-native/`.
 The standalone device dequant test also compiles. No device was initialized.
-The image build below is still required to match the production toolchain.
+The operator subsequently supplied the clean twelve-entry image build of
+`6c60cee` recorded above. A future CUDA change would require a new image build.
 
 Rust mock tests cover defaults, incompatible flags, missing/partial/invalid
 manifests, tensor arguments, M=1..5 grids, the unchanged shared expert and
@@ -235,12 +414,14 @@ certified by this CPU mutation suite. Private logs and compiler/SASS receipts
 are in `.local/aaaa-fix/`.
 
 `tools/test_marlin_moe.py --decode-fused` tests the native chain at M=1..5
-against both Marlin and Triton, including spread routing and all five rows
-sharing ten experts. It checks finite, nonzero inputs, references, and outputs
-before tolerances; poisons outputs; checks isolated W2 and the complete chain;
+with spread routing and all five rows sharing ten experts. It checks finite,
+nonzero inputs, references, and outputs; poisons outputs; gates isolated W2
+against both backends on matched inputs and the complete chain against Marlin;
 requires deterministic repeated bits; and tests empty expert-grid retirement.
-Every comparison uses the existing `0.02 + 0.02*abs(reference)` device tolerance.
-A native failure blocks adoption. Capture must pass 8/8, and serving divergences
+Both full-chain/Triton comparisons are diagnostic because their W13 rounding
+contracts differ. Every comparison uses the existing
+`0.02 + 0.02*abs(reference)` device tolerance. Required failures are collected
+across shapes and block adoption. Capture must pass 8/8, and serving divergences
 must pass the existing margin-evidenced `PASS_NEAR_TIE` rule.
 
 ## GPU recipe (operator only)

@@ -4,13 +4,88 @@ The arithmetic and index code is the shipped CUDA body. Intrinsic shims do
 not certify native MMA layout, cp.async ordering, occupancy, or device speed.
 """
 from pathlib import Path
+from contextlib import redirect_stdout
+import io
 import shutil
 import signal
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class DeviceReportingTest(unittest.TestCase):
+    def test_comparisons_keep_tolerance_and_reject_nonfinite_or_trivial_values(self):
+        from tools import test_marlin_moe as device
+
+        class Tensor(np.ndarray):
+            def float(self):
+                return self.astype(np.float32)
+
+            def abs(self):
+                return np.abs(self)
+
+            def numel(self):
+                return self.size
+
+        checks = device.DeviceChecks()
+        reference = np.array([1.0], dtype=np.float32).view(Tensor)
+        torch = SimpleNamespace(isfinite=np.isfinite, count_nonzero=np.count_nonzero)
+        with patch.object(device, "torch", torch, create=True), redirect_stdout(io.StringIO()):
+            device.check_close(checks, "within tolerance", reference + 0.039, reference)
+            for label, actual in (("outside tolerance", reference + 0.041),
+                                  ("NaN", reference * np.nan), ("zero", reference * 0)):
+                device.check_close(checks, label, actual, reference)
+            device.check_close(checks, "different contract", reference + 1, reference, required=False)
+        self.assertEqual(len(checks.failures), 3)
+        self.assertIn("failing=1/1", checks.failures[0])
+        self.assertIn("non-finite", checks.failures[1])
+        self.assertIn("trivial", checks.failures[2])
+        with self.assertRaisesRegex(AssertionError, "3 device checks failed"):
+            checks.finish()
+
+    def test_failures_preserve_all_shapes_and_a_nonzero_verdict(self):
+        from tools.test_marlin_moe import DeviceChecks
+
+        checks = DeviceChecks()
+        visited = []
+        output = io.StringIO()
+        with redirect_stdout(output):
+            for m in range(1, 6):
+                with checks.case(f"M={m}"):
+                    with checks.case(f"M={m} projection"):
+                        if m in (1, 3):
+                            raise AssertionError("wrong projection")
+                    visited.append(m)
+                    if m == 2:
+                        raise AssertionError("repeat bits differ")
+        self.assertEqual(visited, [1, 2, 3, 4, 5])
+        self.assertEqual(len(checks.failures), 3)
+        self.assertIn("FAIL M=3 projection", output.getvalue())
+        with self.assertRaisesRegex(AssertionError, "3 device checks failed"):
+            checks.finish()
+
+    def test_different_contract_is_reported_without_weakening_required_checks(self):
+        from tools.test_marlin_moe import DeviceChecks
+
+        checks = DeviceChecks()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            with checks.case("Marlin chain/Triton", required=False):
+                raise AssertionError("2038/25600")
+        self.assertIn("DIAGNOSTIC FAIL Marlin chain/Triton", output.getvalue())
+        checks.finish()
+        with redirect_stdout(output):
+            with checks.case("same-input W2/Triton"):
+                raise AssertionError("bad W2")
+        with self.assertRaisesRegex(AssertionError, "same-input W2/Triton"):
+            checks.finish()
+
 
 HEADER = r'''
 #pragma once
