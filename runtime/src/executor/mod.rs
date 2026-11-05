@@ -482,6 +482,30 @@ impl W8a16Backend {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoeAlign {
+    #[default]
+    Legacy,
+    Warp,
+}
+
+impl MoeAlign {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "warp" => Ok(Self::Warp),
+            _ => Err("--moe-align must be legacy or warp".to_owned()),
+        }
+    }
+
+    fn kernel(self) -> &'static str {
+        match self {
+            Self::Legacy => "marlin_moe_align8",
+            Self::Warp => "marlin_moe_align8_warp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MoeBackend {
     #[default]
     Triton,
@@ -630,6 +654,8 @@ pub struct ExecutorOptions {
     pub gdn_kernels: GdnKernels,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
+    /// Stable warp-histogram alignment for Marlin only. Default keeps Unit RR.
+    pub moe_align: MoeAlign,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
     pub marlin_kernels: Option<PathBuf>,
     /// W8A16 dense GEMM implementation; the default remains the Triton kernels.
@@ -2006,6 +2032,9 @@ pub struct Layer0Executor<'ctx> {
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
+    moe_align: MoeAlign,
+    perf_routing_probe: bool,
+    perf_router_logits: Vec<DeviceBuffer<'ctx, u16>>,
     moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
     w8a16_backend: W8a16Backend,
@@ -2748,6 +2777,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         let blas = blas
             .map(|blas| Ok::<_, CudaError>((blas, ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)))
             .transpose()?;
+        if options.moe_align == MoeAlign::Warp && !options.moe_backend.uses_marlin() {
+            return Err(ExecutorError::Manifest(
+                "--moe-align warp requires a Marlin MoE backend".to_owned(),
+            ));
+        }
         let marlin = if options.moe_backend.uses_marlin() {
             if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
                 return Err(ExecutorError::Tuning(
@@ -2761,7 +2795,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_moe")
             });
-            let backend = marlin::MarlinBackend::load(ctx, &stream, &directory)?;
+            let backend = marlin::MarlinBackend::load(ctx, &stream, &directory, options.moe_align)?;
             let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
             for &layer in &layers {
                 backend.preprocess_layer(&stream, &mut tensors, layer, keep_original)?;
@@ -2859,6 +2893,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 w8a16_tuning,
                 moe_tuning,
                 shared_int8: options.shared_int8,
+                moe_align: options.moe_align,
+                perf_routing_probe: false,
+                perf_router_logits: Vec::new(),
                 moe_backend: options.moe_backend,
                 marlin,
                 w8a16_backend: options.w8a16_backend,
@@ -5877,11 +5914,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             batch,
             1,
             &[
-                router_logits.as_arg(),
+                self.perf_router_logits
+                    .get(position)
+                    .unwrap_or(router_logits)
+                    .as_arg(),
                 self.scratch.router_ids.as_arg(),
                 self.scratch.router_weights.as_arg(),
             ],
         )?;
+        if self.perf_routing_probe {
+            self.stream.copy_device_range(
+                &self.scratch.router_ids,
+                0,
+                &self.scratch.router_ids_history,
+                position * MAX_STEP_TOKENS * 10,
+                batch as usize * 10,
+            )?;
+        }
         self.set_timing_section(perf::TimingSection::Moe);
         // `batch` is the step's total token count M. The hybrid backend
         // picks per M here; CUDA-graph buckets already key on the token
@@ -6166,10 +6215,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let name = |tensor: &str| format!("layers.{layer}.mlp.experts.{tensor}{suffix}");
         self.timed(
-            || "marlin_moe_align8".to_owned(),
+            || self.moe_align.kernel().to_owned(),
             || {
                 marlin.launch_align(
                     &self.stream,
+                    self.moe_align,
                     &[
                         self.scratch.router_ids.as_arg(),
                         self.scratch.sorted_expert_pairs.as_arg(),

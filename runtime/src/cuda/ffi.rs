@@ -1891,7 +1891,7 @@ pub(crate) mod mock {
                     "marlin_nvfp4_process_scales" | "marlin_nvfp4_process_global_scales" => {
                         (5, &[3, 4])
                     }
-                    "marlin_moe_align8" => (7, &[4, 5, 6]),
+                    "marlin_moe_align8" | "marlin_moe_align8_warp" => (7, &[4, 5, 6]),
                     "bf16_gemm_kernel" => (6, &[3, 4, 5]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.

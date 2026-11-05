@@ -67,6 +67,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "moe_align_block_size"
         | "moe_reduce_shared_gate"
         | "marlin_moe_align8"
+        | "marlin_moe_align8_warp"
         | "marlin_nvfp4_m8_k128_n128_t256"
         | "marlin_nvfp4_m8_k64_n128_t128"
         | "marlin_nvfp4_m8_k128_n64_t128"
@@ -230,10 +231,104 @@ pub fn unaccounted_seconds(steps: &[StepTiming]) -> Option<f64> {
     Some(values[values.len() / 2])
 }
 
+/// Synthetic hidden-state source. Random mode probes the model router before
+/// falling back to seeded uniform routing if all rows pick the same expert set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PerfInputs {
+    #[default]
+    Zero,
+    Random,
+}
+
+pub const PERF_INPUT_SEED: u64 = 20261105;
+
+impl PerfInputs {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "zero" => Ok(Self::Zero),
+            "random" => Ok(Self::Random),
+            _ => Err("--perf-inputs must be zero or random".to_owned()),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zero => "zero",
+            Self::Random => "random",
+        }
+    }
+
+    fn hidden(self, count: usize, state: &mut u64) -> Vec<u16> {
+        if self == Self::Zero {
+            return vec![0; count];
+        }
+        (0..count)
+            .map(|_| {
+                // Fixed xorshift64* stream, uniform [-sqrt(3), sqrt(3)), RMS ~1.
+                let bits = random_u64(state) >> 40;
+                let value = (bits as f32 / 16777216.0 * 2.0 - 1.0) * 1.732_050_8;
+                let bits = value.to_bits();
+                ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+            })
+            .collect()
+    }
+}
+
+fn random_u64(state: &mut u64) -> u64 {
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    state.wrapping_mul(2685821657736338717)
+}
+
+fn uniform_router_logits(rows: usize, state: &mut u64) -> Vec<u16> {
+    let mut logits = vec![0xc100; rows * 512]; // -8 BF16 for unselected experts.
+    for row in logits.as_chunks_mut::<512>().0 {
+        let mut experts: Vec<usize> = (0..512).collect();
+        for rank in 0..10 {
+            let selected = rank + random_u64(state) as usize % (512 - rank);
+            experts.swap(rank, selected);
+            // Top-10 logits in [0, 1), yielding normalized weights about 0.04..0.23.
+            let value = (random_u64(state) >> 40) as f32 / 16777216.0;
+            let bits = value.to_bits();
+            row[experts[rank]] = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
+        }
+    }
+    logits
+}
+
+#[derive(Clone, Debug)]
+pub struct LayerRouting {
+    pub layer: u32,
+    pub pairs: usize,
+    pub distinct_experts: usize,
+}
+
+fn routing_count(layer: u32, ids: &[i32]) -> Result<LayerRouting, ExecutorError> {
+    let mut seen = [false; 512];
+    for &id in ids {
+        if !(0..512).contains(&id) {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "perf routing layer {layer}: invalid expert {id}"
+            )));
+        }
+        seen[id as usize] = true;
+    }
+    Ok(LayerRouting {
+        layer,
+        pairs: ids.len(),
+        distinct_experts: seen.iter().filter(|&&x| x).count(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct PerfReport {
     pub layers: Vec<u32>,
     pub tokens: usize,
+    pub inputs: PerfInputs,
+    pub routing_source: &'static str,
+    /// One untimed eager probe after the benchmark, using the same input rows.
+    pub routing: Vec<LayerRouting>,
     /// True above `MAX_TOKENS`: steps ran the generation prefill path
     /// (`bench_step_prefill`), not the decode step.
     pub prefill: bool,
@@ -242,9 +337,9 @@ pub struct PerfReport {
     pub benchmark: BenchmarkReport,
 }
 
-/// Synthetic timing-only steps: one fresh request of `tokens` zero BF16
-/// stream rows (token id 1 for PLE), `warmup_steps` discarded steps, then
-/// `benchmark_steps` timed steps — no downloads, no reference compare.
+/// Synthetic timing-only steps: fresh requests of `tokens` BF16 stream rows
+/// from `inputs` (token id 1 for PLE), `warmup_steps` discarded steps, then
+/// `benchmark_steps` timed steps. Routing downloads use a separate untimed probe.
 /// At `tokens <= MAX_TOKENS` the steps are generation decode steps
 /// (`bench_step_generation`); above that they are generation prefill chunks
 /// (`bench_step_prefill`, up to `MAX_STEP_TOKENS` = 80), the exact step
@@ -259,6 +354,7 @@ pub fn run_perf_step(
     kernels_dir: impl AsRef<Path>,
     tokens: usize,
     requests: usize,
+    inputs: PerfInputs,
     warmup_steps: usize,
     benchmark_steps: usize,
     options: &ExecutorOptions,
@@ -294,16 +390,19 @@ pub fn run_perf_step(
         executor,
         tokens,
         requests,
+        inputs,
         warmup_steps,
         benchmark_steps,
         timing,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_perf_with_executor(
     mut executor: Layer0Executor<'_>,
     tokens: usize,
     requests: usize,
+    inputs: PerfInputs,
     warmup_steps: usize,
     benchmark_steps: usize,
     mut timing: PhaseTiming,
@@ -315,22 +414,23 @@ pub(super) fn run_perf_with_executor(
     // throughout warmup and timing instead of measuring new bucket captures.
     let initial_position = if prefill { -1 } else { 511 };
     if let Some(qsa) = &executor.qsa {
-        let step_positions = (warmup_steps + benchmark_steps) * tokens;
+        let step_positions = (warmup_steps + benchmark_steps + 1) * tokens;
         let needed = initial_position + step_positions as i64;
         if needed >= qsa.max_context as i64 {
             return Err(ExecutorError::InvalidBatch(format!(
                 "--perf-step needs positions through {needed} (initial position plus \
-                 (warmup + bench) x tokens); raise --max-context above {needed} or lower --bench"
+                 (warmup + bench + routing probe) x tokens); raise --max-context above {needed} or lower --bench"
             )));
         }
     }
+    let mut random_state = PERF_INPUT_SEED;
     let mut batch = Vec::with_capacity(requests);
     for _ in 0..requests {
         let request = executor.acquire()?;
         executor.initialize_fresh_at(request, initial_position)?;
         batch.push(DecodeRequest {
             request,
-            tokens_bf16: vec![0; tokens * HC_WIDTH],
+            tokens_bf16: inputs.hidden(tokens * HC_WIDTH, &mut random_state),
             token_ids: vec![1; tokens],
             entry_pending: None,
             layer_inputs: Vec::new(),
@@ -358,9 +458,6 @@ pub(super) fn run_perf_with_executor(
     for _ in 0..benchmark_steps {
         steps.push(step_once(&mut executor)?);
     }
-    for decode in &batch {
-        executor.release(decode.request)?;
-    }
     if executor.cuda_graph {
         let eager_steps = steps.iter().filter(|step| !step.graph.replay).count();
         if eager_steps != 0 {
@@ -370,6 +467,84 @@ pub(super) fn run_perf_with_executor(
             )));
         }
     }
+    // Keep downloads and diagnostic copies out of every measured step and graph.
+    let cuda_graph = executor.cuda_graph;
+    let kernel_timing = executor.kernel_timing;
+    executor.cuda_graph = false;
+    executor.kernel_timing = false;
+    executor.perf_routing_probe = true;
+    if prefill {
+        executor.bench_step_prefill(&batch)?;
+    } else {
+        executor.bench_step_generation(&batch)?;
+    }
+    let mut routing = Vec::with_capacity(layers.len());
+    for (position, &layer) in layers.iter().enumerate() {
+        let ids = super::read_range(
+            &executor.stream,
+            &executor.scratch.router_ids_history,
+            position * MAX_STEP_TOKENS * 10,
+            requests * tokens * 10,
+        )?;
+        let logits = super::read_range(
+            &executor.stream,
+            executor
+                .perf_router_logits
+                .get(position)
+                .unwrap_or(&executor.scratch.router_logits[position]),
+            0,
+            requests * tokens * 512,
+        )?;
+        if logits.iter().any(|bits| bits & 0x7f80 == 0x7f80) {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "perf routing layer {layer}: non-finite logits"
+            )));
+        }
+        routing.push(routing_count(layer, &ids)?);
+    }
+    executor.commit_many(&commits)?;
+    for decode in &batch {
+        executor.release(decode.request)?;
+    }
+    let fallback = inputs == PerfInputs::Random
+        && executor.perf_router_logits.is_empty()
+        && requests * tokens > 1
+        && routing.iter().any(|row| row.distinct_experts <= 10);
+    if fallback {
+        // Discard the degenerate timings and restart fresh requests and graph buckets.
+        // Keep the real router GEMM cost, but give top10 seeded synthetic logits.
+        eprintln!(
+            "perf random routing collapsed to <=10 experts in a layer; restarting with seeded uniform top10 routing"
+        );
+        executor.graphs.clear();
+        executor.cuda_graph = cuda_graph;
+        executor.kernel_timing = kernel_timing;
+        executor.perf_routing_probe = false;
+        let mut state = PERF_INPUT_SEED ^ 0x6d6f655f726f7574;
+        for _ in &layers {
+            let logits = uniform_router_logits(requests * tokens, &mut state);
+            let buffer = executor.context.allocate(logits.len())?;
+            let mut host = executor.stream.allocate_pinned(logits.len())?;
+            host.as_mut_slice()?.copy_from_slice(&logits);
+            executor.stream.copy_from_host(&host, &buffer)?;
+            executor.footprint.step_scratch += logits.len() * 2;
+            executor.perf_router_logits.push(buffer);
+        }
+        return run_perf_with_executor(
+            executor,
+            tokens,
+            requests,
+            inputs,
+            warmup_steps,
+            benchmark_steps,
+            timing,
+        );
+    }
+    let routing_source = if executor.perf_router_logits.is_empty() {
+        "model-router"
+    } else {
+        "seeded-uniform-fallback"
+    };
     let benchmark = benchmark_report(steps);
     timing.step = benchmark
         .steps
@@ -379,6 +554,9 @@ pub(super) fn run_perf_with_executor(
     Ok(PerfReport {
         layers,
         tokens,
+        inputs,
+        routing_source,
+        routing,
         prefill,
         warmup_steps,
         timing,
@@ -517,5 +695,81 @@ mod tests {
     fn unaccounted_is_none_without_kernel_timing() {
         assert_eq!(unaccounted_seconds(&[]), None);
         assert_eq!(unaccounted_seconds(&[step(5.0, Vec::new())]), None);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_hidden_states_are_finite_nontrivial_and_repeatable() {
+        assert_eq!(PerfInputs::default(), PerfInputs::Zero);
+        assert_eq!(PerfInputs::parse("zero").unwrap(), PerfInputs::Zero);
+        assert_eq!(PerfInputs::parse("random").unwrap(), PerfInputs::Random);
+        assert!(PerfInputs::parse("uniform").is_err());
+        let mut zero_state = PERF_INPUT_SEED;
+        assert_eq!(PerfInputs::Zero.hidden(100, &mut zero_state), vec![0; 100]);
+        assert_eq!(zero_state, PERF_INPUT_SEED);
+        let mut state = PERF_INPUT_SEED;
+        let first = PerfInputs::Random.hidden(HC_WIDTH * 5, &mut state);
+        let second = PerfInputs::Random.hidden(HC_WIDTH * 5, &mut state);
+        let mut repeated = PERF_INPUT_SEED;
+        assert_eq!(
+            first,
+            PerfInputs::Random.hidden(HC_WIDTH * 5, &mut repeated)
+        );
+        assert_ne!(first, second, "requests must not receive the same rows");
+        let values: Vec<_> = first
+            .iter()
+            .map(|&x| f32::from_bits((x as u32) << 16))
+            .collect();
+        assert!(values.iter().all(|x| x.is_finite()));
+        assert!(values.iter().any(|&x| x < -1.0));
+        assert!(values.iter().any(|&x| x > 1.0));
+        let mean = values.iter().sum::<f32>() / values.len() as f32;
+        let square = values.iter().map(|x| x * x).sum::<f32>() / values.len() as f32;
+        assert!(mean.abs() < 0.02, "mean={mean}");
+        assert!((square - 1.0).abs() < 0.02, "mean square={square}");
+    }
+
+    #[test]
+    fn fallback_logits_select_ten_distinct_experts_per_row() {
+        let mut state = PERF_INPUT_SEED;
+        let logits = uniform_router_logits(80, &mut state);
+        let mut repeated = PERF_INPUT_SEED;
+        assert_eq!(logits, uniform_router_logits(80, &mut repeated));
+        assert!(
+            logits
+                .iter()
+                .all(|&x| f32::from_bits((x as u32) << 16).is_finite())
+        );
+        let mut ids = Vec::new();
+        for row in logits.as_chunks::<512>().0 {
+            let selected: Vec<_> = row
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| **x != 0xc100)
+                .collect();
+            assert_eq!(selected.len(), 10);
+            let exps: Vec<_> = selected
+                .iter()
+                .map(|(_, x)| f32::from_bits((**x as u32) << 16).exp())
+                .collect();
+            let sum: f32 = exps.iter().sum();
+            assert!(exps.iter().all(|x| (0.04..0.24).contains(&(x / sum))));
+            ids.extend(selected.into_iter().map(|(id, _)| id as i32));
+        }
+        assert!(routing_count(0, &ids).unwrap().distinct_experts > 380);
+        assert_ne!(logits, uniform_router_logits(80, &mut state));
+    }
+
+    #[test]
+    fn observed_routing_counts_repeated_experts_and_rejects_invalid_ids() {
+        let ids = [0, 511, 4, 4, 0, 42];
+        let row = routing_count(28, &ids).unwrap();
+        assert_eq!((row.layer, row.pairs, row.distinct_experts), (28, 6, 4));
+        assert!(routing_count(0, &[-1]).is_err());
+        assert!(routing_count(0, &[512]).is_err());
     }
 }

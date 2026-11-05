@@ -5,7 +5,7 @@ use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stre
 use crate::execution_package::sha256;
 
 use super::manifest::{KernelManifest, KernelSpec};
-use super::{ExecutorError, TensorBuffer};
+use super::{ExecutorError, MoeAlign, TensorBuffer};
 
 pub(crate) const EXPERTS: usize = 512;
 pub(crate) const MAX_PAIRS: usize = 800;
@@ -74,6 +74,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
         directory: &Path,
+        align: MoeAlign,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -93,7 +94,13 @@ impl<'ctx> MarlinBackend<'ctx> {
                 )));
             }
         }
-        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() {
+        if align == MoeAlign::Warp && !specs.contains_key(align.kernel()) {
+            return Err(ExecutorError::Manifest(
+                "--moe-align warp needs a rebuilt marlin_moe kernel set".to_owned(),
+            ));
+        }
+        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp"));
+        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional {
             return Err(ExecutorError::Manifest(
                 "Marlin kernel set has unexpected entries".to_owned(),
             ));
@@ -141,7 +148,9 @@ impl<'ctx> MarlinBackend<'ctx> {
         }
         let preprocess_specs = specs
             .into_iter()
-            .filter(|(name, _)| PREPROCESS_NAMES.contains(&name.as_str()))
+            .filter(|(name, _)| {
+                PREPROCESS_NAMES.contains(&name.as_str()) || name == "marlin_moe_align8_warp"
+            })
             .collect();
         let backend = Self {
             context: ctx,
@@ -214,11 +223,12 @@ impl<'ctx> MarlinBackend<'ctx> {
     pub fn launch_align(
         &self,
         stream: &Stream<'ctx>,
+        align: MoeAlign,
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
         self.launch_preprocess(
             stream,
-            "marlin_moe_align8",
+            align.kernel(),
             LaunchConfig::one_dimensional(1, 256),
             arguments,
         )
@@ -504,7 +514,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("experts", "i32"),
                 ("input_stride", "i32"),
             ],
-            "marlin_moe_align8" => &[
+            "marlin_moe_align8" | "marlin_moe_align8_warp" => &[
                 ("topk_ids", "*i32"),
                 ("sorted_token_ids", "*i32"),
                 ("expert_ids", "*i32"),
