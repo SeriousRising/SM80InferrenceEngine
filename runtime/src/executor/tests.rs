@@ -13341,3 +13341,248 @@ fn perf_probe_checks_final_streams_and_last_moe_output() {
         assert!(error.to_string().contains(message), "{error}");
     }
 }
+
+fn add_decode_entries(directory: &Directory) {
+    let path = directory.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let mut warp = entries
+        .iter()
+        .find(|k| k["name"] == "marlin_moe_align8")
+        .unwrap()
+        .clone();
+    warp["name"] = serde_json::json!("marlin_moe_align8_warp");
+    warp["entry_symbol"] = serde_json::json!("marlin_moe_align8_warp");
+    entries.push(warp);
+    for (name, shared) in [("marlin_decode_w13", 34848), ("marlin_decode_w2", 11040)] {
+        entries.push(serde_json::json!({
+            "name":name, "entry_symbol":name, "cubin":"decode.cubin",
+            "sha256":digest_hex(sha256(b"decode mock cubin").as_bytes()),
+            "arguments":[
+                {"name":"input","type":"*bf16"}, {"name":"weight","type":"*u8"},
+                {"name":"scales","type":"*u8"}, {"name":"global_scale","type":"*fp32"},
+                {"name":"sorted","type":"*i32"}, {"name":"experts","type":"*i32"},
+                {"name":"padded","type":"*i32"}, {"name":"routing","type":"*fp32"},
+                {"name":"output","type":"*bf16"}, {"name":"tokens","type":"i32"}
+            ],
+            "hidden_arguments":[], "num_warps":4, "num_stages":4,
+            "shared_memory_bytes":shared, "grid":"(1, 1, 1)",
+            "constexprs":{"MAX_M":5,"TILE_N":64,"TILE_K":64,"THREADS":128}
+        }));
+    }
+    std::fs::write(directory.0.join("decode.cubin"), b"decode mock cubin").unwrap();
+    std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+#[test]
+fn fused_moe_decode_defaults_bounds_and_backend_contract() {
+    assert_eq!(MoeDecode::default(), MoeDecode::Marlin);
+    assert_eq!(MoeDecode::parse("fused").unwrap(), MoeDecode::Fused);
+    assert!(MoeDecode::parse("gemv").is_err());
+    assert!(MoeDecode::Fused.validate(MoeBackend::Triton).is_err());
+    assert!(MoeDecode::Fused.validate(MoeBackend::MarlinHybrid).is_err());
+    assert!(MoeDecode::Fused.validate(MoeBackend::Marlin).is_ok());
+    for m in [0, 1, 2, 3, 4, 5, 6, 10, 40, 80] {
+        assert_eq!(MoeDecode::Fused.active(m, false), (1..=5).contains(&m));
+        assert!(!MoeDecode::Fused.active(m, true));
+        assert!(!MoeDecode::Marlin.active(m, false));
+    }
+}
+
+#[test]
+fn fused_moe_decode_requires_complete_compatible_manifest() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let options = ExecutorOptions {
+        moe_backend: MoeBackend::Marlin,
+        moe_decode: MoeDecode::Fused,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    assert!(
+        load_with(&ctx, &package, &directory, &options)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("rebuilt marlin_moe")
+    );
+    add_decode_entries(&marlin_directory);
+    let path = marlin_directory.0.join("manifest.json");
+    let original = std::fs::read(&path).unwrap();
+    for field in [
+        "missing",
+        "MAX_M",
+        "num_warps",
+        "shared_memory_bytes",
+        "arguments",
+    ] {
+        let mut m: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let ks = m["kernels"].as_array_mut().unwrap();
+        if field == "missing" {
+            ks.pop();
+        } else {
+            let k = ks
+                .iter_mut()
+                .find(|k| k["name"] == "marlin_decode_w13")
+                .unwrap();
+            if field == "MAX_M" {
+                k["constexprs"]["MAX_M"] = serde_json::json!(8);
+            } else if field == "arguments" {
+                k["arguments"].as_array_mut().unwrap().swap(0, 1);
+            } else {
+                k[field] = serde_json::json!(1);
+            }
+        }
+        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(
+            load_with(&ctx, &package, &directory, &options).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn fused_moe_decode_routes_buffers_at_each_m_and_preserves_large_batches() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    add_decode_entries(&marlin_directory);
+    let options = ExecutorOptions {
+        moe_backend: MoeBackend::Marlin,
+        moe_decode: MoeDecode::Fused,
+        moe_align: MoeAlign::Warp,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    for tokens in 1..=5 {
+        mock::clear_launches();
+        executor.step(&[decode(request, tokens)]).unwrap();
+        let launches = mock::launches();
+        let fused: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name.starts_with("marlin_decode_"))
+            .collect();
+        assert_eq!(fused.len(), 2);
+        let align = launches
+            .iter()
+            .find(|l| l.name == "marlin_moe_align8_warp")
+            .unwrap();
+        for (l, projection, tiles) in [(&fused[0], "w13", 10), (&fused[1], "w2", 40)] {
+            assert_eq!(l.grid, [tiles, tokens as u32 * 10, 1]);
+            assert_eq!(l.block, [128, 1, 1]);
+            assert_eq!(l.shared_memory_bytes, 0);
+            assert_eq!(l.arguments.len(), 10);
+            for (arg, suffix) in [(1, "weight"), (2, "weight_scale"), (3, "weight_scale_2")] {
+                let name = format!("layers.0.mlp.experts.{projection}_{suffix}");
+                assert_eq!(
+                    l.arguments[arg],
+                    match executor.tensor(&name).unwrap() {
+                        TensorBuffer::U8(b) => b.address(),
+                        TensorBuffer::F32(b) => b.address(),
+                        _ => panic!("unexpected tensor dtype"),
+                    }
+                );
+            }
+            assert_eq!(&l.arguments[4..7], &align.arguments[1..4]);
+            assert_eq!(l.arguments[7], executor.scratch.router_weights.address());
+            assert_eq!(l.arguments[9], tokens as u64);
+        }
+        assert_eq!(fused[0].arguments[8], executor.scratch.expert_act.address());
+        assert_eq!(fused[1].arguments[0], fused[0].arguments[8]);
+        assert_eq!(
+            fused[1].arguments[8],
+            executor.scratch.expert_partial.address()
+        );
+        assert!(
+            !launches
+                .iter()
+                .any(|l| l.name.starts_with("marlin_nvfp4_m8_"))
+        );
+        let silus: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == "silu_and_mul_kernel")
+            .collect();
+        assert_eq!(silus.len(), 1, "only shared-expert SiLU remains");
+        assert_eq!(silus[0].grid[0], tokens as u32);
+        assert_eq!(
+            launches.last().unwrap().name,
+            "moe_reduce_shared_gate_kernel"
+        );
+        executor.commit(request, tokens - 1).unwrap();
+    }
+    executor.release(request).unwrap();
+    for count in [2, 8] {
+        let requests: Vec<_> = (0..count).map(|_| executor.acquire().unwrap()).collect();
+        mock::clear_launches();
+        let rows: Vec<_> = requests.iter().map(|&r| decode(r, 5)).collect();
+        executor.step(&rows).unwrap();
+        let launches = mock::launches();
+        assert!(
+            !launches
+                .iter()
+                .any(|l| l.name.starts_with("marlin_decode_"))
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name.starts_with("marlin_nvfp4_m8_"))
+                .count(),
+            2
+        );
+        for r in requests {
+            executor.commit(r, 4).unwrap();
+            executor.release(r).unwrap();
+        }
+    }
+    executor.step_kind.set(StepKind::GenerationPrefill);
+    let r = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor.step(&[decode(r, 5)]).unwrap();
+    assert!(
+        !mock::launches()
+            .iter()
+            .any(|l| l.name.starts_with("marlin_decode_"))
+    );
+}
+
+#[test]
+fn fused_moe_decode_graph_replays_the_selected_pair_of_launches() {
+    let ctx = context();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    add_decode_entries(&marlin_directory);
+    let options = ExecutorOptions {
+        moe_backend: MoeBackend::Marlin,
+        moe_decode: MoeDecode::Fused,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &tiny_package(), &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    for rows in 1..=5 {
+        for iteration in 0..2 {
+            mock::clear_launches();
+            let timing = executor
+                .bench_step_generation(&[decode(request, rows)])
+                .unwrap();
+            if iteration == 1 {
+                assert!(timing.graph.replay);
+            }
+            assert_eq!(
+                mock::launches()
+                    .iter()
+                    .filter(|l| l.name.starts_with("marlin_decode_"))
+                    .count(),
+                if iteration == 0 { 4 } else { 0 }
+            );
+            executor.commit(request, rows - 1).unwrap();
+        }
+    }
+}

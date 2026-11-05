@@ -23,8 +23,8 @@ use crate::executor::mtp::{
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
     GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS,
-    MarlinDenseTiles, MoeAlign, MoeBackend, Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend,
-    open_host_tensors, pp_layer_ranges,
+    MarlinDenseTiles, MoeAlign, MoeBackend, MoeDecode, Request, SmallGemm, W8A16_LM_HEAD_BYTES,
+    W8a16Backend, open_host_tensors, pp_layer_ranges,
 };
 
 use super::openai::ApiError;
@@ -98,6 +98,7 @@ pub const ENGINE_USAGE: &str = "\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+ --moe-decode marlin|fused  decode-only expert fusion at M<=5 (default marlin)\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
@@ -156,6 +157,7 @@ impl EngineConfig {
             | "--w8a16-tuning"
             | "--moe-tuning"
             | "--moe-backend"
+            | "--moe-decode"
             | "--moe-align"
             | "--marlin-kernels"
             | "--w8a16-backend"
@@ -282,6 +284,7 @@ impl EngineConfig {
                     }
                 }
             }
+            "--moe-decode" => self.options.moe_decode = MoeDecode::parse(&value)?,
             "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
             "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
             "--w8a16-backend" => self.options.w8a16_backend = W8a16Backend::parse(&value)?,
@@ -329,6 +332,7 @@ impl EngineConfig {
         if self.mtp == 0 && self.mtp_package.is_some() {
             return Err("--mtp-package without --mtp would never run".to_owned());
         }
+        self.options.moe_decode.validate(self.options.moe_backend)?;
         if self.options.moe_align == MoeAlign::Warp
             && self.options.moe_backend == MoeBackend::Triton
         {
@@ -3463,6 +3467,8 @@ mod tests {
             "marlin",
             "--moe-align",
             "warp",
+            "--moe-decode",
+            "fused",
             "--prefill-chunk",
             "80",
             "--pp-overlap-prefill",
@@ -3493,6 +3499,22 @@ mod tests {
         assert_eq!(config.pp_split, 28);
         assert_eq!(config.options.small_gemm, SmallGemm::Fused);
         assert_eq!(config.options.moe_align, MoeAlign::Warp);
+        assert_eq!(config.options.moe_decode, MoeDecode::Fused);
+        assert_eq!(
+            EngineConfig::default().options.moe_decode,
+            MoeDecode::Marlin
+        );
+        for backend in [MoeBackend::Triton, MoeBackend::MarlinHybrid] {
+            let mut invalid = EngineConfig::default();
+            invalid.options.moe_backend = backend;
+            invalid.options.moe_decode = MoeDecode::Fused;
+            assert!(
+                invalid
+                    .finish()
+                    .unwrap_err()
+                    .contains("--moe-backend marlin")
+            );
+        }
         assert_eq!(EngineConfig::default().options.moe_align, MoeAlign::Legacy);
         assert_eq!(
             EngineConfig::default().options.small_gemm,

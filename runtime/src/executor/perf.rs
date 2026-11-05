@@ -68,6 +68,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "moe_reduce_shared_gate"
         | "marlin_moe_align8"
         | "marlin_moe_align8_warp"
+        | "marlin_decode_w13"
+        | "marlin_decode_w2"
         | "marlin_nvfp4_m8_k128_n128_t256"
         | "marlin_nvfp4_m8_k64_n128_t128"
         | "marlin_nvfp4_m8_k128_n64_t128"
@@ -635,6 +637,8 @@ mod tests {
     #[test]
     fn classify_covers_every_family_and_variant_names() {
         assert_eq!(classify_kernel("nvfp4_gate_up/grouped_m16"), "moe");
+        assert_eq!(classify_kernel("marlin_decode_w13"), "moe");
+        assert_eq!(classify_kernel("marlin_decode_w2"), "moe");
         assert_eq!(classify_kernel("router_top10"), "router");
         assert_eq!(
             classify_kernel("fused_sigmoid_gating_delta_rule_update"),

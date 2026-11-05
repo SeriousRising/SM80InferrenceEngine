@@ -505,6 +505,35 @@ impl MoeAlign {
     }
 }
 
+/// Decode-only routed expert path over the resident Marlin weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoeDecode {
+    #[default]
+    Marlin,
+    Fused,
+}
+
+impl MoeDecode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "marlin" => Ok(Self::Marlin),
+            "fused" => Ok(Self::Fused),
+            _ => Err("--moe-decode must be marlin or fused".to_owned()),
+        }
+    }
+
+    fn active(self, rows: u32, prefill: bool) -> bool {
+        self == Self::Fused && !prefill && (1..=5).contains(&rows)
+    }
+
+    pub fn validate(self, backend: MoeBackend) -> Result<(), String> {
+        if self == Self::Fused && backend != MoeBackend::Marlin {
+            return Err("--moe-decode fused requires --moe-backend marlin".to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MoeBackend {
     #[default]
@@ -656,6 +685,7 @@ pub struct ExecutorOptions {
     pub moe_backend: MoeBackend,
     /// Stable warp-histogram alignment for Marlin only. Default keeps Unit RR.
     pub moe_align: MoeAlign,
+    pub moe_decode: MoeDecode,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
     pub marlin_kernels: Option<PathBuf>,
     /// W8A16 dense GEMM implementation; the default remains the Triton kernels.
@@ -2033,6 +2063,7 @@ pub struct Layer0Executor<'ctx> {
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
     moe_align: MoeAlign,
+    moe_decode: MoeDecode,
     perf_routing_probe: bool,
     perf_router_logits: Vec<DeviceBuffer<'ctx, u16>>,
     moe_backend: MoeBackend,
@@ -2782,6 +2813,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--moe-align warp requires a Marlin MoE backend".to_owned(),
             ));
         }
+        options
+            .moe_decode
+            .validate(options.moe_backend)
+            .map_err(ExecutorError::Manifest)?;
         let marlin = if options.moe_backend.uses_marlin() {
             if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
                 return Err(ExecutorError::Tuning(
@@ -2795,7 +2830,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_moe")
             });
-            let backend = marlin::MarlinBackend::load(ctx, &stream, &directory, options.moe_align)?;
+            let backend = marlin::MarlinBackend::load(
+                ctx,
+                &stream,
+                &directory,
+                options.moe_align,
+                options.moe_decode,
+            )?;
             let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
             for &layer in &layers {
                 backend.preprocess_layer(&stream, &mut tensors, layer, keep_original)?;
@@ -2894,6 +2935,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 moe_tuning,
                 shared_int8: options.shared_int8,
                 moe_align: options.moe_align,
+                moe_decode: options.moe_decode,
                 perf_routing_probe: false,
                 perf_router_logits: Vec::new(),
                 moe_backend: options.moe_backend,
@@ -6232,6 +6274,55 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )
             },
         )?;
+        if self
+            .moe_decode
+            .active(batch, self.step_kind.get().is_prefill())
+        {
+            for (kernel, source, target, projection, tiles) in [
+                (
+                    "marlin_decode_w13",
+                    input,
+                    &self.scratch.expert_act,
+                    "w13",
+                    10,
+                ),
+                (
+                    "marlin_decode_w2",
+                    &self.scratch.expert_act,
+                    &self.scratch.expert_partial,
+                    "w2",
+                    40,
+                ),
+            ] {
+                self.timed(
+                    || kernel.to_owned(),
+                    || {
+                        marlin.launch_decode(
+                            &self.stream,
+                            kernel,
+                            batch,
+                            tiles,
+                            &[
+                                source.as_arg(),
+                                self.tensor(&name(&format!("{projection}_weight")))?
+                                    .as_arg(),
+                                self.tensor(&name(&format!("{projection}_weight_scale")))?
+                                    .as_arg(),
+                                self.tensor(&name(&format!("{projection}_weight_scale_2")))?
+                                    .as_arg(),
+                                self.scratch.sorted_expert_pairs.as_arg(),
+                                self.scratch.expert_block_ids.as_arg(),
+                                self.scratch.expert_block_count.as_arg(),
+                                self.scratch.router_weights.as_arg(),
+                                target.as_arg(),
+                                (batch as i32).into(),
+                            ],
+                        )
+                    },
+                )?;
+            }
+            return Ok(());
+        }
         self.launch_marlin_gemm(
             marlin,
             input,

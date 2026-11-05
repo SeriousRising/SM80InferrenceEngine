@@ -283,7 +283,61 @@ def check_align(driver, functions, stream, device, kernel="marlin_moe_align8"):
           flush=True)
 
 
-def check_moe(driver, functions, sms, max_shared, stream, device):
+def check_decode(driver, functions, stream, tokens, modulus, x, ids, weights,
+                 marlin13, marlin2, sorted_ids, expert_ids, padded,
+                 marlin_act, marlin_out, reference_act, reference_out):
+    pairs = tokens * TOPK
+    fused_act = torch.full_like(marlin_act, float("nan"))
+    fused_out = torch.full_like(marlin_out, float("nan"))
+    isolated_out = torch.full_like(marlin_out, float("nan"))
+
+    def projection(name, source, target, packed, tiles):
+        launch(driver, functions, name, (tiles, pairs, 1), 128, 0,
+               [source, packed[0], packed[1], packed[2], sorted_ids, expert_ids,
+                padded, weights, target, tokens], stream)
+
+    def run():
+        projection("marlin_decode_w13", x, fused_act, marlin13, 10)
+        projection("marlin_decode_w2", fused_act, fused_out, marlin2, 40)
+        projection("marlin_decode_w2", marlin_act, isolated_out, marlin2, 40)
+        torch.cuda.synchronize()
+        for value in (fused_act, fused_out, isolated_out):
+            assert bool(torch.isfinite(value).all()), f"M={tokens} fused non-finite output"
+            assert bool(torch.count_nonzero(value)), f"M={tokens} fused trivial output"
+
+    run()
+    # Check the source/reference before tolerances can hide a trivial or NaN fixture.
+    comparisons = [("act/marlin", fused_act, marlin_act),
+                   ("act/triton", fused_act, reference_act),
+                   ("w2-isolated/marlin", isolated_out, marlin_out),
+                   ("chain/marlin", fused_out, marlin_out),
+                   ("chain/triton", fused_out, reference_out)]
+    for label, actual, expected in comparisons:
+        assert bool(torch.isfinite(expected).all()) and bool(torch.count_nonzero(expected))
+        delta = (actual.float() - expected.float()).abs()
+        tolerance = 0.02 + 0.02 * expected.float().abs()
+        assert bool((delta <= tolerance).all()), (
+            f"M={tokens} modulus={modulus} fused {label}: max_abs={delta.max().item():.6g}, "
+            f"failing={int((delta > tolerance).sum())}/{delta.numel()}"
+        )
+        print(f"PASS M={tokens} modulus={modulus} fused {label} max_abs={delta.max().item():.6g}", flush=True)
+    saved = [v.clone() for v in (fused_act, fused_out, isolated_out)]
+    for v in (fused_act, fused_out, isolated_out):
+        v.fill_(float("nan"))
+    run()
+    for actual, expected in zip((fused_act, fused_out, isolated_out), saved, strict=True):
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), "fused repeat bits differ"
+    # Poisoned absent blocks must retire without touching pair-major outputs.
+    no_work = torch.zeros_like(padded)
+    saved_out = fused_out.clone()
+    launch(driver, functions, "marlin_decode_w2", (40, pairs, 1), 128, 0,
+           [fused_act, marlin2[0], marlin2[1], marlin2[2], sorted_ids, expert_ids,
+            no_work, weights, fused_out, tokens], stream)
+    torch.cuda.synchronize()
+    assert torch.equal(saved_out.view(torch.int16), fused_out.view(torch.int16))
+
+
+def check_moe(driver, functions, sms, max_shared, stream, device, decode_fused=False):
     from kernels.layer0 import moe
 
     torch.manual_seed(20261103)
@@ -306,7 +360,11 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
     dummy_count = torch.zeros(1, dtype=torch.int32, device=device)
 
     # Last case shares experts across tokens (37 is odd, so a token's 10 ids stay distinct mod 64).
-    for tokens, modulus in [(t, E) for t in (*range(1, 6), 40, 80)] + [(5, 64), (80, 64)]:
+    cases = [(t, E) for t in (*range(1, 6), 40, 80)] + [(5, 64), (80, 64)]
+    if decode_fused:
+        assert all(name in functions for name in ("marlin_decode_w13", "marlin_decode_w2")), "rebuild marlin_moe"
+        cases += [(t, 10) for t in range(1, 6)]
+    for tokens, modulus in cases:
         pairs = tokens * TOPK
         x = (torch.rand(tokens, K, dtype=torch.float32, device=device) * 0.5 - 0.25).to(torch.bfloat16)
         ids = ((torch.arange(pairs, dtype=torch.int64, device=device) * 37
@@ -380,6 +438,10 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
             assert bool(torch.count_nonzero(actual)), f"M={tokens} warp {label}: trivial zeros"
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), f"M={tokens} warp {label}: bits differ"
         print(f"PASS M={tokens} modulus={modulus} warp alignment preserves Marlin chain bits", flush=True)
+        if decode_fused and tokens <= 5:
+            check_decode(driver, functions, stream, tokens, modulus, x, ids, weights,
+                         marlin13, marlin2, sorted_ids, expert_ids, padded,
+                         act, chained, reference_act, reference_out)
         drift = (chained.float() - reference_out.float()).abs()
         print(f"INFO M={tokens} chained down: max_abs={drift.max().item():.6g} "
               f"mean_abs={drift.mean().item():.4g} mean|ref|={reference_out.float().abs().mean().item():.4g}", flush=True)
@@ -401,6 +463,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_moe")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--decode-fused", action="store_true", help="also gate the opt-in M<=5 CUDA chain")
     args = parser.parse_args()
     torch.cuda.set_device(args.device)
     torch.cuda.init()
@@ -413,7 +476,7 @@ def main():
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_align(driver, functions, stream, args.device)
     check_align(driver, functions, stream, args.device, "marlin_moe_align8_warp")
-    check_moe(driver, functions, sms, max_shared, stream, args.device)
+    check_moe(driver, functions, sms, max_shared, stream, args.device, args.decode_fused)
     print("PASS Marlin MoE M=1..5/40/80 against the existing Triton reference", flush=True)
 
 

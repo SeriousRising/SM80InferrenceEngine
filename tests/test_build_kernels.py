@@ -289,7 +289,7 @@ class QsaKernelManifestTest(unittest.TestCase):
 
 class MarlinKernelBuildTest(unittest.TestCase):
     def test_marlin_set_has_raw_cuda_abi_and_hashed_cubins(self):
-        from tools.marlin_moe import GEMM_CONFIGS, PREPROCESS_CONFIGS, build_marlin
+        from tools.marlin_moe import DECODE_ARGUMENTS, DECODE_CONFIGS, DECODE_CONSTANTS, GEMM_CONFIGS, PREPROCESS_CONFIGS, build_marlin
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -304,13 +304,13 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_marlin(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 10)
+            self.assertEqual(len(manifest["kernels"]), 12)
             align = {k["name"]: k for k in manifest["kernels"] if k["name"].startswith("marlin_moe_align8")}
             self.assertEqual(set(align), {"marlin_moe_align8", "marlin_moe_align8_warp"})
             self.assertEqual(align["marlin_moe_align8"]["arguments"], align["marlin_moe_align8_warp"]["arguments"])
             self.assertEqual(align["marlin_moe_align8_warp"]["num_warps"], 8)
             self.assertEqual(
-                len(manifest["kernels"]), len(GEMM_CONFIGS) + len(PREPROCESS_CONFIGS)
+                len(manifest["kernels"]), len(GEMM_CONFIGS) + len(PREPROCESS_CONFIGS) + len(DECODE_CONFIGS)
             )
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
@@ -318,6 +318,14 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 cubin = (root / "out" / kernel["cubin"]).read_bytes()
                 self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
                 self.assertTrue(all("torch" not in argument["type"] for argument in kernel["arguments"]))
+            decode = [kernel for kernel in manifest["kernels"] if kernel["name"].startswith("marlin_decode_")]
+            self.assertEqual(len(decode), 2)
+            for kernel, (name, shared) in zip(decode, DECODE_CONFIGS):
+                self.assertEqual(kernel["name"], name)
+                self.assertEqual(kernel["arguments"], [{"name": n, "type": t} for n, t in DECODE_ARGUMENTS])
+                self.assertEqual(kernel["constexprs"], DECODE_CONSTANTS)
+                self.assertEqual(kernel["shared_memory_bytes"], shared)
+                self.assertEqual(kernel["num_warps"], 4)
             marlin = next(kernel for kernel in manifest["kernels"] if kernel["name"].startswith("marlin_nvfp4_m8"))
             self.assertEqual(len(marlin["arguments"]), 22)
             self.assertEqual(

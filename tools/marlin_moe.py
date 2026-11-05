@@ -94,6 +94,15 @@ PREPROCESS_CONFIGS = [
 ]
 
 
+DECODE_ARGUMENTS = [
+    ("input", "*bf16"), ("weight", "*u8"), ("scales", "*u8"),
+    ("global_scale", "*fp32"), ("sorted", "*i32"), ("experts", "*i32"),
+    ("padded", "*i32"), ("routing", "*fp32"), ("output", "*bf16"), ("tokens", "i32"),
+]
+DECODE_CONFIGS = [("marlin_decode_w13", 34848), ("marlin_decode_w2", 11040)]
+DECODE_CONSTANTS = {"MAX_M": 5, "TILE_N": 64, "TILE_K": 64, "THREADS": 128}
+
+
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
@@ -145,7 +154,7 @@ def build_marlin(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         raise RuntimeError("nvcc is required for --set marlin_moe (serving image: /usr/local/cuda/bin/nvcc)")
     out.mkdir(parents=True, exist_ok=True)
     digests = {}
-    for stem in ("marlin_moe", "repack"):
+    for stem in ("marlin_moe", "repack", "decode"):
         cubin = out / f"{stem}.cubin"
         compile_cubin(nvcc, SOURCE_DIR / f"{stem}.cu", cubin)
         digests[f"{stem}.cubin"] = hashlib.sha256(cubin.read_bytes()).hexdigest()
@@ -172,6 +181,11 @@ def build_marlin(out: Path, nvcc: str | None = None) -> dict[str, Any]:
     for name, args, warps, shared in PREPROCESS_CONFIGS:
         entry = kernel_entry(name, "repack.cubin", args, warps, shared)
         entry["sha256"] = digests["repack.cubin"]
+        kernels.append(entry)
+
+    for name, shared in DECODE_CONFIGS:
+        entry = kernel_entry(name, "decode.cubin", DECODE_ARGUMENTS, 4, shared, DECODE_CONSTANTS)
+        entry["sha256"] = digests["decode.cubin"]
         kernels.append(entry)
 
     manifest = {

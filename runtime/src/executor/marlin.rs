@@ -5,7 +5,7 @@ use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stre
 use crate::execution_package::sha256;
 
 use super::manifest::{KernelManifest, KernelSpec};
-use super::{ExecutorError, MoeAlign, TensorBuffer};
+use super::{ExecutorError, MoeAlign, MoeDecode, TensorBuffer};
 
 pub(crate) const EXPERTS: usize = 512;
 pub(crate) const MAX_PAIRS: usize = 800;
@@ -20,6 +20,7 @@ pub(crate) const HYBRID_LAYER_EXTRA_BYTES: usize = REPACK_PEAK_BYTES + 2 * EXPER
 /// Suffix of the repacked tensor names in hybrid mode, where the bare
 /// package names keep the ModelOpt originals for the Triton path.
 pub(crate) const HYBRID_SUFFIX: &str = ".marlin";
+const DECODE_NAMES: [&str; 2] = ["marlin_decode_w13", "marlin_decode_w2"];
 const STAGES: u32 = 4;
 const GROUP_SIZE: u32 = 16;
 
@@ -75,6 +76,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         stream: &Stream<'ctx>,
         directory: &Path,
         align: MoeAlign,
+        decode: MoeDecode,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -99,7 +101,19 @@ impl<'ctx> MarlinBackend<'ctx> {
                 "--moe-align warp needs a rebuilt marlin_moe kernel set".to_owned(),
             ));
         }
-        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp"));
+        let decode_count = DECODE_NAMES
+            .iter()
+            .filter(|name| specs.contains_key(**name))
+            .count();
+        if (decode_count != 0 && decode_count != 2)
+            || (decode == MoeDecode::Fused && decode_count != 2)
+        {
+            return Err(ExecutorError::Manifest(
+                "--moe-decode fused needs both decode entries in a rebuilt marlin_moe kernel set"
+                    .to_owned(),
+            ));
+        }
+        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp")) + decode_count;
         if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional {
             return Err(ExecutorError::Manifest(
                 "Marlin kernel set has unexpected entries".to_owned(),
@@ -149,7 +163,9 @@ impl<'ctx> MarlinBackend<'ctx> {
         let preprocess_specs = specs
             .into_iter()
             .filter(|(name, _)| {
-                PREPROCESS_NAMES.contains(&name.as_str()) || name == "marlin_moe_align8_warp"
+                PREPROCESS_NAMES.contains(&name.as_str())
+                    || name == "marlin_moe_align8_warp"
+                    || DECODE_NAMES.contains(&name.as_str())
             })
             .collect();
         let backend = Self {
@@ -235,6 +251,22 @@ impl<'ctx> MarlinBackend<'ctx> {
             stream,
             align.kernel(),
             LaunchConfig::one_dimensional(1, 256),
+            arguments,
+        )
+    }
+
+    pub fn launch_decode(
+        &self,
+        stream: &Stream<'ctx>,
+        kernel: &str,
+        rows: u32,
+        tiles: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        self.launch_preprocess(
+            stream,
+            kernel,
+            LaunchConfig::new([tiles, rows * 10, 1], [128, 1, 1], 0),
             arguments,
         )
     }
@@ -490,6 +522,41 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("has_bias", "i32"),
             ("use_atomic_add", "i32"),
             ("use_fp32_reduce", "i32"),
+        ]
+    } else if DECODE_NAMES.contains(&spec.name.as_str()) {
+        let shared = if spec.name == "marlin_decode_w13" {
+            34848
+        } else {
+            11040
+        };
+        if spec.num_warps != 4
+            || spec.shared_memory_bytes != shared
+            || spec.constexprs.len() != 4
+            || [
+                ("MAX_M", 5),
+                ("TILE_N", 64),
+                ("TILE_K", 64),
+                ("THREADS", 128),
+            ]
+            .iter()
+            .any(|(key, value)| spec.constexprs.get(*key) != Some(value))
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "invalid decode layout for {}",
+                spec.name
+            )));
+        }
+        &[
+            ("input", "*bf16"),
+            ("weight", "*u8"),
+            ("scales", "*u8"),
+            ("global_scale", "*fp32"),
+            ("sorted", "*i32"),
+            ("experts", "*i32"),
+            ("padded", "*i32"),
+            ("routing", "*fp32"),
+            ("output", "*bf16"),
+            ("tokens", "i32"),
         ]
     } else {
         match spec.name.as_str() {
