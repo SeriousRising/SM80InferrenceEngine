@@ -16,10 +16,13 @@ __device__ inline uint32_t scaled_pair(uint32_t q, unsigned scale_bits) {
   const unsigned raw = (q & 0x80008000u) | ((q & 0x70007000u) >> 3);
   const __half2 fp4 = *reinterpret_cast<const __half2*>(&raw);
   const __half scale = __ushort_as_half(static_cast<unsigned short>(scale_bits));
-  const float2 product = __half22float2(__hmul2(fp4, __halves2half2(scale, scale)));
+  const __half2 product = __hmul2(fp4, __halves2half2(scale, scale));
+  const uint32_t correction = 0x58005800u;  // Two exact FP16 128 factors.
+  const float2 normal = __half22float2(
+      __hmul2(product, *reinterpret_cast<const __half2*>(&correction)));
   // FP4 is biased by 2^-14 and the processed scale by 2^7. Undo 2^-7
   // here and undo the global scale's 2^119 bias once in the epilogue.
-  const __nv_bfloat162 result = __floats2bfloat162_rn(product.x * 128.f, product.y * 128.f);
+  const __nv_bfloat162 result = __floats2bfloat162_rn(normal.x, normal.y);
   return *reinterpret_cast<const uint32_t*>(&result);
 }
 

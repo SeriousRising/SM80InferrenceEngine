@@ -6,10 +6,12 @@ native CUDA expert launches at **1 <= flattened M <= 5**. The default stays
 unchanged. Prefill, including short prefill, and M > 5 use the existing
 Marlin path and selected alignment. `marlin-hybrid` and Triton reject the
 fused flag. Shared experts, router, and the final top-10 reduction are unchanged.
+The same flag reaches the MTP draft executor and qualifies by its own flattened M.
 
 Implementation starts at `217c652`. The source baseline is retained in Git;
 private source rollback is also in `.local/aaaa-baseline/`. No GPU host was
-accessed. There is no local nvcc or Docker, so native compilation, device
+accessed. A local CPU-only nvcc 13.0.88 build passes for all twelve entries,
+with matching cubin hashes. The prescribed serving-image build, device
 numerics, capture, and performance remain unverified. This is an experimental
 implementation, not a recommendation or a measured speedup.
 
@@ -86,8 +88,13 @@ shared memory permits two W13 and eight W2 CTAs; with 164 KiB it permits
 four and fifteen. The 128-thread block and device register/thread/block
 limits can lower those bounds. At 64 registers per thread, a 65,536-register
 SM permits eight CTAs, so shared memory would limit W13 and registers could
-limit W2. Actual register counts, spills, occupancy, and achieved bandwidth
-must come from the native build/device receipts. At M=1 W13 has less than two
+limit W2. Local nvcc 13.0.88 reports 53 registers for W13 and 32 for W2, no spills,
+and exactly the declared static shared sizes. The cubin contains BF16 HMMA
+and async LDGSTS instructions. Runtime occupancy and achieved bandwidth
+still need device receipts. With a 96 KiB budget Marlin's three 32 KiB CTA
+reservations fit where the candidate's W13 permits only two; W2 gains a
+smaller shared footprint. Fusion trades W13 residency for simpler full-K
+scheduling and lower W2 overhead. Neither projection can be assumed faster. At M=1 W13 has less than two
 CTAs per SM; losing Marlin's stream-K tail balancing is a specific regression risk.
 
 Full-K loops have forty W13 and ten W2 64-K stages. Double buffering overlaps
@@ -99,7 +106,11 @@ FP4-scale products stay normal in FP16 and have at most five significant bits.
 This avoids per-value scalar LUT gathers and BF16 conversion on each FMA.
 The 2^119 global-scale compensation is removed once in each epilogue.
 There is still substantial conversion/issue work; async copies do not make it
-free. At r1t5 about 6.124 billion weights must be decoded and about 98 GFLOP
+free. At M=5 the upper bound on repeated input staging is 5.12 MB per layer:
+`50 * 10 * 5120` W13 bytes plus `50 * 40 * 1280` W2 bytes. Inputs and
+activations fit easily in cache, but cache hits are not assumed as measured.
+Absent expert rows write shared zeros without fetching an input row.
+At r1t5 about 6.124 billion weights must be decoded and about 98 GFLOP
 of padded m8 MMA work runs over the rank. Reaching the weight floor needs
 roughly 2.13 trillion decoded values/s and 34.1 TFLOP/s of MMA work. Native
 instruction issue, rather than HBM, can still be the limiter.
@@ -118,9 +129,23 @@ The larger opportunity is one fewer serial launch per layer and removal of
 stream-K work. At an assumed 2-4 us GPU launch boundary, eliminating 28 nodes
 saves about 0.056-0.112 ms. It does not explain a millisecond by itself.
 
-**Unmeasured design target:** rank-0 r1t5 MoE family 3.2-3.8 ms, saving
-0.7-1.3 ms against the supplied 4.5 ms, or roughly 76-90% of the weight-only
-ceiling. This is an optimistic hypothesis, especially its lower bound.
+The local SASS audit gives 403 and 223 instructions in the W13 and W2
+main-loop spans after unrolling their four K16 steps. Moving the exact 128
+correction into packed half2 arithmetic reduced those spans from 435 and 239
+and reduced W13 registers from 54 to 53, with the CPU oracle still exact.
+A direct BF16 LUT candidate increased the spans to 525 and 287 and was
+rejected before device testing. These are static instruction counts, not timings.
+Counting every instruction in the retained spans as issued gives about
+`28 * 4 * (445 * 40 * 403 + 1780 * 10 * 223) = 1.248e9` warp instructions.
+At an assumed four issue slots per SM and 1.2-1.4 GHz that budgets about
+3.0-3.5 ms for these loops, versus the 2.87 ms byte floor. Branch paths,
+uniform instructions, pipelines and device clocks differ, so this is not
+a measured latency or a hard lower bound. It explains why conversion/issue
+work may limit the candidate even with enough CTAs.
+
+**Unmeasured design target:** rank-0 r1t5 MoE family 3.5-4.1 ms, saving
+0.4-1.0 ms against the supplied 4.5 ms, or roughly 70-82% of the weight-only
+ceiling. This narrows the initial 3.2-3.8 ms hypothesis after native-code inspection.
 The fixed shared/alignment work and conversion throughput can prevent it.
 The operator must reject the candidate if whole-step or serving performance
 fails to improve. r2t5 and r8t5 have M=10 and 40 and intentionally remain
@@ -153,11 +178,21 @@ be finite, nontrivial, and equal to the independent scalar reference. A wrong
 output-column mutation fails and was reverted. This harness cannot verify
 PTX, native MMA arithmetic, cp.async visibility, register spills, or speed.
 
+The full native build uses the project builder and a SHA256-verified standalone
+CUDA 13.0.2 redistribution under `.local/toolchains/`, with nvcc 13.0.88.
+The manifest has twelve entries whose hashes match all three built cubins.
+The compiler logs, SASS and source/cubin receipt are private artifacts under
+`.local/aaaa-native/`. No device was initialized. The image build below is
+still required to match the operator's production toolchain.
+
 Rust mock tests cover defaults, incompatible flags, missing/partial/invalid
 manifests, tensor arguments, M=1..5 grids, the unchanged shared expert and
 final reduction, graph capture/replay, short-prefill fallback, and r2/r8
 fallback. Python build tests check twelve entries, hashes, ABI, tile constants,
-and shared sizes. Full gate counts are recorded in STATUS.
+and shared sizes. Full gate counts are recorded in STATUS. System discovery passes 144 tests
+with 22 skips out of 166; three focused venv checks pass. An additional full
+venv discovery was interrupted in the existing dense-kernel interpreter test;
+that optional sweep is not claimed as passing.
 
 `tools/test_marlin_moe.py --decode-fused` tests the native chain at M=1..5
 against both Marlin and Triton, including spread routing and all five rows
@@ -264,8 +299,8 @@ experts. Report median and range for whole-step GPU time and eager W13/W2,
 align, activation, and total MoE family. Keep graph and eager receipts
 separate. Also run r1 at t1..4 to verify each fused row bucket before serving.
 
-Run all eight layers0-3 capture steps in each configuration. Current fused
-small-GEMM controls require 8/8. Require 8/8 in both modes. Do not broaden envelopes for fusion.
+Run all eight layers0-3 capture steps in each configuration. Require 8/8
+with the current fused small-GEMM stack in both modes. Keep the existing envelopes.
 
 ```sh
 for cfg in A B; do

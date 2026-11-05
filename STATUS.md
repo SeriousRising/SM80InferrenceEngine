@@ -23,6 +23,36 @@ First GPU window, 2026-10-31 20:48–21:10 UTC (approved by Cody): Maya paused, 
 No cold-prefill, long-context, concurrency or quality evaluation has run yet. The launch recipe depends on the retained local Docker image; source reconstruction remains a milestone.
 - Retained vLLM source recovered read-only (`docs/source-provenance.md`): base `a5a30471` confirmed; upstream + Track B PLE + PP2 overlay + W4A16 MTP draft-head patch reproduces all 3,115 source files byte-for-byte. 19 substantive files changed, none unexplained; no QSA indexer change. All 18 shared objects match the upstream wheel. Raw artifacts are in `.local/recovered/`. Rebuild not yet attempted.
 
+## Expert-tiled fused decode (Unit AAAA, CPU complete; GPU pending)
+
+`--moe-backend marlin --moe-decode fused` replaces the routed W13/SiLU/W2 chain
+with two native CUDA launches for flattened M=1..5 decode only. Each expert's
+64-column slices stream its existing Marlin NVFP4 layout once for all selected
+rows, with packed register dequantization, FP32 tensor-core accumulation,
+fused SiLU, and deterministic pair outputs. Warp alignment composes; shared
+experts and the final top-10 reduction stay unchanged. Defaults, prefill, and
+M>5 retain their existing paths. No second expert copy or persistent scratch;
+the Marlin manifest grows from ten to twelve entries, layer0 stays at 34.
+
+Rust fmt/clippy pass and **424 tests passed / 19 ignored**. System Python
+ran **166 tests, 144 passed / 22 skipped**. Three focused Triton-venv checks
+pass. The compiled CPU simulation executes the actual CUDA loop/epilogue at
+M=1..5 against an independent ModelOpt reference, checks all valid scale/FP4
+pairs, and rejects a wrong output-column mutation. Mocks cover flags, manifests,
+buffer flow, graph replay, short-prefill fallback and r2/r8 fallback. All five
+recipe shell blocks parse; twelve dummy SIGTERM cells tolerate wait status 143.
+
+A CPU-only full Marlin build with local nvcc 13.0.88 passes with twelve hashed
+entries. W13/W2 use 53/32 registers, 34,848/11,040 static shared bytes and zero
+spills. No GPU host was accessed; the serving-image build, device correctness
+and speed are unverified. Numerics are near-tie class, not Marlin bit identity.
+The unmeasured rank-0 r1t5 design target is **3.5-4.1 ms MoE** against the supplied 4.5 ms and
+2.87 ms weight floor; r2t5/r8t5 intentionally remain Marlin controls.
+[docs/fused-moe-small-m.md](docs/fused-moe-small-m.md) has the design arithmetic,
+both-card native tests, S=28 both-rank random-input ABBA, capture 8/8, and
+c1/serial/c8/c16 ids plus margin gates. Keep this opt-in until the operator's
+GPU gates pass.
+
 ## MTP draft depth at c16 (experiment, 2026-11-05)
 
 Drafter quality at c16 (same stack, MTP 4): pruned 64k int8 head (current) 628.8 tok/s, 3.08-3.39 tokens emitted per round, draft 5.6-8.0 ms per round call; full-vocab int8 611.9, 3.28-3.37, 6.4-9.3 ms; full-vocab BF16 583.6, 3.23-3.49, 8.1-10.7 ms (c1 139.1, c8 438.3). vLLM emits 3.48 per round at c16, so acceptance is not the c16 gap; verify cost is. Keep the pruned int8 drafter.
