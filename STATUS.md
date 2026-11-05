@@ -2,7 +2,7 @@
 
 ## Current best serving stack (updated per merge)
 
-`sm80-serve --pp-split 28 --rank0-package layers0-27.ref.qep --max-batch N --mtp 4 --batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide --small-gemm fused --hc-kernels fused-exact --gdn-kernels fused-batch --prefill-chunk 80 --cuda-graph --pp-peer on` (plus the Marlin MoE/dense, W8A16 tuning, draft-head and draft-vocab flags in `.local/run-*.sh`); `--max-batch 1 --pp-overlap-prefill` for the serial path. Measured per unit (greedy-nothink, tok/s; each on main of its time, not yet re-measured as one stack): VVV S=28 c1 159.4, c8 495.0, c16 625.2, serial 157.4; UUU fused-batch c8 458.3, c16 592.5; TTT c8 455.0, c16 586.7. Matched vLLM 144.8 / 468.0 / 713.1.
+`sm80-serve --pp-split 28 --rank0-package layers0-27.ref.qep --max-batch N --mtp 4 --batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide --small-gemm fused --hc-kernels fused-exact --gdn-kernels fused-batch --prefill-chunk 80 --cuda-graph --pp-peer on` (plus the Marlin MoE/dense, W8A16 tuning, draft-head and draft-vocab flags in `.local/run-*.sh`); `--max-batch 1 --pp-overlap-prefill` for the serial path. Combined stack measured 2026-11-05 on main 764f52e (greedy-nothink, tok/s; solo ids identical to RRR in pipe/pipe16/serial, reset PASS): **c1 160.3, c8 495.6, c16 628.9, serial c1 158.8**. Matched vLLM 144.8 / 468.0 / 713.1: ahead at c1 (+10.7%) and c8 (+5.9%), behind at c16 (-11.8%). Unit gains did not simply add (VVV alone: c8 495.0, c16 625.2).
 
 Retained Qwen baseline reproduced once (smoke only); no optimization measured yet.
 
