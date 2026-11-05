@@ -532,6 +532,12 @@ def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
 KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs, "marlin_moe": None, "marlin_dense": None}
 
 
+def gdn_batch_variant(spec: KernelSpec) -> KernelSpec:
+    """Split independent value rows without changing the key reduction layout."""
+    return replace(spec, constants={**spec.constants, "BV": 16},
+                   grid="(1, 8, B * 48)")
+
+
 def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict[str, Any]:
     triton, GPUTarget, ASTSource = triton_compiler()
     stem = stem or spec.name
@@ -623,6 +629,8 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
                 "prefill",
                 replace(spec, constants={**spec.constants, "FINAL_STATE_ONLY": True}),
             )]
+        elif spec.name == "gdn_recurrent_prepared":
+            variants = [("batch", gdn_batch_variant(spec))]
         elif spec.name == "ple_short_conv":
             from kernels.layer0 import ple
 

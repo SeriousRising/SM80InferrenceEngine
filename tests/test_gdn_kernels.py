@@ -1,17 +1,165 @@
 """Exact fused GDN kernels against the legacy sequence, on CPU or GPU."""
 
 from dataclasses import replace
+import argparse
+import ctypes
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TRITON = importlib.util.find_spec("triton") is not None
+MANIFEST = ROOT / "docs/kernels-layer0.manifest.json"
+
+
+class AotKernelGate:
+    def __init__(self, manifest_path, out):
+        import triton
+
+        self.manifest = json.loads(manifest_path.read_text())
+        print(f"AOT gate: Triton {triton.__version__}, manifest {manifest_path}", flush=True)
+        if self.manifest["triton_version"] != triton.__version__:
+            raise AssertionError("Triton version differs; rebuild and pass --manifest from this Triton run")
+        assert self.manifest["target"] == {"backend": "cuda", "architecture": 80, "warp_size": 32}
+        self.out = out
+        self.compiled = {}
+        self.modules = {}
+        self.lib = None
+
+    def compile(self, spec, variant=None):
+        from tools.build_kernels import compile_kernel
+
+        key = (spec.name, variant)
+        if key not in self.compiled:
+            kernel = next(k for k in self.manifest["kernels"] if k["name"] == spec.name)
+            expected = kernel if variant is None else next(v for v in kernel["variants"] if v["name"] == variant)
+            assert spec.constants == expected["constexprs"], key
+            assert spec.num_warps == expected["num_warps"], key
+            assert spec.num_stages == expected["num_stages"], key
+            assert [{"name": n, "type": t} for n, t in spec.types.items()] == kernel["arguments"], key
+            stem = spec.name if variant is None else f"{spec.name}.{variant}"
+            entry = compile_kernel(spec, self.out, stem)
+            cubin = (self.out / entry["cubin"]).read_bytes()
+            digest = hashlib.sha256(cubin).hexdigest()
+            if digest != expected["sha256"]:
+                raise AssertionError(f"{stem}: cubin sha256 {digest} != manifest {expected['sha256']}")
+            assert entry["entry_symbol"] == expected["entry_symbol"], key
+            assert all(a["bytes"] == 0 for a in entry["hidden_arguments"]), key
+            self.compiled[key] = entry, cubin
+            print(f"AOT verified {stem} sha256={digest}", flush=True)
+        return self.compiled[key]
+
+    def launch(self, spec, grid, arguments, variant=None):
+        import torch
+
+        entry, cubin = self.compile(spec, variant)
+        if self.lib is None:
+            self.lib = ctypes.CDLL("libcuda.so.1")
+            self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+            self.lib.cuModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
+            self.lib.cuLaunchKernel.argtypes = [
+                ctypes.c_void_p, *([ctypes.c_uint] * 7), ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+            ]
+        if entry["cubin"] not in self.modules:
+            module, function = ctypes.c_void_p(), ctypes.c_void_p()
+            self.check(self.lib.cuModuleLoadData(ctypes.byref(module), ctypes.create_string_buffer(cubin)))
+            self.check(self.lib.cuModuleGetFunction(ctypes.byref(function), module, entry["entry_symbol"].encode()))
+            self.modules[entry["cubin"]] = module, function
+        _, function = self.modules[entry["cubin"]]
+        scalar_types = {"i32": ctypes.c_int32, "i64": ctypes.c_int64, "fp32": ctypes.c_float}
+        values = [
+            ctypes.c_void_p(arguments[name].data_ptr()) if kind.startswith("*")
+            else scalar_types[kind](arguments[name])
+            for name, kind in spec.types.items()
+        ]
+        values.extend(ctypes.c_void_p() for _ in entry["hidden_arguments"])
+        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(value) for value in values])
+        self.check(self.lib.cuLaunchKernel(
+            function, *grid, spec.num_warps * 32, 1, 1, entry["shared_memory_bytes"],
+            torch.cuda.current_stream().cuda_stream, pointers, None,
+        ))
+
+    @staticmethod
+    def check(result):
+        if result:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+
+@unittest.skipUnless(HAS_TRITON, "Triton is not installed")
+class GdnAotCompileTest(unittest.TestCase):
+    def test_aot_cubins_match_shipped_manifest_and_reject_bad_hash(self):
+        import triton
+
+        sys.path.insert(0, str(ROOT))
+        from tools.build_kernels import gdn_batch_variant, kernel_specs
+
+        if json.loads(MANIFEST.read_text())["triton_version"] != triton.__version__:
+            self.skipTest("Checked-in manifest uses a different Triton version")
+        specs = {s.name: s for s in kernel_specs()}
+        with tempfile.TemporaryDirectory() as directory:
+            gate = AotKernelGate(MANIFEST, Path(directory))
+            for name in ("gdn_conv_prepare", "gdn_recurrent_prepared", "fused_sigmoid_gating_delta_rule_update"):
+                gate.compile(specs[name])
+            gate.compile(gdn_batch_variant(specs["gdn_recurrent_prepared"]), "batch")
+            gate.compiled.clear()
+            recurrent = next(k for k in gate.manifest["kernels"] if k["name"] == "gdn_recurrent_prepared")
+            recurrent["variants"][0]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(AssertionError, "cubin sha256"):
+                gate.compile(gdn_batch_variant(specs["gdn_recurrent_prepared"]), "batch")
+
+    def test_aot_launcher_loads_verified_bytes_and_packs_runtime_abi(self):
+        import triton
+
+        sys.path.insert(0, str(ROOT))
+        from tools.build_kernels import kernel_specs
+
+        if json.loads(MANIFEST.read_text())["triton_version"] != triton.__version__:
+            self.skipTest("Checked-in manifest uses a different Triton version")
+        spec = next(s for s in kernel_specs() if s.name == "fused_sigmoid_gating_delta_rule_update")
+        pointer = 0x1234567890
+        tensor = SimpleNamespace(data_ptr=lambda: pointer)
+        arguments = {
+            name: tensor if kind.startswith("*") else 1.25 if kind == "fp32" else 2**34 + 7
+            for name, kind in spec.types.items()
+        }
+        driver = SimpleNamespace(**{name: mock.Mock(return_value=0) for name in (
+            "cuModuleLoadData", "cuModuleGetFunction", "cuLaunchKernel",
+        )})
+
+        def check_launch(*call):
+            entry, _ = gate.compiled[(spec.name, None)]
+            self.assertEqual(call[1:9], (1, 4, 96, 128, 1, 1, entry["shared_memory_bytes"], 23))
+            params = call[9]
+            scalar_types = {"i64": ctypes.c_int64, "fp32": ctypes.c_float}
+            for index, (name, kind) in enumerate(spec.types.items()):
+                ctype = ctypes.c_void_p if kind.startswith("*") else scalar_types[kind]
+                self.assertEqual(ctypes.cast(params[index], ctypes.POINTER(ctype))[0],
+                                 pointer if kind.startswith("*") else arguments[name])
+            for index in range(len(spec.types), len(params)):
+                self.assertIsNone(ctypes.cast(params[index], ctypes.POINTER(ctypes.c_void_p))[0])
+            return 0
+
+        driver.cuLaunchKernel.side_effect = check_launch
+        torch = SimpleNamespace(cuda=SimpleNamespace(current_stream=lambda: SimpleNamespace(cuda_stream=23)))
+        with tempfile.TemporaryDirectory() as directory:
+            gate = AotKernelGate(MANIFEST, Path(directory))
+            with mock.patch.dict(sys.modules, torch=torch), mock.patch.object(ctypes, "CDLL", return_value=driver):
+                gate.launch(spec, (1, 4, 96), arguments)
+            entry, cubin = gate.compiled[(spec.name, None)]
+            image = driver.cuModuleLoadData.call_args.args[1]
+            self.assertEqual(ctypes.string_at(image, len(cubin)), cubin)
+            self.assertEqual(driver.cuModuleGetFunction.call_args.args[2], entry["entry_symbol"].encode())
 
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
@@ -27,20 +175,32 @@ class GdnKernelInterpreterTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
-def run_checks(gpu=False):
+def run_checks(gpu=False, batch_checks=False, aot=None):
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
-    from build_kernels import kernel_specs
+    from build_kernels import gdn_batch_variant, kernel_specs
     from test_head_kernels import Buffer, bf16_bits
 
+    def assert_bits(actual, expected, message=""):
+        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+            raise AssertionError(f"{message}: array shape or dtype differs")
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(actual).view(np.uint8),
+            np.ascontiguousarray(expected).view(np.uint8), message,
+        )
+
     base = {spec.name: spec for spec in kernel_specs()}
-    h, hv, k, v = 1, 2, 32, 32
+    h, hv, k, v = (1, 3, 128, 128) if batch_checks else (1, 2, 32, 32)
+    if gpu:
+        h, hv, k, v = 16, 48, 128, 128
+    scale = k ** -0.5 if gpu or batch_checks else 0.25
+    bv = min(32, v)
     key_dim, value_dim = h * k, hv * v
     dim = 2 * key_dim + value_dim
     qkvz_stride = dim + value_dim
     state_elements = hv * v * k
     conv_state_stride = dim * 7
-    chunks = dim // 32
+    chunks = dim // k
     constants = {
         "causal_conv1d_update": {
             "dim": dim, "seqlen": 5, "state_len": 7,
@@ -50,17 +210,17 @@ def run_checks(gpu=False):
             "stride_o_seq": 0, "stride_o_dim": 1, "null_block_id": 0,
             "HAS_BIAS": False, "KERNEL_WIDTH": 4, "SILU_ACTIVATION": True,
             "IS_VARLEN": True, "IS_APC_ENABLED": False, "IS_SPEC_DECODING": True, "FINAL_STATE_ONLY": False,
-            "NP2_STATELEN": 8, "HAS_NULL_BLOCK": True, "BLOCK_N": 32,
+            "NP2_STATELEN": 8, "HAS_NULL_BLOCK": True, "BLOCK_N": k,
         },
         "gdn_conv_history": {
             "CONV_DIM": dim, "CONV_STATE_STRIDE": 7, "QKVZ_STRIDE": qkvz_stride,
-            "SNAPSHOT_TOKENS": 5, "BLOCK_C": 32,
+            "SNAPSHOT_TOKENS": 5, "BLOCK_C": k,
         },
         "gdn_unpack_qkv": {
             "KEY_DIM": key_dim, "VALUE_DIM": value_dim, "CONV_DIM": dim, "HEAD_DIM": k,
         },
         "fused_sigmoid_gating_delta_rule_update": {
-            "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": v,
+            "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": bv,
             "stride_init_state_token": state_elements, "stride_final_state_token": state_elements,
             "stride_indices_seq": 5, "stride_indices_tok": 1,
             "USE_INITIAL_STATE": True, "INPLACE_FINAL_STATE": True,
@@ -70,36 +230,40 @@ def run_checks(gpu=False):
         "gdn_conv_prepare": {
             "dim": dim, "seqlen": 5, "state_len": 7, "H": h, "HV": hv, "K": k, "V": v,
             "stride_conv_state_seq": conv_state_stride, "stride_state_indices": 5,
-            "SNAPSHOT_TOKENS": 5, "NP2_STATELEN": 8, "BLOCK_N": 32,
+            "SNAPSHOT_TOKENS": 5, "NP2_STATELEN": 8, "BLOCK_N": k,
         },
         "gdn_recurrent_prepared": {
-            "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": v,
+            "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": bv,
             "stride_init_state_token": state_elements, "stride_final_state_token": state_elements,
             "stride_indices_seq": 5, "stride_indices_tok": 1,
         },
         "gdn_conv_prefill": {
             "dim": dim, "stride_conv_state_seq": conv_state_stride,
-            "stride_state_indices": 5, "BLOCK_N": 32,
+            "stride_state_indices": 5, "BLOCK_N": k,
         },
         "gdn_conv_final_state": {
             "dim": dim, "stride_conv_state_seq": conv_state_stride,
-            "stride_state_indices": 5, "BLOCK_N": 32,
+            "stride_state_indices": 5, "BLOCK_N": k,
         },
         "gdn_chunk_prefill": {
-            "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": v,
+            "B": 1, "H": h, "HV": hv, "K": k, "V": v, "BK": k, "BV": bv,
             "BT": 16,
             "stride_init_state_token": state_elements, "stride_final_state_token": state_elements,
             "stride_indices_seq": 5, "stride_indices_tok": 1,
         },
     }
     specs = {name: replace(base[name], constants=values) for name, values in constants.items()}
+    if gpu:
+        specs = {name: base[name] for name in constants}
     prefill_specs = {
         name: replace(specs[name], constants={**specs[name].constants, "FINAL_STATE_ONLY": True})
         for name in ("causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update")
     }
 
-    def launch(name, grid, prefill=False, **arguments):
+    def launch(name, grid, prefill=False, tiled=False, **arguments):
         spec = prefill_specs[name] if prefill else specs[name]
+        if tiled:
+            spec = gdn_batch_variant(spec)
         if list(arguments) != list(spec.types):
             raise AssertionError(f"{name}: arguments {list(arguments)} != {list(spec.types)}")
         if not gpu:
@@ -111,15 +275,21 @@ def run_checks(gpu=False):
             return
         import torch
 
+        allocated = {}
+
         def device(array):
-            if array.dtype == np.uint16:
-                return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
-            return torch.from_numpy(array).cuda()
+            identity = id(array)
+            if identity not in allocated:
+                if array.dtype == np.uint16:
+                    tensor = torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
+                else:
+                    tensor = torch.from_numpy(array).cuda()
+                allocated[identity] = tensor
+            return allocated[identity]
 
         tensors = {key: device(value) if isinstance(value, np.ndarray) else value for key, value in arguments.items()}
-        spec.function[grid](
-            **tensors, **spec.constants, num_warps=spec.num_warps, num_stages=spec.num_stages
-        )
+        variant = "batch" if tiled else "prefill" if prefill else None
+        aot.launch(spec, grid, tensors, variant)
         torch.cuda.synchronize()
         for key, array in arguments.items():
             if isinstance(array, np.ndarray):
@@ -141,19 +311,21 @@ def run_checks(gpu=False):
         token_request = np.concatenate(
             [np.full(count, request, dtype=np.int32) for request, count in enumerate(lengths)]
         )
+        capacity = 16 if batch_checks else batch
+        slots = rng.permutation(capacity)[:batch] if batch_checks else np.arange(batch)
         conv_indices = np.zeros(batch * 5, dtype=np.int32)
-        conv_indices[::5] = np.arange(1, batch + 1, dtype=np.int32)
-        recurrent_accepted = np.ones(batch, dtype=np.int32)
-        recurrent_indices = np.arange(1, batch * 5 + 1, dtype=np.int32)
-        initial_conv = bits((batch + 1, dim, 7), 0.15)
+        conv_indices[::5] = slots + 1
+        recurrent_accepted = rng.integers(1, 6, size=batch, dtype=np.int32) if batch_checks else np.ones(batch, dtype=np.int32)
+        recurrent_indices = (1 + slots[:, None] * 5 + np.arange(5)).astype(np.int32).ravel()
+        initial_conv = bits((capacity + 1, dim, 7), 0.15)
         initial_conv[0] = 0
-        initial_recurrent = rng.standard_normal((1 + batch * 5, hv, v, k), dtype=np.float32) * 0.02
+        initial_recurrent = rng.standard_normal((1 + capacity * 5, hv, v, k), dtype=np.float32) * 0.02
         initial_recurrent[0] = 0
 
         def run_legacy(x, a_values, b_values, conv, recurrent, accepted):
             steps = x.shape[0]
             requests = query_starts.size - 1
-            snapshots = np.full((requests * 5, dim, 3), 0, dtype=np.uint16)
+            snapshots = np.full((capacity * 5, dim, 3), 0, dtype=np.uint16)
             conv_output = np.full((steps, dim), 0, dtype=np.uint16)
             q = np.full((steps, key_dim), 0, dtype=np.uint16)
             k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
@@ -170,7 +342,7 @@ def run_checks(gpu=False):
                 num_accepted_tokens_ptr=np.ones(requests, dtype=np.int32),
                 query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
                 initial_state_idx=token_request, o_ptr=conv_output, batch=requests,
-                num_cache_lines=requests + 1, stride_x_token=int(qkvz_stride),
+                num_cache_lines=capacity + 1, stride_x_token=int(qkvz_stride),
                 stride_o_token=int(dim),
             )
             launch(
@@ -178,18 +350,18 @@ def run_checks(gpu=False):
                 q_ptr=q, k_ptr=k_values, v_ptr=v_values,
             )
             launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, 1, requests * hv),
+                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, requests * hv),
                 A_log=a_log, a=a_values, b=b_values, dt_bias=dt_bias, beta=1.0,
                 threshold=20.0, q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
                 cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
-                num_accepted_tokens=accepted, scale=0.25, N=int(requests), T=int(steps),
+                num_accepted_tokens=accepted, scale=scale, N=int(requests), T=int(steps),
             )
             return conv, recurrent, snapshots, conv_output, v_values, core
 
-        def run_fast(x, a_values, b_values, conv, recurrent, accepted):
+        def run_fast(x, a_values, b_values, conv, recurrent, accepted, tiled=False):
             steps = x.shape[0]
             requests = query_starts.size - 1
-            snapshots = np.full((requests * 5, dim, 3), 0, dtype=np.uint16)
+            snapshots = np.full((capacity * 5, dim, 3), 0, dtype=np.uint16)
             conv_output = np.full((steps, dim), 0, dtype=np.uint16)
             q = np.full((steps, key_dim), 0.0, dtype=np.float32)
             k_values = np.full((steps, key_dim), 0.0, dtype=np.float32)
@@ -204,12 +376,12 @@ def run_checks(gpu=False):
                 query_start_loc_ptr=query_starts, snapshot_ptr=snapshots, o_ptr=conv_output,
                 q_ptr=q, k_ptr=k_values, v_ptr=v_values, A_log=a_log, a_ptr=a_values,
                 b_ptr=b_values, dt_bias_ptr=dt_bias, decay_ptr=decay, beta_ptr=beta,
-                scale=0.25, softplus_beta=1.0, softplus_threshold=20.0, batch=requests,
-                num_cache_lines=requests + 1, stride_x_token=int(qkvz_stride),
+                scale=scale, softplus_beta=1.0, softplus_threshold=20.0, batch=requests,
+                num_cache_lines=capacity + 1, stride_x_token=int(qkvz_stride),
                 stride_o_token=int(dim),
             )
             launch(
-                "gdn_recurrent_prepared", (1, 1, requests * hv), decay=decay, beta=beta,
+                "gdn_recurrent_prepared", (1, v // (16 if tiled else bv), requests * hv), tiled=tiled, decay=decay, beta=beta,
                 q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
                 cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
                 num_accepted_tokens=accepted, N=int(requests), T=int(steps),
@@ -224,9 +396,59 @@ def run_checks(gpu=False):
             ("conv_state", "recurrent_states", "conv_history", "conv_output", "v", "core"),
             fast, legacy,
         ):
-            np.testing.assert_array_equal(actual, expected, f"m{m} {label}")
+            assert_bits(actual, expected, f"m{m} {label}")
         print(f"PASS gdn_fused/m{m}/b{batch} exact states+outputs", flush=True)
 
+        if batch_checks:
+            tiled = run_fast(qkvz, a, b, initial_conv.copy(), initial_recurrent.copy(), recurrent_accepted, tiled=True)
+            for actual, expected in zip(tiled, fast):
+                assert_bits(actual, expected)
+            original_starts = query_starts.copy()
+            original_conv_indices = conv_indices.copy()
+            original_recurrent_indices = recurrent_indices.copy()
+            for sweep in range(5):
+                accepts = np.minimum((np.arange(batch) + sweep) % 5, np.array(lengths) - 1)
+                prefix_rows = np.concatenate([np.arange(original_starts[r], original_starts[r] + count + 1) for r, count in enumerate(accepts)])
+                query_starts = np.concatenate(([0], np.cumsum(accepts + 1))).astype(np.int32)
+                token_request = np.repeat(np.arange(batch, dtype=np.int32), accepts + 1)
+                prefix = run_legacy(qkvz[prefix_rows], a[prefix_rows], b[prefix_rows], initial_conv.copy(), initial_recurrent.copy(), recurrent_accepted)
+                for r, accepted in enumerate(accepts):
+                    snapshot = slots[r] * 5 + accepted
+                    assert_bits(tiled[1][snapshot + 1], prefix[1][snapshot + 1], f"partial accept {accepted} slot {slots[r]}")
+                    assert_bits(tiled[2][snapshot], prefix[2][snapshot])
+
+                # A following step changes logical request order while keeping physical ownership.
+                order = np.roll(np.arange(batch)[::-1], sweep)
+                next_lengths = 1 + (np.arange(batch) + sweep) % 2
+                query_starts = np.concatenate(([0], np.cumsum(next_lengths))).astype(np.int32)
+                token_request = np.repeat(np.arange(batch, dtype=np.int32), next_lengths)
+                conv_indices = original_conv_indices.reshape(batch, 5)[order].copy().ravel()
+                recurrent_indices = original_recurrent_indices.reshape(batch, 5)[order].copy().ravel()
+                next_x = bits((sum(next_lengths), qkvz_stride))
+                next_a = bits((sum(next_lengths), hv), 0.2)
+                next_b = bits((sum(next_lengths), hv), 0.3)
+                continuations = []
+                for mode, previous in (("legacy", prefix), ("fast", fast), ("batch", tiled)):
+                    conv, recurrent, snapshots = (value.copy() for value in previous[:3])
+                    for r, accepted in enumerate(accepts):
+                        conv[slots[r] + 1, :, :3] = snapshots[slots[r] * 5 + accepted]
+                    runner = run_legacy if mode == "legacy" else run_fast
+                    extra = {} if mode == "legacy" else {"tiled": mode == "batch"}
+                    continuation = runner(next_x, next_a, next_b, conv, recurrent, (accepts[order] + 1).astype(np.int32), **extra)
+                    continuations.append(continuation)
+                reference = continuations[0]
+                for continuation in continuations[1:]:
+                    for field in (3, 4, 5):
+                        assert_bits(continuation[field], reference[field])
+                    for r, slot in enumerate(slots[order]):
+                        count = next_lengths[r]
+                        assert_bits(continuation[0][slot + 1, :, :3], reference[0][slot + 1, :, :3])
+                        assert_bits(continuation[1][1 + slot * 5:1 + slot * 5 + count], reference[1][1 + slot * 5:1 + slot * 5 + count])
+                        assert_bits(continuation[2][slot * 5:slot * 5 + count], reference[2][slot * 5:slot * 5 + count])
+                conv_indices = original_conv_indices.copy()
+                recurrent_indices = original_recurrent_indices.copy()
+                print(f"PASS gdn_batch/b{batch}/lengths{lengths}/accept{sweep} exact prefix+consecutive-step slots={slots.tolist()}", flush=True)
+            return
         if lengths != [5]:
             return
         full_conv, full_recurrent, full_snapshots = fast[:3]
@@ -244,8 +466,8 @@ def run_checks(gpu=False):
                 initial_conv.copy(), initial_recurrent.copy(), np.array([1], dtype=np.int32),
             )
             query_starts, conv_indices, recurrent_indices, token_request = saved
-            np.testing.assert_array_equal(prefix[2][accepted], full_snapshots[accepted])
-            np.testing.assert_array_equal(prefix[1][accepted + 1], full_recurrent[accepted + 1])
+            assert_bits(prefix[2][accepted], full_snapshots[accepted])
+            assert_bits(prefix[1][accepted + 1], full_recurrent[accepted + 1])
             prefix_conv = prefix[0].copy()
             prefix_conv[1, :, :3] = prefix[2][accepted]
 
@@ -274,7 +496,7 @@ def run_checks(gpu=False):
                     actual, expected = actual[1], expected[1]
                 elif label == "conv_history":
                     actual, expected = actual[0], expected[0]
-                np.testing.assert_array_equal(actual, expected, f"accept {accepted} next {label}")
+                assert_bits(actual, expected, f"accept {accepted} next {label}")
             print(f"PASS gdn_rollback/accept{accepted} exact next step", flush=True)
 
     def check_long_prefill(length, seed):
@@ -327,12 +549,12 @@ def run_checks(gpu=False):
                 q_ptr=q, k_ptr=k_values, v_ptr=v_values,
             )
             launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, 1, hv),
+                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, hv),
                 A_log=a_log, a=a[start:end], b=b[start:end], dt_bias=dt_bias,
                 beta=1.0, threshold=20.0, q=q, k=k_values, v=v_values, o=core,
                 h0=reference_recurrent, ht=reference_recurrent, cu_seqlens=query_starts,
                 ssm_state_indices=recurrent_indices, num_accepted_tokens=np.ones(1, dtype=np.int32),
-                scale=0.25, N=1, T=steps,
+                scale=scale, N=1, T=steps,
             )
             reference_outputs.append(conv_output)
             reference_cores.append(core)
@@ -370,17 +592,17 @@ def run_checks(gpu=False):
             q_ptr=q, k_ptr=k_values, v_ptr=v_values,
         )
         launch(
-            "fused_sigmoid_gating_delta_rule_update", (1, 1, hv), prefill=True,
+            "fused_sigmoid_gating_delta_rule_update", (1, v // bv, hv), prefill=True,
             A_log=a_log, a=a, b=b, dt_bias=dt_bias, beta=1.0, threshold=20.0,
             q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
             cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
-            num_accepted_tokens=np.ones(1, dtype=np.int32), scale=0.25, N=1, T=length,
+            num_accepted_tokens=np.ones(1, dtype=np.int32), scale=scale, N=1, T=length,
         )
-        np.testing.assert_array_equal(conv_output, np.concatenate(reference_outputs))
-        np.testing.assert_array_equal(core, np.concatenate(reference_cores))
-        np.testing.assert_array_equal(conv[1, :, :3], reference_conv[1, :, :3])
-        np.testing.assert_array_equal(recurrent[1], reference_recurrent[1])
-        np.testing.assert_array_equal(recurrent[2:], initial_recurrent[2:])
+        assert_bits(conv_output, np.concatenate(reference_outputs))
+        assert_bits(core, np.concatenate(reference_cores))
+        assert_bits(conv[1, :, :3], reference_conv[1, :, :3])
+        assert_bits(recurrent[1], reference_recurrent[1])
+        assert_bits(recurrent[2:], initial_recurrent[2:])
         print(f"PASS gdn_prefill/t{length} exact final state+outputs vs 5-token chunks", flush=True)
 
         # Token-parallel prefill conv (Unit EEE) is exact against the
@@ -404,8 +626,8 @@ def run_checks(gpu=False):
             num_accepted_tokens_ptr=np.ones(1, dtype=np.int32),
             query_start_loc_ptr=query_starts, stride_x_token=int(qkvz_stride),
         )
-        np.testing.assert_array_equal(conv_output, np.concatenate(reference_outputs))
-        np.testing.assert_array_equal(conv[1, :, :3], reference_conv[1, :, :3])
+        assert_bits(conv_output, np.concatenate(reference_outputs))
+        assert_bits(conv[1, :, :3], reference_conv[1, :, :3])
         print(f"PASS gdn_conv_prefill/t{length} exact outputs+final window vs sequential conv", flush=True)
 
     def check_multi_prefill(lengths, seed):
@@ -439,13 +661,13 @@ def run_checks(gpu=False):
                 q_ptr=q, k_ptr=k_values, v_ptr=v_values,
             )
             launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, 1, requests * hv), prefill=True,
+                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, requests * hv), prefill=True,
                 A_log=a_log, a=a_values, b=b_values, dt_bias=dt_bias, beta=1.0,
                 threshold=20.0, q=q, k=k_values, v=v_values, o=core,
                 h0=recurrent, ht=recurrent, cu_seqlens=query_starts,
                 ssm_state_indices=recurrent_indices,
                 num_accepted_tokens=np.ones(requests, dtype=np.int32),
-                scale=0.25, N=requests, T=steps,
+                scale=scale, N=requests, T=steps,
             )
             return conv_output, core, conv, recurrent
 
@@ -491,10 +713,10 @@ def run_checks(gpu=False):
             initial_conv.copy(), initial_recurrent.copy(), query_starts,
             conv_indices, recurrent_indices, token_request,
         )
-        np.testing.assert_array_equal(actual[0], np.concatenate([reference[5][0] for reference in references]))
-        np.testing.assert_array_equal(actual[1], np.concatenate([reference[5][1] for reference in references]))
-        np.testing.assert_array_equal(actual[2], expected_conv)
-        np.testing.assert_array_equal(actual[3], expected_recurrent)
+        assert_bits(actual[0], np.concatenate([reference[5][0] for reference in references]))
+        assert_bits(actual[1], np.concatenate([reference[5][1] for reference in references]))
+        assert_bits(actual[2], expected_conv)
+        assert_bits(actual[3], expected_recurrent)
         assert total <= 80
         print(f"PASS gdn_multi_prefill/b{batch}/t{total} exact states+outputs vs solo prefill", flush=True)
 
@@ -527,11 +749,11 @@ def run_checks(gpu=False):
             core = np.full((length, hv, v), 0, dtype=np.uint16)
             recurrent = initial_recurrent.copy()
             launch(
-                name, (1, 1, hv), prefill=prefill,
+                name, (1, v // bv, hv), prefill=prefill,
                 A_log=a_log, a=a, b=b, dt_bias=dt_bias, beta=1.0, threshold=20.0,
                 q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
                 cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
-                num_accepted_tokens=np.ones(1, dtype=np.int32), scale=0.25, N=1, T=length,
+                num_accepted_tokens=np.ones(1, dtype=np.int32), scale=scale, N=1, T=length,
             )
             return core, recurrent
 
@@ -554,8 +776,14 @@ def run_checks(gpu=False):
         if identical_keys and not gpu:
             # The truncated Neumann inverse reached 1.0e-5 here; the exact solve is ~3e-7.
             assert state_err < 3e-6, f"identical-keys state error {state_err:.3e}"
-        np.testing.assert_array_equal(recurrent[2:], initial_recurrent[2:])
+        assert_bits(recurrent[2:], initial_recurrent[2:])
         print(f"PASS gdn_chunk/t{length} recurrent within tolerance vs sequential", flush=True)
+
+    if batch_checks:
+        for batch in (1, 2, 8, 16):
+            check_case([5] * batch, 20261104 + batch)
+            check_case([1 + (request * 3) % 5 for request in range(batch)], 20261204 + batch)
+        return
 
     for m in range(1, 6):
         check_case([m], 20261103 + m)
@@ -573,8 +801,18 @@ def run_checks(gpu=False):
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT / "tests"))
     if "--gpu" in sys.argv:
-        run_checks(gpu=True)
+        sys.path.insert(0, str(ROOT))
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--gpu", action="store_true")
+        parser.add_argument("--manifest", type=Path, default=MANIFEST)
+        args = parser.parse_args()
+        (ROOT / ".local").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".local", prefix="gdn-aot-") as directory:
+            aot = AotKernelGate(args.manifest, Path(directory))
+            run_checks(gpu=True, aot=aot)
+            run_checks(gpu=True, batch_checks=True, aot=aot)
     elif os.environ.get("TRITON_INTERPRET") == "1":
         run_checks()
+        run_checks(batch_checks=True)
     else:
         unittest.main()

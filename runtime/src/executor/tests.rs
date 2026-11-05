@@ -872,7 +872,246 @@ fn gdn_kernel_selection_is_legacy_by_default_and_validates_the_flag() {
         GdnKernels::parse("chunk-prefill").unwrap(),
         GdnKernels::ChunkPrefill
     );
+    assert_eq!(
+        GdnKernels::parse("fused-batch").unwrap(),
+        GdnKernels::FusedBatch
+    );
     assert!(GdnKernels::parse("fast").is_err());
+}
+
+#[test]
+fn fused_batch_gdn_launches_smaller_value_tiles_and_preserves_buffer_flow() {
+    for batch in [1, 2, 4, 8, 16] {
+        for tokens in [1, 5] {
+            let launches = step_launches_gdn(batch, tokens, GdnKernels::FusedBatch);
+            let mut expected = golden_fused_gdn((batch * tokens) as u32, batch as u32);
+            expected
+                .iter_mut()
+                .find(|(name, _)| name == "gdn_recurrent_prepared_kernel")
+                .unwrap()
+                .1[1] = 8;
+            assert_eq!(
+                launches
+                    .iter()
+                    .map(|launch| (launch.name.clone(), launch.grid))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let conv = launches
+                .iter()
+                .find(|launch| launch.name == "gdn_conv_prepare_kernel")
+                .unwrap();
+            let recurrent = launches
+                .iter()
+                .find(|launch| launch.name == "gdn_recurrent_prepared_kernel")
+                .unwrap();
+            assert_eq!(recurrent.block, [128, 1, 1]);
+            for (recurrent_arg, conv_arg) in [(0, 15), (1, 16), (2, 8), (3, 9), (4, 10)] {
+                assert_eq!(recurrent.arguments[recurrent_arg], conv.arguments[conv_arg]);
+            }
+            assert_eq!(recurrent.arguments[6], recurrent.arguments[7]);
+            assert_eq!(recurrent.arguments[11], batch as u64);
+            assert_eq!(recurrent.arguments[12], (batch * tokens) as u64);
+        }
+    }
+}
+
+#[test]
+fn fused_batch_gdn_routes_partial_commits_and_permuted_slots_across_steps() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gdn_kernels: GdnKernels::FusedBatch,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..5).map(|_| executor.acquire().unwrap()).collect();
+    let mut previous = [0; 5];
+    for sweep in 0..5 {
+        let order = if sweep % 2 == 0 { [4, 1, 3] } else { [3, 4, 1] };
+        let lengths = [5, 2, 4];
+        let decodes: Vec<_> = order
+            .iter()
+            .zip(lengths)
+            .map(|(&slot, length)| decode(requests[slot], length))
+            .collect();
+        mock::clear_launches();
+        executor.step(&decodes).unwrap();
+        assert_eq!(
+            &executor.staging.query_starts.as_slice().unwrap()[..4],
+            &[0, 5, 7, 11]
+        );
+        for (logical, &slot) in order.iter().enumerate() {
+            assert_eq!(
+                executor.staging.conv_indices.as_slice().unwrap()[logical],
+                slot as i32 + 1
+            );
+            assert_eq!(
+                executor.staging.recurrent_accepted.as_slice().unwrap()[logical],
+                previous[slot] + 1
+            );
+            assert_eq!(
+                &executor.staging.recurrent_indices.as_slice().unwrap()
+                    [logical * 5..logical * 5 + 5],
+                &(0..5)
+                    .map(|token| (1 + slot * 5 + token) as i32)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let recurrent = mock::launches()
+            .into_iter()
+            .find(|launch| launch.name == "gdn_recurrent_prepared_kernel")
+            .unwrap();
+        assert_eq!(
+            recurrent.arguments[8],
+            executor.scratch.query_starts.address()
+        );
+        assert_eq!(
+            recurrent.arguments[9],
+            executor.scratch.recurrent_indices.address()
+        );
+        assert_eq!(
+            recurrent.arguments[10],
+            executor.scratch.recurrent_accepted.address()
+        );
+        let accepts = [sweep, sweep % 2, sweep % 4];
+        let commits: Vec<_> = order
+            .iter()
+            .zip(accepts)
+            .map(|(&slot, accepted)| (requests[slot], accepted))
+            .collect();
+        mock::clear_device_copies();
+        if sweep % 2 == 0 {
+            executor.commit_many(&commits).unwrap();
+        } else {
+            for &(request, accepted) in &commits {
+                executor.commit(request, accepted).unwrap();
+            }
+        }
+        let copies = mock::device_copies();
+        assert_eq!(copies.len(), 3);
+        let pool = executor.states[0].gdn().unwrap();
+        for (logical, &slot) in order.iter().enumerate() {
+            let accepted = accepts[logical];
+            assert_eq!(executor.slots[slot].recurrent_index, accepted);
+            assert_eq!(
+                copies[logical].source,
+                pool.conv_snapshots.address()
+                    + ((slot * 5 + accepted) * CONV_HISTORY_ELEMENTS * 2) as u64
+            );
+            assert_eq!(
+                copies[logical].destination,
+                pool.conv.address() + ((slot + 1) * CONV_DIM * 7 * 2) as u64
+            );
+            previous[slot] = accepted as i32;
+        }
+    }
+}
+
+#[test]
+fn fused_batch_gdn_graphs_key_shapes_and_restage_slot_ownership() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gdn_kernels: GdnKernels::FusedBatch,
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..8).map(|_| executor.acquire().unwrap()).collect();
+    for round in 0..2 {
+        let order = if round == 0 {
+            [7, 1, 4, 2]
+        } else {
+            [2, 4, 7, 1]
+        };
+        let decodes: Vec<_> = order
+            .iter()
+            .map(|&slot| decode(requests[slot], 5))
+            .collect();
+        let (_, timing) = executor.step_timed(&decodes).unwrap();
+        assert_eq!(timing.graph.replay, round == 1);
+        assert_eq!(executor.graph_bucket_count(), 1);
+        let captured = mock::captured_launches();
+        let recurrent = captured
+            .iter()
+            .find(|launch| launch.name == "gdn_recurrent_prepared_kernel")
+            .unwrap();
+        assert_eq!(recurrent.grid, [1, 8, 4 * 48]);
+        for (logical, &slot) in order.iter().enumerate() {
+            assert_eq!(
+                executor.staging.recurrent_indices.as_slice().unwrap()[logical * 5],
+                (slot * 5 + 1) as i32
+            );
+        }
+        executor
+            .commit_many(
+                &order
+                    .iter()
+                    .enumerate()
+                    .map(|(logical, &slot)| (requests[slot], logical))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+    }
+    let decodes: Vec<_> = requests.iter().map(|&request| decode(request, 5)).collect();
+    executor.step(&decodes).unwrap();
+    assert_eq!(executor.graph_bucket_count(), 2);
+    executor
+        .commit_many(
+            &requests
+                .iter()
+                .map(|&request| (request, 4))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    executor
+        .step(&[decode(requests[7], 5), decode(requests[1], 3)])
+        .unwrap();
+    assert_eq!(executor.graph_bucket_count(), 2, "uneven steps stay eager");
+}
+
+#[test]
+fn fused_batch_gdn_requires_its_build_but_fused_exact_accepts_old_manifests() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(directory.0.join("manifest.json")).unwrap())
+            .unwrap();
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|kernel| kernel["name"] == "gdn_recurrent_prepared")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("variants");
+    std::fs::write(directory.0.join("manifest.json"), manifest.to_string()).unwrap();
+    let options = ExecutorOptions {
+        gdn_kernels: GdnKernels::FusedBatch,
+        ..ExecutorOptions::default()
+    };
+    let error = load_with(&ctx, &package, &directory, &options)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("no batch build"), "{error}");
+    let options = ExecutorOptions {
+        gdn_kernels: GdnKernels::FusedExact,
+        ..ExecutorOptions::default()
+    };
+    load_with(&ctx, &package, &directory, &options).unwrap();
+    let directory = kernels();
+    std::fs::write(
+        directory.0.join("gdn_recurrent_prepared.batch.cubin"),
+        b"wrong",
+    )
+    .unwrap();
+    assert!(matches!(load_with(&ctx, &package, &directory, &options),
+        Err(ExecutorError::KernelHashMismatch(name)) if name == "gdn_recurrent_prepared/batch"));
 }
 
 fn step_launches_hc(
@@ -2909,11 +3148,13 @@ fn every_kernel_variant_is_hash_checked_and_resolved_at_load() {
         .iter()
         .filter(|operation| **operation == Operation::ModuleGetFunction)
         .count();
-    // 34 kernels (16 + three PLE + MoE alignment + lm_argmax + two BF16 GEMV stages
-    // + the small-GEMM split-K stage + five fused-HC stages + two fused-GDN stages
-    // + three chunk-GDN stages), three prefill variants, 22 dense variants, and
-    // 2 x 11 MoE variants.
-    assert_eq!(resolved, 34 + 3 + 22 + 22);
+    let expected: usize = KernelManifest::parse(REAL_MANIFEST)
+        .unwrap()
+        .kernels
+        .iter()
+        .map(|kernel| 1 + kernel.variants.len())
+        .sum();
+    assert_eq!(resolved, expected);
 
     std::fs::write(directory.0.join("w8a16_gemm.n32_k512_w2.cubin"), b"wrong").unwrap();
     let result = Layer0Executor::load_impl(
@@ -12637,56 +12878,58 @@ fn batched_mtp_request_at_the_context_limit_finishes() {
 /// dropped out of GDN state).
 #[test]
 fn small_prefill_steps_under_fused_exact_use_final_state_builds() {
-    let ctx = context();
-    let package = hybrid_package_through(23, true);
-    let directory = kernels();
-    let qsa = qsa_kernels();
-    let ple_dir = embedding_directory();
-    let mut executor = load_range(
-        &ctx,
-        &package,
-        &directory,
-        &ExecutorOptions {
-            pipeline_payload: true,
-            qsa_kernels: Some(qsa.0.clone()),
-            gdn_kernels: GdnKernels::FusedExact,
-            ..ple_options(&package, &ple_dir)
-        },
-    )
-    .unwrap();
-    for (requests, tokens) in [(1, 3), (2, 2)] {
-        let slots: Vec<_> = (0..requests)
-            .map(|_| {
-                let request = executor.acquire().unwrap();
-                executor.initialize_fresh(request).unwrap();
-                request
-            })
-            .collect();
-        let batch: Vec<_> = slots
-            .iter()
-            .map(|request| DecodeRequest {
-                tokens_bf16: Vec::new(),
-                token_ids: (1..=tokens as i64).collect(),
-                ..decode(*request, tokens)
-            })
-            .collect();
-        mock::clear_launches();
-        executor.step_generation_prefill_timed(&batch).unwrap();
-        let launches = mock::launches();
-        assert!(
-            !launches.iter().any(|launch| {
-                launch.name == "gdn_conv_prepare_kernel"
-                    || launch.name == "gdn_recurrent_prepared_kernel"
-            }),
-            "{requests}x{tokens} prefill must not use the fused decode kernels"
-        );
-        for request in slots {
-            executor.commit(request, tokens - 1).unwrap();
-            assert_eq!(
-                executor.committed_position(request).unwrap(),
-                tokens as i64 - 1
+    for mode in [GdnKernels::FusedExact, GdnKernels::FusedBatch] {
+        let ctx = context();
+        let package = hybrid_package_through(23, true);
+        let directory = kernels();
+        let qsa = qsa_kernels();
+        let ple_dir = embedding_directory();
+        let mut executor = load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                qsa_kernels: Some(qsa.0.clone()),
+                gdn_kernels: mode,
+                ..ple_options(&package, &ple_dir)
+            },
+        )
+        .unwrap();
+        for (requests, tokens) in [(1, 3), (2, 2)] {
+            let slots: Vec<_> = (0..requests)
+                .map(|_| {
+                    let request = executor.acquire().unwrap();
+                    executor.initialize_fresh(request).unwrap();
+                    request
+                })
+                .collect();
+            let batch: Vec<_> = slots
+                .iter()
+                .map(|request| DecodeRequest {
+                    tokens_bf16: Vec::new(),
+                    token_ids: (1..=tokens as i64).collect(),
+                    ..decode(*request, tokens)
+                })
+                .collect();
+            mock::clear_launches();
+            executor.step_generation_prefill_timed(&batch).unwrap();
+            let launches = mock::launches();
+            assert!(
+                !launches.iter().any(|launch| {
+                    launch.name == "gdn_conv_prepare_kernel"
+                        || launch.name == "gdn_recurrent_prepared_kernel"
+                }),
+                "{requests}x{tokens} prefill must not use the fused decode kernels"
             );
-            executor.release(request).unwrap();
+            for request in slots {
+                executor.commit(request, tokens - 1).unwrap();
+                assert_eq!(
+                    executor.committed_position(request).unwrap(),
+                    tokens as i64 - 1
+                );
+                executor.release(request).unwrap();
+            }
         }
     }
 }

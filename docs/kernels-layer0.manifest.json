@@ -2024,7 +2024,45 @@
       "num_warps": 4,
       "ptx": "gdn_recurrent_prepared.ptx",
       "sha256": "52c271bb8cf467126b1e8774ff8b16929b86455569c25b73aa6b34c4cf69f1e1",
-      "shared_memory_bytes": 512
+      "shared_memory_bytes": 512,
+      "variants": [
+        {
+          "constexprs": {
+            "B": 1,
+            "BK": 128,
+            "BV": 16,
+            "H": 16,
+            "HV": 48,
+            "K": 128,
+            "V": 128,
+            "stride_final_state_token": 786432,
+            "stride_indices_seq": 5,
+            "stride_indices_tok": 1,
+            "stride_init_state_token": 786432
+          },
+          "cubin": "gdn_recurrent_prepared.batch.cubin",
+          "entry_symbol": "gdn_recurrent_prepared_kernel",
+          "grid": "(1, 8, B * 48)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "batch",
+          "num_stages": 3,
+          "num_warps": 4,
+          "ptx": "gdn_recurrent_prepared.batch.ptx",
+          "sha256": "d6b46d361f793ce37db800184bde32a53af2d6184198ab98c77b382eb8e8178a",
+          "shared_memory_bytes": 256
+        }
+      ]
     },
     {
       "arguments": [

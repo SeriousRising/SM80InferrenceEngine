@@ -63,6 +63,7 @@ class KernelManifestTest(unittest.TestCase):
                 "bf16_gemm", "bf16_gemv_splitk", "bf16_gemv_reduce",
                 "w8a16_gemm", "nvfp4_gate_up", "nvfp4_down",
                 "causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update", "ple_short_conv",
+                "gdn_recurrent_prepared",
             } else set()
             self.assertEqual(set(kernel), build | {"arguments"} | extra)
             for argument in kernel["arguments"]:
@@ -227,6 +228,16 @@ class KernelManifestTest(unittest.TestCase):
         )
         for kernel in (conv, recurrent):
             self.assertNotIn("mma.sync", (self.out / kernel["ptx"]).read_text())
+
+    def test_batch_gdn_preserves_key_reduction_and_halves_value_tile(self):
+        recurrent = next(k for k in self.manifest["kernels"] if k["name"] == "gdn_recurrent_prepared")
+        batch = recurrent["variants"][0]
+        self.assertEqual(batch["name"], "batch")
+        self.assertEqual(batch["grid"], "(1, 8, B * 48)")
+        self.assertEqual(batch["constexprs"], {**recurrent["constexprs"], "BV": 16})
+        self.assertEqual(batch["num_warps"], recurrent["num_warps"])
+        self.assertEqual(batch["entry_symbol"], recurrent["entry_symbol"])
+        self.assertNotIn("mma.sync", (self.out / batch["ptx"]).read_text())
 
     def test_stateful_prefill_variants_keep_decode_builds_unchanged(self):
         kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}

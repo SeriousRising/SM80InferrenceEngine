@@ -91,7 +91,7 @@ pub const ENGINE_USAGE: &str = "\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
- --gdn-kernels legacy|fused-exact|chunk-prefill  GDN kernels: exact fusion at M<=5, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
+ --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill  GDN kernels: exact fusion or smaller value tiles for decode, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
