@@ -7,9 +7,9 @@ Defaults remain zero perf inputs and Unit RR's align. The opt-in candidate is
 
 ## The supplied roofline mixes two scopes
 
-Unit XXX's unmerged `origin/t3/large-m:docs/large-m.md` estimates one layer's
-MoE traffic but compares its floor with GEMM times summed over 24 or 28 layers.
-Its 9.1%, 20.4%, and 13.7% figures therefore are not rank bandwidth efficiencies.
+Unit XXX's first `docs/large-m.md` draft estimated one layer's MoE traffic but
+compared its floor with GEMM times summed over 24 or 28 layers (since corrected).
+Its 9.1%, 20.4%, and 13.7% figures therefore were not rank bandwidth efficiencies.
 They also assume uniform routing while the measurements use zero inputs.
 The 6.864 ms M=80 figure covers the two expert GEMMs. The 8.85 ms MoE family
 also includes alignment, activation, shared experts, and the final reduction.

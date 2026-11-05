@@ -15,7 +15,7 @@ The tables use the 28-layer M=80 file because it matches the task's measured ste
 
 Shapes use `out[M,N] = in[M,K] @ W[N,K]^T`. Launches and bytes cover the whole rank step. Bytes are decimal MB and include one ideal read of each weight, one read of each input, and one write of each output. They exclude cache hits, workspace, split-K partials, and repeated reads inside a kernel; the targeted route's partial and reduce traffic is added separately below. The floor is `bytes / 1.2 TB/s`, and the last column is `floor / zero-input measured time`. Above 100%, a BF16 row means the nominal model is below the effective rate for that shape. A MoE row above 100% instead means the zero-input run did not exercise the realistic-routing traffic model.
 
-For MoE, expected distinct experts are `512 * (1 - (511/512)^(10M))`. Expected padded pairs use an independent-binomial approximation for each expert count. Weight traffic counts each distinct expert once. Activation traffic counts both projections for every token-expert pair. The MoE GEMM bytes and floors below multiply that per-layer traffic by the 24 or 28 layers covered by the launches and measured times. Zero-input perf-step routes to fewer experts than real traffic, so its measured MoE times are not comparable to those realistic-routing floors ([perf-step.md](perf-step.md)). Unit YYY on branch `t3/moe-large-m` adds `--perf-inputs random` to measure realistic routing. Alignment bytes are the minimum input and output traffic. Its zero-input measured time is dominated by the serial prefix work and stable scatter, not DRAM traffic.
+For MoE, expected distinct experts are `512 * (1 - (511/512)^(10M))`. Expected padded pairs use an independent-binomial approximation for each expert count. Weight traffic counts each distinct expert once. Activation traffic counts both projections for every token-expert pair. The MoE GEMM bytes and floors below multiply that per-layer traffic by the 24 or 28 layers covered by the launches and measured times. Zero-input perf-step routes to fewer experts than real traffic, so its measured MoE times are not comparable to those realistic-routing floors ([perf-step.md](perf-step.md)). Unit YYY in Unit YYY (merged) adds `--perf-inputs random` to measure realistic routing. Alignment bytes are the minimum input and output traffic. Its zero-input measured time is dominated by the serial prefix work and stable scatter, not DRAM traffic.
 
 The BF16 rows already include every launch shown in their per-rank launch counts, so their bytes and floors do not need rescaling.
 
@@ -98,7 +98,7 @@ The gap is zero-input measured time minus the traffic floor. It is an upper boun
 | Gap | ms/rank step | Decision |
 |---|---:|---|
 | Dense int8 qkvz | 1.463 | Not changed. The wide M=64/M=16 route needs its own tile A/B. |
-| `marlin_moe_align8` | 0.911 | Not changed. Its zero-input padded-pair count is also routing-dependent; a separate align implementation must preserve stable pair order. |
+| `marlin_moe_align8` | 0.911 | Not changed here. Unit YYY (merged) added `--moe-align warp`: realistic r16 align 1.01 -> 0.38 ms on rank 0. |
 | HC up | 0.842 | Kept on cuBLAS because K=320 leaves three of eight splits empty and adds about 2.45 ms of partial write/read traffic over 56 launches. |
 | HC down | 0.799 | Targeted by `fused-large`. |
 | GDN out | 0.423 | Excluded because its 30 MiB weight exceeds the small-GEMM band. |
@@ -112,7 +112,7 @@ The gap is zero-input measured time minus the traffic floor. It is an upper boun
 | Final HC down | 0.014 | Targeted by `fused-large` on rank 1. |
 | lm_head | no positive gap | Excluded. It already exceeds the nominal bandwidth model. |
 
-Marlin NVFP4 MoE is not ranked: its 26.38 ms realistic-routing floor exceeds its 6.86 ms zero-input measured time, so subtracting them does not describe an optimization gap. Under real routing it is weight-byte-bound, with about 1119 MB of distinct-expert weights versus 11 MB of activations per layer. Padding at M=16 adds MMA work and activation traffic, not more distinct-expert weight reads. Whether M=16 helps therefore needs a measurement with realistic routing; the old padding argument does not decide it.
+Marlin NVFP4 MoE is not ranked here, and it is out of scope for this unit. 26.38 ms is the **uniform-routing** floor (~405 distinct experts per layer). Measured with Unit YYY's `--perf-inputs random` (merged; model router) on rank 0 S=28 r16t5: 306 distinct experts per layer, floor 306 x 2.7648 MB x 28 ~ 19.7 ms, measured MoE 24.8 ms of a 50.8 ms step (about 80% of floor, ~5.1 ms gap). Zero-input perf-step routes only ~10 experts per layer, so the zero-input step (32.6 ms) under-represents MoE. Against the realistic 50.8 ms step, this unit's 0.979 ms ceiling is ~1.9% (~1.5% after the 77 extra reduce launches); a GPU result within noise parks the unit.
 
 For the 28-layer rank-0 step, the targeted HC down and GDN B/A gaps total `0.7985 + 0.2697 = 1.0682 ms` under the ideal-traffic model. Split-K writes and reads add 96.338 MB for HC down and 10.322 MB for GDN B/A per rank step, another 0.0889 ms of floor. The realistic traffic-gap ceiling is therefore 0.979 ms before the cost of 77 additional reduce launches. Rank-1 final HC down separately has a 0.0136 ms ideal gap, reduced to 0.0123 ms by partial traffic before its one reduce launch. These are ceilings, not predicted savings.
 
@@ -294,3 +294,8 @@ PY
 ```
 
 Require `errors=0`, healthy shutdown, and identical ids or a documented `PASS_NEAR_TIE`. For every id divergence, run the matching prompt with `sm80-generate --record-margins` in both modes and apply the swapped-pair rule. Record c1/c8/c16 aggregate tokens/sec, per-user decode medians, acceptance, drafter milliseconds, and graph replay counts. The c8/c16 A/B is incomplete without acceptance and drafter time because `fc_hidden` takes the new route at those batch sizes. Repeat alternating pairs before calling a win. The candidate remains opt-in unless it improves M=40 and M=80 perf-step on both ranks and serving without a material c1 regression.
+
+
+## Recipe note (2026-11-05, after review round 2)
+
+Run every A/B on the current serving stack: `--pp-split 28` with `layers0-27.ref.qep` on rank 0, `--moe-align warp`, MTP 4, in both arms (`fused` vs `fused-large`), plus one r16 perf-step pair with `--perf-inputs random`. Record acceptance (the batched-MTP accepted/emitted log line) and drafter/phase timing at c8/c16 from the server logs, not only ids.
