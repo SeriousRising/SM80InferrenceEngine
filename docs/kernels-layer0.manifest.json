@@ -1906,6 +1906,7 @@
         "HV": 48,
         "K": 128,
         "NP2_STATELEN": 8,
+        "SLOT_INPUTS": false,
         "SNAPSHOT_TOKENS": 5,
         "V": 128,
         "dim": 10240,
@@ -1933,8 +1934,48 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "gdn_conv_prepare.ptx",
-      "sha256": "42e3f8d7c89b92d6310aab52fa1d0788af38d9f12e8d2336b282afe810771ab4",
-      "shared_memory_bytes": 2048
+      "sha256": "ec3ef5b7e462d766ab0d97d4a41b757156574a5c3a04f996d3f5dfc741b9fea8",
+      "shared_memory_bytes": 2048,
+      "variants": [
+        {
+          "constexprs": {
+            "BLOCK_N": 128,
+            "H": 16,
+            "HV": 48,
+            "K": 128,
+            "NP2_STATELEN": 8,
+            "SLOT_INPUTS": true,
+            "SNAPSHOT_TOKENS": 5,
+            "V": 128,
+            "dim": 10240,
+            "seqlen": 5,
+            "state_len": 7,
+            "stride_conv_state_seq": 71680,
+            "stride_state_indices": 5
+          },
+          "cubin": "gdn_conv_prepare.final.cubin",
+          "entry_symbol": "gdn_conv_prepare_kernel",
+          "grid": "(B, cdiv(10240, 128), 1)",
+          "hidden_arguments": [
+            {
+              "bytes": 0,
+              "name": "global_scratch",
+              "type": "*i8"
+            },
+            {
+              "bytes": 0,
+              "name": "profile_scratch",
+              "type": "*i8"
+            }
+          ],
+          "name": "final",
+          "num_stages": 2,
+          "num_warps": 4,
+          "ptx": "gdn_conv_prepare.final.ptx",
+          "sha256": "4af0924e7f1d7878f0075fdb534ccfaab9bf52ea3cf7572043a767776705d158",
+          "shared_memory_bytes": 2048
+        }
+      ]
     },
     {
       "arguments": [
@@ -1995,9 +2036,12 @@
         "B": 1,
         "BK": 128,
         "BV": 32,
+        "FINAL_STATE_ONLY": false,
         "H": 16,
         "HV": 48,
         "K": 128,
+        "REPLAY": false,
+        "SNAPSHOT_TOKENS": 5,
         "V": 128,
         "stride_final_state_token": 786432,
         "stride_indices_seq": 5,
@@ -2023,7 +2067,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "gdn_recurrent_prepared.ptx",
-      "sha256": "52c271bb8cf467126b1e8774ff8b16929b86455569c25b73aa6b34c4cf69f1e1",
+      "sha256": "fa5edfe7fd0893b627c984126eeed11b6e0c77f11a5974005240ce9220d9a09e",
       "shared_memory_bytes": 512,
       "variants": [
         {
@@ -2031,9 +2075,12 @@
             "B": 1,
             "BK": 128,
             "BV": 16,
+            "FINAL_STATE_ONLY": false,
             "H": 16,
             "HV": 48,
             "K": 128,
+            "REPLAY": false,
+            "SNAPSHOT_TOKENS": 5,
             "V": 128,
             "stride_final_state_token": 786432,
             "stride_indices_seq": 5,
@@ -2059,10 +2106,196 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "gdn_recurrent_prepared.batch.ptx",
-          "sha256": "d6b46d361f793ce37db800184bde32a53af2d6184198ab98c77b382eb8e8178a",
+          "sha256": "57ad026d74f1ba4919f55d8c6214107f73748ae614eac930ba8fc5c41ee8a4d9",
           "shared_memory_bytes": 256
         }
       ]
+    },
+    {
+      "arguments": [
+        {
+          "name": "decay",
+          "type": "*fp32"
+        },
+        {
+          "name": "beta",
+          "type": "*fp32"
+        },
+        {
+          "name": "q",
+          "type": "*fp32"
+        },
+        {
+          "name": "k",
+          "type": "*fp32"
+        },
+        {
+          "name": "v",
+          "type": "*bf16"
+        },
+        {
+          "name": "o",
+          "type": "*bf16"
+        },
+        {
+          "name": "h0",
+          "type": "*fp32"
+        },
+        {
+          "name": "ht",
+          "type": "*fp32"
+        },
+        {
+          "name": "cu_seqlens",
+          "type": "*i32"
+        },
+        {
+          "name": "ssm_state_indices",
+          "type": "*i32"
+        },
+        {
+          "name": "num_accepted_tokens",
+          "type": "*i32"
+        },
+        {
+          "name": "N",
+          "type": "i64"
+        },
+        {
+          "name": "T",
+          "type": "i64"
+        }
+      ],
+      "constexprs": {
+        "B": 1,
+        "BK": 128,
+        "BV": 32,
+        "FINAL_STATE_ONLY": true,
+        "H": 16,
+        "HV": 48,
+        "K": 128,
+        "REPLAY": false,
+        "SNAPSHOT_TOKENS": 5,
+        "V": 128,
+        "stride_final_state_token": 786432,
+        "stride_indices_seq": 5,
+        "stride_indices_tok": 1,
+        "stride_init_state_token": 786432
+      },
+      "cubin": "gdn_recurrent_final.cubin",
+      "entry_symbol": "gdn_recurrent_prepared_kernel",
+      "grid": "(1, 4, B * 48)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "gdn_recurrent_final",
+      "num_stages": 3,
+      "num_warps": 4,
+      "ptx": "gdn_recurrent_final.ptx",
+      "sha256": "53cdbd5d723ea6e6590e8cf2d49485c55cbaf3ac44bc1760a0307ed72368b37b",
+      "shared_memory_bytes": 512
+    },
+    {
+      "arguments": [
+        {
+          "name": "decay",
+          "type": "*fp32"
+        },
+        {
+          "name": "beta",
+          "type": "*fp32"
+        },
+        {
+          "name": "q",
+          "type": "*fp32"
+        },
+        {
+          "name": "k",
+          "type": "*fp32"
+        },
+        {
+          "name": "v",
+          "type": "*bf16"
+        },
+        {
+          "name": "o",
+          "type": "*bf16"
+        },
+        {
+          "name": "h0",
+          "type": "*fp32"
+        },
+        {
+          "name": "ht",
+          "type": "*fp32"
+        },
+        {
+          "name": "cu_seqlens",
+          "type": "*i32"
+        },
+        {
+          "name": "ssm_state_indices",
+          "type": "*i32"
+        },
+        {
+          "name": "num_accepted_tokens",
+          "type": "*i32"
+        },
+        {
+          "name": "N",
+          "type": "i64"
+        },
+        {
+          "name": "T",
+          "type": "i64"
+        }
+      ],
+      "constexprs": {
+        "B": 1,
+        "BK": 128,
+        "BV": 32,
+        "FINAL_STATE_ONLY": true,
+        "H": 16,
+        "HV": 48,
+        "K": 128,
+        "REPLAY": true,
+        "SNAPSHOT_TOKENS": 5,
+        "V": 128,
+        "stride_final_state_token": 786432,
+        "stride_indices_seq": 5,
+        "stride_indices_tok": 1,
+        "stride_init_state_token": 786432
+      },
+      "cubin": "gdn_recurrent_replay.cubin",
+      "entry_symbol": "gdn_recurrent_prepared_kernel",
+      "grid": "(1, 4, B * 48)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "gdn_recurrent_replay",
+      "num_stages": 3,
+      "num_warps": 4,
+      "ptx": "gdn_recurrent_replay.ptx",
+      "sha256": "9f366ed0798aae8a40e267c73020e7cc65519f32ae8f63245ecf176c6bef9fab",
+      "shared_memory_bytes": 512
     },
     {
       "arguments": [

@@ -79,6 +79,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "fused_sigmoid_gating_delta_rule_update"
         | "gdn_conv_prepare"
         | "gdn_recurrent_prepared"
+        | "gdn_recurrent_final"
+        | "gdn_recurrent_replay"
         | "gdn_conv_prefill"
         | "gdn_conv_final_state"
         | "gdn_chunk_prefill"

@@ -20,7 +20,7 @@ The recurrent kernel already holds each `[32,128]` FP32 state tile in registers 
 
 Across 18 layers, recurrent state traffic grows from 108 MiB at M=1 to 324 MiB at M=5. A 1.2 TB/s bandwidth-only floor is therefore about 0.09 ms and 0.27 ms per rank. The measured kernel is above that floor because it also performs the sequential delta-rule arithmetic and reductions. No occupancy counter or device profile is available on this branch, so register occupancy remains unmeasured.
 
-Every recurrent snapshot is required. Rank 1 does not determine the accepted prefix until after the verify step. Commit can select any token row through `recurrent_accepted` and `recurrent_indices`. Writing only the final row would break rollback. The fused path keeps all snapshot writes.
+In the default `--gdn-snapshots all` mode every recurrent snapshot is required. Rank 1 does not determine the accepted prefix until after the verify step. Commit can select any token row through `recurrent_accepted` and `recurrent_indices`. Writing only the final row would break rollback. The fused path keeps all snapshot writes. Unit WWW adds `--gdn-snapshots final` with exact prefix replay instead. See [gdn-snapshots.md](gdn-snapshots.md).
 
 ## Exact fused path
 
@@ -62,7 +62,7 @@ docker run --rm --network none --entrypoint /opt/v/bin/python \
 cp build/kernels/layer0/manifest.json docs/kernels-layer0.manifest.json
 docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
   -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
-  tests/test_gdn_kernels.py --gpu
+  tests/test_gdn_kernels.py --gpu --manifest build/kernels/layer0/manifest.json
 ```
 
 Require `PASS gdn_fused/m1/b1` through `PASS gdn_fused/m5/b1`, all five `PASS gdn_rollback/accept*` lines, and `PASS gdn_fused/m5/b2`. Every comparison must remain bit-identical. Stop on any difference.

@@ -450,6 +450,31 @@ impl GdnKernels {
     }
 }
 
+/// Recurrent rollback storage for decode/verify steps. Prefill still commits in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdnSnapshots {
+    #[default]
+    All,
+    Final,
+}
+
+impl GdnSnapshots {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "all" => Ok(Self::All),
+            "final" => Ok(Self::Final),
+            _ => Err("--gdn-snapshots must be all or final".to_owned()),
+        }
+    }
+
+    fn depth(self) -> usize {
+        match self {
+            Self::All => MAX_TOKENS,
+            Self::Final => 2,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum W8a16Backend {
     #[default]
@@ -652,6 +677,7 @@ pub struct ExecutorOptions {
     /// WY recurrence for long prefill chunks (`ChunkPrefill`, decode
     /// unchanged). The default preserves all five legacy launches.
     pub gdn_kernels: GdnKernels,
+    pub gdn_snapshots: GdnSnapshots,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
     /// Stable warp-histogram alignment for Marlin only. Default keeps Unit RR.
@@ -1088,6 +1114,7 @@ pub enum ExecutorError {
     InvalidAcceptance {
         maximum: usize,
     },
+    GdnDiagnostic(String),
     Npz(String),
     Tuning(String),
     Ple(String),
@@ -1130,6 +1157,9 @@ impl fmt::Display for ExecutorError {
             Self::NoStep => write!(formatter, "request has no step to commit"),
             Self::InvalidAcceptance { maximum } => {
                 write!(formatter, "accepted speculative count exceeds {maximum}")
+            }
+            Self::GdnDiagnostic(message) => {
+                write!(formatter, "GDN final-state diagnostic: {message}")
             }
             Self::Npz(message) => write!(formatter, "invalid NPZ input: {message}"),
             Self::Tuning(message) => write!(formatter, "invalid W8A16 tuning table: {message}"),
@@ -2024,6 +2054,7 @@ pub struct Layer0Executor<'ctx> {
     cuda_graph: bool,
     hc_kernels: HcKernels,
     gdn_kernels: GdnKernels,
+    gdn_snapshots: GdnSnapshots,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
@@ -2426,7 +2457,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     0
                 },
-            gdn_state: (layers.len() - qsa_count) * StatePools::DEVICE_BYTES,
+            gdn_state: (layers.len() - qsa_count) * StatePools::device_bytes(options.gdn_snapshots),
             qsa_cache: qsa_count * QsaCaches::device_bytes(max_context),
             qsa_scratch: if qsa_count > 0 {
                 QsaScratch::device_bytes(max_context)
@@ -2465,6 +2496,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             reserve: DEVICE_RESERVE_BYTES,
         };
+        if options.gdn_snapshots == GdnSnapshots::Final && layers.len() > qsa_count {
+            let count = layers.len() - qsa_count;
+            eprintln!(
+                "GDN snapshots final memory check: gdn_state all={} bytes, final={} bytes (includes per-slot replay inputs)",
+                count * StatePools::device_bytes(GdnSnapshots::All),
+                footprint.gdn_state
+            );
+        }
         let (free, total) = ctx.memory_info()?;
         if footprint.total() > free {
             return Err(ExecutorError::DeviceMemory {
@@ -2480,7 +2519,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 Ok(if is_qsa(layer) {
                     LayerPools::Qsa(QsaCaches::new(ctx, max_context)?)
                 } else {
-                    LayerPools::Gdn(StatePools::new(ctx)?)
+                    LayerPools::Gdn(StatePools::new(ctx, options.gdn_snapshots)?)
                 })
             })
             .collect::<Result<Vec<_>, ExecutorError>>()?;
@@ -2704,6 +2743,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
+        let final_gdn_kernels: &[&str] = if options.gdn_snapshots == GdnSnapshots::Final {
+            &[
+                "gdn_conv_prepare",
+                "gdn_recurrent_final",
+                "gdn_recurrent_replay",
+            ]
+        } else {
+            &[]
+        };
         let small_gemm_kernels: &[&str] = if options.small_gemm == SmallGemm::Triton {
             &SMALL_GEMM_KERNEL_NAMES
         } else {
@@ -2715,6 +2763,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .chain(head_kernels)
             .chain(fused_hc_kernels)
             .chain(fused_gdn_kernels)
+            .chain(final_gdn_kernels)
             .chain(small_gemm_kernels)
             .any(|name| !kernels.contains_key(*name))
         {
@@ -2754,6 +2803,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )
             })?;
             load_qsa_kernels(ctx, directory, &mut functions, &mut kernels)?;
+        }
+        if options.gdn_snapshots == GdnSnapshots::Final
+            && !kernels["gdn_conv_prepare"]
+                .variants
+                .iter()
+                .any(|build| build.name == "final")
+        {
+            return Err(ExecutorError::Manifest(
+                "--gdn-snapshots final needs gdn_conv_prepare/final".to_owned(),
+            ));
         }
         let w8a16_tuning = options
             .w8a16_tuning
@@ -2883,6 +2942,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 cuda_graph: options.cuda_graph,
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
+                gdn_snapshots: options.gdn_snapshots,
                 qkvz_bf16: options
                     .qkvz_bf16
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
@@ -3561,7 +3621,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.copy_from_host_range(
                 &recurrent,
                 &pool.recurrent,
-                (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
+                (1 + index * self.gdn_snapshots.depth()) * RECURRENT_STATE_ELEMENTS,
             )?;
             self.stream
                 .copy_from_host_range(&position, &pool.position, index)?;
@@ -3667,6 +3727,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.synchronize()?;
             Ok(())
         }) {
+            if self.gdn_snapshots == GdnSnapshots::Final {
+                let _ = self.stream.synchronize();
+            }
             for decode in batch {
                 // Keep the original error; every batch slot was begun, so this cannot fail.
                 let _ = self.slots[decode.request.slot_index()].abort_step();
@@ -4193,6 +4256,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.mtp_step.set(false);
         if let Err(error) = result {
             self.timed_kernels.borrow_mut().clear();
+            if self.gdn_snapshots == GdnSnapshots::Final {
+                let _ = self.stream.synchronize();
+            }
             for decode in batch {
                 // Keep the original error; every batch slot was begun, so this cannot fail.
                 let _ = self.slots[decode.request.slot_index()].abort_step();
@@ -4556,11 +4622,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                 slot_index as i32 + 1;
             self.staging.conv_accepted.as_mut_slice()?[request_index] = 1;
             self.staging.recurrent_accepted.as_mut_slice()?[request_index] =
-                slot.recurrent_index as i32 + 1;
+                if self.gdn_snapshots == GdnSnapshots::Final {
+                    1
+                } else {
+                    slot.recurrent_index as i32 + 1
+                };
             for logical in 0..MAX_TOKENS {
                 self.staging.recurrent_indices.as_mut_slice()?
-                    [request_index * MAX_TOKENS + logical] =
-                    (1 + slot_index * MAX_TOKENS + logical) as i32;
+                    [request_index * MAX_TOKENS + logical] = (1
+                    + slot_index * self.gdn_snapshots.depth()
+                    + if self.gdn_snapshots == GdnSnapshots::Final {
+                        if logical == 1 {
+                            1 - slot.recurrent_index
+                        } else {
+                            slot.recurrent_index
+                        }
+                    } else {
+                        logical
+                    }) as i32;
             }
             for token in 0..token_count {
                 let target = &mut self.staging.inputs.as_mut_slice()?
@@ -5558,13 +5637,37 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Decode requests carry <= MAX_TOKENS rows each and the fused kernels
         // index every sequence by query_starts, so any decode batch qualifies;
         // prefill steps (any size since batched prefill) need the final-state-only builds.
-        if matches!(
+        if (matches!(
             self.gdn_kernels,
             GdnKernels::FusedExact | GdnKernels::FusedBatch
-        ) && !self.step_kind.get().is_prefill()
+        ) || self.gdn_snapshots == GdnSnapshots::Final)
+            && !self.step_kind.get().is_prefill()
         {
-            self.launch(
+            let replay = states.replay.as_ref();
+            let (prepared_q, prepared_k, prepared_v, decay, beta) = match replay {
+                Some(inputs) => (&inputs.q, &inputs.k, &inputs.v, &inputs.decay, &inputs.beta),
+                None => (
+                    &self.scratch.prepared_q,
+                    &self.scratch.prepared_k,
+                    &self.scratch.v,
+                    &self.scratch.decay,
+                    &self.scratch.beta,
+                ),
+            };
+            let conv_build = if replay.is_some() {
+                self.kernels["gdn_conv_prepare"]
+                    .variants
+                    .iter()
+                    .find(|build| build.name == "final")
+                    .ok_or_else(|| {
+                        ExecutorError::Manifest("gdn_conv_prepare needs the final build".to_owned())
+                    })?
+            } else {
+                &self.kernels["gdn_conv_prepare"]
+            };
+            self.launch_spec(
                 "gdn_conv_prepare",
+                conv_build,
                 tokens,
                 batch,
                 1,
@@ -5577,15 +5680,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.query_starts.as_arg(),
                     states.conv_snapshots.as_arg(),
                     self.scratch.conv_output.as_arg(),
-                    self.scratch.prepared_q.as_arg(),
-                    self.scratch.prepared_k.as_arg(),
-                    self.scratch.v.as_arg(),
+                    prepared_q.as_arg(),
+                    prepared_k.as_arg(),
+                    prepared_v.as_arg(),
                     self.tensor(&name("A_log"))?.as_arg(),
                     self.scratch.a.as_arg(),
                     self.scratch.b.as_arg(),
                     self.tensor(&name("dt_bias"))?.as_arg(),
-                    self.scratch.decay.as_arg(),
-                    self.scratch.beta.as_arg(),
+                    decay.as_arg(),
+                    beta.as_arg(),
                     Q_SCALE.into(),
                     1.0_f32.into(),
                     20.0_f32.into(),
@@ -5595,8 +5698,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (CONV_DIM as i64).into(),
                 ],
             )?;
-            let recurrent = &self.kernels["gdn_recurrent_prepared"];
-            let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
+            let recurrent_name = if replay.is_some() {
+                "gdn_recurrent_final"
+            } else {
+                "gdn_recurrent_prepared"
+            };
+            let recurrent = &self.kernels[recurrent_name];
+            let recurrent = if replay.is_none() && self.gdn_kernels == GdnKernels::FusedBatch {
                 recurrent
                     .variants
                     .iter()
@@ -5606,17 +5714,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 recurrent
             };
             self.launch_spec(
-                "gdn_recurrent_prepared",
+                recurrent_name,
                 recurrent,
                 tokens,
                 batch,
                 1,
                 &[
-                    self.scratch.decay.as_arg(),
-                    self.scratch.beta.as_arg(),
-                    self.scratch.prepared_q.as_arg(),
-                    self.scratch.prepared_k.as_arg(),
-                    self.scratch.v.as_arg(),
+                    decay.as_arg(),
+                    beta.as_arg(),
+                    prepared_q.as_arg(),
+                    prepared_k.as_arg(),
+                    prepared_v.as_arg(),
                     self.scratch.core.as_arg(),
                     states.recurrent.as_arg(),
                     states.recurrent.as_arg(),
@@ -7078,20 +7186,66 @@ impl<'ctx> Layer0Executor<'ctx> {
             .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))
     }
 
-    fn collect_outputs(&self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
+    fn collect_outputs(&mut self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
         let mut layers = Vec::with_capacity(self.layers.len());
-        for (position, &layer) in self.layers.iter().enumerate() {
-            let pool = &self.states[position];
-            let ple = self.ple.as_ref().filter(|ple| ple.position == position);
+        for position in 0..self.layers.len() {
+            let layer = self.layers[position];
             let mut requests = Vec::with_capacity(batch.len());
             for decode in batch {
                 let slot_index = decode.request.slot_index();
                 let slot = self.slots[slot_index];
                 let token_count = decode.token_count();
+                let diagnostic = if self.gdn_snapshots == GdnSnapshots::Final
+                    && !slot.pending_kind()?.is_prefill()
+                {
+                    if let Some(pool) = self.states[position].gdn() {
+                        let candidate = read_range::<f32>(
+                            &self.stream,
+                            &pool.recurrent,
+                            (1 + slot_index * 2 + 1 - slot.recurrent_index)
+                                * RECURRENT_STATE_ELEMENTS,
+                            RECURRENT_STATE_ELEMENTS,
+                        )?;
+                        Some((
+                            candidate,
+                            self.context.allocate::<f32>(RECURRENT_STATE_ELEMENTS)?,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let mut snapshots = Vec::with_capacity(token_count);
                 for token in 0..token_count {
                     let compact = self.scratch.output_compact[slot_index][token];
                     let output = position * MAX_REQUESTS * MAX_TOKENS + compact;
+                    let final_only = self.gdn_snapshots == GdnSnapshots::Final;
+                    let diagnostic_row = if let Some((candidate, replayed)) = &diagnostic {
+                        self.stage_replay(&[(slot_index, token + 1)], true)?;
+                        self.launch_replay(self.states[position].gdn().expect("GDN"), 1, replayed)?;
+                        let row =
+                            read_range::<f32>(&self.stream, replayed, 0, RECURRENT_STATE_ELEMENTS)?;
+                        if token + 1 == token_count {
+                            if let Some(element) = row
+                                .iter()
+                                .zip(candidate)
+                                .position(|(a, b)| a.to_bits() != b.to_bits())
+                            {
+                                return Err(ExecutorError::GdnDiagnostic(format!(
+                                    "layer {layer} slot {slot_index} final row {token} differs from replay at element {element}: verify=0x{:08x}, replay=0x{:08x}",
+                                    candidate[element].to_bits(),
+                                    row[element].to_bits()
+                                )));
+                            }
+                            Some(candidate.clone())
+                        } else {
+                            Some(row)
+                        }
+                    } else {
+                        None
+                    };
+                    let ple = self.ple.as_ref().filter(|ple| ple.position == position);
                     let mut snapshot = StateSnapshot {
                         streams_bf16: read_range(
                             &self.stream,
@@ -7125,7 +7279,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         },
                         ..StateSnapshot::default()
                     };
-                    match pool {
+                    match &self.states[position] {
                         LayerPools::Gdn(pool) => {
                             snapshot.conv_history_bf16 = read_range(
                                 &self.stream,
@@ -7133,12 +7287,26 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 (slot_index * MAX_TOKENS + token) * CONV_HISTORY_ELEMENTS,
                                 CONV_HISTORY_ELEMENTS,
                             )?;
-                            snapshot.recurrent_f32 = read_range(
-                                &self.stream,
-                                &pool.recurrent,
-                                (1 + slot_index * MAX_TOKENS + token) * RECURRENT_STATE_ELEMENTS,
-                                RECURRENT_STATE_ELEMENTS,
-                            )?;
+                            snapshot.recurrent_f32 = if let Some(row) = diagnostic_row {
+                                row
+                            } else {
+                                read_range(
+                                    &self.stream,
+                                    &pool.recurrent,
+                                    (1 + slot_index * self.gdn_snapshots.depth()
+                                        + if final_only {
+                                            if slot.pending_kind()?.is_prefill() {
+                                                slot.recurrent_index
+                                            } else {
+                                                1 - slot.recurrent_index
+                                            }
+                                        } else {
+                                            token
+                                        })
+                                        * RECURRENT_STATE_ELEMENTS,
+                                    RECURRENT_STATE_ELEMENTS,
+                                )?
+                            };
                         }
                         LayerPools::Qsa(caches) => {
                             let scratch = self.qsa.as_ref().expect("QSA scratch");
@@ -7295,6 +7463,32 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             self.validate_commit(request, accepted)?;
         }
+        if self.gdn_snapshots == GdnSnapshots::Final {
+            let rejected: Vec<_> = commits
+                .iter()
+                .filter_map(|&(request, accepted)| {
+                    let index = request.slot_index();
+                    (!self.slots[index]
+                        .pending_kind()
+                        .expect("validated")
+                        .is_prefill()
+                        && accepted + 1 < self.scratch.output_tokens[index])
+                        .then_some((index, accepted + 1))
+                })
+                .collect();
+            if !rejected.is_empty() {
+                let replayed = self.stage_replay(&rejected, false).and_then(|()| {
+                    for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                        self.launch_replay(pool, rejected.len() as u32, &pool.recurrent)?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = replayed {
+                    let _ = self.stream.synchronize();
+                    return Err(error);
+                }
+            }
+        }
         for &(request, accepted) in commits {
             self.commit_state(request, accepted)?;
         }
@@ -7322,6 +7516,60 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.stream.synchronize()?;
         Ok(())
+    }
+
+    fn stage_replay(
+        &mut self,
+        rows: &[(usize, usize)],
+        diagnostic: bool,
+    ) -> Result<(), ExecutorError> {
+        let indices = self.staging.replay_indices.as_mut_slice()?;
+        let lengths = self.staging.replay_lengths.as_mut_slice()?;
+        for (row, &(slot, count)) in rows.iter().enumerate() {
+            let bank = self.slots[slot].recurrent_index;
+            indices[row * MAX_TOKENS] = (1 + slot * 2 + bank) as i32;
+            indices[row * MAX_TOKENS + 1] = if diagnostic {
+                0
+            } else {
+                (1 + slot * 2 + 1 - bank) as i32
+            };
+            lengths[row] = count as i32;
+        }
+        self.stream
+            .copy_from_host_async(&self.staging.replay_indices, &self.scratch.replay_indices)?;
+        self.stream
+            .copy_from_host_async(&self.staging.replay_lengths, &self.scratch.replay_lengths)?;
+        Ok(())
+    }
+
+    fn launch_replay(
+        &self,
+        pool: &StatePools<'ctx>,
+        batch: u32,
+        target: &DeviceBuffer<'ctx, f32>,
+    ) -> Result<(), ExecutorError> {
+        let inputs = pool.replay.as_ref().expect("final storage");
+        self.launch(
+            "gdn_recurrent_replay",
+            1,
+            batch,
+            1,
+            &[
+                inputs.decay.as_arg(),
+                inputs.beta.as_arg(),
+                inputs.q.as_arg(),
+                inputs.k.as_arg(),
+                inputs.v.as_arg(),
+                self.scratch.core.as_arg(),
+                pool.recurrent.as_arg(),
+                target.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                self.scratch.replay_indices.as_arg(),
+                self.scratch.replay_lengths.as_arg(),
+                (batch as i64).into(),
+                1_i64.into(),
+            ],
+        )
     }
 
     fn validate_commit(&self, request: Request, accepted: usize) -> Result<usize, ExecutorError> {
@@ -7371,7 +7619,17 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot.ngram_context.copy_from_slice(&context);
         }
         let slot = &mut self.slots[index];
-        slot.recurrent_index = if prefill { 0 } else { accepted };
+        slot.recurrent_index = if self.gdn_snapshots == GdnSnapshots::Final {
+            if prefill {
+                slot.recurrent_index
+            } else {
+                1 - slot.recurrent_index
+            }
+        } else if prefill {
+            0
+        } else {
+            accepted
+        };
         slot.position += accepted as i64 + 1;
         slot.finish_step()?;
         for (target, slot) in self
@@ -7992,7 +8250,21 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
     }
 }
 
+struct ReplayInputs<'ctx> {
+    q: DeviceBuffer<'ctx, f32>,
+    k: DeviceBuffer<'ctx, f32>,
+    v: DeviceBuffer<'ctx, u16>,
+    decay: DeviceBuffer<'ctx, f32>,
+    beta: DeviceBuffer<'ctx, f32>,
+}
+
+impl ReplayInputs<'_> {
+    const DEVICE_BYTES: usize = MAX_REQUESTS * MAX_TOKENS * (2 * 2048 * 4 + 6144 * 2 + 2 * 48 * 4);
+}
+
 struct StatePools<'ctx> {
+    snapshots: GdnSnapshots,
+    replay: Option<ReplayInputs<'ctx>>,
     conv: DeviceBuffer<'ctx, u16>,
     recurrent: DeviceBuffer<'ctx, f32>,
     position: DeviceBuffer<'ctx, i64>,
@@ -8003,22 +8275,41 @@ struct StatePools<'ctx> {
 }
 
 impl<'ctx> StatePools<'ctx> {
-    const DEVICE_BYTES: usize = 2
-        * ((MAX_REQUESTS + 1) * CONV_DIM * 7
+    fn device_bytes(snapshots: GdnSnapshots) -> usize {
+        2 * ((MAX_REQUESTS + 1) * CONV_DIM * 7
             + MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS
             + CONV_DIM * 7)
-        + 4 * ((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS
-            + MAX_TOKENS * RECURRENT_STATE_ELEMENTS)
-        + 8 * (MAX_REQUESTS + 1);
+            + 4 * ((1 + MAX_REQUESTS * snapshots.depth()) * RECURRENT_STATE_ELEMENTS
+                + snapshots.depth() * RECURRENT_STATE_ELEMENTS)
+            + 8 * (MAX_REQUESTS + 1)
+            + if snapshots == GdnSnapshots::Final {
+                ReplayInputs::DEVICE_BYTES
+            } else {
+                0
+            }
+    }
 
-    fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+    fn new(ctx: &'ctx Context, snapshots: GdnSnapshots) -> Result<Self, ExecutorError> {
         Ok(Self {
+            snapshots,
+            replay: if snapshots == GdnSnapshots::Final {
+                Some(ReplayInputs {
+                    q: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 2048)?,
+                    k: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 2048)?,
+                    v: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 6144)?,
+                    decay: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 48)?,
+                    beta: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * 48)?,
+                })
+            } else {
+                None
+            },
             conv: ctx.allocate((MAX_REQUESTS + 1) * CONV_DIM * 7)?,
-            recurrent: ctx.allocate((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS)?,
+            recurrent: ctx
+                .allocate((1 + MAX_REQUESTS * snapshots.depth()) * RECURRENT_STATE_ELEMENTS)?,
             position: ctx.allocate(MAX_REQUESTS)?,
             conv_snapshots: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS)?,
             zero_conv: ctx.allocate(CONV_DIM * 7)?,
-            zero_recurrent: ctx.allocate(MAX_TOKENS * RECURRENT_STATE_ELEMENTS)?,
+            zero_recurrent: ctx.allocate(snapshots.depth() * RECURRENT_STATE_ELEMENTS)?,
             zero_position: ctx.allocate(1)?,
         })
     }
@@ -8042,7 +8333,11 @@ impl<'ctx> StatePools<'ctx> {
             }};
         }
         zero!(u16, zero_conv, CONV_DIM * 7);
-        zero!(f32, zero_recurrent, MAX_TOKENS * RECURRENT_STATE_ELEMENTS);
+        zero!(
+            f32,
+            zero_recurrent,
+            self.snapshots.depth() * RECURRENT_STATE_ELEMENTS
+        );
         zero!(i64, zero_position, 1);
         Ok((staged, uploaded))
     }
@@ -8059,8 +8354,8 @@ impl<'ctx> StatePools<'ctx> {
             &self.zero_recurrent,
             0,
             &self.recurrent,
-            (1 + slot * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
-            MAX_TOKENS * RECURRENT_STATE_ELEMENTS,
+            (1 + slot * self.snapshots.depth()) * RECURRENT_STATE_ELEMENTS,
+            self.snapshots.depth() * RECURRENT_STATE_ELEMENTS,
         )?;
         stream.copy_device_range(&self.zero_position, 0, &self.position, slot, 1)?;
         stream.record_event()?.synchronize()?;
@@ -8137,6 +8432,8 @@ struct Scratch<'ctx> {
     shared_gate: DeviceBuffer<'ctx, u16>,
     conv_indices: DeviceBuffer<'ctx, i32>,
     causal_conv_indices: DeviceBuffer<'ctx, i32>,
+    replay_indices: DeviceBuffer<'ctx, i32>,
+    replay_lengths: DeviceBuffer<'ctx, i32>,
     recurrent_indices: DeviceBuffer<'ctx, i32>,
     token_request: DeviceBuffer<'ctx, i32>,
     query_starts: DeviceBuffer<'ctx, i32>,
@@ -8215,7 +8512,7 @@ impl<'ctx> Scratch<'ctx> {
         };
         let four_byte = flat
             * (10 + 10 + 3 + 10 * 16 + 10 + head_i32 + MOE_SPLITS * 10 * HIDDEN_SIZE)
-            + MAX_REQUESTS * (1 + 2 * MAX_TOKENS + 1 + 2)
+            + MAX_REQUESTS * (1 + 3 * MAX_TOKENS + 1 + 3)
             + 1
             + 1
             + outputs * 20
@@ -8298,6 +8595,8 @@ impl<'ctx> Scratch<'ctx> {
             shared_gate: ctx.allocate(flat)?,
             conv_indices: ctx.allocate(MAX_REQUESTS)?,
             causal_conv_indices: ctx.allocate(MAX_REQUESTS * MAX_TOKENS)?,
+            replay_indices: ctx.allocate(MAX_REQUESTS * MAX_TOKENS)?,
+            replay_lengths: ctx.allocate(MAX_REQUESTS)?,
             recurrent_indices: ctx.allocate(MAX_REQUESTS * MAX_TOKENS)?,
             token_request: ctx.allocate(flat)?,
             query_starts: ctx.allocate(MAX_REQUESTS + 1)?,
@@ -8478,6 +8777,8 @@ struct Staging<'ctx> {
     pending_injection: PinnedBuffer<'ctx, u16>,
     conv_indices: PinnedBuffer<'ctx, i32>,
     causal_conv_indices: PinnedBuffer<'ctx, i32>,
+    replay_indices: PinnedBuffer<'ctx, i32>,
+    replay_lengths: PinnedBuffer<'ctx, i32>,
     recurrent_indices: PinnedBuffer<'ctx, i32>,
     token_request: PinnedBuffer<'ctx, i32>,
     query_starts: PinnedBuffer<'ctx, i32>,
@@ -8525,6 +8826,8 @@ impl<'ctx> Staging<'ctx> {
             pending_injection: ctx.allocate_pinned(flat * HC_STREAMS)?,
             conv_indices: ctx.allocate_pinned(MAX_REQUESTS)?,
             causal_conv_indices: ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?,
+            replay_indices: ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?,
+            replay_lengths: ctx.allocate_pinned(MAX_REQUESTS)?,
             recurrent_indices: ctx.allocate_pinned(MAX_REQUESTS * MAX_TOKENS)?,
             token_request: ctx.allocate_pinned(flat)?,
             query_starts: ctx.allocate_pinned(MAX_REQUESTS + 1)?,
