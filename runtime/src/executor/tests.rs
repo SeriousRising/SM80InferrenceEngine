@@ -11260,21 +11260,33 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
     let mut executor = load(&ctx, &package, &directory);
     executor.kernel_timing = true;
     mock::clear_device_copies();
+    mock::clear_uploads();
     let report = perf::run_perf_with_executor(
         executor,
         5,
         1,
+        perf::PerfInputs::Zero,
         1,
         2,
         crate::executor::e1::PhaseTiming::default(),
     )
     .expect("synthetic perf steps on the mock driver");
     assert_eq!(report.tokens, 5);
+    assert_eq!(
+        mock::downloads(),
+        [
+            5 * 10 * 4,
+            5 * 512 * 2,
+            5 * HC_WIDTH * 2,
+            5 * HIDDEN_SIZE * 2
+        ],
+        "only the eager probe downloads ids, real logits, final streams and the last MoE output"
+    );
     assert_eq!(report.benchmark.steps.len(), 2);
     assert_eq!(report.benchmark.kernel_launches_per_step, Some(29));
     assert_eq!(
         mock::device_copies().len(),
-        3 * 7,
+        4 * 7 + 1,
         "generation decode keeps HC/B-A copies but skips reference snapshots"
     );
     let kernels = &report.benchmark.steps[0].kernels;
@@ -11328,6 +11340,7 @@ fn perf_step_cuda_graph_times_replays_without_kernel_events() {
         executor,
         5,
         1,
+        perf::PerfInputs::Zero,
         1,
         2,
         crate::executor::e1::PhaseTiming::default(),
@@ -11356,6 +11369,7 @@ fn perf_step_qsa_keeps_timed_graph_replays_and_launch_counts_stable() {
         executor,
         5,
         1,
+        perf::PerfInputs::Zero,
         3,
         50,
         crate::executor::e1::PhaseTiming::default(),
@@ -11375,6 +11389,7 @@ fn perf_step_qsa_keeps_timed_graph_replays_and_launch_counts_stable() {
         executor,
         5,
         1,
+        perf::PerfInputs::Zero,
         3,
         50,
         crate::executor::e1::PhaseTiming::default(),
@@ -11398,6 +11413,7 @@ fn perf_step_qsa_keeps_timed_graph_replays_and_launch_counts_stable() {
         executor,
         5,
         1,
+        perf::PerfInputs::Zero,
         0,
         1,
         crate::executor::e1::PhaseTiming::default(),
@@ -11417,6 +11433,7 @@ fn perf_step_prefill_runs_an_80_token_generation_chunk() {
         executor,
         80,
         1,
+        perf::PerfInputs::Zero,
         1,
         2,
         crate::executor::e1::PhaseTiming::default(),
@@ -11481,6 +11498,7 @@ fn chunk_prefill_selects_chunk_kernels_at_80_and_legacy_at_5() {
             executor,
             tokens,
             1,
+            perf::PerfInputs::Zero,
             0,
             1,
             crate::executor::e1::PhaseTiming::default(),
@@ -13149,6 +13167,7 @@ fn perf_step_batches_several_requests() {
         executor,
         5,
         4,
+        perf::PerfInputs::Zero,
         0,
         2,
         crate::executor::e1::PhaseTiming::default(),
@@ -13161,6 +13180,253 @@ fn perf_step_batches_several_requests() {
         .map(|launch| (launch.name, launch.grid))
         .collect();
     let expected = golden(20, 4);
-    assert_eq!(launches.len(), 2 * expected.len());
-    assert_eq!(launches[expected.len()..], expected[..]);
+    assert_eq!(launches.len(), 3 * expected.len());
+    assert_eq!(launches[expected.len()..2 * expected.len()], expected[..]);
+}
+
+#[test]
+fn marlin_warp_alignment_keeps_gemm_arguments_and_accepts_legacy_manifests() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_directory = marlin_kernels();
+    let mut options = ExecutorOptions {
+        moe_backend: MoeBackend::Marlin,
+        marlin_kernels: Some(marlin_directory.0.clone()),
+        moe_align: MoeAlign::Warp,
+        ..ExecutorOptions::default()
+    };
+    let error = load_with(&ctx, &package, &directory, &options)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("rebuilt marlin_moe"));
+    let manifest_path = marlin_directory.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let mut warp = entries
+        .iter()
+        .find(|k| k["name"] == "marlin_moe_align8")
+        .unwrap()
+        .clone();
+    warp["name"] = serde_json::json!("marlin_moe_align8_warp");
+    warp["entry_symbol"] = serde_json::json!("marlin_moe_align8_warp");
+    entries.push(warp);
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    for tokens in [5, 40, 80] {
+        mock::clear_launches();
+        if tokens > 5 {
+            executor
+                .bench_step_prefill(&[decode(request, tokens)])
+                .unwrap();
+        } else {
+            executor.step(&[decode(request, tokens)]).unwrap();
+        }
+        let launches = mock::launches();
+        let align = launches
+            .iter()
+            .find(|l| l.name == "marlin_moe_align8_warp")
+            .unwrap();
+        assert_eq!(align.grid, [1, 1, 1]);
+        assert_eq!(align.block, [256, 1, 1]);
+        assert_eq!(&align.arguments[4..], &[tokens as u64, 4384, 548]);
+        assert!(!launches.iter().any(|l| l.name == "marlin_moe_align8"));
+        let gemms: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name.starts_with("marlin_nvfp4_m8_"))
+            .collect();
+        assert_eq!(gemms.len(), 2);
+        assert_eq!(
+            &gemms[0].arguments[13..18],
+            &[10, 0, tokens as u64, 1280, 2560]
+        );
+        assert_eq!(
+            &gemms[1].arguments[13..18],
+            &[1, 1, tokens as u64 * 10, 2560, 640]
+        );
+        executor.commit(request, tokens - 1).unwrap();
+    }
+    options.moe_backend = MoeBackend::Triton;
+    assert!(
+        load_with(&ctx, &package, &directory, &options)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("requires a Marlin")
+    );
+    assert_eq!(MoeAlign::default(), MoeAlign::Legacy);
+    assert_eq!(MoeAlign::parse("warp").unwrap(), MoeAlign::Warp);
+    assert!(MoeAlign::parse("atomic").is_err());
+}
+
+#[test]
+fn perf_random_inputs_keep_timed_launches_and_report_routing_outside_graphs() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    executor.kernel_timing = true;
+    let report = perf::run_perf_with_executor(
+        executor,
+        5,
+        8,
+        perf::PerfInputs::Random,
+        1,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(report.inputs, perf::PerfInputs::Random);
+    assert_eq!(report.routing_source, "seeded-uniform-fallback");
+    assert_eq!(report.model_router_routing.len(), 1);
+    assert_eq!(report.model_router_routing[0].distinct_experts, 1);
+    assert_eq!(report.model_router_routing[0].status(), "partial-collapse");
+    assert_eq!(report.benchmark.steps.len(), 2);
+    assert_eq!(
+        report.benchmark.kernel_launches_per_step,
+        Some(golden(40, 8).len())
+    );
+    assert_eq!(report.routing.len(), 1);
+    assert_eq!(report.routing[0].layer, 0);
+    assert_eq!(report.routing[0].pairs, 400);
+    // The mock does not execute the router. The downloaded buffer contains zeros.
+    assert_eq!(report.routing[0].distinct_experts, 1);
+}
+
+#[test]
+fn perf_random_fallback_recaptures_graphs_and_times_only_replays() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let report = perf::run_perf_with_executor(
+        executor,
+        5,
+        1,
+        perf::PerfInputs::Random,
+        1,
+        2,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(report.routing_source, "seeded-uniform-fallback");
+    assert_eq!(report.model_router_routing.len(), 1);
+    assert_eq!(report.model_router_routing[0].distinct_experts, 1);
+    assert_eq!(report.model_router_routing[0].status(), "partial-collapse");
+    assert_eq!(report.benchmark.steps.len(), 2);
+    assert_eq!(report.benchmark.graph_replay_steps, 2);
+    assert!(
+        report
+            .benchmark
+            .steps
+            .iter()
+            .all(|s| s.graph.replay && s.kernels.is_empty())
+    );
+}
+
+#[test]
+fn perf_partial_collapse_restarts_and_retains_model_routing() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let executor = load(&ctx, &package, &directory);
+    let history = executor.scratch.router_ids_history.address();
+    for distinct in [40, 400] {
+        let bytes = (0_i32..800)
+            .flat_map(|p| (p % distinct).to_le_bytes())
+            .collect();
+        mock::queue_download_contents(history, bytes);
+    }
+    let report = perf::run_perf_with_executor(
+        executor,
+        5,
+        16,
+        perf::PerfInputs::Random,
+        0,
+        1,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert_eq!(report.routing_source, "seeded-uniform-fallback");
+    assert_eq!(report.model_router_routing[0].distinct_experts, 40);
+    assert_eq!(report.model_router_routing[0].status(), "partial-collapse");
+    assert_eq!(report.routing[0].distinct_experts, 400);
+    assert_eq!(report.routing[0].status(), "uniform-range");
+}
+
+#[test]
+fn perf_fallback_checks_real_router_logits() {
+    for nonfinite in [0x7f80, 0xff80, 0x7fc0] {
+        let ctx = context();
+        let package = tiny_package();
+        let directory = kernels();
+        let executor = load(&ctx, &package, &directory);
+        let logits = executor.scratch.router_logits[0].address();
+        mock::queue_download_contents(logits, bf16_bytes(&vec![0; 5 * 512]));
+        let mut bad = vec![0; 5 * 512];
+        bad[5 * 512 - 1] = nonfinite;
+        mock::queue_download_contents(logits, bf16_bytes(&bad));
+        let error = perf::run_perf_with_executor(
+            executor,
+            5,
+            1,
+            perf::PerfInputs::Random,
+            0,
+            1,
+            crate::executor::e1::PhaseTiming::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("layer 0: non-finite logits"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn perf_probe_checks_final_streams_and_last_moe_output() {
+    for (pipeline_payload, target) in [(false, "streams"), (true, "streams"), (false, "moe")] {
+        let ctx = context();
+        let package = tiny_package();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            pipeline_payload,
+            ..ExecutorOptions::default()
+        };
+        let executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let (buffer, width, message) = if target == "moe" {
+            (
+                &executor.scratch.pending_block,
+                HIDDEN_SIZE,
+                "last layer MoE output",
+            )
+        } else {
+            let streams = if pipeline_payload {
+                &executor.scratch.streams_a
+            } else {
+                &executor.scratch.streams_b
+            };
+            (streams, HC_WIDTH, "final streams")
+        };
+        let mut bad = vec![0; 5 * width];
+        bad[5 * width - 1] = 0x7fc0;
+        mock::queue_download_contents(buffer.address(), bf16_bytes(&bad));
+        let error = perf::run_perf_with_executor(
+            executor,
+            5,
+            1,
+            perf::PerfInputs::Zero,
+            0,
+            1,
+            crate::executor::e1::PhaseTiming::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
 }

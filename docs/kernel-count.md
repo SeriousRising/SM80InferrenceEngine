@@ -376,3 +376,11 @@ Graduate the TTT fused-exact change only if device bit-identity and capture/ids
 gates pass and paired perf/throughput improves without an unexplained regression.
 Otherwise keep the exact mode opt-in and record the losing measurements; do not
 change the default.
+
+## Unit YYY Marlin alignment
+
+The layer0 manifest remains at 34 kernels. `--moe-align warp` adds
+`marlin_moe_align8_warp` to the separate Marlin MoE set, taking it from nine
+to ten entries in the same two cubins. The step still launches one align per
+layer. Default `legacy` supports both the old and new Marlin manifests.
+See [MoE at large M](moe-large-m.md) for CPU layout checks and device gates.
