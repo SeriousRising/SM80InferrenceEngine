@@ -157,7 +157,7 @@ The review-fix mutation checks kill replay skipping beta, replay forcing
 beta=0.5, verify using shared prepared scratch, and verify selecting the
 `all` build. Each fails an equality assertion. All mutations were reverted.
 The earlier replay-length +1 and missed-bank-swap mutations also failed.
-The AOT manifest retains 35 top-level kernels.
+The WWW-only AOT manifest retained 35 top-level kernels. The WWW2 integration with current main has 37.
 
 Run the CPU gates with the existing Triton environment because system
 Python lacks Triton:
@@ -386,3 +386,5 @@ all slots must be reusable and health must remain 200. Also repeat plain
 batched decode without MTP, and the serial generator without MTP. Preserve
 all receipts under `.local/`. Keep `all` as the default until the device,
 ids, graph and serving gates pass and paired timings show a useful gain.
+
+Unit WWW2 retains this immediate `final` path and adds `final-deferred`. It folds the retained accepted prefix into the next verify launch, with two prepared-input banks per slot. Use [gdn-replay-fold.md](gdn-replay-fold.md) for the current-stack build and GPU gates.

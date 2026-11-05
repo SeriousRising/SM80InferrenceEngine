@@ -173,3 +173,5 @@ EOF
 ```
 
 Compare each fused round-time median with the adjacent legacy control. Also require identical generated ids across all four MTP4 runs. Acceptance must not change. Report the rank-family medians, capture verdicts, id comparison, round-time pairs, and acceptance before selecting a new default.
+
+Unit WWW2 adds opt-in `--gdn-snapshots final-deferred` to fold a rejected prefix into the next verify launch. It retains two prepared-input banks per slot and stores the folded base before new rows so consecutive partial commits remain exact. [gdn-replay-fold.md](gdn-replay-fold.md) describes the lifecycle, BV=32 final-mode constraint and device/serving gates.
