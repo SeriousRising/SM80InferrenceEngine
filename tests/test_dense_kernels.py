@@ -153,17 +153,22 @@ def run_checks(gpu=False):
         expected = bf16_round(from_bf16(x) @ from_bf16(w).T)
         check_close(label, out, expected)
 
-    def check_small_gemm(label, x, w, m, n, k):
-        # Unit RRR small-M split-K GEMM plus the shared deterministic
-        # reducer (SPLIT_K=8 build). Partials start as NaN: every split,
-        # including ones past the last K tile, must store a value, and a
-        # second run must be bit-identical (fixed reduction order).
+    def check_small_gemm(label, x, w, m, n, k, large=False):
+        # Partials start as NaN: every split, including ones past the last
+        # K tile, must store a value. Check the inputs independently of the
+        # outputs so Triton 3.7.1 interpreter BF16 bugs cannot pass on NaN.
+        for name, array in (("x", x), ("w", w)):
+            values = from_bf16(array)
+            assert np.isfinite(values).all(), f"{label}: non-finite {name}"
+            assert np.any(values != 0), f"{label}: trivial {name}"
+        kernel = dense.bf16_large_gemm_kernel if large else dense.bf16_small_gemm_kernel
+        grid = (-(-n // 64), 8, -(-m // 16)) if large else (-(-n // 64), 8)
         outs = []
         for _ in range(2):
             partials = np.full((8, m, n), np.nan, dtype=np.float32)
             launch(
-                dense.bf16_small_gemm_kernel,
-                (-(-n // 64), 8),
+                kernel,
+                grid,
                 [x, w, partials],
                 2,
                 M=m,
@@ -187,6 +192,7 @@ def run_checks(gpu=False):
                 SPLIT_K=8,
             )
             outs.append(out.copy())
+        assert np.isfinite(from_bf16(outs[0])).all(), f"{label}: non-finite output"
         np.testing.assert_array_equal(outs[0], outs[1], err_msg=f"{label}: nondeterministic")
         expected = bf16_round(from_bf16(x) @ from_bf16(w).T)
         check_close(label, outs[0], expected)
@@ -293,6 +299,20 @@ def run_checks(gpu=False):
             x = to_bf16(rng.normal(0, 0.2, (m, k)).astype(np.float32))
             w = to_bf16(rng.normal(0, 0.02, (n, k)).astype(np.float32))
             check_small_gemm(f"small_{label}/m{m}", x, w, m, n, k)
+
+    # Unit XXX: independent M tiles at the first tail and the batched
+    # verify shapes. The HC-up aspect ratio keeps interpreter cost bounded;
+    # Rust mock tests cover the production N=10240 grid.
+    for m in (17, 40, 80):
+        rng = np.random.default_rng(20261105 + m)
+        for label, n, k in [
+            ("hc_down", 336, 10240),
+            ("hc_up", 1024, 320),
+            ("ba", 96, 2560),
+        ]:
+            x = to_bf16(rng.normal(0, 0.2, (m, k)).astype(np.float32))
+            w = to_bf16(rng.normal(0, 0.02, (n, k)).astype(np.float32))
+            check_small_gemm(f"large_{label}/m{m}", x, w, m, n, k, large=True)
 
 
 if __name__ == "__main__":

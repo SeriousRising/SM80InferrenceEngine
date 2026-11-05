@@ -38,7 +38,8 @@ use crate::ple::PleHost;
 
 use abi::{
     CHUNK_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES,
-    KERNEL_NAMES, PLE_KERNEL_NAMES, SMALL_GEMM_KERNEL_NAMES, expected_arguments,
+    KERNEL_NAMES, LARGE_GEMM_KERNEL_NAMES, PLE_KERNEL_NAMES, SMALL_GEMM_KERNEL_NAMES,
+    expected_arguments,
 };
 use grid::GridVariables;
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
@@ -237,13 +238,13 @@ fn gemm_use_triton(
 }
 
 /// Whether the fused MLP-input GEMM can ever run for this executor:
-/// fused mode with cuBLASLt loaded and neither fused family routed
+/// `fused` or `fused-large` with cuBLASLt loaded and neither fused family routed
 /// to Triton per-op. This one executor-static predicate gates the
 /// footprint charge, the load-time weight build, the fused scratch
 /// allocation and (with the per-M int8 guard in `fused_mlp_active`)
 /// the step, so weights are never built for a route no step can take.
 fn fused_mlp_enabled(mode: SmallGemm, has_blas: bool, triton_families: &[GemmFamily]) -> bool {
-    mode == SmallGemm::Fused
+    matches!(mode, SmallGemm::Fused | SmallGemm::FusedLarge)
         && has_blas
         && !triton_families.contains(&GemmFamily::Router)
         && !triton_families.contains(&GemmFamily::SharedExpert)
@@ -265,6 +266,9 @@ pub enum SmallGemm {
     /// Latency-bound shapes at M <= 16 run on the deterministic
     /// split-K tensor-core `bf16_small_gemm` Triton kernel.
     Triton,
+    /// `fused` through M = 16, then independent 16-row tiles through
+    /// M = 80 on `bf16_large_gemm` (Unit XXX, docs/large-m.md).
+    FusedLarge,
 }
 
 impl SmallGemm {
@@ -273,7 +277,8 @@ impl SmallGemm {
             "cublas" => Ok(Self::Cublas),
             "fused" => Ok(Self::Fused),
             "triton" => Ok(Self::Triton),
-            _ => Err("--small-gemm must be cublas, fused, or triton".to_owned()),
+            "fused-large" => Ok(Self::FusedLarge),
+            _ => Err("--small-gemm must be cublas, fused, triton, or fused-large".to_owned()),
         }
     }
 
@@ -282,12 +287,15 @@ impl SmallGemm {
             Self::Cublas => "cublas",
             Self::Fused => "fused",
             Self::Triton => "triton",
+            Self::FusedLarge => "fused-large",
         }
     }
 }
 
 /// Row ceiling of the `bf16_small_gemm` build (`BLOCK_M = 16`).
 const SMALL_GEMM_MAX_M: u32 = 16;
+/// Row ceiling of the M-tiled `bf16_large_gemm` route.
+const LARGE_GEMM_MAX_M: u32 = 80;
 /// Weight-size ceiling for the Triton small-GEMM route. Every shape the
 /// cuBLASLt tuning table measured as latency-bound (~15-17 us at
 /// 180-610 GB/s) is at most 13.1 MiB (2560x2560); the next shape up,
@@ -301,6 +309,13 @@ const SMALL_GEMM_SPLIT_K: u32 = 8;
 /// weight in the latency-bound band (see `docs/small-gemm.md`).
 fn small_gemm_triton_eligible(m: u32, n: u32, k: u32) -> bool {
     (1..=SMALL_GEMM_MAX_M).contains(&m)
+        && u64::from(n) * u64::from(k) * 2 <= SMALL_GEMM_MAX_WEIGHT_BYTES
+}
+
+/// Whether [`SmallGemm::FusedLarge`] uses the M-tiled kernel. Keeping
+/// this separate from the small predicate preserves `triton` at M > 16.
+fn large_gemm_triton_eligible(m: u32, n: u32, k: u32) -> bool {
+    (SMALL_GEMM_MAX_M + 1..=LARGE_GEMM_MAX_M).contains(&m)
         && u64::from(n) * u64::from(k) * 2 <= SMALL_GEMM_MAX_WEIGHT_BYTES
 }
 
@@ -585,11 +600,11 @@ pub struct ExecutorOptions {
     /// the global backend choice is unchanged until a GPU A/B says a
     /// family is faster on Triton at decode shapes (docs/perf-step.md).
     pub gemm_triton_families: Vec<GemmFamily>,
-    /// Small decode-size BF16 GEMM routing (Unit RRR, `--small-gemm`);
-    /// the default keeps every GEMM on its current backend. `Fused`
-    /// builds one concatenated MLP-input weight per executed layer at
-    /// load ([`FUSED_MLP_LAYER_BYTES`] each, originals stay resident);
-    /// `Triton` needs the `bf16_small_gemm` kernel build.
+    /// BF16 GEMM routing (Units RRR and XXX, `--small-gemm`); the default
+    /// keeps every GEMM on its current backend. `Fused` and `FusedLarge`
+    /// build one concatenated MLP-input weight per executed layer at load
+    /// ([`FUSED_MLP_LAYER_BYTES`] each, originals stay resident). `Triton`
+    /// needs `bf16_small_gemm`; `FusedLarge` needs `bf16_large_gemm`.
     pub small_gemm: SmallGemm,
     /// Elementwise-only HC fusion. `FusedElementwise` applies up to
     /// [`MAX_TOKENS`] flattened rows; the bit-exact `FusedExact` subset
@@ -2648,10 +2663,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
-        let small_gemm_kernels: &[&str] = if options.small_gemm == SmallGemm::Triton {
-            &SMALL_GEMM_KERNEL_NAMES
-        } else {
-            &[]
+        let small_gemm_kernels: &[&str] = match options.small_gemm {
+            SmallGemm::Triton => &SMALL_GEMM_KERNEL_NAMES,
+            SmallGemm::FusedLarge => &LARGE_GEMM_KERNEL_NAMES,
+            SmallGemm::Cublas | SmallGemm::Fused => &[],
         };
         if KERNEL_NAMES
             .iter()
@@ -2793,8 +2808,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 quantize_shared_expert(ctx, &stream, &mut tensors, layer)?;
             }
         }
-        if options.small_gemm == SmallGemm::Triton {
-            check_small_gemm_builds(&kernels)?;
+        if matches!(
+            options.small_gemm,
+            SmallGemm::Triton | SmallGemm::FusedLarge
+        ) {
+            check_small_gemm_builds(&kernels, options.small_gemm)?;
         }
         // Build the fused weights only when a step can take the fused
         // route (`fused_mlp_enabled`); otherwise steps keep the three
@@ -6389,14 +6407,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .into());
             }
         }
-        // Unit RRR Triton route: only GEMMs bound for cuBLASLt, only
-        // the latency-bound shapes at decode M (docs/small-gemm.md).
-        // Static per (executor, shape), and M is fixed per graph
-        // bucket, so captured graphs freeze the same choice.
-        if self.small_gemm == SmallGemm::Triton
-            && small_gemm_triton_eligible(m, n, k)
-            && small_gemm_partials_fit(m, n)
-        {
+        // Only GEMMs bound for cuBLASLt can reroute. The existing
+        // `triton` mode stops at M=16; `fused-large` adds independent
+        // 16-row tiles through M=80 (docs/large-m.md). M is fixed per
+        // graph bucket, so captured graphs freeze the same choice.
+        let triton_eligible = !weight.ends_with(".mlp.small_gemm_fused.weight")
+            && match self.small_gemm {
+                SmallGemm::Triton => small_gemm_triton_eligible(m, n, k),
+                SmallGemm::FusedLarge => large_gemm_triton_eligible(m, n, k),
+                SmallGemm::Cublas | SmallGemm::Fused => false,
+            };
+        if triton_eligible && small_gemm_partials_fit(m, n) {
             return self.launch_small_gemm_splitk(input, weight, output, m, n, k);
         }
         let (blas, workspace) = self.blas.as_ref().expect("cuBLAS loaded");
@@ -6466,10 +6487,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         )
     }
 
-    /// The Unit RRR small-M route: `bf16_small_gemm` writes FP32
-    /// split-K partials (borrowing the MoE partials allocation, sized
-    /// by [`small_gemm_partials_fit`]), then the `splitk8` reducer sums
-    /// them in fixed split order, so the result is deterministic.
+    /// The partial kernel writes FP32 split-K partials (borrowing the
+    /// MoE partials allocation, sized by [`small_gemm_partials_fit`]),
+    /// then the `splitk8` reducer sums them in fixed split order. Large M
+    /// uses the same layout with independent 16-row tiles.
     fn launch_small_gemm_splitk(
         &self,
         input: &DeviceBuffer<'ctx, u16>,
@@ -6480,9 +6501,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         k: u32,
     ) -> Result<(), ExecutorError> {
         let reduce = self.kernel_variant("bf16_gemv_reduce", "splitk8")?;
+        let partial = if self.small_gemm == SmallGemm::FusedLarge && m > SMALL_GEMM_MAX_M {
+            "bf16_large_gemm"
+        } else {
+            "bf16_small_gemm"
+        };
         self.launch_spec(
-            "bf16_small_gemm",
-            &self.kernels["bf16_small_gemm"],
+            partial,
+            &self.kernels[partial],
             m,
             1,
             n,
@@ -7354,28 +7380,35 @@ fn check_constexprs(spec: &KernelSpec) -> Result<(), ExecutorError> {
     Ok(())
 }
 
-/// The `--small-gemm triton` tile contract: the `bf16_small_gemm`
-/// build must cover every routed row count (`BLOCK_M` >=
-/// [`SMALL_GEMM_MAX_M`]) and both it and the `splitk8` reducer must
-/// use the executor's split factor ([`SMALL_GEMM_SPLIT_K`]), read
-/// from the manifest constants rather than assumed from the names.
-fn check_small_gemm_builds(kernels: &HashMap<String, KernelSpec>) -> Result<(), ExecutorError> {
-    let small = &kernels["bf16_small_gemm"];
+/// The split-K tile contract: each mode's partial build must cover its
+/// 16-row tiles, and it and the `splitk8` reducer must use the executor's
+/// split factor ([`SMALL_GEMM_SPLIT_K`]), read from manifest constants.
+fn check_small_gemm_builds(
+    kernels: &HashMap<String, KernelSpec>,
+    mode: SmallGemm,
+) -> Result<(), ExecutorError> {
     let constant = |spec: &KernelSpec, label: &str, name: &str| {
         spec.constexprs.get(name).copied().ok_or_else(|| {
             ExecutorError::Manifest(format!("{label} build does not declare {name}"))
         })
     };
-    let block_m = constant(small, "bf16_small_gemm", "BLOCK_M")?;
+    let partial_name = if mode == SmallGemm::FusedLarge {
+        "bf16_large_gemm"
+    } else {
+        "bf16_small_gemm"
+    };
+    let name = partial_name;
+    let spec = &kernels[name];
+    let block_m = constant(spec, name, "BLOCK_M")?;
     if block_m < SMALL_GEMM_MAX_M {
         return Err(ExecutorError::Manifest(format!(
-            "bf16_small_gemm was built with BLOCK_M={block_m}, the executor routes M up to {SMALL_GEMM_MAX_M}"
+            "{name} was built with BLOCK_M={block_m}, the executor uses {SMALL_GEMM_MAX_M}-row tiles"
         )));
     }
-    let split_k = constant(small, "bf16_small_gemm", "SPLIT_K")?;
+    let split_k = constant(spec, name, "SPLIT_K")?;
     if split_k != SMALL_GEMM_SPLIT_K {
         return Err(ExecutorError::Manifest(format!(
-            "bf16_small_gemm was built with SPLIT_K={split_k}, the executor uses {SMALL_GEMM_SPLIT_K}"
+            "{name} was built with SPLIT_K={split_k}, the executor uses {SMALL_GEMM_SPLIT_K}"
         )));
     }
     let reduce = kernels["bf16_gemv_reduce"]

@@ -93,7 +93,7 @@ pub const ENGINE_USAGE: &str = "\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
  --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill  GDN kernels: exact fusion or smaller value tiles for decode, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
- --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
+ --small-gemm cublas|fused|triton|fused-large  split-K BF16 GEMM routing through M=80 (default cublas; docs/small-gemm.md and docs/large-m.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
@@ -3438,7 +3438,7 @@ mod tests {
             "--mtp",
             "4",
             "--small-gemm",
-            "fused",
+            "fused-large",
         ]
         .into_iter()
         .map(str::to_owned);
@@ -3457,7 +3457,7 @@ mod tests {
         assert_eq!(config.mtp, 4);
         assert_eq!(config.prefill_chunk, 80);
         assert!(config.pp_overlap_prefill);
-        assert_eq!(config.options.small_gemm, SmallGemm::Fused);
+        assert_eq!(config.options.small_gemm, SmallGemm::FusedLarge);
         assert_eq!(
             EngineConfig::default().options.small_gemm,
             SmallGemm::Cublas

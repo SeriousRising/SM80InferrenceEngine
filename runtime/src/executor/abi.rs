@@ -39,6 +39,8 @@ pub(crate) const FUSED_GDN_KERNEL_NAMES: [&str; 2] = ["gdn_conv_prepare", "gdn_r
 /// Required only with `--small-gemm triton` (Unit RRR); its reducer is
 /// the `bf16_gemv_reduce/splitk8` variant of an always-required kernel.
 pub(crate) const SMALL_GEMM_KERNEL_NAMES: [&str; 1] = ["bf16_small_gemm"];
+/// `fused-large` needs the M-tiled partial kernel (Unit XXX).
+pub(crate) const LARGE_GEMM_KERNEL_NAMES: [&str; 1] = ["bf16_large_gemm"];
 
 pub(crate) const CHUNK_GDN_KERNEL_NAMES: [&str; 3] = [
     "gdn_conv_prefill",
@@ -323,7 +325,7 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "bf16_gemm" => Some(BF16_GEMM),
         "bf16_gemv_splitk" => Some(BF16_GEMV_SPLITK),
         "bf16_gemv_reduce" => Some(BF16_GEMV_REDUCE),
-        "bf16_small_gemm" => Some(BF16_GEMV_SPLITK),
+        "bf16_small_gemm" | "bf16_large_gemm" => Some(BF16_GEMV_SPLITK),
         "hc_lowrank_silu" => Some(LOWRANK),
         "hc_down_epilogue" => Some(HC_DOWN_EPILOGUE),
         "hc_gated_mix" => Some(GATED_MIX),

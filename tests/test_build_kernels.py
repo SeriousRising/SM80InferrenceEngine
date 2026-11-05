@@ -52,7 +52,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 34)
+        self.assertEqual(len(self.manifest["kernels"]), 35)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -143,6 +143,18 @@ class KernelManifestTest(unittest.TestCase):
                 ptx = (self.out / build["ptx"]).read_text()
                 self.assertIn("ld.global.nc.v4.u32", ptx)
                 self.assertNotIn("mma.sync", ptx)
+
+    def test_large_gemm_tiles_m_without_changing_splitk_contract(self):
+        kernels = {kernel["name"]: kernel for kernel in self.manifest["kernels"]}
+        small = kernels["bf16_small_gemm"]
+        large = kernels["bf16_large_gemm"]
+        self.assertEqual(small["grid"], "(cdiv(N, 64), 8, 1)")
+        self.assertEqual(large["grid"], "(cdiv(N, 64), 8, cdiv(M, 16))")
+        self.assertEqual(large["entry_symbol"], "bf16_large_gemm_kernel")
+        self.assertEqual(large["arguments"], small["arguments"])
+        self.assertEqual(large["constexprs"], small["constexprs"])
+        self.assertEqual(large["num_warps"], small["num_warps"])
+        self.assertIn("mma.sync", (self.out / large["ptx"]).read_text())
 
     def test_moe_variants_have_pair_and_grouped_builds(self):
         gate_labels = [

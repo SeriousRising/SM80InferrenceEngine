@@ -12141,6 +12141,7 @@ fn small_gemm_parse_eligibility_and_fused_slices() {
     assert_eq!(SmallGemm::parse("cublas"), Ok(SmallGemm::Cublas));
     assert_eq!(SmallGemm::parse("fused"), Ok(SmallGemm::Fused));
     assert_eq!(SmallGemm::parse("triton"), Ok(SmallGemm::Triton));
+    assert_eq!(SmallGemm::parse("fused-large"), Ok(SmallGemm::FusedLarge));
     assert!(SmallGemm::parse("gemv").is_err());
     assert_eq!(SmallGemm::default(), SmallGemm::Cublas);
     assert_eq!(ExecutorOptions::default().small_gemm, SmallGemm::Cublas);
@@ -12175,6 +12176,23 @@ fn small_gemm_parse_eligibility_and_fused_slices() {
         assert!(!small_gemm_triton_eligible(m, n, k), "({m},{n},{k})");
     }
     assert!(!small_gemm_partials_fit(16, 200_000));
+    for (m, n, k) in [
+        (17, 336, 10240),
+        (40, 10240, 320),
+        (80, 96, 2560),
+        (80, 2560, 640),
+    ] {
+        assert!(large_gemm_triton_eligible(m, n, k), "({m},{n},{k})");
+        assert!(small_gemm_partials_fit(m, n), "({m},{n},{k})");
+    }
+    for (m, n, k) in [
+        (16, 336, 10240),
+        (81, 336, 10240),
+        (40, 2560, 6144),
+        (80, 12800, 2560),
+    ] {
+        assert!(!large_gemm_triton_eligible(m, n, k), "({m},{n},{k})");
+    }
 
     // The fused slices tile the real fused rows contiguously, in
     // router || gate_up || gate order, and the load-time concatenation
@@ -12567,7 +12585,11 @@ fn small_gemm_triton_load_checks_the_build_tile_constants() {
         let package = package_with_gemm_weights();
         let options = ExecutorOptions {
             gemm: GemmBackend::MockCublas,
-            small_gemm: SmallGemm::Triton,
+            small_gemm: if kernel == "bf16_large_gemm" {
+                SmallGemm::FusedLarge
+            } else {
+                SmallGemm::Triton
+            },
             ..ExecutorOptions::default()
         };
         load_with(&ctx, &package, &directory, &options)
@@ -12582,6 +12604,16 @@ fn small_gemm_triton_load_checks_the_build_tile_constants() {
     let error = load_with_const("bf16_small_gemm", None, "SPLIT_K", 4).unwrap_err();
     assert!(
         error.contains("bf16_small_gemm") && error.contains("SPLIT_K=4"),
+        "{error}"
+    );
+    let error = load_with_const("bf16_large_gemm", None, "BLOCK_M", 8).unwrap_err();
+    assert!(
+        error.contains("bf16_large_gemm") && error.contains("BLOCK_M=8"),
+        "{error}"
+    );
+    let error = load_with_const("bf16_large_gemm", None, "SPLIT_K", 4).unwrap_err();
+    assert!(
+        error.contains("bf16_large_gemm") && error.contains("SPLIT_K=4"),
         "{error}"
     );
     let error = load_with_const("bf16_gemv_reduce", Some("splitk8"), "SPLIT_K", 4).unwrap_err();
@@ -12652,6 +12684,70 @@ fn small_gemm_triton_step_routes_only_latency_bound_shapes_at_small_m() {
 }
 
 #[test]
+fn large_gemm_triton_tiles_rows_through_m80_and_preserves_small_m() {
+    let run = |requests: usize| {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::FusedLarge,
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        assert!(
+            executor
+                .tensors
+                .contains_key("layers.0.mlp.small_gemm_fused.weight")
+        );
+        let decodes: Vec<_> = (0..requests)
+            .map(|_| decode(executor.acquire().unwrap(), 5))
+            .collect();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        executor.step(&decodes).unwrap();
+        let launches = mock::launches();
+        let grids = |name: &str| {
+            launches
+                .iter()
+                .filter(|launch| launch.name == name)
+                .map(|launch| launch.grid)
+                .collect::<Vec<_>>()
+        };
+        let small = grids("bf16_small_gemm_kernel");
+        let large = grids("bf16_large_gemm_kernel");
+        let reduces = grids("bf16_gemv_reduce_kernel").len();
+        let matmuls = crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .filter(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Matmul { .. }))
+            .count();
+        (small, large, reduces, matmuls)
+    };
+
+    let (small, large, reduces, matmuls) = run(1);
+    assert!(small.is_empty());
+    assert!(large.is_empty());
+    assert_eq!((reduces, matmuls), (0, 8));
+
+    for (requests, m_tiles) in [(4, 2), (16, 5)] {
+        let (small, large, reduces, matmuls) = run(requests);
+        assert!(small.is_empty());
+        assert_eq!(
+            large,
+            [
+                [6, 8, m_tiles],
+                [160, 8, m_tiles],
+                [2, 8, m_tiles],
+                [6, 8, m_tiles],
+                [160, 8, m_tiles],
+                [40, 8, m_tiles],
+            ]
+        );
+        assert_eq!((reduces, matmuls), (large.len(), 2));
+    }
+}
+
+#[test]
 fn small_gemm_mode_is_part_of_the_graph_key() {
     let key_for = |mode: SmallGemm| {
         let ctx = context();
@@ -12669,7 +12765,7 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
     };
     let cublas = key_for(SmallGemm::Cublas);
     assert_eq!(cublas.small_gemm, SmallGemm::Cublas);
-    for mode in [SmallGemm::Fused, SmallGemm::Triton] {
+    for mode in [SmallGemm::Fused, SmallGemm::Triton, SmallGemm::FusedLarge] {
         let key = key_for(mode);
         assert_eq!(key.small_gemm, mode);
         let mut expected = cublas;

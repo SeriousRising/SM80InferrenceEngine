@@ -1,8 +1,9 @@
 # Small BF16 GEMMs at decode sizes (Unit RRR)
 
-Status: CPU complete; GPU pending (Claude runs the gates in section 6 on
-SM80). Everything here is behind `--small-gemm cublas|fused|triton`
-(default `cublas` = today's launches, byte for byte).
+Status: merged on SM80. The original RRR modes are
+`--small-gemm cublas|fused|triton` (default `cublas` = today's launches,
+byte for byte). Unit XXX adds `fused-large`; see [large-m.md](large-m.md)
+for its M=17..80 route and GPU recipe.
 
 ## 1. Why
 
@@ -116,8 +117,9 @@ approach the floor column; the gate measures the actual split.
 
 ## 3. What RRR changes
 
-One flag, three modes, on `layer0-run`, `sm80-generate` and
-`sm80-serve` (shared engine flags): `--small-gemm cublas|fused|triton`.
+RRR introduced one flag with three modes on `layer0-run`, `sm80-generate`
+and `sm80-serve` (shared engine flags): `--small-gemm cublas|fused|triton`.
+Unit XXX's fourth mode is documented in [large-m.md](large-m.md).
 Default `cublas`: no launch or weight change; the only scratch /
 footprint delta vs the pre-RRR executor is the fused output's
 1-element dummy allocation (+2 bytes) kept when the buffer is unused
@@ -283,8 +285,9 @@ BF16 dot operands to NumPy as raw uint16 bits.
   ~0.67 ms/rank vs ~3.4 ms estimated today) but pays a second launch
   (reduce) per GEMM and a partials round-trip. Either can lose;
   that is what the A/B is for.
-- `triton` mode at M=20/40 (batched verify) routes nothing today;
-  raising BLOCK_M or chunking rows is future work if M<=16 wins.
+- `triton` mode at M=20/40 (batched verify) routes nothing. Unit XXX's
+  `fused-large` adds independent 16-row tiles through M=80 without
+  changing this older mode; see [large-m.md](large-m.md).
 - `fused` does not cover the QSA plan's duplicate GEMM list in
   `qsa::plan` (that plan is not what the range executor runs for
   MoE; `launch_moe` serves both layer kinds), and does not fuse
