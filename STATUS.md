@@ -4,6 +4,12 @@
 
 `sm80-serve --max-batch N --mtp 4 --batched-prefill --pp-pipeline-mtp --marlin-dense-tiles wide --small-gemm fused --hc-kernels fused-exact --gdn-kernels fused-batch --prefill-chunk 80 --cuda-graph --pp-peer on` (plus the Marlin MoE/dense, W8A16 tuning, draft-head and draft-vocab flags in `.local/run-*.sh`); `--max-batch 1 --pp-overlap-prefill` for the serial path. Main after UUU (greedy-nothink, tok/s): c1 159.8, c8 458.3, c16 592.5, serial c1 158.1; matched vLLM 144.8 / 468.0 / 713.1. Unit VVV `--pp-split 26` reached c8 479.5 / c16 611.2 on its branch (S=28 c16 625.2).
 
+## Large-M roofline and `fused-large` BF16 GEMMs (Unit XXX, CPU complete)
+
+`docs/large-m.md` maps every requested M=5/40/80 shape to launches, bytes, the 1.2 TB/s floor, measured time and achieved fraction. At M=80 the Marlin MoE has the largest raw gap, 5.922 ms/rank, but M=16 would increase padding at 1.98 pairs per distinct expert, so this unit targets the 2.20 ms rank-0 BF16 gap plus 0.028 ms in the rank-1 final mixer. The new opt-in `--small-gemm fused-large` preserves `fused` through M=16, keeps the fused MLP-input GEMM on cuBLAS at larger M, and routes other eligible BF16 GEMMs through M=80 to a new 16-row-tiled split-K kernel. Existing `cublas`, `fused` and `triton` plans are unchanged. Above M=16 the new route changes accumulation order, so acceptance is the existing capture and near-tie gates, not bit identity.
+
+CPU evidence: 35-kernel manifest rebuilt; 10 manifest tests and 60 dense interpreter checks pass, including finite/nonzero-input assertions and M=17/40/80; Rust 406 passed/19 ignored across all suites; Python 142 passed/23 skipped (165 run); fmt and clippy clean. No GPU host was touched and no speedup is claimed. Device, both-rank r1/r8/r16 perf, capture, c1/c8/c16 serving and ids recipes are in `docs/large-m.md`.
+
 Retained Qwen baseline reproduced once (smoke only); no optimization measured yet.
 
 - User accepted the Bend + Rust + CUDA architecture. Python remains preparation/reference tooling and the initial vLLM worker. `docs/architecture.md` now defines ownership boundaries, migration gates and acceptance criteria. Milestone 2 Rust part: the `runtime/` worker-contract and lifecycle prototype (std-only, fake worker, 12 tests) is on branch `t3/rust-worker-contract-prototype`, awaiting Cody's merge; contract in `docs/worker-contract.md` on that branch.
