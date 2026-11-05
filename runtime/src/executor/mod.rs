@@ -64,6 +64,33 @@ pub const HIDDEN_SIZE: usize = 2560;
 pub const VOCAB_SIZE: usize = 248320;
 /// Last decoder layer of the 48-layer checkpoint; the final head only follows it.
 pub const LAST_LAYER: u32 = 47;
+pub const DEFAULT_PP_SPLIT: u32 = 24;
+/// Layer 1 carries PLE and must remain on rank 0.
+pub const MIN_PP_SPLIT: u32 = 2;
+pub type PpLayerRanges = ((u32, u32), (u32, u32));
+
+pub fn pp_layer_ranges(split: u32) -> Result<PpLayerRanges, ExecutorError> {
+    if !(MIN_PP_SPLIT..=LAST_LAYER).contains(&split) {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "PP split must be in {MIN_PP_SPLIT}..={LAST_LAYER} so PLE stays on rank 0 and both ranks are nonempty"
+        )));
+    }
+    Ok(((0, split - 1), (split, LAST_LAYER)))
+}
+
+pub(crate) fn validate_pp_layers(rank0: &[u32], rank1: &[u32]) -> Result<(), ExecutorError> {
+    let split = rank0.last().map_or(0, |last| last.saturating_add(1));
+    let (expected0, expected1) = pp_layer_ranges(split)?;
+    let expected0: Vec<_> = (expected0.0..=expected0.1).collect();
+    let expected1: Vec<_> = (expected1.0..=expected1.1).collect();
+    if rank0 != expected0 || rank1 != expected1 {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "two-rank generation needs complementary contiguous ranges 0..S-1 and S..47 with PLE on rank 0; got {rank0:?} and {rank1:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Package index of the MTP draft layer (docs/mtp.md); its package is `hybrid_decode 48`.
 pub const MTP_LAYER: u32 = LAST_LAYER + 1;
 pub const CONV_DIM: usize = 10240;

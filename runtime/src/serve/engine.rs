@@ -21,9 +21,10 @@ use crate::executor::mtp::{
     draft_next_round_with_hook, greedy_accept,
 };
 use crate::executor::{
-    DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels, GemmBackend,
-    GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles,
-    MoeBackend, Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors,
+    DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
+    GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS,
+    MarlinDenseTiles, MoeBackend, Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend,
+    open_host_tensors, pp_layer_ranges,
 };
 
 use super::openai::ApiError;
@@ -39,6 +40,7 @@ pub struct EngineConfig {
     pub draft_vocab_file: Option<PathBuf>,
     pub draft_vocab_size: Option<usize>,
     pub pp_peer: PpPeerRequest,
+    pub pp_split: u32,
     pub phase_timing: bool,
     pub prefill_chunk: usize,
     pub pp_overlap_prefill: bool,
@@ -65,6 +67,7 @@ impl Default for EngineConfig {
             draft_vocab_file: None,
             draft_vocab_size: None,
             pp_peer: PpPeerRequest::Auto,
+            pp_split: DEFAULT_PP_SPLIT,
             phase_timing: false,
             prefill_chunk: 5,
             pp_overlap_prefill: false,
@@ -104,6 +107,7 @@ pub const ENGINE_USAGE: &str = "\
  --draft-vocab-size N         keep only the first N ids of --draft-vocab (default: the whole file)\n\
  --kernel-timing              per-kernel GPU times (eager only; refuses --cuda-graph)\n\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
+ --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
  --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
  --pp-overlap-prefill          overlap rank 0 chunk N+1 with rank 1 + drafter chunk N (opt-in)\n\
@@ -128,6 +132,7 @@ impl EngineConfig {
             | "--rank1-package"
             | "--mtp-package"
             | "--pp-peer"
+            | "--pp-split"
             | "--prefill-chunk"
             | "--mtp"
             | "--draft-head"
@@ -180,6 +185,13 @@ impl EngineConfig {
                     "off" => PpPeerRequest::Off,
                     _ => return Err("--pp-peer must be auto, on or off".to_owned()),
                 }
+            }
+            "--pp-split" => {
+                let split = value
+                    .parse::<u32>()
+                    .map_err(|_| "--pp-split must be an integer".to_owned())?;
+                pp_layer_ranges(split).map_err(|error| error.to_string())?;
+                self.pp_split = split;
             }
             "--prefill-chunk" => {
                 self.prefill_chunk = value
@@ -520,27 +532,36 @@ pub fn load_engine(
         (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
     };
 
+    let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
     let context0: &'static Context = Box::leak(Box::new(Context::new(config.device0)?));
     require_sm80(context0)?;
     let options0 = ExecutorOptions {
         pipeline_payload: true,
+        layers: Some(rank0_layers),
         ..config.options.clone()
     };
     let rank0 = load_rank(context0, rank0_package, kernels, &options0)?;
     if !rank0.has_embedding() {
         return Err("rank-0 package has no embed_tokens.weight".into());
     }
-    eprintln!("loaded rank 0 on device {}", config.device0);
+    eprintln!(
+        "loaded rank 0 (layers {}-{}) on device {}",
+        rank0_layers.0, rank0_layers.1, config.device0
+    );
     let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
     require_sm80(context1)?;
     let options1 = ExecutorOptions {
         final_head: true,
         head_multi: config.mtp > 0,
         head_margins: record_margins,
+        layers: Some(rank1_layers),
         ..config.options.clone()
     };
     let rank1 = load_rank(context1, rank1_package, kernels, &options1)?;
-    eprintln!("loaded rank 1 on device {}", config.device1);
+    eprintln!(
+        "loaded rank 1 (layers {}-{}) on device {}",
+        rank1_layers.0, rank1_layers.1, config.device1
+    );
     let shared_lm_head = if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
         Some(
             rank1
@@ -3435,6 +3456,8 @@ mod tests {
             "--prefill-chunk",
             "80",
             "--pp-overlap-prefill",
+            "--pp-split",
+            "28",
             "--mtp",
             "4",
             "--small-gemm",
@@ -3457,11 +3480,13 @@ mod tests {
         assert_eq!(config.mtp, 4);
         assert_eq!(config.prefill_chunk, 80);
         assert!(config.pp_overlap_prefill);
+        assert_eq!(config.pp_split, 28);
         assert_eq!(config.options.small_gemm, SmallGemm::Fused);
         assert_eq!(
             EngineConfig::default().options.small_gemm,
             SmallGemm::Cublas
         );
+        assert_eq!(EngineConfig::default().pp_split, DEFAULT_PP_SPLIT);
         for invalid in ["gemv", ""] {
             let mut args = ["--small-gemm", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
@@ -3470,6 +3495,11 @@ mod tests {
         assert!(!EngineConfig::default().pp_overlap_prefill);
         for invalid in ["0", "81", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
+            let flag = args.next().unwrap();
+            assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
+        }
+        for invalid in ["0", "1", "48", "many"] {
+            let mut args = ["--pp-split", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
         }
