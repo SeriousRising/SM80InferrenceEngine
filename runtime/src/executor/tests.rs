@@ -12292,9 +12292,9 @@ fn small_gemm_parse_eligibility_and_fused_slices() {
     assert!(!small_gemm_partials_fit(16, 200_000));
     for (m, n, k) in [
         (17, 336, 10240),
-        (40, 10240, 320),
         (80, 96, 2560),
-        (80, 2560, 640),
+        (80, 2560, 961),
+        (80, 2560, 2560),
     ] {
         assert!(large_gemm_triton_eligible(m, n, k), "({m},{n},{k})");
         assert!(small_gemm_partials_fit(m, n), "({m},{n},{k})");
@@ -12302,6 +12302,9 @@ fn small_gemm_parse_eligibility_and_fused_slices() {
     for (m, n, k) in [
         (16, 336, 10240),
         (81, 336, 10240),
+        (40, 10240, 320),
+        (80, 2560, 640),
+        (80, 2560, 960),
         (40, 2560, 6144),
         (80, 12800, 2560),
     ] {
@@ -12846,18 +12849,8 @@ fn large_gemm_triton_tiles_rows_through_m80_and_preserves_small_m() {
     for (requests, m_tiles) in [(4, 2), (16, 5)] {
         let (small, large, reduces, matmuls) = run(requests);
         assert!(small.is_empty());
-        assert_eq!(
-            large,
-            [
-                [6, 8, m_tiles],
-                [160, 8, m_tiles],
-                [2, 8, m_tiles],
-                [6, 8, m_tiles],
-                [160, 8, m_tiles],
-                [40, 8, m_tiles],
-            ]
-        );
-        assert_eq!((reduces, matmuls), (large.len(), 2));
+        assert_eq!(large, [[6, 8, m_tiles], [2, 8, m_tiles], [6, 8, m_tiles],]);
+        assert_eq!((reduces, matmuls), (large.len(), 5));
     }
 }
 

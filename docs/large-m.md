@@ -11,19 +11,21 @@ The inputs are the retained rank-0 JSON files in `.local/timing-vm131/`:
 - M=80: `uuu-rank0-r16-fused-exact.json`, 24 layers, and `vvv-rank0-s28.json`, 28 layers with `--small-gemm fused`.
 - Rank-1 final-head times at M=80: `vvv-rank1-s28.json`, 20 layers.
 
-The tables use the 28-layer M=80 file because it matches the task's measured step. Each table cell is a median over 20 measured steps. M=5 and M=40 final-head values are estimates from the Unit YY shape table, marked `est`. Every other value is measured.
+The tables use the 28-layer M=80 file because it matches the task's measured step. Each table cell is a median over 20 measured steps with zero inputs. M=5 and M=40 final-head values are estimates from the Unit YY shape table, marked `est`. Every other value is measured.
 
-Shapes use `out[M,N] = in[M,K] @ W[N,K]^T`. Launches are per rank step. Bytes are decimal MB and include one ideal read of each weight, one read of each input, and one write of each output. They exclude cache hits, workspace, split-K partials, and repeated reads inside a kernel. The floor is `bytes / 1.2 TB/s`. Achieved fraction is `floor / measured time`. A fraction above 100% means the nominal 1.2 TB/s model is below the effective rate for that shape, not that the kernel violates memory limits.
+Shapes use `out[M,N] = in[M,K] @ W[N,K]^T`. Launches and bytes cover the whole rank step. Bytes are decimal MB and include one ideal read of each weight, one read of each input, and one write of each output. They exclude cache hits, workspace, split-K partials, and repeated reads inside a kernel; the targeted route's partial and reduce traffic is added separately below. The floor is `bytes / 1.2 TB/s`, and the last column is `floor / zero-input measured time`. Above 100%, a BF16 row means the nominal model is below the effective rate for that shape. A MoE row above 100% instead means the zero-input run did not exercise the realistic-routing traffic model.
 
-For MoE, expected distinct experts are `512 * (1 - (511/512)^(10M))`. Expected padded pairs use an independent-binomial approximation for each expert count. Weight traffic counts each distinct expert once. Activation traffic counts both projections for every token-expert pair. Alignment bytes are the minimum input and output traffic. Its measured time is dominated by the serial prefix work and stable scatter, not DRAM traffic.
+For MoE, expected distinct experts are `512 * (1 - (511/512)^(10M))`. Expected padded pairs use an independent-binomial approximation for each expert count. Weight traffic counts each distinct expert once. Activation traffic counts both projections for every token-expert pair. The MoE GEMM bytes and floors below multiply that per-layer traffic by the 24 or 28 layers covered by the launches and measured times. Zero-input perf-step routes to fewer experts than real traffic, so its measured MoE times are not comparable to those realistic-routing floors ([perf-step.md](perf-step.md)). Unit YYY on branch `t3/moe-large-m` adds `--perf-inputs random` to measure realistic routing. Alignment bytes are the minimum input and output traffic. Its zero-input measured time is dominated by the serial prefix work and stable scatter, not DRAM traffic.
+
+The BF16 rows already include every launch shown in their per-rank launch counts, so their bytes and floors do not need rescaling.
 
 ## M=5 roofline
 
 There are 50 token-expert pairs. They touch 47.68 distinct experts in expectation, or 1.05 pairs per distinct expert. The expected M=8 padded pair count is 381.4.
 
-| Family and shape | Launches | Weight + activation MB | Floor ms | Measured ms | Achieved |
+| Family and shape | Launches | Weight + activation MB | Floor ms | Zero-input measured ms | Floor / measured |
 |---|---:|---:|---:|---:|---:|
-| MoE W13 `1280x2560`, W2 `2560x640`, 50 pairs | 48 | 132.531 | 0.1104 | 1.2124 | 9.1% |
+| MoE W13 `1280x2560`, W2 `2560x640`, 50 pairs | 48 | 3180.744 | 2.6506 | 1.2124 | 218.6% |
 | `marlin_moe_align8`, 381.4 expected padded pairs | 24 | 0.002 | <0.0001 | 0.2642 | <0.01% |
 | Router `512x2560` | 24 | 63.652 | 0.0530 | 0.3277 | 16.2% |
 | Shared gate/up `1280x2560` | 24 | 158.208 | 0.1318 | 0.3927 | 33.6% |
@@ -45,9 +47,9 @@ There are 50 token-expert pairs. They touch 47.68 distinct experts in expectatio
 
 There are 400 token-expert pairs. They touch 277.77 distinct experts in expectation, or 1.44 pairs per distinct expert. The expected M=8 padded pair count is 2,222.1.
 
-| Family and shape | Launches | Weight + activation MB | Floor ms | Measured ms | Achieved |
+| Family and shape | Launches | Weight + activation MB | Floor ms | Zero-input measured ms | Floor / measured |
 |---|---:|---:|---:|---:|---:|
-| MoE W13 `1280x2560`, W2 `2560x640`, 400 pairs | 48 | 773.606 | 0.6447 | 3.1539 | 20.4% |
+| MoE W13 `1280x2560`, W2 `2560x640`, 400 pairs | 48 | 18566.544 | 15.4721 | 3.1539 | 490.6% |
 | `marlin_moe_align8`, 2,222.1 expected padded pairs | 24 | 0.012 | <0.0001 | 0.4188 | <0.01% |
 | Router `512x2560` | 24 | 68.813 | 0.0573 | 0.3441 | 16.7% |
 | Shared gate/up `1280x2560` | 24 | 164.659 | 0.1372 | 0.4265 | 32.2% |
@@ -71,9 +73,9 @@ There are 800 token-expert pairs. They touch 404.84 distinct experts in expectat
 
 The router, shared gate/up, and shared gate are one fused `1800x2560` cuBLAS GEMM per layer under `--small-gemm fused`. Dense qkvz is two calls per GDN layer, M=64 plus M=16.
 
-| Family and shape | Launches | Weight + activation MB | Floor ms | Measured ms | Achieved |
+| Family and shape | Launches | Weight + activation MB | Floor ms | Zero-input measured ms | Floor / measured |
 |---|---:|---:|---:|---:|---:|
-| MoE W13 `1280x2560`, W2 `2560x640`, 800 pairs | 56 | 1130.573 | 0.9421 | 6.8639 | 13.7% |
+| MoE W13 `1280x2560`, W2 `2560x640`, 800 pairs | 56 | 31656.044 | 26.3800 | 6.8639 | 384.3% |
 | `marlin_moe_align8`, 3,238.9 expected padded pairs | 28 | 0.018 | <0.0001 | 0.9114 | <0.01% |
 | Fused router/shared `1800x2560` | 28 | 277.581 | 0.2313 | 0.6426 | 36.0% |
 | Shared down `2560x640` | 28 | 106.086 | 0.0884 | 0.3773 | 23.4% |
@@ -91,53 +93,60 @@ The router, shared gate/up, and shared gate are one fused `1800x2560` cuBLAS GEM
 
 ## Ranked M=80 gaps
 
-The gap is measured time minus the traffic floor. It is an upper bound, not a predicted saving. The last column says what this unit does.
+The gap is zero-input measured time minus the traffic floor. It is an upper bound, not a predicted saving. The last column says what this unit does.
 
 | Gap | ms/rank step | Decision |
 |---|---:|---|
-| Marlin NVFP4 MoE | 5.922 | Largest raw gap. M=8 is already the smallest upstream tile. M=16 would increase padding from about 6 to 14 rows per active expert at 1.98 pairs per distinct expert. No M=16 change is justified without a measurement. |
-| HC down + up | 1.641 | Targeted by `fused-large`. |
 | Dense int8 qkvz | 1.463 | Not changed. The wide M=64/M=16 route needs its own tile A/B. |
-| `marlin_moe_align8` | 0.911 | Not changed. A separate align implementation must preserve stable pair order. |
+| `marlin_moe_align8` | 0.911 | Not changed. Its zero-input padded-pair count is also routing-dependent; a separate align implementation must preserve stable pair order. |
+| HC up | 0.842 | Kept on cuBLAS because K=320 leaves three of eight splits empty and adds about 2.45 ms of partial write/read traffic over 56 launches. |
+| HC down | 0.799 | Targeted by `fused-large`. |
 | GDN out | 0.423 | Excluded because its 30 MiB weight exceeds the small-GEMM band. |
 | Fused router/shared input | 0.411 | Kept on cuBLAS so the new mode does not undo Unit RRR's win. |
-| Shared down | 0.289 | Targeted by `fused-large`. |
+| Shared down | 0.289 | Kept on cuBLAS because K=640 adds about 0.306 ms of partial write/read traffic over 28 launches, before its extra reduce launches. |
 | GDN B/A | 0.270 | Targeted by `fused-large`. |
 | QSA out | 0.106 | Excluded because its 30 MiB weight exceeds the small-GEMM band. |
 | QSA qkv/index | 0.091 | Excluded because its 68 MiB weight exceeds the small-GEMM band. |
-| Final HC down + up | 0.028 | Targeted by `fused-large`. |
 | PLE kv | 0.017 | Excluded because its 62.5 MiB weight exceeds the small-GEMM band. |
+| Final HC up | 0.015 | Kept on cuBLAS with the other K=320 shapes. |
+| Final HC down | 0.014 | Targeted by `fused-large` on rank 1. |
 | lm_head | no positive gap | Excluded. It already exceeds the nominal bandwidth model. |
 
-The addressable traffic gap is 2.20 ms on the 28-layer rank-0 step, plus 0.028 ms in the rank-1 final mixer. This is the largest gap with a contained implementation that can preserve the rest of the serving stack. The larger MoE gap remains a research item, not a claim that M=16 would recover 5.922 ms.
+Marlin NVFP4 MoE is not ranked: its 26.38 ms realistic-routing floor exceeds its 6.86 ms zero-input measured time, so subtracting them does not describe an optimization gap. Under real routing it is weight-byte-bound, with about 1119 MB of distinct-expert weights versus 11 MB of activations per layer. Padding at M=16 adds MMA work and activation traffic, not more distinct-expert weight reads. Whether M=16 helps therefore needs a measurement with realistic routing; the old padding argument does not decide it.
+
+For the 28-layer rank-0 step, the targeted HC down and GDN B/A gaps total `0.7985 + 0.2697 = 1.0682 ms` under the ideal-traffic model. Split-K writes and reads add 96.338 MB for HC down and 10.322 MB for GDN B/A per rank step, another 0.0889 ms of floor. The realistic traffic-gap ceiling is therefore 0.979 ms before the cost of 77 additional reduce launches. Rank-1 final HC down separately has a 0.0136 ms ideal gap, reduced to 0.0123 ms by partial traffic before its one reduce launch. These are ceilings, not predicted savings.
 
 ## What `fused-large` changes
 
-`--small-gemm fused-large` has three rules:
+`--small-gemm fused-large` has four rules:
 
 1. At M=1..16, every launch is identical to `--small-gemm fused`.
-2. At M=17..80, the fused router/shared-input GEMM stays on cuBLAS. Other cuBLAS-bound GEMMs with weights at most 16 MiB use `bf16_large_gemm` followed by the existing `bf16_gemv_reduce/splitk8` reducer.
-3. GDN out, QSA out, QSA qkv/index, PLE kv, lm_head, W8A16, NVFP4, and family-specific Triton routes do not change.
+2. At M=17..80, the fused router/shared-input GEMM stays on cuBLAS. Other cuBLAS-bound GEMMs with weights at most 16 MiB and `cdiv(K,64) >= 2*SPLIT_K` use `bf16_large_gemm` followed by the existing `bf16_gemv_reduce/splitk8` reducer.
+3. Shapes below that K threshold stay on cuBLAS so the route cannot pay for mostly empty split partials. This excludes HC up at K=320 and shared down at K=640. A separate SPLIT_K=1 build that writes BF16 directly would add another kernel and numerics path for shapes whose split-K overhead already exceeds their measured gaps, so it is not justified without a new measurement. The predicate is deliberately on the new large route only, leaving the older small-M `triton` behavior unchanged.
+4. GDN out, QSA out, QSA qkv/index, PLE kv, lm_head, W8A16, NVFP4, and family-specific Triton routes do not change.
 
-The new kernel uses grid `(cdiv(N,64), 8, cdiv(M,16))`. Each program computes one 16-row tile with `BLOCK_N=64`, `BLOCK_K=64`, FP32 accumulation, and eight deterministic K splits. It writes the same `[8,M,N]` FP32 partial layout as `bf16_small_gemm`. The reducer is unchanged. The largest production partial allocation is HC up at M=80 and N=10240: `8*80*10240*4 = 26.2 MB`, which fits the existing 41.0 MB MoE split-K scratch allocation.
+The new kernel uses grid `(cdiv(N,64), 8, cdiv(M,16))`. Each program computes one 16-row tile with `BLOCK_N=64`, `BLOCK_K=64`, FP32 accumulation, and eight deterministic K splits. It writes the same `[8,M,N]` FP32 partial layout as `bf16_small_gemm`. The reducer is unchanged. The largest eligible production partial allocation is an MTP `fc_*` projection at M=80 and N=2560: `8*80*2560*4 = 6.55 MB`, which fits the existing 41.0 MB MoE split-K scratch allocation.
 
-`fused` covers only the router, shared gate/up, and shared gate trio, at every M. The older `triton` mode covers other small weights only through M=16 and does not compose with `fused`. `fused-large` preserves the trio and adds the M-tiled route above 16. At M=80 on the 28-layer rank, the six rerouted launches per layer are four HC projections, GDN B/A on 21 layers, and shared down. Each becomes a partial plus a reduce launch.
+`fused` covers only the router, shared gate/up, and shared gate trio, at every M. The older `triton` mode covers other small weights only through M=16 and does not compose with `fused`. `fused-large` preserves the trio and adds the M-tiled route above 16. At M=80 on the 28-layer rank, the rerouted GEMMs are two HC down projections per layer and GDN B/A on 21 layers: 77 partial launches plus 77 new reduce launches. HC up and shared down stay on cuBLAS. Rank 1 reroutes only final HC down in its final mixer.
 
 ### Numerics
 
 Default `cublas`, `fused`, and `triton` behavior is unchanged. `fused-large` at M<=16 is bit-identical to `fused` by launch-plan construction. Above 16, the fused MLP GEMM retains its existing cuBLAS reduction. The rerouted projections change FP32 accumulation order relative to cuBLAS, so they are deterministic but not bit-identical to main. Acceptance is the existing capture envelopes and `PASS` or `PASS_NEAR_TIE` generation comparisons. No tolerance is widened.
+
+The serving engine passes the same options to its MTP drafter. `mtp.fc_hidden` has M = 4 times the request count and takes the large route at five or more requests; `mtp.fc_embedding` can take it during drafter prefill with up to 80 rows. Target verification remains exact, but changed draft numerics can change proposals and acceptance. The c8/c16 A/B must therefore record acceptance and drafter milliseconds as well as generated ids and throughput.
 
 ## CPU build and tests
 
 ```sh
 .local/triton-venv/bin/python tools/build_kernels.py --set layer0 --out build/kernels/layer0-xxx
 cp build/kernels/layer0-xxx/manifest.json docs/kernels-layer0.manifest.json
+PYTHONPATH=. .local/triton-venv/bin/python tests/test_build_kernels.py
 TRITON_INTERPRET=1 .local/triton-venv/bin/python tests/test_dense_kernels.py
 python3 -m unittest discover -s tests
 cd runtime && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-The manifest has 35 top-level kernels. Rust mock tests prove the M=5 unchanged plan, M=20 two-tile plan, M=80 five-tile plan, scratch bounds, graph-key separation, and manifest tile constants. Interpreter checks cover M=17, 40, and 80. They assert finite nonzero inputs and finite outputs before requiring repeat-run bit identity and NumPy agreement.
+The manifest has 35 top-level kernels, and all 72 pre-existing cubin variants match main's hashes byte-for-byte. Rust mock tests prove the M=5 unchanged plan, M=20 two-tile plan, M=80 five-tile plan, scratch bounds, graph-key separation, manifest tile constants, and the short-K exclusion at both the predicate and launch-plan level. Interpreter checks cover M=17, 40, and 80. They assert finite nonzero inputs and finite outputs before requiring repeat-run bit identity and NumPy agreement.
 
 ## VM131 GPU recipe
 
@@ -193,7 +202,7 @@ for req in (1, 8, 16):
 PY
 ```
 
-The M=5 whole-step and every family must match within run noise because the route is unchanged there. At M=40 and M=80, compare whole-step medians, HC, MoE, `bf16_large_gemm`, `bf16_gemv_reduce`, and `cublas_bf16_gemm`. Keep the zero-input MoE caveat from [perf-step.md](perf-step.md). A kernel-local win with a whole-step loss is a failed candidate. Repeat alternating A/B pairs if the p10/p90 ranges overlap.
+The M=5 whole-step and every family must match within run noise because the route is unchanged there. At M=40 and M=80, compare whole-step medians, HC, MoE, `bf16_large_gemm`, `bf16_gemv_reduce`, and `cublas_bf16_gemm`. HC up and shared down must remain on cuBLAS; only HC down, GDN B/A, and rank-1 final HC down should gain reduce launches. These perf-step commands use zero inputs, whose MoE routing is not realistic. Unit YYY on `t3/moe-large-m` adds `--perf-inputs random` for that measurement; do not compare its MoE time directly with these zero-input rows. A kernel-local win with a whole-step loss is a failed candidate. Repeat alternating A/B pairs if the p10/p90 ranges overlap.
 
 ### 3. Check layers 0-3 captures and generated ids
 
@@ -284,4 +293,4 @@ for batch in (1, 8, 16):
 PY
 ```
 
-Require `errors=0`, healthy shutdown, and identical ids or a documented `PASS_NEAR_TIE`. For every id divergence, run the matching prompt with `sm80-generate --record-margins` in both modes and apply the swapped-pair rule. Record c1/c8/c16 aggregate tokens/sec, per-user decode medians, acceptance, and graph replay counts. Repeat alternating pairs before calling a win. The candidate remains opt-in unless it improves M=40 and M=80 perf-step on both ranks and serving without a material c1 regression.
+Require `errors=0`, healthy shutdown, and identical ids or a documented `PASS_NEAR_TIE`. For every id divergence, run the matching prompt with `sm80-generate --record-margins` in both modes and apply the swapped-pair rule. Record c1/c8/c16 aggregate tokens/sec, per-user decode medians, acceptance, drafter milliseconds, and graph replay counts. The c8/c16 A/B is incomplete without acceptance and drafter time because `fc_hidden` takes the new route at those batch sizes. Repeat alternating pairs before calling a win. The candidate remains opt-in unless it improves M=40 and M=80 perf-step on both ranks and serving without a material c1 regression.

@@ -341,9 +341,12 @@ fn small_gemm_triton_eligible(m: u32, n: u32, k: u32) -> bool {
 
 /// Whether [`SmallGemm::FusedLarge`] uses the M-tiled kernel. Keeping
 /// this separate from the small predicate preserves `triton` at M > 16.
+/// Short-K shapes stay on cuBLAS rather than writing and reducing partials
+/// for splits that have no K tiles.
 fn large_gemm_triton_eligible(m: u32, n: u32, k: u32) -> bool {
     (SMALL_GEMM_MAX_M + 1..=LARGE_GEMM_MAX_M).contains(&m)
         && u64::from(n) * u64::from(k) * 2 <= SMALL_GEMM_MAX_WEIGHT_BYTES
+        && k.div_ceil(64) >= 2 * SMALL_GEMM_SPLIT_K
 }
 
 /// Whether the FP32 split-K partials (`SMALL_GEMM_SPLIT_K * M * N`) fit

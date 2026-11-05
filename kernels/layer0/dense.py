@@ -277,53 +277,6 @@ def bf16_small_gemm_kernel(
 
 
 @triton.jit
-def bf16_large_gemm_kernel(
-    x_ptr,
-    w_ptr,
-    partial_ptr,
-    M,
-    N,
-    K,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    SPLIT_K: tl.constexpr,
-):
-    # Large-M counterpart of bf16_small_gemm_kernel: program_id(2) tiles
-    # rows independently while preserving the same [SPLIT_K, M, N] partials
-    # and fixed-order reducer. Each 16-row tile has the small kernel's math.
-    pid_n = tl.program_id(0)
-    split = tl.program_id(1)
-    pid_m = tl.program_id(2)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    k_tiles = tl.cdiv(K, BLOCK_K)
-    tiles_per_split = tl.cdiv(k_tiles, SPLIT_K)
-    k_start = split * tiles_per_split * BLOCK_K
-    k_end = tl.minimum(k_start + tiles_per_split * BLOCK_K, K)
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k0 in range(k_start, k_end, BLOCK_K):
-        offs_k = k0 + tl.arange(0, BLOCK_K)
-        k_mask = offs_k < K
-        x = tl.load(
-            x_ptr + offs_m[:, None] * K + offs_k[None, :],
-            mask=(offs_m[:, None] < M) & k_mask[None, :],
-            other=0.0,
-        )
-        w = tl.load(
-            w_ptr + offs_n[None, :] * K + offs_k[:, None],
-            mask=(offs_n[None, :] < N) & k_mask[:, None],
-            other=0.0,
-        )
-        acc = tl.dot(x, w, acc=acc)
-    tl.store(
-        partial_ptr + (split * M + offs_m[:, None]) * N + offs_n[None, :],
-        acc,
-        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
-    )
-
-
-@triton.jit
 def w8a16_gemv_kernel(
     x_ptr,
     w_ptr,
@@ -404,5 +357,52 @@ def w8a16_gemv_silu_kernel(
     tl.store(
         out_ptr + offs_m[:, None] * N + offs_n[None, :],
         acc.to(tl.bfloat16),
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )
+
+
+@triton.jit
+def bf16_large_gemm_kernel(
+    x_ptr,
+    w_ptr,
+    partial_ptr,
+    M,
+    N,
+    K,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    # Large-M counterpart of bf16_small_gemm_kernel: program_id(2) tiles
+    # rows independently while preserving the same [SPLIT_K, M, N] partials
+    # and fixed-order reducer. Each 16-row tile has the small kernel's math.
+    pid_n = tl.program_id(0)
+    split = tl.program_id(1)
+    pid_m = tl.program_id(2)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    k_tiles = tl.cdiv(K, BLOCK_K)
+    tiles_per_split = tl.cdiv(k_tiles, SPLIT_K)
+    k_start = split * tiles_per_split * BLOCK_K
+    k_end = tl.minimum(k_start + tiles_per_split * BLOCK_K, K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        k_mask = offs_k < K
+        x = tl.load(
+            x_ptr + offs_m[:, None] * K + offs_k[None, :],
+            mask=(offs_m[:, None] < M) & k_mask[None, :],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + offs_n[None, :] * K + offs_k[:, None],
+            mask=(offs_n[None, :] < N) & k_mask[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(x, w, acc=acc)
+    tl.store(
+        partial_ptr + (split * M + offs_m[:, None]) * N + offs_n[None, :],
+        acc,
         mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
     )

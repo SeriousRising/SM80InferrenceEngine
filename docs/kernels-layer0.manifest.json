@@ -669,7 +669,7 @@
       "num_stages": 3,
       "num_warps": 4,
       "ptx": "bf16_large_gemm.ptx",
-      "sha256": "f3bcf303e5e3baf43d730e5ce9855caa81973ba31d155bb332366fc2f2c73d58",
+      "sha256": "dd949a5813bdcb0dd6ce7810dc12050e8ce809100c543545580c0eb47a5a2330",
       "shared_memory_bytes": 10240
     },
     {
@@ -1399,7 +1399,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.gemv_n32_k128_w4.ptx",
-          "sha256": "0751a80a476b65aeb179b6022689e572ae30a5287d9b7de2376557d75fe379b1",
+          "sha256": "e4172f6f80c85813e71a6cb0684bfd69a8f9ba9e3b68634a965d73254527a813",
           "shared_memory_bytes": 128
         },
         {
@@ -1426,7 +1426,7 @@
           "num_stages": 3,
           "num_warps": 4,
           "ptx": "w8a16_gemm.gemv_silu_n32_k128_w4.ptx",
-          "sha256": "12a355f27372340f1d7050b1956556b517091f07ee185e97ed16b13ff8ee0f95",
+          "sha256": "c8ac01fb617b2378bab5828c18929bff0af0c674d2959f1a316644f10fa24944",
           "shared_memory_bytes": 128
         }
       ]
