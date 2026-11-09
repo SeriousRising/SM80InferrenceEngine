@@ -254,6 +254,58 @@ pub struct DraftStep {
     pub wall_seconds: f64,
 }
 
+/// Where the host spends a batched decode round's drafting, summed over the
+/// absorb and chained steps (the serving log's `draft phases`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DraftPhaseTiming {
+    /// Embedding gather and host norms.
+    pub glue_seconds: f64,
+    /// Staging copies and upload enqueues.
+    pub stage_seconds: f64,
+    /// Kernel or graph enqueue.
+    pub enqueue_seconds: f64,
+    /// Blocked on the step-end event.
+    pub wait_seconds: f64,
+    /// Argmax and multi-row downloads.
+    pub download_seconds: f64,
+    /// Executor commit.
+    pub commit_seconds: f64,
+}
+
+impl DraftPhaseTiming {
+    fn add_step(&mut self, step: &DraftStep) {
+        self.glue_seconds += step.glue_seconds;
+        self.stage_seconds += step.timing.stage_inputs_seconds;
+        self.enqueue_seconds += step.timing.host_enqueue_seconds - step.timing.stage_inputs_seconds;
+        self.wait_seconds += step.timing.wait_seconds;
+        self.download_seconds += step.timing.output_download_seconds;
+        self.commit_seconds += step.commit_seconds;
+    }
+
+    pub fn per_call_ms(self, calls: u64) -> Self {
+        let scale = 1000.0 / calls.max(1) as f64;
+        Self {
+            glue_seconds: self.glue_seconds * scale,
+            stage_seconds: self.stage_seconds * scale,
+            enqueue_seconds: self.enqueue_seconds * scale,
+            wait_seconds: self.wait_seconds * scale,
+            download_seconds: self.download_seconds * scale,
+            commit_seconds: self.commit_seconds * scale,
+        }
+    }
+}
+
+impl std::ops::AddAssign for DraftPhaseTiming {
+    fn add_assign(&mut self, other: Self) {
+        self.glue_seconds += other.glue_seconds;
+        self.stage_seconds += other.stage_seconds;
+        self.enqueue_seconds += other.enqueue_seconds;
+        self.wait_seconds += other.wait_seconds;
+        self.download_seconds += other.download_seconds;
+        self.commit_seconds += other.commit_seconds;
+    }
+}
+
 /// One round of drafts: the target-hidden step plus the decode chain.
 #[derive(Clone, Debug)]
 pub struct DraftRound {
@@ -477,6 +529,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             executor: self.executor,
             glue: self.glue,
             base_positions: [-1; MAX_REQUESTS],
+            round_phases: DraftPhaseTiming::default(),
         })
     }
 }
@@ -523,6 +576,8 @@ pub struct BatchedMtpDrafter<'ctx> {
     /// Per-slot `base_position`, indexed by `Request::slot_index`;
     /// `admit` resets the slot it hands out.
     base_positions: [i64; MAX_REQUESTS],
+    /// Decode-round draft phases since the last [`Self::take_round_phases`].
+    round_phases: DraftPhaseTiming,
 }
 
 impl<'ctx> BatchedMtpDrafter<'ctx> {
@@ -539,7 +594,14 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             executor,
             glue: MtpGlue::from_host(host)?,
             base_positions: [-1; MAX_REQUESTS],
+            round_phases: DraftPhaseTiming::default(),
         })
+    }
+
+    /// Phases of every [`Self::draft_next_round`] call since the last take.
+    /// Prefill absorbs and the chains that follow them are not counted.
+    pub fn take_round_phases(&mut self) -> DraftPhaseTiming {
+        std::mem::take(&mut self.round_phases)
     }
 
     /// Acquires and zeroes one drafter slot. On failure nothing leaks.
@@ -758,6 +820,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         draft_count: usize,
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
         self.draft_chains_batched_with_hook(absorbed, draft_count, &mut |_, _| {})
+            .map(|(drafts, _)| drafts)
     }
 
     fn draft_chains_batched_with_hook(
@@ -765,7 +828,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         mut absorbed: Vec<(Request, DraftStep)>,
         draft_count: usize,
         on_draft: &mut dyn FnMut(Request, &[i32]),
-    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    ) -> Result<(Vec<Vec<i32>>, DraftPhaseTiming), ExecutorError> {
         if absorbed.is_empty() || absorbed.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "a batched draft chain needs 1..={MAX_REQUESTS} requests"
@@ -783,6 +846,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
             on_draft(*request, tokens);
         }
+        let mut phases = DraftPhaseTiming::default();
         for _ in 1..draft_count {
             let tokens: Vec<[i64; 1]> = drafts
                 .iter()
@@ -799,6 +863,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 .map(|(((request, _), token), row)| (*request, token.as_slice(), row.as_slice()))
                 .collect();
             let steps = self.step_rows_batched(&rows, false)?;
+            phases.add_step(&steps[0]);
             for ((tokens, (_, previous)), step) in
                 drafts.iter_mut().zip(absorbed.iter_mut()).zip(steps)
             {
@@ -809,7 +874,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 on_draft(*request, tokens);
             }
         }
-        Ok(drafts)
+        Ok((drafts, phases))
     }
 
     /// Batched [`draft_next_round`]: every listed slot absorbs its
@@ -865,12 +930,16 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             })
             .collect();
         let steps = self.absorb_batched(&batch)?;
+        self.round_phases.add_step(&steps[0]);
         let absorbed = inputs
             .iter()
             .map(|input| input.request)
             .zip(steps)
             .collect();
-        self.draft_chains_batched_with_hook(absorbed, draft_count, on_draft)
+        let (drafts, chained) =
+            self.draft_chains_batched_with_hook(absorbed, draft_count, on_draft)?;
+        self.round_phases += chained;
+        Ok(drafts)
     }
 }
 
@@ -931,6 +1000,42 @@ mod tests {
                 assert!(rounds < 200, "loop must make progress");
             }
             assert_eq!(&emitted[..120], &target[..120], "drafts={drafts_per_round}");
+        }
+    }
+
+    #[test]
+    fn draft_phase_timing_sums_steps_and_averages_per_call() {
+        let step = DraftStep {
+            argmax: Vec::new(),
+            multi_bf16: Vec::new(),
+            timing: StepTiming {
+                stage_inputs_seconds: 0.002,
+                host_enqueue_seconds: 0.003,
+                wait_seconds: 0.004,
+                output_download_seconds: 0.0005,
+                ..StepTiming::default()
+            },
+            glue_seconds: 0.001,
+            commit_seconds: 0.00025,
+            wall_seconds: 0.0,
+        };
+        let mut chained = DraftPhaseTiming::default();
+        chained.add_step(&step);
+        let mut round = DraftPhaseTiming::default();
+        round.add_step(&step);
+        round += chained;
+        let per_call = round.per_call_ms(2);
+        let expected = [1.0, 2.0, 1.0, 4.0, 0.5, 0.25];
+        let actual = [
+            per_call.glue_seconds,
+            per_call.stage_seconds,
+            per_call.enqueue_seconds,
+            per_call.wait_seconds,
+            per_call.download_seconds,
+            per_call.commit_seconds,
+        ];
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
         }
     }
 

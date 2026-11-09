@@ -2149,6 +2149,7 @@ impl BatchedMtpBackend {
             let emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
             self.logged_stats = self.stats;
             let phases = interval.verify_phases.per_call_ms(interval.calls);
+            let draft = self.drafter.take_round_phases().per_call_ms(interval.calls);
             let pipeline = if interval.pipeline_calls > 0 {
                 format!(
                     "; pipeline ({} concurrent steps): step {:.2} ms, device0 {:.2} ms, \
@@ -2168,7 +2169,9 @@ impl BatchedMtpBackend {
                  per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms; \
                  verify phases ms: r0 stage {:.2}, ple gather {:.2}, dequant {:.2}, upload {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}, payload {:.2}; \
                  peer {:.2}; r1 stage {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}; \
-                 argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}{pipeline}",
+                 argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}{pipeline}; \
+                 draft phases ms: glue {:.2}, stage {:.2}, enqueue {:.2}, wait {:.2}, \
+                 download {:.2}, commit {:.2}",
                 self.stats.rounds,
                 rounds,
                 accepted as f64 / rounds.max(1) as f64,
@@ -2197,6 +2200,12 @@ impl BatchedMtpBackend {
                 phases.accept_seconds,
                 phases.commit_rank0_seconds,
                 phases.commit_rank1_seconds,
+                draft.glue_seconds,
+                draft.stage_seconds,
+                draft.enqueue_seconds,
+                draft.wait_seconds,
+                draft.download_seconds,
+                draft.commit_seconds,
             );
         }
     }

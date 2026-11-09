@@ -1081,6 +1081,11 @@ with per-user decode median 65.7; vLLM 468.0 / 76.5.
   multi are rank 1's downloads; accept and both `commit_many` calls are
   separate. These are component timings, not a sum of independent work:
   wait includes the GPU completing, and PLE parts are inside rank-0 stage.
+  The line ends with `draft phases ms` (2026-11-09), the drafter's side of
+  the same interval per round call: glue (embedding gather and host norms),
+  stage, enqueue, wait, download (argmax and multi rows) and commit, summed
+  over the absorb and chained steps of `draft_next_round`. Prefill absorbs
+  are not counted.
 - `BatchedMtpDrafter::draft_next_round_with_hook` reports each request's
   own draft prefix after its absorb and every chained draft step. The
   backend first hints `[bonus]`, then `[bonus, d1]`, `[bonus, d1, d2]`, …
