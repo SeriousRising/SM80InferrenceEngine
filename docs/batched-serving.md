@@ -331,8 +331,10 @@ stage-1 schedule and per-rank kernel shapes remain unchanged.
   position buffers and their upload are gone; positions are host state. Prefill
   entries launch nothing and the PLE history stays one copy per request. An
   older kernel directory fails at load with a rebuild message.
-  `tests/test_gdn_kernels.py --gpu` compares the built cubin with the strided
-  copies on device. Both serial and pipelined decode still delay commits until
+  `tests/test_gdn_kernels.py --gpu --manifest <built dir>/manifest.json` compares
+  the built cubin's device output with a NumPy model of the strided copies.
+  The `commits` columns of the serving log now time the enqueue only, so judge
+  a commit change by step wall time and tok/s. Both serial and pipelined decode still delay commits until
   every group has stepped.
 - Rank 1 downloads the compact argmax rows of an executor step in one copy.
   Thus serial decode has one argmax read per call and pipelined decode has one

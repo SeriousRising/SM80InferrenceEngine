@@ -10770,6 +10770,44 @@ fn batched_mtp_drafter_prefill_error_resolves_every_slot() {
 }
 
 #[test]
+fn commit_many_packs_sixteen_restores_into_the_launch_scalars() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..MAX_REQUESTS)
+        .map(|_| executor.acquire().unwrap())
+        .collect();
+    for &request in &requests {
+        executor.initialize_fresh(request).unwrap();
+    }
+    let batch: Vec<_> = requests.iter().map(|&request| decode(request, 5)).collect();
+    executor.step_generation_timed(&batch).unwrap();
+    mock::clear_launches();
+    // Reverse order puts slot 15 in nibble 0 and slot 0 in bits 60..64.
+    let commits: Vec<_> = requests
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(entry, &request)| (request, entry % MAX_TOKENS))
+        .collect();
+    executor.commit_many(&commits).unwrap();
+
+    let expected: Vec<_> = (0..MAX_REQUESTS)
+        .map(|entry| (MAX_REQUESTS - 1 - entry, entry % MAX_TOKENS))
+        .collect();
+    let launches = restore_launches();
+    assert_eq!(launches.len(), 3);
+    for (_, _, pairs) in launches {
+        assert_eq!(pairs, expected);
+    }
+}
+
+#[test]
 fn commit_many_restores_decode_entries_with_one_launch_per_gdn_pool() {
     let ctx = context();
     let package = hybrid_package();
