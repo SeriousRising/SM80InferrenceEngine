@@ -1350,6 +1350,8 @@ pub(super) fn replay_with_executor(
         let tokens = last_decodes[0].token_count();
         let mut steps = Vec::with_capacity(replay.benchmark_steps);
         for _ in 0..replay.benchmark_steps {
+            // Commits do not wait for the device; a timed step must start on an idle stream.
+            executor.stream.synchronize()?;
             steps.push(executor.bench_step(&last_decodes)?);
             executor.commit(chained, tokens - 1)?;
         }

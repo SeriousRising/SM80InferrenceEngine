@@ -2722,6 +2722,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "kernel set does not match the executor ABI".to_owned(),
             ));
         }
+        if !kernels.contains_key("gdn_restore_conv") {
+            return Err(ExecutorError::Manifest(
+                "the kernel set has no gdn_restore_conv (commit restore); rebuild the layer-0 \
+                 kernel set"
+                    .to_owned(),
+            ));
+        }
         if options.gdn_kernels == GdnKernels::FusedBatch
             && !kernels["gdn_recurrent_prepared"]
                 .variants
@@ -3404,23 +3411,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "initial position {initial_position} is outside the request context"
             )));
         }
-        let mut position = self.stream.allocate_pinned::<i64>(1)?;
-        position.as_mut_slice()?[0] = initial_position;
-        for pool in self.states.iter().filter_map(LayerPools::gdn) {
-            self.stream
-                .copy_from_host_range(&position, &pool.position, index)?;
-        }
         self.slots[index].position = initial_position;
-        for (target, slot) in self
-            .staging
-            .position
-            .as_mut_slice()?
-            .iter_mut()
-            .zip(self.slots)
-        {
-            *target = slot.position;
-        }
-        self.stream.record_event()?.synchronize()?;
         Ok(())
     }
 
@@ -3554,8 +3545,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             recurrent
                 .as_mut_slice()?
                 .copy_from_slice(&layer.recurrent_f32);
-            let mut position = self.stream.allocate_pinned::<i64>(1)?;
-            position.as_mut_slice()?[0] = initial.position;
             self.stream
                 .copy_from_host_range(&conv, &pool.conv, (index + 1) * CONV_DIM * 7)?;
             self.stream.copy_from_host_range(
@@ -3563,8 +3552,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &pool.recurrent,
                 (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
             )?;
-            self.stream
-                .copy_from_host_range(&position, &pool.position, index)?;
         }
         self.slots[index].recurrent_index = 0;
         self.slots[index].position = initial.position;
@@ -3632,15 +3619,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         self.slots[index].position = position;
-        for (target, slot) in self
-            .staging
-            .position
-            .as_mut_slice()?
-            .iter_mut()
-            .zip(self.slots)
-        {
-            *target = slot.position;
-        }
         Ok(())
     }
 
@@ -7279,11 +7257,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.commit_many(&[(request, accepted)])
     }
 
-    /// Commits independent pending steps with one position upload and one
-    /// stream fence. Every entry is validated before state restoration and
-    /// host position updates retain the sequential [`Self::commit`] order.
+    /// Commits independent pending steps. Every entry is validated before
+    /// any state changes. One `gdn_restore_conv` launch per GDN pool restores
+    /// the convolution history of all decode entries. Nothing here waits for
+    /// the device, because the stream orders the restores ahead of the next
+    /// step that reads the state.
     pub fn commit_many(&mut self, commits: &[(Request, usize)]) -> Result<(), ExecutorError> {
         self.context.make_current()?;
+        // Nibble i of the two launch scalars holds restore i's slot and accepted row.
+        const _: () = assert!(MAX_REQUESTS <= 16 && MAX_TOKENS <= 16);
+        let (mut restores, mut slots, mut accepted_rows) = (0u32, 0u64, 0u64);
         for (index, &(request, accepted)) in commits.iter().enumerate() {
             if commits[..index]
                 .iter()
@@ -7293,34 +7276,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "commit_many cannot contain a request twice".to_owned(),
                 ));
             }
-            self.validate_commit(request, accepted)?;
+            let slot = self.validate_commit(request, accepted)?;
+            // QSA caches are position-indexed and need no restore (see QsaCaches).
+            // Prefill's causal-convolution build already wrote the final committed state.
+            if !self.slots[slot].pending_kind()?.is_prefill() {
+                slots |= (slot as u64) << (4 * restores);
+                accepted_rows |= (accepted as u64) << (4 * restores);
+                restores += 1;
+            }
+        }
+        if restores > 0 {
+            for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                self.launch(
+                    "gdn_restore_conv",
+                    1,
+                    restores,
+                    1,
+                    &[
+                        pool.conv_snapshots.as_arg(),
+                        pool.conv.as_arg(),
+                        slots.into(),
+                        accepted_rows.into(),
+                    ],
+                )?;
+            }
         }
         for &(request, accepted) in commits {
             self.commit_state(request, accepted)?;
         }
-        if commits.is_empty() {
-            return Ok(());
-        }
-        // One pinned source cannot feed two copies in flight, so upload the
-        // positions once and fan them out device-to-device on the same
-        // stream; the final synchronize below is the only fence (it also
-        // releases the pinned source). This replaces one event sync per
-        // GDN pool (18 per rank) with ordered copies of identical bytes.
-        let mut pools = self.states.iter().filter_map(LayerPools::gdn);
-        if let Some(first) = pools.next() {
-            self.stream
-                .copy_from_host_async(&self.staging.position, &first.position)?;
-            for pool in pools {
-                self.stream.copy_device_range(
-                    &first.position,
-                    0,
-                    &pool.position,
-                    0,
-                    MAX_REQUESTS,
-                )?;
-            }
-        }
-        self.stream.synchronize()?;
         Ok(())
     }
 
@@ -7347,13 +7330,6 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn commit_state(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
         let index = self.validate_commit(request, accepted)?;
         let prefill = self.slots[index].pending_kind()?.is_prefill();
-        // QSA caches are position-indexed and need no restore (see QsaCaches).
-        // Prefill's causal-convolution build already wrote the final committed state.
-        if !prefill {
-            for pool in self.states.iter().filter_map(LayerPools::gdn) {
-                pool.restore_conv(&self.stream, index, accepted)?;
-            }
-        }
         if let Some(ple) = &self.ple {
             let snapshot = if prefill { 0 } else { accepted };
             self.stream.copy_device_range(
@@ -7373,17 +7349,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let slot = &mut self.slots[index];
         slot.recurrent_index = if prefill { 0 } else { accepted };
         slot.position += accepted as i64 + 1;
-        slot.finish_step()?;
-        for (target, slot) in self
-            .staging
-            .position
-            .as_mut_slice()?
-            .iter_mut()
-            .zip(self.slots)
-        {
-            *target = slot.position;
-        }
-        Ok(())
+        slot.finish_step()
     }
 }
 
@@ -7995,11 +7961,9 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
 struct StatePools<'ctx> {
     conv: DeviceBuffer<'ctx, u16>,
     recurrent: DeviceBuffer<'ctx, f32>,
-    position: DeviceBuffer<'ctx, i64>,
     conv_snapshots: DeviceBuffer<'ctx, u16>,
     zero_conv: DeviceBuffer<'ctx, u16>,
     zero_recurrent: DeviceBuffer<'ctx, f32>,
-    zero_position: DeviceBuffer<'ctx, i64>,
 }
 
 impl<'ctx> StatePools<'ctx> {
@@ -8008,18 +7972,15 @@ impl<'ctx> StatePools<'ctx> {
             + MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS
             + CONV_DIM * 7)
         + 4 * ((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS
-            + MAX_TOKENS * RECURRENT_STATE_ELEMENTS)
-        + 8 * (MAX_REQUESTS + 1);
+            + MAX_TOKENS * RECURRENT_STATE_ELEMENTS);
 
     fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
         Ok(Self {
             conv: ctx.allocate((MAX_REQUESTS + 1) * CONV_DIM * 7)?,
             recurrent: ctx.allocate((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS)?,
-            position: ctx.allocate(MAX_REQUESTS)?,
             conv_snapshots: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS)?,
             zero_conv: ctx.allocate(CONV_DIM * 7)?,
             zero_recurrent: ctx.allocate(MAX_TOKENS * RECURRENT_STATE_ELEMENTS)?,
-            zero_position: ctx.allocate(1)?,
         })
     }
 
@@ -8043,7 +8004,6 @@ impl<'ctx> StatePools<'ctx> {
         }
         zero!(u16, zero_conv, CONV_DIM * 7);
         zero!(f32, zero_recurrent, MAX_TOKENS * RECURRENT_STATE_ELEMENTS);
-        zero!(i64, zero_position, 1);
         Ok((staged, uploaded))
     }
 
@@ -8062,27 +8022,7 @@ impl<'ctx> StatePools<'ctx> {
             (1 + slot * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS,
             MAX_TOKENS * RECURRENT_STATE_ELEMENTS,
         )?;
-        stream.copy_device_range(&self.zero_position, 0, &self.position, slot, 1)?;
         stream.record_event()?.synchronize()?;
-        Ok(())
-    }
-
-    fn restore_conv(
-        &self,
-        stream: &Stream<'ctx>,
-        slot: usize,
-        accepted: usize,
-    ) -> Result<(), ExecutorError> {
-        stream.copy_device_strided(
-            &self.conv_snapshots,
-            (slot * MAX_TOKENS + accepted) * CONV_HISTORY_ELEMENTS,
-            3,
-            &self.conv,
-            (slot + 1) * CONV_DIM * 7,
-            7,
-            3,
-            CONV_DIM,
-        )?;
         Ok(())
     }
 }
@@ -8485,7 +8425,6 @@ struct Staging<'ctx> {
     recurrent_accepted: PinnedBuffer<'ctx, i32>,
     has_pending: PinnedBuffer<'ctx, i32>,
     ones: PinnedBuffer<'ctx, i32>,
-    position: PinnedBuffer<'ctx, i64>,
 }
 
 /// Element counts of the staging prefix one step reads on device. Per-request
@@ -8532,7 +8471,6 @@ impl<'ctx> Staging<'ctx> {
             recurrent_accepted: ctx.allocate_pinned(MAX_REQUESTS)?,
             has_pending: ctx.allocate_pinned(flat)?,
             ones: ctx.allocate_pinned(flat)?,
-            position: ctx.allocate_pinned(MAX_REQUESTS)?,
         })
     }
 }

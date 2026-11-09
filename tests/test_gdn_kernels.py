@@ -77,7 +77,9 @@ class AotKernelGate:
             self.check(self.lib.cuModuleGetFunction(ctypes.byref(function), module, entry["entry_symbol"].encode()))
             self.modules[entry["cubin"]] = module, function
         _, function = self.modules[entry["cubin"]]
-        scalar_types = {"i32": ctypes.c_int32, "i64": ctypes.c_int64, "fp32": ctypes.c_float}
+        scalar_types = {
+            "i32": ctypes.c_int32, "i64": ctypes.c_int64, "u64": ctypes.c_uint64, "fp32": ctypes.c_float,
+        }
         values = [
             ctypes.c_void_p(arguments[name].data_ptr()) if kind.startswith("*")
             else scalar_types[kind](arguments[name])
@@ -109,7 +111,10 @@ class GdnAotCompileTest(unittest.TestCase):
         specs = {s.name: s for s in kernel_specs()}
         with tempfile.TemporaryDirectory() as directory:
             gate = AotKernelGate(MANIFEST, Path(directory))
-            for name in ("gdn_conv_prepare", "gdn_recurrent_prepared", "fused_sigmoid_gating_delta_rule_update"):
+            for name in (
+                "gdn_conv_prepare", "gdn_recurrent_prepared",
+                "fused_sigmoid_gating_delta_rule_update", "gdn_restore_conv",
+            ):
                 gate.compile(specs[name])
             gate.compile(gdn_batch_variant(specs["gdn_recurrent_prepared"]), "batch")
             gate.compiled.clear()
@@ -164,18 +169,27 @@ class GdnAotCompileTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
 class GdnKernelInterpreterTest(unittest.TestCase):
-    def test_fused_sequence_and_rollback_match_legacy(self):
+    def run_interpreter(self, *arguments):
         result = subprocess.run(
-            [sys.executable, __file__],
+            [sys.executable, __file__, *arguments],
             env={**os.environ, "TRITON_INTERPRET": "1"},
             capture_output=True,
             text=True,
             timeout=1800,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_fused_sequence_and_rollback_match_legacy(self):
+        self.run_interpreter()
+
+    def test_restore_conv_matches_the_strided_commit_copies(self):
+        output = self.run_interpreter("--restore")
+        for requests in range(1, 17):
+            self.assertIn(f"PASS gdn_restore_conv/b{requests} ", output)
 
 
-def run_checks(gpu=False, batch_checks=False, aot=None):
+def run_checks(gpu=False, batch_checks=False, aot=None, restore=False):
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
     from build_kernels import gdn_batch_variant, kernel_specs
@@ -259,6 +273,8 @@ def run_checks(gpu=False, batch_checks=False, aot=None):
         name: replace(specs[name], constants={**specs[name].constants, "FINAL_STATE_ONLY": True})
         for name in ("causal_conv1d_update", "fused_sigmoid_gating_delta_rule_update")
     }
+    # The commit restore runs at its shipped constants in the interpreter too.
+    specs["gdn_restore_conv"] = base["gdn_restore_conv"]
 
     def launch(name, grid, prefill=False, tiled=False, **arguments):
         spec = prefill_specs[name] if prefill else specs[name]
@@ -779,6 +795,63 @@ def run_checks(gpu=False, batch_checks=False, aot=None):
         assert_bits(recurrent[2:], initial_recurrent[2:])
         print(f"PASS gdn_chunk/t{length} recurrent within tolerance vs sequential", flush=True)
 
+    def check_restore():
+        restore = base["gdn_restore_conv"].constants
+        channels, stride, tokens = restore["CONV_DIM"], restore["CONV_STATE_STRIDE"], restore["SNAPSHOT_TOKENS"]
+        capacity = 16
+        rng = np.random.default_rng(20261109)
+
+        def strided_copies(conv, snapshots, slots, accepted):
+            """The per-request cuMemcpy2D the kernel replaces, CONV_DIM rows of 3 from pitch 3 to 7."""
+            touched = np.zeros(conv.shape, dtype=bool)
+            for slot, row in zip(slots, accepted):
+                source = (slot * tokens + row) * channels * 3
+                target = (slot + 1) * channels * stride
+                conv[target:target + channels * stride].reshape(channels, stride)[:, :3] = (
+                    snapshots[source:source + channels * 3].reshape(channels, 3)
+                )
+                touched[target:target + channels * stride].reshape(channels, stride)[:, :3] = True
+            return touched
+
+        seen = set()
+        for requests in range(1, capacity + 1):
+            # Random bits include NaN patterns, and the comparison below is on integers.
+            before = rng.integers(0, 1 << 16, size=(capacity + 1) * channels * stride, dtype=np.uint16)
+            snapshots = rng.integers(0, 1 << 16, size=capacity * tokens * channels * 3, dtype=np.uint16)
+            slots = rng.permutation(capacity)[:requests]
+            accepted = (np.arange(requests) + requests) % tokens
+            seen.update(accepted.tolist())
+            # Nibbles past the request count are never read; 0xF there would restore slot 15.
+            unused = (1 << 64) - (1 << (4 * requests))
+            packed_slots = sum(int(slot) << (4 * index) for index, slot in enumerate(slots)) | unused
+            packed_accepted = sum(int(row) << (4 * index) for index, row in enumerate(accepted)) | unused
+            conv = before.copy()
+            launch(
+                "gdn_restore_conv", (requests, -(-channels // restore["BLOCK_C"]), 1),
+                snapshot_ptr=snapshots, conv_state_ptr=conv,
+                slots=packed_slots, accepted=packed_accepted,
+            )
+            expected = before.copy()
+            touched = strided_copies(expected, snapshots, slots, accepted)
+            assert_bits(conv, expected, f"restore b{requests}")
+            assert int(touched.sum()) == requests * channels * 3
+            assert np.array_equal(conv[~touched], before[~touched]), "restore wrote outside the history columns"
+            changed = float((conv[touched] != before[touched]).mean())
+            assert changed > 0.99, f"restore b{requests} left {1 - changed:.3f} of its cells unwritten"
+            wrong_row = before.copy()
+            strided_copies(wrong_row, snapshots, slots, (accepted + 1) % tokens)
+            assert not np.array_equal(conv, wrong_row), "the comparison cannot tell snapshot rows apart"
+            print(
+                f"PASS gdn_restore_conv/b{requests} exact vs strided copies "
+                f"slots={slots.tolist()} accepted={accepted.tolist()}",
+                flush=True,
+            )
+        assert seen == set(range(tokens)), seen
+
+    if restore:
+        check_restore()
+        return
+
     if batch_checks:
         for batch in (1, 2, 8, 16):
             check_case([5] * batch, 20261104 + batch)
@@ -811,8 +884,12 @@ if __name__ == "__main__":
             aot = AotKernelGate(args.manifest, Path(directory))
             run_checks(gpu=True, aot=aot)
             run_checks(gpu=True, batch_checks=True, aot=aot)
+            run_checks(gpu=True, restore=True, aot=aot)
     elif os.environ.get("TRITON_INTERPRET") == "1":
-        run_checks()
-        run_checks(batch_checks=True)
+        if "--restore" in sys.argv:
+            run_checks(restore=True)
+        else:
+            run_checks()
+            run_checks(batch_checks=True)
     else:
         unittest.main()

@@ -1593,6 +1593,53 @@
     {
       "arguments": [
         {
+          "name": "snapshot_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "conv_state_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "slots",
+          "type": "u64"
+        },
+        {
+          "name": "accepted",
+          "type": "u64"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_C": 128,
+        "CONV_DIM": 10240,
+        "CONV_STATE_STRIDE": 7,
+        "SNAPSHOT_TOKENS": 5
+      },
+      "cubin": "gdn_restore_conv.cubin",
+      "entry_symbol": "gdn_restore_conv_kernel",
+      "grid": "(B, cdiv(10240, 128), 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "gdn_restore_conv",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "gdn_restore_conv.ptx",
+      "sha256": "35510e06b1e4b25173a51896b64d22e5b8ea83856996342169c399c0b85ced91",
+      "shared_memory_bytes": 0
+    },
+    {
+      "arguments": [
+        {
           "name": "conv_ptr",
           "type": "*bf16"
         },

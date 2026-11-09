@@ -463,6 +463,8 @@ pub(super) fn run_perf_with_executor(
         .map(|decode| (decode.request, tokens - 1))
         .collect();
     let step_once = |executor: &mut Layer0Executor<'_>| -> Result<StepTiming, ExecutorError> {
+        // Commits do not wait for the device; a timed step must start on an idle stream.
+        executor.stream.synchronize()?;
         let timing = if prefill {
             executor.bench_step_prefill(&batch)
         } else {

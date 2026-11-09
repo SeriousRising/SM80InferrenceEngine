@@ -319,7 +319,10 @@ step — accepted as a genuine near-tie.)
     fans it out device-to-device (one final stream sync per commit,
     replacing one event sync per GDN pool — 18 per rank), and a head
     step with per-row argmax no longer downloads the last row's argmax a
-    second time. The staging fence at the end of `stage_inputs` stays:
+    second time. (Superseded 2026-11-09: commit keeps positions on the
+    host, restores with one `gdn_restore_conv` launch per GDN pool and
+    does not sync; see `docs/batched-serving.md`.) The staging fence at
+    the end of `stage_inputs` stays:
     it is what releases the pinned staging buffers, and in peer mode it
     is also where the payload copy's completion is waited on.
     (Superseded by Unit PP below: the fence sync is gone; the step-end
@@ -348,7 +351,7 @@ step — accepted as a genuine near-tie.)
     a one-way probe falls back to the host path under `auto` and errors
     under `on`; a generation step and a full step of the same shape
     return identical mock outputs with only the snapshot copies missing;
-    a two-rank commit records zero event syncs and two stream syncs.
+    a two-rank commit records no event or stream sync.
 - **Capture-based drafter check (not done)**: the rank-1 capture records
   MTP *verify* steps (5 positions) but the overlay hooks decoder layers
   and the final head only — vLLM's draft tokens and MTP-layer tensors
