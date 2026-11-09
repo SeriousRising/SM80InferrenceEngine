@@ -328,6 +328,8 @@ fn run_e1_with_executor_and_bench(
     if benchmark_steps > 0 {
         let mut steps = Vec::with_capacity(benchmark_steps);
         for _ in 0..benchmark_steps {
+            // Commits do not wait for the device; a timed step must start on an idle stream.
+            executor.stream.synchronize()?;
             steps.push(executor.bench_step(&decodes)?);
             for handle in requests.iter().copied() {
                 executor.commit(handle, tokens - 1)?;

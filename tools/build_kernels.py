@@ -156,6 +156,12 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             4, 2, "(M, cdiv(10240, 128), 1)",
         ),
         KernelSpec(
+            "gdn_restore_conv", gdn.gdn_restore_conv_kernel,
+            {"snapshot_ptr": "*bf16", "conv_state_ptr": "*bf16", "slots": "u64", "accepted": "u64"},
+            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "SNAPSHOT_TOKENS": 5, "BLOCK_C": 128},
+            4, 2, "(B, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
             "gdn_unpack_qkv", gdn.gdn_unpack_qkv_kernel,
             {"conv_ptr": "*bf16", "q_ptr": "*bf16", "k_ptr": "*bf16", "v_ptr": "*bf16"},
             {"KEY_DIM": 2048, "VALUE_DIM": 6144, "CONV_DIM": 10240, "HEAD_DIM": 128},

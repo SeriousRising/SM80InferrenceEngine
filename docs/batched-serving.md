@@ -322,11 +322,20 @@ stage-1 schedule and per-rank kernel shapes remain unchanged.
   `cuStreamWaitEvent` on that exact event before B's first launch reuses the
   shared payload allocation. Joining the scoped worker drains group B before
   the next decode, prefill, release, or cancellation.
-- `commit_many` validates every entry before any restore, preserves sequential
-  state-restore order, uploads all 16 slot positions and synchronizes once per
-  rank. Both serial and pipelined decode delay commits until every group has
-  stepped, so each decode call has one position upload/fence per rank rather
-  than two per request.
+- `commit_many` validates every entry before any restore. Since the batched
+  commit restore (2026-11-09) it issues one `gdn_restore_conv` launch per GDN
+  pool for all of its decode entries, with the (slot, accepted) pairs packed
+  into two 64-bit launch scalars, in place of one strided copy per request and
+  pool. It uploads nothing and returns without synchronizing: the restores are
+  ordered on the rank's stream ahead of the next step. The unread device
+  position buffers and their upload are gone; positions are host state. Prefill
+  entries launch nothing and the PLE history stays one copy per request. An
+  older kernel directory fails at load with a rebuild message.
+  `tests/test_gdn_kernels.py --gpu --manifest <built dir>/manifest.json` compares
+  the built cubin's device output with a NumPy model of the strided copies.
+  The `commits` columns of the serving log now time the enqueue only, so judge
+  a commit change by step wall time and tok/s. Both serial and pipelined decode still delay commits until
+  every group has stepped.
 - Rank 1 downloads the compact argmax rows of an executor step in one copy.
   Thus serial decode has one argmax read per call and pipelined decode has one
   per group. Single-request non-MTP generation keeps its old last-row-only
@@ -358,8 +367,8 @@ ranks' request slots and staged token ids, and per-request host payload rows
 in every host/peer and serial/pipelined combination. Destination-and-length
 mock download matching allows those fixtures to interleave across pipeline
 threads. Other witnesses cover the exact peer copy event/stream/wait order,
-one argmax copy, committed position upload bytes and hybrid GDN fan-out,
-all-or-nothing `commit_many` validation, low-memory eager fallback, prefill
+one argmax copy, one commit restore launch per GDN pool with its packed
+(slot, accepted) pairs, all-or-nothing `commit_many` validation, low-memory eager fallback, prefill
 counter exclusion, long-context graph replay, and injected host/peer failures
 leaving every request releasable. Existing scheduler cancel and HTTP
 disconnect tests are unchanged and still pass. The full gates pass: Rust 265

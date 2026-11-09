@@ -1908,6 +1908,7 @@ pub(crate) mod mock {
                     "hc_gated_mix_chunks_kernel" => (3, &[]),
                     "gdn_conv_prepare_kernel" => (24, &[17, 18, 19, 20, 21]),
                     "gdn_recurrent_prepared_kernel" => (13, &[]),
+                    "gdn_restore_conv_kernel" => (4, &[]),
                     // W8A16 builds and the MoE tail, for the shared-expert
                     // buffer-flow checks.
                     "w8a16_gemm_kernel" | "w8a16_gemv_kernel" | "w8a16_gemv_silu_kernel" => {

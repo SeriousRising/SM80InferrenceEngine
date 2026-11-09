@@ -667,6 +667,44 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
     }
 }
 
+/// One commit restore launch: its snapshot pool, its conv pool and the (slot, accepted) pairs
+/// its two packed scalars carry.
+type Restore = (u64, u64, Vec<(usize, usize)>);
+
+/// Commit restore launches since the last `mock::clear_launches()`.
+fn restore_launches() -> Vec<Restore> {
+    mock::launches()
+        .into_iter()
+        .filter(|launch| launch.name == "gdn_restore_conv_kernel")
+        .map(|launch| {
+            assert_eq!(launch.grid[1..], [80, 1]);
+            let entries = launch.grid[0];
+            let pairs = (0..entries)
+                .map(|entry| {
+                    let nibble = |packed: u64| (packed >> (4 * entry) & 15) as usize;
+                    (nibble(launch.arguments[2]), nibble(launch.arguments[3]))
+                })
+                .collect();
+            for packed in &launch.arguments[2..] {
+                assert_eq!(
+                    packed.checked_shr(4 * entries).unwrap_or(0),
+                    0,
+                    "nibbles past the launched entries stay zero"
+                );
+            }
+            (launch.arguments[0], launch.arguments[1], pairs)
+        })
+        .collect()
+}
+
+/// Launches without the commit restores, for tests about a step's own launch list.
+fn step_launches() -> Vec<mock::LaunchRecord> {
+    mock::launches()
+        .into_iter()
+        .filter(|launch| launch.name != "gdn_restore_conv_kernel")
+        .collect()
+}
+
 fn golden(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
     let tiles = m.div_ceil(16);
     [
@@ -982,6 +1020,7 @@ fn fused_batch_gdn_routes_partial_commits_and_permuted_slots_across_steps() {
             .map(|(&slot, accepted)| (requests[slot], accepted))
             .collect();
         mock::clear_device_copies();
+        mock::clear_launches();
         if sweep % 2 == 0 {
             executor.commit_many(&commits).unwrap();
         } else {
@@ -989,21 +1028,22 @@ fn fused_batch_gdn_routes_partial_commits_and_permuted_slots_across_steps() {
                 executor.commit(request, accepted).unwrap();
             }
         }
-        let copies = mock::device_copies();
-        assert_eq!(copies.len(), 3);
+        assert!(mock::device_copies().is_empty());
         let pool = executor.states[0].gdn().unwrap();
+        let launches = restore_launches();
+        assert_eq!(launches.len(), if sweep % 2 == 0 { 1 } else { 3 });
+        let mut restored = Vec::new();
+        for (snapshots, conv, pairs) in launches {
+            assert_eq!(
+                (snapshots, conv),
+                (pool.conv_snapshots.address(), pool.conv.address())
+            );
+            restored.extend(pairs);
+        }
         for (logical, &slot) in order.iter().enumerate() {
             let accepted = accepts[logical];
             assert_eq!(executor.slots[slot].recurrent_index, accepted);
-            assert_eq!(
-                copies[logical].source,
-                pool.conv_snapshots.address()
-                    + ((slot * 5 + accepted) * CONV_HISTORY_ELEMENTS * 2) as u64
-            );
-            assert_eq!(
-                copies[logical].destination,
-                pool.conv.address() + ((slot + 1) * CONV_DIM * 7 * 2) as u64
-            );
+            assert_eq!(restored[logical], (slot, accepted));
             previous[slot] = accepted as i32;
         }
     }
@@ -1112,6 +1152,30 @@ fn fused_batch_gdn_requires_its_build_but_fused_exact_accepts_old_manifests() {
     .unwrap();
     assert!(matches!(load_with(&ctx, &package, &directory, &options),
         Err(ExecutorError::KernelHashMismatch(name)) if name == "gdn_recurrent_prepared/batch"));
+}
+
+#[test]
+fn load_reports_a_kernel_set_built_before_the_commit_restore() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(directory.0.join("manifest.json")).unwrap())
+            .unwrap();
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|kernel| kernel["name"] != "gdn_restore_conv");
+    std::fs::write(directory.0.join("manifest.json"), manifest.to_string()).unwrap();
+    let error = load_with(&ctx, &package, &directory, &ExecutorOptions::default())
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("no gdn_restore_conv (commit restore); rebuild the layer-0 kernel set"),
+        "{error}"
+    );
 }
 
 fn step_launches_hc(
@@ -1802,28 +1866,25 @@ fn commit_selects_only_the_requested_snapshot() {
         1
     );
     mock::clear_device_copies();
+    mock::clear_launches();
     executor.commit(request, 2).unwrap();
 
     let slot = executor.slots[0];
     assert_eq!(slot.recurrent_index, 2);
     assert_eq!(slot.position, 3);
     assert!(!slot.is_pending());
-    let copies = mock::device_copies();
-    assert_eq!(copies.len(), 1);
-    let source = executor.states[0].gdn().unwrap().conv_snapshots.address()
-        + (2 * CONV_HISTORY_ELEMENTS * 2) as u64;
-    let destination = executor.states[0].gdn().unwrap().conv.address() + (CONV_DIM * 7 * 2) as u64;
-    assert_eq!(copies[0].source, source);
-    assert_eq!(copies[0].destination, destination);
-    assert_eq!(copies[0].bytes, CONV_HISTORY_ELEMENTS * 2);
+    assert!(mock::device_copies().is_empty());
+    let pool = executor.states[0].gdn().unwrap();
+    let (snapshots, conv) = (pool.conv_snapshots.address(), pool.conv.address());
+    assert_eq!(restore_launches(), [(snapshots, conv, vec![(0, 2)])]);
     executor.step(&[decode(request, 1)]).unwrap();
     assert_eq!(
         executor.staging.recurrent_accepted.as_slice().unwrap()[0],
         3
     );
-    mock::clear_device_copies();
+    mock::clear_launches();
     executor.commit(request, 0).unwrap();
-    assert_eq!(mock::device_copies()[0].destination, destination);
+    assert_eq!(restore_launches(), [(snapshots, conv, vec![(0, 0)])]);
     assert!(matches!(
         executor.commit(request, 2),
         Err(ExecutorError::NoStep)
@@ -2435,7 +2496,8 @@ fn capture_mode_uses_spec_layout_and_one_token_parallel_step() {
     let benchmark = report.benchmark.unwrap();
     assert_eq!(benchmark.steps.len(), 2);
     assert!(benchmark.steps.iter().all(|step| step.kernels.len() == 29));
-    assert_eq!(mock::launches().len(), 87);
+    // Three steps, each followed by its commit's restore launch.
+    assert_eq!(mock::launches().len(), 3 * (29 + 1));
 }
 
 #[test]
@@ -2548,7 +2610,11 @@ fn e1_mock_path_reports_both_profiles() {
     .unwrap();
     assert!(report.fixed_tolerance_passed);
     assert!(report.vllm_envelope_passed);
-    assert_eq!(mock::launches().len(), 29);
+    assert_eq!(
+        mock::launches().len(),
+        29 + 1,
+        "the step and its commit restore"
+    );
     assert!(report.failures.is_empty());
 }
 
@@ -3779,30 +3845,35 @@ fn range_commit_restores_every_layer_and_the_ple_state() {
     assert_eq!(executor.slots[0].ngram_context, [248044; 2]);
     executor.step(&[decode(request, 3)]).unwrap();
     mock::clear_device_copies();
+    mock::clear_launches();
     executor.commit(request, 1).unwrap();
-    let copies = mock::device_copies();
-    // One conv restore per layer, then the accepted PLE snapshot into slot 0's
-    // state, then the position fan-out to the other two GDN pools.
-    assert_eq!(copies.len(), 6);
+    // One conv restore launch per layer; the only copy is the accepted PLE
+    // snapshot into slot 0's state.
     assert_eq!(
-        copies[4..]
-            .iter()
-            .map(|copy| copy.destination)
-            .collect::<Vec<_>>(),
-        (1..3)
-            .map(|layer| executor.states[layer].gdn().unwrap().position.address())
+        restore_launches(),
+        (0..3)
+            .map(|layer| {
+                let pool = executor.states[layer].gdn().unwrap();
+                (
+                    pool.conv_snapshots.address(),
+                    pool.conv.address(),
+                    vec![(0, 1)],
+                )
+            })
             .collect::<Vec<_>>()
     );
+    let copies = mock::device_copies();
+    assert_eq!(copies.len(), 1);
     let ple = executor.ple.as_ref().unwrap();
     assert_eq!(
-        copies[3].source,
+        copies[0].source,
         ple.snapshots.address() + (PLE_STATE_ELEMENTS * 2) as u64
     );
     assert_eq!(
-        copies[3].destination,
+        copies[0].destination,
         ple.state.address() + (PLE_STATE_ELEMENTS * 2) as u64
     );
-    assert_eq!(copies[3].bytes, PLE_STATE_ELEMENTS * 2);
+    assert_eq!(copies[0].bytes, PLE_STATE_ELEMENTS * 2);
     // Tokens 100 and 101 were accepted.
     assert_eq!(executor.slots[0].ngram_context, [100, 101]);
     assert_eq!(executor.slots[0].position, 2);
@@ -3847,12 +3918,14 @@ fn long_prefill_with_ple_hashes_all_rows_and_commits_only_final_history() {
     );
     assert_eq!(executor.scratch.output_tokens[0], 80);
     mock::clear_device_copies();
+    mock::clear_launches();
     // Prefill writes only the final state, so a partial commit is rejected.
     assert!(matches!(
         executor.commit(request, 78),
         Err(ExecutorError::InvalidAcceptance { maximum: 79 })
     ));
     executor.commit(request, 79).unwrap();
+    assert!(mock::launches().is_empty());
     assert_eq!(executor.committed_position(request).unwrap(), 79);
     assert_eq!(executor.slots[0].ngram_context, [178, 179]);
     assert_eq!(executor.slots[0].recurrent_index, 0);
@@ -3864,13 +3937,7 @@ fn long_prefill_with_ple_hashes_all_rows_and_commits_only_final_history() {
         .unwrap();
     assert_eq!(state_copy.source, ple.snapshots.address());
     assert_eq!(state_copy.bytes, PLE_STATE_ELEMENTS * 2);
-    for pool in executor.states.iter().filter_map(LayerPools::gdn) {
-        assert!(
-            copies
-                .iter()
-                .all(|copy| copy.destination != pool.conv.address())
-        );
-    }
+    assert_eq!(copies.len(), 1);
     executor.release(request).unwrap();
 }
 
@@ -4060,7 +4127,8 @@ fn e1_range_mock_compares_every_layer_and_the_ple_state() {
         files.0.join("expected.npz"),
     )
     .unwrap();
-    assert_eq!(mock::launches().len(), 3 * 29 + 3);
+    // Three PLE launches in the step, then one commit restore per GDN layer.
+    assert_eq!(mock::launches().len(), 3 * 29 + 3 + 3);
     assert!(!report.vllm_envelope_passed);
     assert_eq!(
         report.failures,
@@ -4582,31 +4650,29 @@ fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
     };
     assert_eq!(staged(&executor, 5), [6, 7, 8, 9, 10]);
     mock::clear_device_copies();
+    mock::clear_launches();
     executor.commit(request, 1).unwrap();
-    // One conv restore per GDN layer plus the PLE history; nothing touches the QSA caches.
-    let conv: Vec<_> = (0..3)
-        .map(|layer| {
-            executor.states[layer].gdn().unwrap().conv.address() + (2 * CONV_DIM * 7 * 2) as u64
-        })
-        .collect();
-    let copies = mock::device_copies();
-    // 3 conv restores + PLE history + position fan-out to the other two pools.
-    assert_eq!(copies.len(), 6);
+    // One conv restore launch per GDN layer and the PLE history copy; nothing
+    // touches the QSA caches.
     assert_eq!(
-        copies[4..]
-            .iter()
-            .map(|copy| copy.destination)
-            .collect::<Vec<_>>(),
-        (1..3)
-            .map(|layer| executor.states[layer].gdn().unwrap().position.address())
+        restore_launches(),
+        (0..3)
+            .map(|layer| {
+                let pool = executor.states[layer].gdn().unwrap();
+                (
+                    pool.conv_snapshots.address(),
+                    pool.conv.address(),
+                    vec![(1, 1)],
+                )
+            })
             .collect::<Vec<_>>()
     );
+    assert_eq!(mock::launches().len(), 3);
+    let copies = mock::device_copies();
+    assert_eq!(copies.len(), 1);
     assert_eq!(
-        copies[..3]
-            .iter()
-            .map(|copy| copy.destination)
-            .collect::<Vec<_>>(),
-        conv
+        copies[0].destination,
+        executor.ple.as_ref().unwrap().state.address() + (2 * PLE_STATE_ELEMENTS * 2) as u64
     );
     // Tokens 0..=1 accepted: the next step rewrites rejected positions 8.. from position 8.
     let output = executor.step(&[decode(request, 2)]).unwrap();
@@ -7520,7 +7586,7 @@ fn two_rank_generation_orders_payload_copies_and_commits_every_chunk() {
             call,
             Operation::MemoryAllocateHost | Operation::MemoryFreeHost
         )));
-        let launches = mock::launches();
+        let launches = step_launches();
         let rank0_launches = 24 * 29 + 1;
         assert_eq!(launches[rank0_launches - 1].name, "hc_combine_kernel");
         assert_eq!(launches.last().unwrap().name, "lm_argmax_kernel");
@@ -7663,7 +7729,7 @@ fn two_rank_generation_routes_pp_payload_at_splits_26_and_28() {
                 .any(|upload| upload.bytes == 2 * HC_WIDTH * 2),
             "rank 1 receives the [T,10240] HC payload at split {split}"
         );
-        let launches = mock::launches();
+        let launches = step_launches();
         assert_eq!(launches.last().unwrap().name, "lm_argmax_kernel");
         assert_eq!(
             launches
@@ -8616,7 +8682,7 @@ fn batched_generator_pipeline_matches_unpipelined_with_joins_and_leaves() {
 }
 
 #[test]
-fn batched_generator_downloads_argmax_once_and_uploads_positions_once_per_rank() {
+fn batched_generator_downloads_argmax_once_and_commits_without_uploads() {
     mock::reset();
     let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
     let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
@@ -8642,13 +8708,11 @@ fn batched_generator_downloads_argmax_once_and_uploads_positions_once_per_rank()
         !mock::downloads().contains(&std::mem::size_of::<i32>()),
         "no per-request argmax downloads"
     );
-    assert_eq!(
+    assert!(
         mock::uploads()
             .iter()
-            .filter(|upload| upload.bytes == MAX_REQUESTS * std::mem::size_of::<i64>())
-            .count(),
-        2,
-        "one position upload per rank"
+            .all(|upload| upload.bytes != MAX_REQUESTS * std::mem::size_of::<i64>()),
+        "commits upload no positions"
     );
     assert_eq!(generator.committed_positions(a).unwrap(), (3, 3));
     assert_eq!(generator.committed_positions(b).unwrap(), (3, 3));
@@ -10706,88 +10770,150 @@ fn batched_mtp_drafter_prefill_error_resolves_every_slot() {
 }
 
 #[test]
-fn commit_many_matches_sequential_commits() {
+fn commit_many_packs_sixteen_restores_into_the_launch_scalars() {
     let ctx = context();
     let package = hybrid_package();
     let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
-    let mut executor = load_range(
-        &ctx,
-        &package,
-        &directory,
-        &hybrid_options(&package, &table, &qsa),
-    )
-    .unwrap();
-    let requests: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
+    let options = ExecutorOptions {
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..MAX_REQUESTS)
+        .map(|_| executor.acquire().unwrap())
+        .collect();
     for &request in &requests {
         executor.initialize_fresh(request).unwrap();
     }
-    let (a, b, c, d) = (requests[0], requests[1], requests[2], requests[3]);
-    executor.step(&[decode(a, 1), decode(b, 1)]).unwrap();
-    mock::enable_upload_contents();
-    mock::clear_uploads();
+    let batch: Vec<_> = requests.iter().map(|&request| decode(request, 5)).collect();
+    executor.step_generation_timed(&batch).unwrap();
+    mock::clear_launches();
+    // Reverse order puts slot 15 in nibble 0 and slot 0 in bits 60..64.
+    let commits: Vec<_> = requests
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(entry, &request)| (request, entry % MAX_TOKENS))
+        .collect();
+    executor.commit_many(&commits).unwrap();
+
+    let expected: Vec<_> = (0..MAX_REQUESTS)
+        .map(|entry| (MAX_REQUESTS - 1 - entry, entry % MAX_TOKENS))
+        .collect();
+    let launches = restore_launches();
+    assert_eq!(launches.len(), 3);
+    for (_, _, pairs) in launches {
+        assert_eq!(pairs, expected);
+    }
+}
+
+#[test]
+fn commit_many_restores_decode_entries_with_one_launch_per_gdn_pool() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..6).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor.initialize_fresh(request).unwrap();
+    }
+    // Slot 4's prefill chunk stays pending while slots 5, 0 and 3 decode.
+    executor
+        .step_generation_prefill_timed(&[decode(requests[4], 7)])
+        .unwrap();
+    executor
+        .step_generation_timed(&[
+            decode(requests[5], 5),
+            decode(requests[0], 1),
+            decode(requests[3], 3),
+        ])
+        .unwrap();
     mock::clear_calls();
     mock::clear_device_copies();
-    executor.commit_many(&[(a, 0), (b, 0)]).unwrap();
-    let batched_syncs = mock::calls()
-        .iter()
-        .filter(|&&call| call == Operation::StreamSynchronize)
-        .count();
-    let batched_uploads = mock::uploads();
-    let upload_contents = mock::upload_contents();
-    let position_upload = batched_uploads
-        .iter()
-        .zip(&upload_contents)
-        .rfind(|(upload, _)| upload.bytes == MAX_REQUESTS * std::mem::size_of::<i64>())
-        .expect("commit_many uploads every slot position");
-    let expected_positions: Vec<u8> = executor
-        .slots
-        .iter()
-        .flat_map(|slot| slot.position.to_le_bytes())
-        .collect();
-    assert_eq!(position_upload.1, &expected_positions);
-    let gdn_positions: Vec<u64> = executor
+    mock::clear_launches();
+    executor
+        .commit_many(&[
+            (requests[4], 6),
+            (requests[3], 2),
+            (requests[5], 4),
+            (requests[0], 0),
+        ])
+        .unwrap();
+
+    let pools: Vec<_> = executor
         .states
         .iter()
         .filter_map(LayerPools::gdn)
-        .map(|pool| pool.position.address())
+        .map(|pool| (pool.conv_snapshots.address(), pool.conv.address()))
         .collect();
-    assert!(gdn_positions.len() > 1, "hybrid layers exercise fan-out");
-    let fan_outs: Vec<_> = mock::device_copies()
-        .into_iter()
-        .filter(|copy| copy.source == gdn_positions[0])
-        .collect();
-    assert_eq!(fan_outs.len(), gdn_positions.len() - 1);
-    assert!(
-        fan_outs
+    assert_eq!(pools.len(), 3, "the QSA layer has no pool to restore");
+    // One launch per pool carries every decode entry in commit order; the
+    // prefill entry already holds its committed history.
+    assert_eq!(mock::launches().len(), pools.len());
+    assert_eq!(
+        restore_launches(),
+        pools
             .iter()
-            .zip(&gdn_positions[1..])
-            .all(|(copy, destination)| {
-                copy.destination == *destination
-                    && copy.bytes == MAX_REQUESTS * std::mem::size_of::<i64>()
-            })
+            .map(|&(snapshots, conv)| (snapshots, conv, vec![(3, 2), (5, 4), (0, 0)]))
+            .collect::<Vec<_>>()
     );
-    executor.step(&[decode(c, 1), decode(d, 1)]).unwrap();
-    mock::clear_uploads();
-    mock::clear_calls();
-    executor.commit(c, 0).unwrap();
-    executor.commit(d, 0).unwrap();
-    let sequential_syncs = mock::calls()
-        .iter()
-        .filter(|&&call| call == Operation::StreamSynchronize)
-        .count();
-    let sequential_uploads = mock::uploads().len();
-    assert_eq!(executor.committed_position(a).unwrap(), 0);
+    // Nothing is uploaded or waited on; the per-request PLE histories are the only copies.
+    let calls = mock::calls();
+    for operation in [
+        Operation::StreamSynchronize,
+        Operation::EventSynchronize,
+        Operation::EventRecord,
+        Operation::CopyHostToDevice,
+    ] {
+        assert!(!calls.contains(&operation), "{operation:?}");
+    }
+    let ple_state = executor.ple.as_ref().unwrap().state.address();
     assert_eq!(
-        executor.committed_position(a).unwrap(),
-        executor.committed_position(c).unwrap()
+        mock::device_copies()
+            .iter()
+            .map(|copy| copy.destination)
+            .collect::<Vec<_>>(),
+        [4, 3, 5, 0].map(|slot| ple_state + ((slot + 1) * PLE_STATE_ELEMENTS * 2) as u64)
     );
     assert_eq!(
-        executor.committed_position(b).unwrap(),
-        executor.committed_position(d).unwrap()
+        [4, 3, 5, 0].map(|slot| executor.committed_position(requests[slot]).unwrap()),
+        [6, 2, 4, 0]
     );
-    assert_eq!(batched_syncs, 1);
-    assert_eq!(sequential_syncs, 2);
-    assert_eq!(batched_uploads.len() * 2, sequential_uploads);
+
+    executor
+        .step_generation_prefill_timed(&[decode(requests[1], 6)])
+        .unwrap();
+    mock::clear_launches();
+    executor.commit_many(&[(requests[1], 5)]).unwrap();
+    assert!(
+        mock::launches().is_empty(),
+        "a prefill commit restores nothing"
+    );
+
+    // Sequential commits restore the same pairs, one launch per pool each.
+    executor
+        .step_generation_timed(&[decode(requests[2], 2), decode(requests[5], 1)])
+        .unwrap();
+    mock::clear_launches();
+    executor.commit(requests[5], 0).unwrap();
+    executor.commit(requests[2], 1).unwrap();
+    assert_eq!(
+        restore_launches(),
+        [(5, 0), (2, 1)]
+            .iter()
+            .flat_map(|&pair| pools.iter().map(move |&(snapshots, conv)| (
+                snapshots,
+                conv,
+                vec![pair]
+            )))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(executor.committed_position(requests[5]).unwrap(), 5);
+    assert_eq!(executor.committed_position(requests[2]).unwrap(), 1);
     for request in requests {
         executor.release(request).unwrap();
     }
@@ -11115,8 +11241,7 @@ fn two_rank_peer_payload_skips_host_staging_and_snapshots() {
         );
     }
 
-    // Commit fan-out witness: one final stream sync per rank, and no
-    // per-GDN-pool event syncs (18 pools per rank before).
+    // Commit witness: neither rank waits on its stream.
     let step = generator
         .run_verify(vec![100; 2], vec![0; 2 * HC_WIDTH])
         .unwrap();
@@ -11124,20 +11249,8 @@ fn two_rank_peer_payload_skips_host_staging_and_snapshots() {
     mock::clear_calls();
     generator.commit(1).unwrap();
     let calls = mock::calls();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|call| **call == Operation::EventSynchronize)
-            .count(),
-        0
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|call| **call == Operation::StreamSynchronize)
-            .count(),
-        2
-    );
+    assert!(!calls.contains(&Operation::EventSynchronize));
+    assert!(!calls.contains(&Operation::StreamSynchronize));
     generator.release().unwrap();
 }
 
@@ -11286,7 +11399,7 @@ fn perf_step_runs_synthetic_steps_and_stamps_families() {
     assert_eq!(report.benchmark.kernel_launches_per_step, Some(29));
     assert_eq!(
         mock::device_copies().len(),
-        4 * 7 + 1,
+        4 * 6 + 1,
         "generation decode keeps HC/B-A copies but skips reference snapshots"
     );
     let kernels = &report.benchmark.steps[0].kernels;
@@ -13086,7 +13199,7 @@ fn perf_step_batches_several_requests() {
     .unwrap();
     assert_eq!(report.benchmark.steps.len(), 2);
     // Each timed step is one flattened 4 x 5 = 20-row, 4-request step.
-    let launches: Vec<_> = mock::launches()
+    let launches: Vec<_> = step_launches()
         .into_iter()
         .map(|launch| (launch.name, launch.grid))
         .collect();

@@ -99,3 +99,29 @@ def gdn_gated_rms_norm_kernel(
     normalized = core * tl.rsqrt(tl.sum(core * core, axis=0) / HEAD_DIM + eps) * weight
     result = normalized * tl.sigmoid(z)
     tl.store(out_ptr + token * VALUE_DIM + head * HEAD_DIM + offs, result.to(tl.bfloat16))
+
+
+@triton.jit
+def gdn_restore_conv_kernel(
+    snapshot_ptr,
+    conv_state_ptr,
+    slots: tl.uint64,
+    accepted: tl.uint64,
+    CONV_DIM: tl.constexpr,
+    CONV_STATE_STRIDE: tl.constexpr,
+    SNAPSHOT_TOKENS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    # Request i's slot and accepted snapshot row are nibble i of the two scalars, so a commit
+    # uploads no index buffer.
+    shift = (4 * tl.program_id(0)).to(tl.uint64)
+    slot = (slots >> shift).to(tl.int64) & 15
+    row = slot * SNAPSHOT_TOKENS + ((accepted >> shift).to(tl.int64) & 15)
+    channel = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = channel < CONV_DIM
+    for column in tl.static_range(3):
+        tl.store(
+            conv_state_ptr + (slot + 1) * CONV_DIM * CONV_STATE_STRIDE + channel * CONV_STATE_STRIDE + column,
+            tl.load(snapshot_ptr + row * CONV_DIM * 3 + channel * 3 + column, mask=mask),
+            mask=mask,
+        )
