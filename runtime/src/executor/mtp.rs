@@ -1,7 +1,8 @@
 //! Native MTP speculative decoding (docs/mtp.md): greedy acceptance, the
-//! `residual_linear_shared` glue (host norms, device FC GEMMs in the
-//! executor), and the layer-48 drafter that wraps a single-QSA-layer
-//! executor with rewind/rollback by position.
+//! `residual_linear_shared` glue (embedding norm on the host, hidden norm on
+//! the host or on device, device FC GEMMs in the executor), and the layer-48
+//! drafter that wraps a single-QSA-layer executor with rewind/rollback by
+//! position.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,18 +11,22 @@ use crate::host_tensors::HostTensors;
 
 use super::e1::{bf16_to_f32, f32_to_bf16};
 use super::{
-    DecodeRequest, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE, Layer0Executor, MAX_FLAT_ROWS,
-    MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER, MtpGlueInput, RMS_EPS, Request,
-    StepTiming,
+    DecodeRequest, DeviceMultiRows, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE,
+    Layer0Executor, MAX_FLAT_ROWS, MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER,
+    MTP_NORM_HIDDEN, MtpGlueInput, MtpHidden, RMS_EPS, Request, StepTiming,
 };
 
 /// Draft tokens per round at most: a verify step holds `MAX_TOKENS` rows.
 pub const MAX_DRAFTS: usize = MAX_TOKENS - 1;
 
-/// Host tensor names of the MTP glue norms in the drafter package (the FCs
-/// are device tensors the executor GEMMs against).
+/// Host tensor name of the embedding glue norm in the drafter package (the
+/// FCs are device tensors the executor GEMMs against; the hidden norm weight
+/// is `MTP_NORM_HIDDEN`, read here and uploaded by the executor).
 const NORM_EMBEDDING: &str = "mtp.pre_fc_norm_embedding.weight";
-const NORM_HIDDEN: &str = "mtp.pre_fc_norm_hidden.weight";
+
+/// Running sums the hidden norm keeps before pairing them up; the
+/// `mtp_hidden_norm` kernel's `LANES`.
+const HIDDEN_NORM_LANES: usize = 1024;
 
 /// Outcome of verifying one round of drafts against target argmax rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,13 +70,46 @@ pub fn greedy_accept(drafts: &[i32], target_argmax: &[i32]) -> Result<Accepted, 
 
 /// Gemma RMSNorm in f32: `x * rsqrt(mean(x^2) + eps) * (1 + w)`.
 fn gemma_rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    debug_assert_eq!(x.len(), weight.len());
     let mean_square = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-    let scale = (mean_square + eps).sqrt().recip();
+    scale_rows(x, weight, (mean_square + eps).sqrt().recip())
+}
+
+fn scale_rows(x: &[f32], weight: &[f32], scale: f32) -> Vec<f32> {
+    debug_assert_eq!(x.len(), weight.len());
     x.iter()
         .zip(weight)
         .map(|(v, w)| v * scale * (1.0 + w))
         .collect()
+}
+
+/// `rsqrt(mean(x^2) + eps)` of a hidden row, operation for operation what
+/// the `mtp_hidden_norm` kernel computes (kernels/layer0/hc.py), so a row
+/// normed here and a row normed on device are bit-identical. The kernel
+/// cannot follow [`gemma_rms_norm`]: Triton's sm_80 build has no correctly
+/// rounded divide or sqrt and no fixed order for a 10,240-term sum. Hence
+/// the lane sums paired in a fixed order, the multiply by `1 / len` and the
+/// three Newton steps, which use only single f32 multiplies and adds.
+fn hidden_norm_scale(x: &[f32], eps: f32) -> f32 {
+    debug_assert!(x.len().is_multiple_of(HIDDEN_NORM_LANES));
+    let mut lanes = [0.0f32; HIDDEN_NORM_LANES];
+    for chunk in x.as_chunks::<HIDDEN_NORM_LANES>().0 {
+        for (lane, v) in lanes.iter_mut().zip(chunk) {
+            *lane += v * v;
+        }
+    }
+    let mut width = HIDDEN_NORM_LANES;
+    while width > 1 {
+        width /= 2;
+        for pair in 0..width {
+            lanes[pair] = lanes[2 * pair] + lanes[2 * pair + 1];
+        }
+    }
+    let mean = lanes[0] * (1.0 / x.len() as f32) + eps;
+    let mut scale = f32::from_bits(0x5F37_59DFu32.wrapping_sub(mean.to_bits() >> 1));
+    for _ in 0..3 {
+        scale = scale * (1.5 - 0.5 * mean * scale * scale);
+    }
+    scale
 }
 
 fn bf16_round(values: &[f32]) -> Vec<u16> {
@@ -100,9 +138,12 @@ fn host_bf16(host: &HostTensors, name: &str, elements: usize) -> Result<Vec<f32>
 }
 
 /// The host half of the MTP input fusion (mtp.py:366-380): embedding gather
-/// plus the two Gemma RMSNorms (elementwise, microseconds). The FC GEMMs run
-/// on device in the executor — host f32 GEMVs measured ~78 ms per 5-row
-/// absorb on the desktop, essentially the whole draft cost on VM131.
+/// plus the Gemma RMSNorms. The embedding norm always runs here. The hidden
+/// norm runs here only for rows that are already on the host (prefill
+/// absorbs, the serial drafter); batched decode norms them on device with
+/// the same arithmetic ([`hidden_norm_scale`]). The FC GEMMs run on device
+/// in the executor — host f32 GEMVs measured ~78 ms per 5-row absorb on the
+/// desktop, essentially the whole draft cost on VM131.
 /// Math is f32 with BF16 rounding at every point vLLM stores a BF16 tensor.
 pub struct MtpGlue {
     host: Arc<HostTensors>,
@@ -125,7 +166,7 @@ impl MtpGlue {
         Ok(Self {
             vocab: shape[0] as i64,
             norm_embedding: host_bf16(&host, NORM_EMBEDDING, HIDDEN_SIZE)?,
-            norm_hidden: host_bf16(&host, NORM_HIDDEN, HC_WIDTH)?,
+            norm_hidden: host_bf16(&host, MTP_NORM_HIDDEN, HC_WIDTH)?,
             host,
         })
     }
@@ -149,7 +190,40 @@ impl MtpGlue {
             .collect())
     }
 
-    /// Normed glue rows for `token_ids` with multi-stream hidden rows
+    /// `pre_fc_norm_embedding` rows `[tokens, 2560]` for `token_ids`.
+    fn normed_embed(&self, token_ids: &[i64]) -> Result<Vec<u16>, ExecutorError> {
+        let mut normed = Vec::with_capacity(token_ids.len() * HIDDEN_SIZE);
+        for &id in token_ids {
+            normed.extend(bf16_round(&gemma_rms_norm(
+                &self.embed(id)?,
+                &self.norm_embedding,
+                RMS_EPS,
+            )));
+        }
+        Ok(normed)
+    }
+
+    /// `pre_fc_norm_hidden` rows for `tokens` multi-stream rows
+    /// `multi_bf16` (`[tokens, 10240]`) that are already on the host.
+    fn normed_hidden(&self, tokens: usize, multi_bf16: &[u16]) -> Result<Vec<u16>, ExecutorError> {
+        if multi_bf16.len() != tokens * HC_WIDTH {
+            return Err(ExecutorError::InvalidBatch(
+                "MTP glue needs one multi-stream row per token".to_owned(),
+            ));
+        }
+        let mut normed = Vec::with_capacity(multi_bf16.len());
+        for row in multi_bf16.as_chunks::<HC_WIDTH>().0 {
+            let hidden = widen(row);
+            normed.extend(bf16_round(&scale_rows(
+                &hidden,
+                &self.norm_hidden,
+                hidden_norm_scale(&hidden, RMS_EPS),
+            )));
+        }
+        Ok(normed)
+    }
+
+    /// Normed glue rows for `token_ids` with host multi-stream hidden rows
     /// `multi_bf16` (`[tokens, 10240]`), ready for the executor's device
     /// FC GEMMs (`DecodeRequest::mtp_glue`).
     pub fn prepare(
@@ -157,29 +231,9 @@ impl MtpGlue {
         token_ids: &[i64],
         multi_bf16: &[u16],
     ) -> Result<MtpGlueInput, ExecutorError> {
-        if multi_bf16.len() != token_ids.len() * HC_WIDTH {
-            return Err(ExecutorError::InvalidBatch(
-                "MTP glue needs one multi-stream row per token".to_owned(),
-            ));
-        }
-        let mut normed_embed_bf16 = Vec::with_capacity(token_ids.len() * HIDDEN_SIZE);
-        let mut normed_hidden_bf16 = Vec::with_capacity(multi_bf16.len());
-        for (index, &id) in token_ids.iter().enumerate() {
-            normed_embed_bf16.extend(bf16_round(&gemma_rms_norm(
-                &self.embed(id)?,
-                &self.norm_embedding,
-                RMS_EPS,
-            )));
-            let hidden = widen(&multi_bf16[index * HC_WIDTH..(index + 1) * HC_WIDTH]);
-            normed_hidden_bf16.extend(bf16_round(&gemma_rms_norm(
-                &hidden,
-                &self.norm_hidden,
-                RMS_EPS,
-            )));
-        }
         Ok(MtpGlueInput {
-            normed_embed_bf16,
-            normed_hidden_bf16,
+            hidden: MtpHidden::HostNormed(self.normed_hidden(token_ids.len(), multi_bf16)?),
+            normed_embed_bf16: self.normed_embed(token_ids)?,
         })
     }
 }
@@ -244,9 +298,10 @@ pub struct DraftStep {
     /// Draft token per row (device argmax of the selected draft lm_head).
     pub argmax: Vec<i32>,
     /// Pre-mixer multi rows `[tokens, 10240]` for the next draft step.
+    /// Empty from the batched drafter, whose rows stay on device.
     pub multi_bf16: Vec<u16>,
     pub timing: StepTiming,
-    /// Host time for embedding gather + the two norms (FCs are device GEMMs
+    /// Host time for embedding gather + host norms (FCs are device GEMMs
     /// inside `timing`).
     pub glue_seconds: f64,
     /// Host wall time of this step's executor commit (position advance).
@@ -534,23 +589,34 @@ impl<'ctx> MtpDrafter<'ctx> {
     }
 }
 
+/// The target's multi rows for one request of a batched absorb, one per
+/// token.
+#[derive(Clone, Copy, Debug)]
+pub enum TargetMulti<'a> {
+    /// Rows on the host (prefill chunks), `[tokens, 10240]`.
+    Host(&'a [u16]),
+    /// Rows a step left on device (decode rounds and chained drafts).
+    Device(DeviceMultiRows),
+}
+
 /// One request's inputs to a batched target-hidden (absorb) step: the same
 /// `(next_token_ids, target_multi)` pair [`MtpDrafter::absorb`] takes, for
 /// one drafter slot.
 pub struct DraftBatchInput<'a> {
     pub request: Request,
     pub next_token_ids: &'a [i64],
-    pub target_multi: &'a [u16],
+    pub target_multi: TargetMulti<'a>,
 }
 
 /// One request's inputs to [`BatchedMtpDrafter::draft_next_round`]: its
 /// verify outcome, the drafts that were verified, and its verify multi
-/// rows (the batched form of [`draft_next_round`]'s arguments).
+/// rows, still on rank 1's device (the batched form of
+/// [`draft_next_round`]'s arguments).
 pub struct DraftNextInput<'a> {
     pub request: Request,
     pub accepted: &'a Accepted,
     pub drafts: &'a [i32],
-    pub verify_multi_bf16: &'a [u16],
+    pub verify_multi: DeviceMultiRows,
 }
 
 /// Multi-request counterpart of [`MtpDrafter`] for batched MTP serving
@@ -566,6 +632,12 @@ pub struct DraftNextInput<'a> {
 /// 1-row-per-request step (uniform, so it keys into its own graph
 /// bucket). Opt-in batched prompt absorb uses the same flattened,
 /// final-state-only prefill path as the target, capped at 80 rows total.
+///
+/// Hidden rows stay on device on the decode path: a decode absorb reads
+/// rank 1's verify rows and a chained step reads this executor's previous
+/// rows, both normed by `mtp_hidden_norm`, and no step downloads multi
+/// rows. Only a prefill absorb, whose rows the target already downloaded,
+/// norms on the host. The host keeps the argmax ids and the embedding norm.
 ///
 /// Error contract: a failed step resolves every involved pending step
 /// before the error returns (as [`MtpDrafter::step_rows`] does for one
@@ -631,10 +703,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     /// multi)` entry contributes its rows to a single generation step,
     /// then every request commits all of its rows via `commit_many`.
     /// The caller owns rewind/base accounting. Per-request `DraftStep`s
-    /// share the step's timing (only argmax/multi are consumed batched).
+    /// share the step's timing (only argmax is consumed batched).
     fn step_rows_batched(
         &mut self,
-        rows: &[(Request, &[i64], &[u16])],
+        rows: &[(Request, &[i64], TargetMulti<'_>)],
         prefill: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         if rows.is_empty() || rows.len() > MAX_REQUESTS {
@@ -656,24 +728,28 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         let started = Instant::now();
         let glue_started = Instant::now();
         let mut batch = Vec::with_capacity(rows.len());
-        for &(request, token_ids, multi_bf16) in rows {
+        for &(request, token_ids, multi) in rows {
+            let hidden = match multi {
+                TargetMulti::Host(multi_bf16) => {
+                    MtpHidden::HostNormed(self.glue.normed_hidden(token_ids.len(), multi_bf16)?)
+                }
+                TargetMulti::Device(rows) => MtpHidden::Device(rows),
+            };
             batch.push(DecodeRequest {
                 request,
                 tokens_bf16: Vec::new(),
                 token_ids: Vec::new(),
                 entry_pending: None,
                 layer_inputs: Vec::new(),
-                mtp_glue: Some(self.glue.prepare(token_ids, multi_bf16)?),
+                mtp_glue: Some(MtpGlueInput {
+                    normed_embed_bf16: self.glue.normed_embed(token_ids)?,
+                    hidden,
+                }),
                 device_inputs: false,
             });
         }
         let glue_seconds = glue_started.elapsed().as_secs_f64();
-        let stepped = if prefill {
-            self.executor.step_generation_prefill_timed(&batch)
-        } else {
-            self.executor.step_generation_timed(&batch)
-        };
-        let (output, timing) = match stepped {
+        let (output, timing) = match self.executor.step_generation_keep_multi(&batch, prefill) {
             Ok(stepped) => stepped,
             Err(error) => {
                 for &(request, _, _) in rows {
@@ -687,12 +763,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .map(|&(request, ids, _)| (request, ids.len() - 1))
             .collect();
         for (result, (_, token_ids, _)) in output.requests.iter().zip(rows) {
-            if result.argmax.len() != token_ids.len()
-                || result.multi_bf16.len() != token_ids.len() * HC_WIDTH
-            {
+            if result.argmax.len() != token_ids.len() {
                 self.executor.commit_many(&commits)?;
                 return Err(ExecutorError::InvalidBatch(
-                    "the drafter step returned no per-token argmax/multi rows".to_owned(),
+                    "the drafter step returned no per-token argmax rows".to_owned(),
                 ));
             }
         }
@@ -705,7 +779,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|result| DraftStep {
                 argmax: result.argmax.clone(),
-                multi_bf16: result.multi_bf16.clone(),
+                multi_bf16: Vec::new(),
                 timing: timing.clone(),
                 glue_seconds,
                 commit_seconds,
@@ -726,7 +800,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         let mut steps = self.absorb_batched(&[DraftBatchInput {
             request,
             next_token_ids,
-            target_multi,
+            target_multi: TargetMulti::Host(target_multi),
         }])?;
         Ok(steps.pop().expect("one absorb input"))
     }
@@ -758,7 +832,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             let base = self.base_positions[input.request.slot_index()];
             self.executor.rewind(input.request, base)?;
         }
-        let rows: Vec<(Request, &[i64], &[u16])> = inputs
+        let rows: Vec<(Request, &[i64], TargetMulti<'_>)> = inputs
             .iter()
             .map(|input| (input.request, input.next_token_ids, input.target_multi))
             .collect();
@@ -783,7 +857,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             &[DraftBatchInput {
                 request,
                 next_token_ids,
-                target_multi,
+                target_multi: TargetMulti::Host(target_multi),
             }],
             drafts,
         )?;
@@ -814,6 +888,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
 
     /// Chains drafts from an absorb that has already committed. The first
     /// draft is each absorb's last argmax row; later positions step together.
+    /// Each chained step reads the previous step's last multi row per request
+    /// on device, so the absorb must be this drafter's latest step for every
+    /// listed request.
     pub fn draft_chains_batched(
         &mut self,
         absorbed: Vec<(Request, DraftStep)>,
@@ -825,7 +902,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
 
     fn draft_chains_batched_with_hook(
         &mut self,
-        mut absorbed: Vec<(Request, DraftStep)>,
+        absorbed: Vec<(Request, DraftStep)>,
         draft_count: usize,
         on_draft: &mut dyn FnMut(Request, &[i32]),
     ) -> Result<(Vec<Vec<i32>>, DraftPhaseTiming), ExecutorError> {
@@ -852,23 +929,15 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 .iter()
                 .map(|tokens| [i64::from(*tokens.last().expect("drafts"))])
                 .collect();
-            let last_rows: Vec<Vec<u16>> = absorbed
-                .iter()
-                .map(|(_, step)| step.multi_bf16[step.multi_bf16.len() - HC_WIDTH..].to_vec())
-                .collect();
-            let rows: Vec<(Request, &[i64], &[u16])> = absorbed
-                .iter()
-                .zip(&tokens)
-                .zip(&last_rows)
-                .map(|(((request, _), token), row)| (*request, token.as_slice(), row.as_slice()))
-                .collect();
+            let mut rows = Vec::with_capacity(absorbed.len());
+            for ((request, _), token) in absorbed.iter().zip(&tokens) {
+                let previous = self.executor.device_multi_rows(*request)?.last();
+                rows.push((*request, token.as_slice(), TargetMulti::Device(previous)));
+            }
             let steps = self.step_rows_batched(&rows, false)?;
             phases.add_step(&steps[0]);
-            for ((tokens, (_, previous)), step) in
-                drafts.iter_mut().zip(absorbed.iter_mut()).zip(steps)
-            {
+            for (tokens, step) in drafts.iter_mut().zip(steps) {
                 tokens.push(step.argmax[0]);
-                *previous = step;
             }
             for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
                 on_draft(*request, tokens);
@@ -879,8 +948,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
 
     /// Batched [`draft_next_round`]: every listed slot absorbs its
     /// `accepted.count + 1` newly committed positions (drafts accepted,
-    /// then the bonus; the verify step's first `count + 1` multi rows),
-    /// then all slots chain to `draft_count` drafts together.
+    /// then the bonus; the verify step's first `count + 1` multi rows,
+    /// read on rank 1's device), then all slots chain to `draft_count`
+    /// drafts together.
     pub fn draft_next_round(
         &mut self,
         inputs: &[DraftNextInput<'_>],
@@ -904,29 +974,30 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             )));
         }
         let mut next_ids: Vec<Vec<i64>> = Vec::with_capacity(inputs.len());
+        let mut multi = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let rows = input.accepted.count + 1;
-            if input.drafts.len() < input.accepted.count
-                || input.verify_multi_bf16.len() < rows * HC_WIDTH
-            {
+            let rows = input
+                .drafts
+                .get(..input.accepted.count)
+                .zip(input.verify_multi.prefix(input.accepted.count + 1));
+            let Some((accepted_drafts, rows)) = rows else {
                 return Err(ExecutorError::InvalidBatch(
                     "verify step returned too few multi rows to draft from".to_owned(),
                 ));
-            }
-            let mut ids: Vec<i64> = input.drafts[..input.accepted.count]
-                .iter()
-                .map(|id| i64::from(*id))
-                .collect();
+            };
+            let mut ids: Vec<i64> = accepted_drafts.iter().map(|id| i64::from(*id)).collect();
             ids.push(i64::from(input.accepted.bonus));
             next_ids.push(ids);
+            multi.push(rows);
         }
         let batch: Vec<DraftBatchInput<'_>> = inputs
             .iter()
             .zip(&next_ids)
-            .map(|(input, ids)| DraftBatchInput {
+            .zip(multi)
+            .map(|((input, ids), rows)| DraftBatchInput {
                 request: input.request,
                 next_token_ids: ids,
-                target_multi: &input.verify_multi_bf16[..ids.len() * HC_WIDTH],
+                target_multi: TargetMulti::Device(rows),
             })
             .collect();
         let steps = self.absorb_batched(&batch)?;
@@ -1036,6 +1107,57 @@ mod tests {
         ];
         for (actual, expected) in actual.iter().zip(expected) {
             assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+        }
+    }
+
+    /// The golden rows of tests/test_hc_elementwise_kernels.py
+    /// (`mtp_norm_golden_inputs`), which asserts this digest for the
+    /// `mtp_hidden_norm` kernel and for its NumPy model: the host norm
+    /// and the device norm agree bit for bit.
+    #[test]
+    fn hidden_norm_matches_the_device_kernel_golden_rows() {
+        let bits = |seed: u32, exponent: u32, spread: u32| -> Vec<u16> {
+            (0..HC_WIDTH as u32)
+                .map(|index| {
+                    let mixed = (index * 40503 + seed) ^ (index >> 3);
+                    let exponent = exponent + (mixed >> 7) % spread;
+                    ((mixed & 0x8000) | (exponent << 7) | (mixed & 0x7F)) as u16
+                })
+                .collect()
+        };
+        let weight = widen(&bits(977, 0x78, 4));
+        let mut bytes = Vec::new();
+        for (row, exponent) in [0x30, 0x7A, 0xA8].into_iter().enumerate() {
+            let x = widen(&bits(2971 * row as u32, exponent, 8));
+            let normed = bf16_round(&scale_rows(&x, &weight, hidden_norm_scale(&x, RMS_EPS)));
+            bytes.extend(normed.iter().flat_map(|value| value.to_le_bytes()));
+        }
+        let digest: String = crate::execution_package::sha256(&bytes)
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "95a9a8597d311b4565620c51db4bd4a23b4a5d17fc8980d3fd0e4fc15e79c278"
+        );
+    }
+
+    /// The digest above shows the two norms are equal, not that they are
+    /// right: the Newton scale must also be the reciprocal root.
+    #[test]
+    fn hidden_norm_scale_is_the_reciprocal_root_mean_square() {
+        for magnitude in [0.0f32, 1e-20, 1e-6, 0.03, 1.0, 40.0, 1e6, 1e15] {
+            let x: Vec<f32> = (0..HC_WIDTH)
+                .map(|index| magnitude * ((index % 97) as f32 - 48.0))
+                .collect();
+            let mean_square = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len() as f64;
+            let exact = (mean_square + f64::from(RMS_EPS)).sqrt().recip();
+            let scale = f64::from(hidden_norm_scale(&x, RMS_EPS));
+            assert!(
+                ((scale - exact) / exact).abs() < 1e-6,
+                "magnitude {magnitude}: {scale} vs {exact}"
+            );
         }
     }
 

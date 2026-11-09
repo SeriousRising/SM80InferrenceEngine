@@ -10,7 +10,7 @@ Build and export these once from a main checkout on VM131. Paths are relative to
 
 | Artifact | How | Notes |
 | --- | --- | --- |
-| `../build/kernels/layer0` | `tools/build_kernels.py --set layer0` in the `qwen38-pp2:rebuilt` image (mount the real `.local` as `/repo/.local` and set `TRITON_CACHE_DIR` there) | 35 kernels on main |
+| `../build/kernels/layer0` | `tools/build_kernels.py --set layer0` in the `qwen38-pp2:rebuilt` image (mount the real `.local` as `/repo/.local` and set `TRITON_CACHE_DIR` there) | 36 kernels |
 | `../build/kernels/qsa` | `tools/build_kernels.py --set qsa` | |
 | `../build/kernels/marlin_moe` | `tools/build_kernels.py --set marlin_moe` with `--env NVCC=/usr/local/cuda/bin/nvcc` | includes the warp align kernel |
 | `../build/kernels/marlin_dense` | `tools/build_kernels.py --set marlin_dense` with nvcc | wide tiles need this set |

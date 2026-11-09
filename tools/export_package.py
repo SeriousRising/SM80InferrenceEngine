@@ -919,9 +919,10 @@ def build_head(
 
 MTP_PACKAGE_LAYER = 48
 
-# Host-side MTP glue tensors (docs/mtp.md): read by the drafter's host norms/FCs.
-# Norms stay on the host (elementwise); the FCs are device tensors the
-# executor GEMMs against in the step (host GEMVs measured ~78 ms/absorb).
+# Host-side MTP glue tensors (docs/mtp.md): read by the drafter's host norms.
+# The executor also uploads the hidden norm weight for its device norm. The
+# FCs are device tensors the executor GEMMs against in the step (host GEMVs
+# measured ~78 ms/absorb).
 MTP_GLUE_HOST_TENSORS = (
     "mtp.pre_fc_norm_embedding.weight",
     "mtp.pre_fc_norm_hidden.weight",

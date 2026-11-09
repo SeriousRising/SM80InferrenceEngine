@@ -1178,6 +1178,45 @@ fn load_reports_a_kernel_set_built_before_the_commit_restore() {
     );
 }
 
+#[test]
+fn load_reports_a_kernel_set_built_before_the_drafter_hidden_norm() {
+    let ctx = context();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(directory.0.join("manifest.json")).unwrap())
+            .unwrap();
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|kernel| kernel["name"] != "mtp_hidden_norm");
+    std::fs::write(directory.0.join("manifest.json"), manifest.to_string()).unwrap();
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let error = load_range(&ctx, &package, &directory, &options)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("no mtp_hidden_norm (drafter hidden norm); rebuild the layer-0 kernel set"),
+        "{error}"
+    );
+    // Only the drafter launches it: the other ranks still load.
+    load_with(
+        &ctx,
+        &tiny_package(),
+        &directory,
+        &ExecutorOptions::default(),
+    )
+    .unwrap();
+}
+
 fn step_launches_hc(
     batch: usize,
     tokens: usize,
@@ -6929,7 +6968,10 @@ fn mtp_glue_stages_normed_rows_byte_exact() {
         }
     }
     let prepared = glue.prepare(&[1, 2], &multi).unwrap();
-    assert!(prepared.normed_hidden_bf16.iter().any(|bits| *bits != 0));
+    let MtpHidden::HostNormed(normed_hidden) = &prepared.hidden else {
+        panic!("host rows are normed on the host");
+    };
+    assert!(normed_hidden.iter().any(|bits| *bits != 0));
 
     let request = executor.acquire().unwrap();
     executor.initialize_fresh(request).unwrap();
@@ -6945,7 +6987,7 @@ fn mtp_glue_stages_normed_rows_byte_exact() {
     executor.step_generation_timed(&[decode]).unwrap();
     assert_eq!(
         &executor.staging.inputs.as_slice().unwrap()[..2 * HC_WIDTH],
-        &prepared.normed_hidden_bf16[..]
+        &normed_hidden[..]
     );
     assert_eq!(
         &executor.staging.pending_block.as_slice().unwrap()[..2 * HIDDEN_SIZE],
@@ -8820,6 +8862,7 @@ fn batched_mtp_verify_accepts_each_request_and_commits_its_count() {
         queue_verify_argmax(&generator, &[5, 0, 0, 0, 0, 2, 3, 4, 5, 6, 3, 4, 7, 0, 0]);
         mock::clear_launches();
         mock::clear_peer_copies();
+        let downloads_before = mock::downloads().len();
         let outcomes = generator
             .verify_step(&[
                 (requests[0], 7, &drafts_a),
@@ -8827,6 +8870,16 @@ fn batched_mtp_verify_accepts_each_request_and_commits_its_count() {
                 (requests[2], 5, &drafts_c),
             ])
             .unwrap();
+        // The 15 verify multi rows stay on rank 1's device: the only
+        // download that large is rank 0's payload in host mode.
+        assert_eq!(
+            mock::downloads()[downloads_before..]
+                .iter()
+                .filter(|bytes| **bytes == 15 * HC_WIDTH * 2)
+                .count(),
+            usize::from(!peer),
+            "peer={peer}"
+        );
         assert!(
             mock::launches()
                 .iter()
@@ -8843,7 +8896,19 @@ fn batched_mtp_verify_accepts_each_request_and_commits_its_count() {
         assert_eq!(outcomes[0].accepted.emitted, [5]);
         assert_eq!(outcomes[1].accepted.emitted, [2, 3, 4, 5, 6]);
         assert_eq!(outcomes[2].accepted.emitted, [3, 4, 7]);
-        assert!(outcomes.iter().all(|o| o.multi_bf16.len() == 5 * HC_WIDTH));
+        let rank1 = generator.rank1_executor();
+        for (index, outcome) in outcomes.iter().enumerate() {
+            assert_eq!(
+                outcome.multi,
+                DeviceMultiRows {
+                    buffer: rank1.scratch.streams_a.address(),
+                    context: ctx1.raw_handle(),
+                    first_row: index * 5,
+                    rows: 5,
+                },
+                "peer={peer}"
+            );
+        }
         // Committed position = prefill position (2) + accepted + 1 per
         // request: a count±1 commit mutation lands on the wrong slot
         // position here.
@@ -8921,18 +8986,14 @@ fn batched_mtp_verify_routes_each_requests_verify_rows() {
         assert_eq!(outcomes[1].accepted.count, 0, "peer={peer}");
         let payload_bytes = 2 * 5 * HC_WIDTH * 2;
         let expected_downloads = if peer {
-            vec![10 * std::mem::size_of::<i32>(), payload_bytes]
+            vec![10 * std::mem::size_of::<i32>()]
         } else {
-            vec![
-                payload_bytes,
-                10 * std::mem::size_of::<i32>(),
-                payload_bytes,
-            ]
+            vec![payload_bytes, 10 * std::mem::size_of::<i32>()]
         };
         assert_eq!(
             mock::downloads(),
             expected_downloads,
-            "one compact payload download per rank plus one argmax: peer={peer}"
+            "rank 0's host payload and one argmax; the multi rows stay on device: peer={peer}"
         );
         // Each slot staged its own [current, drafts...] rows on both
         // ranks: a cross-request token/draft swap fails here.
@@ -9093,9 +9154,10 @@ fn batched_test_drafter(ctx: &Context) -> super::mtp::BatchedMtpDrafter<'_> {
 
 #[test]
 fn batched_mtp_drafter_slots_absorb_draft_and_rewind_independently() {
-    use super::mtp::{Accepted, DraftBatchInput, DraftNextInput};
+    use super::mtp::{Accepted, DraftBatchInput, DraftNextInput, TargetMulti};
     let ctx = context();
     let mut drafter = batched_test_drafter(&ctx);
+    let verify = ctx.allocate::<u16>(10 * HC_WIDTH).unwrap();
     let a = drafter.admit().unwrap();
     let b = drafter.admit().unwrap();
     assert_ne!(a.slot_index(), b.slot_index());
@@ -9110,12 +9172,12 @@ fn batched_mtp_drafter_slots_absorb_draft_and_rewind_independently() {
             DraftBatchInput {
                 request: a,
                 next_token_ids: &[1, 2, 3],
-                target_multi: &multi(3),
+                target_multi: TargetMulti::Host(&multi(3)),
             },
             DraftBatchInput {
                 request: b,
                 next_token_ids: &[4, 5],
-                target_multi: &multi(2),
+                target_multi: TargetMulti::Host(&multi(2)),
             },
         ])
         .unwrap();
@@ -9150,13 +9212,13 @@ fn batched_mtp_drafter_slots_absorb_draft_and_rewind_independently() {
                     request: a,
                     accepted: &accepted_a,
                     drafts: &[1, 2, 3, 4],
-                    verify_multi_bf16: &multi(5),
+                    verify_multi: verify_rows(&ctx, &verify, 0, 5),
                 },
                 DraftNextInput {
                     request: b,
                     accepted: &accepted_b,
                     drafts: &[2, 3, 4, 5],
-                    verify_multi_bf16: &multi(5),
+                    verify_multi: verify_rows(&ctx, &verify, 5, 5),
                 },
             ],
             4,
@@ -9193,7 +9255,7 @@ fn batched_mtp_drafter_slots_absorb_draft_and_rewind_independently() {
 
 #[test]
 fn batched_mtp_drafter_error_resolves_pending_steps() {
-    use super::mtp::DraftBatchInput;
+    use super::mtp::{DraftBatchInput, TargetMulti};
     let ctx = context();
     let mut drafter = batched_test_drafter(&ctx);
     let a = drafter.admit().unwrap();
@@ -9209,12 +9271,12 @@ fn batched_mtp_drafter_error_resolves_pending_steps() {
                     DraftBatchInput {
                         request: a,
                         next_token_ids: &[3],
-                        target_multi: &multi(1),
+                        target_multi: TargetMulti::Host(&multi(1)),
                     },
                     DraftBatchInput {
                         request: b,
                         next_token_ids: &[4],
-                        target_multi: &multi(1),
+                        target_multi: TargetMulti::Host(&multi(1)),
                     },
                 ],
                 2,
@@ -9539,6 +9601,7 @@ fn batched_mtp_pipeline_routes_rows_and_waits_on_peer_payload() {
         mock::enable_upload_contents();
         mock::clear_uploads();
         mock::clear_peer_copies();
+        mock::clear_launches();
         let stream_start = mock::stream_log().len();
         if !peer {
             mock::queue_download_contents(
@@ -9574,6 +9637,35 @@ fn batched_mtp_pipeline_routes_rows_and_waits_on_peer_payload() {
         let drained = backend.mtp_pipeline_drain().unwrap();
         assert_eq!(drained.len(), 2);
         assert!(!backend.mtp_pipeline_pending());
+
+        // Each group's drafter absorb read rank 1's verify rows where its
+        // group step left them (all four drafts accepted: five rows per
+        // request, at compact rows 0 and 5), and no step downloaded a
+        // hidden row. Rank 0's host-mode payload is the only download
+        // that large.
+        let rank1_rows = backend
+            .generator()
+            .rank1_executor()
+            .scratch
+            .streams_a
+            .address();
+        let absorbs: Vec<_> = hidden_norm_launches()
+            .into_iter()
+            .filter(|launch| launch.arguments[0] == rank1_rows)
+            .collect();
+        assert_eq!(absorbs.len(), 2, "one absorb per group: peer={peer}");
+        for launch in &absorbs {
+            assert_eq!(launch.grid, [10, 1, 1], "peer={peer}");
+            assert_eq!(launch.arguments[5] & 0xFFFF, 5 << 8, "peer={peer}");
+        }
+        assert_eq!(
+            mock::downloads()
+                .iter()
+                .filter(|bytes| **bytes >= HC_WIDTH * 2)
+                .count(),
+            if peer { 0 } else { 2 },
+            "peer={peer}"
+        );
 
         // Each slot staged its own verify rows on both ranks.
         for (i, slot) in slots.iter().enumerate() {
@@ -9948,6 +10040,60 @@ struct DrafterStaging {
     attn_input: u64,
     streams_a: u64,
     head_argmax: u64,
+    token_request: u64,
+    query_starts: u64,
+    norm_hidden_weight: u64,
+}
+
+/// `rows` verify multi rows starting at `first_row` of `buffer`, named the
+/// way rank 1 names them for a drafter in its context.
+fn verify_rows(
+    ctx: &Context,
+    buffer: &DeviceBuffer<'_, u16>,
+    first_row: usize,
+    rows: usize,
+) -> DeviceMultiRows {
+    DeviceMultiRows {
+        buffer: buffer.address(),
+        context: ctx.raw_handle(),
+        first_row,
+        rows,
+    }
+}
+
+fn hidden_norm_launches() -> Vec<mock::LaunchRecord> {
+    mock::launches()
+        .into_iter()
+        .filter(|launch| launch.name == "mtp_hidden_norm_kernel")
+        .collect()
+}
+
+/// Asserts one `mtp_hidden_norm` launch: its source buffer, each request's
+/// first source row (byte i of the two packed scalars), its flattened row
+/// count, and the fixed maps, weight, output and epsilon.
+fn assert_hidden_norm_launch(
+    launch: &mock::LaunchRecord,
+    staging: &DrafterStaging,
+    source: u64,
+    first_rows: &[u64],
+    rows: u32,
+) {
+    assert_eq!(launch.arguments[0], source, "source buffer");
+    assert_eq!(launch.grid, [rows, 1, 1], "one program per row");
+    let packed: Vec<u64> = (0..first_rows.len())
+        .map(|request| (launch.arguments[5 + request / 8] >> (8 * (request % 8))) & 0xFF)
+        .collect();
+    assert_eq!(packed, first_rows, "first source row per request");
+    assert_eq!(
+        launch.arguments[1..5],
+        [
+            staging.token_request,
+            staging.query_starts,
+            staging.norm_hidden_weight,
+            staging.normed,
+        ]
+    );
+    assert_eq!(launch.arguments[7], u64::from(RMS_EPS.to_bits()));
 }
 
 /// A batched drafter over the one-hot glue fixture, plus an independent
@@ -9960,6 +10106,17 @@ fn batched_distinct_drafter(
     super::mtp::MtpGlue,
     DrafterStaging,
 ) {
+    batched_distinct_drafter_with(ctx, false)
+}
+
+fn batched_distinct_drafter_with(
+    ctx: &Context,
+    cuda_graph: bool,
+) -> (
+    super::mtp::BatchedMtpDrafter<'_>,
+    super::mtp::MtpGlue,
+    DrafterStaging,
+) {
     let (glue_dir, records) = mtp_glue_directory_with(true);
     let package = mtp_package(&records);
     let (directory, qsa) = (kernels(), qsa_kernels());
@@ -9967,6 +10124,7 @@ fn batched_distinct_drafter(
         qsa_kernels: Some(qsa.0.clone()),
         mtp_head: true,
         external_lm_head: true,
+        cuda_graph,
         ..ple_options(&package, &glue_dir)
     };
     let host = options.host_tensors.clone().expect("glue hosts");
@@ -9979,6 +10137,12 @@ fn batched_distinct_drafter(
         attn_input: executor.scratch.attn_input.address(),
         streams_a: executor.scratch.streams_a.address(),
         head_argmax: executor.scratch.head_argmax.address(),
+        token_request: executor.scratch.token_request.address(),
+        query_starts: executor.scratch.query_starts.address(),
+        norm_hidden_weight: match executor.tensor(MTP_NORM_HIDDEN).unwrap() {
+            TensorBuffer::Bf16(weight) => weight.address(),
+            _ => panic!("the hidden norm weight is BF16"),
+        },
     };
     let drafter = super::mtp::BatchedMtpDrafter::new(executor, host).unwrap();
     (drafter, oracle, staging)
@@ -10021,9 +10185,10 @@ fn staged_uploads(destination: u64) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The bytes one flattened drafter step must stage: each request's own
-/// `prepare` output concatenated in compact (input) order. Returns
-/// (normed hidden for `scratch.normed`, normed embed for `attn_input`).
+/// The bytes one flattened drafter step must stage for host hidden rows:
+/// each request's own `prepare` output concatenated in compact (input)
+/// order. Returns (normed hidden for `scratch.normed`, normed embed for
+/// `attn_input`).
 fn expected_glue_step(
     glue: &super::mtp::MtpGlue,
     per_request: &[(&[i64], &[u16])],
@@ -10031,19 +10196,32 @@ fn expected_glue_step(
     let (mut hidden, mut embed) = (Vec::new(), Vec::new());
     for &(ids, multi) in per_request {
         let prepared = glue.prepare(ids, multi).unwrap();
-        hidden.extend(bf16_bytes(&prepared.normed_hidden_bf16));
+        let MtpHidden::HostNormed(normed) = &prepared.hidden else {
+            panic!("host rows are normed on the host");
+        };
+        hidden.extend(bf16_bytes(normed));
         embed.extend(bf16_bytes(&prepared.normed_embed_bf16));
     }
     (hidden, embed)
 }
 
-fn queue_drafter_outputs(staging: &DrafterStaging, argmax: &[i32], per_request_multi: &[Vec<u16>]) {
+/// The normed embed bytes one flattened drafter step must stage.
+fn expected_embed_step(glue: &super::mtp::MtpGlue, per_request: &[&[i64]]) -> Vec<u8> {
+    per_request
+        .iter()
+        .flat_map(|ids| {
+            let hidden = vec![0u16; ids.len() * HC_WIDTH];
+            bf16_bytes(&glue.prepare(ids, &hidden).unwrap().normed_embed_bf16)
+        })
+        .collect()
+}
+
+/// The drafter's only download is the argmax row of each step.
+fn queue_drafter_argmax(staging: &DrafterStaging, argmax: &[i32]) {
     mock::queue_download_contents(
         staging.head_argmax,
         argmax.iter().flat_map(|id| id.to_le_bytes()).collect(),
     );
-    let multi: Vec<u16> = per_request_multi.concat();
-    mock::queue_download_contents(staging.streams_a, bf16_bytes(&multi));
 }
 
 #[test]
@@ -10053,6 +10231,7 @@ fn batched_mtp_drafter_hook_matches_unhooked_and_routes_each_prefix() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let (mut drafter, _, staging) = batched_distinct_drafter(&ctx);
+        let verify = ctx.allocate::<u16>(8 * HC_WIDTH).unwrap();
         let a = drafter.admit().unwrap();
         let b = drafter.admit().unwrap();
         let accepted_a = Accepted {
@@ -10065,37 +10244,23 @@ fn batched_mtp_drafter_hook_matches_unhooked_and_routes_each_prefix() {
             bonus: 4,
             emitted: vec![4, 4],
         };
-        let verify_a = distinct_multi(60, 4);
-        let verify_b = distinct_multi(61, 4);
         let inputs = [
             DraftNextInput {
                 request: a,
                 accepted: &accepted_a,
                 drafts: &[1, 2, 3],
-                verify_multi_bf16: &verify_a,
+                verify_multi: verify_rows(&ctx, &verify, 0, 4),
             },
             DraftNextInput {
                 request: b,
                 accepted: &accepted_b,
                 drafts: &[4, 5, 6],
-                verify_multi_bf16: &verify_b,
+                verify_multi: verify_rows(&ctx, &verify, 4, 4),
             },
         ];
-        queue_drafter_outputs(
-            &staging,
-            &[1, 0, 4],
-            &[distinct_multi(62, 1), distinct_multi(63, 2)],
-        );
-        queue_drafter_outputs(
-            &staging,
-            &[2, 5],
-            &[distinct_multi(64, 1), distinct_multi(65, 1)],
-        );
-        queue_drafter_outputs(
-            &staging,
-            &[3, 6],
-            &[distinct_multi(66, 1), distinct_multi(67, 1)],
-        );
+        queue_drafter_argmax(&staging, &[1, 0, 4]);
+        queue_drafter_argmax(&staging, &[2, 5]);
+        queue_drafter_argmax(&staging, &[3, 6]);
         let mut calls = Vec::new();
         let drafts = if hooked {
             drafter
@@ -10143,21 +10308,22 @@ fn batched_mtp_drafter_hook_matches_unhooked_and_routes_each_prefix() {
     );
 }
 
-/// The batched absorb after a verify (uneven accepts 0/2/4) and every
-/// chained draft position stage each request's own glue rows: normed
-/// hidden from that request's verify/chained multi rows, normed embed
-/// from that request's own next-token ids, at its compact offset.
+/// A batched decode round keeps hidden rows on device. The absorb after a
+/// verify (uneven accepts 0/2/4) norms each request's first count+1 verify
+/// rows from rank 1's buffer; every chained position norms each request's
+/// own last row from the drafter's previous step. The host uploads only
+/// normed embedding rows and downloads only argmax ids.
 #[test]
-fn batched_mtp_drafter_stages_each_requests_own_glue_rows() {
+fn batched_mtp_drafter_norms_hidden_rows_on_device() {
     use super::mtp::{Accepted, DraftNextInput};
     let ctx = context();
     let (mut drafter, glue, staging) = batched_distinct_drafter(&ctx);
     let slots: Vec<_> = (0..3).map(|_| drafter.admit().unwrap()).collect();
 
-    // Six verify rows per request (one past the 1+K a real verify
-    // returns) so a one-row window shift stays in bounds and must be
-    // caught by the byte assertions below, not by a slice panic.
-    let verify: Vec<Vec<u16>> = (0..3).map(|tag| distinct_multi(tag + 1, 6)).collect();
+    // Rank 1's verify rows: six per request (one past the 1+K a real
+    // verify leaves), so a one-row window shift stays inside the handle
+    // and must be caught by the first-row assertions below.
+    let verify = ctx.allocate::<u16>(18 * HC_WIDTH).unwrap();
     let accepted = [
         Accepted {
             count: 0,
@@ -10177,104 +10343,296 @@ fn batched_mtp_drafter_stages_each_requests_own_glue_rows() {
     ];
     let old_drafts: [&[i32]; 3] = [&[1, 2, 3, 4], &[6, 7, 1, 2], &[4, 5, 6, 7]];
     let next_ids: [&[i64]; 3] = [&[5], &[6, 7, 3], &[4, 5, 6, 7, 1]];
-    let rows = [1usize, 3, 5];
 
-    // Fixture sanity: the requests' first normed hidden rows differ,
-    // so substituting one request's rows for another's cannot pass.
-    let first_rows: Vec<Vec<u8>> = next_ids
-        .iter()
-        .zip(&verify)
-        .map(|(ids, multi)| {
-            let prepared = glue.prepare(&ids[..1], &multi[..HC_WIDTH]).unwrap();
-            bf16_bytes(&prepared.normed_hidden_bf16)
-        })
-        .collect();
-    assert_ne!(first_rows[0], first_rows[1]);
-    assert_ne!(first_rows[0], first_rows[2]);
-    assert_ne!(first_rows[1], first_rows[2]);
-
-    // Absorb outputs: argmax rows end each request's block with its
-    // first draft; multi rows are distinct per request.
-    let mut chained_multi: Vec<Vec<u16>> = (0..3)
-        .map(|index| distinct_multi(10 + index, rows[index]))
-        .collect();
-    // Chained positions 2..=4: distinct argmax and multi per request.
+    // Absorb argmax rows end each request's block with its first draft;
+    // chained positions 2..=4 have distinct argmax per request.
     let chained_argmax: [[i32; 3]; 3] = [[4, 6, 7], [5, 7, 1], [6, 1, 2]];
-    let chained_steps: Vec<Vec<Vec<u16>>> = (0..3)
-        .map(|position| {
-            (0..3)
-                .map(|index| distinct_multi(20 + position * 3 + index, 1))
-                .collect()
-        })
-        .collect();
-
     mock::enable_upload_contents();
     mock::clear_uploads();
-    queue_drafter_outputs(&staging, &[2, 3, 4, 5, 6, 7, 1, 2, 3], &chained_multi);
-    for (argmax, multi) in chained_argmax.iter().zip(&chained_steps) {
-        queue_drafter_outputs(&staging, argmax, multi);
+    mock::clear_launches();
+    queue_drafter_argmax(&staging, &[2, 3, 4, 5, 6, 7, 1, 2, 3]);
+    for argmax in &chained_argmax {
+        queue_drafter_argmax(&staging, argmax);
     }
     let inputs: Vec<DraftNextInput<'_>> = slots
         .iter()
         .zip(&accepted)
         .zip(old_drafts)
-        .zip(&verify)
-        .map(|(((request, accepted), drafts), verify)| DraftNextInput {
+        .enumerate()
+        .map(|(index, ((request, accepted), drafts))| DraftNextInput {
             request: *request,
             accepted,
             drafts,
-            verify_multi_bf16: verify,
+            verify_multi: verify_rows(&ctx, &verify, index * 6, 6),
         })
         .collect();
     let drafts = drafter.draft_next_round(&inputs, 4).unwrap();
     assert_eq!(drafts, [[2, 4, 5, 6], [5, 6, 7, 1], [3, 7, 1, 2]]);
-
-    let hidden_uploads = staged_uploads(staging.normed);
-    let embed_uploads = staged_uploads(staging.attn_input);
-    assert_eq!(hidden_uploads.len(), 4, "absorb + 3 chained steps");
-    assert_eq!(embed_uploads.len(), 4, "absorb + 3 chained steps");
-
-    // (a) The absorb step: each request's first count+1 verify rows
-    // with its own next ids (accepted drafts, then its bonus).
-    let absorb: Vec<(&[i64], &[u16])> = next_ids
-        .iter()
-        .zip(&verify)
-        .zip(rows)
-        .map(|((ids, multi), rows)| (*ids, &multi[..rows * HC_WIDTH]))
-        .collect();
-    let (hidden, embed) = expected_glue_step(&glue, &absorb);
-    assert_eq!(hidden_uploads[0], hidden, "absorb normed hidden");
-    assert_eq!(embed_uploads[0], embed, "absorb normed embed");
-
-    // (b) Each chained position: the token is that request's previous
-    // draft, the hidden row is that request's own last multi row.
-    let mut previous: Vec<i64> = drafts.iter().map(|drafts| i64::from(drafts[0])).collect();
-    for (position, multi_out) in chained_steps.iter().enumerate() {
-        let tokens: Vec<[i64; 1]> = previous.iter().map(|token| [*token]).collect();
-        let step: Vec<(&[i64], &[u16])> = tokens
-            .iter()
-            .zip(&chained_multi)
-            .map(|(token, multi)| (token.as_slice(), &multi[multi.len() - HC_WIDTH..]))
-            .collect();
-        let (hidden, embed) = expected_glue_step(&glue, &step);
+    // Acceptance bookkeeping: base = old base (-1) + count + 1, and three
+    // speculative rows sit past it.
+    for (slot, accepted) in slots.iter().zip(&accepted) {
+        assert_eq!(drafter.base_position(*slot), accepted.count as i64);
         assert_eq!(
-            hidden_uploads[position + 1],
-            hidden,
-            "chained position {} normed hidden",
-            position + 2
+            drafter.committed_position(*slot).unwrap(),
+            accepted.count as i64 + 3
         );
+    }
+
+    // No hidden row visits the host: each step downloads its argmax ids
+    // and nothing else, and uploads no 10,240-wide rows anywhere.
+    assert_eq!(mock::downloads(), [9 * 4, 3 * 4, 3 * 4, 3 * 4]);
+    assert!(staged_uploads(staging.normed).is_empty());
+    for rows in [9, 3] {
+        assert!(
+            mock::uploads()
+                .iter()
+                .all(|upload| upload.bytes != rows * HC_WIDTH * 2),
+            "a {rows}-row step uploaded hidden rows"
+        );
+    }
+
+    // The absorb reads rank 1's rows: request i's first count+1 rows
+    // start at its own verify row. Each chained step reads the drafter's
+    // own previous rows: the last row of each request's absorb block
+    // (compact rows 0, 1..=3, 4..=8), then one row per request.
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 4, "absorb + 3 chained steps");
+    assert_hidden_norm_launch(&norms[0], &staging, verify.address(), &[0, 6, 12], 9);
+    for (launch, first_rows) in norms[1..].iter().zip([[0, 3, 8], [0, 1, 2], [0, 1, 2]]) {
+        assert_hidden_norm_launch(launch, &staging, staging.streams_a, &first_rows, 3);
+    }
+
+    // The embedding rows are each request's own next ids (accepted
+    // drafts, then its bonus), then each request's previous draft.
+    let embed_uploads = staged_uploads(staging.attn_input);
+    assert_eq!(embed_uploads.len(), 4, "absorb + 3 chained steps");
+    assert_eq!(embed_uploads[0], expected_embed_step(&glue, &next_ids));
+    for position in 0..3 {
+        let tokens: Vec<[i64; 1]> = drafts
+            .iter()
+            .map(|drafts| [i64::from(drafts[position])])
+            .collect();
+        let step: Vec<&[i64]> = tokens.iter().map(|token| token.as_slice()).collect();
         assert_eq!(
             embed_uploads[position + 1],
-            embed,
+            expected_embed_step(&glue, &step),
             "chained position {} normed embed",
             position + 2
         );
-        previous = drafts
-            .iter()
-            .map(|drafts| i64::from(drafts[position + 1]))
-            .collect();
-        chained_multi = multi_out.clone();
     }
+    for slot in slots {
+        drafter.release(slot).unwrap();
+    }
+}
+
+/// CUDA graphs keep replaying drafter steps. The norm launch stays outside
+/// the captured step, so one graph serves an absorb reading rank 1's rows
+/// and the chained steps reading the drafter's own.
+#[test]
+fn batched_mtp_drafter_graph_replays_across_hidden_sources() {
+    use super::mtp::{Accepted, DraftNextInput};
+    let ctx = context();
+    let (mut drafter, _, staging) = batched_distinct_drafter_with(&ctx, true);
+    let verify = ctx.allocate::<u16>(10 * HC_WIDTH).unwrap();
+    let slots: Vec<_> = (0..2).map(|_| drafter.admit().unwrap()).collect();
+    // Both requests accept nothing, so the absorb is one row per request:
+    // the same graph bucket as every chained step.
+    let accepted = Accepted {
+        count: 0,
+        bonus: 1,
+        emitted: vec![1],
+    };
+    let inputs: Vec<DraftNextInput<'_>> = slots
+        .iter()
+        .enumerate()
+        .map(|(index, request)| DraftNextInput {
+            request: *request,
+            accepted: &accepted,
+            drafts: &[1, 2, 3, 4],
+            verify_multi: verify_rows(&ctx, &verify, index * 5, 5),
+        })
+        .collect();
+    mock::clear_launches();
+    mock::clear_graph_launches();
+    drafter.draft_next_round(&inputs, 4).unwrap();
+    assert_eq!(
+        mock::graph_launch_count(),
+        3,
+        "the absorb captures the bucket and the three chained steps replay it"
+    );
+    let captured = mock::captured_launches();
+    assert!(
+        captured
+            .iter()
+            .any(|launch| launch.name == "bf16_gemm_kernel")
+    );
+    assert!(
+        captured
+            .iter()
+            .all(|launch| launch.name != "mtp_hidden_norm_kernel"),
+        "a captured norm would pin one source buffer"
+    );
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 4);
+    assert_hidden_norm_launch(&norms[0], &staging, verify.address(), &[0, 5], 2);
+    for launch in &norms[1..] {
+        assert_hidden_norm_launch(launch, &staging, staging.streams_a, &[0, 1], 2);
+    }
+    for slot in slots {
+        drafter.release(slot).unwrap();
+    }
+}
+
+/// A drafter reads a kept-multi step's rows by address, with no wait across
+/// the two executors' streams. That is sound only while the step has
+/// completed on the device before it returns: an event sync must follow its
+/// last launch.
+#[test]
+fn keep_multi_step_completes_on_device_and_names_its_rows() {
+    let ctx = context();
+    let package = rank1_package();
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        head_multi: true,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let requests: Vec<_> = (0..2).map(|_| executor.acquire().unwrap()).collect();
+    for &request in &requests {
+        executor.initialize_fresh(request).unwrap();
+    }
+    assert!(executor.device_multi_rows(requests[1]).is_err());
+    mock::clear_calls();
+    mock::clear_uploads();
+    let batch = [decode(requests[0], 5), decode(requests[1], 5)];
+    let (output, _) = executor.step_generation_keep_multi(&batch, false).unwrap();
+    let calls = mock::calls();
+    let last_launch = calls
+        .iter()
+        .rposition(|call| *call == Operation::LaunchKernel)
+        .unwrap();
+    assert!(calls[last_launch..].contains(&Operation::EventSynchronize));
+
+    // Every row's argmax comes down; the multi rows do not.
+    assert_eq!(mock::downloads(), [10 * 4]);
+    for request in &output.requests {
+        assert_eq!(request.argmax.len(), 5);
+        assert!(request.multi_bf16.is_empty());
+    }
+    let rows = executor.device_multi_rows(requests[1]).unwrap();
+    assert_eq!(
+        rows,
+        DeviceMultiRows {
+            buffer: executor.scratch.streams_a.address(),
+            context: ctx.raw_handle(),
+            first_row: 5,
+            rows: 5,
+        }
+    );
+    assert_eq!(rows.prefix(3), Some(DeviceMultiRows { rows: 3, ..rows }));
+    assert_eq!(rows.prefix(0), None);
+    assert_eq!(rows.prefix(6), None);
+    assert_eq!(
+        rows.last(),
+        DeviceMultiRows {
+            first_row: 9,
+            rows: 1,
+            ..rows
+        }
+    );
+    executor
+        .commit_many(&[(requests[0], 4), (requests[1], 4)])
+        .unwrap();
+    for request in requests {
+        executor.release(request).unwrap();
+    }
+}
+
+/// Sixteen requests fill both first-row scalars: request i's first source
+/// row is byte i, eight requests per scalar.
+#[test]
+fn batched_mtp_drafter_packs_sixteen_first_rows() {
+    use super::mtp::{Accepted, DraftNextInput};
+    let ctx = context();
+    let (mut drafter, _, staging) = batched_distinct_drafter(&ctx);
+    let verify = ctx.allocate::<u16>(MAX_FLAT_ROWS * HC_WIDTH).unwrap();
+    let slots: Vec<_> = (0..MAX_REQUESTS)
+        .map(|_| drafter.admit().unwrap())
+        .collect();
+    let accepted = Accepted {
+        count: 0,
+        bonus: 1,
+        emitted: vec![1],
+    };
+    let inputs: Vec<DraftNextInput<'_>> = slots
+        .iter()
+        .enumerate()
+        .map(|(index, request)| DraftNextInput {
+            request: *request,
+            accepted: &accepted,
+            drafts: &[1, 2, 3, 4],
+            verify_multi: verify_rows(&ctx, &verify, index * 5, 5),
+        })
+        .collect();
+    mock::clear_launches();
+    drafter.draft_next_round(&inputs, 2).unwrap();
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 2);
+    let verify_first: Vec<u64> = (0..16).map(|index| index * 5).collect();
+    assert_hidden_norm_launch(&norms[0], &staging, verify.address(), &verify_first, 16);
+    let own_first: Vec<u64> = (0..16).collect();
+    assert_hidden_norm_launch(&norms[1], &staging, staging.streams_a, &own_first, 16);
+    for slot in slots {
+        drafter.release(slot).unwrap();
+    }
+}
+
+/// Hidden rows from another CUDA context, or from two buffers in one
+/// batch, are rejected before anything is staged.
+#[test]
+fn batched_mtp_drafter_rejects_foreign_hidden_rows() {
+    use super::mtp::{Accepted, DraftNextInput};
+    let ctx = context();
+    let (mut drafter, _, _) = batched_distinct_drafter(&ctx);
+    let verify = ctx.allocate::<u16>(10 * HC_WIDTH).unwrap();
+    let other = ctx.allocate::<u16>(5 * HC_WIDTH).unwrap();
+    let slots: Vec<_> = (0..2).map(|_| drafter.admit().unwrap()).collect();
+    let accepted = Accepted {
+        count: 0,
+        bonus: 1,
+        emitted: vec![1],
+    };
+    let round = |rows: [DeviceMultiRows; 2]| -> Vec<DraftNextInput<'_>> {
+        slots
+            .iter()
+            .zip(rows)
+            .map(|(request, verify_multi)| DraftNextInput {
+                request: *request,
+                accepted: &accepted,
+                drafts: &[1, 2, 3, 4],
+                verify_multi,
+            })
+            .collect()
+    };
+    let here = verify_rows(&ctx, &verify, 0, 5);
+    let foreign = DeviceMultiRows {
+        context: ctx.raw_handle() + 1,
+        ..here
+    };
+    mock::clear_launches();
+    for rows in [[foreign, foreign], [here, verify_rows(&ctx, &other, 0, 5)]] {
+        assert!(matches!(
+            drafter.draft_next_round(&round(rows), 4),
+            Err(ExecutorError::InvalidBatch(_))
+        ));
+    }
+    assert!(mock::launches().is_empty());
+    // A rejected batch leaves no pending step behind.
+    drafter
+        .draft_next_round(&round([here, verify_rows(&ctx, &verify, 5, 5)]), 4)
+        .unwrap();
     for slot in slots {
         drafter.release(slot).unwrap();
     }
@@ -10331,17 +10689,25 @@ fn batched_mtp_backend_prefill_absorb_uses_next_chunk_first_token() {
     // Final chunk [3]: greedy next token 6 becomes the absorb id.
     let last_multi = distinct_multi(41, 1);
     mock::clear_uploads();
+    mock::clear_launches();
     mock::queue_download_contents(rank1_argmax, 6i32.to_le_bytes().to_vec());
     mock::queue_download_contents(rank1_streams, bf16_bytes(&last_multi));
     let (next, drafts) = backend.prefill_chunk_mtp(slot, &[3], None, true).unwrap();
     assert_eq!(next, 6);
     assert_eq!(drafts.len(), 4);
     let (hidden, embed) = expected_glue_step(&glue, &[(&[6], &last_multi)]);
+    // The absorb's rows came from the host; the three chained steps read
+    // the drafter's own previous row on device and upload no hidden rows.
     assert_eq!(
-        staged_uploads(staging.normed)[0],
-        hidden,
+        staged_uploads(staging.normed),
+        [hidden],
         "last chunk hidden"
     );
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 3);
+    for launch in &norms {
+        assert_hidden_norm_launch(launch, &staging, staging.streams_a, &[0], 1);
+    }
     assert_eq!(
         staged_uploads(staging.attn_input)[0],
         embed,
@@ -10665,10 +11031,8 @@ fn batched_mtp_backend_prefill_chunks_route_absorb_and_drafts() {
             .collect(),
     );
     mock::queue_download_contents(rank1_streams, bf16_bytes(&target_multi.concat()));
-    let absorbed_multi = [distinct_multi(52, 2), distinct_multi(53, 3)];
-    queue_drafter_outputs(&staging, &[1, 2, 3, 4, 5], &absorbed_multi);
-    let chained_multi = distinct_multi(54, 1);
-    queue_drafter_outputs(&staging, &[9], std::slice::from_ref(&chained_multi));
+    queue_drafter_argmax(&staging, &[1, 2, 3, 4, 5]);
+    queue_drafter_argmax(&staging, &[9]);
     let outcomes = backend
         .prefill_chunks(&[
             BatchPrefillInput {
@@ -10706,17 +11070,20 @@ fn batched_mtp_backend_prefill_chunks_route_absorb_and_drafts() {
         &[(&[2, 3], &target_multi[0]), (&[5, 6, 7], &target_multi[1])],
     );
     assert_eq!(
-        staged_uploads(staging.normed)[0],
-        hidden,
+        staged_uploads(staging.normed),
+        [hidden],
         "one flattened absorb uses next_first for A and greedy next for B"
     );
     assert_eq!(staged_uploads(staging.attn_input)[0], embed);
-    let (chain_hidden, chain_embed) = expected_glue_step(
-        &glue,
-        &[(&[5], &absorbed_multi[1][2 * HC_WIDTH..3 * HC_WIDTH])],
+    // B alone chains: its hidden row is the last row of its absorb block
+    // (compact rows 2..=4), read from the drafter's own device rows.
+    assert_eq!(
+        staged_uploads(staging.attn_input)[1],
+        expected_embed_step(&glue, &[&[5]])
     );
-    assert_eq!(staged_uploads(staging.normed)[1], chain_hidden);
-    assert_eq!(staged_uploads(staging.attn_input)[1], chain_embed);
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 1);
+    assert_hidden_norm_launch(&norms[0], &staging, staging.streams_a, &[4], 1);
     let launches = mock::launches();
     assert_eq!(
         launches
@@ -10732,7 +11099,7 @@ fn batched_mtp_backend_prefill_chunks_route_absorb_and_drafts() {
 
 #[test]
 fn batched_mtp_drafter_prefill_error_resolves_every_slot() {
-    use super::mtp::DraftBatchInput;
+    use super::mtp::{DraftBatchInput, TargetMulti};
     let ctx = context();
     let (mut drafter, _, _) = batched_distinct_drafter(&ctx);
     let a = drafter.admit().unwrap();
@@ -10746,12 +11113,12 @@ fn batched_mtp_drafter_prefill_error_resolves_every_slot() {
                 DraftBatchInput {
                     request: a,
                     next_token_ids: &[1, 2, 3, 4, 5, 6],
-                    target_multi: &multi_a,
+                    target_multi: TargetMulti::Host(&multi_a),
                 },
                 DraftBatchInput {
                     request: b,
                     next_token_ids: &[6, 7],
-                    target_multi: &multi_b,
+                    target_multi: TargetMulti::Host(&multi_b),
                 },
             ])
             .is_err()
@@ -10763,7 +11130,7 @@ fn batched_mtp_drafter_prefill_error_resolves_every_slot() {
         .absorb_prefill_batched(&[DraftBatchInput {
             request: c,
             next_token_ids: &[1, 2],
-            target_multi: &multi_b,
+            target_multi: TargetMulti::Host(&multi_b),
         }])
         .unwrap();
     drafter.release(c).unwrap();

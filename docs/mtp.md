@@ -189,6 +189,9 @@ step — accepted as a genuine near-tie.)
   only for `mtp_head`), and host tensors for the embedding table and
   glue norms (`embed_tokens.weight`,
   `mtp.pre_fc_norm_embedding.weight`, `mtp.pre_fc_norm_hidden.weight`).
+  Since 2026-11-09 an `mtp_head` executor also uploads
+  `mtp.pre_fc_norm_hidden.weight` (20 KB) for the device hidden norm
+  below. The package format is unchanged.
   - **Deliberate deviation: NVFP4 draft experts.** vLLM runs the MTP
     experts in BF16 — the checkpoint quantization config's `ignore` list
     contains `mtp.*`, so they were never quantized. The native package
@@ -241,7 +244,10 @@ step — accepted as a genuine near-tie.)
     `launch_final_head`, mod.rs) and every token's argmax. Rank 1 needs
     it to feed the drafter; the drafter needs its own multi rows for the
     next draft step. Off unless MTP runs, so the non-MTP path downloads
-    exactly what it did before.
+    exactly what it did before. (Since 2026-11-09 batched decode leaves
+    these rows on device with `step_generation_keep_multi`; see "Device
+    hidden norm" below. Prefill and the serial drafter still download
+    them.)
   - `Layer0Executor::rewind(request, position)`: moves a slot's
     committed position back. Restricted to executors with no GDN pools
     and no PLE (the drafter): QSA caches are position-indexed, so this
@@ -264,6 +270,9 @@ step — accepted as a genuine near-tie.)
     Gemma norm kernel does not exist in the layer-0 set and the manifest
     is at its 20-kernel cap. Per-phase draft timing (host norms, stage,
     enqueue, GPU, download) is in every `spec` step of the report.
+    (Superseded 2026-11-09 for batched decode: the manifest has no such
+    cap any more and `mtp_hidden_norm` norms hidden rows on device; see
+    "Device hidden norm" below.)
 - **Round structure** (`generate.rs` + `mtp.rs::greedy_accept`), one
   request, committed target position `c`, last emitted token `g`:
   1. Verify: both ranks step `[g, d1..dN]` (1+N <= 5 tokens, the
@@ -343,7 +352,9 @@ step — accepted as a genuine near-tie.)
     staging). Draft steps additionally report `draft_commit_ms` /
     per-step `commit_ms`. The drafter's host glue cannot overlap GPU
     work and was left alone: each draft step's norms need the previous
-    step's downloaded multi row and argmax.
+    step's downloaded multi row and argmax. (The serial drafter still
+    works this way. The batched drafter needs only the argmax since
+    2026-11-09.)
   - Mock evidence (`runtime/src/executor/tests.rs`, `cuda/tests.rs`):
     peer mode enqueues exactly one `cuMemcpyPeerAsync` per step (rank-0
     `streams_a` -> rank-1 `inputs`, whole payload), downloads only
@@ -364,6 +375,116 @@ step — accepted as a genuine near-tie.)
   `--record-margins` on both runs), which makes it a strict test of
   the verify/commit logic but only a smoke test of draft quality
   (acceptance length is reported per step).
+
+## Device hidden norm (2026-11-09, CPU-side, not yet GPU-run)
+
+The batched drafter moved hidden rows through the host on every round.
+Rank 1's verify step downloaded every 10,240-wide multi row, the host
+normed each row and uploaded it, and each chained draft step downloaded
+one row per request, normed and uploaded it again. The last chained
+step's rows were downloaded and never read. At 8 requests per group that
+is about 2.6 MB per round over GPU 1's PCIe link plus the host norms
+(measured 2026-11-09: multi download 0.51 ms and draft phase 6.1 ms in a
+27.0 ms pipelined step).
+
+Now hidden rows stay on device on the batched decode path:
+
+- Rank 1 steps a verify with `step_generation_keep_multi`. It downloads
+  the argmax rows only. `device_multi_rows(request)` names the request's
+  rows in rank 1's `scratch.streams_a` (`DeviceMultiRows`: buffer address,
+  context, first row, row count).
+- A drafter step takes `MtpHidden::Device(rows)` in place of host-normed
+  rows. Staging launches `mtp_hidden_norm` (grid `(M, 1)`), which reads
+  the source rows, applies the Gemma RMS norm with
+  `mtp.pre_fc_norm_hidden.weight` and writes BF16 into `scratch.normed`,
+  where the `fc_hidden` GEMM reads it. The absorb reads rank 1's verify
+  rows (each request's first `accepted + 1`). A chained step reads the
+  last row of each request in the drafter's own previous step.
+- The kernel finds its source row from the token and request maps the
+  step already uploads, plus each request's first source row packed one
+  byte per request into two 64-bit launch scalars. A step uploads no row
+  indices, and the inputs staging is neither zeroed nor uploaded.
+- The host keeps the argmax ids and the embedding gather with its
+  2,560-wide norm. No batched drafter step downloads multi rows.
+- The norm is launched in `stage_inputs`, outside the captured step.
+  One CUDA graph therefore serves an absorb (rank 1's buffer) and a
+  chained step (the drafter's buffer), and the graph key is unchanged.
+
+**Which paths moved.** The batched decode round moved, pipelined
+(`mtp_rank1_finish`) and unpipelined (`BatchedMtpBackend::mtp_round`),
+and so did every chained draft step of the batched drafter, including
+the chain after a prefill absorb. A prefill absorb still takes the rows
+the target downloaded and norms them on the host. The serial drafter
+(`MtpDrafter`, `--max-batch 1`, `sm80-generate`) is unchanged and keeps
+the host path.
+
+**Ordering.** Rank 1 and the drafter share one CUDA context and use
+separate streams. The drafter reads rank 1's rows without a cross-stream
+wait because both orderings are already fixed on the host. A generation
+step returns only after `end.synchronize()` on its end event, so the rows
+are complete before the drafter enqueues anything. The drafter's absorb
+waits on its own end event before it returns, and rank 1 steps again only
+after the drafter round returns, so the rows are not overwritten while
+they are read. Chained steps read and write on the drafter's own stream.
+A drafter step rejects rows from another CUDA context or from two buffers.
+
+**The norm is bit-identical on host and device, and both changed.** The
+old host norm summed 10,240 squares left to right, divided, took a square
+root and a reciprocal. Triton's sm_80 build cannot reproduce that: it
+emits `div.full.f32` and `sqrt.approx.ftz.f32` (neither correctly
+rounded), and a `tl.sum` over 10,240 values has a backend-chosen order. A
+strictly sequential sum would be a 10,240-step dependent chain per row.
+The hidden norm is therefore defined so that both sides can compute it
+exactly, in `hidden_norm_scale` (mtp.rs) and `mtp_hidden_norm_kernel`
+(kernels/layer0/hc.py):
+
+1. 1,024 running sums of squares (element `i` goes to lane `i % 1024`),
+   then adjacent pairs added until one value is left.
+2. `mean = sum * (1 / 10240) + eps`, one multiply and one add.
+3. `scale = rsqrt(mean)` by three Newton steps `y = y * (1.5 - 0.5 *
+   mean * y * y)` from the seed `0x5F3759DF - (bits(mean) >> 1)`.
+4. `x * scale * (1 + w)`, rounded to BF16 with the integer
+   round-to-nearest-even of `f32_to_bf16`.
+
+Every step is one IEEE f32 multiply, add or subtract, or integer
+arithmetic. The kernel is built with FP fusion off
+(`KernelSpec.fp_fusion=False`): its PTX has only `mul.rn.f32`,
+`add.rn.f32` and `sub.rn.f32`, which ptxas does not contract. The
+contract covers rows whose sum of squares is finite. Compared with the
+old host norm the scale differs by up to a few tens of f32 ulps (the sum
+order) and 0 to 7 of a row's 10,240 BF16 values differ by one step
+(NumPy, six test rows). That applies to every hidden norm, the serial
+drafter's included. Drafts can differ in rare near-ties. Output ids
+cannot: verification decides every one.
+
+CPU evidence. `tests/test_hc_elementwise_kernels.py` runs the kernel in
+the Triton interpreter for M = 1 to 80 over 1 to 16 requests with source
+rows that are not the identity, row magnitudes from 1e-30 to 1e17 and
+mixed-magnitude rows, and compares bits as integers with a NumPy model of
+the host norm. Controls: the output differs from the input, and a wrong
+weight or a shifted source row must differ. Three golden rows hash to the
+same SHA-256 in that test and in the Rust test
+`hidden_norm_matches_the_device_kernel_golden_rows`, which ties the
+kernel, the model and the Rust host norm together. A second Rust test
+checks the scale against the reciprocal root in f64. Mock-driver tests
+assert the contract: no multi-row download in a batched decode round,
+the norm launch's source buffer, row count and packed first rows for the
+absorb and for each chained step, embedding rows as the only row upload,
+unchanged acceptance bookkeeping, graph replay across both sources, and
+rejection of foreign rows. The layer-0 set builds for sm_80 on CPU with
+36 kernels, and the other 35 cubin hashes are unchanged.
+
+Not verified without a GPU: that the cubin's arithmetic matches the
+interpreter (the `--gpu` mode of the test compares the device kernel with
+the same model and the golden digest), the kernel's run time, and the
+serving gain. An older kernel directory fails at drafter load with a
+rebuild message.
+
+```sh
+# Device test, then rebuild the layer-0 set before serving.
+python3 tests/test_hc_elementwise_kernels.py --gpu
+python3 tools/build_kernels.py --set layer0
+```
 
 ## Unit NN GPU gate (approved window, from `runtime/` on VM131)
 

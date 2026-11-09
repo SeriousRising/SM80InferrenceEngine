@@ -1,6 +1,6 @@
 # Layer-0 SM80 Triton kernels
 
-`tools/build_kernels.py` compiles 35 top-level kernels (16 for every layer, the commit-time convolution restore, three PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, the opt-in small-GEMM split-K stage, five opt-in HC elementwise stages, two opt-in fused-GDN stages, and three opt-in chunk-prefill GDN stages), plus prefill state variants, 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
+`tools/build_kernels.py` compiles 36 top-level kernels (16 for every layer, the commit-time convolution restore, the MTP drafter's hidden norm, three PLE kernels, MoE alignment, the final-head argmax, two BF16 GEMV split-K stages, the opt-in small-GEMM split-K stage, five opt-in HC elementwise stages, two opt-in fused-GDN stages, and three opt-in chunk-prefill GDN stages), plus prefill state variants, 19 variants of `w8a16_gemm`, dense GEMV variants, and the NVFP4 expert variants, without importing torch, vLLM, or a CUDA driver. `M` is the flattened token count (`1..80`), and `B` is the request count (`1..16`). Every grid expression below has an implicit third dimension of 1. Dense GEMMs also take runtime `N` and `K`; the executor must supply the prepared layer-0 dimensions. No batch/token bucket has its own cubin.
 
 ## Reference order and launches
 
@@ -72,6 +72,10 @@ Single-request generation prefill accepts up to 80 rows. The `prefill` variants 
 ## Unit BBB: exact GDN preprocessing fusion at M<=5
 
 `--gdn-kernels fused-exact` replaces `gdn_conv_history`, `causal_conv1d_update`, and `gdn_unpack_qkv` with `gdn_conv_prepare` on the same `(B,80)` convolution grid. The new kernel writes every legacy history and convolution output plus FP32-prepared Q/K, decay, and beta. `gdn_recurrent_prepared` retains the `(1,4,B*48)` grid and per-token FP32 state snapshots while removing repeated preprocessing. The gated RMS norm is unchanged. The default remains `--gdn-kernels legacy`. Since Unit KKK fused-exact covers every decode step (at most five rows per request); prefill steps use the final-state-only builds. See `docs/gdn-recurrent.md` for the state-traffic analysis, bit-identity evidence, expected gain, and GPU commands.
+
+## MTP drafter hidden norm
+
+`mtp_hidden_norm` runs on grid `(M,1)` with one program per drafter row. It reads a 10,240-wide BF16 multi row from a source buffer, applies the Gemma RMS norm with `mtp.pre_fc_norm_hidden.weight` and writes BF16 for the `fc_hidden` GEMM. Row `m` belongs to request `token_request[m]` and reads source row `first[request] + m - query_starts[request]`, where `first[i]` is byte `i` of two 64-bit scalar arguments. It is the only kernel built with FP fusion off (`KernelSpec.fp_fusion=False`), because it must match the host norm bit for bit: its PTX has `mul.rn.f32`, `add.rn.f32` and `sub.rn.f32` and no divide, square root or fused multiply-add. `docs/mtp.md` ("Device hidden norm") has the arithmetic and the evidence.
 
 ## Units VV/VV2: elementwise-only HC fusion at M<=5 (fused-exact extended to M<=80 by Unit EEE)
 

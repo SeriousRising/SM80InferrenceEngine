@@ -339,7 +339,10 @@ stage-1 schedule and per-rank kernel shapes remain unchanged.
 - Rank 1 downloads the compact argmax rows of an executor step in one copy.
   Thus serial decode has one argmax read per call and pipelined decode has one
   per group. Single-request non-MTP generation keeps its old last-row-only
-  read; MTP still downloads every row and its multi rows.
+  read; MTP still downloads every row and its multi rows. (Since 2026-11-09
+  a batched MTP decode round downloads no multi rows: rank 1 keeps them on
+  device and the drafter norms them there with `mtp_hidden_norm`. See
+  "Device hidden norm" in `docs/mtp.md`. Prefill still downloads them.)
 - CUDA graph accounting records replayed and eager decode steps per batch size;
   prefill is excluded. `sm80-serve` logs the counts and free device memory on
   both ranks on engine shutdown. Only graphed decode uses a fixed context-sized
@@ -1083,9 +1086,11 @@ with per-user decode median 65.7; vLLM 468.0 / 76.5.
   wait includes the GPU completing, and PLE parts are inside rank-0 stage.
   The line ends with `draft phases ms` (2026-11-09), the drafter's side of
   the same interval per round call: glue (embedding gather and host norms),
-  stage, enqueue, wait, download (argmax and multi rows) and commit, summed
-  over the absorb and chained steps of `draft_next_round`. Prefill absorbs
-  are not counted.
+  stage, enqueue, wait, download and commit, summed over the absorb and
+  chained steps of `draft_next_round`. Prefill absorbs are not counted.
+  With the device hidden norm, glue is the embedding gather and its norm,
+  download is the argmax ids, and the verify line's `multi` is zero. The
+  norm launch is timed inside stage, and its device time lands in wait.
 - `BatchedMtpDrafter::draft_next_round_with_hook` reports each request's
   own draft prefix after its absorb and every chained draft step. The
   backend first hints `[bonus]`, then `[bonus, d1]`, `[bonus, d1, d2]`, …
@@ -1098,7 +1103,8 @@ with per-user decode median 65.7; vLLM 468.0 / 76.5.
 - Multi-request generation downloads each contiguous compact payload kind
   once instead of synchronizing once per request. Rank 0's host-mode PP
   payload and rank 1's multi rows each use one D2H copy and one event sync,
-  then split the pinned host slice per request. Argmax was already one
+  then split the pinned host slice per request. (The multi copy is gone
+  from decode rounds since 2026-11-09 and remains for prefill.) Argmax was already one
   compact copy. A one-request step keeps its previous copy sequence, so
   `--max-batch 1` and `sm80-generate` do not take the new path. Peer mode
   still copies device-to-device per request and has no rank-0 payload D2H.

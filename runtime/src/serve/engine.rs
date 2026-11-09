@@ -17,7 +17,7 @@ use crate::executor::generate::{
     PendingVerify, PpPayloadMode, PpPeerRequest, TwoRankGenerator,
 };
 use crate::executor::mtp::{
-    BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter,
+    BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter, TargetMulti,
     draft_next_round_with_hook, greedy_accept,
 };
 use crate::executor::{
@@ -1871,7 +1871,7 @@ impl BatchBackend for BatchedMtpBackend {
             .map(|((input, chunk), ids)| DraftBatchInput {
                 request: input.slot.drafter,
                 next_token_ids: ids,
-                target_multi: &chunk.multi_bf16,
+                target_multi: TargetMulti::Host(&chunk.multi_bf16),
             })
             .collect();
         let absorbed = self
@@ -1929,7 +1929,7 @@ impl BatchBackend for BatchedMtpBackend {
                 request: slot.drafter,
                 accepted: &outcome.accepted,
                 drafts,
-                verify_multi_bf16: &outcome.multi_bf16,
+                verify_multi: outcome.multi,
             })
             .collect();
         // No rank-0 prefetch here: measured on SM80 (Unit NNN) the PLE gather is
