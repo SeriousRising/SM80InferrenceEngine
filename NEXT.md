@@ -6,6 +6,10 @@ Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA co
 
 Final stack, main a81c176 re-measured fresh: c1 162.2, c8 494.2, c16 630.7, serial 160.0 tok/s vs vLLM 144.8 / 468.0 / 713.1 (1.12x / 1.05x / 0.88x), ids identical, reset PASS. Report: docs/program-report-2026-11.md. How to run: docs/serving-best.md. No unit in flight; open directions (expert-parallel c16, new small-M MoE kernel) are not started. Remaining program time: small low-risk units only.
 
+## Audit (2026-11-09): read-only performance review and SM80 research
+
+Ranked findings, rig state and hardware facts: docs/perf-audit-2026-11-09.md. No code changed. Both cards linked at PCIe Gen1 on 2026-11-09 19:38Z, not the Gen2 in profiles/vm131-observed.json. Next step if Cody opens a unit: delete the unread `StatePools.position` buffer (finding 7), then one `--phase-timing` run at c8 and c16 to size findings 1 and 2. Every finding needs a GPU window.
+
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 
 | id | milestone | unit | evidence that proves done | state |
