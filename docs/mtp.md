@@ -376,7 +376,7 @@ step — accepted as a genuine near-tie.)
   the verify/commit logic but only a smoke test of draft quality
   (acceptance length is reported per step).
 
-## Device hidden norm (2026-11-09, CPU-side, not yet GPU-run)
+## Device hidden norm (Unit DDDD, 2026-11-09, GPU-measured 2026-11-10)
 
 The batched drafter moved hidden rows through the host on every round.
 Rank 1's verify step downloaded every 10,240-wide multi row, the host
@@ -415,8 +415,9 @@ Now hidden rows stay on device on the batched decode path:
 and so did every chained draft step of the batched drafter, including
 the chain after a prefill absorb. A prefill absorb still takes the rows
 the target downloaded and norms them on the host. The serial drafter
-(`MtpDrafter`, `--max-batch 1`, `sm80-generate`) is unchanged and keeps
-the host path.
+(`MtpDrafter`, `--max-batch 1`, `sm80-generate`) keeps the host path: it
+still downloads every multi row and norms it on the host. Its norm
+arithmetic did change, to the shared definition below.
 
 **Ordering.** Rank 1 and the drafter share one CUDA context and use
 separate streams. The drafter reads rank 1's rows without a cross-stream
@@ -452,18 +453,26 @@ arithmetic. The kernel is built with FP fusion off
 `add.rn.f32` and `sub.rn.f32`, which ptxas does not contract. The
 contract covers rows whose sum of squares is finite. Compared with the
 old host norm the scale differs by up to a few tens of f32 ulps (the sum
-order) and 0 to 7 of a row's 10,240 BF16 values differ by one step
-(NumPy, six test rows). That applies to every hidden norm, the serial
-drafter's included. Drafts can differ in rare near-ties. Output ids
-cannot: verification decides every one.
+order), and some of a row's 10,240 BF16 values differ by one step,
+never more. How many depends on the row. The review measured a mean of
+2.5 and a maximum of 15 per row. A NumPy recount on 2026-11-10 found a
+mean of 1.1 and a maximum of 5 over 80 captured layer-0 stream rows,
+and a mean of 3.1 and a maximum of 10 over 64 normal rows scaled by 30.
+That applies to every hidden norm, the serial drafter's and prefill
+absorbs' included, so drafts change in near-ties. Output ids changed
+too. Verification decides every id, but which drafts are accepted sets
+the shape of later verify and commit steps, and the target's rounding
+depends on that shape. On VM131 two of six solo prompts differ from main
+in every mode, both at proven near-ties (results below).
 
 CPU evidence. `tests/test_hc_elementwise_kernels.py` runs the kernel in
 the Triton interpreter for M = 1 to 80 over 1 to 16 requests with source
 rows that are not the identity, row magnitudes from 1e-30 to 1e17 and
 mixed-magnitude rows, and compares bits as integers with a NumPy model of
 the host norm. Controls: the output differs from the input, and a wrong
-weight or a shifted source row must differ. Three golden rows hash to the
-same SHA-256 in that test and in the Rust test
+weight or a shifted source row must differ. 32 golden rows of ordinary
+magnitude (2^-9 to 2^6) hash to the same SHA-256 in that test and in the
+Rust test
 `hidden_norm_matches_the_device_kernel_golden_rows`, which ties the
 kernel, the model and the Rust host norm together. A second Rust test
 checks the scale against the reciprocal root in f64. Mock-driver tests
@@ -474,11 +483,62 @@ unchanged acceptance bookkeeping, graph replay across both sources, and
 rejection of foreign rows. The layer-0 set builds for sm_80 on CPU with
 36 kernels, and the other 35 cubin hashes are unchanged.
 
-Not verified without a GPU: that the cubin's arithmetic matches the
-interpreter (the `--gpu` mode of the test compares the device kernel with
-the same model and the golden digest), the kernel's run time, and the
-serving gain. An older kernel directory fails at drafter load with a
-rebuild message.
+`device_multi_rows` refuses a request that was not in the executor's
+latest step, whose rows have been overwritten. A handle taken from the
+latest step stays valid only until that executor steps again. Callers
+take it right after a step and consume it before the next one.
+
+Kernel directories. The layer-0 set has 36 kernels with this unit. A
+binary from before it accepts at most 35 and refuses a rebuilt 36-kernel
+directory at load ("expected 18..=35 kernels, found 36"). This unit's
+binary loads a 35-kernel directory, but an MTP drafter then fails at load
+with a rebuild message. Rebuild the directory and the binary together.
+
+**GPU results (VM131, 2026-11-10, PCIe Gen2).** Outputs are not identical
+to main. Two of six solo prompts differ in pipe, pipe16 and serial, both
+at proven near-ties (`sm80-generate --record-margins`): "Explain how a
+hash table handles collisions." diverges at token 43 (old id 3055, new
+2583, top1 = top2 = 22.25, gap 0 BF16 steps) and the steam-turbine
+prompt at token 71 (old 9664, new 21153, 19.25 vs 19.125, gap 1 step).
+In both the runner-up is the old token. That is the near-tie class
+accepted for Units RRR and SSS (at most 2 steps and a swapped pair). The
+other four prompts are identical. Device tests pass:
+`tests/test_hc_elementwise_kernels.py --gpu` 89 PASS (81 norm cases),
+`tests/test_gdn_kernels.py --gpu` 89 PASS. Reset PASS. One 16-way window
+at `--pp-split 26`: draft 4.48 -> 3.23 ms per round, `multi` download
+0.30 -> 0.00 ms. Serving numbers are in `NEXT.md` (Unit DDDD) and
+`docs/serving-best.md`. The device tests ran on the earlier three-row
+golden set; the 32-row set (2026-11-10) passes in the interpreter and
+needs one more `--gpu` run.
+
+**Serial mode is about 1.6% slower, and this unit adds no cost there.**
+Measured serial c1 (`--max-batch 1 --pp-overlap-prefill`, MTP 4): commit
+binary 167.9 and 167.7, this unit 165.3 and 164.9 tok/s, while pipelined
+c1 stayed at 170.0 vs 169.6. The serial round does the same device work
+launch for launch: `MtpDrafter` steps with `step_generation_timed`,
+downloads its multi rows and stages host-normed rows exactly as before,
+and `TwoRankGenerator::verify_round` is untouched. No launch, sync or
+download was added. The one change on that path is the host norm, and
+the new one is cheaper: 1.5 µs per row against 4.7 µs for the old
+sequential sum (desktop, release build, 10,240-wide row), because the
+1,024 lane sums vectorize. That saves roughly 25 µs per round.
+
+So the serial loss comes from the workload, not from cost. The changed
+norm changes drafts in near-ties and with them the accepted lengths, and
+the hash-table prompt, one of the five prompts `decode_c1` cycles
+through, now generates a different reply after token 43. Pipelined c1 gets
+the same workload change but also loses its multi-row downloads and host
+norms (0.2 to 0.26 MB and up to eight host norms per one-request round), which
+roughly cancels it. Serial keeps those downloads, so it shows the loss
+alone. This explanation is inferred from the code and has not been
+measured. Two checks need no code change. First, compare per-prompt
+decode tok/s in the two binaries' `decode_c1` JSON: the four prompts with
+unchanged replies should match. Second, compare `sm80-generate` serial
+runs on the hash-table prompt for ms per round and accepted drafts per
+round: ms per round should not rise, and accepted drafts should fall.
+Moving the serial drafter onto the device norm would remove its downloads
+too, but it is not a small change, so this unit leaves serial on the host
+path.
 
 ```sh
 # Device test, then rebuild the layer-0 set before serving.
