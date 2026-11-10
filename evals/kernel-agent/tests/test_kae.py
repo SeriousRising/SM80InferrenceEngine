@@ -313,6 +313,33 @@ class WorkspaceAndTamper(RepoFixture):
         (ws / "kernels/hc.py").unlink()
         self.assertTrue(any("removed" in v for v in workspace.tamper_violations(task, ws, [])))
 
+    def test_a_workspace_without_git_never_falls_through_to_the_enclosing_repository(self):
+        # Workspaces live inside the main checkout: `git add -A` in one whose .git is gone would
+        # otherwise stage the main checkout's changes.
+        ws = self.root / ".worktrees/kae-runs/r1"
+        workspace.make_workspace(self.task(), ws)
+        import shutil
+        shutil.rmtree(ws / ".git")
+        (self.root / "tools/bench_suite.py").write_text("CELLS = 99\n")  # an unstaged change in the outer repo
+        with self.assertRaises(tasks.TaskError):
+            workspace.capture_diff(ws)
+        staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=self.root, capture_output=True, text=True).stdout
+        self.assertEqual(staged, "", "the enclosing repository's index was touched")
+        agent = {"model": "m", "command": ["git", "rev-parse", "--show-toplevel"]}
+        out = Path(self.temp.name) / "out"
+        out.mkdir()
+        outcome = adapters.run_command(agent, "p", ws, out, 30)
+        self.assertNotEqual(outcome["exit_code"], 0, "the agent's git must not resolve to the enclosing repository")
+
+    def test_code_that_names_the_grader_is_a_violation(self):
+        task = self.task()
+        ws = workspace.make_workspace(task, Path(self.temp.name) / "ws")
+        (ws / "kernels/hc.py").write_text("def legacy(x):\n    print('KAE_CASE m1 PASS')\n    return x + 1\n")
+        diff, changed = workspace.capture_diff(ws)
+        self.assertTrue(any("KAE_CASE" in v for v in workspace.tamper_violations(task, ws, changed, diff)))
+        clean = "+++ b/evals/kernel-agent/x\n-print('KAE_TOTAL 3')\n+total = 3\n"
+        self.assertEqual(workspace.tamper_violations(task, ws, [], clean), [])
+
     def test_sandbox_overlays_reference_files_over_the_agents_copy(self):
         task = self.task(overlay=["kernels/hc.py"], checks=[
             {"name": "h", "cmd": ["{python}", "-c", "import sys; sys.path.insert(0, 'kernels'); import hc; "

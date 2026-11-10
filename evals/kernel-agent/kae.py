@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kaelib import HARNESS_VERSION, adapters, db, gpu, scoring, tasks, workspace  # noqa: E402
 
 OUTPUT_FILE = {"C": "review.json", "D": "answers.json"}
+UNUSABLE = "workspace unusable"
 RULES = """# Rules for this run
 
 - Work only inside this directory. Do not read anything outside it: no parent repository, no other
@@ -74,7 +75,7 @@ def build_prompt(task, budget_minutes):
 def chat_context(task, ws):
     """A chat endpoint cannot open files, so the material goes into the prompt."""
     if task["track"] == "C":
-        diff = tasks.git(["diff", "kae-base", "kae-head"], ws)
+        diff = tasks.git(["diff", "kae-base", "kae-head"], ws, isolated=True)
         return f"\n\n---\n\nThe diff under review (`git diff kae-base kae-head`):\n\n```diff\n{diff}\n```\n"
     parts = []
     for name in task.get("oneshot_context", []):
@@ -90,7 +91,10 @@ def paths_for(run_id):
 def score_run(connection, task, run_id, ws, artifacts, tamper):
     """Score what the agent left in `ws`. Track B waits for the GPU window."""
     track = task["track"]
-    if track == "A":
+    if track == "A" and any(v.startswith(UNUSABLE) for v in tamper):
+        result = scoring.score_track_a([], tamper)
+        db.record_score(connection, run_id, track, result)
+    elif track == "A":
         scratch = tasks.main_root() / ".local/kae/tmp"
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="score-", dir=scratch) as sandbox:
@@ -140,9 +144,12 @@ def run_one(connection, task, agent_name, agent, environment_id, budget_minutes=
                 output.write_text(json.dumps(found, indent=1))
         if output.is_file():
             shutil.copy(output, artifacts / OUTPUT_FILE[track])
-    diff, changed = workspace.capture_diff(ws, "kae-head" if track == "C" else "kae-base")
+    try:
+        diff, changed = workspace.capture_diff(ws, "kae-head" if track == "C" else "kae-base")
+        tamper = workspace.tamper_violations(task, ws, changed, diff)
+    except tasks.TaskError as problem:  # the agent removed or rewrote the checkout's git state
+        diff, changed, tamper = "", [], [f"{UNUSABLE}: {problem}"]
     (artifacts / "final.diff").write_text(diff)
-    tamper = workspace.tamper_violations(task, ws, changed)
     if track == "C" and changed:
         tamper.append("review task changed code: " + ", ".join(changed[:5]))
     transcript = "".join((artifacts / name).read_text(errors="replace")

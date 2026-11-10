@@ -178,8 +178,10 @@ def run_command(agent, prompt, workspace, out_dir, budget_seconds, extra_env=Non
     if missing:
         raise ConfigError(f"environment variables not set: {missing}")
     command = build_command(agent, prompt, prompt_file, workspace)
+    # The ceiling keeps the agent's own git commands inside its checkout even if it deletes .git:
+    # the workspace sits inside the main repository.
     env = {**os.environ, "KAE_WORKSPACE": str(workspace), "KAE_BUDGET_SECONDS": str(int(budget_seconds)),
-           **(extra_env or {})}
+           "GIT_CEILING_DIRECTORIES": str(workspace.resolve().parent), **(extra_env or {})}
     started = time.monotonic()
     timed_out = False
     with open(out_dir / "transcript.out", "wb") as stdout, open(out_dir / "transcript.err", "wb") as stderr:

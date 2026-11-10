@@ -21,8 +21,11 @@ class TaskError(Exception):
     pass
 
 
-def git(args, cwd, check=True, binary=False):
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=not binary)
+def git(args, cwd, check=True, binary=False, isolated=False):
+    """isolated: for run workspaces. They sit inside the main checkout, so without a ceiling a
+    workspace whose .git is gone would make git act on the main repository instead."""
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(cwd).resolve().parent)} if isolated else None
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=not binary, env=env)
     if check and result.returncode != 0:
         raise TaskError(f"git {' '.join(args)} failed in {cwd}: {result.stderr.strip() if not binary else result.stderr!r}")
     return result.stdout if check else result

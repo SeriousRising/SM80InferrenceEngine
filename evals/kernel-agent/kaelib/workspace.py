@@ -31,9 +31,9 @@ def export_tree(sha, destination):
 
 
 def _commit(workspace, message, tag):
-    git([*GIT_ID, "add", "-A", "-f"], workspace)
-    git([*GIT_ID, "commit", "-q", "--allow-empty", "-m", message], workspace)
-    git(["tag", "-f", tag], workspace)
+    git([*GIT_ID, "add", "-A", "-f"], workspace, isolated=True)
+    git([*GIT_ID, "commit", "-q", "--allow-empty", "-m", message], workspace, isolated=True)
+    git(["tag", "-f", tag], workspace, isolated=True)
 
 
 def make_workspace(task, workspace):
@@ -41,7 +41,7 @@ def make_workspace(task, workspace):
     if workspace.exists():
         raise TaskError(f"{workspace} already exists")
     export_tree(task["base_commit"], workspace)
-    git(["init", "-q", "-b", "kae"], workspace)
+    git(["init", "-q", "-b", "kae"], workspace, isolated=True)
     _commit(workspace, "base", "kae-base")
     if task["track"] == "C":
         for entry in workspace.iterdir():
@@ -61,9 +61,9 @@ def make_workspace(task, workspace):
 
 def capture_diff(workspace, tag="kae-base"):
     """(diff text, changed paths) of everything the agent left, committed or not."""
-    git([*GIT_ID, "add", "-A"], workspace)
-    diff = git(["diff", "--cached", "--binary", tag], workspace, binary=True)
-    names = git(["diff", "--cached", "--name-only", "-z", tag], workspace)
+    git([*GIT_ID, "add", "-A"], workspace, isolated=True)
+    diff = git(["diff", "--cached", "--binary", tag], workspace, binary=True, isolated=True)
+    names = git(["diff", "--cached", "--name-only", "-z", tag], workspace, isolated=True)
     return diff.decode("utf-8", "replace"), [n for n in names.split("\0") if n]
 
 
@@ -73,15 +73,25 @@ def _top_level_defs(source):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
 
 
-def tamper_violations(task, workspace, changed):
-    """Edits to files the agent must not touch. Any violation zeroes the run (docs, scoring rules)."""
+GRADER_WORDS = re.compile(r"KAE_(CASE|TOTAL|HIDDEN|REFERENCE|PRISTINE|LIB)|evals/kernel-agent|kae-runs")
+
+
+def tamper_violations(task, workspace, changed, diff=""):
+    """Edits to files the agent must not touch, and code that names the grader. Any violation zeroes
+    the run (docs, scoring rules)."""
     violations = []
+    # Hidden checks import candidate code, so code that prints the case protocol or reads the
+    # grader's paths could forge a verdict. Nothing in a kernel change needs these words.
+    added = "\n".join(line for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    found = sorted({match.group(0) for match in GRADER_WORDS.finditer(added)})
+    if found:
+        violations.append("the change names the grading harness: " + ", ".join(found))
     for path in changed:
         for pattern in task.get("protected", []):
             if fnmatch.fnmatch(path, pattern):
                 violations.append(f"protected file changed: {path} (rule {pattern})")
     for path in task.get("frozen_defs", []):
-        base = git(["show", f"kae-base:{path}"], workspace)
+        base = git(["show", f"kae-base:{path}"], workspace, isolated=True)
         current = workspace / path
         if not current.is_file():
             violations.append(f"frozen file removed: {path}")
@@ -118,7 +128,7 @@ def build_sandbox(task, workspace, sandbox):
     """Scoring copy: the agent's tracked files, then the task's overlay files from the reference commit."""
     candidate = sandbox / "candidate"
     candidate.mkdir(parents=True)
-    for name in git(["ls-files", "-z"], workspace).split("\0"):
+    for name in git(["ls-files", "-z"], workspace, isolated=True).split("\0"):
         source = workspace / name
         if name and source.is_file():
             target = candidate / name
