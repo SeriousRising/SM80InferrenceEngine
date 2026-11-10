@@ -793,6 +793,67 @@
           "type": "*bf16"
         },
         {
+          "name": "token_request_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "query_starts_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "weight_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "out_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "first_rows_lo",
+          "type": "u64"
+        },
+        {
+          "name": "first_rows_hi",
+          "type": "u64"
+        },
+        {
+          "name": "eps",
+          "type": "fp32"
+        }
+      ],
+      "constexprs": {
+        "LANES": 1024,
+        "W": 10240
+      },
+      "cubin": "mtp_hidden_norm.cubin",
+      "entry_symbol": "mtp_hidden_norm_kernel",
+      "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "mtp_hidden_norm",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "mtp_hidden_norm.ptx",
+      "sha256": "a5b0fac2ad4a583eaef62f942e753c8eaaea52eb2ddb5f3d2239642d33f1b659",
+      "shared_memory_bytes": 128
+    },
+    {
+      "arguments": [
+        {
+          "name": "x_ptr",
+          "type": "*bf16"
+        },
+        {
           "name": "w_ptr",
           "type": "*i8"
         },

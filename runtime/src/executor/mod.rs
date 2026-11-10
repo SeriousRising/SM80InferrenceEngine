@@ -105,6 +105,11 @@ const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
 const MAX_STAGED_BYTES: usize = 1 << 30;
 /// Host tensor holding the BF16 token embedding `[vocab, 2560]` (PP rank 0 only).
 pub const EMBEDDING: &str = "embed_tokens.weight";
+/// The one glue norm weight that is also uploaded: the drafter norms hidden
+/// rows on device (`mtp_hidden_norm`, docs/mtp.md).
+const MTP_NORM_HIDDEN: &str = "mtp.pre_fc_norm_hidden.weight";
+// `mtp_hidden_norm` reads each request's first source row from one byte.
+const _: () = assert!(MAX_FLAT_ROWS <= 256);
 /// PLE short-convolution window: (kernel 4 - 1) * dilation 3 (the n-gram size).
 pub const PLE_STATE_LEN: usize = 9;
 const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
@@ -1243,23 +1248,77 @@ pub struct DecodeRequest {
 }
 
 /// Device-glue inputs for one MTP drafter step (docs/mtp.md): host-normed
-/// embedding rows and multi-stream hidden rows. The executor runs the two
+/// embedding rows and the multi-stream hidden rows. The executor runs the two
 /// FC GEMMs on device into the usual pending-block / input-stream buffers.
 #[derive(Clone, Debug)]
 pub struct MtpGlueInput {
     /// `pre_fc_norm_embedding` output `[tokens, 2560]`.
     pub normed_embed_bf16: Vec<u16>,
-    /// `pre_fc_norm_hidden` output `[tokens, 10240]`.
-    pub normed_hidden_bf16: Vec<u16>,
+    pub hidden: MtpHidden,
+}
+
+/// The multi-stream hidden rows of one drafter step, one per token. A batch
+/// takes all of its rows from the host or all from one device buffer.
+#[derive(Clone, Debug)]
+pub enum MtpHidden {
+    /// `pre_fc_norm_hidden` output `[tokens, 10240]`, normed on the host.
+    HostNormed(Vec<u16>),
+    /// Un-normed rows a generation step left on device; `mtp_hidden_norm`
+    /// norms them there, so they never visit the host.
+    Device(DeviceMultiRows),
+}
+
+/// One request's pre-mixer multi rows from its executor's latest generation
+/// step, still in that executor's `scratch.streams_a`
+/// ([`Layer0Executor::device_multi_rows`]). The step has completed on the
+/// device (every generation step waits on its end event before it returns),
+/// and the rows stay valid until that executor steps again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceMultiRows {
+    buffer: u64,
+    context: usize,
+    first_row: usize,
+    rows: usize,
+}
+
+impl DeviceMultiRows {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The first `rows` rows, or None when the step produced fewer.
+    pub fn prefix(self, rows: usize) -> Option<Self> {
+        (1..=self.rows)
+            .contains(&rows)
+            .then_some(Self { rows, ..self })
+    }
+
+    /// The last row alone.
+    pub fn last(self) -> Self {
+        Self {
+            first_row: self.first_row + self.rows - 1,
+            rows: 1,
+            ..self
+        }
+    }
 }
 
 impl MtpGlueInput {
     fn rows(&self) -> Option<usize> {
         let rows = self.normed_embed_bf16.len().checked_div(HIDDEN_SIZE)?;
-        (rows > 0
-            && self.normed_embed_bf16.len() == rows * HIDDEN_SIZE
-            && self.normed_hidden_bf16.len() == rows * HC_WIDTH)
+        let hidden_rows = match &self.hidden {
+            MtpHidden::HostNormed(normed) => normed.len() == rows * HC_WIDTH,
+            MtpHidden::Device(device) => device.rows == rows,
+        };
+        (rows > 0 && self.normed_embed_bf16.len() == rows * HIDDEN_SIZE && hidden_rows)
             .then_some(rows)
+    }
+
+    fn device_hidden(&self) -> Option<DeviceMultiRows> {
+        match &self.hidden {
+            MtpHidden::HostNormed(_) => None,
+            MtpHidden::Device(device) => Some(*device),
+        }
     }
 }
 
@@ -2278,6 +2337,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 || (options.mtp_head
                     && matches!(name, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight"))
         };
+        let uploaded_host_tensor = |name: &str| {
+            (is_device_host_tensor(name) && selected(name))
+                || (options.mtp_head
+                    && name == MTP_NORM_HIDDEN
+                    && options
+                        .host_tensors
+                        .as_deref()
+                        .is_some_and(|host| host.get(name).is_some()))
+        };
         if head {
             for name in [
                 "hyper_connection_mixer.hc_norm.weight",
@@ -2383,9 +2451,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .manifest()
                     .host_tensors
                     .iter()
-                    .filter(|descriptor| {
-                        is_device_host_tensor(&descriptor.name) && selected(&descriptor.name)
-                    })
+                    .filter(|descriptor| uploaded_host_tensor(&descriptor.name))
                     .map(|descriptor| descriptor.byte_length as usize)
                     .sum::<usize>()
                 + package
@@ -2519,9 +2585,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .manifest()
                     .host_tensors
                     .iter()
-                    .filter(|descriptor| {
-                        is_device_host_tensor(&descriptor.name) && selected(&descriptor.name)
-                    })
+                    .filter(|descriptor| uploaded_host_tensor(&descriptor.name))
                     .map(|descriptor| {
                         (
                             descriptor.name.clone(),
@@ -2725,6 +2789,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !kernels.contains_key("gdn_restore_conv") {
             return Err(ExecutorError::Manifest(
                 "the kernel set has no gdn_restore_conv (commit restore); rebuild the layer-0 \
+                 kernel set"
+                    .to_owned(),
+            ));
+        }
+        if options.mtp_head && !kernels.contains_key("mtp_hidden_norm") {
+            return Err(ExecutorError::Manifest(
+                "the kernel set has no mtp_hidden_norm (drafter hidden norm); rebuild the layer-0 \
                  kernel set"
                     .to_owned(),
             ));
@@ -3669,7 +3740,41 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true, false)
+        self.step_generation_inner(batch, true, true, false)
+    }
+
+    /// A generation step (final-state-only with `prefill`) that leaves the
+    /// pre-mixer multi rows on device: outputs carry every row's argmax and
+    /// an empty `multi_bf16`, and [`Self::device_multi_rows`] names the rows
+    /// for a drafter step in the same CUDA context.
+    pub fn step_generation_keep_multi(
+        &mut self,
+        batch: &[DecodeRequest],
+        prefill: bool,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.step_generation_inner(batch, true, false, prefill)
+    }
+
+    /// `request`'s multi rows from this executor's latest generation step.
+    /// A request that was not in that step is rejected: its rows have been
+    /// overwritten. A handle is only good until this executor steps again;
+    /// callers take it after a step and consume it before the next one.
+    pub fn device_multi_rows(&self, request: Request) -> Result<DeviceMultiRows, ExecutorError> {
+        let slot = self.validate_request(request)?;
+        let rows = self.scratch.output_tokens[slot];
+        if !self.wants_multi() || rows == 0 || !self.scratch.latest_step[slot] {
+            return Err(ExecutorError::InvalidBatch(
+                "no multi rows on device for this request (needs a head_multi or mtp_head \
+                 executor whose latest step included it)"
+                    .to_owned(),
+            ));
+        }
+        Ok(DeviceMultiRows {
+            buffer: self.scratch.streams_a.raw_address(),
+            context: self.context.raw_handle(),
+            first_row: self.scratch.output_compact[slot][0],
+            rows,
+        })
     }
 
     /// Like [`Self::step_generation_timed`] but leaves the PP payload on
@@ -3680,7 +3785,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, false, false)
+        self.step_generation_inner(batch, false, true, false)
     }
 
     /// Explicit final-state-only prefill, including a multi-request batch
@@ -3689,7 +3794,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true, true)
+        self.step_generation_inner(batch, true, true, true)
     }
 
     /// [`Self::step_generation_prefill_timed`] with the payload left on device.
@@ -3697,13 +3802,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, false, true)
+        self.step_generation_inner(batch, false, true, true)
     }
 
     fn step_generation_inner(
         &mut self,
         batch: &[DecodeRequest],
         download_payload: bool,
+        download_multi: bool,
         prefill: bool,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
@@ -3768,7 +3874,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             payload_download_seconds = download_started.elapsed().as_secs_f64();
         }
         let mut multi_download_seconds = 0.0;
-        if batched && let Some(multi) = &self.generation_multi {
+        if batched
+            && download_multi
+            && let Some(multi) = &self.generation_multi
+        {
             let download_started = Instant::now();
             let first = self.scratch.output_compact[batch[0].request.slot_index()][0];
             self.stream.copy_to_host_range_len(
@@ -3810,7 +3919,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
                 );
                 let len = token_count * HC_WIDTH;
-                if !batched {
+                if download_multi && !batched {
                     let download_started = Instant::now();
                     self.stream.copy_to_host_range_len(
                         &self.scratch.streams_a,
@@ -3820,9 +3929,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     )?;
                     multi_download_seconds += download_started.elapsed().as_secs_f64();
                 }
-                multi_bf16.extend_from_slice(
-                    &multi.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len],
-                );
+                if download_multi {
+                    multi_bf16.extend_from_slice(
+                        &multi.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len],
+                    );
+                }
             }
             // Near-tie margins (docs/mtp.md): full-logits download + host
             // top-2 scan, only with head_margins (diagnostic mode).
@@ -4234,6 +4345,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                          executor, well-formed rows, no streams/pending, whole batch glued)"
                     )));
                 }
+                // One norm launch reads one source buffer by address, so device
+                // hidden rows are all-or-none per batch and must be mapped in
+                // this executor's context.
+                let source = |glue: &MtpGlueInput| {
+                    glue.device_hidden().map(|rows| (rows.buffer, rows.context))
+                };
+                if batch[0].mtp_glue.as_ref().map(source) != Some(source(glue))
+                    || source(glue).is_some_and(|(_, context)| context != self.context.raw_handle())
+                {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "request {index} has MTP hidden rows from another source than the \
+                         rest of its batch, or from another CUDA context"
+                    )));
+                }
             }
             if decode.device_inputs
                 && (!decode.tokens_bf16.is_empty()
@@ -4518,17 +4643,27 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             stage.ple_prefetch_seconds += prefetch_started.elapsed().as_secs_f64();
         }
-        self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
+        // Device hidden rows (MTP) never pass through the inputs staging.
+        let device_hidden = batch[0]
+            .mtp_glue
+            .as_ref()
+            .and_then(MtpGlueInput::device_hidden);
+        let mut hidden_first_rows = [0u64; 2];
+        if device_hidden.is_none() {
+            self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
+        }
         self.staging.pending_block.as_mut_slice()?[..lengths.pending_block].fill(0);
         self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
         self.staging.has_pending.as_mut_slice()?[..lengths.has_pending].fill(0);
         let mut compact = 0;
+        self.scratch.latest_step = [false; MAX_REQUESTS];
         for (request_index, decode) in batch.iter().enumerate() {
             let slot_index = decode.request.slot_index();
             let slot = self.slots[slot_index];
             let token_count = decode.token_count();
             self.staging.query_starts.as_mut_slice()?[request_index] = compact as i32;
             self.scratch.output_tokens[slot_index] = token_count;
+            self.scratch.latest_step[slot_index] = true;
             self.staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
             self.staging.causal_conv_indices.as_mut_slice()?[request_index * MAX_TOKENS] =
                 slot_index as i32 + 1;
@@ -4540,17 +4675,27 @@ impl<'ctx> Layer0Executor<'ctx> {
                     [request_index * MAX_TOKENS + logical] =
                     (1 + slot_index * MAX_TOKENS + logical) as i32;
             }
+            if let Some(rows) = decode
+                .mtp_glue
+                .as_ref()
+                .and_then(MtpGlueInput::device_hidden)
+            {
+                hidden_first_rows[request_index / 8] |=
+                    (rows.first_row as u64) << (8 * (request_index % 8));
+            }
             for token in 0..token_count {
                 let target = &mut self.staging.inputs.as_mut_slice()?
                     [compact * HC_WIDTH..(compact + 1) * HC_WIDTH];
                 if let Some(glue) = &decode.mtp_glue {
-                    // Normed hidden rides the inputs staging (uploaded to
-                    // scratch.normed for the fc_hidden GEMM); normed embed
-                    // rides pending_block staging (uploaded to attn_input
-                    // for fc_embedding). Injection stays zero = unit weight.
-                    target.copy_from_slice(
-                        &glue.normed_hidden_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH],
-                    );
+                    // Host-normed hidden rides the inputs staging (uploaded
+                    // to scratch.normed for the fc_hidden GEMM); device
+                    // hidden is normed into scratch.normed below. Normed
+                    // embed rides pending_block staging (uploaded to
+                    // attn_input for fc_embedding). Injection stays zero =
+                    // unit weight.
+                    if let MtpHidden::HostNormed(normed) = &glue.hidden {
+                        target.copy_from_slice(&normed[token * HC_WIDTH..(token + 1) * HC_WIDTH]);
+                    }
                     self.staging.pending_block.as_mut_slice()?
                         [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
                         .copy_from_slice(
@@ -4689,7 +4834,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             (&scratch.inputs, &scratch.pending_block)
         };
         let stream = &self.stream;
-        if !batch.iter().any(|decode| decode.device_inputs) {
+        if device_hidden.is_none() && !batch.iter().any(|decode| decode.device_inputs) {
             stream.copy_from_host_prefix_async(&staging.inputs, inputs_target, lengths.inputs)?;
         }
         stream.copy_from_host_prefix_async(
@@ -4743,6 +4888,30 @@ impl<'ctx> Layer0Executor<'ctx> {
             lengths.has_pending,
         )?;
         stream.copy_from_host_prefix_async(&staging.ones, &scratch.ones, lengths.ones)?;
+        if let Some(source) = device_hidden {
+            // Outside launch_step, so one captured graph serves both sources
+            // (rank 1's rows for an absorb, this executor's own for a chained
+            // step); after the uploads, because it reads the token and
+            // request maps staged above. The source step has completed (see
+            // `DeviceMultiRows`), and this stream orders the norm ahead of
+            // the fc_hidden GEMM and of every later write to streams_a.
+            self.launch(
+                "mtp_hidden_norm",
+                compact as u32,
+                batch.len() as u32,
+                1,
+                &[
+                    source.buffer.into(),
+                    scratch.token_request.as_arg(),
+                    scratch.query_starts.as_arg(),
+                    self.tensor(MTP_NORM_HIDDEN)?.as_arg(),
+                    scratch.normed.as_arg(),
+                    hidden_first_rows[0].into(),
+                    hidden_first_rows[1].into(),
+                    RMS_EPS.into(),
+                ],
+            )?;
+        }
         stage.uploads_seconds = uploads_started.elapsed().as_secs_f64();
         // No metadata fence sync (Unit PP): every upload above is on this
         // stream ahead of the kernels that read it, so stream ordering
@@ -8102,6 +8271,8 @@ struct Scratch<'ctx> {
     output_pending_injection: DeviceBuffer<'ctx, u16>,
     output_compact: [[usize; MAX_STEP_TOKENS]; MAX_REQUESTS],
     output_tokens: [usize; MAX_REQUESTS],
+    /// Slots staged by the latest step: only their rows are in `streams_a`.
+    latest_step: [bool; MAX_REQUESTS],
 }
 
 impl<'ctx> Scratch<'ctx> {
@@ -8262,6 +8433,7 @@ impl<'ctx> Scratch<'ctx> {
             output_pending_injection: ctx.allocate(outputs * HC_STREAMS)?,
             output_compact: [[0; MAX_STEP_TOKENS]; MAX_REQUESTS],
             output_tokens: [0; MAX_REQUESTS],
+            latest_step: [false; MAX_REQUESTS],
         })
     }
 

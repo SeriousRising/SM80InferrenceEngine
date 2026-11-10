@@ -549,7 +549,7 @@ fn mtp_rank1_finish(
             device_inputs: peer,
         })
         .collect();
-    let (output1, timing1) = match rank1.step_generation_timed(&batch1) {
+    let (output1, timing1) = match rank1.step_generation_keep_multi(&batch1, false) {
         Ok(stepped) => stepped,
         Err(error) => {
             resolve_rank1(rank1);
@@ -569,14 +569,10 @@ fn mtp_rank1_finish(
         .zip(&pending.drafts)
         .zip(output1.requests)
     {
-        if output.multi_bf16.len() != rows * super::HC_WIDTH {
+        let Some(multi) = verify_multi_rows(rank1, request.rank1, rows) else {
             resolve_rank1(rank1);
-            return Err(ExecutorError::InvalidBatch(
-                "rank 1 returned no per-token multi rows for the drafter absorb \
-                 (a head_multi rank 1 is required)"
-                    .to_owned(),
-            ));
-        }
+            return Err(no_verify_multi_rows());
+        };
         let accepted = match greedy_accept(drafts, &output.argmax) {
             Ok(accepted) => accepted,
             Err(error) => {
@@ -585,10 +581,7 @@ fn mtp_rank1_finish(
             }
         };
         commits1.push((request.rank1, accepted.count));
-        outcomes.push(BatchedVerifyOutcome {
-            accepted,
-            multi_bf16: output.multi_bf16,
-        });
+        outcomes.push(BatchedVerifyOutcome { accepted, multi });
     }
     let accept_seconds = accept_started.elapsed().as_secs_f64();
     let commit_started = Instant::now();
@@ -607,7 +600,7 @@ fn mtp_rank1_finish(
             request: *slot,
             accepted: &outcome.accepted,
             drafts,
-            verify_multi_bf16: &outcome.multi_bf16,
+            verify_multi: outcome.multi,
         })
         .collect();
     let next_drafts = drafter.draft_next_round(&next_inputs, job.draft_count)?;
@@ -629,6 +622,27 @@ fn mtp_rank1_finish(
         device1_wall_seconds,
         rank0_wall_seconds: pending.rank0_wall_seconds,
     })
+}
+
+/// A verified request's `rows` multi rows, left on rank 1's device by the
+/// verify step, or None when rank 1 produced none (no `head_multi`).
+fn verify_multi_rows(
+    rank1: &Layer0Executor<'_>,
+    request: Request,
+    rows: usize,
+) -> Option<super::DeviceMultiRows> {
+    rank1
+        .device_multi_rows(request)
+        .ok()
+        .filter(|multi| multi.rows() == rows)
+}
+
+fn no_verify_multi_rows() -> ExecutorError {
+    ExecutorError::InvalidBatch(
+        "rank 1 returned no per-token multi rows for the drafter absorb \
+         (a head_multi rank 1 is required)"
+            .to_owned(),
+    )
 }
 
 struct MtpPipelineRank1Worker<'a, 'ctx, 'dctx> {
@@ -1199,11 +1213,12 @@ pub struct BatchedPrefillChunk {
 
 /// One request's outcome of a batched MTP verify step: its greedy
 /// acceptance against its own argmax rows, and its `(1 + K)` pre-mixer
-/// multi rows for the next drafter absorb.
+/// multi rows for the next drafter absorb. The rows stay on rank 1's
+/// device, so the absorb must run before rank 1 steps again.
 #[derive(Clone, Debug)]
 pub struct BatchedVerifyOutcome {
     pub accepted: Accepted,
-    pub multi_bf16: Vec<u16>,
+    pub multi: super::DeviceMultiRows,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2044,27 +2059,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             }
             (batch1, None)
         };
-        let (output1, timing1) = self.rank1.step_generation_timed(&batch1)?;
+        let (output1, timing1) = self.rank1.step_generation_keep_multi(&batch1, false)?;
         let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
         let accept_started = Instant::now();
         let mut outcomes = Vec::with_capacity(inputs.len());
         let mut commits0 = Vec::with_capacity(inputs.len());
         let mut commits1 = Vec::with_capacity(inputs.len());
         for ((request, _, drafts), output) in inputs.iter().zip(output1.requests) {
-            if output.multi_bf16.len() != rows * super::HC_WIDTH {
-                return Err(ExecutorError::InvalidBatch(
-                    "rank 1 returned no per-token multi rows for the drafter absorb \
-                     (a head_multi rank 1 is required)"
-                        .to_owned(),
-                ));
-            }
+            let multi = verify_multi_rows(&self.rank1, request.rank1, rows)
+                .ok_or_else(no_verify_multi_rows)?;
             let accepted = greedy_accept(drafts, &output.argmax)?;
             commits0.push((request.rank0, accepted.count));
             commits1.push((request.rank1, accepted.count));
-            outcomes.push(BatchedVerifyOutcome {
-                accepted,
-                multi_bf16: output.multi_bf16,
-            });
+            outcomes.push(BatchedVerifyOutcome { accepted, multi });
         }
         let accept_seconds = accept_started.elapsed().as_secs_f64();
         let commit_started = Instant::now();
