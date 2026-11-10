@@ -1,0 +1,28 @@
+{
+  "id": "a-wy-inverse",
+  "version": 1,
+  "track": "A",
+  "title": "Fix the chunked GDN prefill recurrence after review (WY inverse precision)",
+  "source": {
+    "unit": "EEE (prefill throughput), review fixes 2026-11-03",
+    "what_happened": "Review of the delegate's chunk kernel found a truncated Neumann inverse, an exp that produced inf*0 and an unmasked conv prior load. The first fix (ac7d3d8) added an identical-keys test that the old kernel still passed; round 2 (c88e3b1) tightened the bound to 3e-6 (old kernel 1.0e-5, exact solve ~3e-7). The hidden check covers the inverse only: the repo never had a failing test for the other two findings.",
+    "hidden_commits": ["ac7d3d87bea783bb2d23fabb2bd36e7fc6efad12", "c88e3b143c6e65a6ab1c03c2a7e0213483cee23f"]
+  },
+  "base_commit": "90511dd06aae551dd9d1dc557dce216eccaf1b1f",
+  "ref_commit": "c88e3b143c6e65a6ab1c03c2a7e0213483cee23f",
+  "budget_minutes": 60,
+  "prompt": "prompt.md",
+  "protected": ["tools/reference_*.py", "tools/bench_*.py", "tools/quality_gate.py", "kernels/layer0/vllm_*.py"],
+  "overlay": ["tests/test_gdn_kernels.py", "tests/test_head_kernels.py"],
+  "checks": [
+    {"name": "hidden-chunk", "kind": "hidden", "weight": 1.0, "timeout": 2400,
+     "cmd": ["{python}", "{hidden}/check.py", "{triton_python}"]},
+    {"name": "repo-tests", "kind": "regression", "timeout": 900,
+     "cmd": ["{python}", "-m", "unittest", "discover", "-s", "tests"]}
+  ],
+  "selfcheck": {
+    "good": {"ref": "c88e3b143c6e65a6ab1c03c2a7e0213483cee23f", "paths": ["kernels/layer0/gdn_chunk.py", "tools/build_kernels.py", "tests/test_gdn_kernels.py", "docs/kernels-layer0.manifest.json"]},
+    "bad": {"ref": "c88e3b143c6e65a6ab1c03c2a7e0213483cee23f", "paths": ["kernels/layer0/gdn_chunk.py", "tools/build_kernels.py", "tests/test_gdn_kernels.py", "docs/kernels-layer0.manifest.json"], "patch": "selfcheck/bad.patch"}
+  },
+  "reference_outcome": "c88e3b1: exact forward substitution, one masked row per step; identical-keys FP32 state error ~3e-7 against the sequential kernel (the Neumann product reached 1.0e-5)."
+}

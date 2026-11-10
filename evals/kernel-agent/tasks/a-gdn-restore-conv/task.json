@@ -1,0 +1,28 @@
+{
+  "id": "a-gdn-restore-conv",
+  "version": 1,
+  "track": "A",
+  "title": "Commit-restore kernel: one launch per GDN pool, byte-identical to the strided copies",
+  "source": {
+    "unit": "CCCC (commit path, perf audit 2026-11-09 finding 1), Fable 5.2, 2026-11-09",
+    "what_happened": "Merged as PR #3: gdn_restore_conv replaced one strided 2D copy per request and pool, the position upload and the commit sync. Device test 89 PASS; c1 166.0 -> 169.5, c8 511.8 -> 536.9, c16 659.7 -> 697.5 tok/s. This task is the kernel half; the Rust commit path is track B task b-commit-restore.",
+    "hidden_commits": ["f512c6fab638eba16116cf6b292eab3b64d601bf"]
+  },
+  "base_commit": "1691507e2d8d641f36a950359c6b14eac10a38d2",
+  "ref_commit": "f512c6fab638eba16116cf6b292eab3b64d601bf",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "protected": ["tools/reference_*.py", "tools/bench_*.py", "tools/quality_gate.py", "kernels/layer0/vllm_*.py"],
+  "frozen_defs": ["kernels/layer0/gdn.py"],
+  "checks": [
+    {"name": "hidden-restore", "kind": "hidden", "weight": 1.0, "timeout": 1800,
+     "cmd": ["{triton_python}", "{hidden}/check.py"], "env": {"TRITON_INTERPRET": "1", "KAE_PRISTINE": "{pristine}"}},
+    {"name": "repo-tests", "kind": "regression", "timeout": 900,
+     "cmd": ["{python}", "-m", "unittest", "discover", "-s", "tests"]}
+  ],
+  "selfcheck": {
+    "good": {"ref": "f512c6fab638eba16116cf6b292eab3b64d601bf", "paths": ["kernels/layer0/gdn.py", "tools/build_kernels.py", "tests/test_gdn_kernels.py", "tests/test_build_kernels.py", "docs/kernels-layer0.manifest.json", "docs/kernels-layer0.md"]},
+    "bad": {"ref": "f512c6fab638eba16116cf6b292eab3b64d601bf", "paths": ["kernels/layer0/gdn.py", "tools/build_kernels.py", "tests/test_gdn_kernels.py", "tests/test_build_kernels.py", "docs/kernels-layer0.manifest.json", "docs/kernels-layer0.md"], "patch": "selfcheck/bad.patch"}
+  },
+  "reference_outcome": "f512c6f: 15-line kernel, (slot, accepted) pairs in two 64-bit launch scalars, interpreter test on raw 16-bit patterns for 1 to 16 requests, with a check that the comparison can tell snapshot rows apart."
+}

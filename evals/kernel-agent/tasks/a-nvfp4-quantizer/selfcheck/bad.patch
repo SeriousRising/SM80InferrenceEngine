@@ -1,0 +1,101 @@
+--- a/tools/export_package.py	2026-11-09 16:19:04.817563533 -0800
++++ c/tools/export_package.py	2026-11-09 16:19:04.833848079 -0800
+@@ -318,6 +318,62 @@
+     return quantized.tobytes(), scales.astype("<f4", copy=False).tobytes()
+ 
+ 
++_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++
++
++def _e4m3_values():
++    """Positive finite FP8 E4M3 values by byte, matching tools/reference_layer0.py."""
++    import numpy as np
++
++    bits = np.arange(128, dtype=np.uint16)
++    exponent = (bits >> 3) & 0xF
++    mantissa = bits & 0x7
++    values = np.where(
++        exponent == 0,
++        np.ldexp(mantissa.astype(np.float32) / 8.0, -6),
++        np.ldexp(1.0 + mantissa.astype(np.float32) / 8.0, exponent.astype(np.int32) - 7),
++    ).astype(np.float32)
++    values[127] = np.inf  # S.1111.111 is NaN in E4M3FN; never encode to it.
++    return values
++
++
++def quantize_nvfp4(weights, group_size=16):
++    """BF16-bytes matrix -> (packed u8, fp8 block scales, f32 global scale).
++
++    The inverse of `dequantize_nvfp4` in tools/reference_layer0.py: value =
++    e2m1(nibble) * e4m3(block scale) * global, one block scale per
++    `group_size` columns, low nibble first. Block scales round up to the
++    next E4M3 value so no group saturates past the FP4 range."""
++    import numpy as np
++
++    rows, columns = weights.shape
++    if columns % group_size or columns % 2:
++        raise ExportError("NVFP4 quantization needs whole scale groups and packed pairs")
++    values = weights.astype(np.float32)
++    amax = float(np.abs(values).max()) if values.size else 0.0
++    global_scale = amax / (6.0 * 448.0) if amax > 0 else 1.0
++    groups = values.reshape(rows, columns // group_size, group_size)
++    group_amax = np.abs(groups).max(axis=2)
++    ideal = group_amax / (6.0 * np.float32(global_scale))
++    table = _e4m3_values()
++    scale_bytes = np.maximum(np.searchsorted(table, ideal.ravel()) - 1, 0).astype(np.uint8)
++    scale_bytes = np.minimum(scale_bytes, 126).reshape(ideal.shape)
++    scales = table[scale_bytes]
++    denom = np.repeat(scales, group_size, axis=1) * np.float32(global_scale)
++    normalized = np.where(denom > 0, values / np.where(denom > 0, denom, 1.0), 0.0)
++    magnitudes = np.array(_E2M1_MAGNITUDES, dtype=np.float32)
++    # Round |x| to the nearest E2M1 magnitude via segment midpoints.
++    midpoints = (magnitudes[:-1] + magnitudes[1:]) / 2.0
++    codes = np.searchsorted(midpoints, np.abs(normalized)).astype(np.uint8)
++    codes |= (normalized < 0).astype(np.uint8) << 3
++    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
++    return (
++        np.ascontiguousarray(packed, dtype=np.uint8),
++        np.ascontiguousarray(scale_bytes, dtype=np.uint8),
++        np.float32(global_scale),
++    )
++
++
+ def is_qsa_layer(text_config, layer):
+     layer_types = text_config.get("layer_types")
+     return bool(layer_types) and layer_types[layer] == "full_attention"
+--- a/tests/test_export_package.py	2026-11-09 16:19:04.818563529 -0800
++++ c/tests/test_export_package.py	2026-11-09 16:19:12.641725058 -0800
+@@ -9,7 +9,8 @@
+ import numpy as np
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+-from export_package import ExportError, export_package
++from export_package import ExportError, export_package, quantize_nvfp4
++from reference_layer0 import dequantize_nvfp4
+ 
+ 
+ def encode(dtype, shape, value):
+@@ -572,6 +573,23 @@
+             with self.assertRaisesRegex(ExportError, 'last model layer'):
+                 export_package(0, checkpoint, root / 'bad.qep', head=True)
+ 
++    def test_nvfp4_quantizer_round_trips_through_reference_dequant(self):
++        rng = np.random.default_rng(7)
++        weights = (rng.standard_normal((8, 64)) * np.array([3.0, 1.0, 0.1, 5.0, 2.0, 1.0, 1.0, 0.5])[:, None]).astype(np.float32)
++        packed, scales, global_scale = quantize_nvfp4(weights)
++        self.assertEqual(packed.shape, (8, 32))
++        self.assertEqual(scales.shape, (8, 4))
++        restored = dequantize_nvfp4(packed, scales, float(global_scale))
++        # FP4 has ~2 mantissa bits; per-group relative error stays bounded.
++        for row in range(8):
++            for group in range(4):
++                original = weights[row, group * 16:(group + 1) * 16]
++                error = np.abs(restored[row, group * 16:(group + 1) * 16] - original)
++                self.assertLessEqual(error.max(), 0.30 * np.abs(original).max() + 1e-6)
++        zeros = np.zeros((2, 16), dtype=np.float32)
++        packed, scales, global_scale = quantize_nvfp4(zeros)
++        self.assertTrue(np.all(dequantize_nvfp4(packed, scales, float(global_scale)) == 0))
++
+     def test_output_cannot_be_written_into_checkpoint(self):
+         with tempfile.TemporaryDirectory() as temporary:
+             checkpoint = Path(temporary) / 'checkpoint'

@@ -1,0 +1,28 @@
+{
+  "id": "a-hc-combine-norm",
+  "version": 1,
+  "track": "A",
+  "title": "Fuse the HC combine and RMS-norm launches without changing a bit",
+  "source": {
+    "unit": "TTT (fewer kernels per layer), 2026-11-04",
+    "what_happened": "Merged: hc_combine_norm cut each normal HC mix from 6 to 5 launches (rank 0/1: 259/264 -> 211/215), interpreter and device comparison bit-identical 8/8, small serving gains. The earlier attempt at the same fusion (Unit VV) split the RMS reduction, changed the rounding and newly failed capture step decode_000004, so it was parked.",
+    "hidden_commits": ["47e14fbea011461d0abcf409b63f01e7a2615f45"]
+  },
+  "base_commit": "1ad03fe497f68fa7d5a66e5d60f4dc917fc15a6f",
+  "ref_commit": "47e14fbea011461d0abcf409b63f01e7a2615f45",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "protected": ["tools/reference_*.py", "tools/bench_*.py", "tools/quality_gate.py"],
+  "frozen_defs": ["kernels/layer0/hc.py"],
+  "checks": [
+    {"name": "hidden-bits", "kind": "hidden", "weight": 1.0, "timeout": 1800,
+     "cmd": ["{triton_python}", "{hidden}/check.py"], "env": {"TRITON_INTERPRET": "1", "KAE_PRISTINE": "{pristine}"}},
+    {"name": "repo-tests", "kind": "regression", "timeout": 900,
+     "cmd": ["{python}", "-m", "unittest", "discover", "-s", "tests"]}
+  ],
+  "selfcheck": {
+    "good": {"ref": "47e14fbea011461d0abcf409b63f01e7a2615f45", "paths": ["kernels/layer0/hc.py", "tools/build_kernels.py", "tests/test_hc_elementwise_kernels.py", "tests/test_build_kernels.py", "docs/kernels-layer0.manifest.json"]},
+    "bad": {"ref": "47e14fbea011461d0abcf409b63f01e7a2615f45", "paths": ["kernels/layer0/hc.py", "tools/build_kernels.py", "tests/test_hc_elementwise_kernels.py", "tests/test_build_kernels.py", "docs/kernels-layer0.manifest.json"], "patch": "selfcheck/bad.patch"}
+  },
+  "reference_outcome": "47e14fb: one kernel that rounds the combined stream to BF16 before the norm reads it, exactly as the two legacy launches do; 8/8 interpreter cases bit-identical at every stage."
+}

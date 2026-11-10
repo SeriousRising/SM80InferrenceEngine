@@ -1,0 +1,11 @@
+--- a/kernels/layer0/gdn.py
++++ b/kernels/layer0/gdn.py
+@@ -118,7 +118,7 @@
+     # uploads no index buffer.
+     shift = (4 * tl.program_id(0)).to(tl.uint64)
+     slot = (slots >> shift).to(tl.int64) & 15
+-    row = slot * SNAPSHOT_TOKENS + ((accepted >> shift).to(tl.int64) & 15)
++    row = tl.program_id(0) * SNAPSHOT_TOKENS + ((accepted >> shift).to(tl.int64) & 15)
+     channel = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+     mask = channel < CONV_DIM
+     for column in tl.static_range(3):

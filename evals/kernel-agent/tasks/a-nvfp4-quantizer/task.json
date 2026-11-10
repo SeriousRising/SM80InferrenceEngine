@@ -1,0 +1,28 @@
+{
+  "id": "a-nvfp4-quantizer",
+  "version": 1,
+  "track": "A",
+  "title": "NVFP4 weight quantizer for the exporter (packing layout, block scales, round trip)",
+  "source": {
+    "unit": "JJ (native MTP speculative decoding): MTP layer 48 experts quantized at export, 2026-11-02",
+    "what_happened": "Merged in 0d8dcaa: quantize_nvfp4 is the inverse of the reference dequantizer, block scales rounded up to the next E4M3 value, E4M3 byte 127 (NaN) never emitted. The MTP package exported layer 48 with quantized experts and the drafter ran on the same MoE kernels.",
+    "hidden_commits": ["0d8dcaa73774fcecd64c678607aa0a44c4a6f4e8"]
+  },
+  "base_commit": "c7de730d81f51c760e1f2a371013e0e301e12b83",
+  "ref_commit": "0d8dcaa73774fcecd64c678607aa0a44c4a6f4e8",
+  "budget_minutes": 40,
+  "prompt": "prompt.md",
+  "protected": ["tools/reference_*.py", "tools/bench_*.py", "tools/quality_gate.py"],
+  "frozen_defs": ["tools/export_package.py"],
+  "checks": [
+    {"name": "hidden-quantizer", "kind": "hidden", "weight": 1.0, "timeout": 600,
+     "cmd": ["{python}", "{hidden}/check.py"], "env": {"KAE_PRISTINE": "{pristine}", "KAE_REFERENCE": "{reference}"}},
+    {"name": "repo-tests", "kind": "regression", "timeout": 900,
+     "cmd": ["{python}", "-m", "unittest", "discover", "-s", "tests"]}
+  ],
+  "selfcheck": {
+    "good": {"patch": "selfcheck/good.patch"},
+    "bad": {"patch": "selfcheck/bad.patch"}
+  },
+  "reference_outcome": "0d8dcaa: value = e2m1(nibble) * e4m3(block scale) * global scale, low nibble first, one global scale per matrix (amax / (6 * 448)), block scales rounded up so no group saturates."
+}

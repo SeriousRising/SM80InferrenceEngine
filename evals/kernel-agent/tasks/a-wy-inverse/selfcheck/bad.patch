@@ -1,0 +1,25 @@
+--- a/kernels/layer0/gdn_chunk.py	2026-11-09 16:16:39.669217921 -0800
++++ b/kernels/layer0/gdn_chunk.py	2026-11-09 16:16:39.681365573 -0800
+@@ -234,15 +234,13 @@
+         s_mat = tl.where(strict_lower, b_beta[:, None] * kk * pair, 0.0)
+         kh = tl.dot(b_k, tl.trans(b_h), input_precision="ieee")
+         rhs = b_beta[:, None] * (b_v - tl.exp(b_G)[:, None] * kh)
+-        # (I + S)^-1 by forward substitution (as FLA's solve_tril): row i = e_i - S[i, :i] X[:i].
+-        # Rows j >= i are still identity rows and S[i, j] = 0 there, so one masked
+-        # row-times-matrix per row suffices. A Neumann-series product loses ~1e-3 on
+-        # repeated keys (intermediate powers grow ~6e3 before cancelling).
+-        inv = eye
+-        for i in tl.static_range(1, BT):
+-            s_row = tl.sum(tl.where(o_t[:, None] == i, s_mat, 0.0), axis=0)
+-            new_row = tl.where(o_t == i, 1.0, 0.0) - tl.sum(s_row[:, None] * inv, axis=0)
+-            inv = tl.where(o_t[:, None] == i, new_row[None, :], inv)
++        # (I + S)^-1 as a Neumann product: S is strictly lower triangular, so the series ends.
++        m_mat = -s_mat
++        inv = eye + m_mat
++        p_mat = tl.dot(m_mat, m_mat, input_precision="ieee")
++        for _ in tl.static_range(3):
++            inv = tl.dot(inv, eye + p_mat, input_precision="ieee")
++            p_mat = tl.dot(p_mat, p_mat, input_precision="ieee")
+         b_w = tl.dot(inv, rhs, input_precision="ieee")
+         qk = tl.dot(b_q, tl.trans(b_k), input_precision="ieee")
+         qk = tl.where(lower, qk * pair, 0.0)
