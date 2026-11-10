@@ -345,7 +345,10 @@
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
       "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
-      "effort": "high"
+      "effort": "high",
+      "expected_models": [
+        "*deepseek-flash*"
+      ]
     },
     "deepseek-v4-pro-high": {
       "kind": "command",
@@ -363,7 +366,10 @@
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
       "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
-      "effort": "high"
+      "effort": "high",
+      "expected_models": [
+        "*deepseek-v4-pro*"
+      ]
     },
     "mimo-v2-6-flash-high": {
       "kind": "command",
@@ -381,7 +387,10 @@
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
       "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
-      "effort": "high"
+      "effort": "high",
+      "expected_models": [
+        "*mimo-v2.6-flash*"
+      ]
     },
     "mimo-v2-6-pro-high": {
       "kind": "command",
@@ -399,7 +408,10 @@
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
       "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
-      "effort": "high"
+      "effort": "high",
+      "expected_models": [
+        "*mimo-v2.6-pro*"
+      ]
     },
     "mistral-large-4-high": {
       "kind": "command",
@@ -417,7 +429,10 @@
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
       "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
-      "effort": "high"
+      "effort": "high",
+      "expected_models": [
+        "*mistral-large-4*"
+      ]
     },
     "mercury-3": {
       "kind": "command",
@@ -432,7 +447,10 @@
       ],
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
-      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair. Mercury 3 has no reasoning-effort setting in the harness (reasoningEfforts: false), so none is passed."
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair. Mercury 3 has no reasoning-effort setting in the harness (reasoningEfforts: false), so none is passed.",
+      "expected_models": [
+        "*mercury-3*"
+      ]
     },
     "inkling-2-small-high": {
       "kind": "command",
@@ -450,7 +468,10 @@
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
       "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
-      "effort": "high"
+      "effort": "high",
+      "expected_models": [
+        "*thinkingmachines/Inkling-2-Small:peft:262144*"
+      ]
     }
   }
 }
