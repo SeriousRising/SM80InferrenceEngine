@@ -10,6 +10,10 @@ Final stack, main a81c176 re-measured fresh: c1 162.2, c8 494.2, c16 630.7, seri
 
 Ranked findings, rig state and hardware facts: docs/perf-audit-2026-11-09.md. No code changed. Both cards linked at PCIe Gen1 on 2026-11-09 19:38Z, not the Gen2 in profiles/vm131-observed.json. Next step if Cody opens a unit: delete the unread `StatePools.position` buffer (finding 7), then one `--phase-timing` run at c8 and c16 to size findings 1 and 2. Every finding needs a GPU window.
 
+## Kernel-agent eval (2026-11-09, branch `kernel-agent-eval`)
+
+A repeatable test for coding agents on this repo's kernel work, with a results database: `docs/kernel-agent-eval.md`. 25 tasks cut from the unit history (6 CPU correctness, 4 GPU performance, 12 review, 3 diagnosis). The stub dry run passes on the 21 CPU tasks. No real agent has run and the GPU phase is prepared, not run. Next step: Cody picks the agents and sets their model ids in `evals/kernel-agent/agents.json`; track B needs an approved VM131 window.
+
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 
 | id | milestone | unit | evidence that proves done | state |

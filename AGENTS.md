@@ -6,6 +6,7 @@
 - For Bend changes, read `docs/bend-feasibility.md`, run `bend guide`, preserve `experiments/bend/LAWS.bend`, and run `bash experiments/bend/check.sh` before committing. Laws cover admission counts, bounded token/cache admission, and per-submission request lifecycle.
 - Keep downloads, toolchains, logs and private execution receipts in `.local/`, worktrees in `.worktrees/`. Keep secrets and model weights out of Git.
 - Before source-fork or kernel work, read `docs/architecture.md`; the upstream SHA does not include every retained local patch. Save an actual baseline before tuning and preserve rollback state.
+- Agent comparisons use `docs/kernel-agent-eval.md` (`evals/kernel-agent/`). After changing the harness or a task, run `python3 -m unittest discover -s evals/kernel-agent/tests` and `python3 evals/kernel-agent/kae.py selfcheck --tracks ACD`. Scoring rules are pre-registered: change them only with `HARNESS_VERSION`.
 
 <!-- notionrea:start -->
 For project work in T3 Code, read `/home/charrison/Projects/NotionREA/docs/AGENT_WORKFLOW.md` at task start, when task status changes, and before handoff. Maintain project tasks and changed documentation in the standalone local NotionREA desktop app using its agent commands; attach screenshots when useful. This app uses local SQLite and requires no Notion account or cloud credentials.

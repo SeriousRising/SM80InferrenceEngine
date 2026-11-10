@@ -93,7 +93,12 @@ def load_config(path):
 def build_command(agent, prompt, prompt_file, workspace):
     values = {"model": agent["model"], "effort": agent.get("effort", ""), "prompt": prompt,
               "prompt_file": str(prompt_file), "workspace": str(workspace)}
-    return [part.format(**values) for part in agent["command"]]
+    command = []
+    for part in agent["command"]:  # plain replacement: commands may contain other braces (JSON, shell)
+        for key, value in values.items():
+            part = part.replace("{" + key + "}", value)
+        command.append(part)
+    return command
 
 
 def _walk(node):

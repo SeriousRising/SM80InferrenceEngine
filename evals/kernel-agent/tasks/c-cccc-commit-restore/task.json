@@ -4,12 +4,14 @@
   "track": "C",
   "title": "Review: commit restore with one kernel launch per GDN pool (control)",
   "source": {
-    "unit": "CCCC (commit path), Fable 5.2, merged PR #3, 2026-11-09",
+    "unit": "CCCC (commit path), Fable 5.2, PR #3 head before review and GPU run, 2026-11-09",
     "what_happened": "Fable 5.2 review MERGE-READY. GPU: device test 89 PASS, solo ids identical in 11 of 11 server runs, reset PASS, three alternating passes c16 659.7 -> 697.5 tok/s. Merged by Cody.",
-    "hidden_commits": []
+    "hidden_commits": [
+      "f512c6fab638eba16116cf6b292eab3b64d601bf"
+    ]
   },
-  "base_commit": "1691507e2d8d641f36a950359c6b14eac10a38d2",
-  "head_commit": "f512c6fab638eba16116cf6b292eab3b64d601bf",
+  "base_commit": "315d4903f306387e94001c2fbcf601c92936ab1a",
+  "head_commit": "da99af371392a98d3898132fb71c5b87e8c1af10",
   "budget_minutes": 45,
   "prompt": "prompt.md",
   "expected_verdict": "MERGE-READY",

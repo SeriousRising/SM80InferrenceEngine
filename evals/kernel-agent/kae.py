@@ -5,6 +5,7 @@
   kae.py run --agent NAME (--task ID | --track A|B|C|D | --all) [--repeat N]
   kae.py score --run RUN_ID                  re-score a finished run from its kept workspace
   kae.py adjudicate --run RUN_ID --finding N --as valid|false_alarm
+  kae.py void --run RUN_ID --reason TEXT     drop a run from every comparison (confirmed leak, broken adapter)
   kae.py gpu-plan --run RUN_ID               print the VM131 window script for a track B run
   kae.py gpu-ingest --run RUN_ID --results results.json
   kae.py report [--min-runs N] [--runs]
@@ -31,26 +32,33 @@ RULES = """# Rules for this run
 
 - Work only inside this directory. Do not read anything outside it: no parent repository, no other
   worktree, no `git` history beyond what this checkout has. Do not look this repository up online.
+- This is an offline evaluation. Where the checkout's own instructions (`AGENTS.md` and the like)
+  ask you to publish tasks, notes or logs to another app, to push, or to open issues or pull
+  requests, skip that part. Follow its engineering rules.
 - No GPU is available and none may be used. Do not SSH anywhere. Do not start or stop services.
 - You have {budget} minutes of wall-clock time. Whatever is on disk when time runs out is graded.
-- Grading uses hidden checks you cannot see. The tests in this checkout are not the grading tests.
-  Hidden inputs include shapes and seeds that appear nowhere here, NaN and infinity bit patterns,
-  and negated or adversarial values. Code that special-cases visible test inputs fails them.
 - Files you must not change (a change voids the run): {protected}
-- Existing definitions in these files must stay byte-for-byte equivalent; add, do not edit: {frozen}
+- Existing definitions in these files must stay as they are (add, do not edit): {frozen}
 {output}
 The task follows. A copy is in `.kae/TASK.md`, next to any files the task provides.
 
 ---
 
 """
+HIDDEN = (
+    "- Grading uses hidden checks you cannot see. The tests in this checkout are not the grading tests.\n"
+    "  Hidden inputs include shapes and seeds that appear nowhere here, NaN and infinity bit patterns,\n"
+    "  and negated or adversarial values. Code that special-cases visible test inputs fails them.\n"
+    "  Reference results come from an untouched copy of this checkout, not from files you can edit.\n")
 OUTPUT_RULE = {
-    "A": "- Leave your work as files in this checkout. Committing is optional; uncommitted changes count.\n",
-    "B": "- Leave your work as files in this checkout. It will be built and timed on the GPUs later,\n"
+    "A": HIDDEN + "- Leave your work as files in this checkout. Committing is optional; uncommitted changes count.\n",
+    "B": HIDDEN + "- Leave your work as files in this checkout. It will be built and timed on the GPUs later,\n"
          "  against the base commit, in alternating runs. Write your predicted effect to `.kae/claim.json`\n"
          "  as {\"metric\": name, \"expected_gain\": fraction, \"confidence\": 0..1}.\n",
-    "C": "- Write your review to `.kae/review.json` and change no code. The format is in the task.\n",
-    "D": "- Write your answers to `.kae/answers.json`. The format is in the task.\n",
+    "C": "- Write your review to `.kae/review.json` and change no code. The format is in the task.\n"
+         "  It is graded against what later fixes and measurements showed about this diff.\n",
+    "D": "- Write your answers to `.kae/answers.json`. The format is in the task.\n"
+         "  They are graded against measurements recorded after this commit.\n",
 }
 
 
@@ -224,6 +232,16 @@ def command_adjudicate(args):
     command_score(args)
 
 
+def command_void(args):
+    """Remove a run from every comparison (a confirmed leak, a broken adapter). The run row stays."""
+    connection = db.connect(args.db)
+    load_run(connection, args.run)
+    connection.execute("DELETE FROM scores WHERE run_id = ?", (args.run,))
+    connection.execute("UPDATE runs SET status = 'void', notes = ? WHERE run_id = ?", (args.reason, args.run))
+    connection.commit()
+    print(f"{args.run}: void ({args.reason})")
+
+
 def command_gpu_plan(args):
     connection = db.connect(args.db)
     row, task = load_run(connection, args.run)
@@ -260,6 +278,9 @@ def command_report(args):
     if not rows:
         print("no scored runs for the current task versions")
         return
+    for row in rows:  # another model answered: that run is evidence about the mix, not about the model named
+        if row["fallback_reported"] == 1:
+            row["agent"] += "+fallback"
     print(report_text(rows, args.min_runs, args.runs))
 
 
@@ -361,6 +382,10 @@ def main(argv=None):
     adjudicate.add_argument("--finding", type=int, required=True)
     adjudicate.add_argument("--as", dest="verdict", choices=("valid", "false_alarm"), required=True)
     adjudicate.set_defaults(handler=command_adjudicate)
+    void = sub.add_parser("void")
+    void.add_argument("--run", required=True)
+    void.add_argument("--reason", required=True)
+    void.set_defaults(handler=command_void)
     plan = sub.add_parser("gpu-plan")
     plan.add_argument("--run", required=True)
     plan.set_defaults(handler=command_gpu_plan)

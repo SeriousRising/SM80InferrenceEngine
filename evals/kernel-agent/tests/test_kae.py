@@ -402,6 +402,8 @@ class AdapterConfig(unittest.TestCase):
     def test_command_placeholders(self):
         agent = adapters.parse_config(config(effort="high", command=["x", "{model}", "{effort}", "{prompt_file}", "{workspace}"]))["a"]
         self.assertEqual(adapters.build_command(agent, "P", "/p.md", "/ws"), ["x", "m", "high", "/p.md", "/ws"])
+        braces = adapters.parse_config(config(command=["sh", "-c", "echo '{\"a\": 1}' {model}"]))["a"]
+        self.assertEqual(adapters.build_command(braces, "P", "/p.md", "/ws")[2], "echo '{\"a\": 1}' m")
 
     def test_rejections(self):
         bad = [
@@ -434,6 +436,59 @@ class AdapterConfig(unittest.TestCase):
             os.environ.pop("KAE_TEST_ABSENT_KEY", None)
             with self.assertRaises(adapters.ConfigError):
                 adapters.run_chat(agent, "p", Path("."), 1)
+
+
+class ChatEndpoint(unittest.TestCase):
+    """The OpenAI-compatible adapter against a local stand-in for LiteLLM."""
+
+    def serve(self, reply):
+        import http.server
+        import threading
+        seen = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen["path"] = self.path
+                seen["auth"] = self.headers.get("authorization")
+                seen["body"] = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                data = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/v1", seen
+
+    def test_request_reply_usage_and_reported_model(self):
+        content = 'Review done.\n```json\n{"verdict": "NEEDS-FIXES", "findings": []}\n```'
+        url, seen = self.serve({"model": "qwen-local", "choices": [{"message": {"content": content}}],
+                                "usage": {"prompt_tokens": 1200, "completion_tokens": 40}})
+        agent = {"kind": "openai-chat", "model": "qwen-local", "base_url": url, "api_key_env": "KAE_TEST_KEY",
+                 "sampling": {"temperature": 0.6}, "max_prompt_chars": 10}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"KAE_TEST_KEY": "from-the-environment"}):
+            outcome = adapters.run_chat(agent, "0123456789ABCDEF", Path(directory), 30)
+            self.assertNotIn("from-the-environment", (Path(directory) / "transcript.out").read_text())
+        self.assertEqual((seen["path"], seen["auth"]), ("/v1/chat/completions", "Bearer from-the-environment"))
+        self.assertEqual(seen["body"]["messages"][0]["content"], "0123456789")
+        self.assertEqual(seen["body"]["temperature"], 0.6)
+        self.assertEqual((outcome["tokens_in"], outcome["tokens_out"], outcome["fallback"]), (1200, 40, 0))
+        self.assertIn("truncated", outcome["fallback_detail"])
+        self.assertEqual(scoring.extract_json(outcome["final_text"])["verdict"], "NEEDS-FIXES")
+
+    def test_another_model_answering_is_a_fallback_and_a_dead_endpoint_is_an_error(self):
+        url, _ = self.serve({"model": "some-cloud-model", "choices": [{"message": {"content": "x"}}]})
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = adapters.run_chat({"kind": "openai-chat", "model": "qwen-local", "base_url": url}, "p", Path(directory), 30)
+            self.assertEqual(outcome["fallback"], 1)
+            dead = adapters.run_chat({"kind": "openai-chat", "model": "m", "base_url": "http://127.0.0.1:9/v1"}, "p", Path(directory), 5)
+        self.assertEqual((dead["exit_code"], dead["final_text"], dead["fallback"]), (1, "", None))
 
 
 STREAM = "\n".join(json.dumps(event) for event in [
