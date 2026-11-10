@@ -1,0 +1,11 @@
+--- a/kernels/marlin_moe/repack.cu
++++ b/kernels/marlin_moe/repack.cu
+@@ -378,7 +378,7 @@
+     const unsigned peers = __match_any_sync(0xffffffff, expert);
+     if (expert >= 0 && expert < experts) {
+       int rank = __popc(peers & ((1u << lane) - 1));
+-      for (int w = 0; w < pair / 32; ++w)
++      for (int w = 0; w < tid / 32; ++w)
+         rank += (counts[w][expert / 2] >> ((expert % 2) * 16)) & 0xffff;
+       sorted_token_ids[offsets[expert] + rank] = pair;
+     }

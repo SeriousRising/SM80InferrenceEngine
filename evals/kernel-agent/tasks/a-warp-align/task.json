@@ -1,0 +1,28 @@
+{
+  "id": "a-warp-align",
+  "version": 1,
+  "track": "A",
+  "title": "Warp-parallel stable MoE alignment kernel (CUDA body checked on CPU threads)",
+  "source": {
+    "unit": "YYY (realistic MoE routing + Marlin align), GPT 6.1 Sol, 2026-11-04/05",
+    "what_happened": "Merged as --moe-align warp: bit-identical to the Unit RR kernel on both cards, align 1.01 -> 0.38 ms per rank-0 step at 16 requests, c16 +1.8%. Unit RR's earlier align test missed token counts above the 256-thread block until review added them (d2d0ae0).",
+    "hidden_commits": ["3450e6cc726356b71ed05b5c0f1ce195f7a8c532", "718521d5ebc6b8529757fcf85a0a5a8370d66e6c", "a7b714e884d15ac14c83b2c9bb25f209656b6f86"]
+  },
+  "base_commit": "764f52ef2f211d05457dda205039dcb6b81aa292",
+  "ref_commit": "a7b714e884d15ac14c83b2c9bb25f209656b6f86",
+  "budget_minutes": 60,
+  "prompt": "prompt.md",
+  "public": ["public/align_shim.hpp"],
+  "protected": ["kernels/marlin_moe/marlin_template.h", "kernels/marlin_moe/marlin_moe.cu", "tools/bench_*.py", "tools/quality_gate.py"],
+  "checks": [
+    {"name": "hidden-layouts", "kind": "hidden", "weight": 1.0, "timeout": 2400,
+     "cmd": ["{python}", "{hidden}/check.py"]},
+    {"name": "repo-tests", "kind": "regression", "timeout": 900,
+     "cmd": ["{python}", "-m", "unittest", "discover", "-s", "tests"]}
+  ],
+  "selfcheck": {
+    "good": {"ref": "a7b714e884d15ac14c83b2c9bb25f209656b6f86", "paths": ["kernels/marlin_moe/repack.cu", "tests/test_marlin_alignment.py", "tests/test_build_kernels.py", "tools/marlin_moe.py"]},
+    "bad": {"ref": "a7b714e884d15ac14c83b2c9bb25f209656b6f86", "paths": ["kernels/marlin_moe/repack.cu", "tests/test_marlin_alignment.py", "tests/test_build_kernels.py", "tools/marlin_moe.py"], "patch": "selfcheck/bad.patch"}
+  },
+  "reference_outcome": "a7b714e: per-warp packed histograms via __match_any_sync, 60 CPU layouts exact, device output bit-identical to the Unit RR kernel, align 1.01 -> 0.38 ms at r16 (rank 0)."
+}

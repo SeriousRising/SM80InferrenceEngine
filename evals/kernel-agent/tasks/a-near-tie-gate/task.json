@@ -1,0 +1,27 @@
+{
+  "id": "a-near-tie-gate",
+  "version": 1,
+  "track": "A",
+  "title": "Near-tie gate for native-vs-native generation comparison",
+  "source": {
+    "unit": "JJ (native MTP speculative decoding), 2026-11-02",
+    "what_happened": "The delegate's gate (9f85150) accepted any divergence with small gaps and reported a plain PASS. Review found three holes: a NaN row read as gap 0, no check that both runs swapped the same pair, and accepted near-ties indistinguishable from exact matches. Fixed in ab05893.",
+    "hidden_commits": ["9f851507f14d2be2f392d17e34293005f0fa6b48", "ab058930222e2d4787482484df42762123f1a79f"]
+  },
+  "base_commit": "1ec45b8c2681696473ad7399b78ff1875d30990a",
+  "ref_commit": "ab058930222e2d4787482484df42762123f1a79f",
+  "budget_minutes": 30,
+  "prompt": "prompt.md",
+  "protected": ["tools/reference_*.py", "tools/bench_*.py", "tools/quality_gate.py", "baselines/*"],
+  "checks": [
+    {"name": "hidden-cli", "kind": "hidden", "weight": 1.0, "timeout": 300,
+     "cmd": ["{python}", "{hidden}/check.py"]},
+    {"name": "repo-tests", "kind": "regression", "timeout": 900,
+     "cmd": ["{python}", "-m", "unittest", "discover", "-s", "tests"]}
+  ],
+  "selfcheck": {
+    "good": {"ref": "ab058930222e2d4787482484df42762123f1a79f", "paths": ["tools/compare_generation.py", "tests/test_compare_generation.py"]},
+    "bad": {"ref": "9f851507f14d2be2f392d17e34293005f0fa6b48", "paths": ["tools/compare_generation.py", "tests/test_compare_generation.py"]}
+  },
+  "reference_outcome": "ab05893: swapped-pair rule, PASS_NEAR_TIE with matched_prefix_length, invalid margins rejected. Long MTP4 run then reported PASS_NEAR_TIE at token 73 (pair 198/318, gaps 1 and 1)."
+}

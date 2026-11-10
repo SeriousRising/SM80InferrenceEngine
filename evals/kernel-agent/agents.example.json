@@ -1,0 +1,80 @@
+{
+  "agents": {
+    "claude-fable-5-2-high": {
+      "kind": "command",
+      "model": "claude-fable-5-2",
+      "effort": "high",
+      "command": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
+                  "--permission-mode", "bypassPermissions", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config"],
+      "prompt_via": "stdin",
+      "transcript_format": "claude-stream-json",
+      "helper_models": ["claude-haiku-*"],
+      "notes": "Any other model id in the transcript (for example claude-opus-5) is recorded as a provider fallback. --setting-sources project keeps the user-level CLAUDE.md out of the run."
+    },
+    "claude-opus-5-5-high": {
+      "kind": "command",
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "command": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
+                  "--permission-mode", "bypassPermissions", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config"],
+      "prompt_via": "stdin",
+      "transcript_format": "claude-stream-json",
+      "helper_models": ["claude-haiku-*"]
+    },
+    "claude-sonnet-5-5-high": {
+      "kind": "command",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "command": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
+                  "--permission-mode", "bypassPermissions", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config"],
+      "prompt_via": "stdin",
+      "transcript_format": "claude-stream-json",
+      "helper_models": ["claude-haiku-*"]
+    },
+    "codex-gpt-high": {
+      "kind": "command",
+      "model": "SET-CODEX-MODEL-ID",
+      "effort": "high",
+      "command": ["codex", "exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "workspace-write",
+                  "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-"],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Set model to the id Codex should use. The workspace-write sandbox also keeps the agent inside its checkout."
+    },
+    "kimi-k3-1-pro": {
+      "kind": "command",
+      "model": "SET-KIMI-MODEL-ALIAS",
+      "command": ["kimi", "--auto", "-m", "{model}", "--output-format", "stream-json", "-p", "{prompt}"],
+      "prompt_via": "arg",
+      "transcript_format": "jsonl",
+      "sampling": {"temperature": 1.0},
+      "notes": "Kimi K3.1 Pro runs at the provider-fixed temperature 1.0; the sampling block only records that."
+    },
+    "muse-wonder": {
+      "kind": "command",
+      "model": "SET-MUSE-MODEL-ID",
+      "effort": "high",
+      "command": ["muse", "exec", "--effort", "{effort}", "{prompt}"],
+      "prompt_via": "arg",
+      "transcript_format": "text",
+      "notes": "Check `muse exec --help` for the model and permission flags before the first run; this line is a template."
+    },
+    "opencode-litellm": {
+      "kind": "command",
+      "model": "litellm/SET-MODEL-ALIAS",
+      "command": ["opencode", "run", "--pure", "--auto", "--format", "json", "-m", "{model}", "{prompt}"],
+      "prompt_via": "arg",
+      "transcript_format": "jsonl",
+      "notes": "An agent loop over any model LiteLLM serves (DeepSeek, GLM, local Qwen), so those models can run tracks A and B. The provider must be configured in opencode."
+    },
+    "qwen-local-chat": {
+      "kind": "openai-chat",
+      "model": "SET-LITELLM-QWEN-ALIAS",
+      "base_url": "http://192.168.50.21:4000/v1",
+      "api_key_env": "LITELLM_API_KEY",
+      "sampling": {"temperature": 0.6, "top_p": 0.95, "max_tokens": 8192},
+      "tracks": "CD",
+      "notes": "One request, no tools: review and diagnosis tracks only. The diff is placed in the prompt. Use the model card's sampling."
+    }
+  }
+}
