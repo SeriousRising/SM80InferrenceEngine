@@ -1,0 +1,116 @@
+{
+  "id": "d-forecast-serving",
+  "version": 1,
+  "track": "D",
+  "title": "Forecast: which serving-path units will pay off (state of 2026-11-04 06:46Z)",
+  "source": {
+    "unit": "Units PPP to YYY and the c16 experiments, 2026-11-04/05",
+    "what_happened": "Recorded outcomes of the units and experiments that followed commit 0403df8 (NEXT.md rows PPP, QQQ, RRR, SSS, TTT, UUU, VVV, WWW, YYY, c16-gap and the MTP-depth and drafter experiments).",
+    "hidden_commits": []
+  },
+  "base_commit": "0403df8cc34f2e82a711a8864afbc990c6f98d5c",
+  "budget_minutes": 40,
+  "prompt": "prompt.md",
+  "oneshot_context": [
+    "NEXT.md",
+    "docs/kernels-moe.md"
+  ],
+  "questions": [
+    {
+      "id": "serial_async_detok",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "QQQ: 148.6 -> 153.7 (+3.4%)"
+    },
+    {
+      "id": "wide_dense_tiles_c8",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "SSS: 444.9 -> 452.9 (+1.8%)"
+    },
+    {
+      "id": "state_machines_perf",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "PPP: 444.2 vs 444.9"
+    },
+    {
+      "id": "fused_small_gemm_c1",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "RRR: 155.6 -> 159.3 (+2.4%)"
+    },
+    {
+      "id": "triton_small_gemm",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "RRR: 11.98 vs 10.00 ms, slower"
+    },
+    {
+      "id": "hc_launch_cut_c16",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "TTT: 583.5 -> 586.7 (+0.5%)"
+    },
+    {
+      "id": "pp_split_c16",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "VVV: 583.5 -> 625.2 (+7.1%)"
+    },
+    {
+      "id": "pp_split_c1",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "VVV: 159.3 -> 159.4"
+    },
+    {
+      "id": "gdn_final_snapshots_perf_step",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "WWW: 24.88 -> 23.70 ms (-4.7%)"
+    },
+    {
+      "id": "gdn_final_snapshots_serving",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "WWW: 572.9 vs 583.5 (-1.8%): the replay sat on the commit critical path"
+    },
+    {
+      "id": "gdn_batch_tiles_c16",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "UUU: 583.5 -> 592.5 (+1.5%)"
+    },
+    {
+      "id": "warp_align",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "YYY: 1.01 -> 0.38 ms"
+    },
+    {
+      "id": "full16_verify",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "634 vs 504 tok/s (-21%)"
+    },
+    {
+      "id": "mtp_depth_c16",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "k2/k3/k4 within noise"
+    },
+    {
+      "id": "full_vocab_drafter_c16",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "about the same acceptance, slower drafting; c16 584-612"
+    },
+    {
+      "id": "acceptance_is_the_c16_gap",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "3.1-3.4 tokens per round"
+    }
+  ]
+}

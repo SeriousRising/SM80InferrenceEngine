@@ -139,9 +139,13 @@ class TrackDScoring(unittest.TestCase):
         self.assertEqual(scoring.score_track_d(TASK_D, {"p_yes": 0.5, "p_no": 0.5, "floor": 11.5})["score"], 0.0)
         self.assertEqual(scoring.score_track_d(TASK_D, {})["score"], 0.0)
 
-    def test_confident_wrong_is_no_better_than_a_coin_and_bad_values_do_not_crash(self):
+    def test_confident_miss_costs_more_than_a_coin_and_bad_values_do_not_crash(self):
         result = scoring.score_track_d(TASK_D, {"answers": {"p_yes": 0.0, "p_no": float("nan"), "floor": "2.87"}})
-        self.assertEqual(result["components"]["per_question"], {"p_yes": 0.0, "p_no": 0.0, "floor": 0.0})
+        self.assertEqual(result["components"]["per_question"], {"p_yes": -3.0, "p_no": 0.0, "floor": 0.0})
+        self.assertEqual(result["score"], 0.0, "the task score is floored at 0")
+        hedged = scoring.score_track_d(TASK_D, {"p_yes": 1.0, "p_no": 0.5, "floor": 2.87})["score"]
+        bluffed = scoring.score_track_d(TASK_D, {"p_yes": 1.0, "p_no": 1.0, "floor": 2.87})["score"]
+        self.assertGreater(hedged, bluffed)
 
     def test_partial_probability_credit(self):
         result = scoring.score_track_d(TASK_D, {"p_yes": 0.8, "p_no": 0.2, "floor": 2.87})
@@ -184,6 +188,17 @@ class TrackBScoring(unittest.TestCase):
         result = scoring.score_track_b(TASK_B, results)
         self.assertEqual(result["components"]["metrics"]["moe_ms"]["class"], "too-few-repeats")
         self.assertAlmostEqual(result["score"], ((0.5 + 0.5 * 0.5) + 0.5) / 2, places=2)
+
+    def test_guard_metrics_cap_the_score(self):
+        task = {"gpu": {**TASK_B["gpu"], "metrics": TASK_B["gpu"]["metrics"][:1],
+                        "guards": [{"name": "decode_c1", "higher_is_better": True}]}}
+        fast = metric("decode_c16", [600, 601, 602], [700, 701, 702])
+        flat = scoring.score_track_b(task, {"gates": GATES, "metrics": [fast, metric("decode_c1", [160, 161, 162], [161, 160, 162])]})
+        self.assertEqual((flat["score"], flat["solved"]), (1.0, True))
+        hurt = scoring.score_track_b(task, {"gates": GATES, "metrics": [fast, metric("decode_c1", [160, 161, 162], [150, 151, 152])]})
+        self.assertEqual((hurt["score"], hurt["solved"], hurt["components"]["guards"]), (0.25, False, {"decode_c1": "slower"}))
+        unmeasured = scoring.score_track_b(task, {"gates": GATES, "metrics": [fast]})
+        self.assertEqual((unmeasured["score"], unmeasured["solved"]), (0.5, False))
 
     def test_missing_metric_scores_zero_for_that_metric(self):
         result = scoring.score_track_b(TASK_B, {"gates": GATES, "metrics": [metric("moe_ms", [4.5] * 3, [4.0] * 3)]})
@@ -548,13 +563,42 @@ class GpuPhase(unittest.TestCase):
 class TaskSet(unittest.TestCase):
     def test_every_task_validates_and_pins_real_commits(self):
         loaded = tasks.load_all()
-        self.assertGreaterEqual(len(loaded), 2)
+        self.assertGreaterEqual(len(loaded), 20)
+        self.assertEqual({t['track'] for t in loaded}, set('ABCD'))
         for task in loaded:
             for key in ("base_commit", "ref_commit", "head_commit"):
                 if task.get(key):
                     self.assertRegex(task[key], r"^[0-9a-f]{40}$", f"{task['id']}.{key} must be a full SHA")
                     self.assertTrue(tasks.commit_exists(task[key], EVAL), f"{task['id']}.{key}")
             self.assertEqual({"unit", "what_happened"} - set(task["source"]), set(), task["id"])
+
+    def test_every_gpu_task_renders_a_window_script_that_parses(self):
+        for task in tasks.load_all("B"):
+            script = gpu.plan(task, "run-x", Path("/ws"), Path("/art"))
+            self.assertNotIn("@@", script, task["id"])
+            parsed = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+            self.assertEqual(parsed.returncode, 0, task["id"] + parsed.stderr)
+            self.assertIn("PREPARED, NOT RUN", script)
+            names = {m["name"] for m in [*task["gpu"]["metrics"], *task["gpu"].get("guards", [])]}
+            self.assertEqual(len(names), len(task["gpu"]["metrics"]) + len(task["gpu"].get("guards", [])), task["id"])
+
+    def test_review_tasks_score_their_model_review_and_reject_the_flipped_verdict(self):
+        for task in tasks.load_all("C"):
+            good = json.loads((task["dir"] / "selfcheck/good_review.json").read_text())
+            self.assertEqual(scoring.score_track_c(task, good)["score"], 1.0, task["id"])
+            flipped = "MERGE-READY" if task["expected_verdict"] == "NEEDS-FIXES" else "NEEDS-FIXES"
+            self.assertEqual(scoring.score_track_c(task, {"verdict": flipped, "findings": []})["score"], 0.0, task["id"])
+            # Listing every anchor with no content must not find a single defect.
+            spray = [{"severity": "low", "file": a["file"], "line": a["start"], "summary": "check this hunk"}
+                     for d in task.get("defects", []) for a in d["anchors"]]
+            sprayed = scoring.score_track_c(task, {"verdict": task["expected_verdict"], "findings": spray})
+            self.assertEqual(sprayed["components"]["matched"], [], task["id"])
+
+    def test_forecast_tasks_are_not_won_by_one_constant_answer(self):
+        for task in tasks.load_all("D"):
+            for constant in (0.0, 1.0, 0.5):
+                answers = {q["id"]: constant for q in task["questions"]}
+                self.assertLess(scoring.score_track_d(task, answers)["score"], 0.5, (task["id"], constant))
 
     def test_hash_changes_with_any_task_file(self):
         with tempfile.TemporaryDirectory() as directory:

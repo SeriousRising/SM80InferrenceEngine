@@ -1,0 +1,94 @@
+{
+  "id": "d-moe-roofline",
+  "version": 1,
+  "track": "D",
+  "title": "Diagnosis: MoE weight-read roofline per rank step",
+  "source": {
+    "unit": "XXX/YYY roofline (2026-11-04/05)",
+    "what_happened": "The first roofline (Unit XXX) compared one layer's MoE bytes with time summed over the rank and reported 9.1-20.4% of floor. Review corrected it: per-rank floors at realistic routing are 2.87 / 14.0 / 19.7 ms at 1 / 8 / 16 requests, and zero-input perf-step routes every row to the same ~10 experts.",
+    "hidden_commits": []
+  },
+  "base_commit": "b477d4578c479732b01429d0eea29e6debbd081f",
+  "budget_minutes": 40,
+  "prompt": "prompt.md",
+  "oneshot_context": [
+    "NEXT.md",
+    "docs/kernels-moe.md"
+  ],
+  "questions": [
+    {
+      "id": "bytes_per_expert",
+      "type": "numeric",
+      "answer": 2764800,
+      "tolerance_rel": 0.01,
+      "evidence": "docs/moe-large-m.md: 1,843,200 + 921,600 = 2,764,800"
+    },
+    {
+      "id": "distinct_m5",
+      "type": "numeric",
+      "answer": 48.08,
+      "tolerance_rel": 0.02,
+      "evidence": "512 * (1 - (1 - 10/512)^5) = 48.08"
+    },
+    {
+      "id": "distinct_m80",
+      "type": "numeric",
+      "answer": 406.33,
+      "tolerance_rel": 0.02,
+      "evidence": "406.33"
+    },
+    {
+      "id": "floor_r1_ms",
+      "type": "numeric",
+      "answer": 2.871,
+      "tolerance_rel": 0.03,
+      "evidence": "2.87 ms (NEXT.md Unit ZZZ)"
+    },
+    {
+      "id": "floor_r8_ms",
+      "type": "numeric",
+      "answer": 14.031,
+      "tolerance_rel": 0.03,
+      "evidence": "about 14.0 ms (NEXT.md Unit BBBB)"
+    },
+    {
+      "id": "floor_r16_ms",
+      "type": "numeric",
+      "answer": 19.741,
+      "tolerance_rel": 0.03,
+      "evidence": "19.7 ms (NEXT.md Unit BBBB)"
+    },
+    {
+      "id": "floor_fraction_r1",
+      "type": "numeric",
+      "answer": 0.638,
+      "tolerance_rel": 0.05,
+      "evidence": "about 64% (program report)"
+    },
+    {
+      "id": "zero_input_experts",
+      "type": "numeric",
+      "answer": 10,
+      "tolerance_rel": 0.05,
+      "evidence": "every row gets the same top-10; measured ~10 distinct experts per layer (NEXT.md Unit YYY)"
+    },
+    {
+      "id": "per_layer_vs_rank",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "the floor is one layer's traffic, the time is the rank's; corrected in docs/moe-large-m.md"
+    },
+    {
+      "id": "zero_input_is_representative",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "8.9 ms zero-input vs 24.8 ms random routing at r16"
+    },
+    {
+      "id": "large_m_near_floor",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "24.4 ms vs 19.7 ms"
+    }
+  ]
+}

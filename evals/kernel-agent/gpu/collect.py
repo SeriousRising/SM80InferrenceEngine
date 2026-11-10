@@ -39,7 +39,8 @@ def bench_value(report, cell, field):
         if item["cell"]["name"] == cell and not item["errors"]:
             if field == "aggregate":
                 return item["aggregate_output_tokens_per_second"]
-            return (item["decode_tokens_per_second"] or {}).get("median")
+            key = "prefill_tokens_per_second" if field == "prefill_median" else "decode_tokens_per_second"
+            return (item.get(key) or {}).get("median")
     return None
 
 
@@ -74,7 +75,7 @@ def collect(task, raw):
     if quality:
         gates["quality_gate"] = all(q is not None and not q.get("failures") for q in quality)
     metrics = []
-    for metric in spec["metrics"]:
+    for metric in [*spec["metrics"], *spec.get("guards", [])]:
         values = {"base": [], "cand": []}
         for side in values:
             if metric["source"] == "bench":

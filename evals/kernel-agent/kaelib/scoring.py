@@ -87,8 +87,7 @@ def finding_matches(defect, finding):
     """Right place plus one of the defect's ideas, or every idea without a usable location.
 
     A bare file:line never matches, so listing every changed hunk earns nothing."""
-    text = finding["summary"] + " " + finding["file"]
-    groups = [any(re.search(pattern, text, re.I) for pattern in group) for group in defect["keywords"]]
+    groups = [any(re.search(pattern, finding["summary"], re.I) for pattern in group) for group in defect["keywords"]]
     return (_anchor_hit(defect, finding) and any(groups)) or (len(groups) >= 2 and all(groups))
 
 
@@ -138,8 +137,9 @@ def score_track_c(task, review, adjudications=None):
 # ---- track D ---------------------------------------------------------------------------------
 
 def score_track_d(task, answers):
-    """Probabilities: Brier skill against the recorded outcome (0.5 everywhere scores 0, never negative).
-    Numbers: 1 inside the relative tolerance, else 0."""
+    """Probabilities: Brier skill against the recorded outcome, 1 - (p - outcome)^2 / 0.25 per question.
+    0.5 scores 0, a confident miss scores -3, so stating a probability you do not hold never pays.
+    Numbers: 1 inside the relative tolerance, else 0. The task score is the mean, floored at 0."""
     values = answers.get("answers", answers) if isinstance(answers, dict) else {}
     per_question = {}
     for question in task["questions"]:
@@ -147,11 +147,11 @@ def score_track_d(task, answers):
         valid = type(given) in (int, float) and math.isfinite(given)
         if question["type"] == "probability":
             p = min(1.0, max(0.0, float(given))) if valid else 0.5
-            per_question[question["id"]] = max(0.0, 1.0 - (p - float(question["answer"])) ** 2 / 0.25)
+            per_question[question["id"]] = 1.0 - (p - float(question["answer"])) ** 2 / 0.25
         else:
             truth, tolerance = float(question["answer"]), float(question.get("tolerance_rel", 0.05))
             per_question[question["id"]] = float(valid and abs(given - truth) <= tolerance * abs(truth))
-    score = statistics.fmean(per_question.values())
+    score = max(0.0, statistics.fmean(per_question.values()))
     return {"score": round(score, 4), "solved": score >= 0.999,
             "components": {"per_question": {k: round(v, 4) for k, v in per_question.items()},
                            "answered": sum(1 for q in task["questions"]
@@ -174,7 +174,7 @@ def score_track_b(task, results):
     """Correctness gates first; speed only counts beyond the measured noise band.
 
     0 a gate failed or is missing / 0.25 correct but slower / 0.5 correct, within noise or too few
-    repeats / up to 1.0 faster, scaled by the task's full_credit_gain."""
+    repeats / up to 1.0 faster, scaled by the task's full_credit_gain. Guards cap the result."""
     gpu = task["gpu"]
     gates = results.get("gates", {})
     failed = [name for name in gpu["gates"]
@@ -197,8 +197,20 @@ def score_track_b(task, results):
         total += spec.get("weight", 1.0) * value
         weight_sum += spec.get("weight", 1.0)
     score = total / weight_sum
+    # Guards are metrics the unit must not hurt (the other load levels): a guard measured slower caps
+    # the task at 0.25, an unmeasured guard caps it at 0.5.
+    components["guards"] = {}
+    for spec in gpu.get("guards", []):
+        got = measured.get(spec["name"])
+        kind = "missing" if got is None else metric_delta(got["base"], got["cand"], spec.get("higher_is_better", True))[2]
+        components["guards"][spec["name"]] = kind
+        if kind == "slower":
+            score = min(score, 0.25)
+        elif kind in ("missing", "too-few-repeats"):
+            score = min(score, 0.5)
     classes = [m["class"] for m in components["metrics"].values()]
-    solved = "faster" in classes and not {"slower", "missing"} & set(classes)
+    guards_ok = all(kind in ("faster", "within-noise") for kind in components["guards"].values())
+    solved = "faster" in classes and not {"slower", "missing"} & set(classes) and guards_ok
     return {"score": round(score, 4), "solved": solved, "components": components}
 
 

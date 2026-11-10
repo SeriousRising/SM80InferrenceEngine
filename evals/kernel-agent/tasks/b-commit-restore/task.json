@@ -1,0 +1,101 @@
+{
+  "id": "b-commit-restore",
+  "version": 1,
+  "track": "B",
+  "title": "Commit path: restore conv history with one launch per GDN pool and drop the commit sync",
+  "source": {
+    "unit": "CCCC (commit path, perf audit 2026-11-09 findings 1 and 7), Fable 5.2",
+    "what_happened": "Merged as PR #3. Device test 89 PASS, solo ids identical in 11 of 11 server runs, reset PASS. Three alternating passes, main -> unit medians: c1 166.0 -> 169.5, c8 511.8 -> 536.9, c16 659.7 -> 697.5 tok/s; serial c1 164.3 -> 167.7 (one pass).",
+    "hidden_commits": [
+      "f512c6fab638eba16116cf6b292eab3b64d601bf"
+    ]
+  },
+  "base_commit": "1691507e2d8d641f36a950359c6b14eac10a38d2",
+  "budget_minutes": 120,
+  "prompt": "prompt.md",
+  "protected": [
+    "tools/bench_*.py",
+    "tools/quality_gate.py",
+    "tools/run_experiment.sh",
+    "tools/launch_baseline.py",
+    "tools/compare_generation.py",
+    "tools/compare_runs.py",
+    "tools/reference_*.py",
+    "baselines/*",
+    "profiles/*"
+  ],
+  "reference_outcome": "c1 +2.1%, c8 +4.9%, c16 +5.7% (ranges disjoint over three alternating passes); ids identical.",
+  "gpu": {
+    "mode": "native",
+    "candidate_flags": "",
+    "gates": [
+      "build",
+      "cargo_test",
+      "python_tests",
+      "device_test",
+      "vllm_capture",
+      "ids",
+      "reset"
+    ],
+    "device_tests": [
+      "tests/test_gdn_kernels.py --gpu --manifest build/kernels/layer0/manifest.json"
+    ],
+    "perf_steps": [],
+    "serve": [
+      {
+        "mode": "pipe",
+        "cells": "decode_c1_256,decode_c8",
+        "flags": "--max-batch 8 --batched-prefill --pp-pipeline-mtp"
+      },
+      {
+        "mode": "pipe16",
+        "cells": "decode_c16",
+        "flags": "--max-batch 16 --batched-prefill --pp-pipeline-mtp"
+      },
+      {
+        "mode": "serial",
+        "cells": "decode_c1_256",
+        "flags": "--pp-overlap-prefill"
+      }
+    ],
+    "metrics": [
+      {
+        "name": "decode_c16",
+        "source": "bench",
+        "mode": "pipe16",
+        "cell": "decode_c16",
+        "field": "aggregate",
+        "full_credit_gain": 0.057,
+        "weight": 2
+      },
+      {
+        "name": "decode_c8",
+        "source": "bench",
+        "mode": "pipe",
+        "cell": "decode_c8",
+        "field": "aggregate",
+        "full_credit_gain": 0.049,
+        "weight": 1
+      },
+      {
+        "name": "decode_c1",
+        "source": "bench",
+        "mode": "pipe",
+        "cell": "decode_c1_256",
+        "field": "aggregate",
+        "full_credit_gain": 0.021,
+        "weight": 1
+      }
+    ],
+    "guards": [
+      {
+        "name": "serial_c1",
+        "source": "bench",
+        "mode": "serial",
+        "cell": "decode_c1_256",
+        "field": "aggregate"
+      }
+    ]
+  },
+  "ref_commit": "f512c6fab638eba16116cf6b292eab3b64d601bf"
+}

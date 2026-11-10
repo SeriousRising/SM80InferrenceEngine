@@ -1,0 +1,93 @@
+{
+  "id": "d-forecast-moe",
+  "version": 1,
+  "track": "D",
+  "title": "Forecast and diagnosis: the MoE and c16 units (state of 2026-11-05 04:41Z)",
+  "source": {
+    "unit": "Units ZZZ, AAAA, BBBB, XXX, WWW2, CCCC and the c16-gap research, 2026-11-05 to 11-09",
+    "what_happened": "Recorded outcomes after commit 623efc3: tile calibration picked the default everywhere (ZZZ), the fused decode kernel was slower on both projections (AAAA), the K128/N128 tile was slower (BBBB), fused-large was slower (XXX), deferred GDN replay was slower (WWW2), commit restore gained 5.7% at c16 (CCCC).",
+    "hidden_commits": []
+  },
+  "base_commit": "623efc3a68020f9d79c2ea8800522a069b9a1733",
+  "budget_minutes": 40,
+  "prompt": "prompt.md",
+  "oneshot_context": [
+    "NEXT.md",
+    "docs/kernels-moe.md"
+  ],
+  "questions": [
+    {
+      "id": "recoverable_r1_ms",
+      "type": "numeric",
+      "answer": 1.63,
+      "tolerance_rel": 0.1,
+      "evidence": "ZZZ diagnosis: 1.63 ms"
+    },
+    {
+      "id": "tile_tables",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "ZZZ: calibration picked the default tile for all 10 entries on both cards"
+    },
+    {
+      "id": "fused_decode_kernel",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "AAAA: 4.50 -> 5.11 ms; W13 2.09 -> 2.64, W2 1.34 -> 1.60"
+    },
+    {
+      "id": "lut16_gemv",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "10.8 ms vs 4.5 ms"
+    },
+    {
+      "id": "bytes_in_flight_small_m",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "AAAA round 3: both projections regress with enough bytes in flight; instruction and dependency bound"
+    },
+    {
+      "id": "large_m_tile",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "BBBB: 24.3 -> 27.1 ms"
+    },
+    {
+      "id": "fused_large_gemm",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "XXX: 50.39 -> 52.84 ms"
+    },
+    {
+      "id": "deferred_gdn_replay",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "WWW2: 630 vs 620 (-1.6%)"
+    },
+    {
+      "id": "commit_restore",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "CCCC: 659.7 -> 697.5 (+5.7%)"
+    },
+    {
+      "id": "vllm_fewer_bytes",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "about 729 MB vs 1,110 MB (docs/c16-gap.md on t3/c16-gap-research)"
+    },
+    {
+      "id": "graph_replay_saving",
+      "type": "probability",
+      "answer": 1,
+      "evidence": "eager 50.6 vs graph 45.8 ms"
+    },
+    {
+      "id": "small_m_near_floor",
+      "type": "probability",
+      "answer": 0,
+      "evidence": "4.5 ms vs 2.87 ms"
+    }
+  ]
+}

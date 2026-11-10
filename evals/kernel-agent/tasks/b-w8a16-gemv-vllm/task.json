@@ -1,0 +1,68 @@
+{
+  "id": "b-w8a16-gemv-vllm",
+  "version": 1,
+  "track": "B",
+  "title": "vLLM overlay: int8-weight skinny GEMM for the large BF16 layers at decode sizes",
+  "source": {
+    "unit": "E7-w8a16 (vLLM hillclimb), Claude Opus 5.5 with Kimi K3.1 Pro, 2026-11-01",
+    "what_happened": "Kept and merged (3cb33ac). Alternating launches: decode_c1 median 137.6 / 137.6 baseline against 149.3 / 149.9 patched (+8.7%); pooled over all launches +6.3% (baseline n=9, patched n=5). c8 and prefill flat, arithmetic 24/24, reference drift inside the baseline range. The earlier attempt to halve bytes through Marlin FP8 was slower than cuBLAS at M <= 5.",
+    "hidden_commits": [
+      "3cb33ac33beb3a48148aee8226f96a68196c3704"
+    ]
+  },
+  "base_commit": "c07794b80ad73d81399777afc8795a2ac8f83ceb",
+  "budget_minutes": 120,
+  "prompt": "prompt.md",
+  "protected": [
+    "tools/bench_*.py",
+    "tools/quality_gate.py",
+    "tools/run_experiment.sh",
+    "tools/launch_baseline.py",
+    "tools/compare_generation.py",
+    "tools/compare_runs.py",
+    "tools/reference_*.py",
+    "baselines/*",
+    "profiles/*"
+  ],
+  "reference_outcome": "decode_c1 +6.3% pooled (+8.7% in the first alternating pair); quality gate unchanged; c8 and 8k prefill flat.",
+  "gpu": {
+    "mode": "vllm",
+    "variant": "experiments/vllm/w8a16.json",
+    "cells": "decode_c1,decode_c8,prefill_8k",
+    "gates": [
+      "build",
+      "quality_gate"
+    ],
+    "metrics": [
+      {
+        "name": "decode_c1",
+        "source": "bench",
+        "mode": "vllm",
+        "cell": "decode_c1",
+        "field": "decode_median",
+        "full_credit_gain": 0.063,
+        "weight": 1
+      }
+    ],
+    "guards": [
+      {
+        "name": "decode_c8",
+        "source": "bench",
+        "mode": "vllm",
+        "cell": "decode_c8",
+        "field": "aggregate"
+      },
+      {
+        "name": "prefill_8k",
+        "source": "bench",
+        "mode": "vllm",
+        "cell": "prefill_8k",
+        "field": "prefill_median"
+      }
+    ]
+  },
+  "ref_commit": "3cb33ac33beb3a48148aee8226f96a68196c3704",
+  "public": [
+    "public/low_latency_gemm.py"
+  ]
+}

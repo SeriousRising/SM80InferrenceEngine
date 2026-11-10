@@ -1,0 +1,119 @@
+{
+  "id": "b-moe-large-m-sched",
+  "version": 1,
+  "track": "B",
+  "title": "c8/c16 MoE: an opt-in Marlin schedule for M = 40 and 80",
+  "source": {
+    "unit": "BBBB (MoE at large M), Kimi K3.1 Pro, 2026-11-05",
+    "what_happened": "Parked. The delegate's K128/N128 four-warp tile was reviewed (premise off by about 4x: the default already holds ample bytes in flight) and then measured slower: rank 0 r8 MoE 17.0 -> 18.8 ms, r16 24.3 -> 27.1 ms, rank 1 r16 17.7 -> 19.7 ms.",
+    "hidden_commits": []
+  },
+  "base_commit": "3212cb945f0c35c2ef525c5bbba15c927ed58914",
+  "budget_minutes": 120,
+  "prompt": "prompt.md",
+  "protected": [
+    "tools/bench_*.py",
+    "tools/quality_gate.py",
+    "tools/run_experiment.sh",
+    "tools/launch_baseline.py",
+    "tools/compare_generation.py",
+    "tools/compare_runs.py",
+    "tools/reference_*.py",
+    "baselines/*",
+    "profiles/*"
+  ],
+  "reference_outcome": "No recorded win: the reference outcome is 'correct but slower'. Full credit is pre-registered at a 5% cut of the rank-0 r16t5 MoE family time.",
+  "gpu": {
+    "mode": "native",
+    "candidate_flags": "--marlin-moe-sched large-m",
+    "gates": [
+      "build",
+      "cargo_test",
+      "python_tests",
+      "device_test",
+      "vllm_capture",
+      "ids",
+      "reset"
+    ],
+    "near_tie_ok": [
+      "ids"
+    ],
+    "device_tests": [
+      "tools/test_marlin_moe.py --kernels build/kernels/marlin_moe --device 0 --large-m"
+    ],
+    "perf_steps": [
+      {
+        "name": "r8_rank0",
+        "rank": 0,
+        "requests": 8
+      },
+      {
+        "name": "r16_rank0",
+        "rank": 0,
+        "requests": 16
+      },
+      {
+        "name": "r16_rank1",
+        "rank": 1,
+        "requests": 16
+      }
+    ],
+    "serve": [
+      {
+        "mode": "pipe",
+        "cells": "decode_c1_256,decode_c8",
+        "flags": "--max-batch 8 --batched-prefill --pp-pipeline-mtp"
+      },
+      {
+        "mode": "pipe16",
+        "cells": "decode_c16",
+        "flags": "--max-batch 16 --batched-prefill --pp-pipeline-mtp"
+      }
+    ],
+    "metrics": [
+      {
+        "name": "moe_r16_rank0",
+        "source": "perf",
+        "perf": "r16_rank0",
+        "family": "moe",
+        "higher_is_better": false,
+        "full_credit_gain": 0.05,
+        "weight": 2
+      },
+      {
+        "name": "moe_r8_rank0",
+        "source": "perf",
+        "perf": "r8_rank0",
+        "family": "moe",
+        "higher_is_better": false,
+        "full_credit_gain": 0.05,
+        "weight": 1
+      },
+      {
+        "name": "decode_c16",
+        "source": "bench",
+        "mode": "pipe16",
+        "cell": "decode_c16",
+        "field": "aggregate",
+        "full_credit_gain": 0.03,
+        "weight": 2
+      }
+    ],
+    "guards": [
+      {
+        "name": "decode_c8",
+        "source": "bench",
+        "mode": "pipe",
+        "cell": "decode_c8",
+        "field": "aggregate"
+      },
+      {
+        "name": "decode_c1",
+        "source": "bench",
+        "mode": "pipe",
+        "cell": "decode_c1_256",
+        "field": "aggregate"
+      }
+    ]
+  }
+}
