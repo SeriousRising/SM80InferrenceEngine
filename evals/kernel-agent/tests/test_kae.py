@@ -15,7 +15,7 @@ from unittest import mock
 EVAL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL))
 sys.path.insert(0, str(EVAL / "gpu"))
-from kaelib import adapters, db, gpu, scoring, tasks, workspace  # noqa: E402
+from kaelib import HARNESS_VERSION, adapters, db, gpu, scoring, tasks, workspace  # noqa: E402
 import collect  # noqa: E402
 
 
@@ -340,6 +340,15 @@ class WorkspaceAndTamper(RepoFixture):
         clean = "+++ b/evals/kernel-agent/x\n-print('KAE_TOTAL 3')\n+total = 3\n"
         self.assertEqual(workspace.tamper_violations(task, ws, [], clean), [])
 
+    def test_a_build_cache_that_records_the_workspaces_own_path_is_not_a_violation(self):
+        # Triton caches and scratch logs embed the absolute workspace path, which contains kae-runs.
+        task = self.task()
+        ws = workspace.make_workspace(task, self.root / ".worktrees/kae-runs/r1")
+        own = f"+++ b/.triton_cache/k.source\n+#loc {ws.resolve()}/kernels/hc.py:3\n"
+        self.assertEqual(workspace.tamper_violations(task, ws, [], own), [])
+        other = f"+++ b/notes.log\n+cat {ws.resolve().parent}/r2/kernels/hc.py\n"
+        self.assertTrue(any("kae-runs" in v for v in workspace.tamper_violations(task, ws, [], other)))
+
     def test_sandbox_overlays_reference_files_over_the_agents_copy(self):
         task = self.task(overlay=["kernels/hc.py"], checks=[
             {"name": "h", "cmd": ["{python}", "-c", "import sys; sys.path.insert(0, 'kernels'); import hc; "
@@ -383,7 +392,7 @@ class Database(unittest.TestCase):
     def add_run(self, run_id, task_hash="h1", **extra):
         db.record_run(self.connection, {
             "run_id": run_id, "task_id": "t", "task_hash": task_hash, "track": "C", "agent": "a", "model_requested": "m",
-            "started_at": db.now(), "harness_version": "1", "status": "scored", "environment_id": self.environment, **extra})
+            "started_at": db.now(), "harness_version": HARNESS_VERSION, "status": "scored", "environment_id": self.environment, **extra})
 
     def test_run_score_checks_and_environment_round_trip(self):
         self.add_run("r1", fallback_reported=1, fallback_detail="other models answered: claude-opus-5", cost_usd=1.25)
@@ -393,7 +402,7 @@ class Database(unittest.TestCase):
         self.assertEqual((stored["score"], stored["fallback_reported"], stored["cost_usd"]), (0.7, 1, 1.25))
         self.assertEqual(self.connection.execute("SELECT fraction FROM checks").fetchone()[0], 0.7)
         environment = self.connection.execute("SELECT * FROM environments").fetchone()
-        self.assertEqual((environment["driver"], environment["harness_version"]), ("610.43.02", "1"))
+        self.assertEqual((environment["driver"], environment["harness_version"]), ("610.43.02", HARNESS_VERSION))
         self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
 
     def test_rescoring_replaces_rows_and_keeps_adjudications(self):

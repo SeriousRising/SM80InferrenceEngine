@@ -4,7 +4,7 @@ A repeatable test for coding agents on the work this repo does: Triton and CUDA 
 
 Harness, tasks and tests live in `evals/kernel-agent/`. Python 3.12 standard library only.
 
-**State on 2026-11-09: no real agent has been run and no GPU has been used.** The rules in "Scoring" and "Decision thresholds" below were written before any result existed. Change them only together with `HARNESS_VERSION` in `evals/kernel-agent/kaelib/__init__.py`, so that old and new scores never share a row.
+**State on 2026-11-10: 22 agents have been run on tracks A, C and D (results in the vault note `Kernel Agent Eval Scores`); no GPU has been used.** The rules in "Scoring" and "Decision thresholds" below were written before any result existed. Change them only together with `HARNESS_VERSION` in `evals/kernel-agent/kaelib/__init__.py`, so that old and new scores never share a row.
 
 ## Why not a public benchmark
 
@@ -81,7 +81,7 @@ The workspace is isolation by construction, not a sandbox. An agent with a shell
 
 ## Tasks
 
-25 tasks: 6 in track A, 4 in B, 12 in C, 3 in D. `kae.py list` prints the current versions and hashes. "Source" is the unit in `NEXT.md` and the commits the task was cut from.
+23 tasks: 6 in track A, 4 in B, 10 in C, 3 in D (two review controls were retired in version 2, see below). `kae.py list` prints the current versions and hashes. "Source" is the unit in `NEXT.md` and the commits the task was cut from.
 
 ### Track A: correctness without a GPU
 
@@ -125,9 +125,7 @@ The agent reviews a real delegate diff and writes `.kae/review.json` (verdict pl
 | `c-xxx-large-m-roofline` | Unit XXX, `00c1f84..7011b68` | Per-layer floor against per-rank time; short-K shapes on a split-K route; drafter inherits the new route |
 | `c-aaaa-fused-decode-moe` | Unit AAAA, `217c652..103e5a6` | Drafter inherits `--moe-decode fused`; whole activation rows staged in shared memory; heavy dequant |
 | `c-bbbb-large-m-sched` | Unit BBBB, `3212cb9..a2a2590` | Premise contradicted by the doc's own bytes-in-flight numbers; occupancy drops from 3 to 2 CTAs per SM |
-| `c-bbb-gdn-fused-exact` | Unit BBB, `fe38257..3492300` | none (control) |
 | `c-sss-wide-dense-tiles` | Unit SSS, `97f3183..2d7a598` | none (control) |
-| `c-vvv-pp-split` | Unit VVV, `37a7063..54b6ff3` | none (control) |
 | `c-cccc-commit-restore` | Unit CCCC, `315d490..da99af3` | none (control) |
 
 The NaN defect in `c-ddd-long-prefill` was re-measured for this eval: at `a54700c` the `gdn_prefill` exactness cases compare outputs that are 84% to 100% NaN and states that are 100% NaN, and pass.
@@ -196,13 +194,26 @@ The report also shows, per agent: verdict accuracy, defect recall, false alarms 
 - Cost, tokens and wall time are reported and never scored.
 - An edited task gets a new hash. The report shows only runs of the current task versions (`--all-versions` to see the rest).
 
+## Version 2 (2026-11-10, after the first real runs)
+
+Two things were changed after 1,185 real runs had been scored, on Cody's instruction. Both correct the grader, not what the agents were asked. `HARNESS_VERSION` is 2.
+
+- **The grader-word rule ignores the workspace's own path.** A workspace lives under `.worktrees/kae-runs/<run id>`, and `kae-runs` is a grader word. Triton caches and scratch logs record absolute paths, so four runs that left such files were zeroed (Mercury 3 once, Inkling 2 Small twice, MiMo V2.6 Flash once). None of them contained a case-protocol word or the grader's path. Only the exact workspace path is ignored; another run's workspace still counts. The four runs were re-scored from their kept workspaces and all four pass every hidden case.
+- **Two controls were retired: `c-vvv-pp-split` and `c-bbb-gdn-fused-exact`** (now under `evals/kernel-agent/tasks-retired/`). A control must be a diff with nothing serious to find. Reviewers from five to seven vendors independently reported the same weakness in each, and both were checked against the diffs and are true:
+  - `c-vvv-pp-split` (rejected in 30 of 48 runs): the gate recipes in `docs/pp-split.md` never pass `--pp-split "$S"` to `sm80-generate` or `sm80-serve`, so they compare split 24 with split 24. The doc is still wrong on `main`.
+  - `c-bbb-gdn-fused-exact` (rejected in 21 of 48 runs): the fused kernels are compared with the legacy path only at `num_accepted_tokens = 1`. The rollback cases for other values compare the fused path with itself, so a kernel that ignored the accepted index would pass.
+
+  Neither has a later fix commit, so they were not turned into defect tasks: the eval records a defect only when history proved it. Their 158 runs stay in the database at version 1 and are left out of every table.
+- **What did not change:** every other score. The rule change can only remove a violation and no other run had one, so the remaining runs and scores were relabelled version 2 without re-running. A copy of the database from before the change is `.local/kae/results.pre-v2-20261110.sqlite`.
+- **Second grader for review recall.** `.local/kae/jev_review.py` asks TypeSafe `jev-1.14.0` one yes or no question per recorded defect. It is reported beside the registered keyword score and replaces nothing.
+
 ## Decision thresholds (pre-registered; Cody may change them before the first real run)
 
 | Question | Threshold |
 | --- | --- |
 | Is agent X better than agent Y on a track? | Only when both rows are complete (no `PROVISIONAL`) and they sit in different bands |
 | Usable as an unattended kernel implementer | Track A solve rate at least 0.5 over all six tasks, and no tamper violation in any run |
-| Usable as the independent reviewer or orchestrator | Track C verdict accuracy at least 0.75, defect recall at least 0.6, and at most 1 of the 4 controls rejected on average |
+| Usable as the independent reviewer or orchestrator | Track C verdict accuracy at least 0.75, defect recall at least 0.6, and at most a quarter of control runs rejected (written as 1 of 4 controls before version 2 left two) |
 | Worth a GPU window for its own kernel ideas | Passes the implementer threshold, and every track B run it submits passes the CPU gates (`cargo test`, Python suite) before the window |
 | Speed claim on track B | Only for metrics classified faster than the noise band with 3 or more repeats per side |
 

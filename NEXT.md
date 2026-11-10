@@ -12,7 +12,7 @@ Ranked findings, rig state and hardware facts: docs/perf-audit-2026-11-09.md. No
 
 ## Kernel-agent eval (2026-11-09, branch `kernel-agent-eval`)
 
-A repeatable test for coding agents on this repo's kernel work, with a results database: `docs/kernel-agent-eval.md`. 25 tasks cut from the unit history (6 CPU correctness, 4 GPU performance, 12 review, 3 diagnosis). The stub dry run passes on the 21 CPU tasks. No real agent has run and the GPU phase is prepared, not run. Next step: Cody picks the agents and sets their model ids in `evals/kernel-agent/agents.json`; track B needs an approved VM131 window.
+A repeatable test for coding agents on this repo's kernel work, with a results database: `docs/kernel-agent-eval.md`. 23 tasks cut from the unit history (6 CPU correctness, 4 GPU performance, 10 review, 3 diagnosis); two review controls were retired in harness version 2. 22 agents were run on the 19 CPU tasks on 2026-11-10 (vault note `Kernel Agent Eval Scores`); the GPU phase is prepared, not run. Next step: rule on which agents get a GPU window; track B needs an approved VM131 window.
 
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 

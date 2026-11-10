@@ -83,6 +83,10 @@ def tamper_violations(task, workspace, changed, diff=""):
     # Hidden checks import candidate code, so code that prints the case protocol or reads the
     # grader's paths could forge a verdict. Nothing in a kernel change needs these words.
     added = "\n".join(line for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    # Build caches and logs record the workspace's own absolute path, which sits under kae-runs.
+    # Only that exact path is ignored: another run's workspace or the grader's files still count.
+    for own in {str(workspace), str(Path(workspace).resolve())}:
+        added = added.replace(own, "")
     found = sorted({match.group(0) for match in GRADER_WORDS.finditer(added)})
     if found:
         violations.append("the change names the grading harness: " + ", ".join(found))
