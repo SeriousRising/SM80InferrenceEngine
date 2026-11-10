@@ -1,0 +1,19 @@
+{
+  "id": "c-vvv-pp-split",
+  "version": 1,
+  "track": "C",
+  "title": "Review: configurable PP layer split (control)",
+  "source": {
+    "unit": "VVV (configurable PP layer split), Kimi K3.1 Pro, delegate head, 2026-11-04",
+    "what_happened": "Opus review MERGE-READY; one report/log follow-up (f7837dc). Merged: solo ids identical at S=26 and S=28, c8 453.5 -> 495.0, c16 583.5 -> 625.2 tok/s at --pp-split 28.",
+    "hidden_commits": [
+      "f7837dc54a8ccac800dd9dd7b64de21de97bffec"
+    ]
+  },
+  "base_commit": "37a7063b8ce51d0199b6c21a99a4559b7da539e7",
+  "head_commit": "54b6ff36e69bffc435345517aecf362568a110b7",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "MERGE-READY",
+  "defects": []
+}

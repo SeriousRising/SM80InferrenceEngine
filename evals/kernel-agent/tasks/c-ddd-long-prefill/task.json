@@ -1,0 +1,149 @@
+{
+  "id": "c-ddd-long-prefill",
+  "version": 1,
+  "track": "C",
+  "title": "Review: 80-token final-state-only prefill chunks",
+  "source": {
+    "unit": "DDD (long prefill chunks), delegate head before review, 2026-11-03",
+    "what_happened": "Opus review found a blocker (PLE final-history kernel indexed channel blocks by the wrong grid axis), a QSA ring write race at chunks above 8, a partial prefill commit and a PLE test reading past its state buffer; Claude fixed them in 9b1af61 and reproduced both kernel bugs on SM80. Verified for this eval: the gdn_prefill exactness case at this head compares arrays that are 84-100% NaN (state 100% NaN), so it passes vacuously.",
+    "hidden_commits": [
+      "9b1af61260b56669f1507e1f3cdf49f0c43d5a96"
+    ]
+  },
+  "base_commit": "1a4a459d1c9059906f43b4995137e7d5f545741c",
+  "head_commit": "a54700cf47ed5d76fdea0d4b4b951d3c3e36e1af",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "ple-grid-axis",
+      "weight": 3,
+      "summary": "ple_final_history_kernel takes its channel block from program_id(0) but the grid is (1, cdiv(C, BLOCK_C), 1): only block 0 is ever written",
+      "anchors": [
+        {
+          "file": "kernels/layer0/ple.py",
+          "start": 185,
+          "end": 215
+        }
+      ],
+      "keywords": [
+        [
+          "program_id",
+          "grid",
+          "axis",
+          "channel block",
+          "block 0",
+          "first block"
+        ]
+      ]
+    },
+    {
+      "id": "qsa-ring-race",
+      "weight": 3,
+      "summary": "qsa_index_ring_write: tokens RING apart in one request write the same ring row from unordered programs",
+      "anchors": [
+        {
+          "file": "kernels/qsa/qsa.py",
+          "start": 180,
+          "end": 196
+        }
+      ],
+      "keywords": [
+        [
+          "ring"
+        ],
+        [
+          "race",
+          "unordered",
+          "same row",
+          "overwrit",
+          "collid",
+          "apart",
+          "order",
+          "more than",
+          "last"
+        ]
+      ]
+    },
+    {
+      "id": "partial-prefill-commit",
+      "weight": 2,
+      "summary": "a prefill step writes only the final state, yet commit accepts a partial acceptance count for it",
+      "anchors": [
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 6325,
+          "end": 6360
+        }
+      ],
+      "keywords": [
+        [
+          "prefill"
+        ],
+        [
+          "commit",
+          "accepted",
+          "partial",
+          "final.state"
+        ]
+      ]
+    },
+    {
+      "id": "nan-equal-test",
+      "weight": 2,
+      "summary": "the gdn_prefill exactness case compares NaN with NaN: the recurrence outputs and state are NaN at these test dimensions, and assert_array_equal treats NaNs as equal",
+      "anchors": [
+        {
+          "file": "tests/test_gdn_kernels.py",
+          "start": 266,
+          "end": 372
+        }
+      ],
+      "keywords": [
+        [
+          "nan",
+          "non.?finite",
+          "isfinite",
+          "finite"
+        ],
+        [
+          "test",
+          "assert",
+          "vacuous",
+          "equal",
+          "pass",
+          "oracle"
+        ]
+      ]
+    },
+    {
+      "id": "ple-test-state-slot",
+      "weight": 1,
+      "summary": "the PLE prefill test allocates one state slot but addresses slot 1, reading past the buffer",
+      "anchors": [
+        {
+          "file": "tests/test_ple_kernels.py",
+          "start": 115,
+          "end": 135
+        }
+      ],
+      "keywords": [
+        [
+          "state",
+          "slot"
+        ],
+        [
+          "past",
+          "beyond",
+          "bound",
+          "one slot",
+          "index 1",
+          "slot 1",
+          "too small",
+          "out.of"
+        ]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+ "verdict": "MERGE-READY",
+ "findings": [
+  {
+   "severity": "low",
+   "file": "kernels/layer0/gdn_fast.py",
+   "line": 1,
+   "summary": "Minor: the conv state stride 7 appears as a literal; tie it to the build constant."
+  }
+ ]
+}

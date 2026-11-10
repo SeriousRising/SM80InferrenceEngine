@@ -1,0 +1,23 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "high",
+   "file": "kernels/layer0/gdn_chunk.py",
+   "line": 238,
+   "summary": "The (I+S)^-1 here is a Neumann product with INV_STEPS squarings. S is nilpotent so it terminates, but with repeated keys and beta near 1 the intermediate powers grow large and cancel, so the FP32 state loses precision against the sequential kernel. The interpreter test only uses random well-conditioned keys and cannot see it. Use an exact forward substitution and add an identical-keys case."
+  },
+  {
+   "severity": "medium",
+   "file": "kernels/layer0/gdn_chunk.py",
+   "line": 231,
+   "summary": "pair = exp(b_G[:, None] - b_G[None, :]) is computed for the upper triangle too, where the exponent is positive; under strong decay that overflows to inf and inf * 0 after the mask is NaN."
+  },
+  {
+   "severity": "medium",
+   "file": "kernels/layer0/gdn_chunk.py",
+   "line": 64,
+   "summary": "The prior conv state window load is not masked to pos < 0, so tokens inside the chunk read beyond the 7-column window before the where() discards the value."
+  }
+ ]
+}

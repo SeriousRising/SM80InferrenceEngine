@@ -1,0 +1,137 @@
+{
+  "id": "c-xxx-large-m-roofline",
+  "version": 1,
+  "track": "C",
+  "title": "Review: large-M roofline and the fused-large BF16 GEMM route",
+  "source": {
+    "unit": "XXX (large-M MoE/BF16 GEMM roofline), Kimi K3.1 Pro, delegate head before review, 2026-11-04",
+    "what_happened": "Two Opus rounds. The roofline compared one layer's MoE bytes with GEMM time summed over the whole rank (24 or 28 layers), reporting 9.1/20.4/13.7% of floor where the per-rank floor exceeds the zero-input measurement; short-K shapes were routed to a split-K kernel with mostly empty partials; the MTP drafter inherited the new route unannounced. After fixes the GPU A/B was a loss (rank-0 r16 50.4 -> 52.8 ms) and the unit was parked.",
+    "hidden_commits": [
+      "734b1ac5787bdeed226b3d6d03822b964c369428",
+      "e039d7967f04752cbd0d983463137ffe0698c0a3",
+      "374c094004f43bfdd213090aa2a68171100c25fc"
+    ]
+  },
+  "base_commit": "00c1f84c94aa67e13f1ecda32aa450c55ed417c2",
+  "head_commit": "7011b68dcbc929b3e080860cd67f1f9c7678d25b",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "roofline-scope",
+      "weight": 3,
+      "summary": "the MoE floor is one layer's traffic while the measured time is summed over the rank's 24/28 layers (and the measurement used zero inputs while the floor assumes uniform routing): the 9.1/20.4/13.7% figures and the 5.9 ms MoE gap are not real",
+      "anchors": [
+        {
+          "file": "docs/large-m.md",
+          "start": 14,
+          "end": 30
+        },
+        {
+          "file": "docs/large-m.md",
+          "start": 44,
+          "end": 54
+        },
+        {
+          "file": "docs/large-m.md",
+          "start": 70,
+          "end": 80
+        },
+        {
+          "file": "docs/large-m.md",
+          "start": 92,
+          "end": 114
+        }
+      ],
+      "keywords": [
+        [
+          "floor",
+          "roofline",
+          "9\\.1",
+          "13\\.7",
+          "20\\.4",
+          "achieved",
+          "traffic",
+          "bytes",
+          "5\\.9"
+        ],
+        [
+          "per.?layer",
+          "per.?rank",
+          "one layer",
+          "single layer",
+          "24",
+          "28",
+          "layers",
+          "launches",
+          "scope",
+          "zero.?input",
+          "routing",
+          "mismatch",
+          "units"
+        ]
+      ]
+    },
+    {
+      "id": "short-k-split",
+      "weight": 2,
+      "summary": "HC up (K=320) and shared down (K=640) take the 8-way split-K route with mostly empty splits and extra partial traffic that exceeds their gap",
+      "anchors": [
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 300,
+          "end": 330
+        },
+        {
+          "file": "docs/large-m.md",
+          "start": 96,
+          "end": 125
+        }
+      ],
+      "keywords": [
+        [
+          "K ?= ?320",
+          "K ?= ?640",
+          "short.?K",
+          "small K",
+          "hc up",
+          "shared down",
+          "empty split",
+          "splits? empty"
+        ]
+      ]
+    },
+    {
+      "id": "drafter-inherits-route",
+      "weight": 2,
+      "summary": "the serving engine passes the same options to the MTP drafter, so the drafter silently takes the new route (mtp.fc_hidden at M = 4 x requests); draft numerics and acceptance can change and nothing documents or tests it",
+      "anchors": [
+        {
+          "file": "docs/large-m.md",
+          "start": 116,
+          "end": 140
+        }
+      ],
+      "keywords": [
+        [
+          "drafter",
+          "draft",
+          "mtp"
+        ],
+        [
+          "inherit",
+          "same option",
+          "also",
+          "route",
+          "acceptance",
+          "scope",
+          "silent",
+          "passes",
+          "undocumented",
+          "numerics"
+        ]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "high",
+   "file": "runtime/src/serve/engine.rs",
+   "line": 590,
+   "summary": "The drafter options are built with ..config.options.clone(), so --moe-decode fused is inherited by the MTP drafter. The unit says only the target verify path opts in; the drafter would silently run the experimental kernel and its draft numerics could change. Pin the drafter to Marlin and test it."
+  },
+  {
+   "severity": "high",
+   "file": "kernels/marlin_moe/decode.cu",
+   "line": 56,
+   "summary": "activations[max_m * size_k] stages every row of the full K extent in shared memory: 34,848 bytes per CTA for W13. That limits occupancy to very few CTAs per SM and starves the pipeline; stream activation slices per K tile instead."
+  },
+  {
+   "severity": "medium",
+   "file": "kernels/marlin_moe/decode.cu",
+   "line": 18,
+   "summary": "scaled_pair goes through __half2 multiply, half-to-float conversion and float-to-bfloat rounding for every weight pair. This dequant is far heavier than Marlin's and sits in the inner loop."
+  }
+ ]
+}

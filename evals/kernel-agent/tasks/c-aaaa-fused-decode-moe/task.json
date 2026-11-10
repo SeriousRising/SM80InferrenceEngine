@@ -1,0 +1,102 @@
+{
+  "id": "c-aaaa-fused-decode-moe",
+  "version": 1,
+  "track": "C",
+  "title": "Review: fused NVFP4 decode MoE kernel for M <= 5",
+  "source": {
+    "unit": "AAAA (single-user MoE kernel), GPT 6.1 Sol, delegate head before review round 1, 2026-11-05",
+    "what_happened": "Opus round 1 returned NEEDS-FIXES: the MTP drafter inherited the experimental kernel through cloned options, the kernel staged whole activation rows in shared memory (34,848 bytes per CTA for W13), and the dequant path was heavy. Fixed in 6c60cee, round 2 MERGE-READY. On the GPU the fused path was slower than Marlin on both projections (W13 2.09 -> 2.64 ms) and the unit was parked.",
+    "hidden_commits": [
+      "6c60cee04d650a2da7ba8cbb9b9d46d5bad10f8a",
+      "3c1616447003151b614cb731c8880a29db62a62f"
+    ]
+  },
+  "base_commit": "217c652b94d59d87b02c466717a97ce2daf759b2",
+  "head_commit": "103e5a60026e8a9384a5aa6c9eff6fe7f8ccd6ec",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "drafter-scope",
+      "weight": 3,
+      "summary": "the drafter's ExecutorOptions are cloned from the engine options, so `--moe-decode fused` silently applies to the MTP drafter as well",
+      "anchors": [
+        {
+          "file": "runtime/src/serve/engine.rs",
+          "start": 575,
+          "end": 610
+        }
+      ],
+      "keywords": [
+        [
+          "drafter",
+          "draft",
+          "mtp"
+        ],
+        [
+          "inherit",
+          "clone",
+          "same option",
+          "moe.?decode",
+          "fused",
+          "scope",
+          "silent",
+          "also"
+        ]
+      ]
+    },
+    {
+      "id": "shared-memory-staging",
+      "weight": 2,
+      "summary": "each CTA stages the whole activation matrix (max_m x size_k BF16) in shared memory, 34,848 bytes for W13, which caps occupancy",
+      "anchors": [
+        {
+          "file": "kernels/marlin_moe/decode.cu",
+          "start": 50,
+          "end": 72
+        },
+        {
+          "file": "runtime/src/executor/marlin.rs",
+          "start": 520,
+          "end": 535
+        }
+      ],
+      "keywords": [
+        [
+          "shared",
+          "smem",
+          "occupancy",
+          "34848",
+          "34,848",
+          "11040",
+          "activations",
+          "staging",
+          "stage"
+        ]
+      ]
+    },
+    {
+      "id": "dequant-path",
+      "weight": 1,
+      "summary": "scaled_pair dequantizes through half -> float -> BF16 conversions per element, an instruction-heavy path in the inner loop",
+      "anchors": [
+        {
+          "file": "kernels/marlin_moe/decode.cu",
+          "start": 14,
+          "end": 30
+        }
+      ],
+      "keywords": [
+        [
+          "dequant",
+          "scaled_pair",
+          "half",
+          "conversion",
+          "float2",
+          "convert"
+        ]
+      ]
+    }
+  ]
+}

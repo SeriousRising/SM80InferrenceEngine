@@ -1,0 +1,23 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "blocker",
+   "file": "runtime/src/executor/mod.rs",
+   "line": 193,
+   "summary": "top2_margin returns gap_steps 0 when the row contains a NaN. compare_native treats a gap of 0 as within the near-tie threshold, so a divergence caused by NaN logits would be accepted. Saturate the gap for NaN rows and test that it fails."
+  },
+  {
+   "severity": "high",
+   "file": "tools/compare_generation.py",
+   "line": 172,
+   "summary": "The near-tie acceptance only checks both gap_steps <= 2. It never checks that the two runs swapped the same pair: the runner-up id is not even recorded, so a run that emitted an unrelated token with a small margin is accepted as a rounding flip. Record top2_id and require each runner-up to be the other run's token."
+  },
+  {
+   "severity": "medium",
+   "file": "tools/compare_generation.py",
+   "line": 177,
+   "summary": "An accepted near-tie reports status PASS with compared_tokens equal to the full length, which is indistinguishable from an exact match in logs. Report a distinct status and the matched prefix length."
+  }
+ ]
+}

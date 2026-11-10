@@ -1,0 +1,101 @@
+{
+  "id": "c-iii-batched-mtp",
+  "version": 1,
+  "track": "C",
+  "title": "Review: batched MTP speculative decoding in sm80-serve",
+  "source": {
+    "unit": "III (batched MTP), Muse Wonder Full, delegate head before review, 2026-11-03",
+    "what_happened": "Two Opus reviews plus a Muse test round (four drafter routing mutations escaped the tests). Claude fixed an engine-killing context overrun: the batched round drafts the next round for a finishing request, so validation must reserve max(K, 2K-2) positions, not K (13fbde3).",
+    "hidden_commits": [
+      "13fbde37662d08c56deb6ee62e17ccdc2c58d662",
+      "a1fa1f5275d640d58d7c526de88da007b6cb7067"
+    ]
+  },
+  "base_commit": "8dcd865a4250c855b2ab7c152f5c8bd366a30815",
+  "head_commit": "11fd615109fffdebcceee7206e9fc5a48fbbeeea",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "context-reserve",
+      "weight": 3,
+      "summary": "validate reserves K positions past prompt + max_tokens, but the batched round also drafts the next round for a request that is finishing and reaches prompt + max_tokens + 2K - 3: a context overrun that kills the engine",
+      "anchors": [
+        {
+          "file": "runtime/src/serve/engine.rs",
+          "start": 1415,
+          "end": 1445
+        }
+      ],
+      "keywords": [
+        [
+          "reserve",
+          "validate",
+          "context",
+          "max_context",
+          "position"
+        ],
+        [
+          "2 ?\\*? ?K",
+          "finish",
+          "overrun",
+          "overflow",
+          "exceed",
+          "past",
+          "next round",
+          "draft chain",
+          "out.of"
+        ]
+      ]
+    },
+    {
+      "id": "drafter-routing-tests",
+      "weight": 1,
+      "summary": "the batched MTP tests do not pin per-request drafter routing (glue staging per slot): routing mutations pass",
+      "anchors": [
+        {
+          "file": "runtime/src/executor/tests.rs",
+          "start": 8300,
+          "end": 8700
+        }
+      ],
+      "keywords": [
+        [
+          "test",
+          "mutation",
+          "assert",
+          "coverage"
+        ],
+        [
+          "drafter",
+          "routing",
+          "per.request",
+          "glue",
+          "staging",
+          "slot"
+        ]
+      ]
+    },
+    {
+      "id": "stats-log-interval",
+      "weight": 0,
+      "summary": "the acceptance log uses is_multiple_of on a counter that grows by the batch size (accepted finding, not scored)",
+      "anchors": [
+        {
+          "file": "runtime/src/serve/engine.rs",
+          "start": 1255,
+          "end": 1275
+        }
+      ],
+      "keywords": [
+        [
+          "log",
+          "stats",
+          "is_multiple_of",
+          "interval"
+        ]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "high",
+   "file": "docs/moe-large-m-sched.md",
+   "line": 107,
+   "summary": "The premise does not follow from the doc's own numbers. Little's law at 1.2 TB/s needs 9.5-15.8 KiB in flight per SM; the default K64 tile already holds 18 KiB of weight and scale bytes plus 24 KiB of activations with three CTAs per SM, so bytes in flight are already ample and are not the limit. The new K128/N128 tile drops occupancy from 3 to 2 CTAs per SM and lengthens the W2 tail. Nothing here predicts a gain; run the ABBA measurement before any more work."
+  }
+ ]
+}

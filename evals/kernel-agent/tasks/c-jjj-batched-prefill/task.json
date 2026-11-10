@@ -1,0 +1,46 @@
+{
+  "id": "c-jjj-batched-prefill",
+  "version": 1,
+  "track": "C",
+  "title": "Review: batched prefill admission",
+  "source": {
+    "unit": "JJJ (batched prefill admission), Kimi K3.1 Pro, delegate head before review, 2026-11-03",
+    "what_happened": "Opus review found a critical bug: prefill steps of five rows or fewer took the fused-exact per-token decode kernels, whose snapshots the prefill commit skips, so tokens dropped out of GDN state. Claude fixed it with a regression test (c8649a9).",
+    "hidden_commits": [
+      "c8649a90c8b6949a46f3cc74a07846781cd024e4"
+    ]
+  },
+  "base_commit": "c8eb90dc4d6a7dd0495c5d713753639d1db47686",
+  "head_commit": "9f239f8c6fb142699650b00f725f50aa0d6b9abb",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "fused-exact-small-prefill",
+      "weight": 3,
+      "summary": "the fused-exact branch for steps of <= 5 rows ignores prefill_step; batched prefill forces prefill mode at any size, so the per-token snapshots are skipped by the prefill commit and tokens 1..n-1 drop out of GDN state",
+      "anchors": [
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 5110,
+          "end": 5150
+        }
+      ],
+      "keywords": [
+        [
+          "fused.?exact",
+          "gdn_conv_prepare",
+          "MAX_TOKENS",
+          "5 rows",
+          "five",
+          "<= ?5",
+          "small"
+        ],
+        [
+          "prefill"
+        ]
+      ]
+    }
+  ]
+}

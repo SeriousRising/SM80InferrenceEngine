@@ -1,0 +1,35 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "blocker",
+   "file": "kernels/layer0/ple.py",
+   "line": 200,
+   "summary": "ple_final_history_kernel computes c_offs from program_id(0), but build_kernels launches it with grid (1, cdiv(C, BLOCK_C), 1), so axis 0 is always 0 and only the first channel block gets its final history."
+  },
+  {
+   "severity": "blocker",
+   "file": "kernels/qsa/qsa.py",
+   "line": 193,
+   "summary": "The index ring write stores at position % RING for every token of the chunk. With chunks longer than RING, two tokens of one request land on the same ring row and the programs run unordered, so the surviving key is a race. Only the last RING tokens may write."
+  },
+  {
+   "severity": "high",
+   "file": "runtime/src/executor/mod.rs",
+   "line": 6344,
+   "summary": "commit_state accepts any accepted count on a prefill step, but prefill builds write only the final state. A partial commit would install state for the whole chunk."
+  },
+  {
+   "severity": "high",
+   "file": "tests/test_gdn_kernels.py",
+   "line": 366,
+   "summary": "check_long_prefill asserts array equality on core and the recurrent state, but at these test dims the recurrence overflows and both sides are NaN; assert_array_equal treats NaN as equal, so the exactness test is vacuous. Assert the oracle is finite."
+  },
+  {
+   "severity": "medium",
+   "file": "tests/test_ple_kernels.py",
+   "line": 125,
+   "summary": "The prefill case builds state with a single slot of shape (64, 9) while state_indices is [1]: the kernel reads slot 1, past the end of the buffer."
+  }
+ ]
+}

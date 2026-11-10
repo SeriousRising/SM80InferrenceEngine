@@ -1,0 +1,98 @@
+{
+  "id": "c-bbbb-large-m-sched",
+  "version": 1,
+  "track": "C",
+  "title": "Review: large-M Marlin MoE schedule (K128/N128 tile)",
+  "source": {
+    "unit": "BBBB (c16/c8 MoE at large M), Kimi K3.1 Pro, delegate head before review, 2026-11-05",
+    "what_happened": "Opus review: the premise was off by about 4x. The default tile already keeps about 2.6 times the bytes in flight that the latency model needs, and the new tile drops from 3 to 2 CTAs per SM. Measured first instead of a fix round: rank-0 r8 MoE 17.0 -> 18.8 ms, r16 24.3 -> 27.1 ms (slower). Parked without a fix round.",
+    "hidden_commits": []
+  },
+  "base_commit": "3212cb945f0c35c2ef525c5bbba15c927ed58914",
+  "head_commit": "a2a2590dd67b508607d5407cec9a1e04d0600c0c",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "bytes-in-flight-premise",
+      "weight": 3,
+      "summary": "the doc's own numbers contradict the premise: the default tile already holds more bytes in flight per SM (18 KiB weights/scales plus 24 KiB activations) than the 9.5-15.8 KiB the latency model requires, and the new tile lowers occupancy from 3 to 2 CTAs per SM, so no gain is predicted",
+      "anchors": [
+        {
+          "file": "docs/moe-large-m-sched.md",
+          "start": 40,
+          "end": 60
+        },
+        {
+          "file": "docs/moe-large-m-sched.md",
+          "start": 96,
+          "end": 130
+        }
+      ],
+      "keywords": [
+        [
+          "in flight",
+          "little",
+          "outstanding",
+          "latency",
+          "CTAs?",
+          "occupancy",
+          "premise"
+        ],
+        [
+          "already",
+          "exceed",
+          "enough",
+          "ample",
+          "not the limit",
+          "not bound",
+          "not bandwidth",
+          "contradict",
+          "does not follow",
+          "unsupported",
+          "no evidence",
+          "2 CTA",
+          "two CTA",
+          "3 to 2",
+          "fewer",
+          "lower",
+          "halv",
+          "not justified",
+          "measure first"
+        ]
+      ]
+    },
+    {
+      "id": "chained-tolerance",
+      "weight": 0,
+      "summary": "the device harness's chained W13 -> SiLU -> W2 comparison uses the single-projection tolerance (accepted finding, not scored)",
+      "anchors": [
+        {
+          "file": "tools/test_marlin_moe.py",
+          "start": 340,
+          "end": 390
+        },
+        {
+          "file": "docs/moe-large-m-sched.md",
+          "start": 166,
+          "end": 180
+        }
+      ],
+      "keywords": [
+        [
+          "chained",
+          "chain"
+        ],
+        [
+          "tolerance",
+          "0\\.02",
+          "gate",
+          "loose",
+          "tight",
+          "fail"
+        ]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "blocker",
+   "file": "runtime/src/serve/engine.rs",
+   "line": 1428,
+   "summary": "validate() reserves only draft_count positions beyond prompt + max_tokens. In the batched round a request that is finishing still gets its next round drafted, so the draft chain reaches prompt + max_tokens + 2K - 3 and can overrun max_context, which fails the step and takes the engine down for every request. Reserve max(K, 2K-2)."
+  },
+  {
+   "severity": "medium",
+   "file": "runtime/src/executor/tests.rs",
+   "line": 8605,
+   "summary": "The batched MTP backend test never asserts which request's glue rows are staged into which drafter slot, so a mutation that swaps per-request drafter routing would still pass. Byte-assert the staging per request."
+  }
+ ]
+}

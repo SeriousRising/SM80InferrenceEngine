@@ -1,0 +1,17 @@
+{
+  "id": "c-bbb-gdn-fused-exact",
+  "version": 1,
+  "track": "C",
+  "title": "Review: bit-exact fused GDN conv prepare and recurrent kernels (control)",
+  "source": {
+    "unit": "BBB (GDN conv + recurrent at M <= 5), delegate head, 2026-11-03",
+    "what_happened": "Opus review with a PTX-level bit-identity read found no blockers (lows only: a dead conv_output write, unguarded num_warps/BLOCK coupling, a literal conv-state stride, no production-shape GPU case). Merged; device test 11/11 exact, long greedy ids identical.",
+    "hidden_commits": []
+  },
+  "base_commit": "fe382578408ca0b621aa69d9cdcb8ae4cf303bd5",
+  "head_commit": "3492300624b12ab2e1d375b7acf07d026a8fc16c",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "MERGE-READY",
+  "defects": []
+}

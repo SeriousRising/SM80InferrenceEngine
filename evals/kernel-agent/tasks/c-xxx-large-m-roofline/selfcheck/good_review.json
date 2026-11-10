@@ -1,0 +1,23 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "high",
+   "file": "docs/large-m.md",
+   "line": 26,
+   "summary": "The MoE rows compare a floor computed from one layer's weight and activation bytes (132.5 MB, 0.11 ms) with a measured time that is summed over all 48 launches of the 24-layer rank. The 9.1%, 20.4% and 13.7% achieved figures and the 5.9 ms MoE gap therefore mix per-layer and per-rank scope. Per rank the floor exceeds the measurement, which also shows the zero-input run does not route like the uniform model."
+  },
+  {
+   "severity": "high",
+   "file": "runtime/src/executor/mod.rs",
+   "line": 318,
+   "summary": "large_gemm_triton_eligible sends HC up (K=320) and shared down (K=640) to the 8-way split-K kernel. With BLOCK_K=64 a K=320 shape leaves three of eight splits empty and the partial write/read traffic exceeds the gap being targeted. Keep short-K shapes on cuBLAS."
+  },
+  {
+   "severity": "high",
+   "file": "runtime/src/serve/engine.rs",
+   "line": 600,
+   "summary": "The MTP drafter is built from the same ExecutorOptions, so with --small-gemm fused-large the drafter also takes the new route (mtp.fc_hidden has M = 4 x requests). That changes draft numerics and can change acceptance, and the doc and tests say nothing about it. Document it and gate or test the drafter route."
+  }
+ ]
+}

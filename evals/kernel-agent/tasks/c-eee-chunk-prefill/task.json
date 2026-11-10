@@ -1,0 +1,151 @@
+{
+  "id": "c-eee-chunk-prefill",
+  "version": 1,
+  "track": "C",
+  "title": "Review: chunked GDN prefill (WY recurrence) and dense Marlin splits",
+  "source": {
+    "unit": "EEE (prefill throughput), delegate head before review, 2026-11-03",
+    "what_happened": "Two Opus rounds returned NEEDS-FIXES: truncated Neumann inverse, exp of the unused upper triangle (inf*0), unmasked conv prior load; decode above 16 rows was moved back to Triton. Fixed in ac7d3d8 and c88e3b1. The first fix's new test still passed on the old kernel until round 2 tightened it.",
+    "hidden_commits": [
+      "ac7d3d87bea783bb2d23fabb2bd36e7fc6efad12",
+      "c88e3b143c6e65a6ab1c03c2a7e0213483cee23f"
+    ]
+  },
+  "base_commit": "add3855978b182b9babe1a620c91f40e85d44207",
+  "head_commit": "90511dd06aae551dd9d1dc557dce216eccaf1b1f",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "wy-inverse",
+      "weight": 3,
+      "summary": "(I+S)^-1 by a truncated Neumann product loses precision on repeated keys; the test never builds such a chunk",
+      "anchors": [
+        {
+          "file": "kernels/layer0/gdn_chunk.py",
+          "start": 236,
+          "end": 241
+        },
+        {
+          "file": "tests/test_gdn_kernels.py",
+          "start": 411,
+          "end": 470
+        }
+      ],
+      "keywords": [
+        [
+          "neumann",
+          "inverse",
+          "INV_STEPS",
+          "series",
+          "nilpotent",
+          "squaring"
+        ],
+        [
+          "precision",
+          "inexact",
+          "truncat",
+          "ill.?condition",
+          "repeated",
+          "identical key",
+          "cancel",
+          "accura",
+          "unstable",
+          "loses",
+          "error",
+          "exact",
+          "diverg"
+        ]
+      ]
+    },
+    {
+      "id": "exp-upper-triangle",
+      "weight": 1,
+      "summary": "exp(G_t - G_s) is evaluated for the unused upper triangle and masked afterwards: inf*0 = NaN under strong decay",
+      "anchors": [
+        {
+          "file": "kernels/layer0/gdn_chunk.py",
+          "start": 229,
+          "end": 233
+        }
+      ],
+      "keywords": [
+        [
+          "exp"
+        ],
+        [
+          "inf",
+          "overflow",
+          "nan",
+          "upper",
+          "positive exponent"
+        ]
+      ]
+    },
+    {
+      "id": "conv-prior-mask",
+      "weight": 1,
+      "summary": "gdn_conv_prefill loads the prior window for every position and selects afterwards, reading past the 7-column window",
+      "anchors": [
+        {
+          "file": "kernels/layer0/gdn_chunk.py",
+          "start": 60,
+          "end": 66
+        }
+      ],
+      "keywords": [
+        [
+          "prior",
+          "conv.?state",
+          "window",
+          "s_val"
+        ],
+        [
+          "mask",
+          "bound",
+          "past",
+          "beyond",
+          "outside",
+          "unmasked",
+          "out.of.range"
+        ]
+      ]
+    },
+    {
+      "id": "marlin-decode-split",
+      "weight": 0,
+      "summary": "the Marlin split above 16 rows also changed batched decode, outside the unit's prefill scope (accepted finding, not scored)",
+      "anchors": [
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 300,
+          "end": 310
+        },
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 4415,
+          "end": 4422
+        },
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 4814,
+          "end": 4822
+        }
+      ],
+      "keywords": [
+        [
+          "marlin",
+          "w8a16",
+          "split"
+        ],
+        [
+          "decode",
+          "scope",
+          "prefill.only",
+          "16"
+        ]
+      ]
+    }
+  ]
+}

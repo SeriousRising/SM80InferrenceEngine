@@ -1,0 +1,11 @@
+{
+ "verdict": "NEEDS-FIXES",
+ "findings": [
+  {
+   "severity": "blocker",
+   "file": "runtime/src/executor/mod.rs",
+   "line": 5126,
+   "summary": "The FusedExact branch is taken whenever tokens <= MAX_TOKENS, without checking prefill_step. Batched prefill now marks small steps as prefill, and the prefill commit does not restore per-token snapshots, so a prefill step of five rows or fewer loses all but the first token from GDN state. Guard the branch with !prefill_step and add a regression test with a 5-row total."
+  }
+ ]
+}

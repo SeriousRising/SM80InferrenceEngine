@@ -1,0 +1,17 @@
+{
+  "id": "c-sss-wide-dense-tiles",
+  "version": 1,
+  "track": "C",
+  "title": "Review: wide dense-Marlin W8A16 tiles (control)",
+  "source": {
+    "unit": "SSS (wide dense-Marlin tiles), Opus 5.5 implementer, delegate head, 2026-11-04",
+    "what_happened": "A fresh Opus review returned MERGE-READY. Merged: device test PASS at M=17..80, qkvz M=40 149 -> 60 us per call, decode_c8 444.9 -> 452.9 tok/s, near-tie divergences only.",
+    "hidden_commits": []
+  },
+  "base_commit": "97f318361a31c7843d76d54ac22e3cc1d415643d",
+  "head_commit": "2d7a598ba271e98a7f60792130be1f5e37e78a78",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "MERGE-READY",
+  "defects": []
+}

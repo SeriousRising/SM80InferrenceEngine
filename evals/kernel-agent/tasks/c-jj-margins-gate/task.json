@@ -1,0 +1,120 @@
+{
+  "id": "c-jj-margins-gate",
+  "version": 1,
+  "track": "C",
+  "title": "Review: device-side MTP glue and the near-tie margins gate",
+  "source": {
+    "unit": "JJ (native MTP), second delegate increment before review, 2026-11-02",
+    "what_happened": "Review found three holes in the gate (ab05893): top2_margin returned gap 0 for a NaN row, which the comparer read as a near-tie; nothing checked that both runs swapped the same pair; accepted near-ties reported a plain PASS over the full length.",
+    "hidden_commits": [
+      "ab058930222e2d4787482484df42762123f1a79f"
+    ]
+  },
+  "base_commit": "1ec45b8c2681696473ad7399b78ff1875d30990a",
+  "head_commit": "9f851507f14d2be2f392d17e34293005f0fa6b48",
+  "budget_minutes": 45,
+  "prompt": "prompt.md",
+  "expected_verdict": "NEEDS-FIXES",
+  "defects": [
+    {
+      "id": "nan-margin",
+      "weight": 3,
+      "summary": "top2_margin returns gap_steps 0 for a row containing NaN, and the comparer reads 0 as a near-tie: a NaN divergence passes the gate",
+      "anchors": [
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 180,
+          "end": 212
+        },
+        {
+          "file": "tools/compare_generation.py",
+          "start": 150,
+          "end": 180
+        }
+      ],
+      "keywords": [
+        [
+          "nan"
+        ],
+        [
+          "gap",
+          "margin",
+          "near.?tie",
+          "top2",
+          "0 steps",
+          "zero"
+        ]
+      ]
+    },
+    {
+      "id": "swapped-pair",
+      "weight": 2,
+      "summary": "acceptance checks only that both gaps are small, not that each run's runner-up is the other run's token",
+      "anchors": [
+        {
+          "file": "tools/compare_generation.py",
+          "start": 150,
+          "end": 182
+        },
+        {
+          "file": "runtime/src/executor/mod.rs",
+          "start": 165,
+          "end": 175
+        }
+      ],
+      "keywords": [
+        [
+          "pair",
+          "runner.?up",
+          "top2.?id",
+          "same two",
+          "swapp",
+          "which token",
+          "other run",
+          "identity",
+          "second.best"
+        ],
+        [
+          "near.?tie",
+          "accept",
+          "gap",
+          "margin",
+          "flip"
+        ]
+      ]
+    },
+    {
+      "id": "plain-pass",
+      "weight": 1,
+      "summary": "an accepted near-tie reports status PASS over the full compared length, indistinguishable from an exact match",
+      "anchors": [
+        {
+          "file": "tools/compare_generation.py",
+          "start": 170,
+          "end": 182
+        },
+        {
+          "file": "tools/compare_generation.py",
+          "start": 215,
+          "end": 222
+        }
+      ],
+      "keywords": [
+        [
+          "PASS",
+          "status",
+          "report"
+        ],
+        [
+          "indistinguish",
+          "exact",
+          "distinguish",
+          "prefix",
+          "same as",
+          "tell apart",
+          "near.?tie"
+        ]
+      ]
+    }
+  ]
+}
