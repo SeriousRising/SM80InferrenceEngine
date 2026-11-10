@@ -328,6 +328,129 @@
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
       "notes": "Kimi Code 2.3.1 over ACP so that thinking can be set to high (the CLI default for this model is max). Provider-fixed temperature 1.0."
+    },
+    "deepseek-v4-1-flash-high": {
+      "kind": "command",
+      "model": "[\"deepseek-account\",\"deepseek-flash\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
+      "effort": "high"
+    },
+    "deepseek-v4-pro-high": {
+      "kind": "command",
+      "model": "[\"deepseek-account\",\"deepseek-v4-pro\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
+      "effort": "high"
+    },
+    "mimo-v2-6-flash-high": {
+      "kind": "command",
+      "model": "[\"xiaomi\",\"mimo-v2.6-flash\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
+      "effort": "high"
+    },
+    "mimo-v2-6-pro-high": {
+      "kind": "command",
+      "model": "[\"xiaomi\",\"mimo-v2.6-pro\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
+      "effort": "high"
+    },
+    "mistral-large-4-high": {
+      "kind": "command",
+      "model": "[\"mistral\",\"mistral-large-4\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
+      "effort": "high"
+    },
+    "mercury-3": {
+      "kind": "command",
+      "model": "[\"inception\",\"mercury-3\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair. Mercury 3 has no reasoning-effort setting in the harness (reasoningEfforts: false), so none is passed."
+    },
+    "inkling-2-small-high": {
+      "kind": "command",
+      "model": "[\"tinker\",\"thinkingmachines/Inkling-2-Small:peft:262144\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "DeepSeek Harness (the T3 provider's launcher) over ACP; the model id is the harness's [provider, model] pair.",
+      "effort": "high"
     }
   }
 }
