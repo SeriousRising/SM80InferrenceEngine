@@ -16,13 +16,14 @@ HAS_TRITON = importlib.util.find_spec("triton") is not None
 
 # SHA-256 of the golden rows' normed BF16 bytes. runtime/src/executor/mtp.rs asserts the same
 # digest for the host norm, which ties the kernel, this NumPy model and the Rust code together.
-MTP_NORM_GOLDEN_SHA256 = "95a9a8597d311b4565620c51db4bd4a23b4a5d17fc8980d3fd0e4fc15e79c278"
+MTP_NORM_GOLDEN_SHA256 = "07e77015091f3eb013b88c7d6b79738c9ba90cc59d011b86ba329753f8d32e83"
 MTP_NORM_WIDTH = 10240
 MTP_NORM_LANES = 1024
+MTP_NORM_GOLDEN_ROWS = 32
 
 
 def mtp_norm_golden_inputs():
-    """Three rows (tiny, ordinary and large magnitudes) and a weight, from integer arithmetic only."""
+    """32 rows of ordinary magnitudes (2^-9 to 2^6) and a weight, from integer arithmetic only."""
     index = np.arange(MTP_NORM_WIDTH, dtype=np.uint32)
 
     def bits(seed, exponent, spread):
@@ -31,7 +32,7 @@ def mtp_norm_golden_inputs():
             (mixed & 0x8000) | ((exponent + (mixed >> 7) % spread) << 7) | (mixed & 0x7F)
         ).astype(np.uint16)
 
-    rows = np.stack([bits(2971 * row, exponent, 8) for row, exponent in enumerate((0x30, 0x7A, 0xA8))])
+    rows = np.stack([bits(2971 * row, 0x76 + row % 8, 8) for row in range(MTP_NORM_GOLDEN_ROWS)])
     return rows, bits(977, 0x78, 4)
 
 
@@ -304,7 +305,8 @@ def run_checks(gpu=False, mtp_norm=False):
             return expected
 
         golden, golden_weight = mtp_norm_golden_inputs()
-        out, sources = run(golden, golden_weight, [1, 1, 1], [2, 0, 1])
+        # Three requests whose source rows cover all 32 golden rows out of order.
+        out, sources = run(golden, golden_weight, [5, 11, 16], [27, 16, 0])
         expect("golden", out, golden, golden_weight, sources)
         digest = hashlib.sha256(out[np.argsort(sources)].astype("<u2").tobytes()).hexdigest()
         assert digest == MTP_NORM_GOLDEN_SHA256, f"golden digest {digest}"

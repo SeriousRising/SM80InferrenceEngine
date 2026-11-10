@@ -1127,8 +1127,9 @@ mod tests {
         };
         let weight = widen(&bits(977, 0x78, 4));
         let mut bytes = Vec::new();
-        for (row, exponent) in [0x30, 0x7A, 0xA8].into_iter().enumerate() {
-            let x = widen(&bits(2971 * row as u32, exponent, 8));
+        // 32 rows of ordinary magnitudes (2^-9 to 2^6), like real hidden rows.
+        for row in 0..32u32 {
+            let x = widen(&bits(2971 * row, 0x76 + row % 8, 8));
             let normed = bf16_round(&scale_rows(&x, &weight, hidden_norm_scale(&x, RMS_EPS)));
             bytes.extend(normed.iter().flat_map(|value| value.to_le_bytes()));
         }
@@ -1139,7 +1140,7 @@ mod tests {
             .collect();
         assert_eq!(
             digest,
-            "95a9a8597d311b4565620c51db4bd4a23b4a5d17fc8980d3fd0e4fc15e79c278"
+            "07e77015091f3eb013b88c7d6b79738c9ba90cc59d011b86ba329753f8d32e83"
         );
     }
 

@@ -92,13 +92,13 @@ class KernelManifestTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
 
     def test_mtp_hidden_norm_has_only_ieee_single_operations(self):
-        # The kernel must match the host norm bit for bit (docs/mtp.md): no fused multiply-add,
-        # no approximate divide or square root, and explicit rounding so ptxas contracts nothing.
+        # The kernel must match the host norm bit for bit (docs/mtp.md): no fused multiply-add, no
+        # approximate divide, reciprocal or square root, and explicit rounding so ptxas contracts nothing.
         kernel = next(k for k in self.manifest["kernels"] if k["name"] == "mtp_hidden_norm")
         self.assertEqual(kernel["grid"], "(M, 1, 1)")
         self.assertEqual(kernel["constexprs"], {"W": 10240, "LANES": 1024})
         ptx = (self.out / kernel["ptx"]).read_text()
-        float_ops = set(re.findall(r"^\s*((?:fma|div|sqrt|rsqrt|mul|add|sub)(?:\.\w+)*\.f32)", ptx, re.M))
+        float_ops = set(re.findall(r"^\s*((?:fma|div|rcp|sqrt|rsqrt|mul|add|sub)(?:\.\w+)*\.f32)", ptx, re.M))
         self.assertEqual(float_ops, {"mul.rn.f32", "add.rn.f32", "sub.rn.f32"})
         self.assertEqual(set(re.findall(r"^\s*(cvt\.\S*f32\S*|cvt\.\S+\.f32)", ptx, re.M)), {"cvt.f32.bf16"})
 

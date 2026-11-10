@@ -3756,15 +3756,16 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     /// `request`'s multi rows from this executor's latest generation step.
-    /// Only meaningful for a request of that step; an earlier step's rows
-    /// have been overwritten.
+    /// A request that was not in that step is rejected: its rows have been
+    /// overwritten. A handle is only good until this executor steps again;
+    /// callers take it after a step and consume it before the next one.
     pub fn device_multi_rows(&self, request: Request) -> Result<DeviceMultiRows, ExecutorError> {
         let slot = self.validate_request(request)?;
         let rows = self.scratch.output_tokens[slot];
-        if !self.wants_multi() || rows == 0 {
+        if !self.wants_multi() || rows == 0 || !self.scratch.latest_step[slot] {
             return Err(ExecutorError::InvalidBatch(
                 "no multi rows on device for this request (needs a head_multi or mtp_head \
-                 executor that has stepped it)"
+                 executor whose latest step included it)"
                     .to_owned(),
             ));
         }
@@ -4655,12 +4656,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
         self.staging.has_pending.as_mut_slice()?[..lengths.has_pending].fill(0);
         let mut compact = 0;
+        self.scratch.latest_step = [false; MAX_REQUESTS];
         for (request_index, decode) in batch.iter().enumerate() {
             let slot_index = decode.request.slot_index();
             let slot = self.slots[slot_index];
             let token_count = decode.token_count();
             self.staging.query_starts.as_mut_slice()?[request_index] = compact as i32;
             self.scratch.output_tokens[slot_index] = token_count;
+            self.scratch.latest_step[slot_index] = true;
             self.staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
             self.staging.causal_conv_indices.as_mut_slice()?[request_index * MAX_TOKENS] =
                 slot_index as i32 + 1;
@@ -8268,6 +8271,8 @@ struct Scratch<'ctx> {
     output_pending_injection: DeviceBuffer<'ctx, u16>,
     output_compact: [[usize; MAX_STEP_TOKENS]; MAX_REQUESTS],
     output_tokens: [usize; MAX_REQUESTS],
+    /// Slots staged by the latest step: only their rows are in `streams_a`.
+    latest_step: [bool; MAX_REQUESTS],
 }
 
 impl<'ctx> Scratch<'ctx> {
@@ -8428,6 +8433,7 @@ impl<'ctx> Scratch<'ctx> {
             output_pending_injection: ctx.allocate(outputs * HC_STREAMS)?,
             output_compact: [[0; MAX_STEP_TOKENS]; MAX_REQUESTS],
             output_tokens: [0; MAX_REQUESTS],
+            latest_step: [false; MAX_REQUESTS],
         })
     }
 

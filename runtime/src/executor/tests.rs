@@ -10545,6 +10545,13 @@ fn keep_multi_step_completes_on_device_and_names_its_rows() {
     executor
         .commit_many(&[(requests[0], 4), (requests[1], 4)])
         .unwrap();
+    // A step without request 1 overwrites its rows, so its handle is refused.
+    executor
+        .step_generation_keep_multi(&[decode(requests[0], 1)], false)
+        .unwrap();
+    assert!(executor.device_multi_rows(requests[1]).is_err());
+    assert_eq!(executor.device_multi_rows(requests[0]).unwrap().rows(), 1);
+    executor.commit(requests[0], 0).unwrap();
     for request in requests {
         executor.release(request).unwrap();
     }
