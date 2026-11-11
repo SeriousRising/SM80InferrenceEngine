@@ -509,7 +509,10 @@
       ],
       "prompt_via": "stdin",
       "transcript_format": "jsonl",
-      "notes": "Qwen Code 0.27.2 (the T3 provider's launcher, Token Plan) over ACP. Its effort levels are none, low, medium and xhigh; there is no high, so this row runs at xhigh, the client default."
+      "notes": "Qwen Code 0.27.2 (the T3 provider's launcher, Token Plan) over ACP. Its effort levels are none, low, medium and xhigh; there is no high, so this row runs at xhigh, the client default.",
+      "expected_models": [
+        "qwen4-max-preview*"
+      ]
     }
   }
 }
