@@ -490,6 +490,26 @@
       "prompt_via": "arg",
       "transcript_format": "jsonl",
       "notes": "Antigravity CLI; the effort level is part of the model id."
+    },
+    "qwen-4-max-preview-xhigh": {
+      "kind": "command",
+      "model": "qwen4-max-preview(openai)",
+      "effort": "xhigh",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--set",
+        "mode=yolo",
+        "--",
+        "/home/charrison/.local/bin/qwen-tokenplan-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Qwen Code 0.27.2 (the T3 provider's launcher, Token Plan) over ACP. Its effort levels are none, low, medium and xhigh; there is no high, so this row runs at xhigh, the client default."
     }
   }
 }
