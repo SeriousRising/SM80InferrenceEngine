@@ -491,6 +491,24 @@
       "transcript_format": "jsonl",
       "notes": "Antigravity CLI; the effort level is part of the model id."
     },
+    "gemini-4-hydrogen-high": {
+      "kind": "command",
+      "model": "gemini-4-hydrogen-high",
+      "effort": "high",
+      "command": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--model",
+        "{model}",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json"
+      ],
+      "prompt_via": "arg",
+      "transcript_format": "jsonl",
+      "notes": "Antigravity CLI; the effort level is part of the model id."
+    },
     "qwen-4-max-preview-xhigh": {
       "kind": "command",
       "model": "qwen4-max-preview(openai)",
