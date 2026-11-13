@@ -12,7 +12,7 @@ Ranked findings, rig state and hardware facts: docs/perf-audit-2026-11-09.md. No
 
 ## TensorFold port (2026-11-13): shared-prefix branch groups
 
-Cody asked to port the TensorFold / RTX 5090 lab work for Flash Next NVFP4. Evidence, design and units DDDD-GGGG: docs/tensorfold-port.md. Subagent model rules: AGENTS.md. Next step: Unit DDDD (slot fork, CPU only, Opus 5.5 medium worker, Fable 5.2 review). Blockers: FFFF needs a GPU window from Cody; the scope is the orchestrator's reading of the request and Cody has not confirmed it.
+Cody asked to port the TensorFold / RTX 5090 lab work for Flash Next NVFP4. Evidence, design and units EEEE-HHHH: docs/tensorfold-port.md (the ids moved up one letter because DDDD is PR #4). Subagent model rules: AGENTS.md. Cody confirmed the scope on 2026-11-13 (parallel decode plus prompt reuse) and granted the GPUs for as long as needed. Unit EEEE (slot fork, CPU only) is on `t3/slot-fork`: Opus 5.5 medium worker, one worker round, Fable 5.2 review round 1 running. Next step: Unit FFFF (group scheduling and HTTP surface), then the GPU gate GGGG.
 
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 

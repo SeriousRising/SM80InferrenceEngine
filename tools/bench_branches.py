@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Branch-group benchmark: N streaming chat requests that share one long prompt prefix.
+
+Reports time to first text per branch, the group interval (first request sent to
+last reply finished) and aggregate completion tokens per second over that interval.
+`--solo` sends the same requests one at a time, for an ids comparison.
+"""
+
+import argparse
+import concurrent.futures as cf
+import json
+import time
+import urllib.request
+
+TASKS = [
+    "Summarize the document above in five bullet points.",
+    "List every throughput number in the document above with its unit name.",
+    "Explain which change in the document above gave the largest speedup and why.",
+    "Write a short changelog entry for the most recent section of the document above.",
+    "Name three risks a new maintainer should know from the document above.",
+    "Describe the hardware the document above was measured on.",
+    "Explain what a near-tie is, using the document above.",
+    "Draft five review questions about the document above.",
+    "Explain how speculative decoding is used in the document above.",
+    "List the flags the document above recommends and what each one does.",
+    "Compare the single-stream and sixteen-stream results in the document above.",
+    "Write a two-paragraph introduction to the document above for a newcomer.",
+    "List the units in the document above that were parked and why.",
+    "Explain the role of the two GPUs in the document above.",
+    "Describe how correctness was checked in the document above.",
+    "Suggest the next experiment the document above points to.",
+]
+
+
+def parse_sse(lines):
+    """Returns (text, usage, seconds to first text) from an iterable of SSE byte lines."""
+    start, first, text, usage = time.monotonic(), None, [], None
+    for line in lines:
+        if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
+            continue
+        event = json.loads(line[6:])
+        usage = event.get("usage") or usage
+        for choice in event.get("choices", []):
+            delta = choice.get("delta", {}).get("content")
+            if delta:
+                first = first if first is not None else time.monotonic() - start
+                text.append(delta)
+    return "".join(text), usage, first
+
+
+def ask(args, prefix, index):
+    body = {
+        "model": args.model,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "max_tokens": args.max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "messages": [{"role": "user", "content": f"{prefix}\n\nBRANCH TASK {index}: {TASKS[index]}"}],
+    }
+    request = urllib.request.Request(
+        args.base_url + "/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"}
+    )
+    start = time.monotonic()
+    with urllib.request.urlopen(request, timeout=args.timeout) as response:
+        text, usage, first = parse_sse(response)
+    return {
+        "index": index,
+        "text": text,
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+        "first_text_s": first,
+        "total_s": time.monotonic() - start,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url", default="http://127.0.0.1:18431/v1")
+    parser.add_argument("--model", default="qwen3.8-flash-next")
+    parser.add_argument("--prefix-file", required=True)
+    parser.add_argument("--prefix-chars", type=int, required=True)
+    parser.add_argument("--branches", type=int, default=12, choices=range(1, len(TASKS) + 1))
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("--solo", action="store_true", help="send the branches one at a time")
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+
+    prefix = open(args.prefix_file, encoding="utf-8").read()[: args.prefix_chars]
+    start = time.monotonic()
+    with cf.ThreadPoolExecutor(1 if args.solo else args.branches) as pool:
+        branches = list(pool.map(lambda i: ask(args, prefix, i), range(args.branches)))
+    interval = time.monotonic() - start
+    tokens = sum(b["completion_tokens"] for b in branches)
+    summary = {
+        "mode": "solo" if args.solo else "concurrent",
+        "branches": args.branches,
+        "prompt_tokens": [b["prompt_tokens"] for b in branches],
+        "completion_tokens": tokens,
+        "interval_s": interval,
+        "aggregate_tok_s": tokens / interval,
+        "first_text_s": [b["first_text_s"] for b in branches],
+    }
+    json.dump({"summary": summary, "branches": branches}, open(args.output, "w"), indent=1)
+    print(json.dumps(summary))
+
+
+if __name__ == "__main__":
+    sample = [b'data: {"choices":[{"delta":{"content":"a"}}]}\n', b"\n", b'data: {"choices":[],"usage":{"x":1}}\n', b"data: [DONE]\n"]
+    assert parse_sse(sample)[:2] == ("a", {"x": 1})
+    main()

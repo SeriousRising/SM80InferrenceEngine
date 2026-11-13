@@ -21,7 +21,7 @@ From Anthropic's "Which Claude model should you build with?" (read 2026-11-13) a
   |---|---|
   | Read-only and checkable: search, run tests, read logs and bench output, compare hashes or ids | Haiku 5.5 (Sonnet 5.5 when the prompt passes 100K tokens) |
   | Investigation with file:line evidence, review prep, docs, spec-driven code with a test (tools, exporters, mock tests) | Sonnet 5.5, medium |
-  | Implementation in the Rust executor, scheduler or server | Opus 5.5, medium (worker only, Cody 2026-11-09) |
+  | Implementation in the Rust executor, scheduler or server | The orchestrator's own model (no `model` pin), medium. No Opus pins: the global rule wins (Cody 2026-11-13) |
   | CUDA kernel design, cross-cutting state or concurrency design, the independent review of every delegate branch, orchestration | Fable 5.2, high |
 - **When a worker falls short**, in this order: give it a check it can run (test, device gate, script); raise effort one level; move up one model and start it one effort level lower.
 - **Batch jobs with a checkable outcome** run at low first. Rerun only the failures at high. Labelling jobs go to the local model, not a paid API.
