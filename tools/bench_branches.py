@@ -12,6 +12,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -36,12 +37,17 @@ TASKS = [
 
 
 def parse_sse(lines):
-    """Returns (text, usage, seconds to first text) from an iterable of SSE byte lines."""
+    """Returns (text, usage, seconds to first text) from an iterable of SSE byte lines.
+
+    A server error event (a start group that failed after admission) raises with its text.
+    """
     start, first, text, usage = time.monotonic(), None, [], None
     for line in lines:
         if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
             continue
         event = json.loads(line[6:])
+        if "error" in event:
+            raise RuntimeError(f"server error: {json.dumps(event['error'])}")
         usage = event.get("usage") or usage
         for choice in event.get("choices", []):
             delta = choice.get("delta", {}).get("content")
@@ -88,8 +94,11 @@ def tokenize(args, body):
 def ask(args, prefix, index, extra):
     request = request_for(args.base_url + "/chat/completions", {**body_for(args, prefix, index), **extra})
     start = time.monotonic()
-    with urllib.request.urlopen(request, timeout=args.timeout) as response:
-        text, usage, first = parse_sse(response)
+    try:
+        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+            text, usage, first = parse_sse(response)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"branch {index}: HTTP {error.code}: {error.read().decode(errors='replace')}") from error
     return {
         "index": index,
         "text": text,
@@ -147,8 +156,9 @@ def main():
         "interval_s": interval,
         "aggregate_tok_s": tokens / interval,
         "first_text_s": [b["first_text_s"] for b in branches],
-        "replies_identical": len({b["text"] for b in branches}) == 1,
     }
+    if args.same_task:
+        summary["replies_identical"] = len({b["text"] for b in branches}) == 1
     json.dump({"summary": summary, "branches": branches}, open(args.output, "w"), indent=1)
     print(json.dumps(summary))
 
@@ -157,4 +167,9 @@ if __name__ == "__main__":
     sample = [b'data: {"choices":[{"delta":{"content":"a"}}]}\n', b"\n", b'data: {"choices":[],"usage":{"x":1}}\n', b"data: [DONE]\n"]
     assert parse_sse(sample)[:2] == ("a", {"x": 1})
     assert common_prefix([[1, 2, 3], [1, 2, 4], [1, 2]]) == 2 and common_prefix([[1], [2]]) == 0
+    try:
+        parse_sse([b'data: {"error":{"message":"the start group failed"}}\n'])
+        raise AssertionError("an SSE error event must raise")
+    except RuntimeError as error:
+        assert "the start group failed" in str(error)
     main()

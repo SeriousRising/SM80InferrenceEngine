@@ -10687,6 +10687,36 @@ fn batched_mtp_backend_fork_copies_target_and_drafter_slots() {
     assert!(backend.release(fork).is_err(), "released once");
 }
 
+/// A fork whose drafter half fails gives its target slot back: the
+/// backend can still fill every remaining slot.
+#[test]
+fn batched_mtp_backend_failed_drafter_fork_releases_the_target_slot() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+    let drafter = batched_test_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+    let source = backend.admit().unwrap();
+    let stale = backend.admit().unwrap();
+    backend.release(stale).unwrap();
+    // The target half forks, the drafter half rejects the stale handle.
+    let mixed = crate::serve::BatchedMtpSlot {
+        target: source.target,
+        drafter: stale.drafter,
+    };
+    assert!(backend.fork(mixed).is_err());
+    let rest: Vec<_> = std::iter::from_fn(|| backend.admit().ok()).collect();
+    assert_eq!(rest.len(), MAX_REQUESTS - 1);
+    for slot in rest {
+        backend.release(slot).unwrap();
+    }
+    backend.release(source).unwrap();
+}
+
 /// Multi-chunk prefill absorb: a non-final chunk's last glue row pairs
 /// its last hidden row with the *next chunk's first token*, not the
 /// chunk's greedy next token; the final chunk pairs it with the

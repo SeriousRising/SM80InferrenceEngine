@@ -1011,9 +1011,11 @@ pub enum BatchEvent {
         id: u64,
         stop: bool,
     },
-    /// The request's start group failed before its first decode round.
+    /// The request's start group failed before its first decode round:
+    /// another member was `cancelled`, or else a slot could not be forked.
     Failed {
         id: u64,
+        cancelled: bool,
     },
 }
 
@@ -2291,9 +2293,9 @@ struct StartGroup {
     unforked: Vec<GroupMember>,
 }
 
-/// The shared-prefix length of a start group: the longest common prefix,
-/// capped by the deepest hint inside it, on the prefill chunk grid.
-/// 0 means nothing is shared.
+/// The shared-prefix length of a start group: the deepest hint, clamped
+/// to the longest common prefix, on the prefill chunk grid. 0 means
+/// nothing is shared.
 fn prefix_cut(prompts: &[&[i64]], hints: &[usize], chunk: usize) -> usize {
     let first = prompts[0];
     let common = prompts[1..].iter().fold(first.len(), |common, prompt| {
@@ -2304,9 +2306,7 @@ fn prefix_cut(prompts: &[&[i64]], hints: &[usize], chunk: usize) -> usize {
             .take_while(|(a, b)| a == b)
             .count()
     });
-    let Some(hint) = hints.iter().copied().filter(|hint| *hint <= common).max() else {
-        return 0;
-    };
+    let hint = hints.iter().copied().max().unwrap_or(0);
     // One common token stays past the cut: the drafter absorbs the last
     // prefix row with the token that follows it.
     hint.min(common.saturating_sub(1)) / chunk * chunk
@@ -2531,7 +2531,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let unforked = group.unforked.iter().map(|member| member.id);
         for id in group.members.iter().copied().chain(unforked) {
             if discard != Some(id) {
-                events.push(BatchEvent::Failed { id });
+                events.push(BatchEvent::Failed {
+                    id,
+                    cancelled: discard.is_some(),
+                });
             }
         }
         released
@@ -2545,11 +2548,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         'groups: while index < self.groups.len() {
             let group = &self.groups[index];
             let cut = group.cut;
-            let owner = self
+            let owner_at = self
                 .requests
                 .iter()
-                .find(|request| request.id == group.members[0])
+                .position(|request| request.id == group.members[0])
                 .expect("group members hold requests");
+            let owner = &self.requests[owner_at];
             let owner_slot = owner.slot;
             if !group.unforked.is_empty() && owner.prefilled() == Some(cut) {
                 while !self.groups[index].unforked.is_empty() {
@@ -2567,7 +2571,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     let mut request =
                         SchedRequest::new(member.id, slot, member.prompt_ids, member.max_tokens);
                     request.phase = SchedPhase::Prefilling { prefilled: cut };
-                    self.requests.push(request);
+                    // Behind the owner, not at the end: serial prefill takes
+                    // requests in list order, and the group's tails must not
+                    // wait for requests admitted after it.
+                    self.requests
+                        .insert(owner_at + group.members.len() - 1, request);
                 }
             }
             let group = &self.groups[index];
@@ -2887,8 +2895,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             .map(|member| member.prompt_ids.as_slice())
             .collect();
         let cut = prefix_cut(&prompts, shared_prefixes, self.prefill_chunk);
-        // With a shared prefix only the first member gets a fresh slot;
-        // the others are forked from it at the cut.
         let mut unforked = members;
         let fresh: Vec<_> = unforked
             .drain(..if cut > 0 { 1 } else { unforked.len() })
@@ -4008,7 +4014,7 @@ mod tests {
                     BatchEvent::Finished { id, stop } => {
                         outputs.entry(id).or_default().1 = Some(stop)
                     }
-                    BatchEvent::Failed { id } => panic!("request {id} failed with its group"),
+                    BatchEvent::Failed { id, .. } => panic!("request {id} failed with its group"),
                 }
             }
         }
@@ -4107,7 +4113,7 @@ mod tests {
                         outputs.entry(id).or_default().1 = Some(stop);
                         short_finished = id == 2;
                     }
-                    BatchEvent::Failed { id } => panic!("request {id} failed with its group"),
+                    BatchEvent::Failed { id, .. } => panic!("request {id} failed with its group"),
                 }
             }
         }
@@ -4533,7 +4539,7 @@ mod tests {
                     BatchEvent::Finished { id, stop } => {
                         outputs.entry(id).or_default().1 = Some(stop)
                     }
-                    BatchEvent::Failed { id } => panic!("request {id} failed with its group"),
+                    BatchEvent::Failed { id, .. } => panic!("request {id} failed with its group"),
                 }
             }
             if let Some(pending) = &engine.backend().pipeline_pending {
@@ -4615,7 +4621,7 @@ mod tests {
                     BatchEvent::Finished { id, stop } => {
                         outputs.entry(id).or_default().1 = Some(stop)
                     }
-                    BatchEvent::Failed { id } => panic!("request {id} failed with its group"),
+                    BatchEvent::Failed { id, .. } => panic!("request {id} failed with its group"),
                 }
             }
             if engine.backend().prefill_calls > prefill_calls_before {
@@ -4663,7 +4669,9 @@ mod tests {
                         BatchEvent::Finished { id, stop } => {
                             outputs.entry(id).or_default().1 = Some(stop)
                         }
-                        BatchEvent::Failed { id } => panic!("request {id} failed with its group"),
+                        BatchEvent::Failed { id, .. } => {
+                            panic!("request {id} failed with its group")
+                        }
                     }
                 }
             };
@@ -5127,7 +5135,7 @@ mod tests {
         let mut ids: Vec<u64> = events
             .iter()
             .filter_map(|event| match event {
-                BatchEvent::Failed { id } => Some(*id),
+                BatchEvent::Failed { id, .. } => Some(*id),
                 _ => None,
             })
             .collect();
@@ -5217,8 +5225,19 @@ mod tests {
     /// emitting while the group prefills.
     #[test]
     fn start_group_enters_decode_in_one_round_while_others_keep_decoding() {
-        for (mtp, hints) in [(0, vec![6]), (4, vec![6]), (0, vec![])] {
-            let mode = Mode { mtp, ..SERIAL };
+        for (mtp, hints, batched_prefill) in [
+            (0, vec![6], false),
+            (4, vec![6], false),
+            (0, vec![], false),
+            (0, vec![6], true),
+            (4, vec![6], true),
+            (0, vec![], true),
+        ] {
+            let mode = Mode {
+                mtp,
+                batched_prefill,
+                ..SERIAL
+            };
             let mut engine = mode_scheduler(4, mode);
             let other = vec![7, 90, 91];
             engine.submit(99, other.clone(), 64).unwrap();
@@ -5233,7 +5252,7 @@ mod tests {
                         BatchEvent::Finished { id, stop } => {
                             outputs.entry(id).or_default().1 = Some(stop)
                         }
-                        BatchEvent::Failed { id } => panic!("request {id} failed"),
+                        BatchEvent::Failed { id, .. } => panic!("request {id} failed"),
                     }
                 }
             };
@@ -5281,6 +5300,36 @@ mod tests {
                 assert_eq!(outputs[&(index as u64 + 1)], mode_solo(prompt, 64, mode).0);
             }
             assert_eq!(engine.backend().live_slots(), 0);
+            assert!(
+                engine.groups.is_empty(),
+                "a start group outlived its barrier"
+            );
+        }
+    }
+
+    /// Serial prefill takes requests in list order: the forks stand
+    /// directly behind their owner, so the group's tails prefill before
+    /// a request admitted after the group.
+    #[test]
+    fn start_group_tails_prefill_ahead_of_a_later_request() {
+        let mut engine = mode_scheduler(4, SERIAL);
+        let prompts = branch_prompts(9, 3);
+        engine
+            .submit_group(group_of(&prompts, &[64; 3]), &[9])
+            .unwrap();
+        // Slot 1; the owner holds slot 0 and the forks get 2 and 3.
+        engine.submit(99, vec![7, 90, 91], 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        let log = &engine.backend().prefill_log;
+        let later = log.iter().position(|chunk| chunk.0 == 1).unwrap();
+        let last_tail = log.iter().rposition(|chunk| chunk.0 != 1).unwrap();
+        assert!(last_tail < later, "{log:?}");
+        for (index, prompt) in prompts.iter().enumerate() {
+            assert_eq!(
+                outputs[&(index as u64 + 1)],
+                mode_solo(prompt, 64, SERIAL).0
+            );
         }
     }
 
@@ -5330,12 +5379,17 @@ mod tests {
         // The token after the cut must be common: 10 common tokens cut at 9, on the grid 8.
         assert_eq!(observed_cut(&ten, &[10], 4), 8);
         assert_eq!(observed_cut(&ten, &[10], 3), 9);
-        // A hint past the common prefix is not a common prefix: no sharing.
-        assert_eq!(observed_cut(&ten, &[14], 4), 0);
-        // A shallower hint caps the cut; the deepest usable hint wins.
+        // A hint past the common prefix is clamped to it.
+        assert_eq!(observed_cut(&ten, &[14], 4), 8);
+        // A shallower hint caps the cut; the deepest hint wins.
         assert_eq!(observed_cut(&ten, &[6], 4), 4);
-        assert_eq!(observed_cut(&ten, &[3, 6, 14], 2), 6);
+        assert_eq!(observed_cut(&ten, &[3, 6], 2), 6);
+        assert_eq!(observed_cut(&ten, &[3, 6, 14], 2), 8);
         assert_eq!(observed_cut(&ten, &[], 4), 0);
+        // The common prefix is every member's: the third leaves at token 4.
+        let mut early = ten.clone();
+        early[2][4] = 5000;
+        assert_eq!(observed_cut(&early, &[10], 2), 2);
         // A common prefix that is an exact chunk multiple still leaves one common token.
         assert_eq!(observed_cut(&branch_prompts(8, 3), &[8], 4), 4);
         assert_eq!(observed_cut(&branch_prompts(3, 3), &[3], 4), 0);
@@ -5408,6 +5462,16 @@ mod tests {
                 let events = step_events(&mut engine);
                 assert_eq!(failed_ids(&events), expected);
                 assert_eq!(events.len(), 2, "no tokens from a failed group: {events:?}");
+                let peer_cancel = |event: &BatchEvent| {
+                    matches!(
+                        event,
+                        BatchEvent::Failed {
+                            cancelled: true,
+                            ..
+                        }
+                    )
+                };
+                assert!(events.iter().all(peer_cancel), "{events:?}");
                 assert!(engine.is_idle());
 
                 engine.submit(10, prompts[1].clone(), 64).unwrap();
@@ -5471,6 +5535,16 @@ mod tests {
             }
             assert_eq!(failed_ids(&events), [1, 2, 3]);
             assert_eq!(events.len(), 3, "{events:?}");
+            let fork_failure = |event: &BatchEvent| {
+                matches!(
+                    event,
+                    BatchEvent::Failed {
+                        cancelled: false,
+                        ..
+                    }
+                )
+            };
+            assert!(events.iter().all(fork_failure), "{events:?}");
             let backend = engine.backend();
             assert_eq!((backend.admitted, backend.forks.len()), (1, 1));
             assert_eq!((backend.released, backend.live_slots()), (2, 0));

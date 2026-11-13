@@ -24,7 +24,7 @@ The data shape is unchanged. A fork is an existing committed slot copied into a 
 
 A group runs as: wait for all `count` members, prefill the common prefix once in member 0's slot, fork it into the other members' slots, prefill each tail through the existing prefill path, hold decode until the last tail commits.
 
-The prefix cut is the longest common token prefix of the members, capped by the deepest `shared_prefixes` hint that does not exceed it, kept one token short of it, and rounded down to a multiple of `--prefill-chunk`. A solo run of the same prompt then has the same chunk boundaries below the cut. A hint past the common prefix is ignored, and no usable hint means no sharing: the members prefill separately but still start together.
+The prefix cut is the deepest `shared_prefixes` hint, clamped to the longest common token prefix of the members, kept one token short of that prefix, and rounded down to a multiple of `--prefill-chunk`. A solo run of the same prompt then has the same chunk boundaries below the cut. No hint means no sharing: the members prefill separately but still start together.
 
 As built in Unit FFFF (`runtime/src/serve/engine.rs`, `http.rs`; HTTP surface in `docs/native-serve.md`):
 

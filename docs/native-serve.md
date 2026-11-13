@@ -70,9 +70,12 @@ otherwise unused) and answers
 
 `tokens` are the ids `/v1/chat/completions` would prefill for that body,
 generation prompt included (`add_generation_prompt` is ignored),
-`max_model_len` is `--max-context`. The request passes through the same
-queue limit as a chat request (429 when full) but takes no engine slot
-and is answered ahead of queued generations.
+`max_model_len` is `--max-context`. `max_tokens` above the context is
+accepted here (a chat request answers it with a 400), so a client can
+read `max_model_len` first and fit `max_tokens` to it. The request
+passes through the same queue limit as a chat request (429 when full)
+but takes no engine slot and is answered ahead of queued generations,
+at most 16 jobs between two scheduler steps.
 
 Two optional chat-completions fields:
 
@@ -85,25 +88,37 @@ Rules:
 
 - Members wait in the server until all `count` have arrived. A group
   still incomplete 10 s after its first member fails every waiting
-  member with a 400 (`start group "id" timed out: 1 of 3 members ...`).
+  member with a 400 (`start group "id" timed out: 2 of 3 members ...`).
+- A member refused on arrival (tokenizer failure, or prompt plus
+  `max_tokens` past the context) gets its own error and fails the
+  members already waiting with the same status (`start group "id"
+  failed: member 1 was rejected: ...`). Members that arrive later start a new group
+  under the same id, which times out.
 - A complete group is admitted when `count` slots are free, in arrival
   order with other requests (its place is its first member's). It is
   never partly admitted; requests that arrived after it wait behind it.
-- The shared prefix is the longest common token prefix of the members,
-  capped by the deepest `shared_prefixes` value that does not exceed
-  it, kept at least one token short of it, and rounded down to a
-  multiple of `--prefill-chunk`. A hint past the common prefix is
-  ignored. With no usable hint, or a result of 0, nothing is shared:
+  The 10 s limit does not apply to this wait.
+- A waiting group, complete or not, fails as soon as one member's
+  client is gone (400, `a start group member disconnected before the
+  group started`). It leaves the queue and its id can be used again.
+- The shared prefix is the deepest `shared_prefixes` value, clamped to
+  the longest common token prefix of the members, kept at least one
+  token short of that prefix, and rounded down to a multiple of
+  `--prefill-chunk`. With no hint, or a result of 0, nothing is shared:
   the members prefill separately and still start decode together.
-- Member 0's slot prefills the shared prefix; the other members' slots
-  are copies of it, and each member then prefills only its own tail.
+- The first member to arrive prefills the shared prefix in its slot;
+  the other members' slots are copies of it, and each member then
+  prefills only its own tail, ahead of requests admitted after the
+  group.
 - No member decodes until every member has finished prefill. Each
   member's first token is held until then, so all first tokens leave in
   the same scheduler step. Other requests keep decoding meanwhile.
-- Until that step, a member that disconnects or fails takes the whole
-  group with it: the others end with a 500 (`the start group failed
-  before its first decode round ...`; an SSE error event if streaming).
-  After it, members are ordinary independent requests.
+- Until that step, a member that disconnects takes the whole group
+  with it: the others end with the same 400 as a waiting group. A slot
+  that cannot be forked ends every member with a 500 (`the start group
+  failed before its first decode round ...`). Both are an SSE error
+  event on a streaming request. After that step, members are ordinary
+  independent requests.
 - Each member's text and `usage` equal the same request sent alone.
 
 400s: a malformed `start_group` or `shared_prefixes`; `count` above
