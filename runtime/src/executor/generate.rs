@@ -2221,9 +2221,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     ///
     /// Per request, rank 0, rank 1 and the drafter each see exactly the
     /// unflagged step and commit sequence; only the interleaving across
-    /// devices changes. Returns the finished step's next tokens and
-    /// drafts in its own input order (empty when nothing was staged).
-    /// Until [`Self::prefill_drain`] or the next call finishes the staged
+    /// devices changes. The finished step's outcome is dropped: a step
+    /// whose token or drafts are needed is drained instead. Invalid
+    /// `inputs` are rejected with the staged step left in place. Until [`Self::prefill_drain`] or the next call finishes the staged
     /// step, every other step, a fork, and a release of a staged request
     /// are rejected. On error nothing stays staged or pending.
     pub fn prefill_overlapped(
@@ -2232,13 +2232,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         inputs: &[PrefillStepInput<'_>],
         flattened: bool,
         draft_count: usize,
-    ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+    ) -> Result<(), ExecutorError> {
         if !self.prefill_overlap.enabled() {
             return Err(ExecutorError::InvalidBatch(
                 "overlapped prefill is disabled".to_owned(),
             ));
         }
-        let finish = self.prefill_overlap.take();
         let total: usize = inputs.iter().map(|input| input.token_ids.len()).sum();
         let absorbing = inputs.iter().filter(|input| input.absorb.is_some()).count();
         if inputs.is_empty()
@@ -2253,6 +2252,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 super::MAX_STEP_TOKENS
             )));
         }
+        // Taken only once the call is accepted: a rejected call must leave
+        // the staged step for the next one or the drain.
+        let finish = self.prefill_overlap.take();
         let peer = self.payload_mode == PpPayloadMode::Peer;
         let rank0 = &mut self.rank0;
         let stage = |rank0: &mut Layer0Executor<'_>| {
@@ -2264,8 +2266,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         };
         let Some(finish) = finish else {
             let staged = stage(rank0)?;
-            self.prefill_overlap.stage(staged)?;
-            return Ok(Vec::new());
+            return self.prefill_overlap.stage(staged);
         };
         let job = PrefillRank1Job {
             pending: finish,
@@ -2275,7 +2276,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let rank1 = &mut self.rank1;
-        let (staged, finished) = std::thread::scope(|scope| {
+        let staged = std::thread::scope(|scope| {
             let worker = PrefillRank1Worker {
                 rank1,
                 drafter,
@@ -2311,11 +2312,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 (Err(_), Err(worker_error)) => Err(worker_error),
                 (Err(error), Ok(_)) => Err(error),
                 (Ok(_), Err(error)) => Err(error),
-                (Ok(staged), Ok(finished)) => Ok((staged, finished)),
+                (Ok(staged), Ok(_)) => Ok(staged),
             }
         })?;
-        self.prefill_overlap.stage(staged)?;
-        Ok(finished)
+        self.prefill_overlap.stage(staged)
     }
 
     /// Finishes the staged prefill step on this thread: its device-1 half
@@ -2990,6 +2990,42 @@ mod tests {
         rank0_to_rank1: true,
         rank1_to_rank0: false,
     });
+
+    /// Dropping a held peer copy blocks until the parent acks its wait
+    /// or drops the ack sender. The parent side sleeps first, so a drop
+    /// that does not wait returns before `released` is set.
+    #[test]
+    fn peer_copy_ack_drop_waits_for_the_ack_or_a_dropped_sender() {
+        use crate::cuda::{Context, ffi::mock};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        mock::reset();
+        let context = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = context.stream().unwrap();
+        for acked in [true, false] {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let released = AtomicBool::new(false);
+            let held = PeerCopyAck {
+                copy: Some(OverlapPeerCopy {
+                    start: None,
+                    end: stream.record_event().unwrap(),
+                }),
+                ack: Some(&ack_rx),
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    released.store(true, Ordering::SeqCst);
+                    if acked {
+                        ack_tx.send(()).unwrap();
+                    } else {
+                        drop(ack_tx);
+                    }
+                });
+                drop(held);
+                assert!(released.load(Ordering::SeqCst), "acked={acked}");
+            });
+        }
+    }
 
     #[test]
     fn payload_mode_selection_falls_back_unless_peer_is_proven() {

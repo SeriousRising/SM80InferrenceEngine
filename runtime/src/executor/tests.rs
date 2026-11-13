@@ -14832,10 +14832,119 @@ mod overlap_prefill {
         }
     }
 
+    /// Cancelling a member of a start group while a chunk of its shared
+    /// prefix is staged finishes that chunk before the group's slots are
+    /// released, whether the member is the prefix owner or still unforked.
+    #[test]
+    fn overlapped_prefill_group_cancel_drains_the_staged_prefix() {
+        let prefix = ids(13, 2);
+        let member = |tail: &[i64]| [prefix.as_slice(), tail].concat();
+        for cancelled in [1, 2] {
+            let script = [
+                (
+                    0,
+                    Act::Group(
+                        vec![
+                            (1, member(&[5, 6, 7]), 3),
+                            (2, member(&[3]), 1),
+                            (3, member(&[1, 2, 4]), 2),
+                        ],
+                        12,
+                    ),
+                ),
+                (0, Act::Submit(9, ids(11, 3), 2)),
+                (1, Act::Cancel(cancelled)),
+            ];
+            for (peer, mtp, batched_prefill) in [
+                (false, true, false),
+                (true, true, false),
+                (true, false, true),
+                (false, true, true),
+            ] {
+                let setup = Setup {
+                    peer,
+                    mtp,
+                    batched_prefill,
+                    chunk: 3,
+                    cuda_graph: false,
+                };
+                let what = format!("group cancel {cancelled} {setup:?}");
+                let off = run(setup, false, &script);
+                let on = run(setup, true, &script);
+                // The cancel arrives with the prefix's first chunk staged.
+                assert_eq!(on.steps[0].1[0], 2, "{what}");
+                assert_ne!(on.steps[0].1[0], on.device1[0].0[0], "{what}");
+                assert_same(&on, &off, &what);
+                let events = || on.steps.iter().flat_map(|(events, _)| events);
+                assert!(
+                    events().any(|event| matches!(event, BatchEvent::Finished { id: 9, .. })),
+                    "{what}"
+                );
+                assert!(
+                    !events().any(|event| matches!(event, BatchEvent::Finished { id: 1..=3, .. })),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// A call the generator rejects for its inputs leaves the staged step
+    /// in place: the drain still finishes it on rank 1 and the drafter,
+    /// and the next chunk follows on all three executors.
+    #[test]
+    fn rejected_overlapped_prefill_keeps_the_staged_step() {
+        let prompts = [ids(9, 0), ids(9, 4)];
+        for peer in [false, true] {
+            let what = format!("peer={peer}");
+            let mut backend = mtp_backend(peer, true);
+            let slots = [backend.admit().unwrap(), backend.admit().unwrap()];
+            let positions = |backend: &BatchedMtpBackend| {
+                let (rank0, rank1) = backend
+                    .generator()
+                    .committed_positions(slots[0].target)
+                    .unwrap();
+                (
+                    rank0,
+                    rank1,
+                    backend.drafter().base_position(slots[0].drafter),
+                )
+            };
+            backend
+                .prefill_overlapped(&[chunk_input(slots[0], &prompts[0], 0..3)], false)
+                .unwrap();
+            let staged = positions(&backend);
+            assert_eq!(staged.0, 2, "{what}");
+            assert_ne!(staged.1, 2, "{what}");
+            // No chunks, and two requests in an unflattened step.
+            assert!(backend.prefill_overlapped(&[], false).is_err(), "{what}");
+            let two = [
+                chunk_input(slots[0], &prompts[0], 3..6),
+                chunk_input(slots[1], &prompts[1], 0..3),
+            ];
+            assert!(backend.prefill_overlapped(&two, false).is_err(), "{what}");
+            assert!(
+                backend.generator().prefill_staged_contains(slots[0].target),
+                "{what}"
+            );
+            assert_eq!(positions(&backend), staged, "{what}");
+            assert_eq!(backend.prefill_drain().unwrap().len(), 1, "{what}");
+            assert_eq!(positions(&backend), (2, 2, 2), "{what}");
+            backend
+                .prefill_overlapped(&[chunk_input(slots[0], &prompts[0], 3..6)], false)
+                .unwrap();
+            assert_eq!(backend.prefill_drain().unwrap().len(), 1, "{what}");
+            assert_eq!(positions(&backend), (5, 5, 5), "{what}");
+            for slot in slots {
+                backend.release(slot).unwrap();
+            }
+        }
+    }
+
     /// The overlap happened, and rank 0 never rewrites payload rows rank
     /// 1 is still copying. The first call runs rank 0 alone. In the
-    /// second, rank 1's launches are held until rank 0 has launched, so
-    /// rank 0's step n+1 is enqueued before rank 1's step n completes; in
+    /// second, rank 1's launches are held until rank 0 has launched, and
+    /// rank 0's end-of-step synchronize is held until rank 1 has launched,
+    /// so rank 0's step n+1 and rank 1's step n are in flight at once; in
     /// peer mode rank 0 first waits, on its own stream, on the event
     /// recorded after rank 1's copy, and that event is neither destroyed
     /// nor re-recorded before the wait. The drain then runs rank 1 alone.
@@ -14873,12 +14982,12 @@ mod overlap_prefill {
                 "the staging call touches rank 0 only: {what}"
             );
 
-            mock::hold_other_launches_until(rank0);
+            mock::hold_launch_rendezvous(rank0, rank1);
             let mark = mock::stream_log().len();
             backend.prefill_overlapped(&step(3..6), flattened).unwrap();
             assert!(
                 !mock::launch_gate_timed_out(),
-                "rank 0 waited for rank 1's step: {what}"
+                "the two ranks were not in flight at once: {what}"
             );
             let overlapped = window(mark);
             let first_launch = |stream: usize| {

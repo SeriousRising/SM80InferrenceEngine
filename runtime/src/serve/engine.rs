@@ -1292,7 +1292,6 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
             })
             .collect();
         BatchedGenerator::prefill_overlapped(self, None, &steps, flattened, 0)
-            .map(|_| ())
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
@@ -2036,7 +2035,6 @@ impl BatchBackend for BatchedMtpBackend {
             .collect();
         self.generator
             .prefill_overlapped(Some(&mut self.drafter), &steps, flattened, self.draft_count)
-            .map(|_| ())
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 

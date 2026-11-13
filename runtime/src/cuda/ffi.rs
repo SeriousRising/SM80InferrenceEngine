@@ -1083,7 +1083,9 @@ pub(crate) mod mock {
 
     struct LaunchGate {
         awaited: usize,
+        partner: usize,
         open: bool,
+        partner_launched: bool,
         timed_out: bool,
     }
 
@@ -1268,15 +1270,18 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow_mut().graph_launches.clear());
     }
 
-    /// Arms a one-shot gate: launches on every other stream block until
-    /// `awaited` launches a kernel, so the log proves that stream did not
-    /// wait for them. A blocked launch gives up after two seconds and
-    /// sets [`launch_gate_timed_out`].
-    pub(crate) fn hold_other_launches_until(awaited: usize) {
+    /// Arms a one-shot rendezvous that only two streams in flight at once
+    /// can pass. Launches on every other stream block until `awaited`
+    /// launches a kernel, and `awaited`'s next synchronize after that (of
+    /// the stream or of an event recorded on it) blocks until `partner` has launched one. A blocked call gives up
+    /// after two seconds and sets [`launch_gate_timed_out`].
+    pub(crate) fn hold_launch_rendezvous(awaited: usize, partner: usize) {
         STATE.with(|state| {
             state.borrow_mut().launch_gate = Some(LaunchGate {
                 awaited,
+                partner,
                 open: false,
+                partner_launched: false,
                 timed_out: false,
             });
         });
@@ -1292,6 +1297,24 @@ pub(crate) mod mock {
         })
     }
 
+    /// Blocks until `passed` holds for the gate; on timeout marks the gate
+    /// timed out and releases both holds so nothing blocks twice.
+    fn wait_at_launch_gate(state: MutexGuard<'static, State>, passed: fn(&LaunchGate) -> bool) {
+        let blocked =
+            |state: &mut State| state.launch_gate.as_ref().is_some_and(|gate| !passed(gate));
+        let (mut state, _) = LAUNCH_GATE
+            .wait_timeout_while(state, std::time::Duration::from_secs(2), blocked)
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(gate) = state.launch_gate.as_mut()
+            && !passed(gate)
+        {
+            gate.open = true;
+            gate.partner_launched = true;
+            gate.timed_out = true;
+            LAUNCH_GATE.notify_all();
+        }
+    }
+
     fn pass_launch_gate(stream: usize) {
         let mut state = GlobalStateRef.lock();
         let Some(gate) = state.launch_gate.as_mut() else {
@@ -1300,18 +1323,42 @@ pub(crate) mod mock {
         if gate.awaited == stream {
             gate.open = true;
             LAUNCH_GATE.notify_all();
-        } else if !gate.open {
-            let closed =
-                |state: &mut State| state.launch_gate.as_ref().is_some_and(|gate| !gate.open);
-            let (mut state, _) = LAUNCH_GATE
-                .wait_timeout_while(state, std::time::Duration::from_secs(2), closed)
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(gate) = state.launch_gate.as_mut()
-                && !gate.open
-            {
-                gate.open = true;
-                gate.timed_out = true;
+            return;
+        }
+        if !gate.open {
+            wait_at_launch_gate(state, |gate| gate.open);
+            state = GlobalStateRef.lock();
+        }
+        if let Some(gate) = state.launch_gate.as_mut()
+            && gate.partner == stream
+        {
+            gate.partner_launched = true;
+            LAUNCH_GATE.notify_all();
+        }
+    }
+
+    /// `event` is the synchronized event; `None` is `awaited`'s own
+    /// stream synchronize. An event belongs to the stream that last
+    /// recorded it.
+    fn pass_synchronize_gate(stream: usize, event: Option<usize>) {
+        let state = GlobalStateRef.lock();
+        let Some(gate) = state.launch_gate.as_ref() else {
+            return;
+        };
+        let on_awaited = match event {
+            None => stream == gate.awaited,
+            Some(event) => {
+                state.stream_log.iter().rev().find_map(|op| match op {
+                    StreamOp::Record {
+                        stream,
+                        event: recorded,
+                    } if *recorded == event => Some(*stream),
+                    _ => None,
+                }) == Some(gate.awaited)
             }
+        };
+        if on_awaited && gate.open {
+            wait_at_launch_gate(state, |gate| gate.partner_launched);
         }
     }
 
@@ -1491,6 +1538,7 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn stream_synchronize(stream: StreamHandle) -> DriverResult {
+        pass_synchronize_gate(stream as usize, None);
         let result = record(Operation::StreamSynchronize);
         if result == 0 {
             check_resource(stream as usize)
@@ -1567,6 +1615,7 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn event_synchronize(event: EventHandle) -> DriverResult {
+        pass_synchronize_gate(0, Some(event as usize));
         let result = record(Operation::EventSynchronize);
         if result == 0 {
             check_resource(event as usize)

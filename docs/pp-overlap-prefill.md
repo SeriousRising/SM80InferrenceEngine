@@ -257,12 +257,18 @@ Real scheduler and backends on the mock CUDA driver
   buffer, device copies, downloads and graph replays are equal with and
   without the flag.
 - `overlapped_prefill_runs_rank0_ahead_and_waits_on_the_peer_copy`: the mock
-  holds every other stream's launches until rank 0 launches, so rank 0's step
-  n+1 is enqueued before rank 1's step n completes. In peer mode rank 0 waits
+  holds every other stream's launches until rank 0 launches, and rank 0's
+  end-of-step synchronize until rank 1 launches, so the test passes only when
+  rank 0's step n+1 and rank 1's step n are in flight at once (host and peer
+  modes; a step that runs the two ranks in turn on one thread fails it). In
+  peer mode rank 0 waits
   on its own stream on the event recorded after rank 1's copies, before its
   first launch, and the event is neither destroyed nor re-recorded first.
 - `overlapped_prefill_hands_rank1_each_steps_own_payload`,
   `overlapped_prefill_cancel_drains_the_staged_request`,
+  `overlapped_prefill_group_cancel_drains_the_staged_prefix` (the prefix
+  owner and an unforked member),
+  `rejected_overlapped_prefill_keeps_the_staged_step`,
   `staged_prefill_rejects_every_step_but_the_next_and_the_drain`,
   `overlapped_prefill_failure_leaves_no_pending_step`,
   `batched_engine_takes_overlapped_prefill_from_the_engine_config`.
@@ -285,7 +291,8 @@ wait for rank 0's acknowledgement (`PeerCopyAck`). The worker already holds
 the copy event until its device-1 half ends, and nothing records on rank 1's
 stream after that inside the call, so the mock cannot show the event being
 recycled early. The acknowledgement is kept so the event's lifetime does not
-depend on that ordering.
+depend on that ordering, and `peer_copy_ack_drop_waits_for_the_ack_or_a_dropped_sender`
+(`runtime/src/executor/generate.rs`) now fails under that mutation.
 
 The mock holds no device memory. Byte equality of generated ids and the
 timing need the GPU gate.
