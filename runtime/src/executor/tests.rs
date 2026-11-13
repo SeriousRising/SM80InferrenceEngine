@@ -10645,6 +10645,48 @@ fn batched_mtp_drafter_rejects_foreign_hidden_rows() {
     }
 }
 
+/// `BatchedMtpBackend::fork` (Unit FFFF) forks the target pair and the
+/// drafter slot together: the fork stands where the source stood on
+/// all three executors, and both finish their prefill independently.
+#[test]
+fn batched_mtp_backend_fork_copies_target_and_drafter_slots() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+    let drafter = batched_test_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+    let source = backend.admit().unwrap();
+    backend
+        .prefill_chunk_mtp(source, &[1, 2], Some(3), false)
+        .unwrap();
+    let fork = backend.fork(source).unwrap();
+    assert!(fork.target != source.target && fork.drafter != source.drafter);
+    let positions = |backend: &BatchedMtpBackend, slot: crate::serve::BatchedMtpSlot| {
+        (
+            backend
+                .generator()
+                .committed_positions(slot.target)
+                .unwrap(),
+            backend.drafter().committed_position(slot.drafter).unwrap(),
+            backend.drafter().base_position(slot.drafter),
+        )
+    };
+    assert_eq!(positions(&backend, source), ((1, 1), 1, 1));
+    assert_eq!(positions(&backend, fork), positions(&backend, source));
+    for slot in [fork, source] {
+        let (_, drafts) = backend.prefill_chunk_mtp(slot, &[3], None, true).unwrap();
+        assert_eq!(drafts.len(), 4);
+        assert_eq!(positions(&backend, slot).0, (2, 2));
+    }
+    backend.release(fork).unwrap();
+    backend.release(source).unwrap();
+    assert!(backend.release(fork).is_err(), "released once");
+}
+
 /// Multi-chunk prefill absorb: a non-final chunk's last glue row pairs
 /// its last hidden row with the *next chunk's first token*, not the
 /// chunk's greedy next token; the final chunk pairs it with the

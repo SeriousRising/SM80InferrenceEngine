@@ -10,7 +10,7 @@
 //! while the rest get 429 with `Retry-After: 1` (the same contract
 //! `sm80-frontend` admission uses).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::error::Error;
 use std::net::SocketAddr;
@@ -33,10 +33,10 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome};
+use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::openai::{
     ApiError, ChatRequest, PrefixDetokenizer, chunk_json, completion_json, models_json,
-    parse_chat_request, sse_done, sse_event, usage_chunk_json,
+    parse_chat_request, sse_done, sse_event, tokenize_json, usage_chunk_json,
 };
 use super::tokenizer::{Tokenizer, TokenizerError};
 use crate::executor::DEFAULT_MAX_CONTEXT;
@@ -45,6 +45,9 @@ type BoxError = Box<dyn Error + Send + Sync>;
 type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long a start group may stay incomplete after its first member.
+const GROUP_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -88,6 +91,8 @@ enum Event {
     },
     Failed(ApiError),
     Aborted,
+    /// The whole reply to a `POST /tokenize` job.
+    Tokenized(Vec<i64>),
 }
 
 struct InFlight(Arc<AtomicUsize>);
@@ -103,6 +108,8 @@ struct Job {
     events: mpsc::UnboundedSender<Event>,
     cancel: Arc<AtomicBool>,
     _inflight: InFlight,
+    /// `POST /tokenize` (batched worker only): reply with the prompt ids.
+    tokenize_only: bool,
 }
 
 /// Handle to the worker thread; submit through the HTTP server.
@@ -383,6 +390,7 @@ fn run_job(
         events,
         cancel,
         _inflight,
+        ..
     } = job;
     let send = |event: Event| events.send(event).is_ok();
     // Notices queued before this job belong to earlier requests whose
@@ -538,6 +546,8 @@ enum DetokMsg {
     Finish { id: u64, stop: bool },
     /// Terminal: client disconnect swept by the engine thread.
     Abort { id: u64 },
+    /// Terminal: this request alone failed; the engine lives on.
+    Fail { id: u64, error: ApiError },
     /// Terminal for each listed id: fatal engine failure. Ids whose
     /// Finish is queued earlier in this channel complete normally,
     /// exactly as the synchronous loop flushed them before failing.
@@ -681,6 +691,12 @@ fn run_detok_loop(
                     let _ = state.events.send(Event::Aborted);
                 }
             }
+            DetokMsg::Fail { id, error } => {
+                if let Some(state) = states.remove(&id) {
+                    state.log("group_failed");
+                    let _ = state.events.send(Event::Failed(error));
+                }
+            }
             DetokMsg::FailAll { ids, error } => {
                 eprintln!("sm80-serve: engine failed ({error}); marking engine dead");
                 for id in ids {
@@ -737,6 +753,7 @@ fn admit_job(
         events,
         cancel,
         _inflight,
+        ..
     } = job;
     let send = |event: Event| events.send(event).is_ok();
     if cancel.load(Ordering::Relaxed) {
@@ -792,6 +809,203 @@ fn admit_job(
     }
 }
 
+/// A start-group member that has arrived: tokenized and validated,
+/// parked in the worker until its whole group is there.
+struct WaitingMember {
+    job: Job,
+    prompt_ids: Vec<i64>,
+    started: Instant,
+}
+
+/// What waits between the job channel and the scheduler, in arrival
+/// order. A start group sits where its first member arrived and is
+/// admitted whole once it is complete and `count` slots are free.
+enum Queued {
+    Single(Job),
+    Group {
+        key: String,
+        count: usize,
+        deadline: Instant,
+        members: Vec<WaitingMember>,
+    },
+}
+
+impl Queued {
+    fn ready(&self) -> bool {
+        match self {
+            Self::Single(_) => true,
+            Self::Group { count, members, .. } => members.len() == *count,
+        }
+    }
+}
+
+/// Takes one job off the channel: answers a tokenize job, parks a
+/// start-group member with its group, queues anything else untouched.
+fn enqueue_job(
+    job: Job,
+    engine: &dyn BatchedEngine,
+    tokenizer: &mut dyn Tokenizer,
+    queue: &mut VecDeque<Queued>,
+    group_wait: Duration,
+) {
+    let Some(start) = job.request.start_group.clone() else {
+        if job.tokenize_only {
+            let request = &job.request;
+            let _ = job.events.send(
+                match tokenizer
+                    .encode_chat(&request.messages, request.chat_template_kwargs.as_ref())
+                {
+                    Ok(ids) => Event::Tokenized(ids),
+                    Err(error) => Event::Failed(tokenizer_api_error("tokenization", error)),
+                },
+            );
+        } else {
+            queue.push_back(Queued::Single(job));
+        }
+        return;
+    };
+    let fail = |error: ApiError| {
+        let _ = job.events.send(Event::Failed(error));
+    };
+    let group = queue.iter_mut().find_map(|entry| match entry {
+        Queued::Group {
+            key,
+            count,
+            members,
+            ..
+        } if *key == start.id => Some((*count, members)),
+        _ => None,
+    });
+    if let Some((count, members)) = &group {
+        if *count != start.count {
+            return fail(ApiError::bad_request(format!(
+                "start_group.count {} disagrees with the group's first member ({count})",
+                start.count
+            )));
+        }
+        let taken = |member: &WaitingMember| {
+            member
+                .job
+                .request
+                .start_group
+                .as_ref()
+                .map(|group| group.index)
+                == Some(start.index)
+        };
+        if members.iter().any(taken) {
+            return fail(ApiError::bad_request(format!(
+                "start_group.index {} is already taken in group {:?}",
+                start.index, start.id
+            )));
+        }
+    }
+    let started = Instant::now();
+    let request = &job.request;
+    let prompt_ids =
+        match tokenizer.encode_chat(&request.messages, request.chat_template_kwargs.as_ref()) {
+            Ok(ids) => ids,
+            Err(error) => return fail(tokenizer_api_error("tokenization", error)),
+        };
+    if let Err(error) = engine.validate(prompt_ids.len(), request.max_tokens) {
+        return fail(error);
+    }
+    let member = WaitingMember {
+        job,
+        prompt_ids,
+        started,
+    };
+    match group {
+        Some((_, members)) => members.push(member),
+        None => queue.push_back(Queued::Group {
+            key: start.id,
+            count: start.count,
+            deadline: started + group_wait,
+            members: vec![member],
+        }),
+    }
+}
+
+/// Submits a complete start group as one unit. `Ok` lists the admitted
+/// jobs (none when the group was refused); `Err` is a dead engine.
+fn admit_group(
+    mut members: Vec<WaitingMember>,
+    next_id: &mut u64,
+    engine: &mut dyn BatchedEngine,
+    detok: &std_mpsc::Sender<DetokMsg>,
+) -> Result<Vec<ActiveJob>, ApiError> {
+    let fail = |members: &[WaitingMember], error: &ApiError| {
+        for member in members {
+            let _ = member.job.events.send(Event::Failed(error.clone()));
+        }
+    };
+    if members
+        .iter()
+        .any(|member| member.job.cancel.load(Ordering::Relaxed))
+    {
+        fail(
+            &members,
+            &ApiError::bad_request("a start group member disconnected before the group started"),
+        );
+        return Ok(Vec::new());
+    }
+    let index = |member: &WaitingMember| {
+        member
+            .job
+            .request
+            .start_group
+            .as_ref()
+            .map(|group| group.index)
+    };
+    members.sort_by_key(index);
+    let hints: Vec<usize> = members
+        .iter()
+        .flat_map(|member| member.job.request.shared_prefixes.iter().copied())
+        .collect();
+    let first_id = *next_id;
+    *next_id += members.len() as u64;
+    let submitted = members
+        .iter()
+        .zip(first_id..)
+        .map(|(member, id)| GroupMember {
+            id,
+            prompt_ids: member.prompt_ids.clone(),
+            max_tokens: member.job.request.max_tokens,
+        })
+        .collect();
+    if let Err(error) = engine.submit_group(submitted, &hints) {
+        fail(&members, &error);
+        return if error.status == 400 {
+            Ok(Vec::new())
+        } else {
+            Err(error)
+        };
+    }
+    let mut actives = Vec::with_capacity(members.len());
+    for (member, id) in members.into_iter().zip(first_id..) {
+        let Job {
+            events,
+            cancel,
+            _inflight,
+            ..
+        } = member.job;
+        let prompt_tokens = member.prompt_ids.len();
+        // A member whose client is already gone trips its cancel flag;
+        // the sweep then fails the group through the scheduler.
+        let _ = events.send(Event::Started { prompt_tokens });
+        detok
+            .send(DetokMsg::Register {
+                id,
+                events,
+                prompt_tokens,
+                started: member.started,
+                inflight: _inflight,
+            })
+            .map_err(|_| ApiError::internal("detokenization thread is not running"))?;
+        actives.push(ActiveJob { id, cancel });
+    }
+    Ok(actives)
+}
+
 /// Fails every active job through the detokenization thread (so the
 /// failure lands after each request's already-queued deltas and any
 /// already-queued Finish still completes) and reports the engine
@@ -806,14 +1020,17 @@ fn fail_all(actives: Vec<ActiveJob>, detok: &std_mpsc::Sender<DetokMsg>, error: 
     true
 }
 
-/// Batched worker loop: admit up to engine capacity, then alternate
+/// Batched worker loop: drain the job channel into a local queue
+/// (tokenize jobs are answered there, start-group members wait there
+/// for their group, at most `group_wait`), admit from the queue in
+/// arrival order up to engine capacity, then alternate
 /// scheduler steps with cancel sweeps and detok-notice sweeps. Token
 /// events are grouped per request per step and forwarded to the
 /// detokenization thread; this thread never calls `decode`, so the
 /// next scheduler step starts as soon as the forwards are queued
 /// (Unit MMM). Admission still tokenizes the prompt here, on its own
 /// tokenizer instance — one encode per request, not per token. Jobs
-/// past capacity stay in the channel (their `Started` — and HTTP
+/// past capacity stay in the queue (their `Started` — and HTTP
 /// response — waits, exactly like queueing behind the single running
 /// request today). Returns true when the engine died fatally.
 fn run_batched_loop(
@@ -822,8 +1039,10 @@ fn run_batched_loop(
     tokenizer: &mut dyn Tokenizer,
     detok: &std_mpsc::Sender<DetokMsg>,
     notices: &std_mpsc::Receiver<DetokNotice>,
+    group_wait: Duration,
 ) -> bool {
     let mut actives: Vec<ActiveJob> = Vec::new();
+    let mut queue: VecDeque<Queued> = VecDeque::new();
     let mut next_id: u64 = 1;
     let mut channel_closed = false;
     let mut events: Vec<BatchEvent> = Vec::new();
@@ -839,35 +1058,95 @@ fn run_batched_loop(
                 }
             }
         }
-        while engine.capacity() > 0 && !channel_closed {
-            let job = if actives.is_empty() {
-                match rx.recv() {
-                    Ok(job) => job,
-                    Err(_) => {
-                        channel_closed = true;
-                        break;
+        while !channel_closed {
+            // With nothing to step or admit, sleep on the channel: until
+            // the next job, or the earliest deadline of a waiting group.
+            let received = if actives.is_empty() && !queue.iter().any(Queued::ready) {
+                let deadline = queue.iter().filter_map(|entry| match entry {
+                    Queued::Group { deadline, .. } => Some(*deadline),
+                    Queued::Single(_) => None,
+                });
+                match deadline.min() {
+                    Some(deadline) => {
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     }
+                    None => rx
+                        .recv()
+                        .map_err(|_| std_mpsc::RecvTimeoutError::Disconnected),
                 }
             } else {
-                match rx.try_recv() {
-                    Ok(job) => job,
-                    Err(std_mpsc::TryRecvError::Empty) => break,
-                    Err(std_mpsc::TryRecvError::Disconnected) => {
-                        channel_closed = true;
-                        break;
+                rx.try_recv().map_err(|error| match error {
+                    std_mpsc::TryRecvError::Empty => std_mpsc::RecvTimeoutError::Timeout,
+                    std_mpsc::TryRecvError::Disconnected => {
+                        std_mpsc::RecvTimeoutError::Disconnected
+                    }
+                })
+            };
+            match received {
+                Ok(job) => enqueue_job(job, engine, tokenizer, &mut queue, group_wait),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => channel_closed = true,
+            }
+        }
+        let now = Instant::now();
+        queue.retain(|entry| match entry {
+            Queued::Group {
+                key,
+                count,
+                deadline,
+                members,
+            } if members.len() < *count && now >= *deadline => {
+                let error = ApiError::bad_request(format!(
+                    "start group {key:?} timed out: {} of {count} members arrived within {group_wait:?}",
+                    members.len()
+                ));
+                for member in members {
+                    let _ = member.job.events.send(Event::Failed(error.clone()));
+                }
+                false
+            }
+            _ => true,
+        });
+        // Arrival order: an incomplete group holds nobody up, a complete
+        // one makes everything behind it wait for its `count` slots.
+        while let Some(position) = queue.iter().position(Queued::ready) {
+            let need = match &queue[position] {
+                Queued::Single(_) => 1,
+                Queued::Group { count, .. } => *count,
+            };
+            if engine.capacity() < need && !(actives.is_empty() && need > 1) {
+                break;
+            }
+            match queue.remove(position).expect("position just found") {
+                Queued::Single(job) => {
+                    let id = next_id;
+                    next_id += 1;
+                    match admit_job(job, id, engine, tokenizer, detok) {
+                        AdmitOutcome::Active(active) => actives.push(*active),
+                        AdmitOutcome::Rejected => {}
+                        AdmitOutcome::Fatal(error) => return fail_all(actives, detok, error),
                     }
                 }
-            };
-            let id = next_id;
-            next_id += 1;
-            match admit_job(job, id, engine, tokenizer, detok) {
-                AdmitOutcome::Active(active) => actives.push(*active),
-                AdmitOutcome::Rejected => {}
-                AdmitOutcome::Fatal(error) => return fail_all(actives, detok, error),
+                // An idle engine without `count` slots never will have them.
+                Queued::Group { key, members, .. } if engine.capacity() < need => {
+                    let error = ApiError::bad_request(format!(
+                        "start group {key:?} needs {need} slots; the engine has {}",
+                        engine.capacity()
+                    ));
+                    for member in members {
+                        let _ = member.job.events.send(Event::Failed(error.clone()));
+                    }
+                }
+                Queued::Group { members, .. } => {
+                    match admit_group(members, &mut next_id, engine, detok) {
+                        Ok(admitted) => actives.extend(admitted),
+                        Err(error) => return fail_all(actives, detok, error),
+                    }
+                }
             }
         }
         if actives.is_empty() {
-            if channel_closed {
+            if channel_closed && !queue.iter().any(Queued::ready) {
                 return false;
             }
             continue;
@@ -901,6 +1180,7 @@ fn run_batched_loop(
         // a request's terminal always follows its last token batch.
         let mut batches: Vec<(u64, Vec<i32>)> = Vec::new();
         let mut finishes: Vec<(u64, bool)> = Vec::new();
+        let mut failures: Vec<u64> = Vec::new();
         for event in events.drain(..) {
             match event {
                 BatchEvent::Token { id, token } => {
@@ -913,7 +1193,16 @@ fn run_batched_loop(
                     }
                 }
                 BatchEvent::Finished { id, stop } => finishes.push((id, stop)),
+                BatchEvent::Failed { id } => failures.push(id),
             }
+        }
+        for id in failures {
+            actives.retain(|active| active.id != id);
+            let error = ApiError::internal(
+                "the start group failed before its first decode round: \
+                 a member was cancelled or its slot could not be forked",
+            );
+            let _ = detok.send(DetokMsg::Fail { id, error });
         }
         for (id, tokens) in batches {
             if detok.send(DetokMsg::Tokens { id, tokens }).is_err() {
@@ -985,6 +1274,7 @@ where
                     tokenizer.as_mut(),
                     &detok_tx,
                     &notice_rx,
+                    GROUP_WAIT,
                 )
             })) {
                 Ok(fatal) => fatal,
@@ -1097,10 +1387,17 @@ async fn route(
     state: AppState,
 ) -> Result<Response<ResponseBody>, Infallible> {
     let response = match (request.method(), request.uri().path()) {
-        (&Method::POST, "/v1/chat/completions") => chat(request, state).await,
+        (&Method::POST, "/v1/chat/completions") => chat(request, state, false).await,
+        (&Method::POST, "/tokenize") if state.config.max_batch > 1 => {
+            chat(request, state, true).await
+        }
         (&Method::GET, "/v1/models") => json_response(
             StatusCode::OK,
-            models_json(&state.config.model, now_seconds()),
+            models_json(
+                &state.config.model,
+                now_seconds(),
+                state.config.max_batch > 1,
+            ),
         ),
         (&Method::GET, "/health") => {
             let inflight = state.inflight.load(Ordering::Relaxed);
@@ -1153,9 +1450,13 @@ impl Body for BodyInner {
     }
 }
 
+/// `POST /v1/chat/completions`, and with `tokenize_only` `POST
+/// /tokenize`: the same body, queue and admission limit, answered by
+/// the worker with the rendered prompt's token ids.
 async fn chat(
     request: HttpRequest<hyper::body::Incoming>,
     state: AppState,
+    tokenize_only: bool,
 ) -> Response<ResponseBody> {
     if state.dead.load(Ordering::Relaxed) {
         return api_error_response(&ApiError::unavailable(
@@ -1202,6 +1503,18 @@ async fn chat(
         Ok(prepared) => prepared,
         Err(error) => return api_error_response(&error),
     };
+    let mut prepared = prepared;
+    if tokenize_only {
+        prepared.start_group = None;
+    }
+    if let Some(group) = &prepared.start_group
+        && group.count > state.config.max_batch
+    {
+        return api_error_response(&ApiError::bad_request(format!(
+            "start_group.count ({}) exceeds --max-batch ({})",
+            group.count, state.config.max_batch
+        )));
+    }
     let streaming = prepared.stream;
     let include_usage = prepared.include_usage;
 
@@ -1226,6 +1539,7 @@ async fn chat(
         events: events_tx,
         cancel: Arc::clone(&cancel),
         _inflight: InFlight(Arc::clone(&state.inflight)),
+        tokenize_only,
     };
     if state.jobs.send(job).is_err() {
         return api_error_response(&ApiError::unavailable(
@@ -1241,6 +1555,12 @@ async fn chat(
     // validated the request, so those failures stay HTTP errors.
     let prompt_tokens = match events_rx.recv().await {
         Some(Event::Started { prompt_tokens }) => prompt_tokens,
+        Some(Event::Tokenized(tokens)) => {
+            return json_response(
+                StatusCode::OK,
+                tokenize_json(&tokens, state.config.max_context),
+            );
+        }
         Some(Event::Failed(error)) => {
             drop(lease);
             return api_error_response(&error);
@@ -1284,7 +1604,7 @@ async fn chat(
                     );
                 }
                 Some(Event::Failed(error)) => return api_error_response(&error),
-                Some(Event::Aborted) | Some(Event::Started { .. }) | None => {
+                Some(Event::Aborted | Event::Started { .. } | Event::Tokenized(_)) | None => {
                     return api_error_response(&ApiError::internal(
                         "generation ended without a completion",
                     ));
@@ -1348,7 +1668,7 @@ async fn chat(
                     let _ = send(sse_event(&error.body()));
                     return;
                 }
-                Some(Event::Aborted) | Some(Event::Started { .. }) | None => return,
+                Some(Event::Aborted | Event::Started { .. } | Event::Tokenized(_)) | None => return,
             }
         }
     });
@@ -2927,6 +3247,15 @@ mod tests {
             Ok(())
         }
 
+        fn submit_group(
+            &mut self,
+            members: Vec<GroupMember>,
+            _shared_prefixes: &[usize],
+        ) -> Result<(), ApiError> {
+            self.active.extend(members.iter().map(|member| member.id));
+            Ok(())
+        }
+
         fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
             self.cancelled.lock().unwrap().push(id);
             if self.fail_cancel {
@@ -2964,13 +3293,31 @@ mod tests {
         std::thread::JoinHandle<bool>,
         std::thread::JoinHandle<()>,
     ) {
+        spawn_batched_loop_over(engine, detok_tokenizer, GROUP_WAIT)
+    }
+
+    fn spawn_batched_loop_over(
+        engine: impl BatchedEngine + Send + 'static,
+        detok_tokenizer: Box<dyn Tokenizer + Send>,
+        group_wait: Duration,
+    ) -> (
+        std_mpsc::Sender<Job>,
+        std::thread::JoinHandle<bool>,
+        std::thread::JoinHandle<()>,
+    ) {
         let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer);
         let (jobs_tx, jobs_rx) = std_mpsc::channel::<Job>();
         let loop_thread = std::thread::spawn(move || {
             let mut engine = engine;
             let mut tokenizer = MockTokenizer::default();
-            let fatal =
-                run_batched_loop(jobs_rx, &mut engine, &mut tokenizer, &detok_tx, &notice_rx);
+            let fatal = run_batched_loop(
+                jobs_rx,
+                &mut engine,
+                &mut tokenizer,
+                &detok_tx,
+                &notice_rx,
+                group_wait,
+            );
             drop(detok_tx);
             fatal
         });
@@ -2978,9 +3325,16 @@ mod tests {
     }
 
     fn direct_job(cancel: Arc<AtomicBool>) -> (Job, mpsc::UnboundedReceiver<Event>) {
+        direct_job_with(cancel, chat_body(""))
+    }
+
+    fn direct_job_with(
+        cancel: Arc<AtomicBool>,
+        body: Bytes,
+    ) -> (Job, mpsc::UnboundedReceiver<Event>) {
         let (events, rx) = mpsc::unbounded_channel();
         let request = parse_chat_request(
-            &chat_body(""),
+            &body,
             "qwen3.8-flash-next",
             256,
             crate::executor::DEFAULT_MAX_CONTEXT,
@@ -2993,6 +3347,7 @@ mod tests {
                 events,
                 cancel,
                 _inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+                tokenize_only: false,
             },
             rx,
         )
@@ -3096,5 +3451,402 @@ mod tests {
             "removed request never got a terminal message when engine.cancel failed"
         );
         assert!(fatal, "a cancel failure is fatal to the engine");
+    }
+
+    // ---- Start groups, /tokenize, capabilities (Unit FFFF) ----
+
+    fn group_body(content: &str, id: &str, count: usize, index: usize, extra: &str) -> Bytes {
+        chat_body_for(
+            content,
+            &format!(r#","start_group":{{"id":"{id}","count":{count},"index":{index}}}{extra}"#),
+        )
+    }
+
+    async fn send(
+        harness: &Harness,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = client()
+            .request(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(format!("http://{}{path}", harness.server.address))
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, serde_json::from_str(&text(response).await).unwrap())
+    }
+
+    async fn chat_json(harness: &Harness, body: Bytes) -> (StatusCode, serde_json::Value) {
+        send(harness, Method::POST, "/v1/chat/completions", body).await
+    }
+
+    /// Waits until `count` chat requests have been handed to the worker.
+    async fn wait_inflight(harness: &Harness, count: u64) {
+        for _ in 0..500 {
+            let (_, health) = send(harness, Method::GET, "/health", Bytes::new()).await;
+            if health["inflight"] == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("inflight never reached {count}");
+    }
+
+    fn batched_config(max_batch: usize) -> ServeConfig {
+        ServeConfig {
+            max_batch,
+            ..ServeConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn start_group_fields_are_validated() {
+        let harness = make_batched_harness(FakeBatchBackend::default(), batched_config(2));
+        for extra in [
+            r#","start_group":"g""#,
+            r#","start_group":{"id":"g"}"#,
+            r#","start_group":{"id":"","count":2,"index":0}"#,
+            r#","start_group":{"id":7,"count":2,"index":0}"#,
+            r#","start_group":{"id":"g","count":2,"index":2}"#,
+            r#","start_group":{"id":"g","count":2,"index":-1}"#,
+            r#","start_group":{"id":"g","count":0,"index":0}"#,
+            r#","shared_prefixes":4"#,
+            r#","shared_prefixes":[4,"x"]"#,
+            r#","shared_prefixes":[-1]"#,
+        ] {
+            let (status, value) = chat_json(&harness, chat_body_for("hi", extra)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}: {value}");
+        }
+        let (status, value) = chat_json(&harness, group_body("hi", "g", 3, 0, "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--max-batch")
+        );
+
+        // One member waits; a repeated index and a different count are
+        // refused without disturbing it, and the group then completes.
+        let first = chat_json(&harness, group_body("hi", "g", 2, 0, ""));
+        let rest = async {
+            wait_inflight(&harness, 1).await;
+            let (status, value) = chat_json(&harness, group_body("yo", "g", 2, 0, "")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                value["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already taken")
+            );
+            let (status, value) = chat_json(&harness, group_body("yo", "g", 1, 0, "")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                value["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("disagrees")
+            );
+            chat_json(&harness, group_body("yo", "g", 2, 1, "")).await
+        };
+        let ((first_status, first), (second_status, second)) = tokio::join!(first, rest);
+        assert_eq!(
+            (first_status, second_status),
+            (StatusCode::OK, StatusCode::OK)
+        );
+        let (_, alone) = chat_json(&harness, chat_body_for("hi", "")).await;
+        assert_eq!(
+            first["choices"][0]["message"],
+            alone["choices"][0]["message"]
+        );
+        assert_eq!(second["usage"]["prompt_tokens"], 3);
+
+        // The scheduler here has two slots although the server allows
+        // three: a group that can never fit is refused, not parked.
+        let small = make_batched_harness_with(
+            FakeBatchBackend::default(),
+            Box::new(MockTokenizer::default()),
+            2,
+            batched_config(3),
+        );
+        let (a, b, c) = tokio::join!(
+            chat_json(&small, group_body("a", "big", 3, 0, "")),
+            chat_json(&small, group_body("b", "big", 3, 1, "")),
+            chat_json(&small, group_body("c", "big", 3, 2, "")),
+        );
+        for (status, value) in [a, b, c] {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                value["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("needs 3 slots")
+            );
+        }
+        let (status, _) = chat_json(&small, chat_body_for("hi", "")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tokenize_and_models_expose_the_group_surface() {
+        let harness = make_batched_harness(FakeBatchBackend::default(), batched_config(2));
+        // The lab client's payload: a chat body plus add_generation_prompt.
+        let body = chat_body_for("abc", r#","add_generation_prompt":true,"max_tokens":8"#);
+        let (status, value) = send(&harness, Method::POST, "/tokenize", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            value,
+            json!({"count": 4, "max_model_len": DEFAULT_MAX_CONTEXT, "tokens": [257, 97, 98, 99]})
+        );
+        let (status, _) = send(&harness, Method::POST, "/tokenize", Bytes::from("{}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, health) = send(&harness, Method::GET, "/health", Bytes::new()).await;
+        assert_eq!(health["inflight"], 0, "a tokenize job holds no slot");
+        let (_, models) = send(&harness, Method::GET, "/v1/models", Bytes::new()).await;
+        assert_eq!(
+            models["data"][0]["capabilities"]["synchronized_start"],
+            true
+        );
+
+        // The serial server offers neither.
+        let serial = make_harness(MockEngine::default(), ServeConfig::default());
+        let body = chat_body_for("abc", "");
+        let (status, _) = send(&serial, Method::POST, "/tokenize", body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, models) = send(&serial, Method::GET, "/v1/models", Bytes::new()).await;
+        assert!(models["data"][0].get("capabilities").is_none());
+        let (status, value) = chat_json(&serial, group_body("hi", "g", 2, 0, "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    }
+
+    /// A client's whole flow: tokenize every branch, hint the common
+    /// prefix, start the group. Text and usage equal the same requests
+    /// sent one at a time without a group, and the prefix rows were
+    /// copied into the other members' slots instead of prefilled again.
+    #[tokio::test]
+    async fn start_group_text_and_usage_match_sequential_requests() {
+        for (mtp, batched_prefill) in [(0, false), (4, true)] {
+            let fork_rows = Arc::new(AtomicUsize::new(0));
+            let backend = FakeBatchBackend {
+                mtp,
+                shared_fork_rows: Some(Arc::clone(&fork_rows)),
+                ..FakeBatchBackend::default()
+            };
+            let harness = make_batched_harness_tuned(
+                backend,
+                Box::new(MockTokenizer::default()),
+                3,
+                4,
+                batched_prefill,
+                batched_config(3),
+            );
+            let contents = [
+                "one shared document; task a",
+                "one shared document; task bb",
+                "one shared document; task ccc",
+            ];
+            let mut sequential = Vec::new();
+            let mut tokens = Vec::new();
+            for content in contents {
+                let (status, value) = chat_json(&harness, chat_body_for(content, "")).await;
+                assert_eq!(status, StatusCode::OK);
+                sequential.push(value);
+                let body = chat_body_for(content, "");
+                let (_, value) = send(&harness, Method::POST, "/tokenize", body).await;
+                tokens.push(value["tokens"].as_array().unwrap().clone());
+            }
+            let common = (0..tokens[0].len())
+                .take_while(|at| tokens.iter().all(|ids| ids.get(*at) == tokens[0].get(*at)))
+                .count();
+            assert_eq!(common, 1 + "one shared document; task ".len());
+            assert_eq!(fork_rows.load(Ordering::Relaxed), 0);
+
+            let extra = format!(r#","shared_prefixes":[{common}]"#);
+            let streamed = post(
+                &harness,
+                group_body(
+                    contents[2],
+                    "run",
+                    3,
+                    2,
+                    &format!(r#"{extra},"stream":true,"stream_options":{{"include_usage":true}}"#),
+                ),
+            );
+            let (a, b, c) = tokio::join!(
+                chat_json(&harness, group_body(contents[0], "run", 3, 0, &extra)),
+                chat_json(&harness, group_body(contents[1], "run", 3, 1, &extra)),
+                streamed,
+            );
+            for ((status, value), expected) in [a, b].into_iter().zip(&sequential) {
+                assert_eq!(status, StatusCode::OK, "{value}");
+                assert_eq!(value["choices"], expected["choices"], "mtp={mtp}");
+                assert_eq!(value["usage"], expected["usage"], "mtp={mtp}");
+            }
+            assert_eq!(c.status(), StatusCode::OK);
+            let body = text(c).await;
+            assert_eq!(
+                sse_text(&body),
+                sequential[2]["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+            );
+            let payloads = sse_payloads(&body);
+            let usage: serde_json::Value =
+                serde_json::from_str(&payloads[payloads.len() - 2]).unwrap();
+            assert_eq!(usage["usage"], sequential[2]["usage"]);
+            // 27 common tokens: cut at 26, on the grid of 4 that is 24.
+            assert_eq!(fork_rows.load(Ordering::Relaxed), 2 * 24, "mtp={mtp}");
+        }
+    }
+
+    /// A complete group is not admitted into fewer slots than it has
+    /// members: it waits for the running request and then runs whole.
+    /// (Admitting it early is a scheduler error, which kills the worker.)
+    #[tokio::test]
+    async fn start_group_waits_until_all_its_slots_are_free() {
+        let backend = FakeBatchBackend {
+            decode_delay: Duration::from_millis(25),
+            ..FakeBatchBackend::default()
+        };
+        let harness = make_batched_harness(backend, batched_config(2));
+        let running = chat_json(&harness, chat_body_for("running", ""));
+        let group = async {
+            wait_inflight(&harness, 1).await;
+            tokio::join!(
+                chat_json(&harness, group_body("left", "pair", 2, 0, "")),
+                chat_json(&harness, group_body("right", "pair", 2, 1, "")),
+            )
+        };
+        let ((status, _), (left, right)) = tokio::join!(running, group);
+        assert_eq!(status, StatusCode::OK);
+        for ((status, value), content) in [(left, "left"), (right, "right")] {
+            assert_eq!(status, StatusCode::OK, "{value}");
+            let (_, alone) = chat_json(&harness, chat_body_for(content, "")).await;
+            assert_eq!(value["choices"], alone["choices"]);
+        }
+        assert!(!harness._worker.is_dead());
+    }
+
+    fn mock_scheduler(backend: FakeBatchBackend) -> impl BatchedEngine + Send + 'static {
+        crate::serve::engine::BatchedScheduler::new(
+            backend,
+            4,
+            2,
+            DEFAULT_MAX_CONTEXT,
+            vec![i64::from(MOCK_EOS)],
+        )
+    }
+
+    fn drain(mut events: mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
+        let mut seen = Vec::new();
+        while let Some(event) = events.blocking_recv() {
+            seen.push(event);
+        }
+        seen
+    }
+
+    /// A group still incomplete after the wait fails every member that
+    /// did arrive, as does a group with a member that disconnected
+    /// while waiting; the worker goes on serving.
+    #[test]
+    fn incomplete_start_group_times_out_and_the_worker_keeps_serving() {
+        let wait = Duration::from_millis(60);
+        let (jobs, loop_thread, detok_thread) = spawn_batched_loop_over(
+            mock_scheduler(FakeBatchBackend::default()),
+            Box::new(MockTokenizer::default()),
+            wait,
+        );
+        let live = || Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let (job, lonely) = direct_job_with(live(), group_body("hi", "late", 2, 0, ""));
+        let (job, mut lonely) = (job, lonely);
+        jobs.send(job).unwrap();
+        // Poll with a limit, so a group that never times out fails here
+        // instead of hanging the suite.
+        let failed = loop {
+            match lonely.try_recv() {
+                Ok(event) => break event,
+                Err(_) if started.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(_) => panic!("the incomplete group never failed"),
+            }
+        };
+        assert!(started.elapsed() >= wait);
+        match failed {
+            Event::Failed(error) => {
+                assert_eq!(error.status, 400);
+                assert!(error.message.contains("timed out: 1 of 2"), "{error}");
+            }
+            _ => panic!("expected a failure for the timed-out member"),
+        }
+        assert!(drain(lonely).is_empty());
+
+        let (job, gone) = direct_job_with(
+            Arc::new(AtomicBool::new(true)),
+            group_body("hi", "left", 2, 0, ""),
+        );
+        jobs.send(job).unwrap();
+        let (job, stayed) = direct_job_with(live(), group_body("yo", "left", 2, 1, ""));
+        jobs.send(job).unwrap();
+        for events in [gone, stayed] {
+            match drain(events).as_slice() {
+                [Event::Failed(error)] => assert!(error.message.contains("disconnected")),
+                _ => panic!("expected one failure per member"),
+            }
+        }
+
+        let (job, events) = direct_job(live());
+        jobs.send(job).unwrap();
+        let events = drain(events);
+        assert!(matches!(events.first(), Some(Event::Started { .. })));
+        assert!(matches!(events.last(), Some(Event::Finished { .. })));
+        drop(jobs);
+        assert!(!loop_thread.join().unwrap());
+        detok_thread.join().unwrap();
+    }
+
+    /// A group the scheduler fails before decode (here its fork fails)
+    /// ends every member with an error after `Started`, and the engine
+    /// stays alive for the next request.
+    #[test]
+    fn failed_start_group_reaches_every_member_and_spares_the_engine() {
+        let backend = FakeBatchBackend {
+            fail_fork_on_call: Some(1),
+            ..FakeBatchBackend::default()
+        };
+        let (jobs, loop_thread, detok_thread) = spawn_batched_loop_over(
+            mock_scheduler(backend),
+            Box::new(MockTokenizer::default()),
+            GROUP_WAIT,
+        );
+        let live = || Arc::new(AtomicBool::new(false));
+        let hint = r#","shared_prefixes":[7]"#;
+        let (job, first) = direct_job_with(live(), group_body("shared a", "run", 2, 0, hint));
+        jobs.send(job).unwrap();
+        let (job, second) = direct_job_with(live(), group_body("shared b", "run", 2, 1, hint));
+        jobs.send(job).unwrap();
+        for events in [first, second] {
+            match drain(events).as_slice() {
+                [Event::Started { prompt_tokens: 9 }, Event::Failed(error)] => {
+                    assert_eq!(error.status, 500);
+                    assert!(error.message.contains("start group failed"), "{error}");
+                }
+                _ => panic!("expected Started then Failed for each member"),
+            }
+        }
+        let (job, events) = direct_job(live());
+        jobs.send(job).unwrap();
+        assert!(matches!(drain(events).last(), Some(Event::Finished { .. })));
+        drop(jobs);
+        assert!(!loop_thread.join().unwrap(), "the engine must survive");
+        detok_thread.join().unwrap();
     }
 }
