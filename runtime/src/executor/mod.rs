@@ -4238,6 +4238,38 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
+    /// [`Self::copy_peer_payload_into_inputs_batch`] from raw handles a
+    /// worker thread may hold: the same copies, each request's rows at the
+    /// cumulative compact offset, then one completion event.
+    pub(crate) fn copy_peer_payload_handles_into_inputs(
+        &self,
+        rows: &[(PeerPayloadHandle, usize)],
+        timed: bool,
+    ) -> Result<OverlapPeerCopy<'ctx>, ExecutorError> {
+        let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
+        if rows.is_empty() || total * HC_WIDTH > self.scratch.inputs.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "batched peer payload destination exceeds the inputs buffer".into(),
+            ));
+        }
+        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        let mut destination = 0usize;
+        for (payload, tokens) in rows {
+            self.stream.copy_peer_raw(
+                payload.source,
+                payload.source_context,
+                &self.scratch.inputs,
+                destination * HC_WIDTH,
+                tokens * HC_WIDTH,
+            )?;
+            destination += tokens;
+        }
+        Ok(OverlapPeerCopy {
+            start,
+            end: self.stream.record_event()?,
+        })
+    }
+
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
         self.run_timed(batch)
     }

@@ -486,8 +486,10 @@ curl -fsS http://127.0.0.1:18431/health; echo
   --sampling greedy-nothink --output .local/generation/qqq-bench-batched8.json) || exit
 ```
 
-(`$BEST` already carries `--mtp 4` from `$ENGINE`; on the batched
-server `--pp-overlap-prefill` is ignored with a log line, as before.)
+(`$BEST` already carries `--mtp 4` from `$ENGINE`. When this recipe was
+written the batched server ignored `--pp-overlap-prefill` with a log
+line. Since Unit IIII it honours the flag, so drop it from `$BEST` for
+the batched cell to repeat the Unit QQQ configuration.)
 
 Gates:
 

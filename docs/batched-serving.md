@@ -66,7 +66,10 @@ Startup (`sm80-serve`): with `--max-batch > 1`, MTP is stripped before
 load (no drafter is built — batched decode is plain greedy 1 token per
 request per step) and `--pp-overlap-prefill` is ignored (prefill is
 serial per request); both are logged. With `--mock-engine`, the
-batched worker runs the scheduler over `FakeBatchBackend`.
+batched worker runs the scheduler over `FakeBatchBackend`. (Later units
+changed both: stage 3 keeps MTP, and since Unit IIII the batched path
+honours `--pp-overlap-prefill`; see
+[docs/pp-overlap-prefill.md](pp-overlap-prefill.md), "Batched path".)
 
 ## Correctness argument
 
@@ -123,6 +126,9 @@ batch shapes.
   are both worse than an interleaved-chunk (vLLM-style) scheduler;
   chunked-prefill-into-the-decode-batch is a stage-2 candidate.
 - **No `--pp-overlap-prefill`** in batched mode (logged and ignored).
+  Lifted by Unit IIII: the flag now overlaps the two ranks across
+  batched prefill steps
+  ([docs/pp-overlap-prefill.md](pp-overlap-prefill.md), "Batched path").
 - Batch composition is FIFO with no priorities, no preemption, and no
   prefix caching; a request holds its slots from admission to finish.
 - Tokenization/detokenization still run on the worker thread at

@@ -2,7 +2,10 @@
 
 `--pp-overlap-prefill` is an opt-in `serve::engine::EngineConfig` flag shared
 by `sm80-generate` and `sm80-serve`. The default remains the serial path.
-Decode and MTP verify rounds do not use the worker.
+Decode and MTP verify rounds do not use the worker. The sections up to the
+2026-11-04 results describe the single-request generator (`sm80-generate` and
+`sm80-serve --max-batch 1`). The batched path (`--max-batch` above 1) is the
+last section.
 
 ## Design
 
@@ -108,3 +111,201 @@ timing sums and error paths) and `.local/run-fff-serve.sh`. Best-known flags,
 generated ids identical before and after a 2,629-token request and an aborted
 stream; health 200 throughout); the 2,629-token request takes 1.75 s end to end.
 The layers0-3 capture control was not rerun (decode and kernels unchanged).
+
+## Batched path (Unit IIII)
+
+`sm80-serve --max-batch N --pp-overlap-prefill` with N above 1 overlaps the two
+ranks across consecutive prefill steps of the batched scheduler. It covers the
+one-request prefill step and the multi-request step of `--batched-prefill`,
+with and without MTP, in host and peer modes. Without the flag nothing changes.
+CPU complete; no GPU result yet.
+
+### Data shape
+
+A scheduler prefill step is one flattened step per rank over one or more
+requests' chunks. The serial path runs rank 0, rank 1 and the drafter absorb
+inside one scheduler call. With the flag, one step can sit between its two
+halves across calls:
+
+- **What is staged.** `PendingPrefill` (`runtime/src/executor/generate.rs`):
+  the step's requests, each chunk's token ids, each chunk's drafter inputs
+  (drafter slot, the next chunk's first token, whether it drafts), the step
+  form (one request or flattened), and the PP payload. The payload is the
+  downloaded rows per request in host mode. In peer mode it is one raw handle
+  per request into rank 0's `streams_a`.
+- **Who owns it.** `BatchedGenerator`, in `PrefillOverlap::{Disabled, Ready,
+  Staged}`. At most one step is staged. Rank 0 has stepped and committed it.
+  Rank 1 and the drafter have not seen it. No executor holds a pending step,
+  and no thread exists between scheduler calls, so the staged step is plain
+  data.
+- **Scheduler request states.** `SchedPhase` is unchanged. For a request with
+  a staged chunk, `Prefilling { prefilled }` counts what rank 0 has committed,
+  and rank 1 and the drafter trail by that one chunk. Such a request is always
+  `Prefilling` and mid-prompt. A step that holds a prompt's last chunk never
+  stays staged across calls, so no request is `Held` or `Decoding` while its
+  last chunk is staged.
+
+### Mechanism
+
+Each prefill turn plans the next step exactly as before and calls
+`prefill_overlapped`. A scoped device-1 worker finishes the staged step n: the
+peer payload copy, the rank-1 step, the rank-1 commit, and the drafter absorb
+(or the first draft chain). The calling thread meanwhile runs rank 0 for step
+n+1, commits it on rank 0, and stages it. The worker is joined before the call
+returns.
+
+A **boundary step** is one in which some request reaches its prefill limit:
+the end of its prompt, or the shared-prefix cut of a start group. The
+scheduler drains a boundary step in the turn that staged it. Its rank-0 half
+still overlaps the previous step's device-1 half. Its own device-1 half then
+runs alone on the calling thread, and its outcomes (first tokens, drafts) are
+applied in that turn.
+
+### Ordering argument
+
+1. **Each executor sees the serial sequence.** Rank 0 sees step then commit
+   for every chunk, in plan order. A prefill chunk always commits whole, so
+   rank 0 can commit at stage time, as in the serial generator's overlap.
+   Rank 1 sees payload, step, commit. The drafter sees the same absorb with
+   the same next-token ids. One thread drives each executor at a time. The
+   overlapped path calls the same executor entry points as the unflagged path
+   for the same step form, and the same absorb helper (`absorb_prefill`).
+2. **The scheduler makes the same plans in the same turns.** Step n+1 is
+   planned from the rank-0 cursors, which equal the unflagged `prefilled`
+   values. Everything else that can change a plan or a turn comes from a
+   boundary step: a first token, `Held`, the group's release into decode, a
+   fork, a release at the cap. Boundary steps are drained in their own turn,
+   so events, batch composition and the alternation of prefill and decode
+   turns match the unflagged scheduler step for step.
+3. **Peer mode.** The worker copies each request's rows with the same source,
+   destination and length as `copy_peer_payload_into_inputs_batch`, then
+   records one completion event and publishes its raw handle. Rank 0 enqueues
+   `cuStreamWaitEvent` on it before the first launch of step n+1, so it
+   cannot overwrite `streams_a` rows the copy still reads. The worker holds
+   the event (`PeerCopyAck`, shared with pipelined MTP) until rank 0
+   acknowledges the wait or drops out on an error.
+4. **Host mode.** Rank 0's synchronized download happens at stage time and
+   the rows move with the staged step. Rank 0 is then free to run.
+
+### Drain points
+
+`prefill_drain` finishes the staged step on the calling thread, in serial
+order. The scheduler drains:
+
+| Before | Why |
+|---|---|
+| a decode step or MTP round (every decode turn) | a decode turn steps rank 0, which would overwrite peer payload rows, and steps rank 1 and the drafter |
+| a fork (`advance_groups`) | the cut chunk is a boundary step, so the owner's rank-1 and drafter state is complete before `fork` copies it |
+| a first token, `Held`, or a release at the cap | the last chunk is a boundary step |
+| `cancel` of any request | a staged request's slots cannot be released; draining on every cancel is the simplest rule |
+| the pipelined-MTP stage | see below |
+
+After an error nothing is staged: the state is taken before the work starts
+and is only set again on success. A failed call resolves rank 0's pending
+step for the new chunks and rank 1's for the finished ones, and the drafter
+resolves its own, so every slot stays releasable. Shutdown needs no drain: the
+worker never outlives a call, and a dropped staged step leaves no pending step.
+
+The generator enforces the rule. While a step is staged it rejects every
+decode, verify, pipelined-verify and serial prefill step, a fork, and the
+release of a staged request. It accepts only the next overlapped step, the
+drain, an admit, and the release of a request that is not staged.
+
+**Prefill overlap and a staged MTP group exclude each other.** A prefill turn
+drains the MTP pipeline before it stages anything (existing rule). An MTP
+round does not stage a group while any request is prefilling (existing rule).
+A decode turn drains the staged prefill step before its round (new). The
+backend rejects an overlapped prefill step behind a staged MTP group, and the
+generator rejects a pipelined verify stage behind a staged prefill step.
+
+### Not overlapped
+
+- The device-1 half of a boundary step: the last chunk of a prompt, the cut
+  chunk before a fork, and under `--batched-prefill` every step in which some
+  request finishes its prompt. Short tails of a start group therefore run
+  serially.
+- Any prefill step while another request is decoding. Each decode turn drains
+  first, so the work and its order are the same as without the flag.
+- Decode and MTP verify rounds.
+
+### CPU evidence
+
+Scheduler over the fake backend (`runtime/src/serve/engine.rs`):
+
+- `overlapped_prefill_scheduler_matches_the_unflagged_one_step_for_step`:
+  same events in the same steps, same prefill chunks, batches, forks, MTP
+  rounds and final slot states, with and without MTP, pipelined MTP and
+  batched prefill.
+- `overlapped_prefill_overlaps_every_chunk_but_the_last`,
+  `overlapped_prefill_drains_before_a_decode_turn`,
+  `overlapped_prefill_drains_before_cancel_and_release`,
+  `overlapped_prefill_forks_only_a_finished_prefix`,
+  `overlapped_prefill_and_a_staged_mtp_group_exclude_each_other`,
+  `overlapped_prefill_error_leaves_every_slot_releasable`,
+  `fake_backend_rejects_steps_behind_a_staged_prefill`.
+
+Real scheduler and backends on the mock CUDA driver
+(`runtime/src/executor/tests.rs`, module `overlap_prefill`):
+
+- `overlapped_prefill_matches_serial_on_every_executor`: 24 configurations
+  (host and peer, MTP on and off, batched prefill on and off; 6-row chunks,
+  3-row chunks, and 3-row chunks with CUDA graphs replaying) times three
+  scenarios (one long request, a mix with decode turns between prefill
+  steps, a start group with a forked prefix). Events per step, rank-0
+  positions per step, rank-1 and drafter positions whenever nothing is
+  staged, each stream's launches and peer copies, upload contents per
+  buffer, device copies, downloads and graph replays are equal with and
+  without the flag.
+- `overlapped_prefill_runs_rank0_ahead_and_waits_on_the_peer_copy`: the mock
+  holds every other stream's launches until rank 0 launches, so rank 0's step
+  n+1 is enqueued before rank 1's step n completes. In peer mode rank 0 waits
+  on its own stream on the event recorded after rank 1's copies, before its
+  first launch, and the event is neither destroyed nor re-recorded first.
+- `overlapped_prefill_hands_rank1_each_steps_own_payload`,
+  `overlapped_prefill_cancel_drains_the_staged_request`,
+  `staged_prefill_rejects_every_step_but_the_next_and_the_drain`,
+  `overlapped_prefill_failure_leaves_no_pending_step`,
+  `batched_engine_takes_overlapped_prefill_from_the_engine_config`.
+
+Default path: with the flag off, 64 scenario digests are identical between
+`main` at `e568816` and this unit. Each digest covers the events and rank
+positions per step, every stream's launches and peer copies, upload contents
+per buffer, device copies, downloads, and the whole stream log in global
+order (the scenarios of the equality test plus a cancel, 16 configurations
+each).
+
+`sm80-serve --mock-engine --max-batch 4 --prefill-chunk 2` over loopback
+gives the same six replies and usage with `--pp-overlap-prefill` as without
+it, with and without `--batched-prefill`, and its startup line reports the
+flag.
+
+Twenty-three single mutations of the production code were run against these
+tests. Twenty-two fail at least one test. The survivor removes the worker's
+wait for rank 0's acknowledgement (`PeerCopyAck`). The worker already holds
+the copy event until its device-1 half ends, and nothing records on rank 1's
+stream after that inside the call, so the mock cannot show the event being
+recycled early. The acknowledgement is kept so the event's lifetime does not
+depend on that ordering.
+
+The mock holds no device memory. Byte equality of generated ids and the
+timing need the GPU gate.
+
+### GPU gate (not run)
+
+Use an approved VM131 window and the best batched flags at `--pp-split 26
+--max-context 16384 --max-batch 16`. Run each item with and without
+`--pp-overlap-prefill`, alternating server starts:
+
+1. **Ids.** The six solo prompts, the 2,629-token prompt and the 8,804-token
+   prompt give identical generated ids with and without the flag. Repeat with
+   `--pp-peer off`. This unit changes scheduling only, so a near-tie pass is
+   not enough.
+2. **Long prompt.** First text for the 8,804-token prompt, measured 9.1-9.2 s
+   without the flag against 4.99 s on the serial server. The expected bound
+   per chunk is `max(rank 0, rank 1 + absorb)`; this is a hypothesis until
+   measured.
+3. **Start group.** `tools/bench_branches.py` with the 12-member shared-prefix
+   group (19.1-20.7 s without the flag): identical replies member by member
+   against the unflagged grouped run, and the time.
+4. **Ordinary serving.** `tools/bench_suite.py` c1, c8 and c16 and the reset
+   check are unchanged, and the startup line reports `overlap prefill true`.

@@ -1132,6 +1132,11 @@ impl<'ctx> Stream<'ctx> {
         self.inner.record()
     }
 
+    #[cfg(test)]
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.inner.handle.get() as usize
+    }
+
     pub(crate) fn wait_event_raw(&self, event: usize) -> Result<()> {
         self.inner.context.make_current()?;
         self.inner

@@ -706,6 +706,16 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.executor.committed_position(request)
     }
 
+    #[cfg(test)]
+    pub(crate) fn executor(&self) -> &Layer0Executor<'ctx> {
+        &self.executor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_positions(&self) -> &[i64] {
+        &self.base_positions
+    }
+
     /// One committed flattened drafter step: every `(request, token_ids,
     /// multi)` entry contributes its rows to a single generation step,
     /// then every request commits all of its rows via `commit_many`.

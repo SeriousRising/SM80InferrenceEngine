@@ -948,7 +948,7 @@ pub(crate) mod mock {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, VecDeque};
-    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub(crate) enum Operation {
@@ -1078,7 +1078,16 @@ pub(crate) mod mock {
         node_graphs: HashMap<usize, usize>,
         node_indices: HashMap<usize, usize>,
         graph_launches: Vec<usize>,
+        launch_gate: Option<LaunchGate>,
     }
+
+    struct LaunchGate {
+        awaited: usize,
+        open: bool,
+        timed_out: bool,
+    }
+
+    static LAUNCH_GATE: Condvar = Condvar::new();
 
     impl State {
         fn capture_node(&mut self, node: CapturedNode) {
@@ -1257,6 +1266,53 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_graph_launches() {
         STATE.with(|state| state.borrow_mut().graph_launches.clear());
+    }
+
+    /// Arms a one-shot gate: launches on every other stream block until
+    /// `awaited` launches a kernel, so the log proves that stream did not
+    /// wait for them. A blocked launch gives up after two seconds and
+    /// sets [`launch_gate_timed_out`].
+    pub(crate) fn hold_other_launches_until(awaited: usize) {
+        STATE.with(|state| {
+            state.borrow_mut().launch_gate = Some(LaunchGate {
+                awaited,
+                open: false,
+                timed_out: false,
+            });
+        });
+    }
+
+    pub(crate) fn launch_gate_timed_out() -> bool {
+        STATE.with(|state| {
+            state
+                .borrow()
+                .launch_gate
+                .as_ref()
+                .is_some_and(|gate| gate.timed_out)
+        })
+    }
+
+    fn pass_launch_gate(stream: usize) {
+        let mut state = GlobalStateRef.lock();
+        let Some(gate) = state.launch_gate.as_mut() else {
+            return;
+        };
+        if gate.awaited == stream {
+            gate.open = true;
+            LAUNCH_GATE.notify_all();
+        } else if !gate.open {
+            let closed =
+                |state: &mut State| state.launch_gate.as_ref().is_some_and(|gate| !gate.open);
+            let (mut state, _) = LAUNCH_GATE
+                .wait_timeout_while(state, std::time::Duration::from_secs(2), closed)
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(gate) = state.launch_gate.as_mut()
+                && !gate.open
+            {
+                gate.open = true;
+                gate.timed_out = true;
+            }
+        }
     }
 
     pub(crate) fn fail_once(operation: Operation) {
@@ -1859,6 +1915,7 @@ pub(crate) mod mock {
         argument_values: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> DriverResult {
+        pass_launch_gate(stream as usize);
         let result = record(Operation::LaunchKernel);
         if result == 0 {
             let function_result = check_resource(function as usize);
