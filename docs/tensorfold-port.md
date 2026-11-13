@@ -8,7 +8,7 @@ Both repos are cloned read-only under `.local/upstream/` (TensorFold `aaac299`, 
 
 Three Sonnet 5.5 investigators read the two repos and this runtime on 2026-11-13. The orchestrator spot-checked the claims marked "checked".
 
-1. **TensorFold's Flash Next CUDA kernels are not worth porting.** Its recipe records 64 / 45 / 66 tok/s at 1 / 4 / 8 greedy streams on one GB10 with the ModelOpt checkpoint (`docs/recipes/flash-next-cuda.md:220-223`, checked). This engine measures 169.5 / 536.9 / 697.5 tok/s at c1 / c8 / c16 (`STATUS.md`, Unit CCCC). The hardware differs, so this is not a controlled comparison, but nothing in its kernel set is ahead of the Marlin path here.
+1. **TensorFold's Flash Next CUDA kernels are not worth porting.** Its recipe records 64 / 45 / 66 tok/s at 1 / 4 / 8 greedy streams on one GB10 with the ModelOpt checkpoint (`docs/recipes/flash-next-cuda.md:220-223`, checked). This engine measures 169.6 / 553.1 / 730.7 tok/s at c1 / c8 / c16 (`STATUS.md`, 2026-11-10, `--pp-split 26`). The hardware differs, so this is not a controlled comparison, but nothing in its kernel set is ahead of the Marlin path here.
 2. **Running TensorFold itself on VM131 is not a shortcut.** Its NVFP4 Flash Next path is labelled experimental (`flash-next-cuda.md:10-17`, checked). It needs `--tp 2` over NCCL because one rank holds 73.3 GiB. Its two-rank mode is tensor/expert-parallel with per-layer collectives, and each stream then verifies alone. No sm_80 run of any NVFP4 model is recorded upstream.
 3. **The 5090 lab's result comes from serving features this engine lacks**, not from sm_120 kernels. The benchmark launcher leaves the one sm_120-only kernel (`nvfp4_dense`) off. The mechanisms are:
    - a synchronized start group: `start_group {id, count, index}` on each request, a barrier that admits the whole group or refuses it, prefills every member, then releases all of them into one decode round (`variants/experimental12/omp-agent/shared-core.mjs:214`, checked);
@@ -28,17 +28,19 @@ The prefix cut is the longest common token prefix of the members, capped by the 
 
 Known sharp edges for the implementer:
 - The drafter row for position p is built from token p+1, so the drafter's shared absorb must stop one row before the cut unless the common prefix extends past it.
-- Prefill commits leave `recurrent_index` at 0 (`mod.rs:7350`). A fork taken after a decode commit must copy the live row, not row 0.
+- Only prefill chunks longer than 5 tokens leave `recurrent_index` at 0. Shorter chunks commit through the decode path and leave it at the chunk length minus 1, so a fork must copy the row the slot's own field selects (found by the Unit EEEE worker).
 - `--pp-pipeline-mtp` assigns groups at admit by `smaller_group()`. Forked slots must go through the same assignment.
 - `--max-context` defaults to 4096. QSA pools cost 33,792 B x `max_context` per layer for the 16 slots, so 16,384 adds about 3.3 GB per rank by arithmetic. Nothing above 4096 has been measured.
 
 ## Units
 
+The ids start at EEEE because DDDD is PR #4 (drafter hidden norm on device). The first version of this document called the slot fork DDDD.
+
 | id | unit | worker | evidence that proves done |
 |---|---|---|---|
-| DDDD | Slot fork on both ranks and the drafter (`fork` beside `admit`), CPU only | Opus 5.5 medium | mock tests: a forked request continued with tokens T equals a solo request that prefilled prefix + T (tokens, positions, launch arguments), host and peer modes, with and without MTP; source and fork do not disturb each other; failures leak no slot; default paths unchanged |
-| EEEE | Group scheduling and HTTP surface: `start_group`, `shared_prefixes`, `POST /tokenize`, `capabilities.synchronized_start` in `/v1/models` | Opus 5.5 medium | scheduler and HTTP mock tests: prefix prefilled once, all members enter decode in one round, cancel and timeout fail the group cleanly, capacity refusal, ungrouped requests unchanged |
-| FFFF | GPU gate (needs Cody's window): 12 branches on a ~9k-token shared prefix at `--max-context 16384` | orchestrator | each branch's ids identical to its solo run or `PASS_NEAR_TIE`; reset PASS; memory fits; time to first token and group tok/s against 12 unshared requests on the same build |
-| GGGG | Optional experiment: confidence-based MTP stop rule (TensorFold stops a chain when the product of draft probabilities falls below 0.4, `zig/src/families/flashnext/cuda_mtp.zig:47`, checked) and a measured per-batch verify-cost table | decide after FFFF | paired c1/c8/c16 A/B; ids identical or near-tie |
+| EEEE | Slot fork on both ranks and the drafter (`fork` beside `admit`), CPU only | Opus 5.5 medium (before the no-Opus rule) | mock tests: a forked request continued with tokens T equals a solo request that prefilled prefix + T (tokens, positions, launch arguments), host and peer modes, with and without MTP; source and fork do not disturb each other; failures leak no slot; default paths unchanged |
+| FFFF | Group scheduling and HTTP surface: `start_group`, `shared_prefixes`, `POST /tokenize`, `capabilities.synchronized_start` in `/v1/models` | Fable 5.2 medium | scheduler and HTTP mock tests: prefix prefilled once, all members enter decode in one round, cancel and timeout fail the group cleanly, capacity refusal, ungrouped requests unchanged |
+| GGGG | GPU gate (GPU granted by Cody 2026-11-13): 12 branches on a ~9k-token shared prefix at `--max-context 16384` | orchestrator | each branch's ids identical to its solo run or `PASS_NEAR_TIE`; reset PASS; memory fits; time to first token and group tok/s against 12 unshared requests on the same build |
+| HHHH | Optional experiment: confidence-based MTP stop rule (TensorFold stops a chain when the product of draft probabilities falls below 0.4, `zig/src/families/flashnext/cuda_mtp.zig:47`, checked) and a measured per-batch verify-cost table | decide after GGGG | paired c1/c8/c16 A/B; ids identical or near-tie |
 
-Out of scope until FFFF passes: the lab's Oh My Pi harness, sampling other than greedy, `reasoning_effort`.
+Out of scope until GGGG passes: the lab's Oh My Pi harness, sampling other than greedy, `reasoning_effort`.

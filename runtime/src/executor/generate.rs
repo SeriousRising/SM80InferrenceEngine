@@ -1417,6 +1417,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         admitted
     }
 
+    /// Forks `source`'s committed state into a fresh slot on both ranks
+    /// ([`Layer0Executor::fork`]). A failed fork leaks nothing, as `admit`.
+    pub fn fork(&mut self, source: BatchedRequest) -> Result<BatchedRequest, ExecutorError> {
+        let rank0 = self.rank0.fork(source.rank0)?;
+        match self.rank1.fork(source.rank1) {
+            Ok(rank1) => Ok(BatchedRequest { rank0, rank1 }),
+            Err(error) => {
+                let _ = self.rank0.release(rank0);
+                Err(error)
+            }
+        }
+    }
+
     /// Releases both ranks' slots. Both releases are attempted even when
     /// the first fails; the first error wins.
     pub fn release(&mut self, request: BatchedRequest) -> Result<(), ExecutorError> {

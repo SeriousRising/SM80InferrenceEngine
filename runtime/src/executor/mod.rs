@@ -3457,6 +3457,93 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
+    /// Acquires a free slot holding a copy of `source`'s committed state
+    /// (docs/tensorfold-port.md). `source` must be ready. Rows a later step
+    /// writes before reading (other recurrent rows, QSA rows past the
+    /// position, step snapshots) are not copied. The copies are ordered on
+    /// the stream ahead of the next step of either slot. On failure the
+    /// slot stays free.
+    pub fn fork(&mut self, source: Request) -> Result<Request, ExecutorError> {
+        self.context.make_current()?;
+        let from = self.validate_request(source)?;
+        let slot = self.slots[from];
+        if slot.is_pending() {
+            return Err(ExecutorError::StepPending);
+        }
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| slot.is_free())
+            .ok_or(ExecutorError::SlotExhausted)?;
+        let stream = &self.stream;
+        for pool in &self.states {
+            match pool {
+                LayerPools::Gdn(pool) => {
+                    let len = CONV_DIM * 7;
+                    stream.copy_device_range(
+                        &pool.conv,
+                        (from + 1) * len,
+                        &pool.conv,
+                        (index + 1) * len,
+                        len,
+                    )?;
+                    let row = |index: usize| {
+                        (1 + index * MAX_TOKENS + slot.recurrent_index) * RECURRENT_STATE_ELEMENTS
+                    };
+                    stream.copy_device_range(
+                        &pool.recurrent,
+                        row(from),
+                        &pool.recurrent,
+                        row(index),
+                        RECURRENT_STATE_ELEMENTS,
+                    )?;
+                }
+                LayerPools::Qsa(caches) => {
+                    let max_context = self.qsa.as_ref().expect("QSA scratch").max_context;
+                    let rows = (slot.position + 1) as usize;
+                    let blocks = max_context / COMPRESS_RATIO;
+                    for (buffer, stride, len) in [
+                        (&caches.key, max_context * QSA_ROW, rows * QSA_ROW),
+                        (&caches.value, max_context * QSA_ROW, rows * QSA_ROW),
+                        (
+                            &caches.compressed,
+                            blocks * INDEX_DIM,
+                            rows / COMPRESS_RATIO * INDEX_DIM,
+                        ),
+                        (&caches.ring, RING * INDEX_DIM, RING * INDEX_DIM),
+                    ] {
+                        if len > 0 {
+                            stream.copy_device_range(
+                                buffer,
+                                from * stride,
+                                buffer,
+                                index * stride,
+                                len,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ple) = &self.ple {
+            stream.copy_device_range(
+                &ple.state,
+                (from + 1) * PLE_STATE_ELEMENTS,
+                &ple.state,
+                (index + 1) * PLE_STATE_ELEMENTS,
+                PLE_STATE_ELEMENTS,
+            )?;
+        }
+        self.slots[index] = Slot {
+            state: SlotState::Ready,
+            ..slot
+        };
+        Ok(Request {
+            slot: index as u8,
+            generation: self.generations[index],
+        })
+    }
+
     /// Starts a newly acquired, zeroed request at position -1 without uploading reference state.
     pub fn initialize_fresh(&mut self, request: Request) -> Result<(), ExecutorError> {
         self.initialize_fresh_at(request, -1)
