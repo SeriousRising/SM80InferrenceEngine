@@ -272,3 +272,47 @@ def hc_gated_mix_kernel(
         gate = tl.load(gates_ptr + offset, mask=mask, other=0.0).to(tl.float32)
         acc += tl.sigmoid(gate) * normed
     tl.store(out_ptr + token * H + offs, (acc / HC).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def mtp_hidden_norm_kernel(
+    x_ptr,
+    token_request_ptr,
+    query_starts_ptr,
+    weight_ptr,
+    out_ptr,
+    first_rows_lo: tl.uint64,
+    first_rows_hi: tl.uint64,
+    eps,
+    W: tl.constexpr,
+    LANES: tl.constexpr,
+):
+    # Bit-identical to the host hidden norm (runtime mtp.rs, hidden_norm_scale and f32_to_bf16).
+    # Triton's sm_80 build has no correctly rounded divide or sqrt (div.full, sqrt.approx.ftz) and
+    # leaves the order of a wide tl.sum to the backend, so the mean is a multiply, the reciprocal
+    # root is three Newton steps, sums wider than two values are spelled out, and the BF16 rounding
+    # is integer arithmetic. Build with FP fusion off: a fused multiply-add would round differently.
+    token = tl.program_id(0)
+    # Request i's first source row is byte i of the two scalars, so a step uploads no row indices.
+    request = tl.load(token_request_ptr + token)
+    packed = tl.where(request < 8, first_rows_lo, first_rows_hi)
+    first = (packed >> (8 * (request % 8)).to(tl.uint64)).to(tl.int64) & 255
+    source = (first + token - tl.load(query_starts_ptr + request)) * W
+    lanes = tl.arange(0, LANES)
+    squares = tl.zeros((LANES,), dtype=tl.float32)
+    for start in tl.range(0, W, LANES):
+        x = tl.load(x_ptr + source + start + lanes).to(tl.float32)
+        squares += x * x
+    for level in tl.static_range(1, LANES.bit_length() - 1):
+        squares = tl.sum(tl.reshape(squares, (LANES >> level, 2)), axis=1)
+    mean = tl.sum(squares, axis=0) * (1.0 / W) + eps
+    scale = (0x5F3759DF - (mean.to(tl.int32, bitcast=True) >> 1)).to(tl.float32, bitcast=True)
+    for _ in tl.static_range(3):
+        scale = scale * (1.5 - 0.5 * mean * scale * scale)
+    for start in tl.range(0, W, LANES):
+        offs = start + lanes
+        x = tl.load(x_ptr + source + offs).to(tl.float32)
+        weight = tl.load(weight_ptr + offs).to(tl.float32)
+        bits = (x * scale * (1.0 + weight)).to(tl.uint32, bitcast=True)
+        rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+        tl.store(out_ptr + token * W + offs, rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True))

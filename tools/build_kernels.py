@@ -32,6 +32,8 @@ class KernelSpec:
     num_warps: int
     num_stages: int
     grid: str
+    # False builds with separate IEEE multiplies and adds (mul.rn/add.rn, ptxas --fmad=false).
+    fp_fusion: bool = True
 
 
 def kernel_specs() -> tuple[KernelSpec, ...]:
@@ -119,6 +121,15 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             "hc_gated_mix_chunks", hc.hc_gated_mix_chunks_kernel,
             {"normed_ptr": "*bf16", "gates_ptr": "*bf16", "out_ptr": "*bf16"},
             {"H": 2560, "HC": 4, "NSPLIT_H": 16, "BLOCK_H": 256}, 4, 2, "(M, 16, 1)",
+        ),
+        KernelSpec(
+            "mtp_hidden_norm", hc.mtp_hidden_norm_kernel,
+            {
+                "x_ptr": "*bf16", "token_request_ptr": "*i32", "query_starts_ptr": "*i32",
+                "weight_ptr": "*bf16", "out_ptr": "*bf16", "first_rows_lo": "u64",
+                "first_rows_hi": "u64", "eps": "fp32",
+            },
+            {"W": 10240, "LANES": 1024}, 4, 2, "(M, 1, 1)", fp_fusion=False,
         ),
         KernelSpec(
             "w8a16_gemm", dense.w8a16_gemm_kernel,
@@ -561,7 +572,10 @@ def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict
     compiled = triton.compile(
         source,
         target=GPUTarget("cuda", 80, 32),
-        options={"num_warps": spec.num_warps, "num_stages": spec.num_stages},
+        options={
+            "num_warps": spec.num_warps, "num_stages": spec.num_stages,
+            **({} if spec.fp_fusion else {"enable_fp_fusion": False}),
+        },
     )
     cubin = compiled.asm["cubin"]
     ptx = compiled.asm["ptx"]

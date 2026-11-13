@@ -2,6 +2,8 @@
 
 This is the stack measured at the end of the November 2026 program (main `a81c176`). Every flag below is opt-in. The engine defaults are the conservative, earlier behaviour, so a bare `sm80-serve` is slower. See `STATUS.md`, "Current best serving stack", for the measured numbers.
 
+Since Unit DDDD (drafter hidden norm on device, measured 2026-11-10 at PCIe Gen2) the recommended split is `--pp-split 26`, with a 36-kernel layer-0 directory. Against the commit-restore binary at split 26 it measured c8 +3.6% and c16 +3.0% (`NEXT.md`, Unit DDDD). Without DDDD keep `--pp-split 28`.
+
 GPU work on VM131 needs an approved window; read [execution.md](execution.md) first.
 
 ## Artifacts
@@ -10,12 +12,12 @@ Build and export these once from a main checkout on VM131. Paths are relative to
 
 | Artifact | How | Notes |
 | --- | --- | --- |
-| `../build/kernels/layer0` | `tools/build_kernels.py --set layer0` in the `qwen38-pp2:rebuilt` image (mount the real `.local` as `/repo/.local` and set `TRITON_CACHE_DIR` there) | 35 kernels on main |
+| `../build/kernels/layer0` | `tools/build_kernels.py --set layer0` in the `qwen38-pp2:rebuilt` image (mount the real `.local` as `/repo/.local` and set `TRITON_CACHE_DIR` there) | 36 kernels |
 | `../build/kernels/qsa` | `tools/build_kernels.py --set qsa` | |
 | `../build/kernels/marlin_moe` | `tools/build_kernels.py --set marlin_moe` with `--env NVCC=/usr/local/cuda/bin/nvcc` | includes the warp align kernel |
 | `../build/kernels/marlin_dense` | `tools/build_kernels.py --set marlin_dense` with nvcc | wide tiles need this set |
-| `../.local/packages/layers0-27.ref.qep` | `tools/export_package.py --layers 0-27 --embedding --reference-weights` in the image (host Python lacks numpy) | rank 0 for `--pp-split 28` ([pp-split.md](pp-split.md)) |
-| `../.local/packages/layers24-47.ref.qep` | rank-1 package; the split loads its 28-47 subrange | |
+| `../.local/packages/layers0-27.ref.qep` | `tools/export_package.py --layers 0-27 --embedding --reference-weights` in the image (host Python lacks numpy) | rank 0 for `--pp-split 26` or `28` ([pp-split.md](pp-split.md)) |
+| `../.local/packages/layers24-47.ref.qep` | rank-1 package; the split loads its 26-47 subrange | |
 | `../.local/packages/mtp.ref.qep` | MTP drafter package ([mtp.md](mtp.md)) | |
 | `../.local/draft-ids-65536.json` | `tools/draft_vocab.py` (pruned 64k draft vocabulary) | |
 | `../.local/timing/w8a16-tuning-uu.json` | `layer0-run --tune` ([execution.md](execution.md)) | |
@@ -27,7 +29,7 @@ Multi-user (continuous batching with pipelined batched MTP); set `N` to the conc
 
 ```sh
 sm80-serve --listen 127.0.0.1:18431 --pp-peer on \
-  --pp-split 28 --rank0-package ../.local/packages/layers0-27.ref.qep \
+  --pp-split 26 --rank0-package ../.local/packages/layers0-27.ref.qep \
   --rank1-package ../.local/packages/layers24-47.ref.qep \
   --checkpoint-dir /mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4 \
   --kernels ../build/kernels/layer0 --qsa-kernels ../build/kernels/qsa \
@@ -51,7 +53,7 @@ For a dedicated single-user server, replace the last line with `--max-batch 1 --
 
 | Flag | Unit | Effect |
 | --- | --- | --- |
-| `--pp-split 28` | VVV | balances the two devices; c8 453.5 -> 495.0, c16 583.5 -> 625.2 |
+| `--pp-split 26` | VVV, DDDD | balances the two devices once the drafter's hidden rows stay on device 1 (Unit DDDD, measured 2026-11-10 at PCIe Gen2): on the DDDD binary split 26 gives c8 555.7 / 562.1 and c16 734.6 / 735.6, split 28 c8 546.9 / 542.1 / 544.1 and c16 708.0 / 713.6 / 707.7, split 25 c8 553.5 / 550.4 and c16 738.7 / 730.9. Before DDDD, split 28 was best (VVV at Gen1: c8 453.5 -> 495.0, c16 583.5 -> 625.2 against the default 24) |
 | `--moe-align warp` | YYY | align kernel 1.01 -> 0.38 ms per rank-0 step at 16 requests; c16 +1.8% |
 | `--gdn-kernels fused-batch` | UUU | exact; c8/c16 about +1% |
 | `--hc-kernels fused-exact` (with `hc_combine_norm`) | VV2/TTT | exact; fewer launches per layer |
