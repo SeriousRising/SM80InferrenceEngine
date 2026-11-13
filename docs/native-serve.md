@@ -109,7 +109,7 @@ Rules:
   token short of that prefix, and rounded down to a multiple of
   `--prefill-chunk`. With no hint, or a result of 0, nothing is shared:
   the members prefill separately and still start decode together.
-- The first member to arrive prefills the shared prefix in its slot;
+- Members are admitted in index order whatever their arrival order, so a group is reproducible run to run. The lowest index prefills the shared prefix in its slot;
   the other members' slots are copies of it, and each member then
   prefills only its own tail, ahead of requests admitted after the
   group.

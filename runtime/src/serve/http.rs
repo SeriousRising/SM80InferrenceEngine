@@ -977,11 +977,14 @@ fn enqueue_job(
 /// Submits a complete start group as one unit. `Ok` lists the admitted
 /// jobs (none when the group was refused); `Err` is a dead engine.
 fn admit_group(
-    members: Vec<WaitingMember>,
+    mut members: Vec<WaitingMember>,
     next_id: &mut u64,
     engine: &mut dyn BatchedEngine,
     detok: &std_mpsc::Sender<DetokMsg>,
 ) -> Result<Vec<ActiveJob>, ApiError> {
+    // Replies depend on a request's slot and batch row (near-tie rounding),
+    // so index order, not arrival order, keeps a group reproducible.
+    members.sort_by_key(|member| member.index);
     let hints: Vec<usize> = members
         .iter()
         .flat_map(|member| member.job.request.shared_prefixes.iter().copied())
@@ -3929,6 +3932,37 @@ mod tests {
         drop(jobs);
         assert!(!loop_thread.join().unwrap());
         detok_thread.join().unwrap();
+    }
+
+    #[test]
+    fn start_group_is_admitted_in_index_order_whatever_the_arrival_order() {
+        let (mut engine, _) = never_finish_engine();
+        let (detok, _detok_rx) = std_mpsc::channel();
+        let cancels: Vec<_> = (0..3).map(|_| live()).collect();
+        let members = [2, 0, 1]
+            .map(|index| {
+                let (job, _) = direct_job_with(
+                    Arc::clone(&cancels[index]),
+                    group_body("hi", "g", 3, index, ""),
+                );
+                WaitingMember {
+                    job,
+                    index,
+                    prompt_ids: vec![1, 2, 3],
+                    started: Instant::now(),
+                }
+            })
+            .into_iter()
+            .collect();
+        let mut next_id = 7;
+        let actives = admit_group(members, &mut next_id, &mut engine, &detok).unwrap();
+        assert_eq!(
+            actives.iter().map(|active| active.id).collect::<Vec<_>>(),
+            [7, 8, 9]
+        );
+        for (active, cancel) in actives.iter().zip(&cancels) {
+            assert!(Arc::ptr_eq(&active.cancel, cancel));
+        }
     }
 
     /// The wait bounds how long a group may stay incomplete, not how
