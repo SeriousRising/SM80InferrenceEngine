@@ -16,8 +16,9 @@ and `tools/bench_suite.py` can measure both end to end identically.
 | Route | Behavior |
 |---|---|
 | `GET /health` | `{"status":"ok","busy":bool,"inflight":n}` once the engine is loaded; **503** `{"status":"engine_dead",...}` after a fatal engine error (below) |
-| `GET /v1/models` | one model, id from `--model` (default `qwen3.8-flash-next`) |
+| `GET /v1/models` | one model, id from `--model` (default `qwen3.8-flash-next`); with `--max-batch` > 1 it also carries `"capabilities": {"synchronized_start": true}` |
 | `POST /v1/chat/completions` | chat template via the checkpoint tokenizer; streaming SSE or one JSON body; `usage` always set |
+| `POST /tokenize` | `--max-batch` > 1 only (404 otherwise): the chat request's rendered prompt as token ids (below) |
 | anything else | 404 JSON error |
 
 Request fields honored: `model` (must match the served id when present),
@@ -52,6 +53,84 @@ delta, a finish chunk, an optional usage chunk (`choices: []`, only with
 `stream_options.include_usage`), then `data: [DONE]`. This is the exact
 shape `tools/bench_chat.py` consumes (verified against `--mock-engine`
 locally: `first_generated_text_seconds`, usage, finish reason all land).
+
+### Start groups and `/tokenize` (`--max-batch` > 1, Unit FFFF)
+
+A client that sends N requests sharing a long prompt prefix can have the
+prefix prefilled once and all N start decoding together. The wire format
+is the one the qwen-parallel-lab client uses (docs/tensorfold-port.md).
+
+`POST /tokenize` takes a chat-completions body (`messages`,
+`chat_template_kwargs`; other chat fields are validated the same way and
+otherwise unused) and answers
+
+```json
+{"count": 4, "max_model_len": 4096, "tokens": [257, 97, 98, 99]}
+```
+
+`tokens` are the ids `/v1/chat/completions` would prefill for that body,
+generation prompt included (`add_generation_prompt` is ignored),
+`max_model_len` is `--max-context`. `max_tokens` above the context is
+accepted here (a chat request answers it with a 400), so a client can
+read `max_model_len` first and fit `max_tokens` to it. The request
+passes through the same queue limit as a chat request (429 when full)
+but takes no engine slot and is answered ahead of queued generations,
+at most 16 jobs between two scheduler steps.
+
+Two optional chat-completions fields:
+
+- `start_group: {"id": string, "count": int, "index": int}`: this request
+  is member `index` (0-based) of a group of `count` requests named `id`.
+- `shared_prefixes: [int]`: token positions up to which the group's
+  prompts may be shared. Only read on grouped requests.
+
+Rules:
+
+- Members wait in the server until all `count` have arrived. A group
+  still incomplete 10 s after its first member fails every waiting
+  member with a 400 (`start group "id" timed out: 2 of 3 members ...`).
+- A member refused on arrival (tokenizer failure, or prompt plus
+  `max_tokens` past the context) gets its own error and fails the
+  members already waiting with the same status (`start group "id"
+  failed: member 1 was rejected: ...`). Members that arrive later start a new group
+  under the same id, which times out.
+- A complete group is admitted when `count` slots are free, in arrival
+  order with other requests (its place is its first member's). It is
+  never partly admitted; requests that arrived after it wait behind it.
+  The 10 s limit does not apply to this wait.
+- A waiting group, complete or not, fails once one member's client is
+  gone (400, `a start group member disconnected before the group
+  started`). The worker notices at its next job or step, or at the
+  10 s deadline on an idle server. The group leaves the queue and its
+  id can be used again, but a late member of the failed attempt would
+  join a retry under the same id, so use a fresh id per attempt.
+- The shared prefix is the deepest `shared_prefixes` value, clamped to
+  the longest common token prefix of the members, kept at least one
+  token short of that prefix, and rounded down to a multiple of
+  `--prefill-chunk`. With no hint, or a result of 0, nothing is shared:
+  the members prefill separately and still start decode together.
+- Members are admitted in index order whatever their arrival order, so a group is reproducible run to run. The lowest index prefills the shared prefix in its slot;
+  the other members' slots are copies of it, and each member then
+  prefills only its own tail, ahead of requests admitted after the
+  group.
+- No member decodes until every member has finished prefill. Each
+  member's first token is held until then, so all first tokens leave in
+  the same scheduler step. Other requests keep decoding meanwhile.
+- Until that step, a member that disconnects takes the whole group
+  with it: the others end with the same 400 as a waiting group. A slot
+  that cannot be forked ends every member with a 500 (`the start group
+  failed before its first decode round ...`). Both are an SSE error
+  event on a streaming request. After that step, members are ordinary
+  independent requests.
+- Each member's text and `usage` equal the same request sent alone.
+
+400s: a malformed `start_group` or `shared_prefixes`; `count` above
+`--max-batch` (so every grouped request with `count` > 1 is a 400 on a
+serial server); an `index` already taken in its group; a `count` that
+differs from the group's first member. The last two reject only the
+offending request; the group keeps waiting.
+
+`tools/bench_branches.py --group` drives this flow.
 
 ## Design
 
@@ -183,6 +262,16 @@ locally: `first_generated_text_seconds`, usage, finish reason all land).
   an engine error stays fatal with its own message in the 500 body
   and the SSE error event after the queued deltas — see
   batched-serving.md stage 8.
+- Start groups (Unit FFFF). `serve::engine`: each member's tokens equal
+  its solo run for 2, 3 and 12 members across MTP, pipelined MTP and
+  batched prefill; prefill rows equal the cut plus the tails on the
+  solo chunk grid; one release step and one first decode round while
+  another request keeps decoding; the cut rules; cancel before and
+  after decode, fork failure, and all-or-nothing admission.
+  `serve::http`: field 400s, `/tokenize`, the capability flag, group
+  text and usage equal to sequential requests, a group waiting for its
+  slots, the incomplete-group timeout and a failed group's errors.
+  `executor`: `BatchedMtpBackend::fork` on the mock driver.
 - `sm80-frontend`: upstream 400/429 pass through unchanged (status,
   body, `Retry-After`) while 5xx stays 502; the reservation reads
   `max_completion_tokens` with precedence over `max_tokens`.

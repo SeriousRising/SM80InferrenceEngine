@@ -4,13 +4,17 @@
 Reports time to first text per branch, the group interval (first request sent to
 last reply finished) and aggregate completion tokens per second over that interval.
 `--solo` sends the same requests one at a time, for an ids comparison.
+`--group` tokenizes every branch first, then sends them as one start group that
+shares the common token prefix (sm80-serve --max-batch >= branches).
 """
 
 import argparse
 import concurrent.futures as cf
 import json
 import time
+import urllib.error
 import urllib.request
+import uuid
 
 TASKS = [
     "Summarize the document above in five bullet points.",
@@ -33,12 +37,17 @@ TASKS = [
 
 
 def parse_sse(lines):
-    """Returns (text, usage, seconds to first text) from an iterable of SSE byte lines."""
+    """Returns (text, usage, seconds to first text) from an iterable of SSE byte lines.
+
+    A server error event (a start group that failed after admission) raises with its text.
+    """
     start, first, text, usage = time.monotonic(), None, [], None
     for line in lines:
         if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
             continue
         event = json.loads(line[6:])
+        if "error" in event:
+            raise RuntimeError(f"server error: {json.dumps(event['error'])}")
         usage = event.get("usage") or usage
         for choice in event.get("choices", []):
             delta = choice.get("delta", {}).get("content")
@@ -48,22 +57,48 @@ def parse_sse(lines):
     return "".join(text), usage, first
 
 
-def ask(args, prefix, index):
-    body = {
+def common_prefix(lists):
+    """Length of the longest prefix every list shares."""
+    length = 0
+    for column in zip(*lists):
+        if any(item != column[0] for item in column):
+            break
+        length += 1
+    return length
+
+
+def request_for(url, body):
+    return urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
+
+
+def body_for(args, prefix, index):
+    task = 0 if args.same_task else index
+    return {
         "model": args.model,
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": False},
         "max_tokens": args.max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "messages": [{"role": "user", "content": f"{prefix}\n\nBRANCH TASK {index}: {TASKS[index]}"}],
+        "messages": [{"role": "user", "content": f"{prefix}\n\nBRANCH TASK {task}: {TASKS[task]}"}],
     }
-    request = urllib.request.Request(
-        args.base_url + "/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"}
-    )
+
+
+def tokenize(args, body):
+    # /tokenize sits at the server root, beside /v1.
+    url = args.base_url.removesuffix("/v1") + "/tokenize"
+    with urllib.request.urlopen(request_for(url, body), timeout=args.timeout) as response:
+        return json.load(response)["tokens"]
+
+
+def ask(args, prefix, index, extra):
+    request = request_for(args.base_url + "/chat/completions", {**body_for(args, prefix, index), **extra})
     start = time.monotonic()
-    with urllib.request.urlopen(request, timeout=args.timeout) as response:
-        text, usage, first = parse_sse(response)
+    try:
+        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+            text, usage, first = parse_sse(response)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"branch {index}: HTTP {error.code}: {error.read().decode(errors='replace')}") from error
     return {
         "index": index,
         "text": text,
@@ -83,18 +118,38 @@ def main():
     parser.add_argument("--branches", type=int, default=12, choices=range(1, len(TASKS) + 1))
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--timeout", type=float, default=1800)
-    parser.add_argument("--solo", action="store_true", help="send the branches one at a time")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--solo", action="store_true", help="send the branches one at a time")
+    mode.add_argument("--group", action="store_true", help="send the branches as one shared-prefix start group")
+    parser.add_argument("--same-task", action="store_true", help="every branch sends the same prompt, so replies must match")
+    parser.add_argument("--no-share", action="store_true", help="with --group: start together but send no shared_prefixes")
+    parser.add_argument("--align-tokens", type=int, default=0, help="shorten the prefix until branch 0's prompt is a multiple of N tokens")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
     prefix = open(args.prefix_file, encoding="utf-8").read()[: args.prefix_chars]
+    while args.align_tokens and len(tokenize(args, body_for(args, prefix, 0))) % args.align_tokens:
+        prefix = prefix[:-1]
+    extras, shared = [{} for _ in range(args.branches)], None
+    if args.group:
+        shared = common_prefix([tokenize(args, body_for(args, prefix, i)) for i in range(args.branches)])
+        group = uuid.uuid4().hex
+        extras = [
+            {"shared_prefixes": [shared], "start_group": {"id": group, "count": args.branches, "index": i}}
+            for i in range(args.branches)
+        ]
+        if args.no_share:
+            for extra in extras:
+                del extra["shared_prefixes"]
     start = time.monotonic()
     with cf.ThreadPoolExecutor(1 if args.solo else args.branches) as pool:
-        branches = list(pool.map(lambda i: ask(args, prefix, i), range(args.branches)))
+        branches = list(pool.map(lambda i: ask(args, prefix, i, extras[i]), range(args.branches)))
     interval = time.monotonic() - start
     tokens = sum(b["completion_tokens"] for b in branches)
     summary = {
-        "mode": "solo" if args.solo else "concurrent",
+        "mode": "solo" if args.solo else "group" if args.group else "concurrent",
+        "shared_prefix_tokens": None if args.no_share else shared,
+        "prefix_chars": len(prefix),
         "branches": args.branches,
         "prompt_tokens": [b["prompt_tokens"] for b in branches],
         "completion_tokens": tokens,
@@ -102,6 +157,8 @@ def main():
         "aggregate_tok_s": tokens / interval,
         "first_text_s": [b["first_text_s"] for b in branches],
     }
+    if args.same_task:
+        summary["replies_identical"] = len({b["text"] for b in branches}) == 1
     json.dump({"summary": summary, "branches": branches}, open(args.output, "w"), indent=1)
     print(json.dumps(summary))
 
@@ -109,4 +166,10 @@ def main():
 if __name__ == "__main__":
     sample = [b'data: {"choices":[{"delta":{"content":"a"}}]}\n', b"\n", b'data: {"choices":[],"usage":{"x":1}}\n', b"data: [DONE]\n"]
     assert parse_sse(sample)[:2] == ("a", {"x": 1})
+    assert common_prefix([[1, 2, 3], [1, 2, 4], [1, 2]]) == 2 and common_prefix([[1], [2]]) == 0
+    try:
+        parse_sse([b'data: {"error":{"message":"the start group failed"}}\n'])
+        raise AssertionError("an SSE error event must raise")
+    except RuntimeError as error:
+        assert "the start group failed" in str(error)
     main()

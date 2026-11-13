@@ -18,6 +18,19 @@ pub struct ChatRequest {
     pub stream: bool,
     pub include_usage: bool,
     pub chat_template_kwargs: Option<Value>,
+    /// Batched mode only: start this request with the rest of its group.
+    pub start_group: Option<StartGroup>,
+    /// Token positions up to which the group's prompts may be shared.
+    pub shared_prefixes: Vec<usize>,
+}
+
+/// `start_group` of a chat request: member `index` of `count` requests
+/// that prefill a shared prefix once and enter decode together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartGroup {
+    pub id: String,
+    pub count: usize,
+    pub index: usize,
 }
 
 /// An error that maps straight onto an HTTP status + OpenAI error body.
@@ -225,6 +238,42 @@ pub fn parse_chat_request(
         }
     };
 
+    let start_group = match obj.get("start_group") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let id = value.get("id").and_then(Value::as_str);
+            let field = |key: &str| value.get(key).and_then(Value::as_u64);
+            match (id, field("count"), field("index")) {
+                (Some(id), Some(count), Some(index)) if !id.is_empty() && index < count => {
+                    Some(StartGroup {
+                        id: id.to_owned(),
+                        count: count as usize,
+                        index: index as usize,
+                    })
+                }
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "start_group must be {id: nonempty string, count: integer, index: integer below count}",
+                    ));
+                }
+            }
+        }
+    };
+    let shared_prefixes = match obj.get("shared_prefixes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_u64().map(|position| position as usize))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| {
+                ApiError::bad_request("shared_prefixes must be a list of token positions")
+            })?,
+    };
+
     if !allow_nongreedy_as_greedy {
         reject_sampling(obj)?;
     }
@@ -274,6 +323,8 @@ pub fn parse_chat_request(
         stream,
         include_usage,
         chat_template_kwargs,
+        start_group,
+        shared_prefixes,
     })
 }
 
@@ -344,11 +395,20 @@ pub fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
     })
 }
 
-pub fn models_json(model: &str, created: u64) -> Value {
-    json!({
-        "object": "list",
-        "data": [{"id": model, "object": "model", "created": created, "owned_by": "sm80-native"}],
-    })
+/// `synchronized_start` advertises start groups (batched mode); without
+/// it the listing is unchanged.
+pub fn models_json(model: &str, created: u64, synchronized_start: bool) -> Value {
+    let mut entry =
+        json!({"id": model, "object": "model", "created": created, "owned_by": "sm80-native"});
+    if synchronized_start {
+        entry["capabilities"] = json!({"synchronized_start": true});
+    }
+    json!({"object": "list", "data": [entry]})
+}
+
+/// `POST /tokenize` reply, with the field names vLLM uses.
+pub fn tokenize_json(tokens: &[i64], max_model_len: usize) -> Value {
+    json!({"count": tokens.len(), "max_model_len": max_model_len, "tokens": tokens})
 }
 
 pub fn completion_json(

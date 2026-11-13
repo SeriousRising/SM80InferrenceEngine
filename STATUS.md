@@ -1,5 +1,22 @@
 # Status — 2026-11-05
 
+## 2026-11-13: shared-prefix start groups (Units FFFF and GGGG, PR open)
+
+Twelve requests that share an 8,782-token prompt prefix now finish in 19.1-20.7 s instead of 145.6 s: **265.5 and 288.0 tok/s aggregate against 38.6 unshared** on VM131 at PCIe Gen2 (`--pp-split 26 --max-context 16384 --max-batch 16`, best flags, 512 max tokens per branch, greedy, thinking off; `tools/bench_branches.py`; `baselines/2026-11-13-branch-groups-shared.json`). First text reaches every member at 10.1-11.3 s, within 6 ms of each other, where the last unshared request waits 141.7 s. About 9 s of the group's time is the one shared prefill at roughly 960 prompt tok/s, so prefill speed is the next lever for this workload.
+
+A client marks requests with `start_group {id, count, index}` and `shared_prefixes [tokens]` on `/v1/chat/completions`. `POST /tokenize` returns the rendered prompt ids, and `/v1/models` advertises `capabilities.synchronized_start` (batched mode only; contract in `docs/native-serve.md`, design in `docs/tensorfold-port.md`). The server waits for all members, prefills the common prefix once in the lowest-index member's slots, forks that state into the others (Unit EEEE), prefills the tails, and holds every member's first token until all are ready. The cut is the common token prefix capped by the hint, at most one token short of it, rounded down to `--prefill-chunk`.
+
+Evidence on the GPUs:
+- **The fork is exact.** Twelve identical prompts of exactly 8,800 tokens, run once as a shared-prefix group and once as a group whose members each prefill independently, give the same reply member by member (12 of 12, 5,826 completion tokens each run). The cut at 8,720 tokens exercises the compressed attention blocks.
+- **Grouped runs are reproducible.** Two passes of the 12-member group give identical replies on all 12 members. This holds only because members are admitted in index order: with arrival-order admission (one intermediate build) the passes differed on all 12 and the control mismatched on two members that had swapped places.
+- **Replies depend on slot and batch row.** Within one run the 12 identical prompts give 6 distinct replies, with and without the fork. Group replies agree with solo replies for only 89-952 characters. This is the near-tie class already recorded for concurrent serving; these divergences were not margin-checked.
+- **Ordinary serving is unchanged.** Alternating A/B against the main-path binary, two server starts each: c1 169.2 / 169.8 vs 169.1 / 169.7, c8 548.1 / 554.5 vs 553.2 / 551.6, c16 731.0 / 743.5 vs 731.4 / 734.8, serial c1 165.2 vs 165.2 (one start). Solo replies identical in all five comparisons, reset PASS. The A/B ran on 69f7474; the two later commits change group admission order, one test and docs.
+- `--max-context 16384` loads with 50.3 / 46.6 GiB used of 64.
+
+Rust gate on fd6beff: 456 passed, 19 ignored, fmt and clippy clean. Worker: Fable 5.2 medium, one build round and one fix round. Review: Fable 5.2 high, two rounds (round 1: two mediums, a dead group blocking the queue and five surviving mutations; round 2: one test that did not exercise its bug), all applied. The index-order fix came after round 2 and has not been reviewed.
+
+Open: a member that arrives after its group already failed waits out the 10 s timeout; the 16-jobs-per-pass drain cap has no test; `reasoning_effort` is ignored; the lab's Oh My Pi harness has not been run against this server.
+
 ## 2026-11-13: slot fork for shared-prefix branch groups (Unit EEEE, CPU complete)
 
 `Layer0Executor::fork`, `BatchedGenerator::fork` and `BatchedMtpDrafter::fork` copy one committed request slot into a freshly acquired slot on rank 0, rank 1 and the drafter. The copy is device-to-device on the executor's own stream: GDN `conv` and the live `recurrent` row, PLE `state`, QSA `key`/`value` rows up to the committed position, the closed `compressed` blocks and the `ring`, plus the host position fields. No kernel, flag or default path changed, and serving does not call it yet. It is the primitive under Unit FFFF (group scheduling, `start_group`, `shared_prefixes`); spec in `docs/tensorfold-port.md`.

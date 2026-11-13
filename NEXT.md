@@ -12,7 +12,16 @@ Ranked findings, rig state and hardware facts: docs/perf-audit-2026-11-09.md. No
 
 ## TensorFold port (2026-11-13): shared-prefix branch groups
 
-Cody asked to port the TensorFold / RTX 5090 lab work for Flash Next NVFP4. Evidence, design and units EEEE-HHHH: docs/tensorfold-port.md (the ids moved up one letter because DDDD is PR #4). Subagent model rules: AGENTS.md. Cody confirmed the scope on 2026-11-13 (parallel decode plus prompt reuse) and granted the GPUs for as long as needed. Unit EEEE (slot fork, CPU only) is on `t3/slot-fork`: Opus 5.5 medium worker, one worker round, Fable 5.2 review round 1 running. Next step: Unit FFFF (group scheduling and HTTP surface), then the GPU gate GGGG.
+Cody asked to port the TensorFold / RTX 5090 lab work for Flash Next NVFP4 and confirmed the scope (parallel decode plus prompt reuse). Evidence, design and units: docs/tensorfold-port.md. Subagent model rules: AGENTS.md. GPUs granted for this port for as long as needed (2026-11-13).
+
+| id | unit | state | model, effort, rounds |
+|---|---|---|---|
+| EEEE | Slot fork on both ranks and the drafter | merged (PR #6) | worker Opus 5.5 medium, 1 round; review Fable 5.2 high, 1 round |
+| FFFF | Start groups: `start_group`, `shared_prefixes`, `/tokenize`, capability flag, scheduler barrier | PR open on `t3/branch-groups` | worker Fable 5.2 medium, 1 build + 1 fix round; review Fable 5.2 high, 2 rounds |
+| GGGG | GPU gate: 12 branches on an 8,782-token prefix, 38.6 -> 265.5 / 288.0 tok/s; fork exact; ordinary serving unchanged | done, numbers in STATUS.md | orchestrator |
+| HHHH | Confidence-based MTP stop rule (TensorFold stops a chain when the product of draft probabilities falls below 0.4) | not started | - |
+
+Next step: after Cody merges the FFFF PR, pick between (a) rank-overlapped prefill in the batched path, since the one shared prefill is now about 9 of a group's 19 s and Unit FFF cut long-prompt prefill by a third in the serial path, (b) running the lab's Oh My Pi harness against `sm80-serve` (needs `reasoning_effort` handling and probably non-greedy acceptance), (c) Unit HHHH. Blockers: none.
 
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 
