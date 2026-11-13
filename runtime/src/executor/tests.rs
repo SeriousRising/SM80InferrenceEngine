@@ -13454,3 +13454,425 @@ fn perf_probe_checks_final_streams_and_last_moe_output() {
         assert!(error.to_string().contains(message), "{error}");
     }
 }
+
+/// Launches, uploads, downloads and peer copies recorded while `step` ran.
+type StepTrace = (
+    Vec<mock::LaunchRecord>,
+    Vec<Vec<u8>>,
+    Vec<usize>,
+    Vec<mock::DeviceCopy>,
+);
+
+fn traced<T>(step: impl FnOnce() -> T) -> (T, StepTrace) {
+    mock::clear_launches();
+    mock::clear_uploads();
+    mock::clear_peer_copies();
+    let output = step();
+    let trace = (
+        mock::launches(),
+        mock::upload_contents(),
+        mock::downloads(),
+        mock::peer_copies(),
+    );
+    (output, trace)
+}
+
+/// The copies `fork` must queue on `executor` for a source in slot `from`
+/// committed at `position` with live recurrent row `recurrent`, as
+/// (source, destination, bytes).
+fn expected_fork_copies(
+    executor: &Layer0Executor<'_>,
+    (from, to): (usize, usize),
+    position: usize,
+    recurrent: usize,
+) -> Vec<(u64, u64, usize)> {
+    let mut copies = Vec::new();
+    let mut push = |base: u64, width: usize, stride: usize, offset: usize, len: usize| {
+        if len > 0 {
+            copies.push((
+                base + ((from * stride + offset) * width) as u64,
+                base + ((to * stride + offset) * width) as u64,
+                len * width,
+            ));
+        }
+    };
+    let rows = position + 1;
+    for pool in &executor.states {
+        match pool {
+            LayerPools::Gdn(pool) => {
+                let conv = CONV_DIM * 7;
+                push(pool.conv.address(), 2, conv, conv, conv);
+                let row = MAX_TOKENS * RECURRENT_STATE_ELEMENTS;
+                push(
+                    pool.recurrent.address(),
+                    4,
+                    row,
+                    (1 + recurrent) * RECURRENT_STATE_ELEMENTS,
+                    RECURRENT_STATE_ELEMENTS,
+                );
+            }
+            LayerPools::Qsa(caches) => {
+                let context = executor.qsa.as_ref().unwrap().max_context;
+                for buffer in [&caches.key, &caches.value] {
+                    push(buffer.address(), 2, context * QSA_ROW, 0, rows * QSA_ROW);
+                }
+                push(
+                    caches.compressed.address(),
+                    2,
+                    context / COMPRESS_RATIO * INDEX_DIM,
+                    0,
+                    rows / COMPRESS_RATIO * INDEX_DIM,
+                );
+                push(
+                    caches.ring.address(),
+                    2,
+                    RING * INDEX_DIM,
+                    0,
+                    RING * INDEX_DIM,
+                );
+            }
+        }
+    }
+    if let Some(ple) = &executor.ple {
+        let len = PLE_STATE_ELEMENTS;
+        push(ple.state.address(), 2, len, len, len);
+    }
+    copies
+}
+
+fn sorted_copies(copies: &[mock::DeviceCopy]) -> Vec<(u64, u64, usize)> {
+    let mut copies: Vec<_> = copies
+        .iter()
+        .map(|copy| (copy.source, copy.destination, copy.bytes))
+        .collect();
+    copies.sort();
+    copies
+}
+
+/// Prefills [1..=6] as one final-state-only chunk (committed position 5,
+/// an open QSA group, live recurrent row 0), then, with `verify`, one MTP
+/// verify accepting both drafts (position 8, live recurrent row 2).
+fn fork_prefix(
+    generator: &mut generate::BatchedGenerator<'_, '_>,
+    request: generate::BatchedRequest,
+    verify: bool,
+) {
+    generator
+        .prefill_chunk_mtp(request, &[1, 2, 3, 4, 5, 6])
+        .unwrap();
+    assert_eq!(generator.committed_positions(request).unwrap(), (5, 5));
+    if verify {
+        queue_verify_argmax(generator, &[3, 4, 5]);
+        let outcome = generator.verify_step(&[(request, 0, &[3, 4])]).unwrap();
+        assert_eq!(outcome[0].accepted.count, 2);
+    }
+}
+
+struct ForkRun {
+    target_traces: Vec<StepTrace>,
+    target_tokens: Vec<i32>,
+    target_positions: Vec<(i64, i64)>,
+    /// Rank 0's PLE n-gram context; the mock PLE table gathers equal rows
+    /// for any context, so the traces alone do not pin it.
+    target_ngram: [i64; 2],
+    source_traces: Vec<StepTrace>,
+    source_positions: Vec<(i64, i64)>,
+}
+
+/// Slot 0 holds a filler, slot 1 the source (prefix only), slot 2 the
+/// target: forked from the source, or admitted and given the same prefix.
+/// Then target and source alternate a tail of prefill, decode and verify
+/// steps; each step's trace is recorded.
+fn fork_or_solo_run(peer: bool, verify: bool, fork: bool) -> ForkRun {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator_opts(&ctx0, &ctx1, peer, false, true);
+    mock::enable_upload_contents();
+    let _filler = generator.admit().unwrap();
+    let source = generator.admit().unwrap();
+    fork_prefix(&mut generator, source, verify);
+    mock::clear_device_copies();
+    let target = if fork {
+        let target = generator.fork(source).unwrap();
+        let position = if verify { 8 } else { 5 };
+        let recurrent = if verify { 2 } else { 0 };
+        let mut expected = Vec::new();
+        expected.extend(expected_fork_copies(
+            generator.rank0_executor(),
+            (1, 2),
+            position,
+            recurrent,
+        ));
+        expected.extend(expected_fork_copies(
+            generator.rank1_executor(),
+            (1, 2),
+            position,
+            recurrent,
+        ));
+        expected.sort();
+        assert_eq!(
+            sorted_copies(&mock::device_copies()),
+            expected,
+            "peer={peer} verify={verify}"
+        );
+        target
+    } else {
+        let target = generator.admit().unwrap();
+        fork_prefix(&mut generator, target, verify);
+        target
+    };
+    assert_eq!(target.rank0.slot_index(), 2);
+    assert_eq!(target.rank1.slot_index(), 2);
+    let mut run = ForkRun {
+        target_traces: Vec::new(),
+        target_tokens: Vec::new(),
+        target_positions: vec![generator.committed_positions(target).unwrap()],
+        target_ngram: generator.rank0_executor().slots[2].ngram_context,
+        source_traces: Vec::new(),
+        source_positions: Vec::new(),
+    };
+    let step = |generator: &mut generate::BatchedGenerator<'_, '_>,
+                request: generate::BatchedRequest,
+                kind: usize|
+     -> (Vec<i32>, StepTrace) {
+        traced(|| match kind {
+            0 => vec![
+                generator
+                    .prefill_chunk_mtp(request, &[5, 6, 7])
+                    .unwrap()
+                    .next_token,
+            ],
+            1 => generator.decode_step(&[(request, 3)]).unwrap(),
+            _ => {
+                queue_verify_argmax(generator, &[0; 4]);
+                let outcome = generator.verify_step(&[(request, 4, &[0, 0, 0])]).unwrap();
+                outcome[0].accepted.emitted.clone()
+            }
+        })
+    };
+    for kind in 0..3 {
+        let (tokens, trace) = step(&mut generator, target, kind);
+        run.target_tokens.extend(tokens);
+        run.target_traces.push(trace);
+        run.target_positions
+            .push(generator.committed_positions(target).unwrap());
+        let (_, trace) = step(&mut generator, source, kind);
+        run.source_traces.push(trace);
+        run.source_positions
+            .push(generator.committed_positions(source).unwrap());
+        // Stepping the source leaves the target where its own step put it.
+        assert_eq!(
+            generator.committed_positions(target).unwrap(),
+            *run.target_positions.last().unwrap()
+        );
+    }
+    run
+}
+
+#[test]
+fn batched_generator_fork_continues_exactly_like_a_solo_request() {
+    for peer in [false, true] {
+        for verify in [false, true] {
+            let solo = fork_or_solo_run(peer, verify, false);
+            let forked = fork_or_solo_run(peer, verify, true);
+            let label = format!("peer={peer} verify={verify}");
+            assert_eq!(forked.target_positions, solo.target_positions, "{label}");
+            assert_eq!(forked.target_tokens, solo.target_tokens, "{label}");
+            assert_eq!(forked.target_ngram, solo.target_ngram, "{label}");
+            assert_ne!(solo.target_ngram, [0; 2], "{label}");
+            for (step, (fork, solo)) in forked
+                .target_traces
+                .iter()
+                .zip(&solo.target_traces)
+                .enumerate()
+            {
+                assert!(!fork.0.is_empty());
+                assert_eq!(fork, solo, "target step {step}: {label}");
+            }
+            // The source after the fork behaves as if the fork never happened.
+            assert_eq!(forked.source_positions, solo.source_positions, "{label}");
+            for (step, (fork, solo)) in forked
+                .source_traces
+                .iter()
+                .zip(&solo.source_traces)
+                .enumerate()
+            {
+                assert_eq!(fork, solo, "source step {step}: {label}");
+            }
+        }
+    }
+}
+
+/// Free slots, counted by admitting until the generator refuses.
+fn free_batched_slots(generator: &mut generate::BatchedGenerator<'_, '_>) -> usize {
+    let mut held = Vec::new();
+    while let Ok(request) = generator.admit() {
+        held.push(request);
+    }
+    let free = held.len();
+    for request in held {
+        generator.release(request).unwrap();
+    }
+    free
+}
+
+#[test]
+fn batched_generator_fork_failures_leak_no_slot() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator(&ctx0, &ctx1, false, false);
+    let source = generator.admit().unwrap();
+    generator.prefill_chunk(source, &[1, 2, 3]).unwrap();
+    let free = free_batched_slots(&mut generator);
+    assert_eq!(free, MAX_REQUESTS - 1);
+
+    // No free slot.
+    let held: Vec<_> = (0..free).map(|_| generator.admit().unwrap()).collect();
+    assert!(matches!(
+        generator.fork(source),
+        Err(ExecutorError::SlotExhausted)
+    ));
+    for request in held {
+        generator.release(request).unwrap();
+    }
+    assert_eq!(free_batched_slots(&mut generator), free);
+
+    // An injected copy failure.
+    mock::fail_once(Operation::CopyDeviceToDevice);
+    assert!(generator.fork(source).is_err());
+    assert_eq!(free_batched_slots(&mut generator), free);
+
+    // Rank 0 forks, rank 1 rejects a stale handle: rank 0's slot is released.
+    let stale = generator.admit().unwrap();
+    generator.release(stale).unwrap();
+    let mixed = generate::BatchedRequest {
+        rank0: source.rank0,
+        rank1: stale.rank1,
+    };
+    assert!(generator.fork(mixed).is_err());
+    assert_eq!(free_batched_slots(&mut generator), free);
+
+    // A stale (released) source.
+    assert!(generator.fork(stale).is_err());
+    assert_eq!(free_batched_slots(&mut generator), free);
+
+    // The generator still forks afterwards.
+    let fork = generator.fork(source).unwrap();
+    assert_eq!(generator.committed_positions(fork).unwrap(), (2, 2));
+    assert_eq!(free_batched_slots(&mut generator), free - 1);
+    generator.release(fork).unwrap();
+    generator.release(source).unwrap();
+}
+
+#[test]
+fn fork_rejects_a_pending_source_and_copies_the_live_recurrent_row() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut executor = load(&ctx, &package, &directory);
+    let _filler = executor.acquire().unwrap();
+    let source = executor.acquire().unwrap();
+    executor.step(&[decode(source, 5)]).unwrap();
+    assert!(matches!(
+        executor.fork(source),
+        Err(ExecutorError::StepPending)
+    ));
+    assert_eq!(
+        executor.slots.iter().filter(|slot| slot.is_free()).count(),
+        MAX_REQUESTS - 2
+    );
+    executor.commit(source, 3).unwrap();
+    mock::clear_device_copies();
+    let fork = executor.fork(source).unwrap();
+    assert_eq!(fork.slot_index(), 2);
+    assert_eq!(sorted_copies(&mock::device_copies()), {
+        let mut expected = expected_fork_copies(&executor, (1, 2), 4, 3);
+        expected.sort();
+        expected
+    });
+    let (copied, original) = (executor.slots[2], executor.slots[1]);
+    assert_eq!(copied.state, SlotState::Ready);
+    assert_eq!(
+        (
+            copied.position,
+            copied.recurrent_index,
+            copied.ngram_context
+        ),
+        (
+            original.position,
+            original.recurrent_index,
+            original.ngram_context
+        )
+    );
+    assert_eq!((copied.position, copied.recurrent_index), (4, 3));
+    // The fork's next decode reads its own live row, staged like the source's.
+    executor.step(&[decode(fork, 1)]).unwrap();
+    assert_eq!(
+        executor.staging.recurrent_accepted.as_slice().unwrap()[0],
+        4
+    );
+    assert_eq!(executor.staging.conv_indices.as_slice().unwrap()[0], 3);
+}
+
+#[test]
+fn batched_mtp_drafter_fork_copies_base_position_and_isolates_slots() {
+    let multi = |rows: usize| vec![0u16; rows * HC_WIDTH];
+    let run = |fork: bool| {
+        let ctx = context();
+        let mut drafter = batched_test_drafter(&ctx);
+        mock::enable_upload_contents();
+        let _filler = drafter.admit().unwrap();
+        let source = drafter.admit().unwrap();
+        let prefix = |drafter: &mut super::mtp::BatchedMtpDrafter<'_>, request| {
+            drafter.absorb(request, &[1, 2, 3], &multi(3)).unwrap();
+            drafter
+                .draft_after_target(request, &[4, 5], &multi(2), 2)
+                .unwrap();
+        };
+        prefix(&mut drafter, source);
+        let target = if fork {
+            let target = drafter.fork(source).unwrap();
+            assert_eq!(drafter.base_position(target), drafter.base_position(source));
+            assert_eq!(
+                drafter.committed_position(target).unwrap(),
+                drafter.committed_position(source).unwrap()
+            );
+            target
+        } else {
+            let target = drafter.admit().unwrap();
+            prefix(&mut drafter, target);
+            target
+        };
+        assert_eq!(target.slot_index(), 2);
+        let mut observed = vec![(
+            drafter.base_position(target),
+            drafter.committed_position(target).unwrap(),
+        )];
+        let mut traces = Vec::new();
+        for (request, ids) in [(target, [6, 7]), (source, [1, 2]), (target, [3, 4])] {
+            let (_, trace) = traced(|| drafter.absorb(request, &ids, &multi(2)).unwrap());
+            traces.push(trace);
+            for request in [target, source] {
+                observed.push((
+                    drafter.base_position(request),
+                    drafter.committed_position(request).unwrap(),
+                ));
+            }
+        }
+        (observed, traces)
+    };
+    let (solo, solo_traces) = run(false);
+    let (forked, forked_traces) = run(true);
+    assert_eq!(forked, solo);
+    assert_eq!(
+        forked[0],
+        (4, 5),
+        "base and speculative position both copied"
+    );
+    for (step, (fork, solo)) in forked_traces.iter().zip(&solo_traces).enumerate() {
+        assert!(!fork.0.is_empty());
+        assert_eq!(fork, solo, "step {step}");
+    }
+}

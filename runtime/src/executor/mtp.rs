@@ -553,6 +553,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         Ok(request)
     }
 
+    /// Forks `source`'s drafter slot and `base_position` into a fresh slot.
+    pub fn fork(&mut self, source: Request) -> Result<Request, ExecutorError> {
+        let request = self.executor.fork(source)?;
+        self.base_positions[request.slot_index()] = self.base_positions[source.slot_index()];
+        Ok(request)
+    }
+
     pub fn release(&mut self, request: Request) -> Result<(), ExecutorError> {
         self.executor.release(request)
     }
