@@ -98,9 +98,12 @@ Rules:
   order with other requests (its place is its first member's). It is
   never partly admitted; requests that arrived after it wait behind it.
   The 10 s limit does not apply to this wait.
-- A waiting group, complete or not, fails as soon as one member's
-  client is gone (400, `a start group member disconnected before the
-  group started`). It leaves the queue and its id can be used again.
+- A waiting group, complete or not, fails once one member's client is
+  gone (400, `a start group member disconnected before the group
+  started`). The worker notices at its next job or step, or at the
+  10 s deadline on an idle server. The group leaves the queue and its
+  id can be used again, but a late member of the failed attempt would
+  join a retry under the same id, so use a fresh id per attempt.
 - The shared prefix is the deepest `shared_prefixes` value, clamped to
   the longest common token prefix of the members, kept at least one
   token short of that prefix, and rounded down to a multiple of

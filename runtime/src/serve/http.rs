@@ -3888,9 +3888,16 @@ mod tests {
                 (cancel, events)
             })
             .collect();
-        for (cancel, _) in &clients {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        // The channel is FIFO, so the probe's reply means all four are
+        // parked as one complete group before any client leaves.
+        let (mut probe, mut probe_events) = direct_job(live());
+        probe.tokenize_only = true;
+        jobs.send(probe).unwrap();
+        assert!(matches!(
+            next_event(&mut probe_events),
+            Some(Event::Tokenized(_))
+        ));
+        clients[3].0.store(true, Ordering::Relaxed);
         for (_, events) in clients {
             match drain(events).as_slice() {
                 [Event::Failed(error)] => {
