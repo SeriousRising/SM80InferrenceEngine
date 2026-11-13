@@ -1,5 +1,13 @@
 # Status — 2026-11-05
 
+## 2026-11-13: slot fork for shared-prefix branch groups (Unit EEEE, CPU complete)
+
+`Layer0Executor::fork`, `BatchedGenerator::fork` and `BatchedMtpDrafter::fork` copy one committed request slot into a freshly acquired slot on rank 0, rank 1 and the drafter. The copy is device-to-device on the executor's own stream: GDN `conv` and the live `recurrent` row, PLE `state`, QSA `key`/`value` rows up to the committed position, the closed `compressed` blocks and the `ring`, plus the host position fields. No kernel, flag or default path changed, and serving does not call it yet. It is the primitive under Unit FFFF (group scheduling, `start_group`, `shared_prefixes`); spec in `docs/tensorfold-port.md`.
+
+Mock tests show a forked request continuing exactly like a solo request that processed the same tokens (launch arguments, uploads, downloads, peer copies, tokens, positions) in host and peer modes, from an open and a closed QSA compression group, after a prefill commit and after an MTP verify commit. Failures leak no slot. Rust gate on the head merged with main: 433 passed, 19 ignored, fmt and clippy clean. Worker: Opus 5.5 medium, one round. Review: Fable 5.2 high, one round, 15 mutations, one survivor (compressed-block count at a closed group) now caught by the added case.
+
+Not verified: the mock holds no device memory, so byte-level equality with a solo run needs the GPU gate (Unit GGGG). Compressed blocks are only read above about 2,048 positions, so that gate must use a long prefix.
+
 ## 2026-11-10: drafter hidden norm on device (Unit DDDD, branch, no PR)
 
 Outputs are not identical to main. Two of six solo prompts differ in pipe, pipe16 and serial, both at proven near-ties (gap 0 and 1 BF16 steps, the old token is the runner-up), the class accepted for Units RRR and SSS. The other four are identical. Reset PASS.
