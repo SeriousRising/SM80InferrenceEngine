@@ -10,6 +10,10 @@ Final stack, main a81c176 re-measured fresh: c1 162.2, c8 494.2, c16 630.7, seri
 
 Ranked findings, rig state and hardware facts: docs/perf-audit-2026-11-09.md. No code changed. Both cards linked at PCIe Gen1 on 2026-11-09 19:38Z, not the Gen2 in profiles/vm131-observed.json. Next step if Cody opens a unit: delete the unread `StatePools.position` buffer (finding 7), then one `--phase-timing` run at c8 and c16 to size findings 1 and 2. Every finding needs a GPU window.
 
+## TensorFold port (2026-11-13): shared-prefix branch groups
+
+Cody asked to port the TensorFold / RTX 5090 lab work for Flash Next NVFP4. Evidence, design and units DDDD-GGGG: docs/tensorfold-port.md. Subagent model rules: AGENTS.md. Next step: Unit DDDD (slot fork, CPU only, Opus 5.5 medium worker, Fable 5.2 review). Blockers: FFFF needs a GPU window from Cody; the scope is the orchestrator's reading of the request and Cody has not confirmed it.
+
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 
 | id | milestone | unit | evidence that proves done | state |
