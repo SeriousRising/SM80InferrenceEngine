@@ -66,6 +66,7 @@ def request_for(url, body):
 
 
 def body_for(args, prefix, index):
+    task = 0 if args.same_task else index
     return {
         "model": args.model,
         "temperature": 0,
@@ -73,7 +74,7 @@ def body_for(args, prefix, index):
         "max_tokens": args.max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "messages": [{"role": "user", "content": f"{prefix}\n\nBRANCH TASK {index}: {TASKS[index]}"}],
+        "messages": [{"role": "user", "content": f"{prefix}\n\nBRANCH TASK {task}: {TASKS[task]}"}],
     }
 
 
@@ -111,6 +112,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--solo", action="store_true", help="send the branches one at a time")
     mode.add_argument("--group", action="store_true", help="send the branches as one shared-prefix start group")
+    parser.add_argument("--same-task", action="store_true", help="every branch sends the same prompt, so replies must match")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
@@ -137,6 +139,7 @@ def main():
         "interval_s": interval,
         "aggregate_tok_s": tokens / interval,
         "first_text_s": [b["first_text_s"] for b in branches],
+        "replies_identical": len({b["text"] for b in branches}) == 1,
     }
     json.dump({"summary": summary, "branches": branches}, open(args.output, "w"), indent=1)
     print(json.dumps(summary))
