@@ -113,10 +113,14 @@ def main():
     mode.add_argument("--solo", action="store_true", help="send the branches one at a time")
     mode.add_argument("--group", action="store_true", help="send the branches as one shared-prefix start group")
     parser.add_argument("--same-task", action="store_true", help="every branch sends the same prompt, so replies must match")
+    parser.add_argument("--no-share", action="store_true", help="with --group: start together but send no shared_prefixes")
+    parser.add_argument("--align-tokens", type=int, default=0, help="shorten the prefix until branch 0's prompt is a multiple of N tokens")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
     prefix = open(args.prefix_file, encoding="utf-8").read()[: args.prefix_chars]
+    while args.align_tokens and len(tokenize(args, body_for(args, prefix, 0))) % args.align_tokens:
+        prefix = prefix[:-1]
     extras, shared = [{} for _ in range(args.branches)], None
     if args.group:
         shared = common_prefix([tokenize(args, body_for(args, prefix, i)) for i in range(args.branches)])
@@ -125,6 +129,9 @@ def main():
             {"shared_prefixes": [shared], "start_group": {"id": group, "count": args.branches, "index": i}}
             for i in range(args.branches)
         ]
+        if args.no_share:
+            for extra in extras:
+                del extra["shared_prefixes"]
     start = time.monotonic()
     with cf.ThreadPoolExecutor(1 if args.solo else args.branches) as pool:
         branches = list(pool.map(lambda i: ask(args, prefix, i, extras[i]), range(args.branches)))
@@ -132,7 +139,8 @@ def main():
     tokens = sum(b["completion_tokens"] for b in branches)
     summary = {
         "mode": "solo" if args.solo else "group" if args.group else "concurrent",
-        "shared_prefix_tokens": shared,
+        "shared_prefix_tokens": None if args.no_share else shared,
+        "prefix_chars": len(prefix),
         "branches": args.branches,
         "prompt_tokens": [b["prompt_tokens"] for b in branches],
         "completion_tokens": tokens,
