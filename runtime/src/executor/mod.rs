@@ -3487,9 +3487,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         (index + 1) * len,
                         len,
                     )?;
-                    let row = |slot: usize| {
-                        (1 + slot * MAX_TOKENS + self.slots[from].recurrent_index)
-                            * RECURRENT_STATE_ELEMENTS
+                    let row = |index: usize| {
+                        (1 + index * MAX_TOKENS + slot.recurrent_index) * RECURRENT_STATE_ELEMENTS
                     };
                     stream.copy_device_range(
                         &pool.recurrent,

@@ -13923,18 +13923,28 @@ fn sorted_copies(copies: &[mock::DeviceCopy]) -> Vec<(u64, u64, usize)> {
     copies
 }
 
-/// Prefills [1..=6] as one final-state-only chunk (committed position 5,
-/// an open QSA group, live recurrent row 0), then, with `verify`, one MTP
-/// verify accepting both drafts (position 8, live recurrent row 2).
+/// Prefills one final-state-only chunk (live recurrent row 0): [1..=6]
+/// ends at position 5 inside an open QSA group, and with `closed` two more
+/// tokens end at position 7 on a closed group, where a prefix cut on the
+/// prefill chunk grid lands. Then, with `verify`, one MTP verify accepting
+/// both drafts (three positions further, live recurrent row 2).
 fn fork_prefix(
     generator: &mut generate::BatchedGenerator<'_, '_>,
     request: generate::BatchedRequest,
     verify: bool,
+    closed: bool,
 ) {
-    generator
-        .prefill_chunk_mtp(request, &[1, 2, 3, 4, 5, 6])
-        .unwrap();
-    assert_eq!(generator.committed_positions(request).unwrap(), (5, 5));
+    let tokens: &[i64] = if closed {
+        &[1, 2, 3, 4, 5, 6, 7, 1]
+    } else {
+        &[1, 2, 3, 4, 5, 6]
+    };
+    generator.prefill_chunk_mtp(request, tokens).unwrap();
+    let position = tokens.len() as i64 - 1;
+    assert_eq!(
+        generator.committed_positions(request).unwrap(),
+        (position, position)
+    );
     if verify {
         queue_verify_argmax(generator, &[3, 4, 5]);
         let outcome = generator.verify_step(&[(request, 0, &[3, 4])]).unwrap();
@@ -13957,7 +13967,7 @@ struct ForkRun {
 /// target: forked from the source, or admitted and given the same prefix.
 /// Then target and source alternate a tail of prefill, decode and verify
 /// steps; each step's trace is recorded.
-fn fork_or_solo_run(peer: bool, verify: bool, fork: bool) -> ForkRun {
+fn fork_or_solo_run(peer: bool, verify: bool, closed: bool, fork: bool) -> ForkRun {
     mock::reset();
     let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
     let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
@@ -13965,11 +13975,11 @@ fn fork_or_solo_run(peer: bool, verify: bool, fork: bool) -> ForkRun {
     mock::enable_upload_contents();
     let _filler = generator.admit().unwrap();
     let source = generator.admit().unwrap();
-    fork_prefix(&mut generator, source, verify);
+    fork_prefix(&mut generator, source, verify, closed);
     mock::clear_device_copies();
     let target = if fork {
         let target = generator.fork(source).unwrap();
-        let position = if verify { 8 } else { 5 };
+        let position = if closed { 7 } else { 5 } + if verify { 3 } else { 0 };
         let recurrent = if verify { 2 } else { 0 };
         let mut expected = Vec::new();
         expected.extend(expected_fork_copies(
@@ -13988,12 +13998,12 @@ fn fork_or_solo_run(peer: bool, verify: bool, fork: bool) -> ForkRun {
         assert_eq!(
             sorted_copies(&mock::device_copies()),
             expected,
-            "peer={peer} verify={verify}"
+            "peer={peer} verify={verify} closed={closed}"
         );
         target
     } else {
         let target = generator.admit().unwrap();
-        fork_prefix(&mut generator, target, verify);
+        fork_prefix(&mut generator, target, verify, closed);
         target
     };
     assert_eq!(target.rank0.slot_index(), 2);
@@ -14046,34 +14056,39 @@ fn fork_or_solo_run(peer: bool, verify: bool, fork: bool) -> ForkRun {
 
 #[test]
 fn batched_generator_fork_continues_exactly_like_a_solo_request() {
-    for peer in [false, true] {
-        for verify in [false, true] {
-            let solo = fork_or_solo_run(peer, verify, false);
-            let forked = fork_or_solo_run(peer, verify, true);
-            let label = format!("peer={peer} verify={verify}");
-            assert_eq!(forked.target_positions, solo.target_positions, "{label}");
-            assert_eq!(forked.target_tokens, solo.target_tokens, "{label}");
-            assert_eq!(forked.target_ngram, solo.target_ngram, "{label}");
-            assert_ne!(solo.target_ngram, [0; 2], "{label}");
-            for (step, (fork, solo)) in forked
-                .target_traces
-                .iter()
-                .zip(&solo.target_traces)
-                .enumerate()
-            {
-                assert!(!fork.0.is_empty());
-                assert_eq!(fork, solo, "target step {step}: {label}");
-            }
-            // The source after the fork behaves as if the fork never happened.
-            assert_eq!(forked.source_positions, solo.source_positions, "{label}");
-            for (step, (fork, solo)) in forked
-                .source_traces
-                .iter()
-                .zip(&solo.source_traces)
-                .enumerate()
-            {
-                assert_eq!(fork, solo, "source step {step}: {label}");
-            }
+    for (peer, verify, closed) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let solo = fork_or_solo_run(peer, verify, closed, false);
+        let forked = fork_or_solo_run(peer, verify, closed, true);
+        let label = format!("peer={peer} verify={verify} closed={closed}");
+        assert_eq!(forked.target_positions, solo.target_positions, "{label}");
+        assert_eq!(forked.target_tokens, solo.target_tokens, "{label}");
+        assert_eq!(forked.target_ngram, solo.target_ngram, "{label}");
+        assert_ne!(solo.target_ngram, [0; 2], "{label}");
+        for (step, (fork, solo)) in forked
+            .target_traces
+            .iter()
+            .zip(&solo.target_traces)
+            .enumerate()
+        {
+            assert!(!fork.0.is_empty());
+            assert_eq!(fork, solo, "target step {step}: {label}");
+        }
+        // The source after the fork behaves as if the fork never happened.
+        assert_eq!(forked.source_positions, solo.source_positions, "{label}");
+        for (step, (fork, solo)) in forked
+            .source_traces
+            .iter()
+            .zip(&solo.source_traces)
+            .enumerate()
+        {
+            assert_eq!(fork, solo, "source step {step}: {label}");
         }
     }
 }
@@ -14131,6 +14146,13 @@ fn batched_generator_fork_failures_leak_no_slot() {
     // A stale (released) source.
     assert!(generator.fork(stale).is_err());
     assert_eq!(free_batched_slots(&mut generator), free);
+
+    // A never-prefilled source forks too: no QSA rows to copy.
+    let fresh = generator.admit().unwrap();
+    let fork = generator.fork(fresh).unwrap();
+    assert_eq!(generator.committed_positions(fork).unwrap(), (-1, -1));
+    generator.release(fork).unwrap();
+    generator.release(fresh).unwrap();
 
     // The generator still forks afterwards.
     let fork = generator.fork(source).unwrap();
