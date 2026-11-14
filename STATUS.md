@@ -1,5 +1,9 @@
 # Status — 2026-11-05
 
+## 2026-11-14: quoted chat markers stay text (Unit OOOO, PR open)
+
+`encode_chat` tokenized the rendered prompt with added-token parsing, so a message that quoted `<|im_end|>`, `<|im_start|>`, `<tool_call>` or `</think>` got the control ids inside its turn (measured on the running server: 248046, 248045, 248058, 248069). `tools/tokenize_prompt.py` now replaces every added-token string in request strings (content, `reasoning_content`, tool-call names and arguments, tool results, `tools`) with sentinels before the template runs, renders as text, and tokenizes piece by piece: the template's own markers as their ids, everything else with `split_special_tokens=True`. A request with no marker in its strings, or a partial marker at a string edge, still goes through the unchanged `apply_chat_template(tokenize=True)` call. Template protocol: a user turn that is wholly `<tool_response>` blocks keeps its boundary tags (the template's multi-step check reads them; clients that replay tool results as user turns need it); the template does not parse `<think>` out of assistant `content`, so that stays protected. Unit tests pass with a fake tokenizer; `tools/check_content_markers.py` against the real tokenizer: not run yet. The running server needs a helper restart to pick it up.
+
 ## 2026-11-14: Kernel Agent Eval on this engine (57 runs, composite 66.7, rank 16 of 24)
 
 Cody asked for the eval on Qwen 3.8 Flash Next NVFP4 served by this engine. It ran 08:34Z to 19:54Z through DeepSeek Harness -> LiteLLM -> `cmp-authproxy` -> `sm80-serve` on VM131 `127.0.0.1:18420`, two runs at a time, no voided runs. Full table and method: vault note "Kernel Agent Eval Scores".
