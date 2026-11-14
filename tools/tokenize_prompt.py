@@ -11,8 +11,9 @@ from pathlib import Path
 # private-use code, so the rendered prompt holds a real marker only where the template wrote it.
 SENT = "\ufdd0"
 CODE_BASE = 0xE000
-TOOL_OPEN, TOOL_CLOSE = "<tool_response>", "</tool_response>"
-TOOL_SEAM = re.compile(r"(</tool_response>\s*<tool_response>)")
+# The only variables the chat template reads. Anything else (tools, chat_template, tokenizer_kwargs)
+# would reach apply_chat_template past the guard below.
+TEMPLATE_KWARGS = {"enable_thinking", "reasoning_effort", "preserve_thinking", "add_vision_id"}
 
 
 class Markers:
@@ -62,19 +63,6 @@ class Markers:
         return x
 
     def message(self, message):
-        content = message.get("content")
-        if message.get("role") == "user" and isinstance(content, str):
-            # The template's own protocol: a user turn that is wholly <tool_response> blocks keeps
-            # the tags at the block boundaries (its multi-step check reads the outer two); the
-            # insides stay protected.
-            text = content.strip()
-            if len(text) >= len(TOOL_OPEN + TOOL_CLOSE) and text.startswith(TOOL_OPEN) \
-                    and text.endswith(TOOL_CLOSE):
-                i, j = content.index(TOOL_OPEN) + len(TOOL_OPEN), content.rindex(TOOL_CLOSE)
-                parts = TOOL_SEAM.split(content[i:j])
-                inner = "".join(x if k % 2 else self.string(x) for k, x in enumerate(parts))
-                return {**{k: self.value(v) for k, v in message.items() if k != "content"},
-                        "content": content[:i] + inner + content[j:]}
         return {k: v if k == "role" else self.value(v) for k, v in message.items()}
 
     def encode(self, text):
@@ -139,13 +127,18 @@ def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None):
     if chat_template_kwargs is not None:
         if not isinstance(chat_template_kwargs, dict):
             raise ValueError("chat_template_kwargs must be an object")
+        unknown = sorted(set(chat_template_kwargs) - TEMPLATE_KWARGS)
+        if unknown:
+            raise ValueError(f"chat_template_kwargs {unknown} not supported: the template reads {sorted(TEMPLATE_KWARGS)}")
         kwargs.update(chat_template_kwargs)
     guard = Markers(tokenizer)
     protected = [guard.message(message) for message in messages]
     protected_tools = guard.value(tools) if tools else tools
     if tools:
         kwargs["tools"] = protected_tools if guard.changed else tools
-    if not guard.changed:  # nothing quoted: the call is exactly what it was before this guard
+    # Nothing replaced and no edge sentinel set: the call is exactly what it was before this guard.
+    # A string that merely starts with ">" or ends with "<" takes the piecewise path; its ids are the same.
+    if not guard.changed:
         ids = tokenizer.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True, **kwargs
         )
@@ -227,6 +220,8 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint_dir, local_files_only=True)
     if args.serve:
         import sys
+
+        plain_encode(tokenizer, "")  # build the plain copy before the first request needs it
 
         serve(tokenizer, sys.stdin, sys.stdout)
     elif args.prompt is not None:

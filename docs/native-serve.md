@@ -455,8 +455,11 @@ Mechanism, the capacity rule, what misses and the GPU gate:
   strings (message content, `reasoning_content`, tool-call names and
   arguments, tool results, `tools`) are tokenized as plain text, so a message
   that quotes `<|im_end|>` or `<think>` cannot forge a turn; control ids come
-  only from the template. A user turn that is wholly `<tool_response>` blocks
-  keeps its boundary tags, as the template expects. Check against the real
+  only from the template. That includes `<tool_response>` in a user turn:
+  tool results arrive as `role: "tool"` messages. `chat_template_kwargs`
+  accepts only the variables the template reads (`enable_thinking`,
+  `reasoning_effort`, `preserve_thinking`, `add_vision_id`); any other key
+  is a 400. Check against the real
   tokenizer: `tools/check_content_markers.py --checkpoint-dir DIR`.
 - **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
