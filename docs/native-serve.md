@@ -451,6 +451,16 @@ Mechanism, the capacity rule, what misses and the GPU gate:
   error and disconnect semantics are unchanged, including the serial
   path's `--pp-overlap-prefill` and MTP. Design and gates:
   [docs/batched-serving.md](batched-serving.md) stages 5 and 8.
+- **Quoted markers stay text (Unit OOOO).** Added-token strings inside request
+  strings (message content, `reasoning_content`, tool-call names and
+  arguments, tool results, `tools`) are tokenized as plain text, so a message
+  that quotes `<|im_end|>` or `<think>` cannot forge a turn; control ids come
+  only from the template. That includes `<tool_response>` in a user turn:
+  tool results arrive as `role: "tool"` messages. `chat_template_kwargs`
+  accepts only the variables the template reads (`enable_thinking`,
+  `reasoning_effort`, `preserve_thinking`, `add_vision_id`); any other key
+  is a 400. Check against the real
+  tokenizer: `tools/check_content_markers.py --checkpoint-dir DIR`.
 - **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
   which now passes `-i` to docker in this mode) speaks JSON lines:
