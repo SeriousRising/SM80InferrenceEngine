@@ -2,7 +2,7 @@
 
 `sm80-serve --max-batch N` (N > 1) draws a request's tokens when its temperature is above 0. Speculative decoding (`--mtp K`) stays on, and the reply has the distribution of plain sampling from the target model. Request fields and flags: `docs/native-serve.md`.
 
-**State: built and tested on the CPU with the mock driver. Not run on a GPU yet.** The GPU steps are at the end.
+**State: measured on VM131 on 2026-11-14 (`STATUS.md`, `baselines/2026-11-14-sampler.json`).** The GPU steps at the end are the gate that was run.
 
 ## What runs where
 
@@ -32,6 +32,8 @@ Greedy stays greedy: temperature 0 takes the `lm_argmax` id and reads nothing el
 ## Random numbers are keyed by position
 
 The uniform number for a token is `uniform(seed, position)`: splitmix64 output number `position` of the stream the seed names. `position` is the token's absolute index in the sequence, prompt included. There is no generator state to carry.
+
+On the device this holds for one batch composition only: logits are BF16 and their last bits depend on how many rows share a step, so a seeded reply alone and the same request beside others diverge after a while, exactly as greedy replies do. What follows describes the sampler itself, which the mock tests check.
 
 So the same seed gives the same token at the same position however the request was batched, wherever a draft round happened to start, and whether its prompt came from the prefix cache or a start-group fork. A request without `seed` gets a fresh one from the standard library's `RandomState`. The server logs every sampled request's options, seed included, on a `sm80-serve sampling:` line, so a reply can be reproduced.
 
@@ -66,7 +68,7 @@ The options and the penalty counts stay with the slot until its release. They ar
 
 `tests/test_head_kernels.py --topk` checks the kernel against a host sort in the Triton interpreter (ties across lanes and tiles, both zeros, infinities, a NaN row, one lane holding every finite value). The cubin compiles for SM80 with Triton 3.7.1 and is in `docs/kernels-layer0.manifest.json`. An executor with a final head now refuses a kernel set without `lm_topk`: rebuild the layer-0 set.
 
-## GPU steps (not run)
+## GPU steps (run 2026-11-14)
 
 The kernel set must be rebuilt first (`tools/build_kernels.py --set layer0`).
 
