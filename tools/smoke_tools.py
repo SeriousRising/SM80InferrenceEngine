@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Tool-calling smoke test against a running sm80-serve: one call, its result, the final answer.
 
-Sends what an agent harness sends (streaming, tools, a large max_tokens) and checks
-the reply shapes. Exits non-zero on the first failed check.
+Sends what an agent harness sends (streaming, tools, a large max_tokens, a
+reasoning effort) and checks the reply shapes. The requests think: the reasoning
+arrives as reasoning_content and goes back in the assistant message.
+--thinking off reproduces the earlier baseline without it. Exits non-zero on the
+first failed check.
 """
 
 import argparse
@@ -39,6 +42,10 @@ TOOLS = [
 ]
 
 
+# first_s is the time to the first answer or tool-call chunk, after any reasoning.
+TIMES = ("first_reasoning_s", "first_s", "total_s", "reasoning_tokens")
+
+
 def stream(args, messages, tools=True):
     body = {
         "model": args.model,
@@ -52,10 +59,13 @@ def stream(args, messages, tools=True):
     }
     if tools:
         body["tools"] = TOOLS
+    if args.thinking == "off":
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     request = urllib.request.Request(
         args.base_url + "/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"}
     )
-    start, first, content, calls, finish, usage = time.monotonic(), None, [], {}, None, None
+    start, first, first_reasoning, finish, usage = time.monotonic(), None, None, None, None
+    content, reasoning, calls = [], [], {}
     with urllib.request.urlopen(request, timeout=600) as response:
         for line in response:
             if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
@@ -67,18 +77,24 @@ def stream(args, messages, tools=True):
             for choice in event.get("choices", []):
                 delta = choice.get("delta", {})
                 finish = choice.get("finish_reason") or finish
-                if delta.get("content") or delta.get("tool_calls"):
-                    first = first if first is not None else time.monotonic() - start
+                if delta.get("reasoning_content") and first_reasoning is None:
+                    first_reasoning = time.monotonic() - start
+                if (delta.get("content") or delta.get("tool_calls")) and first is None:
+                    first = time.monotonic() - start
                 content.append(delta.get("content") or "")
+                reasoning.append(delta.get("reasoning_content") or "")
                 for call in delta.get("tool_calls") or []:
                     slot = calls.setdefault(call["index"], {"id": call.get("id"), "name": "", "arguments": ""})
                     slot["name"] += call["function"].get("name") or ""
                     slot["arguments"] += call["function"].get("arguments") or ""
     return {
         "content": "".join(content),
+        "reasoning": "".join(reasoning),
         "calls": [calls[i] for i in sorted(calls)],
         "finish": finish,
         "usage": usage,
+        "reasoning_tokens": ((usage or {}).get("completion_tokens_details") or {}).get("reasoning_tokens"),
+        "first_reasoning_s": first_reasoning,
         "first_s": first,
         "total_s": time.monotonic() - start,
     }
@@ -90,12 +106,26 @@ def check(ok, what, detail):
         sys.exit(1)
 
 
+def check_split(args, step, reply):
+    """With thinking on: the think tags never reach content or tool-call arguments."""
+    if args.thinking == "off":
+        return
+    answer = reply["content"] + "".join(c["arguments"] for c in reply["calls"])
+    check("<think>" not in answer and "</think>" not in answer, f"{step} answer has no think tags", repr(answer)[:400])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:18431/v1")
     parser.add_argument("--model", default="qwen3.8-flash-next")
     parser.add_argument("--prefix-file", help="optional long document put in the system message")
     parser.add_argument("--prefix-chars", type=int, default=0)
+    parser.add_argument(
+        "--thinking",
+        choices=("on", "off"),
+        default="on",
+        help="off sends chat_template_kwargs.enable_thinking false and skips the reasoning checks",
+    )
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
@@ -120,11 +150,15 @@ def main():
         call["arguments"],
     )
     check("<tool_call>" not in one["content"], "no block text in content", repr(one["content"]))
+    if args.thinking == "on":
+        check(bool(one["reasoning"].strip()), "step 1 returns reasoning", repr(one["reasoning"])[:200])
+    check_split(args, "step 1", one)
 
     messages.append(
         {
             "role": "assistant",
             "content": one["content"] or None,
+            **({"reasoning_content": one["reasoning"]} if one["reasoning"] else {}),
             "tool_calls": [
                 {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
                 for c in one["calls"]
@@ -145,6 +179,7 @@ def main():
         "step 2 answers from the tool result",
         json.dumps({k: two[k] for k in ("finish", "content")})[:400],
     )
+    check_split(args, "step 2", two)
     cached = (two["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
     plain = stream(
         args, [{"role": "user", "content": "Write the literal text <tool_call> and nothing else."}], tools=False
@@ -155,16 +190,21 @@ def main():
         json.dumps({k: plain[k] for k in ("finish", "content")})[:200],
     )
     summary = {
-        "step1": {k: one[k] for k in ("first_s", "total_s", "usage", "calls")},
-        "step2": {k: two[k] for k in ("first_s", "total_s", "usage", "content")},
+        "thinking": args.thinking,
+        "step1": {k: one[k] for k in TIMES + ("usage", "reasoning", "calls")},
+        "step2": {k: two[k] for k in TIMES + ("usage", "reasoning", "content")},
         "step2_cached_tokens": cached,
     }
     json.dump(summary, open(args.output, "w"), indent=1)
     print(
         json.dumps(
             {
+                "step1_first_reasoning_s": one["first_reasoning_s"],
                 "step1_first_s": one["first_s"],
+                "step1_reasoning_tokens": one["reasoning_tokens"],
+                "step2_first_reasoning_s": two["first_reasoning_s"],
                 "step2_first_s": two["first_s"],
+                "step2_reasoning_tokens": two["reasoning_tokens"],
                 "step1_prompt_tokens": one["usage"]["prompt_tokens"],
                 "step2_prompt_tokens": two["usage"]["prompt_tokens"],
                 "step2_cached_tokens": cached,

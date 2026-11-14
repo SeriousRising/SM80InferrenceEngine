@@ -59,6 +59,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
                      --batched-prefill            prefill waiting requests together, up to 80 flattened rows (only with --max-batch > 1; default off)\n\
                      --prefix-cache K             keep the state of up to K prompt prefixes so a request whose prompt starts with one prefills only the rest (only with --max-batch > 1; each takes an executor slot, so K + --max-batch <= --slots; default 0 = off; docs/prefix-cache.md)\n\
+                     --thinking on|off            whether a request thinks when it sends neither chat_template_kwargs.enable_thinking nor reasoning_effort (default off); a thinking reply returns its reasoning as reasoning_content, apart from content\n\
                      --allow-nongreedy-as-greedy  accept sampling requests (temperature/top_p/top_k/penalties) and run them greedily anyway; default is a 400\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -75,6 +76,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             | "--default-max-tokens"
             | "--max-queued"
             | "--max-batch"
+            | "--thinking"
             | "--prefix-cache" => {
                 let value = args
                     .next()
@@ -86,6 +88,13 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                             .map_err(|_| "--listen must be an IP:port address".to_owned())?
                     }
                     "--model" => serve.model = value,
+                    "--thinking" => {
+                        serve.thinking = match value.as_str() {
+                            "on" => true,
+                            "off" => false,
+                            _ => return Err("--thinking must be on or off".into()),
+                        }
+                    }
                     "--default-max-tokens" => {
                         serve.default_max_tokens = value
                             .parse::<usize>()
@@ -385,6 +394,15 @@ mod tests {
         assert!(parse(&[]).is_err(), "native serve needs the packages");
         assert!(parse(&["--nope"]).is_err());
         assert!(parse(&["--mock-engine", "--default-max-tokens", "0"]).is_err());
+        assert!(!mock.serve.thinking, "thinking is off unless asked for");
+        for (value, thinking) in [("on", true), ("off", false)] {
+            let parsed = parse(&["--mock-engine", "--thinking", value])
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.serve.thinking, thinking);
+        }
+        assert!(parse(&["--mock-engine", "--thinking", "maybe"]).is_err());
+        assert!(parse(&["--mock-engine", "--thinking"]).is_err());
         let native = parse(&[
             "--rank0-package",
             "a.qep",
