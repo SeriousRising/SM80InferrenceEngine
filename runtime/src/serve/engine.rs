@@ -7360,4 +7360,49 @@ mod tests {
         }
         assert_eq!(digests, recorded);
     }
+
+    /// With the default slot count, start groups and the prefix cache
+    /// schedule as they did on the commit before the slot count was a
+    /// runtime choice (a3fef96, where these digests were recorded with
+    /// this same function).
+    #[test]
+    fn default_slots_keep_the_group_and_cache_trace_recorded_before_slots_were_a_choice() {
+        let recorded: [u64; 12] = [
+            11907586978236347951,
+            11907586978236347951,
+            8605899029861828174,
+            8605899029861828174,
+            15924820523215398766,
+            15924820523215398766,
+            1143603388845067070,
+            1143603388845067070,
+            13034974273810858458,
+            13034974273810858458,
+            14066637170827267026,
+            14066637170827267026,
+        ];
+        let mut digests = Vec::new();
+        for (mode, overlap) in cache_modes() {
+            let mut engine = cache_scheduler(8, mode, overlap, 4);
+            let steps = overlap_run(&mut engine, 40, &mixed_load);
+            let capacity = engine.capacity();
+            let stats = engine.prefix_cache_stats();
+            let backend = engine.backend();
+            let trace = format!(
+                "{steps:?}{:?}{:?}{:?}{:?}{}{}{}{}{capacity}{stats:?}",
+                backend.prefill_log,
+                backend.prefill_batch_rows,
+                backend.forks,
+                backend.round_accepts,
+                backend.admitted,
+                backend.released,
+                backend.retain_calls,
+                backend.live_slots(),
+            );
+            digests.push(trace.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            }));
+        }
+        assert_eq!(digests, recorded);
+    }
 }
