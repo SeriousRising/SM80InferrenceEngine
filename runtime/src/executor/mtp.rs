@@ -676,6 +676,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         std::mem::take(&mut self.round_phases)
     }
 
+    pub fn slot_count(&self) -> usize {
+        self.executor.slot_count()
+    }
+
     /// Acquires and zeroes one drafter slot. On failure nothing leaks.
     pub fn admit(&mut self) -> Result<Request, ExecutorError> {
         let request = self.executor.acquire()?;

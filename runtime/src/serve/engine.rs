@@ -99,6 +99,7 @@ pub const ENGINE_USAGE: &str = "\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
+ --slots S                    request slots per executor, 1..=16 (default 16); the per-slot device pools scale with S and with --max-context, so fewer slots fit a larger context (docs/slots.md)\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
@@ -165,7 +166,8 @@ impl EngineConfig {
             | "--checkpoint-dir"
             | "--ple-dir"
             | "--qsa-kernels"
-            | "--max-context" => {
+            | "--max-context"
+            | "--slots" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {argument}"))?;
@@ -301,6 +303,15 @@ impl EngineConfig {
                         .map_err(|_| "--max-context must be a positive integer".to_owned())?,
                 )
             }
+            "--slots" => {
+                self.options.slots = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|slots| (1..=MAX_REQUESTS).contains(slots))
+                        .ok_or_else(|| format!("--slots must be in 1..={MAX_REQUESTS}"))?,
+                )
+            }
             _ => unreachable!("apply() gates the flag list"),
         }
         Ok(())
@@ -386,6 +397,11 @@ impl EngineConfig {
     /// Effective per-request context cap (executor default when unset).
     pub fn max_context(&self) -> usize {
         self.options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT)
+    }
+
+    /// Request slots every executor is loaded with (`--slots`).
+    pub fn slots(&self) -> usize {
+        self.options.slots.unwrap_or(MAX_REQUESTS)
     }
 }
 
@@ -1092,6 +1108,9 @@ pub struct BatchPrefillOutcome {
 /// error, so `release` always works afterwards.
 pub trait BatchBackend {
     type Slot: Copy + Eq;
+    /// Slots the backend can hold at once, requests and retained prefixes
+    /// together (`--slots`).
+    fn slots(&self) -> usize;
     fn admit(&mut self) -> Result<Self::Slot, ApiError>;
     /// Copies `source`'s committed state into a fresh slot. `source` must
     /// have no pending step; a failed fork leaks nothing.
@@ -1254,6 +1273,10 @@ pub trait BatchBackend {
 
 impl BatchBackend for BatchedGenerator<'static, 'static> {
     type Slot = BatchedRequest;
+
+    fn slots(&self) -> usize {
+        self.slot_count()
+    }
 
     fn admit(&mut self) -> Result<Self::Slot, ApiError> {
         BatchedGenerator::admit(self).map_err(|e| ApiError::internal(e.to_string()))
@@ -1910,6 +1933,10 @@ fn mtp_absorb<'a>(input: &BatchPrefillInput<'a, BatchedMtpSlot>) -> (PrefillAbso
 
 impl BatchBackend for BatchedMtpBackend {
     type Slot = BatchedMtpSlot;
+
+    fn slots(&self) -> usize {
+        self.generator.slot_count().min(self.drafter.slot_count())
+    }
 
     fn admit(&mut self) -> Result<Self::Slot, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
@@ -2798,7 +2825,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let cache = &self.prefix_cache;
         let evict = cache.entries.len() >= cache.limit;
         let kept = cache.entries.len() - usize::from(evict);
-        if cache.covers(&tokens) || self.occupied() + kept >= MAX_REQUESTS {
+        if cache.covers(&tokens) || self.occupied() + kept >= self.backend.slots() {
             return Ok(());
         }
         if evict {
@@ -3337,7 +3364,10 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         // Retained prefixes hold executor slots. `sm80-serve` refuses a
         // --prefix-cache that could take one --max-batch needs, so the
         // slot bound only binds for a scheduler built past that check.
-        let slots = MAX_REQUESTS.saturating_sub(self.prefix_cache.entries.len());
+        let slots = self
+            .backend
+            .slots()
+            .saturating_sub(self.prefix_cache.entries.len());
         self.max_batch.min(slots).saturating_sub(self.occupied())
     }
 
@@ -3496,8 +3526,8 @@ pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
 /// decode applies only without MTP; pipelined MTP (`pipeline_mtp`,
 /// Unit OOO) applies only with it. `config.pp_overlap_prefill` overlaps
 /// the ranks across prefill steps (Unit IIII). `prefix_cache` retained
-/// prefixes (Unit JJJJ) must fit beside `max_batch` in the executor's
-/// slots. The caller logs ignored combinations.
+/// prefixes (Unit JJJJ) must fit beside `max_batch` in the executors'
+/// `--slots`. The caller logs ignored combinations.
 #[allow(clippy::too_many_arguments)]
 pub fn native_batched_engine(
     loaded: LoadedEngine,
@@ -3627,6 +3657,8 @@ pub struct FakeBatchBackend {
     /// `released`, shared with a test that drops the engine.
     pub shared_released: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub slots: std::collections::HashMap<usize, FakeSlot>,
+    /// Live slots the fake allows, like the executors' `--slots`.
+    pub slot_limit: usize,
     /// Slots as they were at release, in release order (test witness
     /// for per-slot accepts/positions after a request finishes).
     pub finished_slots: Vec<FakeSlot>,
@@ -3686,6 +3718,7 @@ impl Default for FakeBatchBackend {
             released: 0,
             shared_released: None,
             slots: std::collections::HashMap::new(),
+            slot_limit: MAX_REQUESTS,
             finished_slots: Vec::new(),
             round_accepts: Vec::new(),
             next_slot: 0,
@@ -3722,9 +3755,8 @@ impl FakeBatchBackend {
         33 + (hash % 90) as i32
     }
 
-    /// The executors have `MAX_REQUESTS` slots each.
     fn free_slot(&self) -> Result<(), ApiError> {
-        if self.slots.len() >= MAX_REQUESTS {
+        if self.slots.len() >= self.slot_limit {
             return Err(ApiError::internal("fake backend has no free slot"));
         }
         Ok(())
@@ -3803,6 +3835,10 @@ impl FakeBatchBackend {
 
 impl BatchBackend for FakeBatchBackend {
     type Slot = usize;
+
+    fn slots(&self) -> usize {
+        self.slot_limit
+    }
 
     fn admit(&mut self) -> Result<Self::Slot, ApiError> {
         self.free_slot()?;
@@ -7404,5 +7440,164 @@ mod tests {
             }));
         }
         assert_eq!(digests, recorded);
+    }
+
+    /// A scheduler over a backend with `slots` slots instead of sixteen.
+    fn slot_scheduler(
+        slots: usize,
+        max_batch: usize,
+        mode: Mode,
+        overlap: bool,
+        entries: usize,
+    ) -> MockBatchedEngine {
+        let mut engine = cache_scheduler(max_batch, mode, overlap, entries);
+        engine.backend_mut().slot_limit = slots;
+        engine
+    }
+
+    /// Four slots, three requests and one cached prefix (what `sm80-serve`
+    /// accepts for `--slots 4`): the cache keeps its entry, three requests
+    /// are admitted together, a fourth is not, and every reply equals the
+    /// solo reply. The fake refuses a fifth live slot, so finishing at all
+    /// shows the scheduler never asked for one.
+    #[test]
+    fn four_slots_admit_max_batch_beside_a_full_prefix_cache() {
+        for (mode, overlap) in cache_modes() {
+            let mut engine = slot_scheduler(4, 3, mode, overlap, 1);
+            cached_turn(&mut engine, 100, &long_prompt(7, 22), 64);
+            assert_eq!(engine.backend().live_slots(), 1);
+            assert_eq!(engine.capacity(), 3);
+            let prompts = [long_prompt(7, 30), long_prompt(8, 27), long_prompt(20, 9)];
+            for (prompt, id) in prompts.iter().zip(1u64..) {
+                let cached = engine.submit(id, prompt.clone(), 64).unwrap();
+                assert_eq!(cached, if id == 1 { 20 } else { 0 }, "{mode:?}");
+            }
+            assert_eq!(engine.capacity(), 0);
+            assert_eq!(engine.submit(99, vec![5, 6], 4).unwrap_err().status, 500);
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            for (prompt, id) in prompts.iter().zip(1u64..) {
+                assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0, "{id} {mode:?}");
+            }
+            assert_eq!(engine.backend().live_slots(), 1, "{mode:?} {overlap}");
+            assert_eq!(engine.capacity(), 3);
+        }
+    }
+
+    /// Built past `sm80-serve`'s check (four requests and two entries do
+    /// not fit four slots), the scheduler still counts entries against the
+    /// backend's slots: two entries leave room for two requests, not four.
+    #[test]
+    fn four_slots_count_cache_entries_against_capacity() {
+        let mut engine = slot_scheduler(4, 4, MTP, false, 2);
+        assert_eq!(engine.capacity(), 4);
+        cached_turn(&mut engine, 100, &long_prompt(7, 22), 64);
+        cached_turn(&mut engine, 101, &long_prompt(8, 22), 64);
+        assert_eq!(engine.backend().live_slots(), 2);
+        assert_eq!(engine.capacity(), 2);
+        let prompts = [long_prompt(20, 9), long_prompt(21, 9)];
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            engine.submit(id, prompt.clone(), 64).unwrap();
+        }
+        assert_eq!(engine.capacity(), 0);
+        assert_eq!(engine.submit(99, vec![5, 6], 4).unwrap_err().status, 500);
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, MTP).0, "{id}");
+        }
+    }
+
+    /// With all four slots held by requests no copy is taken; the same
+    /// prompt alone leaves one. At the cache limit a new prompt evicts the
+    /// oldest entry and gives its slot back, so live slots stay at the
+    /// limit.
+    #[test]
+    fn four_slots_skip_a_copy_without_a_spare_slot_and_evict_at_the_limit() {
+        let mut engine = slot_scheduler(4, 4, MTP, false, 1);
+        let prompts: Vec<_> = (0..4).map(|at| long_prompt(20 + at, 10)).collect();
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            engine.submit(id, prompt.clone(), 64).unwrap();
+        }
+        // Two steps take the first request to its copy position, 8.
+        let mut events = Vec::new();
+        engine.step(&mut events).unwrap();
+        engine.step(&mut events).unwrap();
+        assert_eq!(engine.backend().prefill_log, [(0, 4), (0, 4)]);
+        assert_eq!(engine.backend().fork_calls, 0);
+        assert_eq!(engine.backend().live_slots(), 4);
+        let mut outputs = std::collections::HashMap::new();
+        for event in events {
+            if let BatchEvent::Token { id, token } = event {
+                outputs
+                    .entry(id)
+                    .or_insert((Vec::new(), None))
+                    .0
+                    .push(token);
+            }
+        }
+        run_to_idle(&mut engine, &mut outputs);
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, MTP).0, "{id}");
+        }
+        // Requests that reached their copy position after another had
+        // finished left a copy; the cache keeps the one entry it allows.
+        assert_eq!(engine.backend().live_slots(), 1);
+        let mut engine = slot_scheduler(4, 4, MTP, false, 1);
+        assert_eq!(cached_turn(&mut engine, 50, &prompts[0], 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 51, &prompts[0], 64).0, 8);
+        assert_eq!(engine.backend().live_slots(), 1);
+
+        let mut engine = slot_scheduler(4, 2, MTP, false, 2);
+        for (turn, first) in [7, 8, 9].into_iter().enumerate() {
+            cached_turn(&mut engine, 100 + turn as u64, &long_prompt(first, 22), 64);
+            assert_eq!(engine.backend().live_slots(), (turn + 1).min(2));
+        }
+        assert_eq!(engine.prefix_cache_stats().evictions, 1);
+        assert_eq!(engine.capacity(), 2);
+        // The evicted prompt misses; the two kept ones hit.
+        assert_eq!(cached_turn(&mut engine, 200, &long_prompt(8, 26), 64).0, 20);
+        assert_eq!(cached_turn(&mut engine, 201, &long_prompt(9, 26), 64).0, 20);
+        assert_eq!(cached_turn(&mut engine, 202, &long_prompt(7, 26), 64).0, 0);
+    }
+
+    /// A start group is admitted against the backend's slots: four members
+    /// fit four slots, and with one slot held by a cached prefix a group
+    /// of four is refused whole while a group of three runs.
+    #[test]
+    fn four_slots_bound_start_group_admission() {
+        let prompts = branch_prompts(23, 4);
+        let run = |engine: &mut MockBatchedEngine, count: usize| {
+            engine
+                .submit_group(group_of(&prompts[..count], &vec![64; count]), &[23])
+                .unwrap();
+            assert_eq!(engine.capacity(), 0, "the group takes every slot left");
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(engine, &mut outputs);
+            for (prompt, id) in prompts[..count].iter().zip(1u64..) {
+                assert_eq!(outputs[&id], mode_solo(prompt, 64, MTP).0, "{id}");
+            }
+        };
+        let mut engine = slot_scheduler(4, 4, MTP, false, 0);
+        run(&mut engine, 4);
+        assert_eq!(engine.backend().live_slots(), 0);
+
+        let mut engine = slot_scheduler(4, 4, MTP, false, 1);
+        cached_turn(&mut engine, 100, &long_prompt(7, 22), 64);
+        assert_eq!(engine.capacity(), 3);
+        let admitted = engine.backend().admitted;
+        assert!(
+            engine
+                .submit_group(group_of(&prompts, &[64; 4]), &[23])
+                .is_err()
+        );
+        assert_eq!(
+            engine.backend().admitted,
+            admitted,
+            "refused before any slot"
+        );
+        assert_eq!(engine.capacity(), 3);
+        run(&mut engine, 3);
+        assert_eq!(engine.backend().live_slots(), 1);
     }
 }
