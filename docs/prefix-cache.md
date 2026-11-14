@@ -113,22 +113,24 @@ rest on that grid. It runs the same chunks as a fresh request from `P` on.
 
 ## Capacity rule
 
-Every entry holds one of the 16 slots each executor has (`MAX_REQUESTS`).
+Every entry holds one of the slots each executor has (`--slots`, 16 by
+default; docs/slots.md).
 
-    --max-batch + --prefix-cache <= 16
+    --max-batch + --prefix-cache <= --slots
 
 `sm80-serve` checks this at startup and names the largest `--prefix-cache`
 that fits. With the rule, a full cache can never take a slot that an admitted
 request needs, and never lowers the number of concurrent requests below
 `--max-batch`. A copy at the limit gives its slot back before it takes one,
-so `--max-batch` requests plus `K` entries never need a 17th slot.
+so `--max-batch` requests plus `K` entries never need one slot more.
 
 `--prefix-cache` is ignored with a startup line when `--max-batch` is 1.
 
-The scheduler does not rely on the startup check. `capacity()` is
-`min(max_batch, 16 - entries) - (requests + unforked group members)`, and a
-copy is taken only if `requests + unforked members + entries` stays at 16 or
-below. A scheduler built with too many entries admits fewer requests; it
+The scheduler does not rely on the startup check. It reads the slot count
+from the backend. `capacity()` is
+`min(max_batch, slots - entries) - (requests + unforked group members)`, and a
+copy is taken only if `requests + unforked members + entries` stays at
+`slots` or below. A scheduler built with too many entries admits fewer requests; it
 never admits one it has no slot for.
 
 Retained slots are released on eviction, when a scheduler step fails (the
@@ -245,7 +247,7 @@ engine error releasing the retained slots.
 
 Use an approved VM131 window, the best batched flags and `--pp-split 26
 --max-context 16384`. The cache needs `--max-batch 12 --prefix-cache 4` (or
-any pair that sums to 16 or less), so run the cache-off side at
+any pair that sums to `--slots` or less), so run the cache-off side at
 `--max-batch 12` too. Alternate server starts.
 
 1. **Ids, one conversation.** Build three turns with thinking off on the

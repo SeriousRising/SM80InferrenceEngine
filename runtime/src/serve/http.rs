@@ -28,7 +28,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request as HttpRequest, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -36,9 +36,10 @@ use tokio::task::JoinHandle;
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::openai::{
     ApiError, ChatRequest, PrefixDetokenizer, Usage, chunk_json, completion_json, models_json,
-    parse_chat_request, sse_done, sse_event, tokenize_json, usage_chunk_json,
+    parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json, usage_chunk_json,
 };
 use super::tokenizer::{Tokenizer, TokenizerError};
+use super::tool_calls::{Piece, ToolCall, ToolCallStream};
 use crate::executor::DEFAULT_MAX_CONTEXT;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -53,7 +54,7 @@ const GROUP_WAIT: Duration = Duration::from_secs(10);
 pub struct ServeConfig {
     pub model: String,
     pub default_max_tokens: usize,
-    /// Engine context cap; `max_tokens` above it is a 400 at parse time.
+    /// Engine context cap; `max_tokens` above it is clamped to it at parse time.
     pub max_context: usize,
     pub allow_nongreedy_as_greedy: bool,
     /// Requests waiting behind the running one; beyond this, 429.
@@ -83,12 +84,17 @@ enum Event {
         prompt_tokens: usize,
     },
     Delta(String),
+    /// One finished `<tool_call>` block of a request that declared tools.
+    ToolCall(ToolCall),
+    /// `text` is the whole reply, or with tools its content outside the
+    /// returned `tool_calls`.
     Finished {
         finish_reason: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
         cached_tokens: usize,
         text: String,
+        tool_calls: Vec<ToolCall>,
     },
     Failed(ApiError),
     Aborted,
@@ -355,6 +361,59 @@ impl WindowDetokenizer {
     }
 }
 
+/// The completion cap to run with: `max_tokens`, or the largest smaller
+/// cap `validate` accepts when the prompt leaves less room than that. A
+/// prompt with no room for one token keeps its 400. `validate` only
+/// gets stricter as the cap grows, so a search finds the room without
+/// this layer repeating each engine's draft reserve.
+fn fit_max_tokens(
+    max_tokens: usize,
+    validate: impl Fn(usize) -> Result<(), ApiError>,
+) -> Result<usize, ApiError> {
+    if validate(max_tokens).is_ok() {
+        return Ok(max_tokens);
+    }
+    validate(1)?;
+    let (mut fits, mut over) = (1, max_tokens);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if validate(middle).is_ok() {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    Ok(fits)
+}
+
+/// A request's prompt ids and the completion cap it runs with.
+fn encode_and_fit(
+    tokenizer: &mut dyn Tokenizer,
+    request: &ChatRequest,
+    validate: impl Fn(usize, usize) -> Result<(), ApiError>,
+) -> Result<(Vec<i64>, usize), ApiError> {
+    let ids = tokenizer
+        .encode_chat(
+            &request.messages,
+            &request.tools,
+            request.chat_template_kwargs.as_ref(),
+        )
+        .map_err(|error| tokenizer_api_error("tokenization", error))?;
+    // The engine's message names the cap of 1 tried last, which the
+    // client never sent.
+    let max_tokens =
+        fit_max_tokens(request.max_tokens, |cap| validate(ids.len(), cap)).map_err(|error| {
+            ApiError {
+                message: format!(
+                    "the prompt ({} tokens) leaves no room in the context for a reply",
+                    ids.len()
+                ),
+                ..error
+            }
+        })?;
+    Ok((ids, max_tokens))
+}
+
 /// Why the serial emit callback aborted a generation (Unit QQQ). The
 /// callback no longer detokenizes; it forwards each committed batch to
 /// the detokenization thread and aborts on the HTTP disconnect flag,
@@ -403,19 +462,16 @@ fn run_job(
         return false;
     }
     let started = Instant::now();
-    let prompt_ids =
-        match tokenizer.encode_chat(&request.messages, request.chat_template_kwargs.as_ref()) {
-            Ok(ids) => ids,
-            Err(error) => {
-                let _ = send(Event::Failed(tokenizer_api_error("tokenization", error)));
-                return false;
-            }
-        };
+    let (prompt_ids, max_tokens) = match encode_and_fit(tokenizer, &request, |prompt, cap| {
+        engine.validate(prompt, cap)
+    }) {
+        Ok(fitted) => fitted,
+        Err(error) => {
+            let _ = send(Event::Failed(error));
+            return false;
+        }
+    };
     let prompt_tokens = prompt_ids.len();
-    if let Err(error) = engine.validate(prompt_tokens, request.max_tokens) {
-        let _ = send(Event::Failed(error));
-        return false;
-    }
     if !send(Event::Started { prompt_tokens }) {
         return false;
     }
@@ -426,6 +482,7 @@ fn run_job(
     let registered = detok.send(DetokMsg::Register {
         id,
         events: events.clone(),
+        tools: request.tools,
         prompt_tokens,
         cached_tokens: 0,
         started,
@@ -438,7 +495,7 @@ fn run_job(
         return true;
     }
     let mut abort: Option<SerialAbort> = None;
-    let outcome = engine.generate(&prompt_ids, request.max_tokens, eos_ids, &mut |batch| {
+    let outcome = engine.generate(&prompt_ids, max_tokens, eos_ids, &mut |batch| {
         // A notice for this request means its slot must free now;
         // notices for earlier ids are stale and ignored.
         while let Ok(notice) = notices.try_recv() {
@@ -538,6 +595,9 @@ enum DetokMsg {
     Register {
         id: u64,
         events: mpsc::UnboundedSender<Event>,
+        /// The request's declared tools; any make the reply go through
+        /// the tool-call parser.
+        tools: Vec<Value>,
         prompt_tokens: usize,
         /// Prompt tokens a retained prefix supplied (`--prefix-cache`).
         cached_tokens: usize,
@@ -567,12 +627,23 @@ struct DetokNotice {
     id: u64,
 }
 
+/// What a request with tools has been answered so far: the parser over
+/// its decoded text, the content delivered outside tool calls, and the
+/// calls returned.
+struct ToolReply {
+    stream: ToolCallStream,
+    content: String,
+    calls: Vec<ToolCall>,
+}
+
 /// Per-request state owned by the detokenization thread: the pieces
 /// the old synchronous `ActiveJob` held, moved off the engine thread.
 struct DetokState {
     events: mpsc::UnboundedSender<Event>,
     ids: Vec<i32>,
     detokenizer: WindowDetokenizer,
+    /// `Some` for a request that declared tools.
+    tools: Option<ToolReply>,
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
@@ -581,6 +652,35 @@ struct DetokState {
 }
 
 impl DetokState {
+    /// Sends newly decoded text to the client; false when it is gone.
+    /// Without tools the text is the delta, exactly as before tools
+    /// existed; with tools it goes through the tool-call parser first.
+    fn deliver(&mut self, text: String, finish: bool) -> bool {
+        let Some(reply) = &mut self.tools else {
+            return text.is_empty() || self.events.send(Event::Delta(text)).is_ok();
+        };
+        let mut pieces = reply.stream.push(&text);
+        if finish {
+            pieces.extend(reply.stream.finish());
+        }
+        for piece in pieces {
+            let event = match piece {
+                Piece::Content(text) => {
+                    reply.content.push_str(&text);
+                    Event::Delta(text)
+                }
+                Piece::Call(call) => {
+                    reply.calls.push(call.clone());
+                    Event::ToolCall(call)
+                }
+            };
+            if self.events.send(event).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn log(&self, status: &str) {
         eprintln!(
             "sm80-serve request: status={status} prompt_tokens={} \
@@ -623,6 +723,7 @@ fn run_detok_loop(
             DetokMsg::Register {
                 id,
                 events,
+                tools,
                 prompt_tokens,
                 cached_tokens,
                 started,
@@ -634,6 +735,11 @@ fn run_detok_loop(
                         events,
                         ids: Vec::new(),
                         detokenizer: WindowDetokenizer::new(),
+                        tools: (!tools.is_empty()).then(|| ToolReply {
+                            stream: ToolCallStream::new(tools),
+                            content: String::new(),
+                            calls: Vec::new(),
+                        }),
                         prompt_tokens,
                         cached_tokens,
                         completion_tokens: 0,
@@ -652,7 +758,7 @@ fn run_detok_loop(
                 state.completion_tokens += tokens.len();
                 match state.detokenizer.push_batch(tokenizer, &state.ids) {
                     Ok(delta) => {
-                        if !delta.is_empty() && state.events.send(Event::Delta(delta)).is_err() {
+                        if !state.deliver(delta, false) {
                             let state = states.remove(&id).expect("state just used");
                             state.log("aborted");
                             let _ = notices.send(DetokNotice { id });
@@ -675,15 +781,26 @@ fn run_detok_loop(
                 match state.detokenizer.finish(tokenizer, &state.ids) {
                     Ok((text, tail)) => {
                         state.log(if stop { "stop" } else { "length" });
-                        if !tail.is_empty() && state.events.send(Event::Delta(tail)).is_err() {
+                        if !state.deliver(tail, true) {
                             continue;
                         }
+                        let (text, tool_calls) = match state.tools.take() {
+                            Some(reply) => (reply.content, reply.calls),
+                            None => (text, Vec::new()),
+                        };
                         let _ = state.events.send(Event::Finished {
-                            finish_reason: if stop { "stop" } else { "length" },
+                            finish_reason: if !tool_calls.is_empty() {
+                                "tool_calls"
+                            } else if stop {
+                                "stop"
+                            } else {
+                                "length"
+                            },
                             prompt_tokens: state.prompt_tokens,
                             completion_tokens: state.completion_tokens,
                             cached_tokens: state.cached_tokens,
                             text,
+                            tool_calls,
                         });
                     }
                     Err(error) => {
@@ -770,23 +887,20 @@ fn admit_job(
         return AdmitOutcome::Rejected;
     }
     let started = Instant::now();
-    let prompt_ids =
-        match tokenizer.encode_chat(&request.messages, request.chat_template_kwargs.as_ref()) {
-            Ok(ids) => ids,
-            Err(error) => {
-                let _ = send(Event::Failed(tokenizer_api_error("tokenization", error)));
-                return AdmitOutcome::Rejected;
-            }
-        };
+    let (prompt_ids, max_tokens) = match encode_and_fit(tokenizer, &request, |prompt, cap| {
+        engine.validate(prompt, cap)
+    }) {
+        Ok(fitted) => fitted,
+        Err(error) => {
+            let _ = send(Event::Failed(error));
+            return AdmitOutcome::Rejected;
+        }
+    };
     let prompt_tokens = prompt_ids.len();
-    if let Err(error) = engine.validate(prompt_tokens, request.max_tokens) {
-        let _ = send(Event::Failed(error));
-        return AdmitOutcome::Rejected;
-    }
     if !send(Event::Started { prompt_tokens }) {
         return AdmitOutcome::Rejected;
     }
-    match engine.submit(id, prompt_ids, request.max_tokens) {
+    match engine.submit(id, prompt_ids, max_tokens) {
         Ok(cached_tokens) => {
             // Hand text delivery to the detokenization thread. This
             // thread is the channel's only sender of per-request
@@ -795,6 +909,7 @@ fn admit_job(
             let registered = detok.send(DetokMsg::Register {
                 id,
                 events: events.clone(),
+                tools: request.tools,
                 prompt_tokens,
                 cached_tokens,
                 started,
@@ -896,7 +1011,7 @@ impl Queued {
 /// Takes one job off the channel: answers a tokenize job, parks a
 /// start-group member with its group, queues anything else untouched.
 fn enqueue_job(
-    job: Job,
+    mut job: Job,
     engine: &dyn BatchedEngine,
     tokenizer: &mut dyn Tokenizer,
     queue: &mut VecDeque<Queued>,
@@ -906,9 +1021,11 @@ fn enqueue_job(
         if job.tokenize_only {
             let request = &job.request;
             let _ = job.events.send(
-                match tokenizer
-                    .encode_chat(&request.messages, request.chat_template_kwargs.as_ref())
-                {
+                match tokenizer.encode_chat(
+                    &request.messages,
+                    &request.tools,
+                    request.chat_template_kwargs.as_ref(),
+                ) {
                     Ok(ids) => Event::Tokenized(ids),
                     Err(error) => Event::Failed(tokenizer_api_error("tokenization", error)),
                 },
@@ -942,16 +1059,11 @@ fn enqueue_job(
         }
     }
     let started = Instant::now();
-    let request = &job.request;
-    let prompt_ids = tokenizer
-        .encode_chat(&request.messages, request.chat_template_kwargs.as_ref())
-        .map_err(|error| tokenizer_api_error("tokenization", error))
-        .and_then(|ids| {
-            engine.validate(ids.len(), request.max_tokens)?;
-            Ok(ids)
-        });
-    let prompt_ids = match prompt_ids {
-        Ok(ids) => ids,
+    let fitted = encode_and_fit(tokenizer, &job.request, |prompt, cap| {
+        engine.validate(prompt, cap)
+    });
+    let (prompt_ids, max_tokens) = match fitted {
+        Ok(fitted) => fitted,
         Err(error) => {
             // The group cannot complete without this member.
             if let Some(Queued::Group { members, .. }) = position.and_then(|at| queue.remove(at)) {
@@ -967,6 +1079,7 @@ fn enqueue_job(
             return fail(error);
         }
     };
+    job.request.max_tokens = max_tokens;
     let member = WaitingMember {
         job,
         index: start.index,
@@ -1021,6 +1134,7 @@ fn admit_group(
     let mut actives = Vec::with_capacity(members.len());
     for (member, id) in members.into_iter().zip(first_id..) {
         let Job {
+            request,
             events,
             cancel,
             _inflight,
@@ -1034,6 +1148,7 @@ fn admit_group(
             .send(DetokMsg::Register {
                 id,
                 events,
+                tools: request.tools,
                 prompt_tokens,
                 cached_tokens: 0,
                 started: member.started,
@@ -1572,8 +1687,11 @@ async fn chat(
         ));
     }
     let lease = CancelLease(cancel);
-    let id = format!("chatcmpl-{}", state.next_id.fetch_add(1, Ordering::Relaxed));
+    let sequence = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = format!("chatcmpl-{sequence}");
     let created = now_seconds();
+    // `created` keeps ids from repeating in one conversation across a restart.
+    let call_id = move |index: usize| format!("call_{created}_{sequence}_{index}");
     let model = state.config.model.clone();
 
     // Nothing is sent to the client until the worker has tokenized and
@@ -1602,12 +1720,13 @@ async fn chat(
         let mut lease = lease;
         loop {
             match events_rx.recv().await {
-                Some(Event::Delta(_)) => {}
+                Some(Event::Delta(_) | Event::ToolCall(_)) => {}
                 Some(Event::Finished {
                     finish_reason,
                     completion_tokens,
                     cached_tokens,
                     text,
+                    tool_calls,
                     ..
                 }) => {
                     // Dropping the lease after completion only trips a
@@ -1623,6 +1742,11 @@ async fn chat(
                             created,
                             &model,
                             &text,
+                            tool_calls
+                                .iter()
+                                .enumerate()
+                                .map(|(index, call)| tool_call_json(&call_id(index), call))
+                                .collect(),
                             finish_reason,
                             Usage {
                                 prompt_tokens,
@@ -1655,6 +1779,7 @@ async fn chat(
         ))) {
             return;
         }
+        let mut calls = 0;
         loop {
             match events_rx.recv().await {
                 Some(Event::Delta(text)) => {
@@ -1663,6 +1788,20 @@ async fn chat(
                         created,
                         &model,
                         json!({"content": text}),
+                        None,
+                    ))) {
+                        return;
+                    }
+                }
+                Some(Event::ToolCall(call)) => {
+                    let mut entry = tool_call_json(&call_id(calls), &call);
+                    entry["index"] = calls.into();
+                    calls += 1;
+                    if !send(sse_event(&chunk_json(
+                        &id,
+                        created,
+                        &model,
+                        json!({"tool_calls": [entry]}),
                         None,
                     ))) {
                         return;
@@ -1726,7 +1865,7 @@ fn api_error_response(error: &ApiError) -> Response<ResponseBody> {
     )
 }
 
-fn json_response(status: StatusCode, value: serde_json::Value) -> Response<ResponseBody> {
+fn json_response(status: StatusCode, value: Value) -> Response<ResponseBody> {
     Response::builder()
         .status(status)
         .header(hyper::header::CONTENT_TYPE, "application/json")
@@ -1932,7 +2071,7 @@ mod tests {
             (Bytes::from("nope"), StatusCode::BAD_REQUEST),
             (chat_body(r#","temperature":1.0"#), StatusCode::BAD_REQUEST),
             (
-                chat_body(r#","max_tokens":99999,"stream":true"#),
+                chat_body(r#","tool_choice":"required","stream":true"#),
                 StatusCode::BAD_REQUEST,
             ),
         ] {
@@ -1967,18 +2106,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn huge_max_completion_tokens_is_400_and_engine_survives() {
+    async fn huge_max_completion_tokens_is_clamped_and_engine_survives() {
         // Regression (H1): this body used to panic the worker thread
         // (capacity overflow) and wedge every later request at 500
-        // while /health kept saying ok.
+        // while /health kept saying ok. It is now served with the cap
+        // clamped to the context.
         let harness = make_harness(MockEngine::default(), ServeConfig::default());
         let response = post(
             &harness,
             chat_body(r#","max_completion_tokens":18446744073709551615"#),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        text(response).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], "mock reply");
         let client = client();
         let health = client
             .request(
@@ -3113,6 +3254,7 @@ mod tests {
             tx.send(DetokMsg::Register {
                 id,
                 events,
+                tools: Vec::new(),
                 prompt_tokens,
                 cached_tokens: 0,
                 started: Instant::now(),
@@ -3195,6 +3337,7 @@ mod tests {
         tx.send(DetokMsg::Register {
             id: 7,
             events,
+            tools: Vec::new(),
             prompt_tokens: 2,
             cached_tokens: 0,
             started: Instant::now(),
@@ -3715,17 +3858,17 @@ mod tests {
         assert_eq!(second["usage"]["prompt_tokens"], 3);
     }
 
-    /// A member refused on arrival (here its prompt and `max_tokens` do
-    /// not fit the context) ends its group at once: the waiting member
-    /// learns why instead of timing out.
+    /// A member refused on arrival (here its prompt leaves no room in
+    /// the context) ends its group at once: the waiting member learns
+    /// why instead of timing out.
     #[tokio::test]
     async fn rejected_start_group_member_fails_the_group_at_once() {
         let harness = make_batched_harness(FakeBatchBackend::default(), batched_config(3));
         let waiting = chat_json(&harness, group_body("hi", "bad", 3, 0, ""));
         let rejected = async {
             wait_inflight(&harness, 1).await;
-            let extra = format!(r#","max_tokens":{DEFAULT_MAX_CONTEXT}"#);
-            chat_json(&harness, group_body("yo", "bad", 3, 1, &extra)).await
+            let long = "y".repeat(DEFAULT_MAX_CONTEXT);
+            chat_json(&harness, group_body(&long, "bad", 3, 1, "")).await
         };
         let started = Instant::now();
         let ((waiting_status, waiting), (rejected_status, rejected)) =
@@ -3736,7 +3879,7 @@ mod tests {
             (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
         );
         let cause = rejected["error"]["message"].as_str().unwrap();
-        assert!(cause.contains("exceeds"), "{cause}");
+        assert!(cause.contains("leaves no room"), "{cause}");
         assert_eq!(
             waiting["error"]["message"].as_str().unwrap(),
             format!(r#"start group "bad" failed: member 1 was rejected: {cause}"#)
@@ -3756,8 +3899,8 @@ mod tests {
         );
         let (status, _) = send(&harness, Method::POST, "/tokenize", Bytes::from("{}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        // The client learns `max_model_len` here before it lowers
-        // `max_tokens`: only the chat request applies that cap.
+        // `max_tokens` above the context is not applied here, and the
+        // chat request clamps it.
         let above = format!(r#","max_tokens":{}"#, DEFAULT_MAX_CONTEXT + 1);
         let (status, value) = send(
             &harness,
@@ -3769,7 +3912,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["max_model_len"], DEFAULT_MAX_CONTEXT);
         let (status, _) = chat_json(&harness, chat_body_for("abc", &above)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::OK);
         let (_, health) = send(&harness, Method::GET, "/health", Bytes::new()).await;
         assert_eq!(health["inflight"], 0, "a tokenize job holds no slot");
         let (_, models) = send(&harness, Method::GET, "/v1/models", Bytes::new()).await;
@@ -4223,5 +4366,703 @@ mod tests {
         drop(jobs);
         assert!(!loop_thread.join().unwrap(), "the engine must survive");
         detok_thread.join().unwrap();
+    }
+
+    // ---- Tools, tool calls and the max_tokens clamp (Unit KKKK) ----
+
+    /// What each `encode_chat` received (`[messages, tools]`) and returned.
+    type Seen = Arc<std::sync::Mutex<Vec<(Value, Vec<i64>)>>>;
+
+    struct RecordingTokenizer {
+        inner: MockTokenizer,
+        seen: Seen,
+    }
+
+    impl Tokenizer for RecordingTokenizer {
+        fn encode_chat(
+            &mut self,
+            messages: &[crate::serve::openai::Message],
+            tools: &[Value],
+            chat_template_kwargs: Option<&Value>,
+        ) -> Result<Vec<i64>, TokenizerError> {
+            let ids = self
+                .inner
+                .encode_chat(messages, tools, chat_template_kwargs)?;
+            let messages: Vec<Value> = messages.iter().map(|m| m.to_json()).collect();
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((json!([messages, tools]), ids.clone()));
+            Ok(ids)
+        }
+
+        fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+            self.inner.decode(ids)
+        }
+    }
+
+    /// Detokenizer for the batched fake, whose reply tokens are a
+    /// function of the prompt (three and an EOS for these prompts): the
+    /// n-th generated token decodes to the n-th part of a scripted reply.
+    struct ScriptedDetok {
+        parts: [&'static str; 3],
+    }
+
+    impl Tokenizer for ScriptedDetok {
+        fn encode_chat(
+            &mut self,
+            _messages: &[crate::serve::openai::Message],
+            _tools: &[Value],
+            _chat_template_kwargs: Option<&Value>,
+        ) -> Result<Vec<i64>, TokenizerError> {
+            Err(TokenizerError::helper("the detokenizer never encodes"))
+        }
+
+        fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+            let generated = ids.iter().filter(|id| **id != MOCK_EOS).count();
+            Ok(self.parts[..generated].concat())
+        }
+    }
+
+    /// The serial and the batched server, both replying `parts` joined:
+    /// the serial one in 4-byte engine batches, the batched one a part
+    /// per decode step.
+    fn both_servers(
+        parts: [&'static str; 3],
+        max_context: usize,
+    ) -> Vec<(&'static str, Harness, Seen)> {
+        let recording = |seen: &Seen| RecordingTokenizer {
+            inner: MockTokenizer::default(),
+            seen: Arc::clone(seen),
+        };
+        let serial_seen = Seen::default();
+        let tokenizer = recording(&serial_seen);
+        let engine = MockEngine {
+            reply: mock_reply_ids(&parts.concat()),
+            max_context,
+            ..MockEngine::default()
+        };
+        let worker = spawn_worker(vec![i64::from(MOCK_EOS)], move || {
+            Ok((
+                Box::new(engine) as Box<dyn Engine>,
+                Box::new(tokenizer) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let config = ServeConfig {
+            max_context,
+            ..ServeConfig::default()
+        };
+        let address = "127.0.0.1:0".parse().unwrap();
+        let serial = Harness {
+            server: Server::start(address, config, &worker).unwrap(),
+            _worker: worker,
+        };
+
+        let batched_seen = Seen::default();
+        let tokenizer = recording(&batched_seen);
+        let worker = spawn_worker_batched(move || {
+            Ok((
+                Box::new(crate::serve::engine::BatchedScheduler::new(
+                    FakeBatchBackend::default(),
+                    2,
+                    2,
+                    max_context,
+                    vec![i64::from(MOCK_EOS)],
+                )) as Box<dyn BatchedEngine>,
+                Box::new(tokenizer) as Box<dyn Tokenizer>,
+                Box::new(ScriptedDetok { parts }) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let config = ServeConfig {
+            max_context,
+            max_batch: 2,
+            ..ServeConfig::default()
+        };
+        let batched = Harness {
+            server: Server::start(address, config, &worker).unwrap(),
+            _worker: worker,
+        };
+        vec![
+            ("serial", serial, serial_seen),
+            ("batched", batched, batched_seen),
+        ]
+    }
+
+    /// A chat body: `messages` plus the fields of `extra`.
+    fn request(messages: Value, extra: Value) -> Bytes {
+        let mut body = json!({"model": "qwen3.8-flash-next", "messages": messages});
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        Bytes::from(body.to_string())
+    }
+
+    fn user_hi() -> Value {
+        json!([{"role": "user", "content": "hi"}])
+    }
+
+    fn weather_tools() -> Value {
+        json!([{"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"],
+            },
+        }}])
+    }
+
+    /// Text, then one call; cut inside the opening tag and inside the block.
+    const CALL_REPLY: [&str; 3] = [
+        "Checking.\n\n<tool_",
+        "call>\n<function=get_weather>\n<parameter=city>\nOrléans\n</parameter>\n<parameter=days>\n3\n</para",
+        "meter>\n</function>\n</tool_call>",
+    ];
+
+    /// The stream's chunks, after checking it ends with `[DONE]`.
+    async fn stream_chunks(harness: &Harness, body: Bytes) -> Vec<Value> {
+        let response = post(harness, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payloads = sse_payloads(&text(response).await);
+        assert_eq!(payloads.last().unwrap(), "[DONE]");
+        payloads[..payloads.len() - 1]
+            .iter()
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect()
+    }
+
+    fn content_deltas(chunks: &[Value]) -> Vec<String> {
+        chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+            .filter(|content| !content.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// One returned call: OpenAI's shape, `arguments` as JSON text.
+    fn assert_weather_call(call: &Value, label: &str) {
+        assert_eq!(call["type"], "function", "{label}");
+        assert!(call["id"].as_str().unwrap().starts_with("call_"), "{label}");
+        assert_eq!(call["function"]["name"], "get_weather", "{label}");
+        let arguments = call["function"]["arguments"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: arguments must be JSON text, got {call}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(arguments).unwrap(),
+            json!({"city": "Orléans", "days": 3}),
+            "{label}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_request_returns_tool_calls_non_streaming() {
+        for (label, harness, _) in both_servers(CALL_REPLY, DEFAULT_MAX_CONTEXT) {
+            let body = request(
+                user_hi(),
+                json!({"tools": weather_tools(), "max_tokens": 256}),
+            );
+            let (status, value) = chat_json(&harness, body).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {value}");
+            let choice = &value["choices"][0];
+            assert_eq!(choice["finish_reason"], "tool_calls", "{label}");
+            assert_eq!(choice["message"]["content"], "Checking.\n\n", "{label}");
+            let calls = choice["message"]["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1, "{label}");
+            assert_weather_call(&calls[0], label);
+            assert!(value["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+            assert_eq!(
+                value["usage"]["prompt_tokens_details"],
+                json!({"cached_tokens": 0}),
+                "{label}"
+            );
+            // A start-group member is answered the same way.
+            if label == "batched" {
+                let grouped = json!({"tools": weather_tools(), "max_tokens": 256,
+                    "start_group": {"id": "g", "count": 1, "index": 0}});
+                let (_, member) = chat_json(&harness, request(user_hi(), grouped)).await;
+                assert_eq!(member["choices"][0]["finish_reason"], "tool_calls");
+                assert_weather_call(&member["choices"][0]["message"]["tool_calls"][0], "group");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_request_streams_tool_calls_and_no_block_text() {
+        for (label, harness, _) in both_servers(CALL_REPLY, DEFAULT_MAX_CONTEXT) {
+            // The fields the agent harnesses send.
+            let body = request(
+                user_hi(),
+                json!({"tools": weather_tools(), "max_tokens": 65536, "stream": true,
+                    "stream_options": {"include_usage": true},
+                    "reasoning_effort": "high", "store": false}),
+            );
+            let chunks = stream_chunks(&harness, body).await;
+            let deltas = content_deltas(&chunks);
+            assert_eq!(deltas.concat(), "Checking.\n\n", "{label}: {deltas:?}");
+            let calls: Vec<&Value> = chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .collect();
+            assert_eq!(calls.len(), 1, "{label}");
+            assert_eq!(calls[0]["index"], 0, "{label}");
+            assert_weather_call(calls[0], label);
+            // The last choice chunk carries the finish reason, alone.
+            let (usage, choices) = chunks.split_last().unwrap();
+            let (finish, before) = choices.split_last().unwrap();
+            assert_eq!(
+                finish["choices"][0]["finish_reason"], "tool_calls",
+                "{label}"
+            );
+            assert_eq!(finish["choices"][0]["delta"], json!({}), "{label}");
+            for chunk in before {
+                assert!(chunk["choices"][0]["finish_reason"].is_null(), "{label}");
+            }
+            assert_eq!(usage["choices"], json!([]), "{label}");
+            assert!(
+                usage["usage"]["prompt_tokens"].as_u64().unwrap() > 3,
+                "{label}"
+            );
+            assert_eq!(
+                usage["usage"]["prompt_tokens_details"],
+                json!({"cached_tokens": 0}),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn two_calls_stream_with_their_own_index_and_id() {
+        const REPLY: [&str; 3] = [
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<tool_",
+            "call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n",
+            "</tool_call>\n",
+        ];
+        for (label, harness, _) in both_servers(REPLY, DEFAULT_MAX_CONTEXT) {
+            let extra = json!({"tools": weather_tools(), "max_tokens": 256});
+            let (_, value) = chat_json(&harness, request(user_hi(), extra)).await;
+            let message = &value["choices"][0]["message"];
+            // Nothing but calls: the content is null, not whitespace.
+            assert!(message["content"].is_null(), "{label}: {message}");
+            let cities = |calls: &[&Value]| -> Vec<Value> {
+                calls
+                    .iter()
+                    .map(|call| {
+                        let arguments = call["function"]["arguments"].as_str().unwrap();
+                        serde_json::from_str::<Value>(arguments).unwrap()["city"].clone()
+                    })
+                    .collect()
+            };
+            let calls: Vec<&Value> = message["tool_calls"].as_array().unwrap().iter().collect();
+            assert_eq!(cities(&calls), ["Oslo", "Rome"], "{label}");
+            assert_ne!(calls[0]["id"], calls[1]["id"], "{label}");
+
+            let extra = json!({"tools": weather_tools(), "max_tokens": 256, "stream": true});
+            let chunks = stream_chunks(&harness, request(user_hi(), extra)).await;
+            assert_eq!(content_deltas(&chunks), Vec::<String>::new(), "{label}");
+            let calls: Vec<&Value> = chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .collect();
+            assert_eq!(cities(&calls), ["Oslo", "Rome"], "{label}");
+            assert_eq!(
+                (&calls[0]["index"], &calls[1]["index"]),
+                (&json!(0), &json!(1))
+            );
+            assert_ne!(calls[0]["id"], calls[1]["id"], "{label}");
+            assert_eq!(
+                chunks.last().unwrap()["choices"][0]["finish_reason"],
+                "tool_calls",
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn call_then_a_block_cut_by_max_tokens_keeps_tool_calls_and_the_cut_text() {
+        const REPLY: [&str; 3] = [
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>",
+            "\n<tool_call>\n<function=get_weather>\n<param",
+            "never generated",
+        ];
+        // The newline between the call and the cut block only separates them.
+        let cut = REPLY[1].trim_start();
+        for (label, harness, _) in both_servers(REPLY, DEFAULT_MAX_CONTEXT) {
+            // The cap falls after the second part: a token is a byte in
+            // the serial mock and a part in the batched one.
+            let max_tokens = if label == "serial" {
+                REPLY[0].len() + REPLY[1].len()
+            } else {
+                2
+            };
+            let extra = json!({"tools": weather_tools(), "max_tokens": max_tokens});
+            let (_, value) = chat_json(&harness, request(user_hi(), extra)).await;
+            let choice = &value["choices"][0];
+            assert_eq!(value["usage"]["completion_tokens"], max_tokens, "{label}");
+            assert_eq!(choice["finish_reason"], "tool_calls", "{label}");
+            assert_eq!(choice["message"]["content"], cut, "{label}");
+            assert_eq!(
+                choice["message"]["tool_calls"].as_array().unwrap().len(),
+                1,
+                "{label}"
+            );
+
+            let extra = json!({"tools": weather_tools(), "max_tokens": max_tokens, "stream": true});
+            let chunks = stream_chunks(&harness, request(user_hi(), extra)).await;
+            assert_eq!(content_deltas(&chunks).concat(), cut, "{label}");
+            assert_eq!(
+                chunks.last().unwrap()["choices"][0]["finish_reason"],
+                "tool_calls",
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_request_without_a_complete_call_loses_no_text() {
+        // A plain answer, and a block cut off by the end of the reply.
+        for parts in [
+            ["It is ", "sunny, 1 < 2", " today."],
+            [
+                "Sure.\n<tool_",
+                "call>\n<function=get_weather>\n<parameter=city>\nOs",
+                "lo",
+            ],
+        ] {
+            for (label, harness, _) in both_servers(parts, DEFAULT_MAX_CONTEXT) {
+                let extra = json!({"tools": weather_tools(), "max_tokens": 256});
+                let (_, value) = chat_json(&harness, request(user_hi(), extra)).await;
+                assert_eq!(
+                    value["choices"][0],
+                    json!({"index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": parts.concat()}}),
+                    "{label}"
+                );
+                let extra = json!({"tools": weather_tools(), "max_tokens": 256, "stream": true});
+                let chunks = stream_chunks(&harness, request(user_hi(), extra)).await;
+                assert_eq!(content_deltas(&chunks).concat(), parts.concat(), "{label}");
+                assert_eq!(
+                    chunks.last().unwrap()["choices"][0]["finish_reason"],
+                    "stop",
+                    "{label}"
+                );
+                assert!(
+                    chunks
+                        .iter()
+                        .all(|chunk| chunk["choices"][0]["delta"].get("tool_calls").is_none()),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_without_tools_is_served_exactly_as_before_tools() {
+        // The reply holds a well-formed block, but the request declared no tools.
+        const REPLY: [&str; 3] = [
+            "See <tool_call>\n<function=get_weather>\n<param",
+            "eter=city>\nOslo\n</parameter>\n</function>\n</tool_call>",
+            " ok.",
+        ];
+        let reply = REPLY.concat();
+        // Drops the per-request id and timestamp.
+        let shape = |value: &Value| (value["choices"].clone(), value.get("usage").cloned());
+        for (label, harness, _) in both_servers(REPLY, DEFAULT_MAX_CONTEXT) {
+            let plain = json!({"max_tokens": 256});
+            let (_, value) = chat_json(&harness, request(user_hi(), plain.clone())).await;
+            assert_eq!(
+                value["choices"],
+                json!([{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": reply}}]),
+                "{label}"
+            );
+            let streaming = json!({"max_tokens": 256, "stream": true,
+                "stream_options": {"include_usage": true}});
+            let chunks = stream_chunks(&harness, request(user_hi(), streaming.clone())).await;
+            // One delta per engine batch, the bytes they have always carried.
+            let expected: Vec<String> = if label == "serial" {
+                let bytes = reply.as_bytes().chunks(4);
+                bytes
+                    .map(|c| String::from_utf8(c.to_vec()).unwrap())
+                    .collect()
+            } else {
+                REPLY.iter().map(|part| (*part).to_owned()).collect()
+            };
+            assert_eq!(content_deltas(&chunks), expected, "{label}");
+            assert_eq!(
+                chunks[0]["choices"][0]["delta"],
+                json!({"role": "assistant", "content": ""}),
+                "{label}"
+            );
+            let finish = &chunks[chunks.len() - 2]["choices"][0];
+            assert_eq!(
+                finish,
+                &json!({"index": 0, "delta": {}, "finish_reason": "stop"}),
+                "{label}"
+            );
+            // Spellings of "no tools" change nothing in either response.
+            for no_tools in [
+                json!({"tools": []}),
+                json!({"tools": null, "tool_choice": null}),
+                json!({"tools": weather_tools(), "tool_choice": "none"}),
+            ] {
+                let mut extra = plain.clone();
+                extra["tools"] = no_tools["tools"].clone();
+                extra["tool_choice"] = no_tools["tool_choice"].clone();
+                let (_, same) = chat_json(&harness, request(user_hi(), extra)).await;
+                assert_eq!(shape(&same), shape(&value), "{label}: {no_tools}");
+                let mut extra = streaming.clone();
+                extra["tools"] = no_tools["tools"].clone();
+                extra["tool_choice"] = no_tools["tool_choice"].clone();
+                let same = stream_chunks(&harness, request(user_hi(), extra)).await;
+                assert_eq!(
+                    same.iter().map(shape).collect::<Vec<_>>(),
+                    chunks.iter().map(shape).collect::<Vec<_>>(),
+                    "{label}: {no_tools}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_result_turn_reaches_the_tokenizer_with_object_arguments() {
+        let call = |arguments: Value| {
+            json!({"id": "call_1", "type": "function",
+                "function": {"name": "get_weather", "arguments": arguments}})
+        };
+        let messages = json!([
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": null, "reasoning_content": "look it up",
+             "tool_calls": [call(json!("{\"city\": \"Paris\", \"days\": 3}"))]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]);
+        let rendered = json!([
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": "", "reasoning_content": "look it up",
+             "tool_calls": [call(json!({"city": "Paris", "days": 3}))]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]);
+        for (label, harness, seen) in both_servers(CALL_REPLY, DEFAULT_MAX_CONTEXT) {
+            for stream in [false, true] {
+                let body = request(
+                    messages.clone(),
+                    json!({"tools": weather_tools(), "max_tokens": 256, "stream": stream}),
+                );
+                let response = post(&harness, body).await;
+                assert_eq!(response.status(), StatusCode::OK, "{label} stream={stream}");
+                text(response).await;
+                let (received, _) = seen.lock().unwrap().pop().unwrap();
+                assert_eq!(
+                    received,
+                    json!([rendered, weather_tools()]),
+                    "{label} stream={stream}"
+                );
+            }
+            // History with tool calls but no tools declared (one harness sends `tools: []`).
+            let body = request(messages.clone(), json!({"tools": [], "max_tokens": 256}));
+            let (status, value) = chat_json(&harness, body).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {value}");
+            let (received, ids) = seen.lock().unwrap().pop().unwrap();
+            assert_eq!(received, json!([rendered, []]), "{label}");
+            assert_eq!(value["usage"]["prompt_tokens"], ids.len(), "{label}");
+            // Without tools the reply is not parsed for calls.
+            assert_eq!(
+                value["choices"][0]["message"]["content"],
+                CALL_REPLY.concat()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenize_with_tools_reports_the_ids_the_chat_request_tokenizes() {
+        let mut servers = both_servers(CALL_REPLY, DEFAULT_MAX_CONTEXT);
+        let (_, harness, seen) = servers.pop().unwrap();
+        let messages = json!([
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "sunny"},
+        ]);
+        let body = request(
+            messages.clone(),
+            json!({"tools": weather_tools(), "max_tokens": 65536}),
+        );
+        let (status, tokenized) = send(&harness, Method::POST, "/tokenize", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{tokenized}");
+        let (_, chat) = chat_json(&harness, body).await;
+        let (_, chat_ids) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(tokenized["tokens"], json!(chat_ids));
+        assert_eq!(tokenized["count"], chat["usage"]["prompt_tokens"]);
+        // The declared tool is part of the count: without it the prompt is shorter.
+        let body = request(messages, json!({}));
+        let (_, without) = send(&harness, Method::POST, "/tokenize", body).await;
+        assert!(without["count"].as_u64().unwrap() < tokenized["count"].as_u64().unwrap());
+    }
+
+    #[tokio::test]
+    async fn tool_validation_errors_are_400_on_both_servers() {
+        let bad_history = |arguments: &str| {
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c",
+                    "type": "function", "function": {"name": "f", "arguments": arguments}}]},
+            ])
+        };
+        for (label, harness, _) in both_servers(CALL_REPLY, DEFAULT_MAX_CONTEXT) {
+            for (body, says) in [
+                (
+                    request(
+                        user_hi(),
+                        json!({"tools": weather_tools(), "tool_choice": "required"}),
+                    ),
+                    "tool_choice",
+                ),
+                (
+                    request(
+                        user_hi(),
+                        json!({"tools": weather_tools(), "stream": true, "tool_choice":
+                            {"type": "function", "function": {"name": "get_weather"}}}),
+                    ),
+                    "tool_choice",
+                ),
+                (
+                    request(user_hi(), json!({"tools": [{"type": "function"}]})),
+                    "tools[0]",
+                ),
+                (
+                    request(user_hi(), json!({"tools": "get_weather"})),
+                    "tools must be a list",
+                ),
+                (request(bad_history("not json"), json!({})), "messages[1]"),
+                (
+                    request(bad_history("[1]"), json!({"stream": true})),
+                    "messages[1]",
+                ),
+            ] {
+                let (status, value) = chat_json(&harness, body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {value}");
+                let message = value["error"]["message"].as_str().unwrap();
+                assert!(message.contains(says), "{label}: {message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn max_tokens_past_the_room_left_is_clamped_not_refused() {
+        // Serial: a 3-token prompt in a 16-position context leaves 13.
+        let long = [
+            "a long reply that ",
+            "does not end ",
+            "before the context does",
+        ];
+        let mut servers = both_servers(long, 16);
+        let (_, serial, _) = servers.remove(0);
+        // 65536 is over the context itself; 14 is under it but over the room.
+        for max_tokens in [65536, 14] {
+            let (status, value) = chat_json(
+                &serial,
+                request(user_hi(), json!({"max_tokens": max_tokens})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value["choices"][0]["finish_reason"], "length");
+            assert_eq!(
+                value["usage"]["completion_tokens"], 13,
+                "max_tokens {max_tokens}"
+            );
+            assert_eq!(value["choices"][0]["message"]["content"], "a long reply ");
+        }
+        let chunks = stream_chunks(
+            &serial,
+            request(
+                user_hi(),
+                json!({"max_tokens": 65536, "stream": true, "stream_options": {"include_usage": true}}),
+            ),
+        )
+        .await;
+        assert_eq!(content_deltas(&chunks).concat(), "a long reply ");
+        assert_eq!(
+            chunks[chunks.len() - 2]["choices"][0]["finish_reason"],
+            "length"
+        );
+        assert_eq!(chunks.last().unwrap()["usage"]["completion_tokens"], 13);
+        // Requests that fit run with the cap they asked for.
+        for max_tokens in [13, 5] {
+            let (_, value) = chat_json(
+                &serial,
+                request(user_hi(), json!({"max_tokens": max_tokens})),
+            )
+            .await;
+            assert_eq!(value["usage"]["completion_tokens"], max_tokens);
+        }
+        // A prompt that fills the context has no room for one token.
+        let full = json!([{"role": "user", "content": "x".repeat(15)}]);
+        for max_tokens in [65536, 1] {
+            let (status, value) = chat_json(
+                &serial,
+                request(full.clone(), json!({"max_tokens": max_tokens})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+            assert_eq!(
+                value["error"]["message"],
+                "the prompt (16 tokens) leaves no room in the context for a reply"
+            );
+        }
+        // One position short of full still gets its one token.
+        let nearly = json!([{"role": "user", "content": "x".repeat(14)}]);
+        let (_, value) = chat_json(&serial, request(nearly, json!({"max_tokens": 65536}))).await;
+        assert_eq!(value["usage"]["completion_tokens"], 1);
+
+        // Batched: the fake replies three tokens and an EOS; a 3-token
+        // prompt in a 5-position context leaves 2.
+        let (_, batched, _) = both_servers(long, 5).remove(1);
+        let grouped =
+            json!({"max_tokens": 65536, "start_group": {"id": "g", "count": 1, "index": 0}});
+        for extra in [
+            json!({"max_tokens": 65536}),
+            json!({"max_tokens": 3}),
+            grouped,
+        ] {
+            let (status, value) = chat_json(&batched, request(user_hi(), extra.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{extra}: {value}");
+            assert_eq!(value["choices"][0]["finish_reason"], "length", "{extra}");
+            assert_eq!(value["usage"]["completion_tokens"], 2, "{extra}");
+            assert_eq!(
+                value["choices"][0]["message"]["content"],
+                long[..2].concat()
+            );
+        }
+        let (_, value) = chat_json(&batched, request(user_hi(), json!({"max_tokens": 1}))).await;
+        assert_eq!(value["usage"]["completion_tokens"], 1);
+        let full = json!([{"role": "user", "content": "x".repeat(4)}]);
+        let (status, value) =
+            chat_json(&batched, request(full, json!({"max_tokens": 65536}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    }
+
+    #[test]
+    fn fit_max_tokens_finds_the_room_exactly() {
+        let room = |room: usize| {
+            move |cap: usize| {
+                if cap <= room {
+                    Ok(())
+                } else {
+                    Err(ApiError::bad_request(format!("cap {cap} exceeds the room")))
+                }
+            }
+        };
+        for (asked, left, fitted) in [(10, 100, 10), (100, 100, 100), (101, 100, 100)] {
+            assert_eq!(fit_max_tokens(asked, room(left)), Ok(fitted));
+        }
+        for left in [1, 2, 3, 7, 4095, 65535] {
+            assert_eq!(fit_max_tokens(65536, room(left)), Ok(left), "room {left}");
+        }
+        assert_eq!(fit_max_tokens(65536, room(0)).unwrap_err().status, 400);
+        assert_eq!(fit_max_tokens(1, room(0)).unwrap_err().status, 400);
     }
 }

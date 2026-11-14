@@ -52,10 +52,13 @@ impl std::error::Error for TokenizerError {}
 pub trait Tokenizer {
     /// Applies the checkpoint chat template. `chat_template_kwargs` is the
     /// request's object (or null); `enable_thinking` defaults to false in
-    /// the helper when the request does not set it.
+    /// the helper when the request does not set it. `tools` are the
+    /// request's declared tools (empty for none), rendered by the
+    /// template into the system block.
     fn encode_chat(
         &mut self,
         messages: &[Message],
+        tools: &[Value],
         chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError>;
     /// Decodes ids with special tokens skipped (EOS renders as nothing).
@@ -321,15 +324,14 @@ impl Tokenizer for PersistentTokenizer {
     fn encode_chat(
         &mut self,
         messages: &[Message],
+        tools: &[Value],
         chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError> {
-        let messages: Vec<Value> = messages
-            .iter()
-            .map(|m| json!({"role": m.role, "content": m.content}))
-            .collect();
+        let messages: Vec<Value> = messages.iter().map(Message::to_json).collect();
         let response = self.call(&json!({
             "op": "encode_chat",
             "messages": messages,
+            "tools": tools,
             "chat_template_kwargs": chat_template_kwargs,
         }))?;
         let ids = response["prompt_ids"]
@@ -363,7 +365,9 @@ impl Tokenizer for PersistentTokenizer {
 /// Byte-level mock: token ids 0..=255 are raw bytes, `SPECIAL_BASE + n`
 /// are special tokens that decode to nothing. `encode_chat` concatenates
 /// message contents as bytes, so prompt lengths are exact and UTF-8
-/// splits across generated tokens behave like a real byte BPE.
+/// splits across generated tokens behave like a real byte BPE. A
+/// message's extra fields and each declared tool follow as their JSON
+/// bytes, so a test can read back what reached the tokenizer.
 pub struct MockTokenizer {
     pub specials: HashMap<i32, String>,
     /// Pre-programmed encode result; overrides the byte encoding.
@@ -392,6 +396,7 @@ impl Tokenizer for MockTokenizer {
     fn encode_chat(
         &mut self,
         messages: &[Message],
+        tools: &[Value],
         _chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError> {
         if self.fail_encode {
@@ -406,6 +411,14 @@ impl Tokenizer for MockTokenizer {
         for message in messages {
             ids.push(257);
             ids.extend(message.content.bytes().map(i64::from));
+            if !message.extra.is_empty() {
+                let extra = Value::Object(message.extra.clone()).to_string();
+                ids.extend(extra.bytes().map(i64::from));
+            }
+        }
+        for tool in tools {
+            ids.push(258);
+            ids.extend(tool.to_string().bytes().map(i64::from));
         }
         if ids.is_empty() {
             return Err(TokenizerError::helper("the templated prompt is empty"));
@@ -486,9 +499,11 @@ impl Tokenizer for ControlledMockTokenizer {
     fn encode_chat(
         &mut self,
         messages: &[Message],
+        tools: &[Value],
         chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError> {
-        self.inner.encode_chat(messages, chat_template_kwargs)
+        self.inner
+            .encode_chat(messages, tools, chat_template_kwargs)
     }
 
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
@@ -528,7 +543,9 @@ mod tests {
                 &[Message {
                     role: "user".into(),
                     content: "hé".into(),
+                    extra: serde_json::Map::new(),
                 }],
+                &[],
                 None,
             )
             .unwrap();
@@ -553,6 +570,7 @@ mod tests {
              \x20   if r.get('explode'): sys.exit(3)\n\
              \x20   op=r['op']\n\
              \x20   out={'prompt_ids':[4,5]} if op=='encode_chat' else {'text':'ok'}\n\
+             \x20   if r.get('tools'): out={'prompt_ids':list(json.dumps([r['messages'],r['tools']]).encode())}\n\
              \x20   if r.get('bad'): out={'error':'template blew up'}\n\
              \x20   print(json.dumps(out),flush=True)\n",
         )
@@ -565,11 +583,34 @@ mod tests {
             read_timeout: Duration::from_secs(5),
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
-        let messages = [Message {
+        let mut messages = vec![Message {
             role: "user".into(),
             content: "hi".into(),
+            extra: serde_json::Map::new(),
         }];
-        assert_eq!(tokenizer.encode_chat(&messages, None).unwrap(), [4, 5]);
+        assert_eq!(tokenizer.encode_chat(&messages, &[], None).unwrap(), [4, 5]);
+        // Tools and a message's extra fields reach the helper as sent:
+        // this stand-in answers a tools request with the bytes it got.
+        let tools = [json!({"type": "function", "function": {"name": "get_weather"}})];
+        let call = json!({"id": "call_1", "type": "function", "function": {
+            "name": "get_weather", "arguments": {"city": "Paris"}}});
+        messages.push(Message {
+            role: "assistant".into(),
+            content: String::new(),
+            extra: serde_json::Map::from_iter([("tool_calls".to_owned(), json!([call]))]),
+        });
+        let echoed = tokenizer.encode_chat(&messages, &tools, None).unwrap();
+        let echoed: Vec<u8> = echoed.iter().map(|id| *id as u8).collect();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&echoed).unwrap(),
+            json!([
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "", "tool_calls": [call]},
+                ],
+                tools,
+            ])
+        );
         assert_eq!(tokenizer.decode(&[1]).unwrap(), "ok");
         let error = tokenizer
             .call(&json!({"op": "decode", "ids": [1], "bad": true}))
