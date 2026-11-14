@@ -46,7 +46,9 @@ tokens would be enough; one rule keeps the two modes alike.
 At admission an ungrouped request computes `P`, the deepest multiple of
 `--prefill-chunk` that leaves at least one prompt token after it:
 `floor((len - 1) / chunk) * chunk`. It owes a copy at `P` unless `P` is 0 or
-an entry already holds that position or a deeper one of the same prompt.
+it was itself forked from the entry at `P`. A deeper entry of the same
+conversation does not stand in for it: a prompt that branches below that
+entry leaves its own copy, so the branch's next turn has one to fork.
 
 `P` is a prefill limit, the mechanism that stops a start-group owner at its
 cut. The step that reaches `P` ends there, and under `--pp-overlap-prefill`
@@ -58,12 +60,20 @@ and the request goes on to its last chunk.
 
 The copy is skipped, and the request is not delayed, when:
 
-- an entry already covers it (two requests with one prompt in flight together
-  leave one entry);
+- an entry already holds the same `P + 1` tokens (two requests with one
+  prompt in flight together leave one entry);
 - no executor slot can be spared (see the capacity rule);
-- the request left the chunk grid. Under `--batched-prefill`, row packing can
-  cut a chunk short. The request's state then differs from a fresh request's
-  by rounding, so it is not kept, and its prefill is not stopped at `P`;
+- any of the request's prefill steps carried another request. This happens
+  only under `--batched-prefill`, which steps the chunks of several requests
+  flattened together. The kernels round by the flattened row count
+  (`docs/batched-serving.md`, "Correctness argument"), and row
+  packing can also cut a chunk short of the grid. Either way the state is not
+  what the request computes when it prefills alone, and a later solo turn
+  forking it could differ from its cache-off reply at a near-tie. The request
+  owes no copy from its first shared step on, and its prefill is no longer
+  stopped at `P`. A request that started from an entry is judged the same
+  way, by the steps it takes itself. So under `--batched-prefill` only a
+  request that prefills while no other request does leaves a copy;
 - the fork fails. The error is logged and the engine stays alive.
 
 At the limit `K` one entry is released first, then the copy is taken. The
@@ -138,6 +148,8 @@ dropped, which is how both shutdown and a dead worker end.
 - **A prompt whose entry was evicted.** `K` conversations or fewer taking
   turns each keep an entry.
 - **A start-group member.**
+- **A turn whose previous turn shared a prefill step** with another request
+  under `--batched-prefill`: that turn left no copy.
 - **Any request on a `--max-batch 1` server.** The serial path is unchanged.
 
 A hit prefills `len - P` tokens: the previous turn's last partial chunk, its
@@ -167,11 +179,15 @@ requests whose copy is never used.
 1. A fork is exact on the GPUs (Unit EEEE control, 12 of 12 members).
 2. The copy is taken where a start group forks: after a drained limit step,
    with nothing pending.
-3. `P` is on the chunk grid from token 0, the source reached it on that grid,
-   and the forked request continues on it.
-4. The scheduler's request list order is unchanged, and the executors take
-   batch rows in input order, so batch rows are those of the cache-off run
-   for the same arrivals.
+3. `P` is on the chunk grid from token 0, the source reached it on that grid
+   in steps that carried no other request, and the forked request continues
+   on that grid.
+4. The scheduler's request list order is unchanged and the executors take
+   batch rows in input order. For arrivals that all miss, batch rows are
+   those of the cache-off run. A hit finishes prefill earlier, so every later
+   batch has different members than in the cache-off run, and a reply then
+   depends on batch composition exactly as it does when arrival times change
+   with the cache off (`docs/batched-serving.md`).
 
 Two things are new on the GPUs and are not covered by an earlier unit:
 
@@ -202,7 +218,12 @@ modes: MTP off and on, pipelined MTP, batched prefill, overlapped prefill.
   one entry per conversation; one entry per shared prefix; a full cache
   beside `max_batch` concurrent requests; entries
   counted in `capacity()`; no copy without a spare slot (the fake now has 16
-  slots); no copy of a request off the chunk grid.
+  slots); no copy of a request whose prefill step carried another request
+  (chunk 40, two 100-token prompts, steps `[40, 40], [40, 40], [20, 20]`;
+  chunk 50 packed off the grid), and a copy at 80 of the same prompt
+  prefilled alone; a branch below a deeper entry leaves its own entry.
+- Copies go through `BatchBackend::retain`: the fake counts them apart from
+  forks.
 - A source cancelled before and after its copy; a failed copy; a failed fork
   at admission; a failed step at the copy position; the engine dropped.
 - A fork at admission behind a staged prefill step drains it first.

@@ -2455,12 +2455,10 @@ impl<S> PrefixCache<S> {
             .map(|(index, _)| index)
     }
 
-    /// Whether an entry already holds `tokens`' position or a deeper one
-    /// of the same prompt.
+    /// Whether an entry already holds exactly `tokens`. A deeper entry
+    /// does not count: a prompt that branches below it cannot use it.
     fn covers(&self, tokens: &[i64]) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.tokens.starts_with(tokens))
+        self.entries.iter().any(|entry| entry.tokens == tokens)
     }
 
     fn count_lookup(&mut self, hit: bool) {
@@ -2780,16 +2778,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             else {
                 continue;
             };
-            // Row packing under --batched-prefill can move a request off
-            // the chunk grid. Its state then differs from a fresh
-            // request's by rounding, so it is not kept.
-            if prefilled == at || !prefilled.is_multiple_of(self.prefill_chunk) {
+            if prefilled == at {
                 request.phase = SchedPhase::Prefilling {
                     prefilled,
                     retain_at: None,
                 };
-            }
-            if prefilled == at {
                 let (source, tokens) = (request.slot, request.prompt[..=at].to_vec());
                 self.retain(source, tokens)?;
             }
@@ -3022,6 +3015,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
         let mut outcomes = outcomes.map(Vec::into_iter);
         let mut finished = Vec::new();
+        let shared = plans.len() > 1;
         for (id, _, _, end, _, _) in plans {
             let outcome = outcomes.as_mut().and_then(Iterator::next);
             let held = self.in_group(id);
@@ -3031,6 +3025,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .find(|request| request.id == id)
                 .expect("prefill ids collected from requests");
             request.advance_prefill(end)?;
+            // The kernels round by the step's flattened row count, and row
+            // packing can leave the chunk grid: state from a shared step is
+            // not what the request computes alone, so it is never kept.
+            if let (true, SchedPhase::Prefilling { retain_at, .. }) = (shared, &mut request.phase) {
+                *retain_at = None;
+            }
             if end == request.prompt.len() {
                 let outcome = outcome.ok_or_else(|| {
                     ApiError::internal("a prompt's last prefill chunk was left staged")
@@ -3362,9 +3362,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         // The request's own deepest chunk-grid position that leaves a
         // prompt token after it: the next turn's prompt can fork there.
         let at = prefix_cut(&[&prompt_ids], &[prompt_ids.len()], self.prefill_chunk);
-        let cache = &self.prefix_cache;
-        let retain_at =
-            (cache.limit > 0 && at > 0 && !cache.covers(&prompt_ids[..=at])).then_some(at);
+        let retain_at = (self.prefix_cache.limit > 0 && cached < at).then_some(at);
         let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens);
         request.phase = SchedPhase::Prefilling {
             prefilled: cached,
@@ -3601,6 +3599,8 @@ pub struct FakeBatchBackend {
     /// 1-indexed fork call that fails (error-path tests).
     pub fail_fork_on_call: Option<usize>,
     pub fork_calls: usize,
+    /// Forks that came through `retain` (prefix-cache copies).
+    pub retain_calls: usize,
     /// Every fork: (source slot, new slot, rows the source had prefilled).
     pub forks: Vec<(usize, usize, usize)>,
     /// Every prefill chunk in call order: (slot, rows).
@@ -3669,6 +3669,7 @@ impl Default for FakeBatchBackend {
             fail_mtp_on_call: None,
             fail_fork_on_call: None,
             fork_calls: 0,
+            retain_calls: 0,
             forks: Vec::new(),
             prefill_log: Vec::new(),
             shared_fork_rows: None,
@@ -3853,6 +3854,11 @@ impl BatchBackend for FakeBatchBackend {
         }
         self.slots.insert(slot, copy);
         Ok(slot)
+    }
+
+    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.retain_calls += 1;
+        self.fork(source)
     }
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
@@ -6805,6 +6811,12 @@ mod tests {
                 // Each copy came from the request's own slot at its position.
                 let copies: Vec<usize> = engine.backend().forks.iter().map(|fork| fork.2).collect();
                 assert_eq!(copies, [20, 20, 36, 36, 48], "{mode:?} overlap={overlap}");
+                // Three of them are cache copies: no pipeline group, no live count.
+                assert_eq!(
+                    engine.backend().retain_calls,
+                    3,
+                    "{mode:?} overlap={overlap}"
+                );
             }
         }
     }
@@ -6907,9 +6919,11 @@ mod tests {
             let mut outputs = std::collections::HashMap::new();
             run_to_idle(&mut engine, &mut outputs);
             assert_eq!(outputs[&2], outputs[&3]);
+            // Batched prefill steps the two together, and a shared step
+            // leaves no copy at all.
             assert_eq!(
                 engine.backend().live_slots(),
-                2,
+                if mode.batched_prefill { 1 } else { 2 },
                 "{mode:?} overlap={overlap}"
             );
             assert_eq!(engine.prefix_cache_stats().evictions, 0, "{mode:?}");
@@ -6992,65 +7006,99 @@ mod tests {
     }
 
     /// With every slot held by a request no copy is taken and no request
-    /// waits for one; the next request, with a slot to spare, leaves one.
+    /// waits for one; the same prompt, with a slot to spare, leaves one.
     #[test]
     fn prefix_cache_skips_a_copy_when_no_slot_is_free() {
-        // Batched prefill moves all sixteen to their copy position in one
-        // step, before any of them can finish and free a slot.
-        let mode = Mode {
-            batched_prefill: true,
-            ..MTP
-        };
-        let mut engine = cache_scheduler(16, mode, false, 1);
+        let mut engine = cache_scheduler(16, MTP, false, 1);
         let prompts: Vec<_> = (0..16).map(|at| long_prompt(20 + at, 10)).collect();
         for (prompt, id) in prompts.iter().zip(1u64..) {
             engine.submit(id, prompt.clone(), 64).unwrap();
         }
+        // Two steps take the first request to its copy position, 8.
+        let mut events = Vec::new();
+        engine.step(&mut events).unwrap();
+        engine.step(&mut events).unwrap();
+        assert_eq!(engine.backend().prefill_log, [(0, 4), (0, 4)]);
+        assert_eq!(engine.backend().fork_calls, 0);
         let mut outputs = std::collections::HashMap::new();
+        for event in events {
+            if let BatchEvent::Token { id, token } = event {
+                outputs
+                    .entry(id)
+                    .or_insert((Vec::new(), None))
+                    .0
+                    .push(token);
+            }
+        }
         run_to_idle(&mut engine, &mut outputs);
         for (prompt, id) in prompts.iter().zip(1u64..) {
-            assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0, "{id}");
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, MTP).0, "{id}");
         }
-        assert_eq!(engine.backend().fork_calls, 0);
-        assert_eq!(engine.backend().live_slots(), 0);
-        cached_turn(&mut engine, 50, &prompts[0], 64);
-        assert_eq!(engine.backend().forks.len(), 1);
+        assert_eq!(cached_turn(&mut engine, 50, &prompts[0], 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 51, &prompts[0], 64).0, 8);
         assert_eq!(engine.backend().live_slots(), 1);
     }
 
-    /// Row packing under batched prefill can move a request off the chunk
-    /// grid. Such a request leaves no copy and is not stopped for one, so
-    /// the chunks of both requests are those of the cache-off run.
+    /// A prefill step that carries two requests leaves no copy of either:
+    /// the kernels round by the step's flattened row count, and row packing
+    /// can cut a chunk off the grid. Neither request is stopped for a copy,
+    /// so the chunks are those of the cache-off run. A request prefilled
+    /// alone at the same chunk size leaves its copy.
     #[test]
-    fn prefix_cache_keeps_no_copy_of_a_request_off_the_chunk_grid() {
-        let mode = Mode {
-            chunk: 50,
-            batched_prefill: true,
-            ..MTP
-        };
-        let prompts = [long_prompt(7, 120), long_prompt(8, 120)];
-        let run = |entries: usize| {
-            let mut engine = cache_scheduler(2, mode, false, entries);
-            for (prompt, id) in prompts.iter().zip(1u64..) {
-                engine.submit(id, prompt.clone(), 64).unwrap();
-            }
-            let mut outputs = std::collections::HashMap::new();
-            run_to_idle(&mut engine, &mut outputs);
-            for (prompt, id) in prompts.iter().zip(1u64..) {
-                assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0, "{id}");
-            }
-            let backend = engine.backend();
-            (backend.prefill_batch_rows.clone(), backend.forks.clone())
-        };
-        let (rows, forks) = run(2);
-        assert_eq!(
-            rows[0],
-            [50, 30],
-            "the second request is packed off the grid"
-        );
-        assert_eq!(rows, run(0).0);
-        // Slot 0 is the first request's; it stays on the grid up to 100.
-        assert_eq!(forks, [(0, 2, 100)]);
+    fn prefix_cache_keeps_no_copy_from_a_shared_prefill_step() {
+        // (chunk, prompt length, rows of the first and last step, position)
+        for (chunk, len, first, last, at) in [
+            (40, 100, [40, 40], vec![20, 20], 80),
+            (50, 120, [50, 30], vec![10], 100),
+        ] {
+            let mode = Mode {
+                chunk,
+                batched_prefill: true,
+                ..MTP
+            };
+            let prompts = [long_prompt(7, len), long_prompt(8, len)];
+            let run = |entries: usize| {
+                let mut engine = cache_scheduler(2, mode, false, entries);
+                for (prompt, id) in prompts.iter().zip(1u64..) {
+                    engine.submit(id, prompt.clone(), 64).unwrap();
+                }
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                for (prompt, id) in prompts.iter().zip(1u64..) {
+                    assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0, "{id}");
+                }
+                (engine.backend().prefill_batch_rows.clone(), engine)
+            };
+            let (rows, mut engine) = run(2);
+            assert_eq!(rows[0], first, "chunk {chunk}");
+            assert_eq!(rows.last(), Some(&last), "chunk {chunk}");
+            assert_eq!(rows, run(0).0, "chunk {chunk}");
+            assert_eq!(engine.backend().fork_calls, 0, "chunk {chunk}");
+            assert_eq!(engine.backend().live_slots(), 0, "chunk {chunk}");
+
+            assert_eq!(cached_turn(&mut engine, 3, &prompts[0], 64).0, 0);
+            assert_eq!(engine.backend().retain_calls, 1, "chunk {chunk}");
+            assert_eq!(engine.backend().forks.len(), 1, "chunk {chunk}");
+            assert_eq!(engine.backend().forks[0].2, at, "chunk {chunk}");
+            assert_eq!(cached_turn(&mut engine, 4, &prompts[0], 64).0, at);
+        }
+    }
+
+    /// A prompt that branches below an entry leaves its own entry: the
+    /// deeper one is no use to the branch's next turn.
+    #[test]
+    fn prefix_cache_keeps_a_copy_of_a_branch_below_a_deeper_entry() {
+        let mut engine = cache_scheduler(1, MTP, false, 2);
+        let base = long_prompt(7, 51);
+        assert_eq!(cached_turn(&mut engine, 1, &base, 64).0, 0);
+        let mut branch = base[..46].to_vec();
+        branch.extend([900, 901]);
+        assert_eq!(cached_turn(&mut engine, 2, &branch, 64).0, 0);
+        branch.extend([902, 903, 904, 905, 906]);
+        let (cached, output, _) = cached_turn(&mut engine, 3, &branch, 64);
+        assert_eq!(cached, 44);
+        assert_eq!(output, mode_solo(&branch, 64, MTP).0);
+        assert_eq!(cached_turn(&mut engine, 4, &base, 64).0, 48);
     }
 
     /// A source that is cancelled before its copy position leaves nothing.
@@ -7168,7 +7216,9 @@ mod tests {
 
     /// Requests that continue retained prefixes while others prefill and
     /// decode, a start group among them, each answer as they do alone in
-    /// every mode, and afterwards only retained slots are live.
+    /// every mode, and afterwards only retained slots are live. Two solo
+    /// turns leave the prefixes first: under batched prefill the load's
+    /// own requests share steps and leave none.
     #[test]
     fn prefix_cache_under_concurrent_load_matches_solo_runs() {
         let singles: [(usize, u64, Vec<i64>, usize); 7] = [
@@ -7185,6 +7235,8 @@ mod tests {
         for (mode, overlap) in cache_modes() {
             let context = format!("{mode:?} overlap={overlap}");
             let mut engine = cache_scheduler(8, mode, overlap, 2);
+            cached_turn(&mut engine, 100, &long_prompt(7, 22), 5);
+            cached_turn(&mut engine, 101, &long_prompt(9, 10), 5);
             let steps = overlap_run(&mut engine, 21, &|step, engine| {
                 for (at, id, prompt, cap) in &singles {
                     if *at == step {
@@ -7231,7 +7283,7 @@ mod tests {
                 );
             }
             let stats = engine.prefix_cache_stats();
-            assert_eq!(stats.hits + stats.misses, 7, "{context}");
+            assert_eq!(stats.hits + stats.misses, 9, "{context}");
             assert!(stats.hits >= 2, "{stats:?} {context}");
             assert_eq!(engine.backend().live_slots(), 2, "{context}");
             assert_eq!(engine.capacity(), 8, "{context}");

@@ -448,8 +448,9 @@ crate-internal APIs can still be misused by a future caller.
 - **Transitions.** `submit` sets `retain_at`, and on a hit forks an entry and
   moves it to the most recently used end. `retain_prefixes` runs after every
   prefill step: at `prefilled == retain_at` it clears `retain_at` and calls
-  `retain`, which releases one entry at the limit and adds the copy. A request
-  off the chunk grid has `retain_at` cleared without a copy. A failed step and
+  `retain`, which releases one entry at the limit and adds the copy. A
+  prefill step that carries more than one request clears `retain_at` of each
+  without a copy. A failed step and
   dropping the scheduler release every entry.
 - **Illegal states.** An entry whose slot is stepped or is in the request
   list; an entry forked or copied behind a staged prefill step (SM26); more
@@ -460,7 +461,8 @@ crate-internal APIs can still be misused by a future caller.
   `capacity()` and `retain` count entries against the 16 slots, and
   `sm80-serve` rejects `--max-batch` + `--prefix-cache` above 16.
 - **Hot path.** One lookup per ungrouped admission and one pass over the
-  request list per prefill step, only with `--prefix-cache K`. Design:
+  request list per prefill step. The pass also runs with the cache off and
+  finds no request owing a copy. Design:
   `docs/prefix-cache.md`.
 
 ## Refactor scope
