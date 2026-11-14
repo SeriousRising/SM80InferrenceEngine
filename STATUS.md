@@ -1,5 +1,19 @@
 # Status — 2026-11-05
 
+## 2026-11-14: automatic prompt-prefix cache (Unit JJJJ, PR open)
+
+`--prefix-cache K` (default 0) makes a resent conversation prefill only its new tokens. Each ungrouped request leaves a copy of its state at the last `--prefill-chunk` boundary that still has a prompt token after it; a later request whose prompt starts with the same tokens through that position plus one forks the copy and starts there. No client support is needed, and `usage.prompt_tokens_details.cached_tokens` reports what was reused. Design, the capacity rule and what misses: `docs/prefix-cache.md`.
+
+Measured on VM131 at PCIe Gen2, one binary with `--prefix-cache 0` and `4`, `--pp-split 26 --max-context 16384 --max-batch 12 --pp-overlap-prefill`, best flags, two three-turn conversations on a fixed 8,9xx-token document (`tools/bench_turns.py`, `baselines/2026-11-14-prefix-cache.json`):
+- **First text on turns 2 and 3: 5.11-5.30 s -> 0.23-0.26 s**, with 8,880 and 9,200 of 9,201 and 9,479 prompt tokens reused. Turn 1 is unchanged (4.96-5.69 s off, 4.97-5.45 s on). A repeated prompt starts in 0.02-0.05 s.
+- **Replies are identical with the cache on and off on every turn** (6 of 6), and again when the conversations are replayed after a 12-member start group has run (6 of 6), so a reply does not depend on which slot a request lands in. The 12-member group's replies are identical with the cache on (12 of 12 in both passes) and the fork control is 12 of 12.
+- The fixed head (feaaf2b, after the review) repeats the turn result: replies equal the cache-off run on 6 of 6 turns, first text 0.23-0.26 s on turns 2 and 3.
+- **Ordinary serving:** alternating against the overlap build, c1 169.2 / 169.5 vs 169.1-169.8 over five starts; c16 (cache off) 731.9 / 733.5 vs 726.4-738.9 over four; serial c1 165.2 vs 164.8; c8 with `--prefix-cache 4` over five starts each 549.0-559.5 (median 552.7) vs 546.1-559.2 (median 547.6). The c8 medians differ by 0.9% with overlapping ranges; the bench prompts are shorter than one chunk and leave no copies. Solo replies identical, reset PASS.
+
+Rules a deployment must know: `--max-batch + --prefix-cache <= 16` (the usual `--max-batch 16` leaves no room; use for example `--max-batch 12 --prefix-cache 4`); start groups neither take nor use copies; a request whose prefill step carried another request leaves no copy, so under load only requests that prefill alone seed the cache; with `enable_thinking: true` prompts stop being prefixes of each other and miss; `cached_tokens: 0` now appears in every response, including with the cache off and on the serial server.
+
+Rust gate on feaaf2b: 496 passed, 19 ignored, fmt and clippy clean. Worker: Fable 5.2 high, one build round, then Fable 5.2 medium for one fix round. Review: Fable 5.2 high, one round (no blocker; a copy could come from a prefill step shared with another request at chunk sizes below 80, an untested retain path, two doc errors, a branch below an entry leaving no copy), all applied. The fix commit has not been reviewed. Not measured: hit rate under concurrent load, and any context above 16,384.
+
 ## 2026-11-13: rank-overlapped prefill in the batched path (Unit IIII, PR open)
 
 `--pp-overlap-prefill` now works with `--max-batch` above 1 (it was stripped at startup). Rank 0 computes prefill step n+1 while a scoped device-1 worker finishes step n on rank 1 and the drafter. Default off; design, ordering argument and drain points in `docs/pp-overlap-prefill.md`.

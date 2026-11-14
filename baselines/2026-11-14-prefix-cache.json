@@ -1,0 +1,378 @@
+{
+ "date": "2026-11-14",
+ "host": "VM131, two sm_80 64 GiB, PCIe Gen2",
+ "server": "sm80-serve best flags, --pp-split 26 --max-context 16384 --max-batch 12 --batched-prefill --pp-pipeline-mtp --pp-overlap-prefill --mtp 4; flag under test --prefix-cache 0 vs 4",
+ "workload": "tools/bench_turns.py --prefix-file baselines/branch-groups-prefix.txt --prefix-chars 27000 (two 3-turn conversations, 256 max tokens, greedy, thinking off); tools/bench_branches.py for the 12-member group",
+ "build_9f041ec": {
+  "turns_cache_off": [
+   {
+    "conversation": 0,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.686409968009684,
+    "total_s": 7.817077365994919
+   },
+   {
+    "conversation": 0,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.1062452209880576,
+    "total_s": 7.012405485031195
+   },
+   {
+    "conversation": 0,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 0,
+    "completion_tokens": 65,
+    "first_text_s": 5.262392386037391,
+    "total_s": 5.937927728984505
+   },
+   {
+    "conversation": 1,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 4.963677275984082,
+    "total_s": 6.869795764971059
+   },
+   {
+    "conversation": 1,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.140600598009769,
+    "total_s": 6.999269100022502
+   },
+   {
+    "conversation": 1,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 0,
+    "completion_tokens": 73,
+    "first_text_s": 5.3049403129843995,
+    "total_s": 5.937943263037596
+   }
+  ],
+  "turns_cache_on": [
+   {
+    "conversation": 0,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.45279216900235,
+    "total_s": 7.554348553007003
+   },
+   {
+    "conversation": 0,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 8880,
+    "completion_tokens": 256,
+    "first_text_s": 0.2637263130163774,
+    "total_s": 2.1447948109707795
+   },
+   {
+    "conversation": 0,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 9200,
+    "completion_tokens": 65,
+    "first_text_s": 0.23119736096123233,
+    "total_s": 0.9001939489971846
+   },
+   {
+    "conversation": 1,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 4.9722223689896055,
+    "total_s": 6.871937350020744
+   },
+   {
+    "conversation": 1,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 8880,
+    "completion_tokens": 256,
+    "first_text_s": 0.24382506200345233,
+    "total_s": 2.078406412038021
+   },
+   {
+    "conversation": 1,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 9200,
+    "completion_tokens": 73,
+    "first_text_s": 0.22918465099064633,
+    "total_s": 0.8547521500149742
+   }
+  ],
+  "turns_after_group_load_cache_off": [
+   {
+    "conversation": 0,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.141096720006317,
+    "total_s": 7.142796146974433
+   },
+   {
+    "conversation": 0,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.241472685011104,
+    "total_s": 7.102990894985851
+   },
+   {
+    "conversation": 0,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 0,
+    "completion_tokens": 65,
+    "first_text_s": 5.40524358098628,
+    "total_s": 6.067659289052244
+   },
+   {
+    "conversation": 1,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.097259570029564,
+    "total_s": 6.998462458956055
+   },
+   {
+    "conversation": 1,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.274877265968826,
+    "total_s": 7.093971767986659
+   },
+   {
+    "conversation": 1,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 0,
+    "completion_tokens": 73,
+    "first_text_s": 5.451854759012349,
+    "total_s": 6.072320798004512
+   }
+  ],
+  "turns_after_group_load_cache_on": [
+   {
+    "conversation": 0,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 8880,
+    "completion_tokens": 256,
+    "first_text_s": 0.049266176007222384,
+    "total_s": 2.0489499559625983
+   },
+   {
+    "conversation": 0,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 9200,
+    "completion_tokens": 256,
+    "first_text_s": 0.02011528902221471,
+    "total_s": 1.8698924939963035
+   },
+   {
+    "conversation": 0,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 9440,
+    "completion_tokens": 65,
+    "first_text_s": 0.054008916951715946,
+    "total_s": 0.7126888220082037
+   },
+   {
+    "conversation": 1,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.038265680021141,
+    "total_s": 6.929335622990038
+   },
+   {
+    "conversation": 1,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.215766604989767,
+    "total_s": 7.028628995991312
+   },
+   {
+    "conversation": 1,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 9440,
+    "completion_tokens": 73,
+    "first_text_s": 0.05440104496665299,
+    "total_s": 0.6719272000482306
+   }
+  ],
+  "turn_replies_on_equal_off": [
+   true,
+   true,
+   true,
+   true,
+   true,
+   true
+  ],
+  "turn_replies_after_group_load_on_equal_off": [
+   true,
+   true,
+   true,
+   true,
+   true,
+   true
+  ],
+  "group_replies_on_equal_off": [
+   true,
+   true,
+   true,
+   true,
+   true,
+   true,
+   true,
+   true,
+   true,
+   true,
+   true,
+   true
+  ]
+ },
+ "build_feaaf2b_review_fixes": {
+  "turns_cache_on": [
+   {
+    "conversation": 0,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 5.858658244018443,
+    "total_s": 7.991021726978943
+   },
+   {
+    "conversation": 0,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 8880,
+    "completion_tokens": 256,
+    "first_text_s": 0.2616920190048404,
+    "total_s": 2.171638571016956
+   },
+   {
+    "conversation": 0,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 9200,
+    "completion_tokens": 65,
+    "first_text_s": 0.22994696302339435,
+    "total_s": 0.9079659060225822
+   },
+   {
+    "conversation": 1,
+    "turn": 0,
+    "prompt_tokens": 8915,
+    "cached_tokens": 0,
+    "completion_tokens": 256,
+    "first_text_s": 4.968229602964129,
+    "total_s": 6.8728200060431845
+   },
+   {
+    "conversation": 1,
+    "turn": 1,
+    "prompt_tokens": 9201,
+    "cached_tokens": 8880,
+    "completion_tokens": 256,
+    "first_text_s": 0.2434413110022433,
+    "total_s": 2.0960113119799644
+   },
+   {
+    "conversation": 1,
+    "turn": 2,
+    "prompt_tokens": 9479,
+    "cached_tokens": 9200,
+    "completion_tokens": 73,
+    "first_text_s": 0.22888538503320888,
+    "total_s": 0.8591789019992575
+   }
+  ],
+  "turn_replies_equal_cache_off_run": [
+   true,
+   true,
+   true,
+   true,
+   true,
+   true
+  ]
+ },
+ "ungrouped_ab_tok_s": {
+  "note": "alternating, overlap build d09973c vs the cache build (9f041ec for the first two values, feaaf2b after), tools/bench_suite.py greedy-nothink, one server start per value; the cache build runs --prefix-cache 4 at c1 and c8 and cache off at c16",
+  "overlap_build": {
+   "c1": [
+    169.2,
+    169.5
+   ],
+   "c8": [
+    554.8,
+    552.7,
+    549.0,
+    550.3,
+    559.5
+   ],
+   "c16": [
+    731.9,
+    733.5
+   ],
+   "serial_c1": [
+    165.2
+   ]
+  },
+  "cache_build": {
+   "c1": [
+    169.4,
+    169.1,
+    169.5,
+    169.8,
+    169.2
+   ],
+   "c8": [
+    550.1,
+    547.6,
+    559.2,
+    546.1,
+    547.3
+   ],
+   "c16": [
+    738.9,
+    726.4,
+    737.0,
+    730.8
+   ],
+   "serial_c1": [
+    164.8
+   ]
+  },
+  "solo_replies_identical": true,
+  "reset_check": "PASS"
+ }
+}
