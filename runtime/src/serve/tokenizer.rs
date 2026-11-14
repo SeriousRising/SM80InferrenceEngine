@@ -368,8 +368,8 @@ impl Tokenizer for PersistentTokenizer {
 /// splits across generated tokens behave like a real byte BPE. A
 /// message's extra fields and each declared tool follow as their JSON
 /// bytes, and `MOCK_THINKING` ends a prompt rendered with
-/// `enable_thinking` true, so a test can read back what reached the
-/// tokenizer.
+/// `enable_thinking` true, after the bytes of any `reasoning_effort`,
+/// so a test can read back what reached the tokenizer.
 pub struct MockTokenizer {
     pub specials: HashMap<i32, String>,
     /// Pre-programmed encode result; overrides the byte encoding.
@@ -423,8 +423,13 @@ impl Tokenizer for MockTokenizer {
             ids.push(258);
             ids.extend(tool.to_string().bytes().map(i64::from));
         }
-        if chat_template_kwargs.is_some_and(|kwargs| kwargs["enable_thinking"] == true) {
-            ids.push(MOCK_THINKING);
+        if let Some(kwargs) = chat_template_kwargs {
+            if let Some(level) = kwargs["reasoning_effort"].as_str() {
+                ids.extend(level.bytes().map(i64::from));
+            }
+            if kwargs["enable_thinking"] == true {
+                ids.push(MOCK_THINKING);
+            }
         }
         if ids.is_empty() {
             return Err(TokenizerError::helper("the templated prompt is empty"));

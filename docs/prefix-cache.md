@@ -137,11 +137,15 @@ dropped, which is how both shutdown and a dead worker end.
 
 ## What misses, and why
 
-- **A conversation that switches thinking on or off between turns.** The
-  system block differs with thinking on, so the prompt diverges from the
-  previous turn's near the start. That turn misses, and it leaves a copy that
+- **A conversation that switches thinking on or off, or changes its
+  `reasoning_effort` level, between turns.** The level words the system
+  block: `low` and `high` (the template's `xhigh`, also its default) each
+  put their own instruction there and `medium` puts none, and thinking off
+  puts none either. A turn whose system block differs from the previous
+  turn's diverges near the start. That turn misses, and it leaves a copy that
   only later turns with the same setting can use. A conversation that keeps
-  thinking on for every turn hits like one that keeps it off: measured with
+  thinking on at one level for every turn hits like one that keeps it off:
+  measured with
   the checkpoint tokenizer, a prompt is an exact token prefix of the next
   turn's prompt when the history carries each reply's `reasoning_content`,
   and all but its last token when it does not (docs/native-serve.md,

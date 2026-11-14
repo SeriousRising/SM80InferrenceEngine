@@ -7,6 +7,8 @@
    mean logprob and top-1 agreement; the baseline scores its own greedy text near 100 % top-1.
 4. Long-context recall: a fact hidden at 10/50/90 % depth of ~30k and ~100k token documents.
 5. Tool calling: a weather tool request must come back as a parsed tool call.
+
+The arithmetic check sends reasoning_effort 'low', so against sm80-serve it runs with thinking on.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor

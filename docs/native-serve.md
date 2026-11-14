@@ -211,10 +211,33 @@ that applies:
 
 The decision reaches the chat template as `enable_thinking`, on the
 chat endpoint and on `/tokenize` alike, so `/tokenize` counts the prompt
-the chat request runs. `reasoning_effort` only switches thinking on or
-off: the template's own effort level (it words the system block for
-`xhigh`, the default, `medium` or `low`) is still set through
-`chat_template_kwargs.reasoning_effort`.
+the chat request runs.
+
+With thinking on, the level of `reasoning_effort` reaches the template
+too, as `chat_template_kwargs.reasoning_effort`. The template knows
+three levels, so the client's five map onto them:
+
+| `reasoning_effort` | Template level | System block |
+|---|---|---|
+| `"low"` | `low` | starts with "Reasoning effort is set to low. Keep your thinking brief and focused, ..." |
+| `"medium"` | `medium` | no instruction added |
+| `"high"`, `"xhigh"`, `"max"` | `xhigh` | starts with "Reasoning effort is set to xhigh. Please think carefully through the task, ..." |
+
+- A request that sets `chat_template_kwargs.reasoning_effort` itself
+  keeps its value: it wins over the mapping and is passed through
+  untouched. It must be `"low"`, `"medium"` or `"xhigh"`; with thinking
+  on, anything else (including `null`) is a 400, because the template
+  raises on it.
+- Thinking on without a level (through `enable_thinking: true` or
+  `--thinking on` alone) passes none, and the template applies its
+  default, `xhigh`.
+- With thinking off the server adds no level, and the template reads
+  none.
+
+The level is part of the system block, which is the start of the
+prompt the prefix cache matches on. A conversation should keep one
+level for all its turns: a turn sent at another level misses the cache
+(docs/prefix-cache.md, What misses).
 
 With thinking on the prompt ends with `<think>\n` and the model writes
 its reasoning, `</think>`, a blank line and then the answer. The server

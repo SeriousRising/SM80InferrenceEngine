@@ -38,7 +38,9 @@ pub struct ChatRequest {
     pub max_tokens: usize,
     pub stream: bool,
     pub include_usage: bool,
-    /// The request's object with `enable_thinking` set to `thinking`.
+    /// The request's object with `enable_thinking` set to `thinking`
+    /// and, when thinking, `reasoning_effort` set to the template's
+    /// level for the request's, unless the client set that key.
     pub chat_template_kwargs: Option<Value>,
     /// Whether the reply starts with reasoning ([`decide_thinking`]).
     pub thinking: bool,
@@ -281,6 +283,20 @@ fn decide_thinking(
     }
 }
 
+/// The levels the chat template renders; it raises on any other.
+const TEMPLATE_EFFORTS: [&str; 3] = ["low", "medium", "xhigh"];
+
+/// The template level for the request's `reasoning_effort`, when that
+/// is a thinking level.
+fn template_effort(obj: &Map<String, Value>) -> Option<&'static str> {
+    match obj.get("reasoning_effort")?.as_str()? {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 /// Parses and validates one `POST /v1/chat/completions` body.
 /// `allow_nongreedy_as_greedy` is the explicit operator opt-in
 /// (`--allow-nongreedy-as-greedy`); without it any request that asks for
@@ -395,6 +411,23 @@ pub fn parse_chat_request(
     let thinking = decide_thinking(obj, chat_template_kwargs.as_ref(), default_thinking)?;
     let mut chat_template_kwargs = chat_template_kwargs.unwrap_or_else(|| json!({}));
     chat_template_kwargs["enable_thinking"] = thinking.into();
+    if thinking {
+        match chat_template_kwargs.get("reasoning_effort") {
+            None => {
+                if let Some(level) = template_effort(obj) {
+                    chat_template_kwargs["reasoning_effort"] = level.into();
+                }
+            }
+            Some(Value::String(level)) if TEMPLATE_EFFORTS.contains(&level.as_str()) => {}
+            Some(level) => {
+                return Err(ApiError::bad_request(format!(
+                    "chat_template_kwargs.reasoning_effort {level} is not a level of the chat \
+                     template: send one of {TEMPLATE_EFFORTS:?}, or leave it out and send \
+                     reasoning_effort"
+                )));
+            }
+        }
+    }
 
     let start_group = match obj.get("start_group") {
         None | Some(Value::Null) => None,
@@ -1100,6 +1133,11 @@ mod tests {
                 assert_eq!(error.status, 400, "{bad}");
                 assert!(error.message.contains("enable_thinking"), "{error}");
             }
+            // A null enable_thinking is no decision: the effort decides.
+            for (value, thinks) in [("\"none\"", false), ("\"high\"", true)] {
+                let both = kwargs("null") + &effort(value);
+                assert_eq!(decide(&both, default_thinking).unwrap().thinking, thinks);
+            }
         }
         // The template is always told, and the other kwargs are kept.
         let req = decide(
@@ -1109,13 +1147,96 @@ mod tests {
         .unwrap();
         assert_eq!(
             req.chat_template_kwargs,
-            Some(json!({"preserve_thinking": true, "enable_thinking": true}))
+            Some(json!({"preserve_thinking": true, "enable_thinking": true,
+                "reasoning_effort": "xhigh"}))
         );
         let req = decide("", false).unwrap();
         assert_eq!(
             req.chat_template_kwargs,
             Some(json!({"enable_thinking": false}))
         );
+    }
+
+    #[test]
+    fn effort_level_reaches_the_template_as_one_of_its_own() {
+        let kwargs = |extra: &str, default_thinking: bool| {
+            parse_chat_request(
+                format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes(),
+                "qwen3.8-flash-next",
+                128,
+                4096,
+                false,
+                default_thinking,
+            )
+            .map(|req| req.chat_template_kwargs.unwrap())
+        };
+        for (sent, level) in [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "xhigh"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            let effort = format!(r#","reasoning_effort":"{sent}""#);
+            for default_thinking in [false, true] {
+                assert_eq!(
+                    kwargs(&effort, default_thinking).unwrap(),
+                    json!({"enable_thinking": true, "reasoning_effort": level}),
+                    "{sent}"
+                );
+            }
+            // With thinking on by enable_thinking the level still passes.
+            let on = effort.clone() + r#","chat_template_kwargs":{"enable_thinking":true}"#;
+            assert_eq!(kwargs(&on, false).unwrap()["reasoning_effort"], level);
+            // Thinking off: no level.
+            let off = effort + r#","chat_template_kwargs":{"enable_thinking":false}"#;
+            assert_eq!(
+                kwargs(&off, true).unwrap(),
+                json!({"enable_thinking": false})
+            );
+        }
+        // Thinking on without an effort: the template's default applies.
+        for on in [
+            "",
+            r#","chat_template_kwargs":{"enable_thinking":true}"#,
+            r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true}"#,
+        ] {
+            assert_eq!(
+                kwargs(on, true).unwrap(),
+                json!({"enable_thinking": true}),
+                "{on}"
+            );
+        }
+        for off in ["", r#","reasoning_effort":"none""#] {
+            assert_eq!(
+                kwargs(off, false).unwrap(),
+                json!({"enable_thinking": false})
+            );
+        }
+        // The client's own key wins, untouched.
+        assert_eq!(
+            kwargs(
+                r#","reasoning_effort":"high","chat_template_kwargs":{"reasoning_effort":"low"}"#,
+                false
+            )
+            .unwrap(),
+            json!({"enable_thinking": true, "reasoning_effort": "low"})
+        );
+        // A level the template would raise on is refused here.
+        for bad in ["\"high\"", "\"none\"", "3", "null"] {
+            let extra = format!(r#","chat_template_kwargs":{{"reasoning_effort":{bad}}}"#);
+            let error = kwargs(&extra, true).unwrap_err();
+            assert_eq!(error.status, 400, "{bad}");
+            assert!(
+                error
+                    .message
+                    .contains("chat_template_kwargs.reasoning_effort")
+                    && error.message.contains("xhigh"),
+                "{error}"
+            );
+            // The template does not read it with thinking off.
+            assert_eq!(kwargs(&extra, false).unwrap()["enable_thinking"], false);
+        }
     }
 
     #[test]

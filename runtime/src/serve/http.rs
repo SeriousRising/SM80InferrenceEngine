@@ -644,7 +644,6 @@ struct DetokNotice {
 /// parser over its decoded text and what it delivered.
 struct Reply {
     stream: ReplyStream,
-    thinking: bool,
     reasoning: String,
     /// Generated tokens up to and including the one that completed
     /// `</think>`, once counted.
@@ -792,7 +791,6 @@ fn run_detok_loop(
                         detokenizer: WindowDetokenizer::new(),
                         reply: (thinking || !tools.is_empty()).then(|| Reply {
                             stream: ReplyStream::new(thinking, tools),
-                            thinking,
                             reasoning: String::new(),
                             reasoning_tokens: None,
                             content: String::new(),
@@ -850,7 +848,7 @@ fn run_detok_loop(
                                     reply.content,
                                     Some(reply.reasoning).filter(|text| !text.is_empty()),
                                     // Never closed: every token was reasoning.
-                                    if reply.thinking && !reply.stream.answering() {
+                                    if !reply.stream.answering() {
                                         Some(completion_tokens)
                                     } else {
                                         reply.reasoning_tokens
@@ -3425,6 +3423,54 @@ mod tests {
         }
     }
 
+    /// The step that closes the reasoning also slides the decode window
+    /// past the start of `</think>`: the reasoning tokens are counted
+    /// from the window the step began with.
+    #[test]
+    fn reasoning_tokens_are_counted_in_the_window_the_closing_step_began_with() {
+        let (tx, _notices, thread) = spawn_detok_thread(Box::new(MockTokenizer::default()));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        tx.send(DetokMsg::Register {
+            id: 7,
+            events,
+            thinking: true,
+            tools: Vec::new(),
+            prompt_tokens: 2,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        let bytes = |text: &str| text.bytes().map(i32::from).collect::<Vec<_>>();
+        let reasoning = "twenty bytes of it.\n";
+        // 20 ids, then 17: 37 ids keep the last 16, so the window then
+        // starts on the tag's second byte.
+        for step in [reasoning, "</think>\n\nAnswer."] {
+            tx.send(DetokMsg::Tokens {
+                id: 7,
+                tokens: bytes(step),
+            })
+            .unwrap();
+        }
+        tx.send(DetokMsg::Finish { id: 7, stop: true }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        let mut counted = None;
+        while let Some(event) = rx.blocking_recv() {
+            if let Event::Finished {
+                reasoning_tokens,
+                completion_tokens,
+                text,
+                ..
+            } = event
+            {
+                assert_eq!((completion_tokens, text.as_str()), (37, "Answer."));
+                counted = reasoning_tokens;
+            }
+        }
+        assert_eq!(counted, Some(reasoning.len() + thinking::CLOSE.len()));
+    }
+
     /// Shutdown: dropping every sender drains queued work and the
     /// thread joins (bounded wait, no hang).
     #[test]
@@ -5348,6 +5394,25 @@ mod tests {
                 "{label}"
             );
 
+            // A start-group member is answered the same way.
+            if label == "batched" {
+                let mut grouped = extra.clone();
+                grouped["start_group"] = json!({"id": "g", "count": 1, "index": 0});
+                let (_, member) = chat_json(&harness, request(user_hi(), grouped)).await;
+                let mut choice = member["choices"][0].clone();
+                // Call ids differ from request to request.
+                choice["message"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tool_calls");
+                assert_eq!(
+                    choice,
+                    json!({"index": 0, "finish_reason": finish_reason, "message": message}),
+                    "group"
+                );
+                assert_eq!(member["usage"], value["usage"], "group");
+            }
+
             extra["stream"] = true.into();
             extra["stream_options"] = json!({"include_usage": true});
             let chunks = stream_chunks(&harness, request(user_hi(), extra.clone())).await;
@@ -5600,6 +5665,83 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn effort_level_reaches_the_tokenizer_from_chat_and_tokenize_alike() {
+        const REPLY: [&str; 3] = ["Hm.\n", "</think>", "\n\nYes."];
+        let marker = crate::serve::tokenizer::MOCK_THINKING;
+        // The mock tokenizer's prompt for `user_hi()` and these kwargs.
+        let prompt = |level: Option<&str>, thinking: bool| {
+            let mut ids = vec![257, i64::from(b'h'), i64::from(b'i')];
+            ids.extend(level.unwrap_or("").bytes().map(i64::from));
+            ids.extend(thinking.then_some(marker));
+            ids
+        };
+        let off = json!({"enable_thinking": false});
+        for (label, harness, seen) in both_servers_thinking(REPLY, DEFAULT_MAX_CONTEXT, true) {
+            for (extra, expected) in [
+                (
+                    json!({"reasoning_effort": "low"}),
+                    prompt(Some("low"), true),
+                ),
+                (
+                    json!({"reasoning_effort": "medium"}),
+                    prompt(Some("medium"), true),
+                ),
+                (
+                    json!({"reasoning_effort": "high"}),
+                    prompt(Some("xhigh"), true),
+                ),
+                (
+                    json!({"reasoning_effort": "xhigh"}),
+                    prompt(Some("xhigh"), true),
+                ),
+                (
+                    json!({"reasoning_effort": "max"}),
+                    prompt(Some("xhigh"), true),
+                ),
+                // The client's own template level wins.
+                (
+                    json!({"reasoning_effort": "high",
+                        "chat_template_kwargs": {"reasoning_effort": "low"}}),
+                    prompt(Some("low"), true),
+                ),
+                // Thinking on without an effort: the template's default.
+                (json!({}), prompt(None, true)),
+                // Thinking off: no level.
+                (json!({"reasoning_effort": "none"}), prompt(None, false)),
+                (
+                    json!({"reasoning_effort": "high", "chat_template_kwargs": off}),
+                    prompt(None, false),
+                ),
+            ] {
+                let says = format!("{label}: {extra}");
+                let body = request(user_hi(), extra);
+                let (status, value) = chat_json(&harness, body.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{says}: {value}");
+                let (_, ids) = seen.lock().unwrap().pop().unwrap();
+                assert_eq!(ids, expected, "{says}");
+                if label == "batched" {
+                    let (status, tokenized) = send(&harness, Method::POST, "/tokenize", body).await;
+                    assert_eq!(status, StatusCode::OK, "{says}: {tokenized}");
+                    assert_eq!(tokenized["tokens"], json!(expected), "{says}");
+                }
+            }
+            let body = request(
+                user_hi(),
+                json!({"chat_template_kwargs": {"reasoning_effort": "high"}}),
+            );
+            let mut replies = vec![chat_json(&harness, body.clone()).await];
+            if label == "batched" {
+                replies.push(send(&harness, Method::POST, "/tokenize", body).await);
+            }
+            for (status, value) in replies {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {value}");
+                let message = value["error"]["message"].as_str().unwrap();
+                assert!(message.contains("xhigh"), "{label}: {message}");
             }
         }
     }
