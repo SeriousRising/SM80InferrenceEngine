@@ -1129,7 +1129,7 @@ impl fmt::Display for ExecutorError {
                 write!(formatter, "unsupported layer package: {message}")
             }
             Self::InvalidBatch(message) => write!(formatter, "invalid decode batch: {message}"),
-            Self::SlotExhausted => write!(formatter, "all 16 request slots are in use"),
+            Self::SlotExhausted => write!(formatter, "all request slots are in use"),
             Self::DoubleRelease => write!(formatter, "request slot was already released"),
             Self::InvalidRequest => write!(
                 formatter,

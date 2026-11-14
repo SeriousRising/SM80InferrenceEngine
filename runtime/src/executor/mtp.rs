@@ -620,7 +620,7 @@ pub struct DraftNextInput<'a> {
 }
 
 /// Multi-request counterpart of [`MtpDrafter`] for batched MTP serving
-/// (Unit III, docs/batched-serving.md). The drafter executor's 16 slots
+/// (Unit III, docs/batched-serving.md). The drafter executor's slots
 /// are admitted per served request; each slot carries its own
 /// `base_position` with exactly [`MtpDrafter`]'s rewind semantics.
 ///
