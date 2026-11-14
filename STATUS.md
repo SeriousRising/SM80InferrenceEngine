@@ -1,10 +1,28 @@
 # Status — 2026-11-05
 
+## 2026-11-14: thinking (Unit MMMM, PR open)
+
+`sm80-serve` now thinks when a request asks for it and returns the reasoning apart from the answer. Both of Cody's harnesses send `reasoning_effort` on every request, so they now get thinking replies. Contract: `docs/native-serve.md`.
+
+- **Decision per request:** an explicit `chat_template_kwargs.enable_thinking`, else `reasoning_effort` (`none`, `off`, `minimal`, `disabled` mean off; `low`, `medium`, `high`, `xhigh`, `max` mean on; anything else is a 400), else the new server default `--thinking on|off` (default off, so a server started as before answers requests that send neither field exactly as before).
+- **Level:** the client's level reaches the template: `low` -> `low`, `medium` -> `medium` (no instruction text), `high` and above -> `xhigh`. The level is part of the system block, so a conversation should keep one level for the prefix cache to keep hitting.
+- **Reply:** reasoning comes back as `reasoning_content` (body and streamed chunks) and the answer as `content`; tool calls are parsed only in the answer; `usage.completion_tokens_details.reasoning_tokens` is exact.
+- **Prefix cache:** thinking does not break it. With thinking on for every turn a prompt is an exact token prefix of the next turn's prompt when the history carries `reasoning_content` (measured with the real tokenizer). The earlier statement in this file that thinking prompts miss was wrong: it compared a thinking-on prompt with a thinking-off one.
+
+Measured on VM131 at PCIe Gen2 (846c17f, `--max-context 16384 --max-batch 12 --prefix-cache 4`, `tools/smoke_tools.py` at `reasoning_effort: "medium"`, `baselines/2026-11-14-thinking.json`):
+- **Thinking, then a tool call, then the answer.** The model wrote 33 reasoning tokens, called `get_weather` with `{"city":"Paris","days":3}` (`finish_reason: "tool_calls"`), and after the tool result wrote 32 reasoning tokens and the answer. No think tags or block text leak into content or arguments.
+- **The cache hits with thinking on.** On a 9,274-token prompt the second step reused 9,200 of 9,383 tokens: first reasoning chunk after 0.20 s and first answer text after 0.32 s, against 5.64 s and 5.99 s for the first step.
+- **Thinking off is unchanged.** The smoke test with thinking off passes; the multi-turn replies equal the earlier run on 6 of 6 turns; solo bench replies equal the harness-compat build's; reset PASS; one A/B pass c1 169.7 vs 169.6, c8 546.5 vs 551.8, c16 734.1 vs 736.0.
+
+Gate on 846c17f: Rust 549 passed, 19 ignored, fmt and clippy clean; Python 172 OK. Worker: Fable 5.2 medium, one build and one fix round. Review: Fable 5.2 high, one round (no blocker; the effort level did not reach the template, the smoke test had silently changed meaning, three test gaps), all applied. The fix commit has not been reviewed.
+
+Not verified: thinking at the strongest level (`high` from Hermes) and how long it runs; a long agent session; `tools/quality_gate.py` and `tools/bench_chat.py` send `reasoning_effort` and so now run with thinking on against this server.
+
 ## 2026-11-14: tool calling and harness-shaped requests (Unit KKKK, PR open)
 
 `sm80-serve` now accepts what Hermes and the DeepSeek harness send. Before, any request with `tools` or with `max_tokens` above the context was a 400, so neither harness could call it. Contract and an example round trip: `docs/native-serve.md`.
 
-- **Requests:** `tools` (function tools), assistant messages with `tool_calls` and null content, `role: "tool"` messages and `reasoning_content` are passed to the checkpoint's chat template (`tools/tokenize_prompt.py`); `tool_choice` absent, `"auto"` or `"none"` is accepted and a forced choice is a 400; `/tokenize` takes the same fields. `reasoning_effort` and `store` are ignored, and the sampling rules are unchanged.
+- **Requests:** `tools` (function tools), assistant messages with `tool_calls` and null content, `role: "tool"` messages and `reasoning_content` are passed to the checkpoint's chat template (`tools/tokenize_prompt.py`); `tool_choice` absent, `"auto"` or `"none"` is accepted and a forced choice is a 400; `/tokenize` takes the same fields. `store` is ignored and the sampling rules are unchanged (`reasoning_effort` was ignored until Unit MMMM).
 - **Replies:** the model's `<tool_call>` blocks come back as OpenAI `tool_calls`, in the body and as one streaming delta per call, with `finish_reason: "tool_calls"`. Arguments are typed from each tool's JSON schema (a parameter that allows a string keeps text that merely looks like a number or an object). A block that never closes or does not parse is delivered as content, so no output is lost. Parsing runs only for requests that declared tools.
 - **`max_tokens`:** clamped to the room left in the context; a prompt that leaves no room is still a 400.
 
@@ -15,7 +33,7 @@ Measured on VM131 at PCIe Gen2 (54efb39, `--max-context 16384 --max-batch 12 --p
 
 Gate on 54efb39: Rust 529 passed, 19 ignored, fmt and clippy clean; Python 171 OK (worker's run). Worker: Fable 5.2 medium, one build and one fix round. Review: Fable 5.2 high, one round (no blocker; a `<tool_call>` mentioned in prose swallowed the call after it, a value containing `</tool_call>` lost the call, optional string parameters lost their type, four test gaps), all applied. The fix commit has not been reviewed.
 
-Not verified: a harness session. One scripted tool conversation shows the format and the round trip, not how the model behaves over a long agent run. Known limits: object keys of tools and arguments reach the template in alphabetical order; nothing is streamed while a tool-call block is open (Hermes drops a stream after 180 s without chunks); thinking stays off because `reasoning_effort` is ignored; a non-zero `temperature` is a 400 without `--allow-nongreedy-as-greedy`; nothing above `--max-context 16384` has been loaded.
+Not verified: a harness session. One scripted tool conversation shows the format and the round trip, not how the model behaves over a long agent run. Known limits: object keys of tools and arguments reach the template in alphabetical order; nothing is streamed while a tool-call block is open (Hermes drops a stream after 180 s without chunks); thinking was off because `reasoning_effort` was ignored (changed by Unit MMMM); a non-zero `temperature` is a 400 without `--allow-nongreedy-as-greedy`; nothing above `--max-context 16384` has been loaded.
 
 ## 2026-11-14: automatic prompt-prefix cache (Unit JJJJ, PR open)
 
@@ -27,7 +45,7 @@ Measured on VM131 at PCIe Gen2, one binary with `--prefix-cache 0` and `4`, `--p
 - The fixed head (feaaf2b, after the review) repeats the turn result: replies equal the cache-off run on 6 of 6 turns, first text 0.23-0.26 s on turns 2 and 3.
 - **Ordinary serving:** alternating against the overlap build, c1 169.2 / 169.5 vs 169.1-169.8 over five starts; c16 (cache off) 731.9 / 733.5 vs 726.4-738.9 over four; serial c1 165.2 vs 164.8; c8 with `--prefix-cache 4` over five starts each 549.0-559.5 (median 552.7) vs 546.1-559.2 (median 547.6). The c8 medians differ by 0.9% with overlapping ranges; the bench prompts are shorter than one chunk and leave no copies. Solo replies identical, reset PASS.
 
-Rules a deployment must know: `--max-batch + --prefix-cache <= 16` (the usual `--max-batch 16` leaves no room; use for example `--max-batch 12 --prefix-cache 4`); start groups neither take nor use copies; a request whose prefill step carried another request leaves no copy, so under load only requests that prefill alone seed the cache; with `enable_thinking: true` prompts stop being prefixes of each other and miss; `cached_tokens: 0` now appears in every response, including with the cache off and on the serial server.
+Rules a deployment must know: `--max-batch + --prefix-cache <= 16` (the usual `--max-batch 16` leaves no room; use for example `--max-batch 12 --prefix-cache 4`); start groups neither take nor use copies; a request whose prefill step carried another request leaves no copy, so under load only requests that prefill alone seed the cache; (corrected by Unit MMMM: thinking-on conversations do hit; a conversation that switches thinking or its level misses); `cached_tokens: 0` now appears in every response, including with the cache off and on the serial server.
 
 Rust gate on feaaf2b: 496 passed, 19 ignored, fmt and clippy clean. Worker: Fable 5.2 high, one build round, then Fable 5.2 medium for one fix round. Review: Fable 5.2 high, one round (no blocker; a copy could come from a prefill step shared with another request at chunk sizes below 80, an untested retain path, two doc errors, a branch below an entry leaving no copy), all applied. The fix commit has not been reviewed. Not measured: hit rate under concurrent load, and any context above 16,384.
 

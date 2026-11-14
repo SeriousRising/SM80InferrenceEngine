@@ -1,0 +1,167 @@
+{
+ "date": "2026-11-14",
+ "commit": "846c17f (t3/thinking)",
+ "host": "VM131, two sm_80 64 GiB, PCIe Gen2",
+ "server": "sm80-serve best flags, --pp-split 26 --max-context 16384 --max-batch 12 --batched-prefill --pp-pipeline-mtp --pp-overlap-prefill --prefix-cache 4 --mtp 4; --thinking left at its default (off)",
+ "workload": "tools/smoke_tools.py (streaming, two tools, max_tokens 65536, reasoning_effort medium, reasoning sent back in history); long prompt adds the fixed 27,000-character document",
+ "thinking_on_short_prompt": {
+  "thinking": "on",
+  "step1": {
+   "first_reasoning_s": 0.632926459016744,
+   "first_s": 0.996434849977959,
+   "total_s": 1.0179793129791506,
+   "reasoning_tokens": 33,
+   "usage": {
+    "completion_tokens": 72,
+    "completion_tokens_details": {
+     "reasoning_tokens": 33
+    },
+    "prompt_tokens": 383,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "total_tokens": 455
+   },
+   "reasoning": "The user wants the weather in Paris for the next 3 days. I should use the get_weather tool with city \"Paris\" and days 3.",
+   "calls": [
+    {
+     "id": "call_1794641018_1_0",
+     "name": "get_weather",
+     "arguments": "{\"city\":\"Paris\",\"days\":3}"
+    }
+   ]
+  },
+  "step2": {
+   "first_reasoning_s": 0.16211866197409108,
+   "first_s": 0.3601374049903825,
+   "total_s": 0.9102782109985128,
+   "reasoning_tokens": 32,
+   "usage": {
+    "completion_tokens": 125,
+    "completion_tokens_details": {
+     "reasoning_tokens": 32
+    },
+    "prompt_tokens": 503,
+    "prompt_tokens_details": {
+     "cached_tokens": 320
+    },
+    "total_tokens": 628
+   },
+   "reasoning": "The user wants the weather in Paris over the next 3 days. I have the tool result. Now I provide a clear, self-contained answer.",
+   "content": "Here's the 3-day weather forecast for Paris:\n\n- **Day 1:** Sunny, 21\u00b0C\n- **Day 2:** Rain, 17\u00b0C\n- **Day 3:** Cloudy, 19\u00b0C\n\nOverall, expect a mild stretch with a warm, sunny start, followed by a cooler, rainy day, and then cloudy but still mild conditions. You may want an umbrella for Day 2!"
+  },
+  "step2_cached_tokens": 320
+ },
+ "thinking_on_long_prompt": {
+  "thinking": "on",
+  "step1": {
+   "first_reasoning_s": 5.642707904044073,
+   "first_s": 5.994118384027388,
+   "total_s": 6.016409670992289,
+   "reasoning_tokens": 22,
+   "usage": {
+    "completion_tokens": 61,
+    "completion_tokens_details": {
+     "reasoning_tokens": 22
+    },
+    "prompt_tokens": 9274,
+    "prompt_tokens_details": {
+     "cached_tokens": 320
+    },
+    "total_tokens": 9335
+   },
+   "reasoning": "The user is asking for the weather in Paris over the next 3 days. Use the tool.",
+   "calls": [
+    {
+     "id": "call_1794641020_4_0",
+     "name": "get_weather",
+     "arguments": "{\"city\":\"Paris\",\"days\":3}"
+    }
+   ]
+  },
+  "step2": {
+   "first_reasoning_s": 0.19734050298575312,
+   "first_s": 0.32153017999371514,
+   "total_s": 0.7013522629858926,
+   "reasoning_tokens": 22,
+   "usage": {
+    "completion_tokens": 95,
+    "completion_tokens_details": {
+     "reasoning_tokens": 22
+    },
+    "prompt_tokens": 9383,
+    "prompt_tokens_details": {
+     "cached_tokens": 9200
+    },
+    "total_tokens": 9478
+   },
+   "reasoning": "The user is asking for the weather in Paris over the next 3 days. Use the tool.",
+   "content": "Here's the 3-day forecast for Paris:\n\n- **Day 1:** Sunny, 21\u00b0C\n- **Day 2:** Rain, 17\u00b0C\n- **Day 3:** Cloudy, 19\u00b0C\n\nTemperatures stay mild, with a rainy second day \u2014 worth packing an umbrella for that one."
+  },
+  "step2_cached_tokens": 9200
+ },
+ "thinking_off_short_prompt": {
+  "thinking": "off",
+  "step1": {
+   "first_reasoning_s": null,
+   "first_s": 0.27260171598754823,
+   "total_s": 0.29282864200649783,
+   "reasoning_tokens": null,
+   "usage": {
+    "completion_tokens": 38,
+    "prompt_tokens": 385,
+    "prompt_tokens_details": {
+     "cached_tokens": 320
+    },
+    "total_tokens": 423
+   },
+   "reasoning": "",
+   "calls": [
+    {
+     "id": "call_1794641027_7_0",
+     "name": "get_weather",
+     "arguments": "{\"city\":\"Paris\",\"days\":3}"
+    }
+   ]
+  },
+  "step2": {
+   "first_reasoning_s": null,
+   "first_s": 0.1495035729603842,
+   "total_s": 0.5115903269615956,
+   "reasoning_tokens": null,
+   "usage": {
+    "completion_tokens": 74,
+    "prompt_tokens": 473,
+    "prompt_tokens_details": {
+     "cached_tokens": 320
+    },
+    "total_tokens": 547
+   },
+   "reasoning": "",
+   "content": "Here's the 3-day weather forecast for Paris:\n\n- **Day 1:** Sunny, 21\u00b0C\n- **Day 2:** Rain, 17\u00b0C\n- **Day 3:** Cloudy, 19\u00b0C\n\nExpect a warm, sunny start, followed by a cooler, rainy day, then mild and cloudy conditions."
+  },
+  "step2_cached_tokens": 320
+ },
+ "thinking_off_turn_replies_equal_earlier_run": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true
+ ],
+ "ab_tok_s_one_pass": {
+  "harness_compat_build": {
+   "c1": 169.7,
+   "c8": 546.5,
+   "c16": 734.1
+  },
+  "thinking_build": {
+   "c1": 169.6,
+   "c8": 551.8,
+   "c16": 736.0
+  },
+  "solo_replies_identical": true,
+  "reset_check": "PASS"
+ }
+}
