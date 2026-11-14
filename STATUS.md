@@ -1,5 +1,16 @@
 # Status — 2026-11-05
 
+## 2026-11-14: sampling in batched serving (Unit NNNN, PR open, not measured on a GPU yet)
+
+`sm80-serve --max-batch N` (N > 1) now samples a request whose temperature is above 0, with MTP speculative decoding still on. The eval's repetition loops under greedy decoding are the reason; whether sampling removes them is untested. Contract: `docs/native-serve.md`. Method, exactness argument and GPU steps: `docs/sampling.md`.
+
+- **Request fields:** `temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, range-checked. `--temperature`, `--top-p`, `--top-k` set the default for a request that omits the field. With no flag the default is greedy, so existing clients, bench scripts and the default launch are unchanged. `--allow-nongreedy-as-greedy` still ignores every sampling field. With `--max-batch 1` a sampled request is a 400.
+- **Exact under speculation:** each verify row is sampled at its own position and a draft is accepted only when it equals that sample. Random numbers are a function of the seed and the token's absolute position, so a seeded reply does not depend on batching, draft alignment, the prefix cache or a start-group fork. Drafts stay argmax.
+- **Device:** new kernel `lm_topk` writes the 64 largest logits of each head row with their ids, launched after `lm_argmax` only on a step with a sampled request (a separate CUDA graph bucket). An all-greedy step launches what it launched before. `top_k` is therefore at most 64, and penalties act inside those 64 candidates.
+- **Kernel set:** the layer-0 set has 37 kernels; the other 36 cubin hashes are unchanged. A final-head executor refuses a set without `lm_topk`, so VM131 needs a layer-0 rebuild before this branch runs there.
+- **CPU evidence:** the kernel equals a host sort in the Triton interpreter and compiles for SM80; sampler, accept-rule distribution, scheduler (plain, MTP, pipelined MTP, batched and overlapped prefill, start groups, prefix cache, cancel), mock-driver launch lists and parser tests pass. Mutating the accept rule or the position keying fails tests.
+- **Not measured yet:** everything on a GPU. `lm_topk` time and correctness at the production shape, acceptance rate and tok/s under sampling, greedy c1/c8/c16 against the previous build, and the looping review cases. `--check-topk` makes the server compare every sampled row with a host sort.
+
 ## 2026-11-14: Kernel Agent Eval on this engine (57 runs, composite 66.7, rank 16 of 24)
 
 Cody asked for the eval on Qwen 3.8 Flash Next NVFP4 served by this engine. It ran 08:34Z to 19:54Z through DeepSeek Harness -> LiteLLM -> `cmp-authproxy` -> `sm80-serve` on VM131 `127.0.0.1:18420`, two runs at a time, no voided runs. Full table and method: vault note "Kernel Agent Eval Scores".

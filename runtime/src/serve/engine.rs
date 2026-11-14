@@ -30,6 +30,7 @@ use crate::executor::{
 
 use super::openai::ApiError;
 use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
+use crate::executor::sample::{Sampling, sample};
 
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
 #[derive(Clone)]
@@ -54,6 +55,9 @@ pub struct EngineConfig {
     pub tokenizer_command: Option<PathBuf>,
     pub tokenizer_timeout: std::time::Duration,
     pub options: ExecutorOptions,
+    /// `sm80-serve --check-topk`: rank 1 checks `lm_topk` against a host
+    /// sort on every sampled row (`ExecutorOptions::head_topk_check`).
+    pub check_topk: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -81,6 +85,7 @@ impl Default for EngineConfig {
             tokenizer_command: None,
             tokenizer_timeout: DEFAULT_READ_TIMEOUT,
             options: ExecutorOptions::default(),
+            check_topk: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -579,6 +584,7 @@ pub fn load_engine(
         final_head: true,
         head_multi: config.mtp > 0,
         head_margins: record_margins,
+        head_topk_check: config.check_topk,
         layers: Some(rank1_layers),
         ..config.options.clone()
     };
@@ -1041,6 +1047,7 @@ pub struct GroupMember {
     pub id: u64,
     pub prompt_ids: Vec<i64>,
     pub max_tokens: usize,
+    pub sampling: Sampling,
 }
 
 /// The steppable multi-request engine the batched HTTP worker drives
@@ -1062,6 +1069,17 @@ pub trait BatchedEngine {
         id: u64,
         prompt_ids: Vec<i64>,
         max_tokens: usize,
+    ) -> Result<usize, ApiError> {
+        self.submit_sampled(id, prompt_ids, max_tokens, Sampling::GREEDY)
+    }
+    /// `submit` for a request whose tokens are drawn with `sampling`
+    /// (docs/sampling.md); a greedy `sampling` is plain `submit`.
+    fn submit_sampled(
+        &mut self,
+        id: u64,
+        prompt_ids: Vec<i64>,
+        max_tokens: usize,
+        sampling: Sampling,
     ) -> Result<usize, ApiError>;
     /// Submits a whole start group, or nothing (docs/tensorfold-port.md):
     /// the members' common prompt prefix is prefilled once, cut by
@@ -1121,6 +1139,13 @@ pub trait BatchBackend {
     fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
         self.fork(source)
     }
+    /// Samples every token `slot` yields from now until its release
+    /// (docs/sampling.md); a slot is greedy until this is called. The
+    /// options live with the slot, not in each step's inputs: a staged
+    /// step finishes in a later call that carries none (`prefill_drain`,
+    /// `mtp_pipeline_drain`), and the penalty counts are per slot. A fork
+    /// does not inherit them. Only called with a non-greedy `sampling`.
+    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError>;
     /// Steps one prefill chunk and returns the token after its last row.
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
     /// Steps every `(slot, token)` pair as one batch; next tokens in order.
@@ -1284,6 +1309,11 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
 
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
         BatchedGenerator::fork(self, source).map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError> {
+        BatchedGenerator::set_sampling(self, slot, sampling)
+            .map_err(|e| ApiError::internal(e.to_string()))
     }
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
@@ -1956,6 +1986,12 @@ impl BatchBackend for BatchedMtpBackend {
         let target = self.generator.fork(source.target).map_err(internal)?;
         let drafter = self.drafter.fork(source.drafter);
         self.pair(target, drafter)
+    }
+
+    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError> {
+        self.generator
+            .set_sampling(slot.target, sampling)
+            .map_err(|e| ApiError::internal(e.to_string()))
     }
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
@@ -2860,6 +2896,18 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
     }
 
+    /// Hands a fresh slot its request's sampling options, releasing the
+    /// slot when the backend refuses them. A greedy request makes no
+    /// backend call, so greedy serving is unchanged.
+    fn arm_sampling(&mut self, slot: B::Slot, sampling: Sampling) -> Result<(), ApiError> {
+        if sampling.is_greedy() {
+            return Ok(());
+        }
+        self.backend.set_sampling(slot, sampling).inspect_err(|_| {
+            let _ = self.backend.release(slot);
+        })
+    }
+
     fn in_group(&self, id: u64) -> bool {
         self.groups.iter().any(|group| group.members.contains(&id))
     }
@@ -2909,7 +2957,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let owner_slot = owner.slot;
             if !group.unforked.is_empty() && owner.prefilled() == Some(cut) {
                 while !self.groups[index].unforked.is_empty() {
-                    let slot = match self.backend.fork(owner_slot) {
+                    let sampling = self.groups[index].unforked[0].sampling;
+                    let forked = self
+                        .backend
+                        .fork(owner_slot)
+                        .and_then(|slot| self.arm_sampling(slot, sampling).map(|()| slot));
+                    let slot = match forked {
                         Ok(slot) => slot,
                         Err(error) => {
                             eprintln!("sm80-serve: start group fork failed: {error}");
@@ -3371,11 +3424,12 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         self.max_batch.min(slots).saturating_sub(self.occupied())
     }
 
-    fn submit(
+    fn submit_sampled(
         &mut self,
         id: u64,
         prompt_ids: Vec<i64>,
         max_tokens: usize,
+        sampling: Sampling,
     ) -> Result<usize, ApiError> {
         if prompt_ids.is_empty() || max_tokens == 0 {
             return Err(ApiError::bad_request(
@@ -3389,6 +3443,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         }
         self.validate(prompt_ids.len(), max_tokens)?;
         let (slot, cached) = self.admit_cached(&prompt_ids)?;
+        self.arm_sampling(slot, sampling)?;
         // The request's own deepest chunk-grid position that leaves a
         // prompt token after it: the next turn's prompt can fork there.
         let at = prefix_cut(&[&prompt_ids], &[prompt_ids.len()], self.prefill_chunk);
@@ -3447,6 +3502,10 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                     return Err(error);
                 }
             };
+            if let Err(error) = self.arm_sampling(slot, member.sampling) {
+                let _ = self.fail_group(index, None, &mut Vec::new());
+                return Err(error);
+            }
             self.groups[index].members.push(member.id);
             self.requests.push(SchedRequest::new(
                 member.id,
@@ -3609,14 +3668,18 @@ pub struct FakeSlot {
     /// with. The slot's next chunk must start with it, so a fork that
     /// continues with another token fails.
     pub absorbed_next: Option<i64>,
+    /// Set by `set_sampling`; None is greedy.
+    pub sampling: Option<Sampling>,
 }
 
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
 /// --mock-engine --max-batch > 1`. A request's generated tokens are a
 /// pure function of its prompt and the generation index (printable
 /// ASCII, then `eos_token` last), so solo and batched runs must agree
-/// token for token. Call counters witness that decode steps really
-/// batch and that releases really happen.
+/// token for token. A sampled slot draws each token with the real
+/// sampler among that token and its two successors, keyed like the
+/// executor by the seed and the token's absolute position. Call counters
+/// witness that decode steps really batch and that releases really happen.
 pub struct FakeBatchBackend {
     pub eos_token: i32,
     /// MTP drafts per round; 0 (the default) keeps plain greedy decode.
@@ -3628,6 +3691,8 @@ pub struct FakeBatchBackend {
     pub fail_mtp_on_call: Option<usize>,
     /// 1-indexed fork call that fails (error-path tests).
     pub fail_fork_on_call: Option<usize>,
+    /// `set_sampling` fails (error-path tests).
+    pub refuse_sampling: bool,
     pub fork_calls: usize,
     /// Forks that came through `retain` (prefix-cache copies).
     pub retain_calls: usize,
@@ -3700,6 +3765,7 @@ impl Default for FakeBatchBackend {
             fail_decode_on_call: None,
             fail_mtp_on_call: None,
             fail_fork_on_call: None,
+            refuse_sampling: false,
             fork_calls: 0,
             retain_calls: 0,
             forks: Vec::new(),
@@ -3753,6 +3819,29 @@ impl FakeBatchBackend {
         }
         hash ^= (generation as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         33 + (hash % 90) as i32
+    }
+
+    /// `token` for a slot with `sampling`: the reply keeps its length, and
+    /// each token before the EOS is drawn among the greedy one and its two
+    /// successors.
+    fn slot_token(
+        eos_token: i32,
+        prompt: &[i64],
+        generation: usize,
+        sampling: Option<&Sampling>,
+    ) -> i32 {
+        let greedy = Self::token(eos_token, prompt, generation);
+        match sampling {
+            Some(sampling) if greedy != eos_token => sample(
+                &[1.0, 0.5, 0.0],
+                &[greedy, greedy + 1, greedy + 2],
+                greedy,
+                sampling,
+                (prompt.len() + generation) as u64,
+                |_| 0,
+            ),
+            _ => greedy,
+        }
     }
 
     fn free_slot(&self) -> Result<(), ApiError> {
@@ -3815,6 +3904,7 @@ impl FakeBatchBackend {
         generation: usize,
         round: usize,
         drafts: usize,
+        sampling: Option<&Sampling>,
     ) -> Vec<i32> {
         let seed = prompt.iter().fold(0usize, |acc, id| {
             acc.wrapping_add(id.unsigned_abs() as usize)
@@ -3822,7 +3912,7 @@ impl FakeBatchBackend {
         let planned = (seed + round) % (drafts + 1);
         (0..drafts)
             .map(|index| {
-                let target = Self::token(eos_token, prompt, generation + index);
+                let target = Self::slot_token(eos_token, prompt, generation + index, sampling);
                 if index < planned {
                     target
                 } else {
@@ -3858,6 +3948,7 @@ impl BatchBackend for FakeBatchBackend {
                 absorb_calls: 0,
                 round: 0,
                 absorbed_next: None,
+                sampling: None,
             },
         );
         Ok(slot)
@@ -3880,7 +3971,8 @@ impl BatchBackend for FakeBatchBackend {
                 "fake backend fork of a slot that already generates",
             ));
         }
-        let copy = fake.clone();
+        let mut copy = fake.clone();
+        copy.sampling = None;
         self.free_slot()?;
         let slot = self.next_slot;
         self.next_slot += 1;
@@ -3897,6 +3989,18 @@ impl BatchBackend for FakeBatchBackend {
         self.fork(source)
     }
 
+    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError> {
+        if self.refuse_sampling {
+            return Err(ApiError::internal("fake backend sampling failure"));
+        }
+        let fake = self
+            .slots
+            .get_mut(&slot)
+            .ok_or_else(|| ApiError::internal("fake backend sampling on a released slot"))?;
+        fake.sampling = Some(sampling);
+        Ok(())
+    }
+
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
         self.no_staged_prefill("prefill")?;
         self.prefill_calls += 1;
@@ -3909,7 +4013,7 @@ impl BatchBackend for FakeBatchBackend {
             .get_mut(&slot)
             .ok_or_else(|| ApiError::internal("fake backend prefill on a released slot"))?;
         fake.prompt.extend_from_slice(token_ids);
-        let token = Self::token(self.eos_token, &fake.prompt, 0);
+        let token = Self::slot_token(self.eos_token, &fake.prompt, 0, fake.sampling.as_ref());
         fake.last_output = Some(token);
         Ok(token)
     }
@@ -3941,7 +4045,12 @@ impl BatchBackend for FakeBatchBackend {
                 ));
             }
             fake.decode_count += 1;
-            let token = Self::token(self.eos_token, &fake.prompt, fake.decode_count);
+            let token = Self::slot_token(
+                self.eos_token,
+                &fake.prompt,
+                fake.decode_count,
+                fake.sampling.as_ref(),
+            );
             fake.last_output = Some(token);
             next.push(token);
         }
@@ -4003,7 +4112,7 @@ impl BatchBackend for FakeBatchBackend {
         fake.absorbed_next = next_first;
         fake.absorb_calls += 1;
         fake.prompt.extend_from_slice(token_ids);
-        let token = Self::token(eos, &fake.prompt, 0);
+        let token = Self::slot_token(eos, &fake.prompt, 0, fake.sampling.as_ref());
         if next_first.is_some() {
             return Ok((token, Vec::new()));
         }
@@ -4012,7 +4121,7 @@ impl BatchBackend for FakeBatchBackend {
         fake.position = fake.prompt.len() as i64 - 1;
         fake.round = 0;
         let drafted = if want_drafts {
-            Self::make_drafts(eos, &fake.prompt, 1, 0, drafts)
+            Self::make_drafts(eos, &fake.prompt, 1, 0, drafts, fake.sampling.as_ref())
         } else {
             Vec::new()
         };
@@ -4089,7 +4198,14 @@ impl BatchBackend for FakeBatchBackend {
         for (slot, _, drafts) in inputs {
             let fake = self.slots.get_mut(slot).expect("validated slot");
             let target: Vec<i32> = (0..=draft_count)
-                .map(|index| Self::token(eos, &fake.prompt, fake.generation + index))
+                .map(|index| {
+                    Self::slot_token(
+                        eos,
+                        &fake.prompt,
+                        fake.generation + index,
+                        fake.sampling.as_ref(),
+                    )
+                })
                 .collect();
             let accepted = greedy_accept(drafts, &target)
                 .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -4098,8 +4214,14 @@ impl BatchBackend for FakeBatchBackend {
             fake.generation += accepted.emitted.len();
             fake.last_output = Some(*accepted.emitted.last().expect("round emits"));
             fake.round += 1;
-            let next_drafts =
-                Self::make_drafts(eos, &fake.prompt, fake.generation, fake.round, draft_count);
+            let next_drafts = Self::make_drafts(
+                eos,
+                &fake.prompt,
+                fake.generation,
+                fake.round,
+                draft_count,
+                fake.sampling.as_ref(),
+            );
             fake.drafts = next_drafts.clone();
             outcomes.push(MtpRoundOutcome {
                 emitted: accepted.emitted,
@@ -5727,6 +5849,7 @@ mod tests {
                 id,
                 prompt_ids: prompt.clone(),
                 max_tokens: *max_tokens,
+                sampling: Sampling::GREEDY,
             })
             .collect()
     }
@@ -6315,6 +6438,7 @@ mod tests {
                         id,
                         prompt_ids: prompt.clone(),
                         max_tokens,
+                        sampling: Sampling::GREEDY,
                     })
                     .collect();
                 engine.submit_group(members, &[13]).unwrap();
@@ -7288,6 +7412,7 @@ mod tests {
                             id,
                             prompt_ids: prompt.clone(),
                             max_tokens,
+                            sampling: Sampling::GREEDY,
                         })
                         .collect();
                     engine.submit_group(members, &[13]).unwrap();
@@ -7599,5 +7724,208 @@ mod tests {
         assert_eq!(engine.capacity(), 3);
         run(&mut engine, 3);
         assert_eq!(engine.backend().live_slots(), 1);
+    }
+
+    fn warm(seed: u64) -> Sampling {
+        Sampling {
+            temperature: 1.0,
+            seed,
+            ..Sampling::GREEDY
+        }
+    }
+
+    /// Every scheduling mode the sampled paths run through: plain decode,
+    /// MTP, pipelined MTP, each with serial, batched and overlapped prefill.
+    fn sampling_modes() -> Vec<(Mode, bool)> {
+        let mut modes = Vec::new();
+        for (mtp, pipeline) in [(0, false), (4, false), (4, true)] {
+            for (batched_prefill, overlap) in [(false, false), (true, false), (true, true)] {
+                let mode = Mode {
+                    chunk: 4,
+                    mtp,
+                    pipeline,
+                    batched_prefill,
+                };
+                modes.push((mode, overlap));
+            }
+        }
+        modes
+    }
+
+    fn sampled_solo(prompt: &[i64], sampling: Sampling, mode: Mode, overlap: bool) -> Vec<i32> {
+        let mut engine = overlap_scheduler(1, mode, overlap);
+        engine
+            .submit_sampled(1, prompt.to_vec(), 64, sampling)
+            .unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(engine.backend().live_slots(), 0);
+        outputs.remove(&1).expect("solo output").0
+    }
+
+    /// A sampled reply is a function of its prompt and seed: the same alone
+    /// and beside other requests in every mode, different for other seeds,
+    /// and a greedy request beside sampled ones gets its greedy reply.
+    #[test]
+    fn sampled_reply_depends_on_its_seed_and_not_on_its_neighbours() {
+        let prompts = branch_prompts(9, 2);
+        for (mode, overlap) in sampling_modes() {
+            let says = format!("{mode:?} overlap={overlap}");
+            let greedy = sampled_solo(&prompts[0], Sampling::GREEDY, mode, overlap);
+            assert_eq!(greedy, mode_solo(&prompts[0], 64, mode).0.0, "{says}");
+            let solo: Vec<Vec<i32>> = (0..8)
+                .map(|seed| sampled_solo(&prompts[0], warm(seed), mode, overlap))
+                .collect();
+            let mut distinct = solo.clone();
+            distinct.sort();
+            distinct.dedup();
+            assert!(distinct.len() >= 4, "{says}: 8 seeds gave {distinct:?}");
+            assert!(solo.iter().all(|reply| reply.len() == greedy.len()));
+
+            let mut engine = overlap_scheduler(5, mode, overlap);
+            engine.submit(1, prompts[1].clone(), 64).unwrap();
+            for (id, seed) in [(2, 1), (3, 2), (4, 1)] {
+                engine
+                    .submit_sampled(id, prompts[0].clone(), 64, warm(seed))
+                    .unwrap();
+            }
+            engine.submit(5, prompts[0].clone(), 64).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&2].0, solo[1], "{says}");
+            assert_eq!(outputs[&3].0, solo[2], "{says}");
+            assert_eq!(outputs[&4].0, solo[1], "{says}: same seed, same reply");
+            assert_eq!(outputs[&5].0, greedy, "{says}: greedy beside sampled");
+            assert_eq!(
+                outputs[&1].0,
+                mode_solo(&prompts[1], 64, mode).0.0,
+                "{says}"
+            );
+            let backend = engine.backend();
+            assert_eq!(backend.live_slots(), 0, "{says}");
+            let sampled = backend
+                .finished_slots
+                .iter()
+                .filter(|slot| slot.sampling.is_some())
+                .count();
+            assert_eq!(sampled, 3, "{says}: only the sampled requests' slots");
+        }
+    }
+
+    /// Start-group members fork the owner's prefix but sample with their
+    /// own options, and a prefix-cache hit changes nothing: the reply is
+    /// keyed by position, not by how the slot reached it.
+    #[test]
+    fn sampled_start_group_and_prefix_cache_replies_match_solo() {
+        for (mode, overlap) in sampling_modes() {
+            let says = format!("{mode:?} overlap={overlap}");
+            let prompts = branch_prompts(23, 3);
+            let samplings = [warm(1), Sampling::GREEDY, warm(2)];
+            let mut members = group_of(&prompts, &[64, 64, 64]);
+            for (member, sampling) in members.iter_mut().zip(samplings) {
+                member.sampling = sampling;
+            }
+            let mut engine = overlap_scheduler(3, mode, overlap);
+            engine.submit_group(members, &[23]).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(engine.backend().fork_calls, 2, "{says}");
+            for (index, (prompt, sampling)) in prompts.iter().zip(samplings).enumerate() {
+                assert_eq!(
+                    outputs[&(index as u64 + 1)].0,
+                    sampled_solo(prompt, sampling, mode, overlap),
+                    "{says}: member {index}"
+                );
+            }
+            assert_eq!(engine.backend().live_slots(), 0, "{says}");
+
+            // The same prompt twice: the second forks the retained prefix.
+            let mut engine = overlap_scheduler(2, mode, overlap).with_prefix_cache(1);
+            let mut replies = Vec::new();
+            for id in [1, 2] {
+                let cached = engine
+                    .submit_sampled(id, prompts[0].clone(), 64, warm(7))
+                    .unwrap();
+                assert_eq!(cached > 0, id == 2, "{says}");
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                replies.push(outputs.remove(&id).unwrap().0);
+            }
+            assert_eq!(replies[0], replies[1], "{says}: cache hit");
+            assert_eq!(
+                replies[0],
+                sampled_solo(&prompts[0], warm(7), mode, overlap),
+                "{says}"
+            );
+            // A greedy request forking the sampled request's prefix is greedy.
+            engine.submit(3, prompts[0].clone(), 64).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(
+                outputs[&3].0,
+                mode_solo(&prompts[0], 64, mode).0.0,
+                "{says}"
+            );
+        }
+    }
+
+    /// A cancelled sampled request returns its slot at every point of its
+    /// life, and a backend that refuses the options leaks none.
+    #[test]
+    fn sampled_cancel_and_refused_options_leak_no_slot() {
+        let prompt = branch_prompts(9, 1).remove(0);
+        for (mode, overlap) in sampling_modes() {
+            for steps in 0..8 {
+                let mut engine = overlap_scheduler(2, mode, overlap);
+                engine
+                    .submit_sampled(1, prompt.clone(), 64, warm(3))
+                    .unwrap();
+                engine
+                    .submit_sampled(2, prompt.clone(), 64, warm(4))
+                    .unwrap();
+                let mut events = Vec::new();
+                for _ in 0..steps {
+                    engine.step(&mut events).unwrap();
+                }
+                engine.cancel(1).unwrap();
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                let backend = engine.backend();
+                assert_eq!(backend.live_slots(), 0, "{mode:?} {steps}");
+                assert_eq!(backend.released, backend.admitted + backend.fork_calls);
+                if steps == 0 {
+                    assert_eq!(
+                        outputs[&2].0,
+                        sampled_solo(&prompt, warm(4), mode, overlap),
+                        "the survivor is unaffected"
+                    );
+                }
+            }
+            let mut engine = overlap_scheduler(3, mode, overlap);
+            engine.backend_mut().refuse_sampling = true;
+            let error = engine
+                .submit_sampled(1, prompt.clone(), 64, warm(3))
+                .unwrap_err();
+            assert!(error.message.contains("sampling failure"), "{error:?}");
+            assert_eq!(engine.backend().live_slots(), 0);
+            assert!(engine.is_idle());
+            // A group whose member is refused fails as a whole, with no slot held.
+            let prompts = branch_prompts(23, 2);
+            let mut members = group_of(&prompts, &[64, 64]);
+            members[1].sampling = warm(5);
+            let mut events = Vec::new();
+            engine.submit_group(members, &[23]).unwrap();
+            for _ in 0..64 {
+                engine.step(&mut events).unwrap();
+            }
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, BatchEvent::Failed { id: 2, .. })),
+                "{mode:?}"
+            );
+            assert_eq!(engine.backend().live_slots(), 0, "{mode:?}");
+            assert!(engine.is_idle());
+        }
     }
 }

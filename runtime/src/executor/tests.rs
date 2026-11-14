@@ -14576,6 +14576,7 @@ mod overlap_prefill {
                                     id: *id,
                                     prompt_ids: prompt.clone(),
                                     max_tokens: *max_tokens,
+                                    sampling: sample::Sampling::GREEDY,
                                 })
                                 .collect(),
                             &[*hint],
@@ -15449,4 +15450,5 @@ mod overlap_prefill {
         }
     }
 }
+mod sampling;
 mod slots;

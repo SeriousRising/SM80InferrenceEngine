@@ -102,7 +102,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "hc_gated_mix"
         | "hc_gated_mix_chunks" => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
-        "lm_argmax" => "final_head",
+        "lm_argmax" | "lm_topk" => "final_head",
         _ => "other",
     }
 }

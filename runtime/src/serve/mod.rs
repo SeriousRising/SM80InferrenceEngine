@@ -18,6 +18,7 @@ pub use engine::{
     NativeEngine, eos_ids, load_engine, native_batched_engine,
 };
 pub use http::{ServeConfig, Server, WorkerHandle, spawn_worker, spawn_worker_batched};
+pub use openai::SamplingPolicy;
 pub use tokenizer::{
     ControlledMockTokenizer, DetokControl, MockTokenizer, PersistentTokenizer, Tokenizer,
     TokenizerCommand, TokenizerError,

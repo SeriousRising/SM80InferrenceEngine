@@ -3,7 +3,9 @@
 The argmax cases cover ties across blocks, values that round to a BF16 tie, NaN
 placement (torch.argmax returns the first NaN index), an all -inf row, a maximum
 in the partial tail block and an +inf tie. The W8A16 case checks per-row int8
-quantization and the GEMM layout. Run on a GPU with --gpu (not part of CI).
+quantization and the GEMM layout. The top-k case checks lm_topk against a host sort
+(ties, both zeros, infinities, a NaN row, one strided lane holding every finite value).
+Run on a GPU with --gpu (not part of CI).
 """
 
 import importlib.util
@@ -36,6 +38,9 @@ class HeadKernelInterpreterTest(unittest.TestCase):
 
     def test_w8a16_quantization_and_gemm_match_numpy(self):
         self.run_interpreter("--w8a16")
+
+    def test_topk_matches_a_host_sort(self):
+        self.run_interpreter("--topk")
 
 
 class _Dtype:
@@ -309,8 +314,74 @@ def run_checks(gpu=False):
     print(f"lm_argmax (mapped): pruned rows return full-vocabulary ids: {actual}")
 
 
+def host_topk(row, k):
+    """The k largest values, descending, lowest id first among equal values."""
+    order = sorted(range(len(row)), key=lambda index: (-row[index], index))[:k]
+    return row[order], order
+
+
+def run_topk_checks(gpu=False):
+    sys.path.insert(0, str(ROOT))
+    from kernels.layer0 import hc
+
+    rng = np.random.default_rng(20261114)
+    # (vocab, BLOCK_V, TILES, CANDIDATES): a small shape with a partial last tile, one with
+    # more picks than lanes, and (GPU only, slow in the interpreter) the production shape.
+    shapes = [(200, 64, 4, 8), (5000, 32, 256, 64)]
+    if gpu:
+        shapes.append((248320, 4096, 64, 64))
+    for vocab, block, tiles, topk in shapes:
+        rows = rng.standard_normal((9, vocab)).astype(np.float32) * 4.0
+        rows[1] = np.round(rows[1])  # many exact ties
+        rows[2] = 1.5  # one value everywhere -> ids 0..topk-1
+        rows[3, :] = -np.inf
+        rows[3, 7::block] = np.arange(len(rows[3, 7::block]))  # every finite value in one lane
+        rows[4, 5], rows[4, 9], rows[4, vocab - 1] = np.inf, np.inf, np.inf
+        rows[4, 11] = -np.inf
+        rows[5, :] = -1e-30  # rounds to a tiny negative; zeros of both signs tie above it
+        rows[5, 3], rows[5, 60], rows[5, 130] = -0.0, 0.0, -0.0
+        rows[6] = -np.abs(rows[6])  # all negative
+        rows[7, 150], rows[7, 40] = np.nan, np.nan  # first NaN id 40
+        rows[8, vocab - 1] = 100.0  # maximum in the partial last tile
+        bits = np.ascontiguousarray(bf16_bits(rows))
+        values = from_bf16(bits)
+        out_logits = np.full((len(rows), topk), -7.0, dtype=np.float32)
+        out_ids = np.full((len(rows), topk), -7, dtype=np.int32)
+        if gpu:
+            import torch
+
+            logits_t = torch.from_numpy(values).to(torch.bfloat16).cuda()
+            out_logits_t = torch.empty((len(rows), topk), dtype=torch.float32, device="cuda")
+            out_ids_t = torch.empty((len(rows), topk), dtype=torch.int32, device="cuda")
+            hc.lm_topk_kernel[(len(rows),)](
+                logits_t, out_logits_t, out_ids_t, vocab, BLOCK_V=block, TILES=tiles, CANDIDATES=topk
+            )
+            out_logits, out_ids = out_logits_t.cpu().numpy(), out_ids_t.cpu().numpy()
+        else:
+            hc.lm_topk_kernel[(len(rows),)](
+                Buffer(bits), Buffer(out_logits), Buffer(out_ids), vocab,
+                BLOCK_V=block, TILES=tiles, CANDIDATES=topk,
+            )
+        for index, row in enumerate(values):
+            if np.isnan(row).any():
+                first = int(np.flatnonzero(np.isnan(row))[0])
+                assert np.isnan(out_logits[index, 0]) and out_ids[index, 0] == first, (
+                    f"lm_topk NaN row {index}: {out_logits[index, 0]} at {out_ids[index, 0]}"
+                )
+                continue
+            expected_logits, expected_ids = host_topk(row, topk)
+            assert out_ids[index].tolist() == expected_ids, (
+                f"lm_topk ids row {index} (V={vocab}): {out_ids[index].tolist()} != {expected_ids}"
+            )
+            # == treats -0.0 and +0.0 as equal, as the ordering does.
+            assert (out_logits[index] == expected_logits).all(), f"lm_topk logits row {index}"
+        print(f"lm_topk: {len(rows)} rows of {vocab} match a host sort (top {topk})")
+
+
 if __name__ == "__main__":
-    if "--w8a16" in sys.argv:
+    if "--topk" in sys.argv:
+        run_topk_checks(gpu="--gpu" in sys.argv)
+    elif "--w8a16" in sys.argv:
         run_w8a16_checks(gpu="--gpu" in sys.argv)
     elif "--gpu" in sys.argv:
         run_checks(gpu=True)
