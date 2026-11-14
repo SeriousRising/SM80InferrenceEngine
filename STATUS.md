@@ -25,6 +25,19 @@ GPU gate on head `40b09c2`, one pass per cell, against the build that was servin
 - **Loop check:** the five eval review tasks that looped under greedy decoding (7 of 15 runs), 3 passes each with the sampler on: running, results to follow.
 - **Not done:** drafts that are sampled or coupled to the target's random numbers (would win back acceptance), sampling defaults by reply mode, the solo path, `lm_topk` skipped on prefill chunks whose rows are not used.
 
+## 2026-11-14: quoted chat markers stay text (Unit OOOO, merged in PR #14)
+
+`encode_chat` tokenized the rendered prompt with added-token parsing, so a message that quoted `<|im_end|>`, `<|im_start|>`, `<tool_call>` or `</think>` got the control ids inside its turn (measured on the running server: 248046, 248045, 248058, 248069). `tools/tokenize_prompt.py` now replaces every added-token string in request strings (content, `reasoning_content`, tool-call names and arguments, tool results, `tools`) with sentinels before the template runs, renders as text, and tokenizes piece by piece: the template's own markers as their ids, everything else with a copy of the backend tokenizer that has no added tokens.
+
+- A request with no marker in its strings gets today's ids. Most take the unchanged `apply_chat_template(tokenize=True)` call; one with a string that starts with `>` or ends with `<`, `</` or `<|` takes the piecewise path and still gets the same ids (checked with the real tokenizer).
+- `<tool_response>` in a user turn is text too. The reference engine keeps the tags of a user turn that is wholly such blocks; here tool results arrive as `role: "tool"`, and the review showed a plain user message could forge a tool result through that exception, so it is not ported.
+- `chat_template_kwargs` now accepts only the four variables the template reads. Before, a request could pass `tools`, `chat_template` or `tokenizer_kwargs` through it and reach the template past any guard (review finding; the hole predates this unit).
+- `split_special_tokens=True` was not enough: with the real tokenizer it still matched the 12 added tokens that are not flagged special (`<think>`, `<tool_call>`, `<tool_response>`, `<|fim_prefix|>` and others). The fake tokenizer in the unit tests could not show that.
+- Real tokenizer, VM131 tokenizer image, CPU only: `tools/check_content_markers.py` 65 of 65 cases pass (ordinary conversations give identical ids; each of the 33 added tokens quoted in user content adds no control id; edge cases).
+- Cost on a 994,437-character prompt (302,306 tokens): 0.71 s against 0.68 s, plus 1.2 s once per helper process to build the plain tokenizer.
+- That long benchmark prefix itself quoted 12 markers: it carried 17 control ids before and 5 now. Baselines taken on it before this unit used the old ids.
+- Not done here: the reply side (the thinking and tool-call splitters still react to tags the model writes as plain text). The running server needs a tokenizer-helper restart to pick this up.
+
 ## 2026-11-14: Kernel Agent Eval on this engine (57 runs, composite 66.7, rank 16 of 24)
 
 Cody asked for the eval on Qwen 3.8 Flash Next NVFP4 served by this engine. It ran 08:34Z to 19:54Z through DeepSeek Harness -> LiteLLM -> `cmp-authproxy` -> `sm80-serve` on VM131 `127.0.0.1:18420`, two runs at a time, no voided runs. Full table and method: vault note "Kernel Agent Eval Scores".
