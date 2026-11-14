@@ -620,7 +620,7 @@ pub struct DraftNextInput<'a> {
 }
 
 /// Multi-request counterpart of [`MtpDrafter`] for batched MTP serving
-/// (Unit III, docs/batched-serving.md). The drafter executor's 16 slots
+/// (Unit III, docs/batched-serving.md). The drafter executor's slots
 /// are admitted per served request; each slot carries its own
 /// `base_position` with exactly [`MtpDrafter`]'s rewind semantics.
 ///
@@ -674,6 +674,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     /// Prefill absorbs and the chains that follow them are not counted.
     pub fn take_round_phases(&mut self) -> DraftPhaseTiming {
         std::mem::take(&mut self.round_phases)
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.executor.slot_count()
     }
 
     /// Acquires and zeroes one drafter slot. On failure nothing leaks.

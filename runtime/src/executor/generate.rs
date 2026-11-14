@@ -1725,7 +1725,7 @@ pub struct MtpPipelineStepTiming {
 
 /// Multi-request counterpart of [`TwoRankGenerator`] for continuous
 /// batching (Unit GGG, docs/batched-serving.md). It owns no request up
-/// front: callers [`Self::admit`] up to `MAX_REQUESTS` requests, prefill
+/// front: callers [`Self::admit`] up to [`Self::slot_count`] requests, prefill
 /// serially with [`Self::prefill_chunk`] or together with
 /// [`Self::prefill_chunks`], and decode every admitted request with
 /// [`Self::decode_step`] (one token per request, flattened rows on both
@@ -1777,6 +1777,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
 
     pub fn payload_mode(&self) -> PpPayloadMode {
         self.payload_mode
+    }
+
+    /// Requests that can be admitted at once: a request takes one slot on each rank.
+    pub fn slot_count(&self) -> usize {
+        self.rank0.slot_count().min(self.rank1.slot_count())
     }
 
     pub fn set_phase_timing(&mut self, enabled: bool) {

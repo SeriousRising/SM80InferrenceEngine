@@ -286,7 +286,8 @@ position included, is forked from it and prefills only the rest.
 `cached_tokens` in `usage` and in the per-request log line is that position.
 
 - Each entry holds an executor slot: `--max-batch` + `--prefix-cache` must
-  be at most 16, checked at startup. Default 0 is off and changes nothing.
+  be at most `--slots` (default 16, docs/slots.md), checked at startup.
+  Default 0 is off and changes nothing.
 - The least recently used entry goes first, except that a conversation's
   deeper copy replaces its own shallower entry when the cache is full.
 - Replies are meant to equal the cache-off server's. A request with

@@ -54,11 +54,11 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
-                     --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
+                     --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
                      --batched-prefill            prefill waiting requests together, up to 80 flattened rows (only with --max-batch > 1; default off)\n\
-                     --prefix-cache K             keep the state of up to K prompt prefixes so a request whose prompt starts with one prefills only the rest (only with --max-batch > 1; each takes an executor slot, so K + --max-batch <= 16; default 0 = off; docs/prefix-cache.md)\n\
+                     --prefix-cache K             keep the state of up to K prompt prefixes so a request whose prompt starts with one prefills only the rest (only with --max-batch > 1; each takes an executor slot, so K + --max-batch <= --slots; default 0 = off; docs/prefix-cache.md)\n\
                      --allow-nongreedy-as-greedy  accept sampling requests (temperature/top_p/top_k/penalties) and run them greedily anyway; default is a 400\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -133,14 +133,20 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     if !mock_engine {
         engine.require_packages()?;
     }
+    let slots = engine.slots();
+    if max_batch > slots {
+        return Err(format!(
+            "--max-batch {max_batch} does not fit in --slots {slots}: every concurrent request \
+             holds one executor slot"
+        ));
+    }
     // A retained prefix holds one of the executor's slots for as long as
     // it is cached, so the two limits must fit side by side: a full cache
     // can then never take a slot a request was promised.
-    let slots = sm80_runtime::executor::MAX_REQUESTS;
     if prefix_cache > slots - max_batch {
         return Err(format!(
             "--prefix-cache {prefix_cache} does not fit beside --max-batch {max_batch}: every cached \
-             prefix holds one of the {slots} executor slots, so --prefix-cache can be at most {}",
+             prefix holds one of the {slots} executor slots (--slots), so --prefix-cache can be at most {}",
             slots - max_batch
         ));
     }
@@ -203,6 +209,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let prefill_chunk = arguments.engine.prefill_chunk;
             let mtp = arguments.engine.mtp;
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
+            let slots = arguments.engine.slots();
             eprintln!(
                 "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}, prefix cache {prefix_cache}"
             );
@@ -215,6 +222,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     mtp,
                                     mtp_pipeline: pipeline_mtp,
                                     prefill_overlap,
+                                    slot_limit: slots,
                                     ..FakeBatchBackend::default()
                                 },
                                 max_batch,
@@ -473,5 +481,53 @@ mod tests {
         for invalid in ["-1", "some"] {
             assert!(cached("4", invalid).is_err(), "--prefix-cache {invalid}");
         }
+    }
+
+    #[test]
+    fn slots_default_to_sixteen_and_bound_max_batch_plus_prefix_cache() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert_eq!(default.engine.slots(), 16, "default keeps today's pools");
+        assert_eq!(default.engine.options.slots, None);
+        let sized = |slots: &str, max_batch: &str, entries: &str| {
+            parse(&[
+                "--mock-engine",
+                "--max-batch",
+                max_batch,
+                "--prefix-cache",
+                entries,
+                "--slots",
+                slots,
+            ])
+        };
+        let five = sized("5", "4", "1").unwrap().unwrap();
+        assert_eq!(five.engine.slots(), 5);
+        assert_eq!(five.engine.options.slots, Some(5));
+        assert_eq!((five.max_batch, five.prefix_cache), (4, 1));
+        assert_eq!(sized("1", "1", "0").unwrap().unwrap().engine.slots(), 1);
+        assert_eq!(sized("16", "12", "4").unwrap().unwrap().engine.slots(), 16);
+        for invalid in ["0", "17", "-1", "many"] {
+            let error = sized(invalid, "1", "0").err().expect("slots out of range");
+            assert!(error.contains("--slots must be in 1..=16"), "{error}");
+        }
+        // The pair that fits sixteen slots does not fit five.
+        let error = sized("5", "4", "2").err().unwrap();
+        assert!(
+            error.contains("--prefix-cache") && error.contains("at most 1"),
+            "{error}"
+        );
+        assert!(error.contains("5 executor slots"), "{error}");
+        for (slots, max_batch) in [("5", "6"), ("1", "2"), ("4", "16")] {
+            let error = sized(slots, max_batch, "0")
+                .err()
+                .expect("batch above slots");
+            assert!(
+                error.contains(&format!("--max-batch {max_batch}"))
+                    && error.contains(&format!("--slots {slots}")),
+                "{error}"
+            );
+        }
+        // Flag order does not matter.
+        let reversed = parse(&["--mock-engine", "--slots", "4", "--max-batch", "5"]);
+        assert!(reversed.is_err());
     }
 }
