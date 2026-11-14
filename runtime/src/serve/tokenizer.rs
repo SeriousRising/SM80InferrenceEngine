@@ -51,8 +51,8 @@ impl std::error::Error for TokenizerError {}
 
 pub trait Tokenizer {
     /// Applies the checkpoint chat template. `chat_template_kwargs` is the
-    /// request's object (or null); `enable_thinking` defaults to false in
-    /// the helper when the request does not set it. `tools` are the
+    /// request's object with `enable_thinking` as the server decided it
+    /// (null leaves it false in the helper). `tools` are the
     /// request's declared tools (empty for none), rendered by the
     /// template into the system block.
     fn encode_chat(
@@ -367,7 +367,9 @@ impl Tokenizer for PersistentTokenizer {
 /// message contents as bytes, so prompt lengths are exact and UTF-8
 /// splits across generated tokens behave like a real byte BPE. A
 /// message's extra fields and each declared tool follow as their JSON
-/// bytes, so a test can read back what reached the tokenizer.
+/// bytes, and `MOCK_THINKING` ends a prompt rendered with
+/// `enable_thinking` true, so a test can read back what reached the
+/// tokenizer.
 pub struct MockTokenizer {
     pub specials: HashMap<i32, String>,
     /// Pre-programmed encode result; overrides the byte encoding.
@@ -379,6 +381,7 @@ pub struct MockTokenizer {
 }
 
 pub const MOCK_EOS: i32 = 256;
+pub const MOCK_THINKING: i64 = 259;
 
 impl Default for MockTokenizer {
     fn default() -> Self {
@@ -397,7 +400,7 @@ impl Tokenizer for MockTokenizer {
         &mut self,
         messages: &[Message],
         tools: &[Value],
-        _chat_template_kwargs: Option<&Value>,
+        chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError> {
         if self.fail_encode {
             return Err(TokenizerError::helper("mock tokenizer encode failure"));
@@ -419,6 +422,9 @@ impl Tokenizer for MockTokenizer {
         for tool in tools {
             ids.push(258);
             ids.extend(tool.to_string().bytes().map(i64::from));
+        }
+        if chat_template_kwargs.is_some_and(|kwargs| kwargs["enable_thinking"] == true) {
+            ids.push(MOCK_THINKING);
         }
         if ids.is_empty() {
             return Err(TokenizerError::helper("the templated prompt is empty"));

@@ -137,9 +137,15 @@ dropped, which is how both shutdown and a dead worker end.
 
 ## What misses, and why
 
-- **A request with `enable_thinking: true`.** Its prompt diverges from the
-  previous turn's near the start. It misses, and it still leaves a copy that
-  nothing will use, which costs one eviction.
+- **A conversation that switches thinking on or off between turns.** The
+  system block differs with thinking on, so the prompt diverges from the
+  previous turn's near the start. That turn misses, and it leaves a copy that
+  only later turns with the same setting can use. A conversation that keeps
+  thinking on for every turn hits like one that keeps it off: measured with
+  the checkpoint tokenizer, a prompt is an exact token prefix of the next
+  turn's prompt when the history carries each reply's `reasoning_content`,
+  and all but its last token when it does not (docs/native-serve.md,
+  Thinking).
 - **A prompt that shares exactly `P` tokens** with the entry, or fewer.
 - **The first request of a conversation**, and any request after a server
   restart.
@@ -273,8 +279,12 @@ any pair that sums to 16 or less), so run the cache-off side at
    request on a fresh cache-off server. A difference means replies depend on
    the slot index, and the cache then changes solo replies after concurrent
    load.
-8. **Thinking on.** A two-turn conversation with `enable_thinking: true`
-   reports `cached_tokens: 0` and replies identical to the cache-off server.
+8. **Thinking on.** A three-turn conversation with thinking on for every
+   turn (`reasoning_effort: "high"`), each reply sent back with its
+   `reasoning_content`: `cached_tokens` follows item 2 for turns 2 and 3,
+   and the ids are identical to the cache-off server's. The same
+   conversation with turn 2 sent with thinking off reports
+   `cached_tokens: 0` for turn 2.
 9. **Ordinary serving.** `tools/bench_suite.py` c1 and c8 and the reset check
    with the cache on and off. The bench resends fixed prompts, so hits are
    expected and prefill time falls; compare decode throughput, and report

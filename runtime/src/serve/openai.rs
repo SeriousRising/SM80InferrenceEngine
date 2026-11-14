@@ -38,7 +38,10 @@ pub struct ChatRequest {
     pub max_tokens: usize,
     pub stream: bool,
     pub include_usage: bool,
+    /// The request's object with `enable_thinking` set to `thinking`.
     pub chat_template_kwargs: Option<Value>,
+    /// Whether the reply starts with reasoning ([`decide_thinking`]).
+    pub thinking: bool,
     /// Batched mode only: start this request with the rest of its group.
     pub start_group: Option<StartGroup>,
     /// Token positions up to which the group's prompts may be shared.
@@ -247,6 +250,37 @@ fn number(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<f64>
     }
 }
 
+const EFFORT_OFF: [&str; 4] = ["none", "off", "minimal", "disabled"];
+const EFFORT_ON: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Whether a request thinks: an explicit
+/// `chat_template_kwargs.enable_thinking`, else `reasoning_effort`,
+/// else the server default (`--thinking`).
+fn decide_thinking(
+    obj: &Map<String, Value>,
+    chat_template_kwargs: Option<&Value>,
+    default_thinking: bool,
+) -> Result<bool, ApiError> {
+    match chat_template_kwargs.and_then(|kwargs| kwargs.get("enable_thinking")) {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(enable)) => return Ok(*enable),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "chat_template_kwargs.enable_thinking must be a boolean",
+            ));
+        }
+    }
+    match obj.get("reasoning_effort") {
+        None | Some(Value::Null) => Ok(default_thinking),
+        Some(Value::String(effort)) if EFFORT_OFF.contains(&effort.as_str()) => Ok(false),
+        Some(Value::String(effort)) if EFFORT_ON.contains(&effort.as_str()) => Ok(true),
+        Some(effort) => Err(ApiError::bad_request(format!(
+            "reasoning_effort {effort} is not supported: send one of {EFFORT_ON:?} to think \
+             or one of {EFFORT_OFF:?} not to"
+        ))),
+    }
+}
+
 /// Parses and validates one `POST /v1/chat/completions` body.
 /// `allow_nongreedy_as_greedy` is the explicit operator opt-in
 /// (`--allow-nongreedy-as-greedy`); without it any request that asks for
@@ -257,6 +291,7 @@ pub fn parse_chat_request(
     default_max_tokens: usize,
     max_context: usize,
     allow_nongreedy_as_greedy: bool,
+    default_thinking: bool,
 ) -> Result<ChatRequest, ApiError> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
@@ -357,6 +392,9 @@ pub fn parse_chat_request(
             ));
         }
     };
+    let thinking = decide_thinking(obj, chat_template_kwargs.as_ref(), default_thinking)?;
+    let mut chat_template_kwargs = chat_template_kwargs.unwrap_or_else(|| json!({}));
+    chat_template_kwargs["enable_thinking"] = thinking.into();
 
     let start_group = match obj.get("start_group") {
         None | Some(Value::Null) => None,
@@ -438,7 +476,8 @@ pub fn parse_chat_request(
         max_tokens,
         stream,
         include_usage,
-        chat_template_kwargs,
+        chat_template_kwargs: Some(chat_template_kwargs),
+        thinking,
         start_group,
         shared_prefixes,
     })
@@ -505,20 +544,27 @@ fn reject_sampling(obj: &serde_json::Map<String, Value>) -> Result<(), ApiError>
 
 /// `cached_tokens` are the prompt tokens a retained prefix supplied
 /// (`--prefix-cache`), reported the way OpenAI reports prompt caching.
+/// `reasoning_tokens` are the completion tokens up to and including
+/// `</think>`; `None` (thinking off, or not counted) leaves the field out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub cached_tokens: usize,
+    pub reasoning_tokens: Option<usize>,
 }
 
 pub fn usage_json(usage: Usage) -> Value {
-    json!({
+    let mut value = json!({
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.prompt_tokens + usage.completion_tokens,
         "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
-    })
+    });
+    if let Some(reasoning_tokens) = usage.reasoning_tokens {
+        value["completion_tokens_details"] = json!({"reasoning_tokens": reasoning_tokens});
+    }
+    value
 }
 
 /// `synchronized_start` advertises start groups (batched mode); without
@@ -576,6 +622,12 @@ pub fn completion_json(
         }],
         "usage": usage_json(usage),
     })
+}
+
+/// A completion whose message also carries the reply's reasoning.
+pub fn with_reasoning(mut completion: Value, reasoning: &str) -> Value {
+    completion["choices"][0]["message"]["reasoning_content"] = reasoning.into();
+    completion
 }
 
 pub fn chunk_json(
@@ -674,7 +726,14 @@ mod tests {
     use super::*;
 
     fn parse(body: &str) -> Result<ChatRequest, ApiError> {
-        parse_chat_request(body.as_bytes(), "qwen3.8-flash-next", 128, 4096, false)
+        parse_chat_request(
+            body.as_bytes(),
+            "qwen3.8-flash-next",
+            128,
+            4096,
+            false,
+            false,
+        )
     }
 
     #[test]
@@ -764,6 +823,7 @@ mod tests {
             128,
             4096,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(req.max_tokens, 128);
@@ -951,6 +1011,7 @@ mod tests {
             prompt_tokens: 1,
             completion_tokens: 2,
             cached_tokens: 0,
+            reasoning_tokens: None,
         };
         let call = ToolCall {
             name: "f".into(),
@@ -978,6 +1039,107 @@ mod tests {
     }
 
     #[test]
+    fn thinking_is_decided_by_kwargs_then_effort_then_the_server_default() {
+        let decide = |extra: &str, default_thinking: bool| {
+            parse_chat_request(
+                format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes(),
+                "qwen3.8-flash-next",
+                128,
+                4096,
+                false,
+                default_thinking,
+            )
+        };
+        let kwargs =
+            |enable: &str| format!(r#","chat_template_kwargs":{{"enable_thinking":{enable}}}"#);
+        let effort = |effort: &str| format!(r#","reasoning_effort":{effort}"#);
+        for default_thinking in [false, true] {
+            // Neither field (or nulls): the server default.
+            for neither in [
+                String::new(),
+                effort("null"),
+                kwargs("null"),
+                r#","chat_template_kwargs":{"preserve_thinking":true}"#.to_owned(),
+            ] {
+                let req = decide(&neither, default_thinking).unwrap();
+                assert_eq!(req.thinking, default_thinking, "{neither}");
+            }
+            for (value, thinks) in [
+                ("none", false),
+                ("off", false),
+                ("minimal", false),
+                ("disabled", false),
+                ("low", true),
+                ("medium", true),
+                ("high", true),
+                ("xhigh", true),
+                ("max", true),
+            ] {
+                let quoted = format!("{value:?}");
+                let req = decide(&effort(&quoted), default_thinking).unwrap();
+                assert_eq!(req.thinking, thinks, "{value}");
+                // An explicit enable_thinking wins over the effort, both ways.
+                for explicit in [false, true] {
+                    let both = kwargs(&explicit.to_string()) + &effort(&quoted);
+                    let req = decide(&both, default_thinking).unwrap();
+                    assert_eq!(req.thinking, explicit, "{both}");
+                }
+            }
+            for bad in ["\"extreme\"", "\"High\"", "\"\"", "3", "true"] {
+                let error = decide(&effort(bad), default_thinking).unwrap_err();
+                assert_eq!(error.status, 400, "{bad}");
+                for accepted in EFFORT_ON.iter().chain(&EFFORT_OFF) {
+                    assert!(error.message.contains(accepted), "{bad}: {error}");
+                }
+                // Not consulted under an explicit enable_thinking.
+                let both = kwargs("false") + &effort(bad);
+                assert!(!decide(&both, default_thinking).unwrap().thinking);
+            }
+            for bad in ["\"true\"", "1", "[]"] {
+                let error = decide(&kwargs(bad), default_thinking).unwrap_err();
+                assert_eq!(error.status, 400, "{bad}");
+                assert!(error.message.contains("enable_thinking"), "{error}");
+            }
+        }
+        // The template is always told, and the other kwargs are kept.
+        let req = decide(
+            r#","reasoning_effort":"high","chat_template_kwargs":{"preserve_thinking":true}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            req.chat_template_kwargs,
+            Some(json!({"preserve_thinking": true, "enable_thinking": true}))
+        );
+        let req = decide("", false).unwrap();
+        assert_eq!(
+            req.chat_template_kwargs,
+            Some(json!({"enable_thinking": false}))
+        );
+    }
+
+    #[test]
+    fn reasoning_shapes_in_usage_and_message() {
+        let counts = Usage {
+            prompt_tokens: 3,
+            completion_tokens: 9,
+            cached_tokens: 0,
+            reasoning_tokens: Some(6),
+        };
+        assert_eq!(
+            usage_json(counts),
+            json!({"prompt_tokens": 3, "completion_tokens": 9, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 6}})
+        );
+        let done = completion_json("c", 7, "m", "4", Vec::new(), "stop", counts);
+        assert_eq!(
+            with_reasoning(done, "2+2")["choices"][0]["message"],
+            json!({"role": "assistant", "content": "4", "reasoning_content": "2+2"})
+        );
+    }
+
+    #[test]
     fn sse_framing_and_usage_accounting() {
         let chunk = chunk_json("chatcmpl-1", 7, "m", json!({"content": "hi"}), None);
         let framed = sse_event(&chunk);
@@ -988,11 +1150,14 @@ mod tests {
             prompt_tokens: 11,
             completion_tokens: 5,
             cached_tokens: 8,
+            reasoning_tokens: None,
         };
         assert_eq!(usage_json(counts)["total_tokens"], 16);
+        // Without reasoning the usage is what it was before thinking.
         assert_eq!(
-            usage_json(counts)["prompt_tokens_details"],
-            json!({"cached_tokens": 8})
+            usage_json(counts),
+            json!({"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 8}})
         );
         let usage = usage_chunk_json("chatcmpl-1", 7, "m", counts);
         assert_eq!(usage["choices"], json!([]));

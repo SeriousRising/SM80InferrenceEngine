@@ -37,9 +37,11 @@ use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMem
 use super::openai::{
     ApiError, ChatRequest, PrefixDetokenizer, Usage, chunk_json, completion_json, models_json,
     parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json, usage_chunk_json,
+    with_reasoning,
 };
+use super::thinking::{self, Part, ReplyStream};
 use super::tokenizer::{Tokenizer, TokenizerError};
-use super::tool_calls::{Piece, ToolCall, ToolCallStream};
+use super::tool_calls::ToolCall;
 use crate::executor::DEFAULT_MAX_CONTEXT;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -63,6 +65,9 @@ pub struct ServeConfig {
     /// one-at-a-time worker; the admission limit is `max_batch +
     /// max_queued` either way.
     pub max_batch: usize,
+    /// Whether a request that sends neither `enable_thinking` nor
+    /// `reasoning_effort` thinks (`--thinking`).
+    pub thinking: bool,
 }
 
 impl Default for ServeConfig {
@@ -74,6 +79,7 @@ impl Default for ServeConfig {
             allow_nongreedy_as_greedy: false,
             max_queued: 16,
             max_batch: 1,
+            thinking: false,
         }
     }
 }
@@ -84,16 +90,20 @@ enum Event {
         prompt_tokens: usize,
     },
     Delta(String),
+    /// Reasoning text of a thinking request, before its `</think>`.
+    Reasoning(String),
     /// One finished `<tool_call>` block of a request that declared tools.
     ToolCall(ToolCall),
-    /// `text` is the whole reply, or with tools its content outside the
-    /// returned `tool_calls`.
+    /// `text` is the whole reply, or with thinking or tools its content
+    /// outside `reasoning` and the returned `tool_calls`.
     Finished {
         finish_reason: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
         cached_tokens: usize,
+        reasoning_tokens: Option<usize>,
         text: String,
+        reasoning: Option<String>,
         tool_calls: Vec<ToolCall>,
     },
     Failed(ApiError),
@@ -482,6 +492,7 @@ fn run_job(
     let registered = detok.send(DetokMsg::Register {
         id,
         events: events.clone(),
+        thinking: request.thinking,
         tools: request.tools,
         prompt_tokens,
         cached_tokens: 0,
@@ -595,7 +606,9 @@ enum DetokMsg {
     Register {
         id: u64,
         events: mpsc::UnboundedSender<Event>,
-        /// The request's declared tools; any make the reply go through
+        /// The reply starts with reasoning, up to `</think>`.
+        thinking: bool,
+        /// The request's declared tools; any make the answer go through
         /// the tool-call parser.
         tools: Vec<Value>,
         prompt_tokens: usize,
@@ -627,11 +640,15 @@ struct DetokNotice {
     id: u64,
 }
 
-/// What a request with tools has been answered so far: the parser over
-/// its decoded text, the content delivered outside tool calls, and the
-/// calls returned.
-struct ToolReply {
-    stream: ToolCallStream,
+/// What a request with thinking or tools has been answered so far: the
+/// parser over its decoded text and what it delivered.
+struct Reply {
+    stream: ReplyStream,
+    thinking: bool,
+    reasoning: String,
+    /// Generated tokens up to and including the one that completed
+    /// `</think>`, once counted.
+    reasoning_tokens: Option<usize>,
     content: String,
     calls: Vec<ToolCall>,
 }
@@ -642,8 +659,8 @@ struct DetokState {
     events: mpsc::UnboundedSender<Event>,
     ids: Vec<i32>,
     detokenizer: WindowDetokenizer,
-    /// `Some` for a request that declared tools.
-    tools: Option<ToolReply>,
+    /// `Some` for a request that thinks or declared tools.
+    reply: Option<Reply>,
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
@@ -653,23 +670,27 @@ struct DetokState {
 
 impl DetokState {
     /// Sends newly decoded text to the client; false when it is gone.
-    /// Without tools the text is the delta, exactly as before tools
-    /// existed; with tools it goes through the tool-call parser first.
+    /// Without thinking or tools the text is the delta, exactly as
+    /// before either existed; otherwise it goes through the parser.
     fn deliver(&mut self, text: String, finish: bool) -> bool {
-        let Some(reply) = &mut self.tools else {
+        let Some(reply) = &mut self.reply else {
             return text.is_empty() || self.events.send(Event::Delta(text)).is_ok();
         };
-        let mut pieces = reply.stream.push(&text);
+        let mut parts = reply.stream.push(&text);
         if finish {
-            pieces.extend(reply.stream.finish());
+            parts.extend(reply.stream.finish());
         }
-        for piece in pieces {
-            let event = match piece {
-                Piece::Content(text) => {
+        for part in parts {
+            let event = match part {
+                Part::Reasoning(text) => {
+                    reply.reasoning.push_str(&text);
+                    Event::Reasoning(text)
+                }
+                Part::Content(text) => {
                     reply.content.push_str(&text);
                     Event::Delta(text)
                 }
-                Piece::Call(call) => {
+                Part::Call(call) => {
                     reply.calls.push(call.clone());
                     Event::ToolCall(call)
                 }
@@ -679,6 +700,39 @@ impl DetokState {
             }
         }
         true
+    }
+
+    /// `deliver` for a step's tokens, `ids[from..]`. The step in which
+    /// the reasoning closes gets its tokens counted: the tag's last
+    /// token is the first of the step with which the window decodes to
+    /// text holding the tag. The checkpoint writes the tag as one
+    /// token, but nothing here knows its id.
+    fn deliver_step(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        text: String,
+        window: usize,
+        from: usize,
+    ) -> bool {
+        let reasoning = |state: &Self| {
+            state
+                .reply
+                .as_ref()
+                .is_some_and(|reply| !reply.stream.answering())
+        };
+        let was_reasoning = reasoning(self);
+        let delivered = self.deliver(text, false);
+        if was_reasoning && !reasoning(self) {
+            let closed = (from + 1..=self.ids.len()).find(|end| {
+                self.detokenizer
+                    .decode_timed(tokenizer, &self.ids[window..*end])
+                    .is_ok_and(|text| text.contains(thinking::CLOSE))
+            });
+            if let Some(reply) = &mut self.reply {
+                reply.reasoning_tokens = closed;
+            }
+        }
+        delivered
     }
 
     fn log(&self, status: &str) {
@@ -723,6 +777,7 @@ fn run_detok_loop(
             DetokMsg::Register {
                 id,
                 events,
+                thinking,
                 tools,
                 prompt_tokens,
                 cached_tokens,
@@ -735,8 +790,11 @@ fn run_detok_loop(
                         events,
                         ids: Vec::new(),
                         detokenizer: WindowDetokenizer::new(),
-                        tools: (!tools.is_empty()).then(|| ToolReply {
-                            stream: ToolCallStream::new(tools),
+                        reply: (thinking || !tools.is_empty()).then(|| Reply {
+                            stream: ReplyStream::new(thinking, tools),
+                            thinking,
+                            reasoning: String::new(),
+                            reasoning_tokens: None,
                             content: String::new(),
                             calls: Vec::new(),
                         }),
@@ -754,11 +812,12 @@ fn run_detok_loop(
                 let Some(state) = states.get_mut(&id) else {
                     continue;
                 };
+                let (window, from) = (state.detokenizer.start, state.ids.len());
                 state.ids.extend_from_slice(&tokens);
                 state.completion_tokens += tokens.len();
                 match state.detokenizer.push_batch(tokenizer, &state.ids) {
                     Ok(delta) => {
-                        if !state.deliver(delta, false) {
+                        if !state.deliver_step(tokenizer, delta, window, from) {
                             let state = states.remove(&id).expect("state just used");
                             state.log("aborted");
                             let _ = notices.send(DetokNotice { id });
@@ -784,10 +843,22 @@ fn run_detok_loop(
                         if !state.deliver(tail, true) {
                             continue;
                         }
-                        let (text, tool_calls) = match state.tools.take() {
-                            Some(reply) => (reply.content, reply.calls),
-                            None => (text, Vec::new()),
-                        };
+                        let completion_tokens = state.completion_tokens;
+                        let (text, reasoning, reasoning_tokens, tool_calls) =
+                            match state.reply.take() {
+                                Some(reply) => (
+                                    reply.content,
+                                    Some(reply.reasoning).filter(|text| !text.is_empty()),
+                                    // Never closed: every token was reasoning.
+                                    if reply.thinking && !reply.stream.answering() {
+                                        Some(completion_tokens)
+                                    } else {
+                                        reply.reasoning_tokens
+                                    },
+                                    reply.calls,
+                                ),
+                                None => (text, None, None, Vec::new()),
+                            };
                         let _ = state.events.send(Event::Finished {
                             finish_reason: if !tool_calls.is_empty() {
                                 "tool_calls"
@@ -797,9 +868,11 @@ fn run_detok_loop(
                                 "length"
                             },
                             prompt_tokens: state.prompt_tokens,
-                            completion_tokens: state.completion_tokens,
+                            completion_tokens,
                             cached_tokens: state.cached_tokens,
+                            reasoning_tokens,
                             text,
+                            reasoning,
                             tool_calls,
                         });
                     }
@@ -909,6 +982,7 @@ fn admit_job(
             let registered = detok.send(DetokMsg::Register {
                 id,
                 events: events.clone(),
+                thinking: request.thinking,
                 tools: request.tools,
                 prompt_tokens,
                 cached_tokens,
@@ -1148,6 +1222,7 @@ fn admit_group(
             .send(DetokMsg::Register {
                 id,
                 events,
+                thinking: request.thinking,
                 tools: request.tools,
                 prompt_tokens,
                 cached_tokens: 0,
@@ -1639,6 +1714,7 @@ async fn chat(
             state.config.max_context
         },
         state.config.allow_nongreedy_as_greedy,
+        state.config.thinking,
     ) {
         Ok(prepared) => prepared,
         Err(error) => return api_error_response(&error),
@@ -1720,12 +1796,14 @@ async fn chat(
         let mut lease = lease;
         loop {
             match events_rx.recv().await {
-                Some(Event::Delta(_) | Event::ToolCall(_)) => {}
+                Some(Event::Delta(_) | Event::Reasoning(_) | Event::ToolCall(_)) => {}
                 Some(Event::Finished {
                     finish_reason,
                     completion_tokens,
                     cached_tokens,
+                    reasoning_tokens,
                     text,
+                    reasoning,
                     tool_calls,
                     ..
                 }) => {
@@ -1735,25 +1813,30 @@ async fn chat(
                         &mut lease,
                         CancelLease(Arc::new(AtomicBool::new(true))),
                     ));
+                    let completion = completion_json(
+                        &id,
+                        created,
+                        &model,
+                        &text,
+                        tool_calls
+                            .iter()
+                            .enumerate()
+                            .map(|(index, call)| tool_call_json(&call_id(index), call))
+                            .collect(),
+                        finish_reason,
+                        Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            cached_tokens,
+                            reasoning_tokens,
+                        },
+                    );
                     return json_response(
                         StatusCode::OK,
-                        completion_json(
-                            &id,
-                            created,
-                            &model,
-                            &text,
-                            tool_calls
-                                .iter()
-                                .enumerate()
-                                .map(|(index, call)| tool_call_json(&call_id(index), call))
-                                .collect(),
-                            finish_reason,
-                            Usage {
-                                prompt_tokens,
-                                completion_tokens,
-                                cached_tokens,
-                            },
-                        ),
+                        match reasoning {
+                            Some(reasoning) => with_reasoning(completion, &reasoning),
+                            None => completion,
+                        },
                     );
                 }
                 Some(Event::Failed(error)) => return api_error_response(&error),
@@ -1793,6 +1876,17 @@ async fn chat(
                         return;
                     }
                 }
+                Some(Event::Reasoning(text)) => {
+                    if !send(sse_event(&chunk_json(
+                        &id,
+                        created,
+                        &model,
+                        json!({"reasoning_content": text}),
+                        None,
+                    ))) {
+                        return;
+                    }
+                }
                 Some(Event::ToolCall(call)) => {
                     let mut entry = tool_call_json(&call_id(calls), &call);
                     entry["index"] = calls.into();
@@ -1812,6 +1906,7 @@ async fn chat(
                     prompt_tokens,
                     completion_tokens,
                     cached_tokens,
+                    reasoning_tokens,
                     ..
                 }) => {
                     let _ = send(sse_event(&chunk_json(
@@ -1830,6 +1925,7 @@ async fn chat(
                                 prompt_tokens,
                                 completion_tokens,
                                 cached_tokens,
+                                reasoning_tokens,
                             },
                         )));
                     }
@@ -3254,6 +3350,7 @@ mod tests {
             tx.send(DetokMsg::Register {
                 id,
                 events,
+                thinking: false,
                 tools: Vec::new(),
                 prompt_tokens,
                 cached_tokens: 0,
@@ -3337,6 +3434,7 @@ mod tests {
         tx.send(DetokMsg::Register {
             id: 7,
             events,
+            thinking: false,
             tools: Vec::new(),
             prompt_tokens: 2,
             cached_tokens: 0,
@@ -3627,6 +3725,7 @@ mod tests {
             "qwen3.8-flash-next",
             256,
             crate::executor::DEFAULT_MAX_CONTEXT,
+            false,
             false,
         )
         .unwrap();
@@ -4429,6 +4528,15 @@ mod tests {
         parts: [&'static str; 3],
         max_context: usize,
     ) -> Vec<(&'static str, Harness, Seen)> {
+        both_servers_thinking(parts, max_context, false)
+    }
+
+    /// `both_servers` started with `--thinking on` or `off`.
+    fn both_servers_thinking(
+        parts: [&'static str; 3],
+        max_context: usize,
+        thinking: bool,
+    ) -> Vec<(&'static str, Harness, Seen)> {
         let recording = |seen: &Seen| RecordingTokenizer {
             inner: MockTokenizer::default(),
             seen: Arc::clone(seen),
@@ -4450,6 +4558,7 @@ mod tests {
         .unwrap();
         let config = ServeConfig {
             max_context,
+            thinking,
             ..ServeConfig::default()
         };
         let address = "127.0.0.1:0".parse().unwrap();
@@ -4477,6 +4586,7 @@ mod tests {
         let config = ServeConfig {
             max_context,
             max_batch: 2,
+            thinking,
             ..ServeConfig::default()
         };
         let batched = Harness {
@@ -4592,12 +4702,12 @@ mod tests {
     #[tokio::test]
     async fn tools_request_streams_tool_calls_and_no_block_text() {
         for (label, harness, _) in both_servers(CALL_REPLY, DEFAULT_MAX_CONTEXT) {
-            // The fields the agent harnesses send.
+            // The fields the agent harnesses send, less `reasoning_effort`:
+            // with it the request thinks (the thinking tests below).
             let body = request(
                 user_hi(),
                 json!({"tools": weather_tools(), "max_tokens": 65536, "stream": true,
-                    "stream_options": {"include_usage": true},
-                    "reasoning_effort": "high", "store": false}),
+                    "stream_options": {"include_usage": true}, "store": false}),
             );
             let chunks = stream_chunks(&harness, body).await;
             let deltas = content_deltas(&chunks);
@@ -5064,5 +5174,433 @@ mod tests {
         }
         assert_eq!(fit_max_tokens(65536, room(0)).unwrap_err().status, 400);
         assert_eq!(fit_max_tokens(1, room(0)).unwrap_err().status, 400);
+    }
+
+    // ---- Thinking and reasoning_content (Unit MMMM) ----
+
+    /// A response without its per-request id and timestamp.
+    fn stable(value: &Value) -> Value {
+        let mut value = value.clone();
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("id");
+        fields.remove("created");
+        value
+    }
+
+    #[tokio::test]
+    async fn thinking_off_replies_are_what_they_were_before_thinking() {
+        // Text a thinking reply would be split at, and a well-formed call.
+        const REPLY: [&str; 3] = [
+            "Plan.\n</think>\n\nChecking",
+            ".\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>",
+            " ok.",
+        ];
+        let reply = REPLY.concat();
+        for (label, harness, _) in both_servers(REPLY, DEFAULT_MAX_CONTEXT) {
+            // A token is a byte in the serial mock and a part in the batched one.
+            let (generated, deltas): (usize, Vec<String>) = if label == "serial" {
+                let bytes = reply.as_bytes().chunks(4);
+                (
+                    reply.len(),
+                    bytes
+                        .map(|c| String::from_utf8(c.to_vec()).unwrap())
+                        .collect(),
+                )
+            } else {
+                (3, REPLY.iter().map(|part| (*part).to_owned()).collect())
+            };
+            let usage = json!({"prompt_tokens": 3, "completion_tokens": generated + 1,
+                "total_tokens": generated + 4, "prompt_tokens_details": {"cached_tokens": 0}});
+            let chunk = |delta: Value, finish: Value| {
+                json!({"object": "chat.completion.chunk", "model": "qwen3.8-flash-next",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+            };
+            let mut streamed = vec![chunk(
+                json!({"role": "assistant", "content": ""}),
+                json!(null),
+            )];
+            streamed.extend(
+                deltas
+                    .iter()
+                    .map(|delta| chunk(json!({"content": delta}), json!(null))),
+            );
+            streamed.push(chunk(json!({}), json!("stop")));
+            streamed.push(json!({"object": "chat.completion.chunk",
+                "model": "qwen3.8-flash-next", "choices": [], "usage": usage}));
+            for off in [
+                json!({}),
+                json!({"reasoning_effort": "none"}),
+                json!({"reasoning_effort": "off"}),
+                json!({"reasoning_effort": "minimal"}),
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+                json!({"reasoning_effort": "high",
+                    "chat_template_kwargs": {"enable_thinking": false}}),
+            ] {
+                let mut extra = off.clone();
+                extra["max_tokens"] = 256.into();
+                let (_, value) = chat_json(&harness, request(user_hi(), extra.clone())).await;
+                assert_eq!(
+                    stable(&value),
+                    json!({"object": "chat.completion", "model": "qwen3.8-flash-next",
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": reply}}],
+                        "usage": usage}),
+                    "{label}: {off}"
+                );
+                extra["stream"] = true.into();
+                extra["stream_options"] = json!({"include_usage": true});
+                let chunks = stream_chunks(&harness, request(user_hi(), extra.clone())).await;
+                assert_eq!(
+                    chunks.iter().map(stable).collect::<Vec<_>>(),
+                    streamed,
+                    "{label}: {off}"
+                );
+
+                // With tools the call is found and the tag is still content.
+                let content = "Plan.\n</think>\n\nChecking.\n\n ok.";
+                extra["tools"] = weather_tools();
+                let chunks = stream_chunks(&harness, request(user_hi(), extra.clone())).await;
+                assert_eq!(content_deltas(&chunks).concat(), content, "{label}: {off}");
+                let (last, choices) = chunks.split_last().unwrap();
+                // The declared tool is part of the prompt.
+                let mut usage = usage.clone();
+                usage["prompt_tokens"] = last["usage"]["prompt_tokens"].clone();
+                usage["total_tokens"] = last["usage"]["total_tokens"].clone();
+                assert_eq!(last["usage"], usage, "{label}: {off}");
+                let mut calls = 0;
+                for chunk in choices {
+                    let delta = chunk["choices"][0]["delta"].as_object().unwrap();
+                    calls += usize::from(delta.contains_key("tool_calls"));
+                    assert!(
+                        delta
+                            .keys()
+                            .all(|key| ["role", "content", "tool_calls"].contains(&key.as_str())),
+                        "{label}: {off}: {chunk}"
+                    );
+                }
+                assert_eq!(calls, 1, "{label}: {off}");
+                extra["stream"] = false.into();
+                let (_, value) = chat_json(&harness, request(user_hi(), extra)).await;
+                let mut value = stable(&value);
+                let call = value["choices"][0]["message"]["tool_calls"][0].take();
+                assert_eq!(call["function"]["name"], "get_weather", "{label}: {off}");
+                assert_eq!(
+                    value,
+                    json!({"object": "chat.completion", "model": "qwen3.8-flash-next",
+                        "choices": [{"index": 0, "finish_reason": "tool_calls",
+                            "message": {"role": "assistant", "content": content,
+                                "tool_calls": [null]}}],
+                        "usage": usage}),
+                    "{label}: {off}"
+                );
+            }
+        }
+    }
+
+    fn reasoning_deltas(chunks: &[Value]) -> Vec<String> {
+        chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"]["reasoning_content"].as_str())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A thinking request's reply on both servers, not streamed and
+    /// streamed: the message, the finish reason and the usage, which the
+    /// streamed chunks must add up to. `reasoning_tokens` is (serial,
+    /// batched): a token is a byte in one mock and a part in the other.
+    async fn assert_thinking_reply(
+        parts: [&'static str; 3],
+        mut extra: Value,
+        message: Value,
+        finish_reason: &str,
+        reasoning_tokens: (usize, usize),
+    ) {
+        for (label, harness, _) in both_servers(parts, DEFAULT_MAX_CONTEXT) {
+            let reasoning_tokens = if label == "serial" {
+                reasoning_tokens.0
+            } else {
+                reasoning_tokens.1
+            };
+            extra["stream"] = false.into();
+            let (status, value) = chat_json(&harness, request(user_hi(), extra.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {value}");
+            let mut choice = value["choices"][0].clone();
+            let calls = choice["message"]
+                .as_object_mut()
+                .unwrap()
+                .remove("tool_calls");
+            assert_eq!(
+                choice,
+                json!({"index": 0, "finish_reason": finish_reason, "message": message}),
+                "{label}"
+            );
+            let usage = &value["usage"];
+            let completion_tokens = usage["completion_tokens"].as_u64().unwrap();
+            assert!(completion_tokens >= reasoning_tokens as u64, "{label}");
+            assert_eq!(
+                usage,
+                &json!({"prompt_tokens": usage["prompt_tokens"],
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": usage["total_tokens"],
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}),
+                "{label}"
+            );
+
+            extra["stream"] = true.into();
+            extra["stream_options"] = json!({"include_usage": true});
+            let chunks = stream_chunks(&harness, request(user_hi(), extra.clone())).await;
+            let (last, choices) = chunks.split_last().unwrap();
+            assert_eq!(&last["usage"], usage, "{label}");
+            let (finish, deltas) = choices.split_last().unwrap();
+            assert_eq!(
+                finish["choices"][0],
+                json!({"index": 0, "delta": {}, "finish_reason": finish_reason}),
+                "{label}"
+            );
+            let reasoning = reasoning_deltas(deltas).concat();
+            assert_eq!(
+                json!(Some(reasoning).filter(|text| !text.is_empty())),
+                message
+                    .get("reasoning_content")
+                    .cloned()
+                    .unwrap_or_default(),
+                "{label}"
+            );
+            assert_eq!(
+                content_deltas(deltas).concat(),
+                message["content"].as_str().unwrap_or(""),
+                "{label}"
+            );
+            // Reasoning comes first, in chunks of its own.
+            let mut answering = false;
+            let mut streamed_calls = Vec::new();
+            for chunk in &deltas[1..] {
+                assert!(chunk["choices"][0]["finish_reason"].is_null(), "{label}");
+                let delta = chunk["choices"][0]["delta"].as_object().unwrap();
+                assert_eq!(delta.len(), 1, "{label}: {chunk}");
+                if delta.contains_key("reasoning_content") {
+                    assert!(!answering, "{label}: reasoning after the answer began");
+                } else {
+                    answering = true;
+                }
+                streamed_calls.extend(delta.get("tool_calls").cloned());
+            }
+            match calls {
+                Some(calls) => {
+                    let calls = calls.as_array().unwrap();
+                    assert_eq!(calls.len(), streamed_calls.len(), "{label}");
+                    for (call, streamed) in calls.iter().zip(&streamed_calls) {
+                        assert_weather_call(call, label);
+                        assert_weather_call(&streamed[0], label);
+                    }
+                }
+                None => assert!(streamed_calls.is_empty(), "{label}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn thinking_reply_returns_reasoning_apart_from_content() {
+        // What the harnesses send: no enable_thinking, an effort.
+        let extra = json!({"max_tokens": 256, "reasoning_effort": "high", "store": false});
+        let message = json!({"role": "assistant", "content": "It is 4.", "reasoning_content": "Two plus\n\ntwo."});
+        // The tag as its own token, as the checkpoint writes it.
+        assert_thinking_reply(
+            ["Two plus\n\ntwo.\n", "</think>", "\n\nIt is 4."],
+            extra.clone(),
+            message.clone(),
+            "stop",
+            (23, 2),
+        )
+        .await;
+        // The tag and its framing cut across steps.
+        assert_thinking_reply(
+            ["Two plus\n\ntwo.", "\n</thi", "nk>\n\nIt is 4."],
+            extra.clone(),
+            message,
+            "stop",
+            (23, 3),
+        )
+        .await;
+        // No reasoning at all: the message has no reasoning_content.
+        assert_thinking_reply(
+            ["</think>", "\n\nHi", " there."],
+            extra,
+            json!({"role": "assistant", "content": "Hi there."}),
+            "stop",
+            (8, 1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn thinking_reasoning_streams_as_it_arrives() {
+        let mut servers = both_servers(
+            ["Two plus two.\n", "</think>", "\n\nIt is 4."],
+            DEFAULT_MAX_CONTEXT,
+        );
+        let (_, serial, _) = servers.remove(0);
+        let extra = json!({"max_tokens": 256, "reasoning_effort": "medium", "stream": true});
+        let chunks = stream_chunks(&serial, request(user_hi(), extra)).await;
+        // One delta per 4-byte engine batch, less what could still be
+        // the newline and tag that end the reasoning.
+        assert_eq!(
+            reasoning_deltas(&chunks),
+            ["Two ", "plus", " two", "."],
+            "{chunks:?}"
+        );
+        assert_eq!(content_deltas(&chunks), ["It i", "s 4."]);
+    }
+
+    #[tokio::test]
+    async fn thinking_tools_request_returns_reasoning_and_only_the_answers_calls() {
+        // A well-formed call inside the reasoning, then the real one.
+        const REPLY: [&str; 3] = [
+            "Maybe <tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call> first?\n</think>\n\n<tool_",
+            "call>\n<function=get_weather>\n<parameter=city>\nOrléans\n</parameter>\n<parameter=days>\n3\n</para",
+            "meter>\n</function>\n</tool_call>",
+        ];
+        let reasoning = REPLY[0]
+            .strip_suffix("\n</think>\n\n<tool_")
+            .unwrap()
+            .to_owned();
+        let closed = reasoning.len() + "\n</think>".len();
+        assert_thinking_reply(
+            REPLY,
+            json!({"max_tokens": 256, "reasoning_effort": "high", "tools": weather_tools()}),
+            json!({"role": "assistant", "content": null, "reasoning_content": reasoning}),
+            "tool_calls",
+            (closed, 1),
+        )
+        .await;
+        // Without declared tools the answer's block is content.
+        let answer = format!("<tool_{}{}", REPLY[1], REPLY[2]);
+        assert_thinking_reply(
+            REPLY,
+            json!({"max_tokens": 256, "reasoning_effort": "high"}),
+            json!({"role": "assistant", "content": answer, "reasoning_content": reasoning}),
+            "stop",
+            (closed, 1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn thinking_reply_cut_by_max_tokens_inside_the_reasoning_is_all_reasoning() {
+        const REPLY: [&str; 3] = ["Thinking a", " long time\n", "never generated"];
+        let cut = REPLY[0].len() + REPLY[1].len();
+        for tools in [json!(null), weather_tools()] {
+            for (label, harness, _) in both_servers(REPLY, DEFAULT_MAX_CONTEXT) {
+                let max_tokens = if label == "serial" { cut } else { 2 };
+                let extra = json!({"max_tokens": max_tokens, "reasoning_effort": "low",
+                    "tools": tools});
+                let (_, value) = chat_json(&harness, request(user_hi(), extra.clone())).await;
+                assert_eq!(
+                    value["choices"][0],
+                    json!({"index": 0, "finish_reason": "length", "message": {
+                        "role": "assistant", "content": "",
+                        "reasoning_content": "Thinking a long time\n"}}),
+                    "{label}"
+                );
+                // Never closed: every generated token was reasoning.
+                assert_eq!(value["usage"]["completion_tokens"], max_tokens, "{label}");
+                assert_eq!(
+                    value["usage"]["completion_tokens_details"],
+                    json!({"reasoning_tokens": max_tokens}),
+                    "{label}"
+                );
+                let mut extra = extra;
+                extra["stream"] = true.into();
+                let chunks = stream_chunks(&harness, request(user_hi(), extra)).await;
+                assert_eq!(
+                    reasoning_deltas(&chunks).concat(),
+                    "Thinking a long time\n",
+                    "{label}"
+                );
+                assert_eq!(content_deltas(&chunks), Vec::<String>::new(), "{label}");
+                assert_eq!(
+                    chunks.last().unwrap()["choices"][0]["finish_reason"],
+                    "length",
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn thinking_follows_kwargs_then_effort_then_the_server_default() {
+        const REPLY: [&str; 3] = ["Hm.\n", "</think>", "\n\nYes."];
+        let thinks = |value: &Value| {
+            let message = &value["choices"][0]["message"];
+            match (&message["reasoning_content"], message["content"].as_str()) {
+                (Value::String(reasoning), Some("Yes.")) if reasoning == "Hm." => true,
+                (Value::Null, Some(content)) if content == REPLY.concat() => false,
+                _ => panic!("neither reply shape: {value}"),
+            }
+        };
+        for default_thinking in [false, true] {
+            for (label, harness, seen) in
+                both_servers_thinking(REPLY, DEFAULT_MAX_CONTEXT, default_thinking)
+            {
+                for (extra, expected) in [
+                    (json!({}), default_thinking),
+                    (json!({"reasoning_effort": null}), default_thinking),
+                    (json!({"reasoning_effort": "none"}), false),
+                    (json!({"reasoning_effort": "medium"}), true),
+                    (
+                        json!({"chat_template_kwargs": {"enable_thinking": true}}),
+                        true,
+                    ),
+                    (
+                        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+                        false,
+                    ),
+                    (
+                        json!({"reasoning_effort": "high",
+                            "chat_template_kwargs": {"enable_thinking": false}}),
+                        false,
+                    ),
+                    (
+                        json!({"reasoning_effort": "none",
+                            "chat_template_kwargs": {"enable_thinking": true}}),
+                        true,
+                    ),
+                ] {
+                    let says = format!("{label} default={default_thinking}: {extra}");
+                    let body = request(user_hi(), extra);
+                    let (status, value) = chat_json(&harness, body.clone()).await;
+                    assert_eq!(status, StatusCode::OK, "{says}: {value}");
+                    assert_eq!(thinks(&value), expected, "{says}");
+                    // The template was told the same thing the reply was split by.
+                    let (_, ids) = seen.lock().unwrap().pop().unwrap();
+                    let marker = crate::serve::tokenizer::MOCK_THINKING;
+                    assert_eq!(ids.last() == Some(&marker), expected, "{says}");
+                    assert_eq!(value["usage"]["prompt_tokens"], ids.len(), "{says}");
+                    if label == "batched" {
+                        let (status, tokenized) =
+                            send(&harness, Method::POST, "/tokenize", body).await;
+                        assert_eq!(status, StatusCode::OK, "{says}: {tokenized}");
+                        assert_eq!(tokenized["tokens"], json!(ids), "{says}");
+                    }
+                }
+                for bad in [json!("extreme"), json!(3)] {
+                    let body = request(user_hi(), json!({"reasoning_effort": bad}));
+                    let mut replies = vec![chat_json(&harness, body.clone()).await];
+                    if label == "batched" {
+                        replies.push(send(&harness, Method::POST, "/tokenize", body).await);
+                    }
+                    for (status, value) in replies {
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {value}");
+                        let message = value["error"]["message"].as_str().unwrap();
+                        assert!(
+                            message.contains("reasoning_effort") && message.contains("medium"),
+                            "{label}: {message}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
