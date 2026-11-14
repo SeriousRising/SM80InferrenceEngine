@@ -1,0 +1,262 @@
+# Automatic prompt-prefix cache (Unit JJJJ)
+
+An agent harness resends the whole conversation on every turn. Without this
+unit the batched server prefills it from token 0 each time: about 9 s for a
+9,000-token conversation with the ranks serial, about 5 s overlapped
+(`STATUS.md`, Unit IIII). `sm80-serve --max-batch N --prefix-cache K` keeps a
+copy of a request's state near the end of its prompt. A later request whose
+prompt starts with the same tokens forks the copy and prefills only the rest.
+The client does nothing.
+
+Default `--prefix-cache 0` is off and changes nothing. CPU complete. No GPU
+result yet: every time and every GPU claim below is a hypothesis until the
+gate at the end has run.
+
+## Data shape
+
+- **A retained prefix** is `RetainedPrefix { tokens, slot }`
+  (`runtime/src/serve/engine.rs`). `slot` is a backend slot holding the
+  committed state after `P = tokens.len() - 1` prompt tokens on rank 0, rank 1
+  and the drafter. `tokens` are the first `P + 1` prompt tokens of the request
+  the copy came from.
+- **A retained slot is not a request.** It is not in the scheduler's request
+  list, is never stepped, and has no pending step at any time. On the MTP
+  backend it joins no pipeline group and is not counted as a live request
+  (`BatchBackend::retain`), so pipeline balance and the round-gap timing see
+  the same requests as with the cache off.
+- **The cache** is `PrefixCache { limit, entries, stats }`, owned by
+  `BatchedScheduler`. `entries` is in use order, least recently used first.
+- **A copy that is still owed** is part of the request's prefill phase:
+  `SchedPhase::Prefilling { prefilled, retain_at }`. A request that is `Held`
+  or `Decoding` cannot owe one.
+
+## The P + 1 rule
+
+State cannot be rewound, and the drafter builds its row for position `P - 1`
+from token `P`. An entry at `P` is therefore usable only by a prompt that
+shares `P + 1` tokens with it: `prompt.starts_with(entry.tokens)`. A prompt
+that shares exactly `P` tokens misses. This is the rule `prefix_cut` already
+applies to start groups, and the same function picks `P`.
+
+The rule is applied with and without `--mtp`. Without a drafter `P` shared
+tokens would be enough; one rule keeps the two modes alike.
+
+## Taking a copy
+
+At admission an ungrouped request computes `P`, the deepest multiple of
+`--prefill-chunk` that leaves at least one prompt token after it:
+`floor((len - 1) / chunk) * chunk`. It owes a copy at `P` unless `P` is 0 or
+an entry already holds that position or a deeper one of the same prompt.
+
+`P` is a prefill limit, the mechanism that stops a start-group owner at its
+cut. The step that reaches `P` ends there, and under `--pp-overlap-prefill`
+it is a boundary step, drained in its own turn. The MTP pipeline is drained
+before every prefill step. So when the step returns, the request's state at
+`P` is committed on all three executors and nothing is pending. In that same
+scheduler step the scheduler forks the request's slot into a retained slot,
+and the request goes on to its last chunk.
+
+The copy is skipped, and the request is not delayed, when:
+
+- an entry already covers it (two requests with one prompt in flight together
+  leave one entry);
+- no executor slot can be spared (see the capacity rule);
+- the request left the chunk grid. Under `--batched-prefill`, row packing can
+  cut a chunk short. The request's state then differs from a fresh request's
+  by rounding, so it is not kept, and its prefill is not stopped at `P`;
+- the fork fails. The error is logged and the engine stays alive.
+
+At the limit `K` one entry is released first, then the copy is taken. The
+entry released is the least recently used one that the new copy extends (an
+earlier position of the same prompt), and if there is none, the least
+recently used entry of all.
+
+So a request that was forked from an entry at `Q` leaves a new entry at its
+own, deeper `P`, and:
+
+- with room to spare both stay. A prompt that leaves the conversation
+  between `Q` and `P` (a regenerated turn) can still fork at `Q`;
+- with the cache full the entry at `Q` goes, not another conversation's.
+  `K` conversations taking turns therefore each keep one entry. Plain least
+  recently used eviction would drop another conversation's entry on every
+  turn, because the entry just forked is the most recently used.
+
+Start-group members neither take nor use copies. A group already shares its
+prefix among its members, and leaving groups out keeps a group's slots,
+prefill steps and forks exactly those of the cache-off run.
+
+## Using a copy
+
+At admission of an ungrouped request the scheduler picks the entry with the
+most tokens among those the prompt starts with, forks it, and starts the
+request at `Prefilling { prefilled: P }`. The entry becomes the most recently
+used. The fork goes through `BatchBackend::fork`, so the new slot gets its
+pipeline group exactly as an admitted one does. With no usable entry, or if
+the fork fails, the request is admitted with a fresh slot as before.
+
+A fork cannot run behind a staged prefill step (the generator rejects it), so
+a hit first drains the staged step, as `cancel` does. Staged chunks are
+mid-prompt and the drain emits nothing.
+
+`P` is on the chunk grid counted from token 0, and the request prefills the
+rest on that grid. It runs the same chunks as a fresh request from `P` on.
+
+## Capacity rule
+
+Every entry holds one of the 16 slots each executor has (`MAX_REQUESTS`).
+
+    --max-batch + --prefix-cache <= 16
+
+`sm80-serve` checks this at startup and names the largest `--prefix-cache`
+that fits. With the rule, a full cache can never take a slot that an admitted
+request needs, and never lowers the number of concurrent requests below
+`--max-batch`. A copy at the limit gives its slot back before it takes one,
+so `--max-batch` requests plus `K` entries never need a 17th slot.
+
+`--prefix-cache` is ignored with a startup line when `--max-batch` is 1.
+
+The scheduler does not rely on the startup check. `capacity()` is
+`min(max_batch, 16 - entries) - (requests + unforked group members)`, and a
+copy is taken only if `requests + unforked members + entries` stays at 16 or
+below. A scheduler built with too many entries admits fewer requests; it
+never admits one it has no slot for.
+
+Retained slots are released on eviction, when a scheduler step fails (the
+engine is dead and its requests' slots still release), and when the engine is
+dropped, which is how both shutdown and a dead worker end.
+
+## What misses, and why
+
+- **A request with `enable_thinking: true`.** Its prompt diverges from the
+  previous turn's near the start. It misses, and it still leaves a copy that
+  nothing will use, which costs one eviction.
+- **A prompt that shares exactly `P` tokens** with the entry, or fewer.
+- **The first request of a conversation**, and any request after a server
+  restart.
+- **A prompt shorter than one chunk plus one token.** `P` is 0, so it leaves
+  no entry either.
+- **A prompt whose entry was evicted.** `K` conversations or fewer taking
+  turns each keep an entry.
+- **A start-group member.**
+- **Any request on a `--max-batch 1` server.** The serial path is unchanged.
+
+A hit prefills `len - P` tokens: the previous turn's last partial chunk, its
+reply, and the new turn.
+
+## Reporting
+
+- `usage.prompt_tokens_details.cached_tokens` is `P` for a request that used
+  an entry and 0 otherwise, in the completion body and in the streamed usage
+  chunk. The field is always present, on the serial server too.
+- The per-request log line ends with `cached_tokens=P`.
+- Every 16 ungrouped admissions the scheduler logs
+  `sm80-serve: prefix cache: H hits, M misses, E evictions, n of K entries held`.
+- The startup line reports `prefix cache K`.
+
+## Cost of a miss (not measured)
+
+A request that leaves a copy pays for the fork: the QSA key and value rows up
+to `P`, the compressed rows, the ring, the GDN and PLE state, on rank 0, rank
+1 and the drafter. Under `--pp-overlap-prefill` the chunk that ends at `P`
+also runs its device-1 half alone, so two chunks per prompt run back to back
+where one did. Both are paid once per request with a new `P`, including
+requests whose copy is never used.
+
+## Why replies should not change
+
+1. A fork is exact on the GPUs (Unit EEEE control, 12 of 12 members).
+2. The copy is taken where a start group forks: after a drained limit step,
+   with nothing pending.
+3. `P` is on the chunk grid from token 0, the source reached it on that grid,
+   and the forked request continues on it.
+4. The scheduler's request list order is unchanged, and the executors take
+   batch rows in input order, so batch rows are those of the cache-off run
+   for the same arrivals.
+
+Two things are new on the GPUs and are not covered by an earlier unit:
+
+- **A fork at admission while a pipelined MTP group is staged on rank 0.**
+  `admit` already runs stream work there. The mock driver accepts the fork in
+  host and peer modes.
+- **A request in a higher slot index than it would have had.** A retained
+  slot takes the lowest free index when its copy is made. A solo conversation
+  keeps slot 0, because the request holds it while its copy is made. After
+  concurrent load an entry can sit in slot 0, and a later solo request then
+  runs in slot 1. From the code, the slot index selects state memory and
+  batch rows follow input order; whether replies are independent of the slot
+  index has not been measured.
+
+## CPU evidence
+
+Fake backend (`serve::engine` tests named `prefix_cache_*`), all scheduler
+modes: MTP off and on, pipelined MTP, batched prefill, overlapped prefill.
+
+- A three-turn conversation: each turn's tokens and finish equal the
+  cache-off request; turns 2 and 3 prefill only the rows after the previous
+  turn's position, on a fresh request's chunks; `submit` reports that
+  position; copies come from the request's own slot at 20, 36 and 48.
+- The P + 1 rule: prompts sharing 20, 21, 22 and 10 tokens with an entry at
+  20, and prompts that end at 20 and 21. The fake now fails a prefill chunk
+  that does not start with the token its drafter absorbed.
+- Deepest usable entry; least recently used eviction; a full cache keeping
+  one entry per conversation; one entry per shared prefix; a full cache
+  beside `max_batch` concurrent requests; entries
+  counted in `capacity()`; no copy without a spare slot (the fake now has 16
+  slots); no copy of a request off the chunk grid.
+- A source cancelled before and after its copy; a failed copy; a failed fork
+  at admission; a failed step at the copy position; the engine dropped.
+- A fork at admission behind a staged prefill step drains it first.
+- Seven requests and a start group under load answer as they do alone.
+- A start group with the cache on has the steps, chunks and forks of the
+  cache-off group.
+- With the cache off, the mixed-load scenario of the overlap tests gives the
+  trace digests recorded on `52bd546`, the commit before this unit.
+
+Mock driver (`executor::tests`): a retained slot copies all three executors,
+joins no group and no live count, is forked while a pipelined group is
+staged, and is released once.
+
+HTTP (`serve::http` tests): `cached_tokens` in the completion and in the
+streamed usage chunk, text equal to the cache-off server's, and a fatal
+engine error releasing the retained slots.
+
+## GPU gate (not run)
+
+Use an approved VM131 window, the best batched flags and `--pp-split 26
+--max-context 16384`. The cache needs `--max-batch 12 --prefix-cache 4` (or
+any pair that sums to 16 or less), so run the cache-off side at
+`--max-batch 12` too. Alternate server starts.
+
+1. **Ids, one conversation.** Build three turns with thinking off on the
+   fixed prefix `baselines/branch-groups-prefix.txt`: turn n + 1 is turn n
+   plus the reply and a new user message. Send them in order to the cache-off
+   server, then to the cache-on server. Per turn the `generated_ids` in the
+   server log must be identical. This unit changes where state comes from,
+   not arithmetic, so a near-tie pass is not enough.
+2. **Reported position.** `cached_tokens` is 0 for turn 1 and
+   `floor((previous prompt_tokens - 1) / chunk) * chunk` for turns 2 and 3.
+3. **First text.** Turns 2 and 3 on the cache-on server against the cache-off
+   server (about 9 s serial, about 5 s with `--pp-overlap-prefill` for a
+   9,000-token prompt). Record the `prefill tokens = prompt_tokens -
+   cached_tokens` beside each time.
+4. **Cost of a miss.** Turn 1 first text with the cache on against off, with
+   and without `--pp-overlap-prefill`.
+5. **Repeat with** `--pp-pipeline-mtp`, with `--pp-overlap-prefill`, and with
+   `--pp-peer off`.
+6. **Fork at admission under load.** Keep one long request decoding (so a
+   pipelined group is staged), send turn 2 of the conversation, and compare
+   its ids with item 1.
+7. **Slot index.** Send a short and a long request together so that the
+   short one finishes first and the long one's copy lands in slot 0. When
+   both are done, send a solo request and compare its ids with the same
+   request on a fresh cache-off server. A difference means replies depend on
+   the slot index, and the cache then changes solo replies after concurrent
+   load.
+8. **Thinking on.** A two-turn conversation with `enable_thinking: true`
+   reports `cached_tokens: 0` and replies identical to the cache-off server.
+9. **Ordinary serving.** `tools/bench_suite.py` c1 and c8 and the reset check
+   with the cache on and off. The bench resends fixed prompts, so hits are
+   expected and prefill time falls; compare decode throughput, and report
+   the hit count from the periodic log line.
+10. **Memory.** `nvidia-smi` used memory with the cache on equals the
+    cache-off figure: entries live in slots that are already allocated.

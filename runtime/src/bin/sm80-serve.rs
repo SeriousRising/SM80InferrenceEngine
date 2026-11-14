@@ -30,6 +30,7 @@ struct Arguments {
     pipeline_decode: bool,
     pipeline_mtp: bool,
     batched_prefill: bool,
+    prefix_cache: usize,
     engine: EngineConfig,
 }
 
@@ -41,6 +42,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut pipeline_decode = false;
     let mut pipeline_mtp = false;
     let mut batched_prefill = false;
+    let mut prefix_cache: usize = 0;
     let mut engine = EngineConfig::default();
     let mut args = raw_args.into_iter();
     while let Some(argument) = args.next() {
@@ -56,6 +58,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
                      --batched-prefill            prefill waiting requests together, up to 80 flattened rows (only with --max-batch > 1; default off)\n\
+                     --prefix-cache K             keep the state of up to K prompt prefixes so a request whose prompt starts with one prefills only the rest (only with --max-batch > 1; each takes an executor slot, so K + --max-batch <= 16; default 0 = off; docs/prefix-cache.md)\n\
                      --allow-nongreedy-as-greedy  accept sampling requests (temperature/top_p/top_k/penalties) and run them greedily anyway; default is a 400\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -67,7 +70,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--pp-pipeline-decode" => pipeline_decode = true,
             "--pp-pipeline-mtp" => pipeline_mtp = true,
             "--batched-prefill" => batched_prefill = true,
-            "--listen" | "--model" | "--default-max-tokens" | "--max-queued" | "--max-batch" => {
+            "--listen"
+            | "--model"
+            | "--default-max-tokens"
+            | "--max-queued"
+            | "--max-batch"
+            | "--prefix-cache" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {argument}"))?;
@@ -106,6 +114,11 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                                 )
                             })?
                     }
+                    "--prefix-cache" => {
+                        prefix_cache = value.parse().map_err(|_| {
+                            "--prefix-cache must be a nonnegative integer".to_owned()
+                        })?
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -120,6 +133,17 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     if !mock_engine {
         engine.require_packages()?;
     }
+    // A retained prefix holds one of the executor's slots for as long as
+    // it is cached, so the two limits must fit side by side: a full cache
+    // can then never take a slot a request was promised.
+    let slots = sm80_runtime::executor::MAX_REQUESTS;
+    if prefix_cache > slots - max_batch {
+        return Err(format!(
+            "--prefix-cache {prefix_cache} does not fit beside --max-batch {max_batch}: every cached \
+             prefix holds one of the {slots} executor slots, so --prefix-cache can be at most {}",
+            slots - max_batch
+        ));
+    }
     serve.max_batch = max_batch;
     Ok(Some(Arguments {
         listen,
@@ -129,6 +153,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         pipeline_decode,
         pipeline_mtp,
         batched_prefill,
+        prefix_cache,
         engine,
     }))
 }
@@ -166,6 +191,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.batched_prefill && !batched {
         eprintln!("--batched-prefill ignored without --max-batch > 1");
     }
+    let prefix_cache = if batched { arguments.prefix_cache } else { 0 };
+    if arguments.prefix_cache > 0 && !batched {
+        eprintln!("--prefix-cache ignored without --max-batch > 1");
+    }
     let (worker, mode) = if arguments.mock_engine {
         eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode)");
         let eos = arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS));
@@ -175,7 +204,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let mtp = arguments.engine.mtp;
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             eprintln!(
-                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}"
+                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}, prefix cache {prefix_cache}"
             );
             (
                 spawn_worker_batched(move || {
@@ -193,7 +222,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 max_context,
                                 vec![eos],
                             )
-                            .with_batched_prefill(batched_prefill),
+                            .with_batched_prefill(batched_prefill)
+                            .with_prefix_cache(prefix_cache),
                         ) as Box<dyn sm80_runtime::serve::BatchedEngine>,
                         Box::new(MockTokenizer::default())
                             as Box<dyn sm80_runtime::serve::Tokenizer>,
@@ -239,14 +269,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, pipeline decode {}, MTP drafts {}, pipeline MTP {}",
+            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, pipeline decode {}, MTP drafts {}, pipeline MTP {}, prefix cache {}",
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
             config.pp_overlap_prefill,
             arguments.pipeline_decode && config.mtp == 0,
             config.mtp,
-            pipeline_mtp
+            pipeline_mtp,
+            prefix_cache
         );
         let max_batch = arguments.max_batch;
         let pipeline_decode = arguments.pipeline_decode;
@@ -265,6 +296,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     pipeline_decode,
                     pipeline_mtp,
                     batched_prefill,
+                    prefix_cache,
                     eos.clone(),
                 )?;
                 Ok((
@@ -397,6 +429,49 @@ mod tests {
                 parse(&["--mock-engine", "--max-batch", invalid]).is_err(),
                 "--max-batch {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn prefix_cache_defaults_off_and_must_fit_beside_max_batch() {
+        let default = parse(&["--mock-engine", "--max-batch", "16"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.prefix_cache, 0, "default keeps today's path");
+        let cached = |max_batch: &str, entries: &str| {
+            parse(&[
+                "--mock-engine",
+                "--max-batch",
+                max_batch,
+                "--prefix-cache",
+                entries,
+            ])
+        };
+        assert_eq!(cached("12", "4").unwrap().unwrap().prefix_cache, 4);
+        assert_eq!(cached("15", "1").unwrap().unwrap().prefix_cache, 1);
+        assert_eq!(cached("16", "0").unwrap().unwrap().prefix_cache, 0);
+        // Flag order does not matter: the check runs on the final values.
+        let reversed = parse(&["--mock-engine", "--prefix-cache", "4", "--max-batch", "12"]);
+        assert_eq!(reversed.unwrap().unwrap().prefix_cache, 4);
+        let huge = usize::MAX.to_string();
+        for (max_batch, entries) in [
+            ("16", "1"),
+            ("12", "5"),
+            ("2", "15"),
+            ("1", "16"),
+            ("8", huge.as_str()),
+        ] {
+            let error = cached(max_batch, entries).err().expect("too many entries");
+            assert!(
+                error.contains("--prefix-cache") && error.contains("--max-batch"),
+                "{error}"
+            );
+        }
+        let most = 16 - 12;
+        let error = cached("12", "5").err().unwrap();
+        assert!(error.contains(&format!("at most {most}")), "{error}");
+        for invalid in ["-1", "some"] {
+            assert!(cached("4", invalid).is_err(), "--prefix-cache {invalid}");
         }
     }
 }

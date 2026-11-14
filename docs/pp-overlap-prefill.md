@@ -155,7 +155,9 @@ n+1, commits it on rank 0, and stages it. The worker is joined before the call
 returns.
 
 A **boundary step** is one in which some request reaches its prefill limit:
-the end of its prompt, or the shared-prefix cut of a start group. The
+the end of its prompt, the shared-prefix cut of a start group, or the position
+of a copy it owes the prefix cache (`--prefix-cache`, `docs/prefix-cache.md`).
+The
 scheduler drains a boundary step in the turn that staged it. Its rank-0 half
 still overlaps the previous step's device-1 half. Its own device-1 half then
 runs alone on the calling thread, and its outcomes (first tokens, drafts) are
@@ -221,8 +223,8 @@ generator rejects a pipelined verify stage behind a staged prefill step.
 ### Not overlapped
 
 - The device-1 half of a boundary step: the last chunk of a prompt, the cut
-  chunk before a fork, and under `--batched-prefill` every step in which some
-  request finishes its prompt. Short tails of a start group therefore run
+  chunk before a fork, the chunk before a prefix-cache copy, and under
+  `--batched-prefill` every step in which some request finishes its prompt. Short tails of a start group therefore run
   serially.
 - Any prefill step while another request is decoding. Each decode turn drains
   first, so the work and its order are the same as without the flag.

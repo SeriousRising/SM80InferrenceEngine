@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::openai::{
-    ApiError, ChatRequest, PrefixDetokenizer, chunk_json, completion_json, models_json,
+    ApiError, ChatRequest, PrefixDetokenizer, Usage, chunk_json, completion_json, models_json,
     parse_chat_request, sse_done, sse_event, tokenize_json, usage_chunk_json,
 };
 use super::tokenizer::{Tokenizer, TokenizerError};
@@ -87,6 +87,7 @@ enum Event {
         finish_reason: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
+        cached_tokens: usize,
         text: String,
     },
     Failed(ApiError),
@@ -426,6 +427,7 @@ fn run_job(
         id,
         events: events.clone(),
         prompt_tokens,
+        cached_tokens: 0,
         started,
         inflight: _inflight,
     });
@@ -537,6 +539,8 @@ enum DetokMsg {
         id: u64,
         events: mpsc::UnboundedSender<Event>,
         prompt_tokens: usize,
+        /// Prompt tokens a retained prefix supplied (`--prefix-cache`).
+        cached_tokens: usize,
         started: Instant,
         inflight: InFlight,
     },
@@ -570,6 +574,7 @@ struct DetokState {
     ids: Vec<i32>,
     detokenizer: WindowDetokenizer,
     prompt_tokens: usize,
+    cached_tokens: usize,
     completion_tokens: usize,
     started: Instant,
     _inflight: InFlight,
@@ -580,13 +585,14 @@ impl DetokState {
         eprintln!(
             "sm80-serve request: status={status} prompt_tokens={} \
              completion_tokens={} generated_ids={:?} \
-             detokenize_ms={:.3} decode_calls={} total_ms={:.3}",
+             detokenize_ms={:.3} decode_calls={} total_ms={:.3} cached_tokens={}",
             self.prompt_tokens,
             self.completion_tokens,
             self.ids,
             self.detokenizer.decode_time.as_secs_f64() * 1e3,
             self.detokenizer.decode_calls,
             self.started.elapsed().as_secs_f64() * 1e3,
+            self.cached_tokens,
         );
     }
 }
@@ -618,6 +624,7 @@ fn run_detok_loop(
                 id,
                 events,
                 prompt_tokens,
+                cached_tokens,
                 started,
                 inflight,
             } => {
@@ -628,6 +635,7 @@ fn run_detok_loop(
                         ids: Vec::new(),
                         detokenizer: WindowDetokenizer::new(),
                         prompt_tokens,
+                        cached_tokens,
                         completion_tokens: 0,
                         started,
                         _inflight: inflight,
@@ -674,6 +682,7 @@ fn run_detok_loop(
                             finish_reason: if stop { "stop" } else { "length" },
                             prompt_tokens: state.prompt_tokens,
                             completion_tokens: state.completion_tokens,
+                            cached_tokens: state.cached_tokens,
                             text,
                         });
                     }
@@ -778,7 +787,7 @@ fn admit_job(
         return AdmitOutcome::Rejected;
     }
     match engine.submit(id, prompt_ids, request.max_tokens) {
-        Ok(()) => {
+        Ok(cached_tokens) => {
             // Hand text delivery to the detokenization thread. This
             // thread is the channel's only sender of per-request
             // messages and steps only after admission, so Register
@@ -787,6 +796,7 @@ fn admit_job(
                 id,
                 events: events.clone(),
                 prompt_tokens,
+                cached_tokens,
                 started,
                 inflight: _inflight,
             });
@@ -1025,6 +1035,7 @@ fn admit_group(
                 id,
                 events,
                 prompt_tokens,
+                cached_tokens: 0,
                 started: member.started,
                 inflight: _inflight,
             })
@@ -1595,6 +1606,7 @@ async fn chat(
                 Some(Event::Finished {
                     finish_reason,
                     completion_tokens,
+                    cached_tokens,
                     text,
                     ..
                 }) => {
@@ -1612,8 +1624,11 @@ async fn chat(
                             &model,
                             &text,
                             finish_reason,
-                            prompt_tokens,
-                            completion_tokens,
+                            Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                            },
                         ),
                     );
                 }
@@ -1657,6 +1672,7 @@ async fn chat(
                     finish_reason,
                     prompt_tokens,
                     completion_tokens,
+                    cached_tokens,
                     ..
                 }) => {
                     let _ = send(sse_event(&chunk_json(
@@ -1671,8 +1687,11 @@ async fn chat(
                             &id,
                             created,
                             &model,
-                            prompt_tokens,
-                            completion_tokens,
+                            Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                            },
                         )));
                     }
                     let _ = send(sse_done().to_owned());
@@ -2538,6 +2557,116 @@ mod tests {
         }
     }
 
+    /// A batched harness on a prefill chunk of 4 with `entries` retained
+    /// prefixes (`--prefix-cache`).
+    fn make_cached_harness(backend: FakeBatchBackend, entries: usize) -> Harness {
+        use crate::serve::engine::BatchedScheduler;
+        let config = ServeConfig {
+            max_batch: 2,
+            ..ServeConfig::default()
+        };
+        let worker = spawn_worker_batched(move || {
+            Ok((
+                Box::new(
+                    BatchedScheduler::new(
+                        backend,
+                        2,
+                        4,
+                        crate::executor::DEFAULT_MAX_CONTEXT,
+                        vec![i64::from(MOCK_EOS)],
+                    )
+                    .with_prefix_cache(entries),
+                ) as Box<dyn BatchedEngine>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+        Harness {
+            server,
+            _worker: worker,
+        }
+    }
+
+    const CONVERSATION: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    /// A conversation resent turn by turn with `--prefix-cache`: each
+    /// turn's text and token counts equal the cache-off server's, and
+    /// `usage.prompt_tokens_details.cached_tokens` is the position the
+    /// turn was forked at, in the completion and in the streamed usage
+    /// chunk. With the cache off it is 0.
+    #[tokio::test]
+    async fn batched_prefix_cache_reports_cached_tokens_and_keeps_the_text() {
+        let cached = make_cached_harness(FakeBatchBackend::default(), 2);
+        let plain = make_cached_harness(FakeBatchBackend::default(), 0);
+        // One marker token plus the content bytes: prompts of 22, 37 and
+        // 51 tokens, each a prefix of the next.
+        for (len, expect) in [(21, 0), (36, 20), (50, 36)] {
+            let body = || chat_body_for(&CONVERSATION[..len], r#","max_tokens":32"#);
+            let value: serde_json::Value =
+                serde_json::from_str(&text(post(&cached, body()).await).await).unwrap();
+            let reference: serde_json::Value =
+                serde_json::from_str(&text(post(&plain, body()).await).await).unwrap();
+            assert_eq!(value["usage"]["prompt_tokens"], len + 1);
+            assert_eq!(
+                value["usage"]["prompt_tokens_details"]["cached_tokens"],
+                expect
+            );
+            assert_eq!(
+                reference["usage"]["prompt_tokens_details"]["cached_tokens"],
+                0
+            );
+            assert_eq!(value["choices"], reference["choices"], "turn of {len}");
+            assert_eq!(
+                value["usage"]["completion_tokens"],
+                reference["usage"]["completion_tokens"]
+            );
+        }
+        // The last turn again, streamed: it continues its own copy at 48.
+        let body = chat_body_for(
+            &CONVERSATION[..50],
+            r#","max_tokens":32,"stream":true,"stream_options":{"include_usage":true}"#,
+        );
+        let streamed = text(post(&cached, body).await).await;
+        let payloads = sse_payloads(&streamed);
+        let usage: serde_json::Value = serde_json::from_str(&payloads[payloads.len() - 2]).unwrap();
+        assert_eq!(usage["usage"]["prompt_tokens"], 51);
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 48);
+    }
+
+    /// A fatal engine error on a server that holds retained prefixes: the
+    /// failing step gives their slots back before the client hears of it.
+    #[tokio::test]
+    async fn batched_engine_death_releases_retained_prefixes() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let harness = make_cached_harness(
+            FakeBatchBackend {
+                shared_released: Some(Arc::clone(&released)),
+                // The first reply takes three decode steps.
+                fail_decode_on_call: Some(4),
+                ..FakeBatchBackend::default()
+            },
+            2,
+        );
+        let first = post(
+            &harness,
+            chat_body_for(&CONVERSATION[..21], r#","max_tokens":32"#),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(released.load(Ordering::Relaxed), 1, "the request's slot");
+        let second = post(
+            &harness,
+            chat_body_for(&CONVERSATION[..36], r#","max_tokens":32"#),
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // Both turns' copies; the failed request's own slot goes with
+        // the dropped engine.
+        assert_eq!(released.load(Ordering::Relaxed), 3);
+    }
+
     fn chat_body_for(content: &str, extra: &str) -> Bytes {
         Bytes::from(format!(
             r#"{{"model":"qwen3.8-flash-next","messages":[{{"role":"user","content":"{content}"}}],"temperature":0{extra}}}"#
@@ -2985,6 +3114,7 @@ mod tests {
                 id,
                 events,
                 prompt_tokens,
+                cached_tokens: 0,
                 started: Instant::now(),
                 inflight: InFlight(Arc::new(AtomicUsize::new(1))),
             })
@@ -3041,6 +3171,7 @@ mod tests {
                         prompt_tokens: prompt,
                         completion_tokens: completion,
                         text,
+                        ..
                     } => {
                         assert_eq!(reason, finish_reason);
                         assert_eq!(prompt, prompt_tokens);
@@ -3065,6 +3196,7 @@ mod tests {
             id: 7,
             events,
             prompt_tokens: 2,
+            cached_tokens: 0,
             started: Instant::now(),
             inflight: InFlight(Arc::new(AtomicUsize::new(1))),
         })
@@ -3256,9 +3388,9 @@ mod tests {
             id: u64,
             _prompt_ids: Vec<i64>,
             _max_tokens: usize,
-        ) -> Result<(), ApiError> {
+        ) -> Result<usize, ApiError> {
             self.active.push(id);
-            Ok(())
+            Ok(0)
         }
 
         fn submit_group(

@@ -387,11 +387,21 @@ fn reject_sampling(obj: &serde_json::Map<String, Value>) -> Result<(), ApiError>
     Ok(())
 }
 
-pub fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
+/// `cached_tokens` are the prompt tokens a retained prefix supplied
+/// (`--prefix-cache`), reported the way OpenAI reports prompt caching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+}
+
+pub fn usage_json(usage: Usage) -> Value {
     json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
     })
 }
 
@@ -417,8 +427,7 @@ pub fn completion_json(
     model: &str,
     text: &str,
     finish_reason: &str,
-    prompt_tokens: usize,
-    completion_tokens: usize,
+    usage: Usage,
 ) -> Value {
     json!({
         "id": id,
@@ -430,7 +439,7 @@ pub fn completion_json(
             "message": {"role": "assistant", "content": text},
             "finish_reason": finish_reason,
         }],
-        "usage": usage_json(prompt_tokens, completion_tokens),
+        "usage": usage_json(usage),
     })
 }
 
@@ -450,20 +459,14 @@ pub fn chunk_json(
     })
 }
 
-pub fn usage_chunk_json(
-    id: &str,
-    created: u64,
-    model: &str,
-    prompt_tokens: usize,
-    completion_tokens: usize,
-) -> Value {
+pub fn usage_chunk_json(id: &str, created: u64, model: &str, usage: Usage) -> Value {
     json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
         "choices": [],
-        "usage": usage_json(prompt_tokens, completion_tokens),
+        "usage": usage_json(usage),
     })
 }
 
@@ -662,11 +665,20 @@ mod tests {
         assert!(framed.starts_with("data: {"));
         assert!(framed.ends_with("\n\n"));
         assert_eq!(sse_done(), "data: [DONE]\n\n");
-        assert_eq!(usage_json(11, 5)["total_tokens"], 16);
-        let usage = usage_chunk_json("chatcmpl-1", 7, "m", 11, 5);
+        let counts = Usage {
+            prompt_tokens: 11,
+            completion_tokens: 5,
+            cached_tokens: 8,
+        };
+        assert_eq!(usage_json(counts)["total_tokens"], 16);
+        assert_eq!(
+            usage_json(counts)["prompt_tokens_details"],
+            json!({"cached_tokens": 8})
+        );
+        let usage = usage_chunk_json("chatcmpl-1", 7, "m", counts);
         assert_eq!(usage["choices"], json!([]));
         assert_eq!(usage["usage"]["completion_tokens"], 5);
-        let done = completion_json("chatcmpl-1", 7, "m", "hi", "stop", 11, 5);
+        let done = completion_json("chatcmpl-1", 7, "m", "hi", "stop", counts);
         assert_eq!(done["object"], "chat.completion");
         assert_eq!(done["usage"]["total_tokens"], 16);
     }

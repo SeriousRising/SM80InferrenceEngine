@@ -437,6 +437,32 @@ crate-internal APIs can still be misused by a future caller.
 - **Hot path.** Every prefill step with `--pp-overlap-prefill` and
   `--max-batch` above 1. Design: `docs/pp-overlap-prefill.md`.
 
+### SM27. Prefix cache and retained slots (Unit JJJJ, added after this inventory)
+
+- **Encoding and states.** `PrefixCache { limit, entries, stats }` in
+  `BatchedScheduler` (`runtime/src/serve/engine.rs`). Each
+  `RetainedPrefix { tokens, slot }` is a backend slot in one state, `Retained`:
+  committed at `tokens.len() - 1`, never stepped, no request. A request that
+  still owes a copy is `SchedPhase::Prefilling { prefilled, retain_at:
+  Some(position) }` (SM13), so only a prefilling request can owe one.
+- **Transitions.** `submit` sets `retain_at`, and on a hit forks an entry and
+  moves it to the most recently used end. `retain_prefixes` runs after every
+  prefill step: at `prefilled == retain_at` it clears `retain_at` and calls
+  `retain`, which releases one entry at the limit and adds the copy. A request
+  off the chunk grid has `retain_at` cleared without a copy. A failed step and
+  dropping the scheduler release every entry.
+- **Illegal states.** An entry whose slot is stepped or is in the request
+  list; an entry forked or copied behind a staged prefill step (SM26); more
+  slots held than the executors have. `BatchedMtpBackend` keeps a retained slot
+  out of its pipeline groups and live count (SM12).
+- **Reachable illegal states.** None found through `BatchedScheduler`. The
+  copy follows a drained limit step. A hit drains the staged step first.
+  `capacity()` and `retain` count entries against the 16 slots, and
+  `sm80-serve` rejects `--max-batch` + `--prefix-cache` above 16.
+- **Hot path.** One lookup per ungrouped admission and one pass over the
+  request list per prefill step, only with `--prefix-cache K`. Design:
+  `docs/prefix-cache.md`.
+
 ## Refactor scope
 
 The behavior-preserving work targeted SM01, SM02, SM12, and SM13. These machines

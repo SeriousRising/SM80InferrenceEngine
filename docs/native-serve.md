@@ -31,6 +31,8 @@ Generation stops on the checkpoint EOS ids (union of `config.json` and
 `generation_config.json`, or `--eos-id`): `finish_reason` is `"stop"`,
 else `"length"` at the cap. `usage` counts templated prompt tokens and
 every generated token including a terminating EOS, which renders no text.
+`usage.prompt_tokens_details.cached_tokens` is the number of prompt tokens
+a retained prefix supplied (`--prefix-cache`, below), 0 otherwise.
 Prompt + `max_tokens` + MTP drafts (K, or max(K, 2K - 2) under
 `--max-batch` > 1) past `--max-context` is a 400 before
 any streaming starts. A `max_tokens`/`max_completion_tokens` above
@@ -131,6 +133,28 @@ differs from the group's first member. The last two reject only the
 offending request; the group keeps waiting.
 
 `tools/bench_branches.py --group` drives this flow.
+
+### Prompt-prefix cache (`--max-batch` > 1, `--prefix-cache K`, Unit JJJJ)
+
+A harness that resends its whole conversation every turn needs no client
+change. With `--prefix-cache K` the server keeps the state of up to `K`
+prompt prefixes, each taken from an ungrouped request at the last multiple
+of `--prefill-chunk` that leaves a prompt token after it. A later ungrouped
+request whose prompt starts with an entry's tokens, one token past its
+position included, is forked from it and prefills only the rest.
+`cached_tokens` in `usage` and in the per-request log line is that position.
+
+- Each entry holds an executor slot: `--max-batch` + `--prefix-cache` must
+  be at most 16, checked at startup. Default 0 is off and changes nothing.
+- The least recently used entry goes first, except that a conversation's
+  deeper copy replaces its own shallower entry when the cache is full.
+- Replies are meant to equal the cache-off server's. A request with
+  `enable_thinking: true` renders a prompt that diverges from the previous
+  turn near the start, so it misses. Start-group members neither use nor
+  feed the cache.
+
+Mechanism, the capacity rule, what misses and the GPU gate:
+`docs/prefix-cache.md`. Not yet run on the GPUs.
 
 ## Design
 
@@ -234,6 +258,9 @@ offending request; the group keeps waiting.
   errors without respawn, one respawn after a crash, read-timeout
   kill+respawn against a hanging helper).
   `tests/test_tokenize_prompt.py` covers the Python side of `--serve`.
+- `serve::engine` `prefix_cache_*`, `serve::http` `batched_prefix_cache_*`
+  and `batched_engine_death_releases_retained_prefixes`: the prefix cache
+  (list in `docs/prefix-cache.md`, CPU evidence).
 - `serve::engine`: shared flag parsing/cross-checks, draft-vocab
   (incl. negative/non-integer id rejection) and EOS parsing (moved
   from `sm80-generate`'s tests), mock engine EOS/cap/abort/context

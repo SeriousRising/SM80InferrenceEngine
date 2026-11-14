@@ -10687,6 +10687,68 @@ fn batched_mtp_backend_fork_copies_target_and_drafter_slots() {
     assert!(backend.release(fork).is_err(), "released once");
 }
 
+/// A retained slot (`--prefix-cache`) is a copy on all three executors
+/// that is no request: it joins no pipeline group and is not counted
+/// live. It can be forked while a pipelined MTP group is staged on rank
+/// 0, in host and peer modes, and the fork is an ordinary request slot
+/// that finishes its own prefill.
+#[test]
+fn batched_mtp_backend_retained_slot_is_forked_but_is_no_request() {
+    use crate::serve::engine::BatchBackend;
+    for peer in [false, true] {
+        let (mut backend, slots) = pipeline_test_backend(peer);
+        assert_eq!(backend.request_accounting(), (4, [2, 2]), "peer={peer}");
+        let source = backend.admit().unwrap();
+        backend
+            .prefill_chunk_mtp(source, &[1, 2], Some(3), false)
+            .unwrap();
+        let retained = backend.retain(source).unwrap();
+        assert_eq!(backend.request_accounting(), (5, [3, 2]), "peer={peer}");
+        backend.release(source).unwrap();
+        assert_eq!(backend.request_accounting(), (4, [2, 2]), "peer={peer}");
+        let positions = |backend: &crate::serve::engine::BatchedMtpBackend,
+                         slot: crate::serve::BatchedMtpSlot| {
+            (
+                backend
+                    .generator()
+                    .committed_positions(slot.target)
+                    .unwrap(),
+                backend.drafter().committed_position(slot.drafter).unwrap(),
+                backend.drafter().base_position(slot.drafter),
+            )
+        };
+        assert_eq!(positions(&backend, retained), ((1, 1), 1, 1), "peer={peer}");
+
+        let drafts = vec![1, 2, 3, 4];
+        let inputs: Vec<_> = slots
+            .iter()
+            .map(|slot| (*slot, 0, drafts.clone()))
+            .collect();
+        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        assert!(backend.mtp_pipeline_pending(), "peer={peer}");
+        let fork = backend.fork(retained).unwrap();
+        assert_eq!(backend.request_accounting(), (5, [3, 2]), "peer={peer}");
+        assert_eq!(positions(&backend, fork), positions(&backend, retained));
+        assert_eq!(
+            backend.mtp_pipeline_drain().unwrap().len(),
+            2,
+            "peer={peer}"
+        );
+        let (_, drafted) = backend.prefill_chunk_mtp(fork, &[3], None, true).unwrap();
+        assert_eq!(drafted.len(), 4, "peer={peer}");
+        assert_eq!(positions(&backend, fork).0, (2, 2), "peer={peer}");
+        assert_eq!(positions(&backend, retained), ((1, 1), 1, 1), "peer={peer}");
+
+        backend.release(retained).unwrap();
+        assert_eq!(backend.request_accounting(), (5, [3, 2]), "peer={peer}");
+        assert!(backend.release(retained).is_err(), "released once");
+        for slot in slots.into_iter().chain([fork]) {
+            backend.release(slot).unwrap();
+        }
+        assert_eq!(backend.request_accounting(), (0, [0, 0]), "peer={peer}");
+    }
+}
+
 /// A fork whose drafter half fails gives its target slot back: the
 /// backend can still fill every remaining slot.
 #[test]
@@ -14767,7 +14829,8 @@ mod overlap_prefill {
             config.pp_overlap_prefill = overlap;
             config.prefill_chunk = 6;
             let mut engine =
-                native_batched_engine(loaded, &config, 2, false, false, false, vec![-1]).unwrap();
+                native_batched_engine(loaded, &config, 2, false, false, false, 0, vec![-1])
+                    .unwrap();
             engine.submit(1, ids(14, 0), 2).unwrap();
             let mark = mock::stream_log().len();
             let mut events = Vec::new();
