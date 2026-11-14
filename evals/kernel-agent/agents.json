@@ -552,6 +552,27 @@
       "expected_models": [
         "*qwen3.8-flash-next*"
       ]
+    },
+    "qwen-3-8-flash-next-sm80-sampled": {
+      "kind": "command",
+      "model": "[\"litellm\",\"qwen3.8-flash-next\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Loop check only (15 runs, not a ranked row): the same model, harness and route as qwen-3-8-flash-next-sm80-high, with the engine's sampler on (Unit NNNN; server defaults temperature 1.0, top_p 0.95, top_k 20 from the checkpoint's generation_config.json) instead of greedy decoding.",
+      "effort": "high",
+      "expected_models": [
+        "*qwen3.8-flash-next*"
+      ]
     }
   }
 }
