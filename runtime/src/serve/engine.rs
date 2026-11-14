@@ -1039,7 +1039,14 @@ pub trait BatchedEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError>;
     /// Requests that can still be submitted (active + prefilling counted).
     fn capacity(&self) -> usize;
-    fn submit(&mut self, id: u64, prompt_ids: Vec<i64>, max_tokens: usize) -> Result<(), ApiError>;
+    /// Returns the prompt tokens the request does not prefill because a
+    /// retained prefix already holds them (`--prefix-cache`), else 0.
+    fn submit(
+        &mut self,
+        id: u64,
+        prompt_ids: Vec<i64>,
+        max_tokens: usize,
+    ) -> Result<usize, ApiError>;
     /// Submits a whole start group, or nothing (docs/tensorfold-port.md):
     /// the members' common prompt prefix is prefilled once, cut by
     /// `shared_prefixes`, and no member decodes before every member has
@@ -1089,6 +1096,12 @@ pub trait BatchBackend {
     /// Copies `source`'s committed state into a fresh slot. `source` must
     /// have no pending step; a failed fork leaks nothing.
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError>;
+    /// A `fork` into a slot that only holds state for later forks
+    /// (`--prefix-cache`): it is never stepped and is not a request, so
+    /// it must not enter request accounting such as pipeline groups.
+    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.fork(source)
+    }
     /// Steps one prefill chunk and returns the token after its last row.
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
     /// Steps every `(slot, token)` pair as one batch; next tokens in order.
@@ -1705,15 +1718,16 @@ pub struct BatchedMtpBackend {
     /// Per-interval verify/draft/gap wall times (logged with the
     /// acceptance stats).
     timing: MtpRoundTiming,
-    /// Admitted slots not yet released; reaching zero means the batch
+    /// Request slots not yet released; reaching zero means the batch
     /// drained, which ends gap accounting until the next batch.
     live_slots: usize,
     /// Pipelined MTP (`--pp-pipeline-mtp`, Unit OOO), default off.
     pipeline: MtpPipelineState,
-    /// Stable group (0 or 1) per live slot, indexed by the target's
-    /// rank-0 slot index and checked against the full request
+    /// Stable group (0 or 1) per live request slot, indexed by the
+    /// target's rank-0 slot index and checked against the full request
     /// identity. Assigned at admit to the smaller group; a request
-    /// never changes group while its slot lives.
+    /// never changes group while its slot lives. A retained slot
+    /// (`retain`) has no entry.
     groups: [Option<(Request, u8)>; MAX_REQUESTS],
 }
 
@@ -1756,6 +1770,16 @@ impl BatchedMtpBackend {
         self.pipeline.set_enabled(enabled)
     }
 
+    /// Live request slots and the size of each pipeline group.
+    #[cfg(test)]
+    pub(crate) fn request_accounting(&self) -> (usize, [usize; 2]) {
+        let mut counts = [0usize; 2];
+        for entry in self.groups.iter().flatten() {
+            counts[usize::from(entry.1)] += 1;
+        }
+        (self.live_slots, counts)
+    }
+
     /// The stable pipeline group of a live slot, assigned at admit.
     /// A slot with no entry (backend built before admission tracked
     /// groups cannot happen — every slot comes from `admit`) is
@@ -1788,19 +1812,23 @@ impl BatchedMtpBackend {
         drafter: Result<Request, crate::executor::ExecutorError>,
     ) -> Result<BatchedMtpSlot, ApiError> {
         match drafter {
-            Ok(drafter) => {
-                self.live_slots += 1;
-                // Stable pipeline group for the slot's whole life:
-                // the smaller group, so joins rebalance the pair.
-                let group = self.smaller_group();
-                self.groups[target.rank0.slot_index()] = Some((target.rank0, group));
-                Ok(BatchedMtpSlot { target, drafter })
-            }
+            Ok(drafter) => Ok(BatchedMtpSlot { target, drafter }),
             Err(error) => {
                 let _ = self.generator.release(target);
                 Err(ApiError::internal(error.to_string()))
             }
         }
+    }
+
+    /// Makes a paired slot a request's: it counts as live and joins a
+    /// pipeline group.
+    fn enlist(&mut self, slot: BatchedMtpSlot) -> BatchedMtpSlot {
+        self.live_slots += 1;
+        // Stable pipeline group for the slot's whole life:
+        // the smaller group, so joins rebalance the pair.
+        let group = self.smaller_group();
+        self.groups[slot.target.rank0.slot_index()] = Some((slot.target.rank0, group));
+        slot
     }
 
     /// Records a finished pipelined group (timing + acceptance) and
@@ -1887,10 +1915,16 @@ impl BatchBackend for BatchedMtpBackend {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let target = self.generator.admit().map_err(internal)?;
         let drafter = self.drafter.admit();
-        self.pair(target, drafter)
+        let slot = self.pair(target, drafter)?;
+        Ok(self.enlist(slot))
     }
 
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        let slot = self.retain(source)?;
+        Ok(self.enlist(slot))
+    }
+
+    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let target = self.generator.fork(source.target).map_err(internal)?;
         let drafter = self.drafter.fork(source.drafter);
@@ -1936,12 +1970,14 @@ impl BatchBackend for BatchedMtpBackend {
         let target = self.generator.release(slot.target);
         let drafter = self.drafter.release(slot.drafter);
         let index = slot.target.rank0.slot_index();
+        // Only a request's slot was enlisted; a retained one leaves the
+        // live count and the gap accounting alone.
         if matches!(self.groups[index], Some((request, _)) if request == slot.target.rank0) {
             self.groups[index] = None;
-        }
-        self.live_slots = self.live_slots.saturating_sub(1);
-        if self.live_slots == 0 {
-            self.timing.batch_drained();
+            self.live_slots = self.live_slots.saturating_sub(1);
+            if self.live_slots == 0 {
+                self.timing.batch_drained();
+            }
         }
         target
             .and(drafter)
@@ -2361,6 +2397,9 @@ struct DecodingState {
 enum SchedPhase {
     Prefilling {
         prefilled: usize,
+        /// The position at which the request still owes the prefix cache
+        /// a copy of its slot; its prefill stops there for one step.
+        retain_at: Option<usize>,
     },
     /// A start-group member whose prefill finished: its first token and
     /// drafts wait here until every member of its group has them.
@@ -2376,6 +2415,70 @@ struct StartGroup {
     cut: usize,
     /// Members waiting for a fork of the owner's slot at `cut`.
     unforked: Vec<GroupMember>,
+}
+
+/// One retained prompt prefix (`--prefix-cache`, docs/prefix-cache.md): a
+/// backend slot holding the committed state after `tokens.len() - 1`
+/// prompt tokens. It is no request and is never stepped. The last token
+/// is the one the drafter absorbed the final row with, so a prompt can
+/// continue from the slot only if it starts with all of `tokens`.
+struct RetainedPrefix<S> {
+    tokens: Vec<i64>,
+    slot: S,
+}
+
+/// Hit, miss and eviction counts of the prefix cache since startup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefixCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+const PREFIX_CACHE_LOG_INTERVAL: u64 = 16;
+
+/// At most `limit` retained prefixes, least recently used first.
+struct PrefixCache<S> {
+    limit: usize,
+    entries: Vec<RetainedPrefix<S>>,
+    stats: PrefixCacheStats,
+}
+
+impl<S> PrefixCache<S> {
+    /// The deepest entry `prompt` can continue from.
+    fn deepest(&self, prompt: &[i64]) -> Option<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| prompt.starts_with(&entry.tokens))
+            .max_by_key(|(_, entry)| entry.tokens.len())
+            .map(|(index, _)| index)
+    }
+
+    /// Whether an entry already holds exactly `tokens`. A deeper entry
+    /// does not count: a prompt that branches below it cannot use it.
+    fn covers(&self, tokens: &[i64]) -> bool {
+        self.entries.iter().any(|entry| entry.tokens == tokens)
+    }
+
+    fn count_lookup(&mut self, hit: bool) {
+        let stats = &mut self.stats;
+        if hit {
+            stats.hits += 1;
+        } else {
+            stats.misses += 1;
+        }
+        if (stats.hits + stats.misses).is_multiple_of(PREFIX_CACHE_LOG_INTERVAL) {
+            eprintln!(
+                "sm80-serve: prefix cache: {} hits, {} misses, {} evictions, {} of {} entries held",
+                stats.hits,
+                stats.misses,
+                stats.evictions,
+                self.entries.len(),
+                self.limit
+            );
+        }
+    }
 }
 
 /// The shared-prefix length of a start group: the deepest hint, clamped
@@ -2412,7 +2515,10 @@ impl<S: Copy> SchedRequest<S> {
             slot,
             prompt,
             max_tokens,
-            phase: SchedPhase::Prefilling { prefilled: 0 },
+            phase: SchedPhase::Prefilling {
+                prefilled: 0,
+                retain_at: None,
+            },
         }
     }
 
@@ -2430,7 +2536,7 @@ impl<S: Copy> SchedRequest<S> {
 
     fn prefilled(&self) -> Option<usize> {
         match self.phase {
-            SchedPhase::Prefilling { prefilled } => Some(prefilled),
+            SchedPhase::Prefilling { prefilled, .. } => Some(prefilled),
             SchedPhase::Held(_) | SchedPhase::Decoding(_) => None,
         }
     }
@@ -2451,7 +2557,7 @@ impl<S: Copy> SchedRequest<S> {
 
     fn advance_prefill(&mut self, end: usize) -> Result<(), ApiError> {
         match &mut self.phase {
-            SchedPhase::Prefilling { prefilled }
+            SchedPhase::Prefilling { prefilled, .. }
                 if end >= *prefilled && end <= self.prompt.len() =>
             {
                 *prefilled = end;
@@ -2474,7 +2580,7 @@ impl<S: Copy> SchedRequest<S> {
         held: bool,
     ) -> Result<(), ApiError> {
         match self.phase {
-            SchedPhase::Prefilling { prefilled } if prefilled == self.prompt.len() => {
+            SchedPhase::Prefilling { prefilled, .. } if prefilled == self.prompt.len() => {
                 let state = DecodingState {
                     generated: 1,
                     last_token: next_token,
@@ -2498,7 +2604,11 @@ impl<S: Copy> SchedRequest<S> {
 
     /// Releases a held request into decode and returns its first token.
     fn start_decode(&mut self) -> Result<i32, ApiError> {
-        match std::mem::replace(&mut self.phase, SchedPhase::Prefilling { prefilled: 0 }) {
+        let placeholder = SchedPhase::Prefilling {
+            prefilled: 0,
+            retain_at: None,
+        };
+        match std::mem::replace(&mut self.phase, placeholder) {
             SchedPhase::Held(state) => {
                 let token = state.last_token;
                 self.phase = SchedPhase::Decoding(state);
@@ -2532,6 +2642,7 @@ pub struct BatchedScheduler<B: BatchBackend> {
     /// that step's own events, so per-request order is preserved.
     queued_events: Vec<BatchEvent>,
     groups: Vec<StartGroup>,
+    prefix_cache: PrefixCache<B::Slot>,
 }
 
 impl<B: BatchBackend> BatchedScheduler<B> {
@@ -2553,7 +2664,25 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             batched_prefill: false,
             queued_events: Vec::new(),
             groups: Vec::new(),
+            prefix_cache: PrefixCache {
+                limit: 0,
+                entries: Vec::new(),
+                stats: PrefixCacheStats::default(),
+            },
         }
+    }
+
+    /// Keeps up to `entries` prompt prefixes for later requests to fork
+    /// (`--prefix-cache`, docs/prefix-cache.md). 0, the default, is off.
+    /// Each entry holds a backend slot, so `sm80-serve` only passes a
+    /// count that leaves `max_batch` of the executor's slots free.
+    pub fn with_prefix_cache(mut self, entries: usize) -> Self {
+        self.prefix_cache.limit = entries;
+        self
+    }
+
+    pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
+        self.prefix_cache.stats
     }
 
     pub fn with_batched_prefill(mut self, enabled: bool) -> Self {
@@ -2585,12 +2714,123 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     }
 
     /// Where the request's prefill stops for now: the shared-prefix cut
-    /// while its slot still has to be forked, else the prompt's end.
+    /// while its slot still has to be forked, the position of a copy it
+    /// owes the prefix cache, else the prompt's end. Only ungrouped
+    /// requests owe copies.
     fn prefill_limit(&self, request: &SchedRequest<B::Slot>) -> usize {
+        if let SchedPhase::Prefilling {
+            retain_at: Some(at),
+            ..
+        } = request.phase
+        {
+            return at;
+        }
         self.groups
             .iter()
             .find(|group| !group.unforked.is_empty() && group.members[0] == request.id)
             .map_or(request.prompt.len(), |group| group.cut)
+    }
+
+    /// Requests that hold or are owed a slot.
+    fn occupied(&self) -> usize {
+        let unforked: usize = self.groups.iter().map(|group| group.unforked.len()).sum();
+        self.requests.len() + unforked
+    }
+
+    /// A slot for an ungrouped prompt and the prompt rows it already
+    /// holds: a fork of the deepest retained prefix the prompt starts
+    /// with, else a fresh slot.
+    fn admit_cached(&mut self, prompt: &[i64]) -> Result<(B::Slot, usize), ApiError> {
+        if self.prefix_cache.limit == 0 {
+            return Ok((self.backend.admit()?, 0));
+        }
+        if let Some(index) = self.prefix_cache.deepest(prompt) {
+            // A fork cannot run behind a staged prefill step. The staged
+            // chunks are mid-prompt, so the drain emits nothing.
+            self.backend.prefill_drain()?;
+            let entry = self.prefix_cache.entries.remove(index);
+            let forked = self.backend.fork(entry.slot);
+            let position = entry.tokens.len() - 1;
+            self.prefix_cache.entries.push(entry);
+            match forked {
+                Ok(slot) => {
+                    self.prefix_cache.count_lookup(true);
+                    return Ok((slot, position));
+                }
+                Err(error) => eprintln!("sm80-serve: prefix cache fork failed: {error}"),
+            }
+        }
+        self.prefix_cache.count_lookup(false);
+        Ok((self.backend.admit()?, 0))
+    }
+
+    /// Runs after every prefill step: copies the slot of each request
+    /// that reached the position it owes the prefix cache. That step
+    /// ended at the request's prefill limit, so it is committed on every
+    /// executor (an overlapped step was drained) and nothing is pending.
+    fn retain_prefixes(&mut self) -> Result<(), ApiError> {
+        for index in 0..self.requests.len() {
+            let request = &mut self.requests[index];
+            let SchedPhase::Prefilling {
+                prefilled,
+                retain_at: Some(at),
+            } = request.phase
+            else {
+                continue;
+            };
+            if prefilled == at {
+                request.phase = SchedPhase::Prefilling {
+                    prefilled,
+                    retain_at: None,
+                };
+                let (source, tokens) = (request.slot, request.prompt[..=at].to_vec());
+                self.retain(source, tokens)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a copy of `source` as the most recently used entry, evicting
+    /// one entry at the limit. Skipped when an entry already covers
+    /// `tokens` or no executor slot can be spared. A failed copy is
+    /// skipped too: the request it came from is unharmed.
+    fn retain(&mut self, source: B::Slot, tokens: Vec<i64>) -> Result<(), ApiError> {
+        let cache = &self.prefix_cache;
+        let evict = cache.entries.len() >= cache.limit;
+        let kept = cache.entries.len() - usize::from(evict);
+        if cache.covers(&tokens) || self.occupied() + kept >= MAX_REQUESTS {
+            return Ok(());
+        }
+        if evict {
+            // An earlier position of this prompt goes before another
+            // prompt's entry. The request was forked from it, so it is the
+            // most recently used; plain LRU would cost another
+            // conversation its entry on every turn.
+            let entries = &mut self.prefix_cache.entries;
+            let superseded = entries
+                .iter()
+                .position(|entry| tokens.starts_with(&entry.tokens));
+            let evicted = entries.remove(superseded.unwrap_or(0));
+            self.prefix_cache.stats.evictions += 1;
+            self.backend.release(evicted.slot)?;
+        }
+        match self.backend.retain(source) {
+            Ok(slot) => self
+                .prefix_cache
+                .entries
+                .push(RetainedPrefix { tokens, slot }),
+            Err(error) => eprintln!("sm80-serve: prefix cache copy failed: {error}"),
+        }
+        Ok(())
+    }
+
+    /// Releases every retained slot. A dead engine must not fork from
+    /// them, and a caller that cancels its requests after a failed step
+    /// gets every slot back.
+    fn clear_prefix_cache(&mut self) {
+        for entry in std::mem::take(&mut self.prefix_cache.entries) {
+            let _ = self.backend.release(entry.slot);
+        }
     }
 
     fn in_group(&self, id: u64) -> bool {
@@ -2655,7 +2895,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     group.members.push(member.id);
                     let mut request =
                         SchedRequest::new(member.id, slot, member.prompt_ids, member.max_tokens);
-                    request.phase = SchedPhase::Prefilling { prefilled: cut };
+                    request.phase = SchedPhase::Prefilling {
+                        prefilled: cut,
+                        retain_at: None,
+                    };
                     // Behind the owner, not at the end: serial prefill takes
                     // requests in list order, and the group's tails must not
                     // wait for requests admitted after it.
@@ -2772,6 +3015,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
         let mut outcomes = outcomes.map(Vec::into_iter);
         let mut finished = Vec::new();
+        let shared = plans.len() > 1;
         for (id, _, _, end, _, _) in plans {
             let outcome = outcomes.as_mut().and_then(Iterator::next);
             let held = self.in_group(id);
@@ -2781,6 +3025,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .find(|request| request.id == id)
                 .expect("prefill ids collected from requests");
             request.advance_prefill(end)?;
+            // The kernels round by the step's flattened row count, and row
+            // packing can leave the chunk grid: state from a shared step is
+            // not what the request computes alone, so it is never kept.
+            if let (true, SchedPhase::Prefilling { retain_at, .. }) = (shared, &mut request.phase) {
+                *retain_at = None;
+            }
             if end == request.prompt.len() {
                 let outcome = outcome.ok_or_else(|| {
                     ApiError::internal("a prompt's last prefill chunk was left staged")
@@ -2937,6 +3187,128 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
         Ok(())
     }
+
+    fn step_turn(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        events.append(&mut self.queued_events);
+        let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
+        let has_decode = self.requests.iter().any(|request| request.is_decoding());
+        if has_prefill && (!has_decode || self.prefill_turn) {
+            self.prefill_turn = false;
+            // Prefill steps both ranks and the drafter; a staged
+            // pipelined group must finish first (see
+            // `drain_mtp_pipeline` for the admission-burst cost).
+            self.drain_mtp_pipeline(None, events)?;
+            if self.batched_prefill || self.backend.prefill_overlap_enabled() {
+                self.step_prefill_batch(events)?;
+                self.retain_prefixes()?;
+                return self.advance_groups(events);
+            }
+            let index = self
+                .requests
+                .iter()
+                .position(|request| request.is_prefilling())
+                .expect("has_prefill checked");
+            let (id, slot, start, end) = {
+                let request = &self.requests[index];
+                let start = request.prefilled().expect("prefill phase selected");
+                let end = (start + self.prefill_chunk).min(self.prefill_limit(request));
+                (request.id, request.slot, start, end)
+            };
+            let held = self.in_group(id);
+            let chunk: Vec<i64> = self.requests[index].prompt[start..end].to_vec();
+            let (next, drafts) = if self.backend.draft_count() > 0 {
+                // The drafter absorbs every chunk; the last one also
+                // drafts the first round unless the first token already
+                // ends the request (cap 1), as in the serial engine.
+                let request = &self.requests[index];
+                let is_last = end == request.prompt.len();
+                let next_first = (!is_last).then(|| request.prompt[end]);
+                let want_drafts = is_last && request.max_tokens > 1;
+                self.backend
+                    .prefill_chunk_mtp(slot, &chunk, next_first, want_drafts)?
+            } else {
+                (self.backend.prefill_chunk(slot, &chunk)?, Vec::new())
+            };
+            let request = &mut self.requests[index];
+            request.advance_prefill(end)?;
+            if end == request.prompt.len() {
+                request.complete_prefill(next, drafts, held)?;
+                if held {
+                    return self.advance_groups(events);
+                }
+                events.push(BatchEvent::Token { id, token: next });
+                let stop = self.eos_ids.contains(&i64::from(next));
+                let generated = request
+                    .decoding()
+                    .expect("just completed prefill")
+                    .generated;
+                if stop || generated >= request.max_tokens {
+                    self.finish(id, stop, events)?;
+                }
+            }
+            self.retain_prefixes()?;
+            return self.advance_groups(events);
+        }
+        // A staged prefill step owes rank 1 and the drafter its chunk, and
+        // in peer mode still names rank 0's payload rows.
+        self.backend.prefill_drain()?;
+        if has_decode && self.backend.draft_count() > 0 {
+            self.prefill_turn = true;
+            return self.step_mtp_round(events);
+        }
+        if has_decode {
+            self.prefill_turn = true;
+            let inputs: Vec<_> = self
+                .requests
+                .iter()
+                .filter_map(|request| {
+                    request
+                        .decoding()
+                        .map(|decoding| (request.slot, i64::from(decoding.last_token)))
+                })
+                .collect();
+            let ids: Vec<u64> = self
+                .requests
+                .iter()
+                .filter(|request| request.is_decoding())
+                .map(|request| request.id)
+                .collect();
+            let next_tokens = self.backend.decode_step(&inputs)?;
+            if next_tokens.len() != ids.len() {
+                return Err(ApiError::internal(
+                    "batched backend returned the wrong token count",
+                ));
+            }
+            let mut finished = Vec::new();
+            for (id, next) in ids.into_iter().zip(next_tokens) {
+                let request = self
+                    .requests
+                    .iter_mut()
+                    .find(|request| request.id == id)
+                    .expect("decoding ids collected from requests");
+                let max_tokens = request.max_tokens;
+                let decoding = request.decoding_mut().expect("decode ids are decoding");
+                decoding.generated += 1;
+                decoding.last_token = next;
+                events.push(BatchEvent::Token { id, token: next });
+                let stop = self.eos_ids.contains(&i64::from(next));
+                if stop || decoding.generated >= max_tokens {
+                    finished.push((id, stop));
+                }
+            }
+            for (id, stop) in finished {
+                self.finish(id, stop, events)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shutdown and a dead worker both end by dropping the engine.
+impl<B: BatchBackend> Drop for BatchedScheduler<B> {
+    fn drop(&mut self) {
+        self.clear_prefix_cache();
+    }
 }
 
 impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
@@ -2962,12 +3334,19 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn capacity(&self) -> usize {
-        let unforked: usize = self.groups.iter().map(|group| group.unforked.len()).sum();
-        self.max_batch
-            .saturating_sub(self.requests.len() + unforked)
+        // Retained prefixes hold executor slots. `sm80-serve` refuses a
+        // --prefix-cache that could take one --max-batch needs, so the
+        // slot bound only binds for a scheduler built past that check.
+        let slots = MAX_REQUESTS.saturating_sub(self.prefix_cache.entries.len());
+        self.max_batch.min(slots).saturating_sub(self.occupied())
     }
 
-    fn submit(&mut self, id: u64, prompt_ids: Vec<i64>, max_tokens: usize) -> Result<(), ApiError> {
+    fn submit(
+        &mut self,
+        id: u64,
+        prompt_ids: Vec<i64>,
+        max_tokens: usize,
+    ) -> Result<usize, ApiError> {
         if prompt_ids.is_empty() || max_tokens == 0 {
             return Err(ApiError::bad_request(
                 "a batched request needs a nonempty prompt and max_tokens >= 1",
@@ -2979,10 +3358,18 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             ));
         }
         self.validate(prompt_ids.len(), max_tokens)?;
-        let slot = self.backend.admit()?;
-        self.requests
-            .push(SchedRequest::new(id, slot, prompt_ids, max_tokens));
-        Ok(())
+        let (slot, cached) = self.admit_cached(&prompt_ids)?;
+        // The request's own deepest chunk-grid position that leaves a
+        // prompt token after it: the next turn's prompt can fork there.
+        let at = prefix_cut(&[&prompt_ids], &[prompt_ids.len()], self.prefill_chunk);
+        let retain_at = (self.prefix_cache.limit > 0 && cached < at).then_some(at);
+        let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens);
+        request.phase = SchedPhase::Prefilling {
+            prefilled: cached,
+            retain_at,
+        };
+        self.requests.push(request);
+        Ok(cached)
     }
 
     fn submit_group(
@@ -3087,116 +3474,11 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
-        events.append(&mut self.queued_events);
-        let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
-        let has_decode = self.requests.iter().any(|request| request.is_decoding());
-        if has_prefill && (!has_decode || self.prefill_turn) {
-            self.prefill_turn = false;
-            // Prefill steps both ranks and the drafter; a staged
-            // pipelined group must finish first (see
-            // `drain_mtp_pipeline` for the admission-burst cost).
-            self.drain_mtp_pipeline(None, events)?;
-            if self.batched_prefill || self.backend.prefill_overlap_enabled() {
-                self.step_prefill_batch(events)?;
-                return self.advance_groups(events);
-            }
-            let index = self
-                .requests
-                .iter()
-                .position(|request| request.is_prefilling())
-                .expect("has_prefill checked");
-            let (id, slot, start, end) = {
-                let request = &self.requests[index];
-                let start = request.prefilled().expect("prefill phase selected");
-                let end = (start + self.prefill_chunk).min(self.prefill_limit(request));
-                (request.id, request.slot, start, end)
-            };
-            let held = self.in_group(id);
-            let chunk: Vec<i64> = self.requests[index].prompt[start..end].to_vec();
-            let (next, drafts) = if self.backend.draft_count() > 0 {
-                // The drafter absorbs every chunk; the last one also
-                // drafts the first round unless the first token already
-                // ends the request (cap 1), as in the serial engine.
-                let request = &self.requests[index];
-                let is_last = end == request.prompt.len();
-                let next_first = (!is_last).then(|| request.prompt[end]);
-                let want_drafts = is_last && request.max_tokens > 1;
-                self.backend
-                    .prefill_chunk_mtp(slot, &chunk, next_first, want_drafts)?
-            } else {
-                (self.backend.prefill_chunk(slot, &chunk)?, Vec::new())
-            };
-            let request = &mut self.requests[index];
-            request.advance_prefill(end)?;
-            if end == request.prompt.len() {
-                request.complete_prefill(next, drafts, held)?;
-                if held {
-                    return self.advance_groups(events);
-                }
-                events.push(BatchEvent::Token { id, token: next });
-                let stop = self.eos_ids.contains(&i64::from(next));
-                let generated = request
-                    .decoding()
-                    .expect("just completed prefill")
-                    .generated;
-                if stop || generated >= request.max_tokens {
-                    self.finish(id, stop, events)?;
-                }
-            }
-            return self.advance_groups(events);
+        let stepped = self.step_turn(events);
+        if stepped.is_err() {
+            self.clear_prefix_cache();
         }
-        // A staged prefill step owes rank 1 and the drafter its chunk, and
-        // in peer mode still names rank 0's payload rows.
-        self.backend.prefill_drain()?;
-        if has_decode && self.backend.draft_count() > 0 {
-            self.prefill_turn = true;
-            return self.step_mtp_round(events);
-        }
-        if has_decode {
-            self.prefill_turn = true;
-            let inputs: Vec<_> = self
-                .requests
-                .iter()
-                .filter_map(|request| {
-                    request
-                        .decoding()
-                        .map(|decoding| (request.slot, i64::from(decoding.last_token)))
-                })
-                .collect();
-            let ids: Vec<u64> = self
-                .requests
-                .iter()
-                .filter(|request| request.is_decoding())
-                .map(|request| request.id)
-                .collect();
-            let next_tokens = self.backend.decode_step(&inputs)?;
-            if next_tokens.len() != ids.len() {
-                return Err(ApiError::internal(
-                    "batched backend returned the wrong token count",
-                ));
-            }
-            let mut finished = Vec::new();
-            for (id, next) in ids.into_iter().zip(next_tokens) {
-                let request = self
-                    .requests
-                    .iter_mut()
-                    .find(|request| request.id == id)
-                    .expect("decoding ids collected from requests");
-                let max_tokens = request.max_tokens;
-                let decoding = request.decoding_mut().expect("decode ids are decoding");
-                decoding.generated += 1;
-                decoding.last_token = next;
-                events.push(BatchEvent::Token { id, token: next });
-                let stop = self.eos_ids.contains(&i64::from(next));
-                if stop || decoding.generated >= max_tokens {
-                    finished.push((id, stop));
-                }
-            }
-            for (id, stop) in finished {
-                self.finish(id, stop, events)?;
-            }
-        }
-        Ok(())
+        stepped
     }
 }
 
@@ -3213,8 +3495,10 @@ pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
 /// batched MTP, otherwise plain batched greedy decode. Pipelined
 /// decode applies only without MTP; pipelined MTP (`pipeline_mtp`,
 /// Unit OOO) applies only with it. `config.pp_overlap_prefill` overlaps
-/// the ranks across prefill steps (Unit IIII). The caller logs ignored
-/// combinations.
+/// the ranks across prefill steps (Unit IIII). `prefix_cache` retained
+/// prefixes (Unit JJJJ) must fit beside `max_batch` in the executor's
+/// slots. The caller logs ignored combinations.
+#[allow(clippy::too_many_arguments)]
 pub fn native_batched_engine(
     loaded: LoadedEngine,
     config: &EngineConfig,
@@ -3222,6 +3506,7 @@ pub fn native_batched_engine(
     pipeline_decode: bool,
     pipeline_mtp: bool,
     batched_prefill: bool,
+    prefix_cache: usize,
     eos_ids: Vec<i64>,
 ) -> Result<Box<dyn BatchedEngine>, String> {
     let LoadedEngine {
@@ -3246,7 +3531,8 @@ pub fn native_batched_engine(
                     config.max_context(),
                     eos_ids,
                 )
-                .with_batched_prefill(batched_prefill),
+                .with_batched_prefill(batched_prefill)
+                .with_prefix_cache(prefix_cache),
             ))
         }
         None => {
@@ -3259,7 +3545,8 @@ pub fn native_batched_engine(
                     config.max_context(),
                     eos_ids,
                 )
-                .with_batched_prefill(batched_prefill),
+                .with_batched_prefill(batched_prefill)
+                .with_prefix_cache(prefix_cache),
             ))
         }
     }
@@ -3288,6 +3575,10 @@ pub struct FakeSlot {
     pub absorb_calls: usize,
     /// MTP: rounds completed (drives the planned acceptance cycle).
     pub round: usize,
+    /// MTP: the token the drafter absorbed this slot's last prefill row
+    /// with. The slot's next chunk must start with it, so a fork that
+    /// continues with another token fails.
+    pub absorbed_next: Option<i64>,
 }
 
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
@@ -3308,6 +3599,8 @@ pub struct FakeBatchBackend {
     /// 1-indexed fork call that fails (error-path tests).
     pub fail_fork_on_call: Option<usize>,
     pub fork_calls: usize,
+    /// Forks that came through `retain` (prefix-cache copies).
+    pub retain_calls: usize,
     /// Every fork: (source slot, new slot, rows the source had prefilled).
     pub forks: Vec<(usize, usize, usize)>,
     /// Every prefill chunk in call order: (slot, rows).
@@ -3331,6 +3624,8 @@ pub struct FakeBatchBackend {
     pub prefill_batch_rows: Vec<Vec<usize>>,
     pub admitted: usize,
     pub released: usize,
+    /// `released`, shared with a test that drops the engine.
+    pub shared_released: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub slots: std::collections::HashMap<usize, FakeSlot>,
     /// Slots as they were at release, in release order (test witness
     /// for per-slot accepts/positions after a request finishes).
@@ -3374,6 +3669,7 @@ impl Default for FakeBatchBackend {
             fail_mtp_on_call: None,
             fail_fork_on_call: None,
             fork_calls: 0,
+            retain_calls: 0,
             forks: Vec::new(),
             prefill_log: Vec::new(),
             shared_fork_rows: None,
@@ -3388,6 +3684,7 @@ impl Default for FakeBatchBackend {
             prefill_batch_rows: Vec::new(),
             admitted: 0,
             released: 0,
+            shared_released: None,
             slots: std::collections::HashMap::new(),
             finished_slots: Vec::new(),
             round_accepts: Vec::new(),
@@ -3423,6 +3720,14 @@ impl FakeBatchBackend {
         }
         hash ^= (generation as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         33 + (hash % 90) as i32
+    }
+
+    /// The executors have `MAX_REQUESTS` slots each.
+    fn free_slot(&self) -> Result<(), ApiError> {
+        if self.slots.len() >= MAX_REQUESTS {
+            return Err(ApiError::internal("fake backend has no free slot"));
+        }
+        Ok(())
     }
 
     fn no_staged_prefill(&self, what: &str) -> Result<(), ApiError> {
@@ -3500,6 +3805,7 @@ impl BatchBackend for FakeBatchBackend {
     type Slot = usize;
 
     fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        self.free_slot()?;
         let slot = self.next_slot;
         self.next_slot += 1;
         self.admitted += 1;
@@ -3515,6 +3821,7 @@ impl BatchBackend for FakeBatchBackend {
                 accepts: Vec::new(),
                 absorb_calls: 0,
                 round: 0,
+                absorbed_next: None,
             },
         );
         Ok(slot)
@@ -3538,6 +3845,7 @@ impl BatchBackend for FakeBatchBackend {
             ));
         }
         let copy = fake.clone();
+        self.free_slot()?;
         let slot = self.next_slot;
         self.next_slot += 1;
         self.forks.push((source, slot, copy.prompt.len()));
@@ -3546,6 +3854,11 @@ impl BatchBackend for FakeBatchBackend {
         }
         self.slots.insert(slot, copy);
         Ok(slot)
+    }
+
+    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.retain_calls += 1;
+        self.fork(source)
     }
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
@@ -3614,6 +3927,9 @@ impl BatchBackend for FakeBatchBackend {
         };
         self.finished_slots.push(finished);
         self.released += 1;
+        if let Some(released) = &self.shared_released {
+            released.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -3640,6 +3956,15 @@ impl BatchBackend for FakeBatchBackend {
             .slots
             .get_mut(&slot)
             .ok_or_else(|| ApiError::internal("fake backend prefill on a released slot"))?;
+        if fake
+            .absorbed_next
+            .is_some_and(|next| token_ids.first() != Some(&next))
+        {
+            return Err(ApiError::internal(
+                "fake backend prefill chunk does not start with the token its drafter absorbed",
+            ));
+        }
+        fake.absorbed_next = next_first;
         fake.absorb_calls += 1;
         fake.prompt.extend_from_slice(token_ids);
         let token = Self::token(eos, &fake.prompt, 0);
@@ -5935,16 +6260,11 @@ mod tests {
         (0..len as i64).map(|at| first + at * 3).collect()
     }
 
-    /// With the flag the scheduler emits the same events in the same
-    /// steps, and the backend sees the same prefill chunks, batches,
-    /// forks, rounds and final slot states, as without it: long and short
-    /// requests arriving while others decode, a request that ends on its
-    /// first token, and a start group with a forked prefix, with and
-    /// without MTP, pipelined MTP and batched prefill. With the flag,
-    /// prefill steps really are finished by the following prefill step.
-    #[test]
-    fn overlapped_prefill_scheduler_matches_the_unflagged_one_step_for_step() {
-        let script = |step: usize, engine: &mut MockBatchedEngine| match step {
+    /// Long and short requests arriving while others decode, a request
+    /// that ends on its first token, and a start group with a forked
+    /// prefix.
+    fn mixed_load(step: usize, engine: &mut MockBatchedEngine) {
+        match step {
             0 => {
                 engine.submit(1, long_prompt(7, 19), 5).unwrap();
                 engine.submit(2, vec![11, 20, 21], 6).unwrap();
@@ -5963,10 +6283,22 @@ mod tests {
                     .collect();
                 engine.submit_group(members, &[13]).unwrap();
             }
-            9 => engine.submit(3, long_prompt(15, 9), 1).unwrap(),
-            40 => engine.submit(4, long_prompt(6, 26), 3).unwrap(),
+            9 => drop(engine.submit(3, long_prompt(15, 9), 1).unwrap()),
+            40 => drop(engine.submit(4, long_prompt(6, 26), 3).unwrap()),
             _ => {}
-        };
+        }
+    }
+
+    /// With the flag the scheduler emits the same events in the same
+    /// steps, and the backend sees the same prefill chunks, batches,
+    /// forks, rounds and final slot states, as without it: long and short
+    /// requests arriving while others decode, a request that ends on its
+    /// first token, and a start group with a forked prefix, with and
+    /// without MTP, pipelined MTP and batched prefill. With the flag,
+    /// prefill steps really are finished by the following prefill step.
+    #[test]
+    fn overlapped_prefill_scheduler_matches_the_unflagged_one_step_for_step() {
+        let script = mixed_load;
         for chunk in [4, 2] {
             for (mtp, pipeline) in [(0, false), (4, false), (4, true)] {
                 for batched_prefill in [false, true] {
@@ -6375,5 +6707,657 @@ mod tests {
                 .prefill_overlapped(&[], true)
                 .is_err()
         );
+    }
+
+    // ---- Prefix cache (Unit JJJJ, docs/prefix-cache.md) ----
+
+    const GRID: usize = 4;
+
+    /// Every scheduler mode on a prefill chunk of `GRID`, with and without
+    /// overlapped prefill.
+    fn cache_modes() -> Vec<(Mode, bool)> {
+        let mut modes = Vec::new();
+        for (mtp, pipeline) in [(0, false), (4, false), (4, true)] {
+            for batched_prefill in [false, true] {
+                for overlap in [false, true] {
+                    let mode = Mode {
+                        chunk: GRID,
+                        mtp,
+                        pipeline,
+                        batched_prefill,
+                    };
+                    modes.push((mode, overlap));
+                }
+            }
+        }
+        modes
+    }
+
+    const MTP: Mode = Mode {
+        chunk: GRID,
+        mtp: 4,
+        pipeline: false,
+        batched_prefill: false,
+    };
+
+    fn cache_scheduler(
+        max_batch: usize,
+        mode: Mode,
+        overlap: bool,
+        entries: usize,
+    ) -> MockBatchedEngine {
+        overlap_scheduler(max_batch, mode, overlap).with_prefix_cache(entries)
+    }
+
+    /// One request run alone to idle on `engine`: the cached tokens its
+    /// submit reported, its output, and its prefill chunk rows.
+    fn cached_turn(
+        engine: &mut MockBatchedEngine,
+        id: u64,
+        prompt: &[i64],
+        max_tokens: usize,
+    ) -> (usize, (Vec<i32>, Option<bool>), Vec<usize>) {
+        let logged = engine.backend().prefill_log.len();
+        let cached = engine.submit(id, prompt.to_vec(), max_tokens).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(engine, &mut outputs);
+        let rows = engine.backend().prefill_log[logged..]
+            .iter()
+            .map(|log| log.1)
+            .collect();
+        (cached, outputs.remove(&id).expect("turn output"), rows)
+    }
+
+    /// A conversation whose every turn resends the previous prompt plus
+    /// more: each turn's tokens and finish equal the same request with
+    /// the cache off, it prefills only the rows after the position the
+    /// previous turn left, on the chunk grid a fresh request uses there,
+    /// and it reports that position as its cached tokens. With one entry
+    /// the deeper copy replaces the shallower one.
+    #[test]
+    fn prefix_cache_turns_match_uncached_turns_and_prefill_only_the_new_rows() {
+        let turns = [(22, 64), (37, 2), (51, 64)];
+        for (mode, overlap) in cache_modes() {
+            for entries in [1, 2] {
+                let mut engine = cache_scheduler(2, mode, overlap, entries);
+                let mut position = 0;
+                for (turn, (len, cap)) in turns.into_iter().enumerate() {
+                    let context = format!("turn {turn} {mode:?} overlap={overlap} K={entries}");
+                    let prompt = long_prompt(7, len);
+                    let (cached, output, rows) =
+                        cached_turn(&mut engine, turn as u64 + 1, &prompt, cap);
+                    let (solo, solo_rows) = mode_solo(&prompt, cap, mode);
+                    assert_eq!(output, solo, "{context}");
+                    assert_eq!(cached, position, "{context}");
+                    assert_eq!(rows.iter().sum::<usize>(), len - position, "{context}");
+                    assert_eq!(rows, solo_rows[position / GRID..], "{context}");
+                    position = (len - 1) / GRID * GRID;
+                    assert_eq!(
+                        engine.backend().live_slots(),
+                        (turn + 1).min(entries),
+                        "{context}"
+                    );
+                    assert_eq!(engine.capacity(), 2, "{context}");
+                }
+                assert_eq!(
+                    engine.prefix_cache_stats(),
+                    PrefixCacheStats {
+                        hits: 2,
+                        misses: 1,
+                        evictions: 3 - entries as u64,
+                    },
+                    "{mode:?} overlap={overlap} K={entries}"
+                );
+                // Each copy came from the request's own slot at its position.
+                let copies: Vec<usize> = engine.backend().forks.iter().map(|fork| fork.2).collect();
+                assert_eq!(copies, [20, 20, 36, 36, 48], "{mode:?} overlap={overlap}");
+                // Three of them are cache copies: no pipeline group, no live count.
+                assert_eq!(
+                    engine.backend().retain_calls,
+                    3,
+                    "{mode:?} overlap={overlap}"
+                );
+            }
+        }
+    }
+
+    /// An entry at position P holds P + 1 tokens: the drafter absorbed row
+    /// P - 1 with token P. A prompt that shares exactly P tokens misses, one
+    /// that shares P + 1 hits, one that diverges earlier misses, and one
+    /// that ends at P has nothing left to prefill from there.
+    #[test]
+    fn prefix_cache_needs_one_shared_token_past_the_position() {
+        let base = long_prompt(7, 22);
+        let diverging = |shared: usize| {
+            let mut prompt = base[..shared].to_vec();
+            prompt.extend([900, 901, 902]);
+            prompt
+        };
+        for mode in [MTP, Mode { mtp: 0, ..MTP }] {
+            for (prompt, expect) in [
+                (diverging(20), 0),
+                (diverging(21), 20),
+                (diverging(22), 20),
+                (diverging(10), 0),
+                (base[..21].to_vec(), 20),
+                (base[..20].to_vec(), 0),
+            ] {
+                let mut engine = cache_scheduler(1, mode, false, 4);
+                assert_eq!(cached_turn(&mut engine, 1, &base, 64).0, 0);
+                let (cached, output, rows) = cached_turn(&mut engine, 2, &prompt, 64);
+                assert_eq!(cached, expect, "{} tokens {mode:?}", prompt.len());
+                assert_eq!(output, mode_solo(&prompt, 64, mode).0, "{mode:?}");
+                assert_eq!(rows.iter().sum::<usize>(), prompt.len() - expect);
+            }
+        }
+    }
+
+    /// With two entries on one conversation the deeper one is forked; a
+    /// prompt that leaves the conversation between them gets the shallow
+    /// one.
+    #[test]
+    fn prefix_cache_forks_the_deepest_entry_the_prompt_starts_with() {
+        let mut engine = cache_scheduler(1, MTP, false, 4);
+        let second = long_prompt(7, 37);
+        assert_eq!(cached_turn(&mut engine, 1, &long_prompt(7, 22), 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 2, &second, 64).0, 20);
+        let third = long_prompt(7, 51);
+        let (cached, output, _) = cached_turn(&mut engine, 3, &third, 64);
+        assert_eq!(cached, 36);
+        assert_eq!(output, mode_solo(&third, 64, MTP).0);
+        let mut branch = second[..30].to_vec();
+        branch.extend([900, 901]);
+        let (cached, output, _) = cached_turn(&mut engine, 4, &branch, 64);
+        assert_eq!(cached, 20);
+        assert_eq!(output, mode_solo(&branch, 64, MTP).0);
+    }
+
+    /// A hit makes its entry the most recently used, and a new prefix
+    /// evicts the least recently used one.
+    #[test]
+    fn prefix_cache_evicts_the_least_recently_used_entry() {
+        let mut engine = cache_scheduler(3, MTP, false, 2);
+        let (a, b, c) = (long_prompt(7, 22), long_prompt(8, 22), long_prompt(9, 22));
+        assert_eq!(cached_turn(&mut engine, 1, &a, 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 2, &b, 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 3, &a, 64).0, 20);
+        assert_eq!(
+            cached_turn(&mut engine, 4, &c, 64).0,
+            0,
+            "c takes b's place"
+        );
+        assert_eq!(engine.backend().live_slots(), 2);
+        assert_eq!(cached_turn(&mut engine, 5, &a, 64).0, 20, "a was used last");
+        assert_eq!(cached_turn(&mut engine, 6, &b, 64).0, 0, "b was evicted");
+        assert_eq!(
+            cached_turn(&mut engine, 7, &a, 64).0,
+            20,
+            "b took c's place"
+        );
+        assert_eq!(cached_turn(&mut engine, 8, &c, 64).0, 0);
+        assert_eq!(
+            engine.prefix_cache_stats(),
+            PrefixCacheStats {
+                hits: 3,
+                misses: 5,
+                evictions: 3,
+            }
+        );
+        assert_eq!(engine.backend().live_slots(), 2);
+    }
+
+    /// Two requests with one prompt, in flight together, leave one entry:
+    /// the second copy would only push an older prefix out.
+    #[test]
+    fn prefix_cache_keeps_one_entry_for_requests_that_share_a_prefix() {
+        for (mode, overlap) in cache_modes() {
+            let mut engine = cache_scheduler(2, mode, overlap, 2);
+            let (other, prompt) = (long_prompt(8, 22), long_prompt(7, 22));
+            cached_turn(&mut engine, 1, &other, 64);
+            engine.submit(2, prompt.clone(), 64).unwrap();
+            engine.submit(3, prompt.clone(), 64).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&2], outputs[&3]);
+            // Batched prefill steps the two together, and a shared step
+            // leaves no copy at all.
+            assert_eq!(
+                engine.backend().live_slots(),
+                if mode.batched_prefill { 1 } else { 2 },
+                "{mode:?} overlap={overlap}"
+            );
+            assert_eq!(engine.prefix_cache_stats().evictions, 0, "{mode:?}");
+            assert_eq!(cached_turn(&mut engine, 4, &other, 64).0, 20, "{mode:?}");
+        }
+    }
+
+    /// Two conversations take turns on a cache of two: each deeper copy
+    /// replaces its own conversation's entry, not the other one's, so
+    /// every turn after the first is a hit.
+    #[test]
+    fn prefix_cache_full_keeps_one_entry_per_conversation() {
+        let mut engine = cache_scheduler(2, MTP, false, 2);
+        let mut cached = Vec::new();
+        for (turn, len) in [22, 37, 51].into_iter().enumerate() {
+            for first in [7, 8] {
+                let id = (turn * 2) as u64 + first;
+                cached.push(cached_turn(&mut engine, id, &long_prompt(first as i64, len), 64).0);
+            }
+        }
+        assert_eq!(cached, [0, 0, 20, 20, 36, 36]);
+        assert_eq!(engine.prefix_cache_stats().evictions, 4);
+        assert_eq!(engine.backend().live_slots(), 2);
+    }
+
+    /// With the cache full and as many entries as `sm80-serve` allows
+    /// beside `max_batch`, `max_batch` requests are admitted together and
+    /// every one answers as it does alone: a copy taken at the limit gives
+    /// its slot back first.
+    #[test]
+    fn prefix_cache_full_still_admits_max_batch_requests() {
+        for (mode, overlap) in cache_modes() {
+            let mut engine = cache_scheduler(14, mode, overlap, 2);
+            let (a, b) = (long_prompt(7, 22), long_prompt(8, 22));
+            cached_turn(&mut engine, 100, &a, 64);
+            cached_turn(&mut engine, 101, &b, 64);
+            assert_eq!(engine.backend().live_slots(), 2);
+            assert_eq!(engine.capacity(), 14);
+            let mut prompts = vec![long_prompt(7, 30), long_prompt(8, 27)];
+            prompts.extend((0..12).map(|at| long_prompt(20 + at, 9 + at as usize)));
+            for (prompt, id) in prompts.iter().zip(1u64..) {
+                let cached = engine.submit(id, prompt.clone(), 64).unwrap();
+                assert_eq!(cached, if id <= 2 { 20 } else { 0 }, "{mode:?}");
+            }
+            assert_eq!(engine.capacity(), 0);
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            for (prompt, id) in prompts.iter().zip(1u64..) {
+                assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0, "{id} {mode:?}");
+            }
+            assert_eq!(
+                engine.backend().live_slots(),
+                2,
+                "{mode:?} overlap={overlap}"
+            );
+            assert_eq!(engine.capacity(), 14);
+        }
+    }
+
+    /// A scheduler built past `sm80-serve`'s check (16 requests and two
+    /// entries cannot all hold one of the 16 slots) still never admits a
+    /// request it has no slot for: entries count against capacity.
+    #[test]
+    fn prefix_cache_entries_count_against_capacity() {
+        let mut engine = cache_scheduler(16, MTP, false, 2);
+        cached_turn(&mut engine, 100, &long_prompt(7, 22), 64);
+        cached_turn(&mut engine, 101, &long_prompt(8, 22), 64);
+        assert_eq!(engine.capacity(), 14);
+        let prompts: Vec<_> = (0..14).map(|at| long_prompt(20 + at, 9)).collect();
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            engine.submit(id, prompt.clone(), 64).unwrap();
+        }
+        assert_eq!(engine.capacity(), 0);
+        assert_eq!(engine.submit(99, vec![5, 6], 4).unwrap_err().status, 500);
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, MTP).0, "{id}");
+        }
+    }
+
+    /// With every slot held by a request no copy is taken and no request
+    /// waits for one; the same prompt, with a slot to spare, leaves one.
+    #[test]
+    fn prefix_cache_skips_a_copy_when_no_slot_is_free() {
+        let mut engine = cache_scheduler(16, MTP, false, 1);
+        let prompts: Vec<_> = (0..16).map(|at| long_prompt(20 + at, 10)).collect();
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            engine.submit(id, prompt.clone(), 64).unwrap();
+        }
+        // Two steps take the first request to its copy position, 8.
+        let mut events = Vec::new();
+        engine.step(&mut events).unwrap();
+        engine.step(&mut events).unwrap();
+        assert_eq!(engine.backend().prefill_log, [(0, 4), (0, 4)]);
+        assert_eq!(engine.backend().fork_calls, 0);
+        let mut outputs = std::collections::HashMap::new();
+        for event in events {
+            if let BatchEvent::Token { id, token } = event {
+                outputs
+                    .entry(id)
+                    .or_insert((Vec::new(), None))
+                    .0
+                    .push(token);
+            }
+        }
+        run_to_idle(&mut engine, &mut outputs);
+        for (prompt, id) in prompts.iter().zip(1u64..) {
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, MTP).0, "{id}");
+        }
+        assert_eq!(cached_turn(&mut engine, 50, &prompts[0], 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 51, &prompts[0], 64).0, 8);
+        assert_eq!(engine.backend().live_slots(), 1);
+    }
+
+    /// A prefill step that carries two requests leaves no copy of either:
+    /// the kernels round by the step's flattened row count, and row packing
+    /// can cut a chunk off the grid. Neither request is stopped for a copy,
+    /// so the chunks are those of the cache-off run. A request prefilled
+    /// alone at the same chunk size leaves its copy.
+    #[test]
+    fn prefix_cache_keeps_no_copy_from_a_shared_prefill_step() {
+        // (chunk, prompt length, rows of the first and last step, position)
+        for (chunk, len, first, last, at) in [
+            (40, 100, [40, 40], vec![20, 20], 80),
+            (50, 120, [50, 30], vec![10], 100),
+        ] {
+            let mode = Mode {
+                chunk,
+                batched_prefill: true,
+                ..MTP
+            };
+            let prompts = [long_prompt(7, len), long_prompt(8, len)];
+            let run = |entries: usize| {
+                let mut engine = cache_scheduler(2, mode, false, entries);
+                for (prompt, id) in prompts.iter().zip(1u64..) {
+                    engine.submit(id, prompt.clone(), 64).unwrap();
+                }
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                for (prompt, id) in prompts.iter().zip(1u64..) {
+                    assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0, "{id}");
+                }
+                (engine.backend().prefill_batch_rows.clone(), engine)
+            };
+            let (rows, mut engine) = run(2);
+            assert_eq!(rows[0], first, "chunk {chunk}");
+            assert_eq!(rows.last(), Some(&last), "chunk {chunk}");
+            assert_eq!(rows, run(0).0, "chunk {chunk}");
+            assert_eq!(engine.backend().fork_calls, 0, "chunk {chunk}");
+            assert_eq!(engine.backend().live_slots(), 0, "chunk {chunk}");
+
+            assert_eq!(cached_turn(&mut engine, 3, &prompts[0], 64).0, 0);
+            assert_eq!(engine.backend().retain_calls, 1, "chunk {chunk}");
+            assert_eq!(engine.backend().forks.len(), 1, "chunk {chunk}");
+            assert_eq!(engine.backend().forks[0].2, at, "chunk {chunk}");
+            assert_eq!(cached_turn(&mut engine, 4, &prompts[0], 64).0, at);
+        }
+    }
+
+    /// A prompt that branches below an entry leaves its own entry: the
+    /// deeper one is no use to the branch's next turn.
+    #[test]
+    fn prefix_cache_keeps_a_copy_of_a_branch_below_a_deeper_entry() {
+        let mut engine = cache_scheduler(1, MTP, false, 2);
+        let base = long_prompt(7, 51);
+        assert_eq!(cached_turn(&mut engine, 1, &base, 64).0, 0);
+        let mut branch = base[..46].to_vec();
+        branch.extend([900, 901]);
+        assert_eq!(cached_turn(&mut engine, 2, &branch, 64).0, 0);
+        branch.extend([902, 903, 904, 905, 906]);
+        let (cached, output, _) = cached_turn(&mut engine, 3, &branch, 64);
+        assert_eq!(cached, 44);
+        assert_eq!(output, mode_solo(&branch, 64, MTP).0);
+        assert_eq!(cached_turn(&mut engine, 4, &base, 64).0, 48);
+    }
+
+    /// A source that is cancelled before its copy position leaves nothing.
+    /// One cancelled in the step that took the copy leaves a whole entry.
+    /// A copy that fails is skipped and the request answers as usual. A
+    /// failed fork of an entry falls back to a fresh slot.
+    #[test]
+    fn prefix_cache_source_cancel_or_failed_copy_leaves_no_slot_and_no_broken_entry() {
+        let (prompt, next) = (long_prompt(7, 22), long_prompt(7, 37));
+        for (mode, overlap) in cache_modes() {
+            let context = format!("{mode:?} overlap={overlap}");
+            let solo_next = mode_solo(&next, 64, mode).0;
+
+            let mut engine = cache_scheduler(2, mode, overlap, 2);
+            engine.submit(1, prompt.clone(), 64).unwrap();
+            for _ in 0..4 {
+                step_events(&mut engine);
+            }
+            engine.cancel(1).unwrap();
+            assert_eq!(engine.backend().live_slots(), 0, "{context}");
+            assert_eq!(cached_turn(&mut engine, 2, &next, 64).0, 0, "{context}");
+
+            let mut engine = cache_scheduler(2, mode, overlap, 2);
+            engine.submit(1, prompt.clone(), 64).unwrap();
+            for _ in 0..5 {
+                step_events(&mut engine);
+            }
+            engine.cancel(1).unwrap();
+            assert_eq!(engine.backend().live_slots(), 1, "{context}");
+            let (cached, output, _) = cached_turn(&mut engine, 2, &next, 64);
+            assert_eq!((cached, &output), (20, &solo_next), "{context}");
+
+            let mut engine = cache_scheduler(2, mode, overlap, 2);
+            engine.backend_mut().fail_fork_on_call = Some(1);
+            let (_, output, rows) = cached_turn(&mut engine, 1, &prompt, 64);
+            let (solo, solo_rows) = mode_solo(&prompt, 64, mode);
+            assert_eq!((output, rows), (solo, solo_rows), "{context}");
+            assert_eq!(engine.backend().live_slots(), 0, "{context}");
+            assert_eq!(cached_turn(&mut engine, 2, &next, 64).0, 0, "{context}");
+            assert_eq!(engine.backend().live_slots(), 1, "{context}");
+
+            let mut engine = cache_scheduler(2, mode, overlap, 2);
+            cached_turn(&mut engine, 1, &prompt, 64);
+            engine.backend_mut().fail_fork_on_call = Some(2);
+            let (cached, output, rows) = cached_turn(&mut engine, 2, &next, 64);
+            assert_eq!((cached, &output), (0, &solo_next), "{context}");
+            assert_eq!(rows.iter().sum::<usize>(), next.len(), "{context}");
+        }
+    }
+
+    /// A failed step kills the engine: every retained slot is released
+    /// with it, the requests' slots still release, and nothing is cached
+    /// for whoever uses the scheduler afterwards. Here the step that
+    /// fails is the one that reaches the copy position.
+    #[test]
+    fn prefix_cache_is_released_when_a_step_fails() {
+        let (kept, prompt) = (long_prompt(8, 22), long_prompt(7, 22));
+        for (mode, overlap) in cache_modes() {
+            let context = format!("{mode:?} overlap={overlap}");
+            let mut engine = cache_scheduler(2, mode, overlap, 2);
+            cached_turn(&mut engine, 1, &kept, 64);
+            assert_eq!(engine.backend().live_slots(), 1, "{context}");
+            let calls = engine.backend().prefill_calls;
+            engine.backend_mut().fail_prefill_on_call = Some(calls + 5);
+            engine.submit(2, prompt.clone(), 64).unwrap();
+            let mut events = Vec::new();
+            let failed = (0..100).any(|_| engine.step(&mut events).is_err());
+            assert!(failed, "{context}");
+            engine.cancel(2).unwrap();
+            assert_eq!(engine.backend().live_slots(), 0, "{context}");
+            assert_eq!(engine.capacity(), 2, "{context}");
+            engine.backend_mut().fail_prefill_on_call = None;
+            let (cached, output, _) = cached_turn(&mut engine, 3, &long_prompt(8, 30), 64);
+            assert_eq!(cached, 0, "{context}");
+            assert_eq!(output, mode_solo(&long_prompt(8, 30), 64, mode).0);
+        }
+    }
+
+    /// Shutdown and a dead worker both drop the engine, which gives the
+    /// retained slots back.
+    #[test]
+    fn prefix_cache_slots_are_released_when_the_engine_is_dropped() {
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut engine = cache_scheduler(2, MTP, false, 2);
+        engine.backend_mut().shared_released = Some(Arc::clone(&released));
+        cached_turn(&mut engine, 1, &long_prompt(7, 22), 64);
+        cached_turn(&mut engine, 2, &long_prompt(8, 22), 64);
+        assert_eq!(engine.backend().live_slots(), 2);
+        assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 2);
+        drop(engine);
+        assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    /// A request that continues an entry arrives while another request's
+    /// prefill chunk is staged: the staged step is drained before the
+    /// entry is forked, and both requests answer as they do alone.
+    #[test]
+    fn prefix_cache_fork_at_admission_drains_a_staged_prefill_step() {
+        for mode in [MTP, Mode { mtp: 0, ..MTP }] {
+            let mut engine = cache_scheduler(3, mode, true, 2);
+            cached_turn(&mut engine, 1, &long_prompt(7, 22), 64);
+            let (other, next) = (long_prompt(50, 41), long_prompt(7, 37));
+            engine.submit(2, other.clone(), 64).unwrap();
+            step_events(&mut engine);
+            step_events(&mut engine);
+            assert!(engine.backend().prefill_staged.is_some());
+            assert_eq!(engine.submit(3, next.clone(), 64).unwrap(), 20);
+            assert!(engine.backend().prefill_staged.is_none());
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&2], mode_solo(&other, 64, mode).0, "{mode:?}");
+            assert_eq!(outputs[&3], mode_solo(&next, 64, mode).0, "{mode:?}");
+        }
+    }
+
+    /// Requests that continue retained prefixes while others prefill and
+    /// decode, a start group among them, each answer as they do alone in
+    /// every mode, and afterwards only retained slots are live. Two solo
+    /// turns leave the prefixes first: under batched prefill the load's
+    /// own requests share steps and leave none.
+    #[test]
+    fn prefix_cache_under_concurrent_load_matches_solo_runs() {
+        let singles: [(usize, u64, Vec<i64>, usize); 7] = [
+            (0, 1, long_prompt(7, 22), 5),
+            (0, 2, vec![11, 20, 21], 6),
+            (3, 3, long_prompt(9, 30), 64),
+            (16, 4, long_prompt(7, 37), 64),
+            (17, 5, long_prompt(50, 41), 3),
+            (19, 6, long_prompt(9, 45), 1),
+            (21, 7, long_prompt(7, 51), 64),
+        ];
+        let group = branch_prompts(13, 3);
+        let group_caps = [4, 1, 3];
+        for (mode, overlap) in cache_modes() {
+            let context = format!("{mode:?} overlap={overlap}");
+            let mut engine = cache_scheduler(8, mode, overlap, 2);
+            cached_turn(&mut engine, 100, &long_prompt(7, 22), 5);
+            cached_turn(&mut engine, 101, &long_prompt(9, 10), 5);
+            let steps = overlap_run(&mut engine, 21, &|step, engine| {
+                for (at, id, prompt, cap) in &singles {
+                    if *at == step {
+                        engine.submit(*id, prompt.clone(), *cap).unwrap();
+                    }
+                }
+                if step == 6 {
+                    let members = group
+                        .iter()
+                        .zip(group_caps)
+                        .zip(10u64..)
+                        .map(|((prompt, max_tokens), id)| GroupMember {
+                            id,
+                            prompt_ids: prompt.clone(),
+                            max_tokens,
+                        })
+                        .collect();
+                    engine.submit_group(members, &[13]).unwrap();
+                }
+            });
+            let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+                std::collections::HashMap::new();
+            for event in steps.into_iter().flatten() {
+                match event {
+                    BatchEvent::Token { id, token } => outputs.entry(id).or_default().0.push(token),
+                    BatchEvent::Finished { id, stop } => {
+                        outputs.entry(id).or_default().1 = Some(stop)
+                    }
+                    BatchEvent::Failed { id, .. } => panic!("request {id} failed: {context}"),
+                }
+            }
+            for (_, id, prompt, cap) in &singles {
+                assert_eq!(
+                    outputs[id],
+                    mode_solo(prompt, *cap, mode).0,
+                    "{id} {context}"
+                );
+            }
+            for ((prompt, cap), id) in group.iter().zip(group_caps).zip(10u64..) {
+                assert_eq!(
+                    outputs[&id],
+                    mode_solo(prompt, cap, mode).0,
+                    "{id} {context}"
+                );
+            }
+            let stats = engine.prefix_cache_stats();
+            assert_eq!(stats.hits + stats.misses, 9, "{context}");
+            assert!(stats.hits >= 2, "{stats:?} {context}");
+            assert_eq!(engine.backend().live_slots(), 2, "{context}");
+            assert_eq!(engine.capacity(), 8, "{context}");
+        }
+    }
+
+    /// Start groups neither use nor feed the cache: with it on, a group's
+    /// steps, prefill chunks and forks are those of the same group with
+    /// it off, and no slot stays behind.
+    #[test]
+    fn prefix_cache_leaves_start_groups_alone() {
+        for (mode, overlap) in cache_modes() {
+            let run = |entries: usize| {
+                let mut engine = cache_scheduler(4, mode, overlap, entries);
+                let prompts = branch_prompts(23, 3);
+                engine
+                    .submit_group(group_of(&prompts, &[64, 1, 3]), &[23])
+                    .unwrap();
+                let steps = overlap_run(&mut engine, 0, &|_, _| {});
+                let backend = engine.backend();
+                (
+                    steps,
+                    backend.prefill_log.clone(),
+                    backend.forks.clone(),
+                    backend.live_slots(),
+                    engine.prefix_cache_stats(),
+                )
+            };
+            let with_cache = run(2);
+            assert_eq!(with_cache, run(0), "{mode:?} overlap={overlap}");
+            assert_eq!(with_cache.3, 0);
+            assert_eq!(with_cache.4, PrefixCacheStats::default());
+        }
+    }
+
+    /// With the cache off, the mixed-load scenario gives the trace it gave
+    /// on the commit before the cache existed (52bd546, where these
+    /// digests were recorded with this same function): every step's
+    /// events, every prefill chunk and batch, every fork and MTP round.
+    #[test]
+    fn prefix_cache_off_keeps_the_trace_recorded_before_the_cache_existed() {
+        let recorded: [u64; 12] = [
+            13468355146886997493,
+            13468355146886997493,
+            2153938708327463805,
+            2153938708327463805,
+            11063840403639294626,
+            11063840403639294626,
+            7048147454604749526,
+            7048147454604749526,
+            14143561841734126102,
+            14143561841734126102,
+            9454231587599917498,
+            9454231587599917498,
+        ];
+        let mut digests = Vec::new();
+        for (mode, overlap) in cache_modes() {
+            let mut engine = overlap_scheduler(8, mode, overlap);
+            let steps = overlap_run(&mut engine, 40, &mixed_load);
+            let backend = engine.backend();
+            let trace = format!(
+                "{steps:?}{:?}{:?}{:?}{:?}{}{}",
+                backend.prefill_log,
+                backend.prefill_batch_rows,
+                backend.forks,
+                backend.round_accepts,
+                backend.admitted,
+                backend.released
+            );
+            // FNV-1a: stable across toolchains, unlike `DefaultHasher`.
+            digests.push(trace.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            }));
+        }
+        assert_eq!(digests, recorded);
     }
 }
