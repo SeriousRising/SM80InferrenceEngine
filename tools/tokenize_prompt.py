@@ -85,8 +85,28 @@ class Markers:
                 ids.append(self.ids[piece])
             elif piece:
                 piece = re.sub(SENT + "(.)", lambda m: self.back.get(m.group(1), m.group(0)), piece, flags=re.S)
-                ids += self.tokenizer.encode(piece, add_special_tokens=False, split_special_tokens=True)
+                ids += plain_encode(self.tokenizer, piece)
         return ids
+
+
+_PLAIN = {}
+
+
+def plain_encode(tokenizer, text):
+    """Ids of text with no added token matched.
+
+    `split_special_tokens=True` is not enough: it still matches the added tokens that are not
+    flagged special (<think>, <tool_call>, <tool_response>, <|fim_prefix|>, ...). A copy of the
+    backend tokenizer without added tokens cannot match any.
+    """
+    plain = _PLAIN.get(id(tokenizer))
+    if plain is None:
+        from tokenizers import Tokenizer
+
+        data = json.loads(tokenizer.backend_tokenizer.to_str())
+        data["added_tokens"] = []
+        plain = _PLAIN[id(tokenizer)] = Tokenizer.from_str(json.dumps(data))
+    return plain.encode(text, add_special_tokens=False).ids
 
 
 def arguments():

@@ -13,6 +13,9 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("tokenize_prompt", Path(__file__).resolve().parents[1] / "tools/tokenize_prompt.py")
 tokenize = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(tokenize)
+# The real plain_encode copies the backend tokenizer without added tokens; the fake tokenizers
+# below model that copy with their split_special_tokens flag.
+tokenize.plain_encode = lambda tokenizer, text: tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
 
 
 class Tokenizer:
@@ -35,7 +38,7 @@ MARKERS = {"<|im_start|>": 1000, "<|im_end|>": 1001, "<think>": 1002, "</think>"
 
 
 class MarkerTokenizer:
-    """Markers are single ids unless split_special_tokens; any other character is its code point."""
+    """Markers are single ids unless split_special_tokens (the plain copy); any other character is its code point."""
 
     def __init__(self):
         self.calls = []

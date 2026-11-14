@@ -2,7 +2,15 @@
 
 ## 2026-11-14: quoted chat markers stay text (Unit OOOO, PR open)
 
-`encode_chat` tokenized the rendered prompt with added-token parsing, so a message that quoted `<|im_end|>`, `<|im_start|>`, `<tool_call>` or `</think>` got the control ids inside its turn (measured on the running server: 248046, 248045, 248058, 248069). `tools/tokenize_prompt.py` now replaces every added-token string in request strings (content, `reasoning_content`, tool-call names and arguments, tool results, `tools`) with sentinels before the template runs, renders as text, and tokenizes piece by piece: the template's own markers as their ids, everything else with `split_special_tokens=True`. A request with no marker in its strings, or a partial marker at a string edge, still goes through the unchanged `apply_chat_template(tokenize=True)` call. Template protocol: a user turn that is wholly `<tool_response>` blocks keeps its boundary tags (the template's multi-step check reads them; clients that replay tool results as user turns need it); the template does not parse `<think>` out of assistant `content`, so that stays protected. Unit tests pass with a fake tokenizer; `tools/check_content_markers.py` against the real tokenizer: not run yet. The running server needs a helper restart to pick it up.
+`encode_chat` tokenized the rendered prompt with added-token parsing, so a message that quoted `<|im_end|>`, `<|im_start|>`, `<tool_call>` or `</think>` got the control ids inside its turn (measured on the running server: 248046, 248045, 248058, 248069). `tools/tokenize_prompt.py` now replaces every added-token string in request strings (content, `reasoning_content`, tool-call names and arguments, tool results, `tools`) with sentinels before the template runs, renders as text, and tokenizes piece by piece: the template's own markers as their ids, everything else with a copy of the backend tokenizer that has no added tokens.
+
+- A request with no marker in its strings takes the unchanged `apply_chat_template(tokenize=True)` call, so its ids are today's.
+- A user turn that is wholly `<tool_response>` blocks keeps its boundary tags, because the template's multi-step check reads them; the insides are protected.
+- `split_special_tokens=True` was not enough: with the real tokenizer it still matched the 12 added tokens that are not flagged special (`<think>`, `<tool_call>`, `<tool_response>`, `<|fim_prefix|>` and others). The fake tokenizer in the unit tests could not show that.
+- Real tokenizer, VM131 tokenizer image, CPU only: `tools/check_content_markers.py` 65 of 65 cases pass (ordinary conversations give identical ids; each of the 33 added tokens quoted in user content adds no control id; edge cases).
+- Cost on a 994,437-character prompt (302,306 tokens): 0.71 s against 0.68 s, plus 1.2 s once per helper process to build the plain tokenizer.
+- That long benchmark prefix itself quoted 12 markers: it carried 17 control ids before and 5 now. Baselines taken on it before this unit used the old ids.
+- Not done here: the reply side (the thinking and tool-call splitters still react to tags the model writes as plain text). The running server needs a tokenizer-helper restart to pick this up.
 
 ## 2026-11-14: Kernel Agent Eval on this engine (57 runs, composite 66.7, rank 16 of 24)
 
