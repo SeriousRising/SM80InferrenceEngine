@@ -989,6 +989,13 @@ fn admit_job(
     if !send(Event::Started { prompt_tokens }) {
         return AdmitOutcome::Rejected;
     }
+    if request.sampling.temperature > 0.0 {
+        // Carries the seed drawn for a request that sent none, so a reply can be reproduced.
+        eprintln!(
+            "sm80-serve sampling: prompt_tokens={prompt_tokens} {:?}",
+            request.sampling
+        );
+    }
     match engine.submit_sampled(id, prompt_ids, max_tokens, request.sampling) {
         Ok(cached_tokens) => {
             // Hand text delivery to the detokenization thread. This
@@ -1204,6 +1211,15 @@ fn admit_group(
         .collect();
     let first_id = *next_id;
     *next_id += members.len() as u64;
+    for member in &members {
+        let sampling = member.job.request.sampling;
+        if sampling.temperature > 0.0 {
+            eprintln!(
+                "sm80-serve sampling: prompt_tokens={} {sampling:?}",
+                member.prompt_ids.len()
+            );
+        }
+    }
     let submitted = members
         .iter()
         .zip(first_id..)

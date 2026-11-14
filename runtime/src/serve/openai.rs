@@ -573,7 +573,12 @@ fn request_sampling(
     let top_p = checked("top_p", |p| p > 0.0 && p <= 1.0, "above 0 and at most 1")?;
     let presence = checked("presence_penalty", |p| p.abs() <= 2.0, "between -2 and 2")?;
     let frequency = checked("frequency_penalty", |p| p.abs() <= 2.0, "between -2 and 2")?;
-    let repetition = checked("repetition_penalty", |p| p > 0.0, "above 0")?;
+    // Bounded so the f32 cast stays finite: an infinite penalty times a zero logit is NaN.
+    let repetition = checked(
+        "repetition_penalty",
+        |p| p > 0.0 && p <= 100.0,
+        "above 0 and at most 100",
+    )?;
     // vLLM/OpenAI conventions: -1 or 0 turns top-k off.
     let top_k = match obj.get("top_k").filter(|value| !value.is_null()) {
         None => None,

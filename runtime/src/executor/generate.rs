@@ -1925,8 +1925,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         request: BatchedRequest,
         sampling: super::sample::Sampling,
+        reply_start: usize,
     ) -> Result<(), ExecutorError> {
-        self.rank1.set_sampling(request.rank1, sampling)
+        self.rank1
+            .set_sampling(request.rank1, sampling, reply_start)
     }
 
     /// Best-effort page-in of this request's next verify rows while its

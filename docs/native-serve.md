@@ -59,7 +59,7 @@ check: `docs/sampling.md`.
 | `top_k` | an integer of -1 or more; -1 and 0 turn it off | `--top-k` (default 64) |
 | `seed` | an integer | a fresh seed per request |
 | `presence_penalty`, `frequency_penalty` | -2 to 2 | 0 |
-| `repetition_penalty` | above 0 | 1 |
+| `repetition_penalty` | above 0, at most 100 | 1 |
 
 - **`top_k` is at most 64.** The device hands the sampler the 64 largest
   logits of a row. A `top_k` above 64, or off, means 64, and `top_p`

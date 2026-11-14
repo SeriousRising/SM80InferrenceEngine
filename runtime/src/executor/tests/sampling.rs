@@ -80,7 +80,7 @@ fn sampled_verify_step_adds_lm_topk_and_draws_from_its_candidates() {
             seed: 11,
             ..Sampling::GREEDY
         };
-        generator.set_sampling(a, sampling).unwrap();
+        generator.set_sampling(a, sampling, 3).unwrap();
         // The argmax ids say a accepts everything; its candidates say rows
         // 0 and 1 match the drafts and row 2 draws 5, so a emits [1, 2, 5].
         queue_verify_argmax(&generator, &argmax);
@@ -177,7 +177,7 @@ fn sampled_verify_step_adds_lm_topk_and_draws_from_its_candidates() {
 
         // A greedy request beside none: back to the first launch list, and
         // the argmax ids again decide.
-        generator.set_sampling(a, Sampling::GREEDY).unwrap();
+        generator.set_sampling(a, Sampling::GREEDY, 3).unwrap();
         queue_verify_argmax(&generator, &argmax);
         mock::clear_launches();
         let outcomes = generator
@@ -209,7 +209,7 @@ fn prefill_and_decode_tokens_sample_and_release_forgets_the_sampler() {
         seed: 5,
         ..Sampling::GREEDY
     };
-    generator.set_sampling(a, sampling).unwrap();
+    generator.set_sampling(a, sampling, 3).unwrap();
     // A lone prefill step downloads and draws its last row only.
     queue_topk_from(&generator, 2, &[&[(4, 0.0)]]);
     mock::clear_launches();
@@ -241,6 +241,67 @@ fn prefill_and_decode_tokens_sample_and_release_forgets_the_sampler() {
     generator.release(reused).unwrap();
 }
 
+/// A sampled request that is second in the batch reads its own candidate
+/// rows, a draft the round rejected is not counted as part of the reply,
+/// and the prompt tokens of a short last prefill chunk (which runs as a
+/// decode step) are not counted either.
+#[test]
+fn sampled_rows_follow_the_request_and_count_only_its_committed_reply() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator_opts(&ctx0, &ctx1, false, false, true);
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    let sampling = Sampling {
+        temperature: 1.0,
+        presence_penalty: 100.0,
+        seed: 11,
+        ..Sampling::GREEDY
+    };
+    generator.set_sampling(a, sampling, 3).unwrap();
+    generator.prefill_chunk_mtp(b, &[1, 2, 3]).unwrap();
+    // The prompt holds 1; the first reply token may still be 1.
+    // A three-token chunk with drafts wanted runs as a decode step over all its rows.
+    queue_topk(&generator, &[&[], &[], &[(1, 50.0), (4, 0.0)]]);
+    let first = generator.prefill_chunk_mtp(a, &[1, 2, 3]).unwrap();
+    assert_eq!(first.next_token, 1);
+
+    // b first, a second: a's candidates are head rows 5..10. Rows 0 and 1
+    // match the drafts and row 2 draws 5, so a emits [1, 2, 5] and the
+    // drafts 3 and 4 are rejected.
+    let (drafts, other) = ([1, 2, 3, 4], [5, 6, 7, 0]);
+    let argmax = [5, 6, 7, 0, 6, 1, 2, 3, 4, 6];
+    queue_verify_argmax(&generator, &argmax);
+    let only = |id: i32| vec![(id, 0.0_f32)];
+    let (r0, r1, r2) = (only(1), only(2), only(5));
+    queue_topk(
+        &generator,
+        &[&[], &[], &[], &[], &[], &r0, &r1, &r2, &[], &[]],
+    );
+    let outcomes = generator
+        .verify_step(&[(b, 6, &other), (a, 6, &drafts)])
+        .unwrap();
+    assert_eq!(outcomes[0].accepted.emitted, [5, 6, 7, 0, 6], "greedy b");
+    assert_eq!(outcomes[1].accepted.emitted, [1, 2, 5]);
+
+    // Next round: 3 was only a rejected draft, so it is still free to be
+    // drawn; 2 is in the committed reply and is not.
+    queue_verify_argmax(&generator, &argmax);
+    let r0 = vec![(3, 50.0_f32), (0, 0.0)];
+    let r1 = vec![(2, 50.0_f32), (7, 0.0)];
+    queue_topk(
+        &generator,
+        &[&[], &[], &[], &[], &[], &r0, &r1, &[], &[], &[]],
+    );
+    let outcomes = generator
+        .verify_step(&[(b, 6, &other), (a, 5, &[3, 4, 4, 4])])
+        .unwrap();
+    assert_eq!(outcomes[1].accepted.emitted, [3, 7]);
+    generator.release(a).unwrap();
+    generator.release(b).unwrap();
+}
+
 #[test]
 fn sampling_needs_a_final_head_executor() {
     let ctx = context();
@@ -256,6 +317,6 @@ fn sampling_needs_a_final_head_executor() {
         temperature: 1.0,
         ..Sampling::GREEDY
     };
-    let error = executor.set_sampling(request, warm).unwrap_err();
+    let error = executor.set_sampling(request, warm, 0).unwrap_err();
     assert!(error.to_string().contains("final_head"), "{error}");
 }

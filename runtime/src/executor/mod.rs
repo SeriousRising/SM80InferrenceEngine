@@ -3840,6 +3840,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         request: Request,
         sampling: sample::Sampling,
+        reply_start: usize,
     ) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
@@ -3864,7 +3865,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 host_ids: self.context.allocate_pinned(rows)?,
             });
         }
-        self.samplers[index] = Some(sample::SlotSampler::new(sampling));
+        self.samplers[index] = Some(sample::SlotSampler::new(sampling, reply_start as u64));
         Ok(())
     }
 
@@ -4223,19 +4224,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if self.topk_check_logits.is_some() {
                     self.check_topk(slot, first, rows, logits, ids)?;
                 }
-                let inputs: &[i64] = if prefill {
-                    &[]
-                } else {
-                    &self.slots[slot].step_tokens[..token_count]
-                };
                 // Row r's input sits at absolute index position + 1 + r; it yields the next one.
-                let position = (self.slots[slot].position + 2) as u64 + first as u64;
                 let sampled = sampler.rows(
                     logits,
                     ids,
                     &greedy.as_slice()?[row..row + rows],
-                    inputs,
-                    position,
+                    &self.slots[slot].step_tokens[..token_count],
+                    (self.slots[slot].position + 1) as u64,
+                    first,
                 );
                 next_token = sampled.last().copied();
                 if !argmax.is_empty() {
@@ -7889,9 +7885,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot.ngram_context.copy_from_slice(&context);
         }
         let slot = &mut self.slots[index];
-        // A decode step's committed inputs are reply tokens; prefill rows are the prompt.
-        if !prefill && let Some(sampler) = &mut self.samplers[index] {
-            sampler.commit(&slot.step_tokens[..=accepted]);
+        // The sampler counts the reply tokens among them; a prefill chunk has none.
+        if let Some(sampler) = &mut self.samplers[index] {
+            sampler.commit(&slot.step_tokens[..=accepted], (slot.position + 1) as u64);
         }
         slot.recurrent_index = if prefill { 0 } else { accepted };
         slot.position += accepted as i64 + 1;

@@ -150,40 +150,53 @@ pub fn candidates_match(values: &[f32], logits: &[f32], ids: &[i32]) -> bool {
 #[derive(Clone, Debug)]
 pub struct SlotSampler {
     sampling: Sampling,
+    /// Absolute index of the first reply token (the prompt's length). A
+    /// short last prefill chunk runs as a decode step, so the step kind
+    /// cannot tell prompt tokens from reply tokens; the index can.
+    reply_start: u64,
     counts: HashMap<i32, u32>,
 }
 
 impl SlotSampler {
-    pub fn new(sampling: Sampling) -> Self {
+    pub fn new(sampling: Sampling, reply_start: u64) -> Self {
         Self {
             sampling,
+            reply_start,
             counts: HashMap::new(),
         }
     }
 
-    /// Samples consecutive head rows of one step: row `i` yields the token
-    /// at `position + i`. `inputs` holds the reply tokens the step feeds,
-    /// row by row (the current token, then the drafts), so row `i` also
-    /// counts `inputs[..=i]`; a prefill step passes none.
+    /// The reply tokens among `inputs`, whose first sits at absolute index `at`.
+    fn reply<'a>(&self, inputs: &'a [i64], at: u64) -> &'a [i64] {
+        let prompt = self.reply_start.saturating_sub(at).min(inputs.len() as u64);
+        &inputs[prompt as usize..]
+    }
+
+    /// Samples the head rows `first..` of one step. `inputs` holds every
+    /// token the step feeds, row by row, the first at absolute index `at`;
+    /// row `r` yields the token at `at + r + 1` and counts the reply
+    /// tokens among `inputs[..=r]` (the current token, then the drafts).
     pub fn rows(
         &self,
         logits: &[f32],
         ids: &[i32],
         argmax: &[i32],
         inputs: &[i64],
-        position: u64,
+        at: u64,
+        first: usize,
     ) -> Vec<i32> {
         argmax
             .iter()
             .enumerate()
             .map(|(row, &argmax)| {
-                let fed = &inputs[..inputs.len().min(row + 1)];
+                let step_row = first + row;
+                let fed = self.reply(&inputs[..inputs.len().min(step_row + 1)], at);
                 sample(
                     &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX],
                     &ids[row * TOP_K_MAX..(row + 1) * TOP_K_MAX],
                     argmax,
                     &self.sampling,
-                    position + row as u64,
+                    at + step_row as u64 + 1,
                     |id| {
                         self.counts.get(&id).copied().unwrap_or(0)
                             + fed.iter().filter(|fed| **fed == i64::from(id)).count() as u32
@@ -193,9 +206,10 @@ impl SlotSampler {
             .collect()
     }
 
-    /// Counts the reply tokens a decode step committed.
-    pub fn commit(&mut self, tokens: &[i64]) {
-        for token in tokens {
+    /// Counts the reply tokens among a step's committed inputs, the first
+    /// of which sits at absolute index `at`.
+    pub fn commit(&mut self, tokens: &[i64], at: u64) {
+        for token in self.reply(tokens, at) {
             *self.counts.entry(*token as i32).or_insert(0) += 1;
         }
     }
@@ -503,25 +517,47 @@ mod tests {
             logits[row * TOP_K_MAX..row * TOP_K_MAX + 2].fill(1.0);
             ids[row * TOP_K_MAX..row * TOP_K_MAX + 2].copy_from_slice(&[8, 9]);
         }
-        let mut sampler = SlotSampler::new(sampling);
+        let mut sampler = SlotSampler::new(sampling, 0);
         // Row 0 was fed 8, so it draws 9; row 1 was fed 8 then 9: both are
         // penalized alike, so either may come; row 2 the same.
-        let rows = sampler.rows(&logits, &ids, &[8, 8, 8], &[8, 9, 8], 50);
+        let rows = sampler.rows(&logits, &ids, &[8, 8, 8], &[8, 9, 8], 49, 0);
         assert_eq!(rows[0], 9);
         // A prefill step feeds no reply tokens: nothing is penalized, and
         // the draw is the plain one for that position.
-        let plain = SlotSampler::new(Sampling {
-            presence_penalty: 0.0,
-            ..sampling
-        });
-        assert_eq!(
-            sampler.rows(&logits, &ids, &[8, 8, 8], &[], 50),
-            plain.rows(&logits, &ids, &[8, 8, 8], &[8, 9, 8], 50)
+        let plain = SlotSampler::new(
+            Sampling {
+                presence_penalty: 0.0,
+                ..sampling
+            },
+            0,
         );
+        let unpenalized = plain.rows(&logits, &ids, &[8, 8, 8], &[8, 9, 8], 49, 0);
+        assert_eq!(
+            sampler.rows(&logits, &ids, &[8, 8, 8], &[], 49, 0),
+            unpenalized
+        );
+        // Tokens before the reply's first index are the prompt: a short last
+        // prefill chunk feeds them through a decode step, and they are
+        // neither counted for its rows nor committed to the counts.
+        let mut after_prompt = SlotSampler::new(sampling, 52);
+        assert_eq!(
+            after_prompt.rows(&logits, &ids, &[8, 8, 8], &[8, 9, 8], 49, 0),
+            unpenalized
+        );
+        after_prompt.commit(&[8, 9, 8], 49);
+        assert_eq!(
+            after_prompt.rows(&logits, &ids, &[8, 8, 8], &[], 49, 0),
+            unpenalized
+        );
+        // The same tokens one index later: the last one is the reply's first.
+        after_prompt.commit(&[8, 9, 8], 50);
+        for at in 0..50 {
+            assert_eq!(after_prompt.rows(&logits, &ids, &[8], &[], at, 0), [9]);
+        }
         // Committed tokens stay counted in later steps.
-        sampler.commit(&[9]);
-        for position in 0..50 {
-            assert_eq!(sampler.rows(&logits, &ids, &[8], &[], position), [8]);
+        sampler.commit(&[9], 0);
+        for at in 0..50 {
+            assert_eq!(sampler.rows(&logits, &ids, &[8], &[], at, 0), [8]);
         }
     }
 }

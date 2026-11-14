@@ -1145,7 +1145,14 @@ pub trait BatchBackend {
     /// step finishes in a later call that carries none (`prefill_drain`,
     /// `mtp_pipeline_drain`), and the penalty counts are per slot. A fork
     /// does not inherit them. Only called with a non-greedy `sampling`.
-    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError>;
+    /// `reply_start` is the request's prompt length: penalties count the
+    /// tokens from that index on.
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        reply_start: usize,
+    ) -> Result<(), ApiError>;
     /// Steps one prefill chunk and returns the token after its last row.
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
     /// Steps every `(slot, token)` pair as one batch; next tokens in order.
@@ -1311,8 +1318,13 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
         BatchedGenerator::fork(self, source).map_err(|e| ApiError::internal(e.to_string()))
     }
 
-    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError> {
-        BatchedGenerator::set_sampling(self, slot, sampling)
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        reply_start: usize,
+    ) -> Result<(), ApiError> {
+        BatchedGenerator::set_sampling(self, slot, sampling, reply_start)
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
@@ -1988,9 +2000,14 @@ impl BatchBackend for BatchedMtpBackend {
         self.pair(target, drafter)
     }
 
-    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError> {
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        reply_start: usize,
+    ) -> Result<(), ApiError> {
         self.generator
-            .set_sampling(slot.target, sampling)
+            .set_sampling(slot.target, sampling, reply_start)
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
@@ -2899,13 +2916,20 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// Hands a fresh slot its request's sampling options, releasing the
     /// slot when the backend refuses them. A greedy request makes no
     /// backend call, so greedy serving is unchanged.
-    fn arm_sampling(&mut self, slot: B::Slot, sampling: Sampling) -> Result<(), ApiError> {
+    fn arm_sampling(
+        &mut self,
+        slot: B::Slot,
+        sampling: Sampling,
+        prompt_tokens: usize,
+    ) -> Result<(), ApiError> {
         if sampling.is_greedy() {
             return Ok(());
         }
-        self.backend.set_sampling(slot, sampling).inspect_err(|_| {
-            let _ = self.backend.release(slot);
-        })
+        self.backend
+            .set_sampling(slot, sampling, prompt_tokens)
+            .inspect_err(|_| {
+                let _ = self.backend.release(slot);
+            })
     }
 
     fn in_group(&self, id: u64) -> bool {
@@ -2957,11 +2981,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let owner_slot = owner.slot;
             if !group.unforked.is_empty() && owner.prefilled() == Some(cut) {
                 while !self.groups[index].unforked.is_empty() {
-                    let sampling = self.groups[index].unforked[0].sampling;
-                    let forked = self
-                        .backend
-                        .fork(owner_slot)
-                        .and_then(|slot| self.arm_sampling(slot, sampling).map(|()| slot));
+                    let member = &self.groups[index].unforked[0];
+                    let (sampling, prompt_tokens) = (member.sampling, member.prompt_ids.len());
+                    let forked = self.backend.fork(owner_slot).and_then(|slot| {
+                        self.arm_sampling(slot, sampling, prompt_tokens)
+                            .map(|()| slot)
+                    });
                     let slot = match forked {
                         Ok(slot) => slot,
                         Err(error) => {
@@ -3443,7 +3468,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         }
         self.validate(prompt_ids.len(), max_tokens)?;
         let (slot, cached) = self.admit_cached(&prompt_ids)?;
-        self.arm_sampling(slot, sampling)?;
+        self.arm_sampling(slot, sampling, prompt_ids.len())?;
         // The request's own deepest chunk-grid position that leaves a
         // prompt token after it: the next turn's prompt can fork there.
         let at = prefix_cut(&[&prompt_ids], &[prompt_ids.len()], self.prefill_chunk);
@@ -3502,7 +3527,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                     return Err(error);
                 }
             };
-            if let Err(error) = self.arm_sampling(slot, member.sampling) {
+            if let Err(error) = self.arm_sampling(slot, member.sampling, member.prompt_ids.len()) {
                 let _ = self.fail_group(index, None, &mut Vec::new());
                 return Err(error);
             }
@@ -3989,7 +4014,12 @@ impl BatchBackend for FakeBatchBackend {
         self.fork(source)
     }
 
-    fn set_sampling(&mut self, slot: Self::Slot, sampling: Sampling) -> Result<(), ApiError> {
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        _reply_start: usize,
+    ) -> Result<(), ApiError> {
         if self.refuse_sampling {
             return Err(ApiError::internal("fake backend sampling failure"));
         }

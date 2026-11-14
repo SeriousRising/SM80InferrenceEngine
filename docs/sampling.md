@@ -33,7 +33,7 @@ Greedy stays greedy: temperature 0 takes the `lm_argmax` id and reads nothing el
 
 The uniform number for a token is `uniform(seed, position)`: splitmix64 output number `position` of the stream the seed names. `position` is the token's absolute index in the sequence, prompt included. There is no generator state to carry.
 
-So the same seed gives the same token at the same position however the request was batched, wherever a draft round happened to start, and whether its prompt came from the prefix cache or a start-group fork. A request without `seed` gets a fresh one from the standard library's `RandomState`.
+So the same seed gives the same token at the same position however the request was batched, wherever a draft round happened to start, and whether its prompt came from the prefix cache or a start-group fork. A request without `seed` gets a fresh one from the standard library's `RandomState`. The server logs every sampled request's options, seed included, on a `sm80-serve sampling:` line, so a reply can be reproduced.
 
 ## Why speculation stays exact
 
@@ -47,7 +47,7 @@ This is `greedy_accept` fed the sampled ids instead of the argmax ids. The token
 
 Drafts stay argmax in this unit, so a draft is accepted with the target probability of the drafter's argmax token. Acceptance is lower than under greedy decoding; how much is not measured yet.
 
-Penalties in a verify step: row i counts the reply so far plus the current token and the drafts fed up to row i. Counts are committed with the step, for the accepted rows only.
+Penalties in a verify step: row i counts the reply so far plus the current token and the drafts fed up to row i. Counts are committed with the step, for the accepted rows only. Only reply tokens count: the slot is told the prompt's length with its options, and a fed token is counted when its absolute index is at or past it. The step kind cannot say this, because a last prefill chunk of 5 tokens or fewer runs as a decode step (found in review).
 
 ## Where the options live
 
