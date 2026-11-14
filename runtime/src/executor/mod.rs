@@ -692,6 +692,10 @@ pub struct ExecutorOptions {
     /// Per-request QSA cache capacity in positions (a multiple of 64); None means
     /// [`DEFAULT_MAX_CONTEXT`].
     pub max_context: Option<usize>,
+    /// Request slots, 1..=[`MAX_REQUESTS`]; None means [`MAX_REQUESTS`]. The per-slot device
+    /// pools are allocated for this many requests, so fewer slots leave room for a larger
+    /// `max_context` (`--slots`, docs/slots.md).
+    pub slots: Option<usize>,
     /// Allocate per-layer input buffers so a request may carry [`DecodeRequest::layer_inputs`]
     /// (isolated capture runs feed every layer vLLM's own inputs).
     pub layer_inputs: bool,
@@ -1125,7 +1129,7 @@ impl fmt::Display for ExecutorError {
                 write!(formatter, "unsupported layer package: {message}")
             }
             Self::InvalidBatch(message) => write!(formatter, "invalid decode batch: {message}"),
-            Self::SlotExhausted => write!(formatter, "all 16 request slots are in use"),
+            Self::SlotExhausted => write!(formatter, "all request slots are in use"),
             Self::DoubleRelease => write!(formatter, "request slot was already released"),
             Self::InvalidRequest => write!(
                 formatter,
@@ -1148,7 +1152,7 @@ impl fmt::Display for ExecutorError {
                 write!(
                     formatter,
                     "the range needs {:.3} GiB of device memory but only {:.3} GiB of {:.3} GiB is free \
-                     (stop other GPU work, run fewer layers, or lower --max-context): {footprint}",
+                     (stop other GPU work, run fewer layers, or lower --max-context or --slots): {footprint}",
                     footprint.total() as f64 / GIB,
                     *free as f64 / GIB,
                     *total as f64 / GIB,
@@ -2024,7 +2028,7 @@ struct PleState<'ctx> {
     /// Index of the PLE layer within the executed range.
     position: usize,
     host: PleHost,
-    /// Committed history per slot + 1 (slot 0 unused, matching the GDN pools).
+    /// Committed history per slot + 1 (row 0 unused, matching the GDN pools).
     state: DeviceBuffer<'ctx, u16>,
     /// Post-token history per (slot, token); commit copies the accepted one back.
     snapshots: DeviceBuffer<'ctx, u16>,
@@ -2040,13 +2044,22 @@ struct PleState<'ctx> {
 }
 
 impl<'ctx> PleState<'ctx> {
-    const DEVICE_BYTES: usize = 2
-        * ((MAX_REQUESTS + 1) * PLE_STATE_ELEMENTS
-            + MAX_REQUESTS * MAX_TOKENS * PLE_STATE_ELEMENTS
-            + PLE_STATE_ELEMENTS
-            + MAX_FLAT_ROWS * (PLE_EMBED + PLE_KV_WIDTH + 2 * HC_WIDTH));
+    /// Bytes of `state` and `snapshots`, the pools with one region per slot.
+    fn slot_bytes(slots: usize) -> usize {
+        2 * ((slots + 1) * PLE_STATE_ELEMENTS + slots * MAX_TOKENS * PLE_STATE_ELEMENTS)
+    }
 
-    fn new(ctx: &'ctx Context, position: usize, host: PleHost) -> Result<Self, ExecutorError> {
+    fn device_bytes(slots: usize) -> usize {
+        Self::slot_bytes(slots)
+            + 2 * (PLE_STATE_ELEMENTS + MAX_FLAT_ROWS * (PLE_EMBED + PLE_KV_WIDTH + 2 * HC_WIDTH))
+    }
+
+    fn new(
+        ctx: &'ctx Context,
+        slots: usize,
+        position: usize,
+        host: PleHost,
+    ) -> Result<Self, ExecutorError> {
         if host.hash.context_len() != 2 || host.hash.heads() * host.row_bytes() != PLE_EMBED {
             return Err(ExecutorError::InvalidPackage(
                 "PLE must hash 2 context tokens into 2560 embedding values".to_owned(),
@@ -2056,8 +2069,8 @@ impl<'ctx> PleState<'ctx> {
         Ok(Self {
             position,
             host,
-            state: ctx.allocate((MAX_REQUESTS + 1) * PLE_STATE_ELEMENTS)?,
-            snapshots: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * PLE_STATE_ELEMENTS)?,
+            state: ctx.allocate((slots + 1) * PLE_STATE_ELEMENTS)?,
+            snapshots: ctx.allocate(slots * MAX_TOKENS * PLE_STATE_ELEMENTS)?,
             zero: ctx.allocate(PLE_STATE_ELEMENTS)?,
             fp8: vec![0; flat * PLE_EMBED],
             staged: ctx.allocate_pinned(flat * PLE_EMBED)?,
@@ -2119,7 +2132,12 @@ pub struct Layer0Executor<'ctx> {
     generation_argmax: Option<PinnedBuffer<'ctx, i32>>,
     generation_multi: Option<PinnedBuffer<'ctx, u16>>,
     generation_logits: Option<PinnedBuffer<'ctx, u16>>,
-    slots: [Slot; MAX_REQUESTS],
+    /// One entry per request slot (`ExecutorOptions::slots`). Every request handle names
+    /// an entry of this table, and every per-slot device pool has exactly `slots.len()`
+    /// regions, so a validated handle always indexes inside the pools.
+    slots: Box<[Slot]>,
+    /// Device bytes of the pools that hold one region per slot.
+    slot_pool_bytes: usize,
     #[cfg(test)]
     prefetch_calls: RefCell<Vec<(Request, Vec<i64>)>>,
     generations: [u64; MAX_REQUESTS],
@@ -2328,6 +2346,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "max_context must be a positive multiple of 64".to_owned(),
             ));
         }
+        let slots = options.slots.unwrap_or(MAX_REQUESTS);
+        if !(1..=MAX_REQUESTS).contains(&slots) {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "slots must be in 1..={MAX_REQUESTS}"
+            )));
+        }
         let selected = |name: &str| {
             layers
                 .iter()
@@ -2492,8 +2516,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     0
                 },
-            gdn_state: (layers.len() - qsa_count) * StatePools::DEVICE_BYTES,
-            qsa_cache: qsa_count * QsaCaches::device_bytes(max_context),
+            gdn_state: (layers.len() - qsa_count) * StatePools::device_bytes(slots),
+            qsa_cache: qsa_count * QsaCaches::device_bytes(slots, max_context),
             qsa_scratch: if qsa_count > 0 {
                 QsaScratch::device_bytes(max_context)
             } else {
@@ -2502,7 +2526,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple_state: if ple_layers.is_empty() {
                 0
             } else {
-                PleState::DEVICE_BYTES
+                PleState::device_bytes(slots)
             },
             step_scratch: Scratch::device_bytes(
                 layers.len(),
@@ -2531,6 +2555,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             reserve: DEVICE_RESERVE_BYTES,
         };
+        let slot_pool_bytes = (layers.len() - qsa_count) * StatePools::slot_bytes(slots)
+            + qsa_count * QsaCaches::slot_bytes(slots, max_context)
+            + if ple_layers.is_empty() {
+                0
+            } else {
+                PleState::slot_bytes(slots)
+            };
+        // Printed before anything allocates, so the cost of a slots/context choice is visible
+        // even when the load then fails the memory check.
+        eprintln!(
+            "layers {}-{}: {slots} slots, context {max_context}: per-slot pools {slot_pool_bytes} bytes ({:.3} GiB)",
+            layers[0],
+            layers[layers.len() - 1],
+            slot_pool_bytes as f64 / (1u64 << 30) as f64
+        );
         let (free, total) = ctx.memory_info()?;
         if footprint.total() > free {
             return Err(ExecutorError::DeviceMemory {
@@ -2544,9 +2583,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             .iter()
             .map(|&layer| {
                 Ok(if is_qsa(layer) {
-                    LayerPools::Qsa(QsaCaches::new(ctx, max_context)?)
+                    LayerPools::Qsa(QsaCaches::new(ctx, slots, max_context)?)
                 } else {
-                    LayerPools::Gdn(StatePools::new(ctx)?)
+                    LayerPools::Gdn(StatePools::new(ctx, slots)?)
                 })
             })
             .collect::<Result<Vec<_>, ExecutorError>>()?;
@@ -2563,7 +2602,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let host = PleHost::from_package(&package, host, layers[position])
                     .map_err(ExecutorError::Ple)?
                     .expect("the PLE layer has its embedding tensors");
-                Some(PleState::new(ctx, position, host)?)
+                Some(PleState::new(ctx, slots, position, host)?)
             }
             None => None,
         };
@@ -3028,7 +3067,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     None
                 },
-                slots: [Slot::FREE; MAX_REQUESTS],
+                slots: vec![Slot::FREE; slots].into_boxed_slice(),
+                slot_pool_bytes,
                 #[cfg(test)]
                 prefetch_calls: RefCell::new(Vec::new()),
                 generations: [1; MAX_REQUESTS],
@@ -3067,6 +3107,16 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Device bytes by component, as checked against free memory at load.
     pub fn footprint(&self) -> &DeviceFootprint {
         &self.footprint
+    }
+
+    /// Requests this executor can hold at once (`ExecutorOptions::slots`).
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Device bytes of the pools that hold one region per slot; part of [`Self::footprint`].
+    pub fn slot_pool_bytes(&self) -> usize {
+        self.slot_pool_bytes
     }
 
     pub fn has_final_head(&self) -> bool {
@@ -3720,7 +3770,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn release(&mut self, request: Request) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = request.slot_index();
-        if self.slots[index].is_free()
+        if self.slots.get(index).is_some_and(|slot| slot.is_free())
             && self.generations[index] == request.generation.wrapping_add(1)
         {
             return Err(ExecutorError::DoubleRelease);
@@ -5856,7 +5906,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     1.0_f32.into(),
                     20.0_f32.into(),
                     (batch as i32).into(),
-                    ((MAX_REQUESTS + 1) as i32).into(),
+                    ((self.slots.len() + 1) as i32).into(),
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
                 ],
@@ -5924,7 +5974,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.token_request.as_arg(),
                 self.scratch.conv_output.as_arg(),
                 (batch as i32).into(),
-                ((MAX_REQUESTS + 1) as i32).into(),
+                ((self.slots.len() + 1) as i32).into(),
                 (QKVZ_WIDTH as i64).into(),
                 (CONV_DIM as i64).into(),
             ];
@@ -8125,22 +8175,28 @@ struct QsaCaches<'ctx> {
 }
 
 impl<'ctx> QsaCaches<'ctx> {
-    fn device_bytes(max_context: usize) -> usize {
+    /// Bytes of `key`, `value`, `compressed` and `ring`, the pools with one region per slot.
+    fn slot_bytes(slots: usize, max_context: usize) -> usize {
+        2 * slots
+            * (2 * max_context * QSA_ROW
+                + max_context / COMPRESS_RATIO * INDEX_DIM
+                + RING * INDEX_DIM)
+    }
+
+    fn device_bytes(slots: usize, max_context: usize) -> usize {
         let flat = MAX_FLAT_ROWS;
-        2 * (2 * MAX_REQUESTS * max_context * QSA_ROW
-            + MAX_REQUESTS * max_context / COMPRESS_RATIO * INDEX_DIM
-            + MAX_REQUESTS * RING * INDEX_DIM
-            + flat * qsa::ATTENTION_WIDTH)
+        Self::slot_bytes(slots, max_context)
+            + 2 * flat * qsa::ATTENTION_WIDTH
             + 4 * flat * (SELECTION_STRIDE + max_context / COMPRESS_RATIO)
     }
 
-    fn new(ctx: &'ctx Context, max_context: usize) -> Result<Self, ExecutorError> {
+    fn new(ctx: &'ctx Context, slots: usize, max_context: usize) -> Result<Self, ExecutorError> {
         let flat = MAX_FLAT_ROWS;
         Ok(Self {
-            key: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
-            value: ctx.allocate(MAX_REQUESTS * max_context * QSA_ROW)?,
-            compressed: ctx.allocate(MAX_REQUESTS * max_context / COMPRESS_RATIO * INDEX_DIM)?,
-            ring: ctx.allocate(MAX_REQUESTS * RING * INDEX_DIM)?,
+            key: ctx.allocate(slots * max_context * QSA_ROW)?,
+            value: ctx.allocate(slots * max_context * QSA_ROW)?,
+            compressed: ctx.allocate(slots * max_context / COMPRESS_RATIO * INDEX_DIM)?,
+            ring: ctx.allocate(slots * RING * INDEX_DIM)?,
             gated: ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
             selection: ctx.allocate(flat * SELECTION_STRIDE)?,
             scores: ctx.allocate(flat * max_context / COMPRESS_RATIO)?,
@@ -8255,18 +8311,21 @@ struct StatePools<'ctx> {
 }
 
 impl<'ctx> StatePools<'ctx> {
-    const DEVICE_BYTES: usize = 2
-        * ((MAX_REQUESTS + 1) * CONV_DIM * 7
-            + MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS
-            + CONV_DIM * 7)
-        + 4 * ((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS
-            + MAX_TOKENS * RECURRENT_STATE_ELEMENTS);
+    /// Bytes of `conv`, `recurrent` and `conv_snapshots`, the pools with one region per slot.
+    fn slot_bytes(slots: usize) -> usize {
+        2 * ((slots + 1) * CONV_DIM * 7 + slots * MAX_TOKENS * CONV_HISTORY_ELEMENTS)
+            + 4 * (1 + slots * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS
+    }
 
-    fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+    fn device_bytes(slots: usize) -> usize {
+        Self::slot_bytes(slots) + 2 * CONV_DIM * 7 + 4 * MAX_TOKENS * RECURRENT_STATE_ELEMENTS
+    }
+
+    fn new(ctx: &'ctx Context, slots: usize) -> Result<Self, ExecutorError> {
         Ok(Self {
-            conv: ctx.allocate((MAX_REQUESTS + 1) * CONV_DIM * 7)?,
-            recurrent: ctx.allocate((1 + MAX_REQUESTS * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS)?,
-            conv_snapshots: ctx.allocate(MAX_REQUESTS * MAX_TOKENS * CONV_HISTORY_ELEMENTS)?,
+            conv: ctx.allocate((slots + 1) * CONV_DIM * 7)?,
+            recurrent: ctx.allocate((1 + slots * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS)?,
+            conv_snapshots: ctx.allocate(slots * MAX_TOKENS * CONV_HISTORY_ELEMENTS)?,
             zero_conv: ctx.allocate(CONV_DIM * 7)?,
             zero_recurrent: ctx.allocate(MAX_TOKENS * RECURRENT_STATE_ELEMENTS)?,
         })

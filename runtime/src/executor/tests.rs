@@ -8125,6 +8125,19 @@ fn batched_test_generator_opts<'ctx>(
     cuda_graph: bool,
     head_multi: bool,
 ) -> generate::BatchedGenerator<'ctx, 'ctx> {
+    batched_test_generator_sized(ctx0, ctx1, peer, cuda_graph, head_multi, None, None)
+}
+
+/// [`batched_test_generator_opts`] with `slots` and `max_context` on both ranks.
+fn batched_test_generator_sized<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+    cuda_graph: bool,
+    head_multi: bool,
+    slots: Option<usize>,
+    max_context: Option<usize>,
+) -> generate::BatchedGenerator<'ctx, 'ctx> {
     let package0 = hybrid_package_through(23, true);
     let package1 = rank1_package();
     let directory = kernels();
@@ -8138,6 +8151,8 @@ fn batched_test_generator_opts<'ctx>(
             pipeline_payload: true,
             qsa_kernels: Some(qsa.0.clone()),
             cuda_graph,
+            slots,
+            max_context,
             ..ple_options(&package0, &ple_dir)
         },
     )
@@ -8151,6 +8166,8 @@ fn batched_test_generator_opts<'ctx>(
             final_head: true,
             head_multi,
             cuda_graph,
+            slots,
+            max_context,
             ..ExecutorOptions::default()
         },
     )
@@ -9130,6 +9147,14 @@ fn batched_mtp_verify_graph_buckets_split_by_shape() {
 }
 
 fn batched_test_drafter(ctx: &Context) -> super::mtp::BatchedMtpDrafter<'_> {
+    batched_test_drafter_sized(ctx, None, None)
+}
+
+fn batched_test_drafter_sized(
+    ctx: &Context,
+    slots: Option<usize>,
+    max_context: Option<usize>,
+) -> super::mtp::BatchedMtpDrafter<'_> {
     use super::mtp::MtpDrafter;
     let (glue, records) = mtp_glue_directory();
     let package = mtp_package(&records);
@@ -9138,6 +9163,8 @@ fn batched_test_drafter(ctx: &Context) -> super::mtp::BatchedMtpDrafter<'_> {
         qsa_kernels: Some(qsa.0.clone()),
         mtp_head: true,
         external_lm_head: true,
+        slots,
+        max_context,
         ..ple_options(&package, &glue)
     };
     let host = options.host_tensors.clone().expect("glue hosts");
@@ -15422,3 +15449,4 @@ mod overlap_prefill {
         }
     }
 }
+mod slots;
