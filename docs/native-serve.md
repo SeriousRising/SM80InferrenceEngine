@@ -42,7 +42,8 @@ send 32768 or 65536 on every request, so this is the normal case for
 them. A value above `--max-context` itself (including huge values like
 `2^64-1`) is lowered to the context at parse time, before allocation.
 A prompt that leaves no room for one token is still a 400 before any
-streaming starts; requests that fit are unchanged. The response does
+streaming starts (`the prompt (N tokens) leaves no room in the context
+for a reply`); requests that fit are unchanged. The response does
 not say that the cap was lowered. Oversized bodies (>8 MiB) are 413.
 
 **Greedy only.** The engine has no sampler, so `temperature > 0`,
@@ -109,26 +110,45 @@ entry with `index`, `id`, `type: "function"`, `function.name` and
 `function.arguments` complete, sent when its block closes. Ids are
 `call_<created>_<request>_<index>`.
 
-- Each `<parameter=ARG>` value is typed from the tool's `parameters`
-  schema: a property declared `"type": "string"` stays the raw text;
-  anything else (another declared type, a property or function the
-  request did not declare, a schema without a plain `type`) is parsed
-  as JSON, and stays the raw text when it does not parse.
-  `function.arguments` is always JSON text of an object.
+- Each `<parameter=ARG>` value is typed from that property's schema in
+  the named tool's `parameters`. Three things are read from it: `type`
+  (a name or a list of names), `enum` (the JSON types of its members)
+  and every `anyOf` / `oneOf` branch, read the same way. When these
+  allow a string, the value stays the raw text unless it is JSON of
+  another type they declare: with `"type": ["string", "null"]` or
+  `anyOf: [{"type": "string"}, {"type": "null"}]` (an `Optional[str]`),
+  `123` and `{"a":1}` are strings and `null` is null. When they do not
+  allow a string, or declare nothing, the value is parsed as JSON and
+  stays the raw text when it does not parse. Not read: `$ref`, `allOf`,
+  `const`, `format`. So a bare `$ref` property, an undeclared property
+  and an undeclared function all get "JSON when it parses", and a
+  `$ref` branch next to a string branch adds no type (an object written
+  for it stays text). `function.arguments` is always JSON text of an
+  object.
 - While streaming, text that could be the start of `<tool_call>` is held
   until it is known not to be, and nothing of an open block reaches
-  `delta.content`. A block that does not parse, or that the reply ends
-  inside (for example at the `max_tokens` cap), is delivered as content
-  at that point, so no generated text is lost. Whitespace that only
-  separates a block from the start of the reply, from another block or
-  from the end is dropped.
+  `delta.content`. A block the reply ends inside (for example at the
+  `max_tokens` cap) is delivered as content at that point. Of a closed
+  block that does not parse, only the `<tool_call>` tag is content and
+  the text after it is read again, so a `<tool_call>` mentioned in
+  prose, or written twice, does not hide the call that follows. No
+  generated text is lost either way. Whitespace that only separates a
+  block from the start of the reply, from another block or from the end
+  is dropped.
+- A reply cut by `max_tokens` after at least one complete call keeps
+  `finish_reason: "tool_calls"`, not `length`: the harnesses act on the
+  calls. The text of the block it was cut inside arrives as content,
+  after the calls.
 - A function name the request did not declare is still returned as a
   call; the client decides what to do with it.
 - A value ends at the first `</parameter>` that is followed by another
-  parameter or by the end of the function, so a value may contain
-  `</parameter>` or angle brackets. A value that contains the text
-  `</tool_call>` ends its block early and the block comes out as
-  content.
+  parameter or by the end of the function, and a block ends at the
+  first `</tool_call>` that follows `</function>` (whitespace between
+  them allowed), so a value may contain `</parameter>`, `</tool_call>`
+  or angle brackets. What remains ambiguous is a value that quotes the
+  end of this format itself: `</function>` followed by `</tool_call>`
+  inside a value ends the block there, and it then comes out as a
+  shorter call (when `</parameter>` came just before) or as content.
 
 A round trip (`--mock-engine` cannot show this; the model writes the
 block):
@@ -423,8 +443,11 @@ Mechanism, the capacity rule, what misses and the GPU gate:
 - Tools and the `max_tokens` clamp (Unit KKKK). `serve::tool_calls`:
   one and several calls, text before a call, values typed from the
   schema, values with newlines and angle brackets, undeclared functions,
-  unclosed and malformed blocks, held text released, and the same calls
-  and content for a reply split at every byte. `serve::openai`: the
+  unclosed and malformed blocks, held text released, a mentioned or
+  stuttered tag before a call, `</tool_call>` inside a value, nullable
+  and union string schemas, a call followed by a cut-off block, and the
+  same calls and content for a reply split at every byte, also over 300
+  generated replies of text, blocks and stray tags. `serve::openai`: the
   harness request shape, `tools` / `tool_choice` forms, tool-history
   400s naming the message. `serve::http`, serial and batched, streaming
   and not: `tool_calls` with `finish_reason: "tool_calls"` and usage, a

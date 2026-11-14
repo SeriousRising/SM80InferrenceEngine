@@ -386,6 +386,34 @@ fn fit_max_tokens(
     Ok(fits)
 }
 
+/// A request's prompt ids and the completion cap it runs with.
+fn encode_and_fit(
+    tokenizer: &mut dyn Tokenizer,
+    request: &ChatRequest,
+    validate: impl Fn(usize, usize) -> Result<(), ApiError>,
+) -> Result<(Vec<i64>, usize), ApiError> {
+    let ids = tokenizer
+        .encode_chat(
+            &request.messages,
+            &request.tools,
+            request.chat_template_kwargs.as_ref(),
+        )
+        .map_err(|error| tokenizer_api_error("tokenization", error))?;
+    // The engine's message names the cap of 1 tried last, which the
+    // client never sent.
+    let max_tokens =
+        fit_max_tokens(request.max_tokens, |cap| validate(ids.len(), cap)).map_err(|error| {
+            ApiError {
+                message: format!(
+                    "the prompt ({} tokens) leaves no room in the context for a reply",
+                    ids.len()
+                ),
+                ..error
+            }
+        })?;
+    Ok((ids, max_tokens))
+}
+
 /// Why the serial emit callback aborted a generation (Unit QQQ). The
 /// callback no longer detokenizes; it forwards each committed batch to
 /// the detokenization thread and aborts on the HTTP disconnect flag,
@@ -434,27 +462,16 @@ fn run_job(
         return false;
     }
     let started = Instant::now();
-    let prompt_ids = match tokenizer.encode_chat(
-        &request.messages,
-        &request.tools,
-        request.chat_template_kwargs.as_ref(),
-    ) {
-        Ok(ids) => ids,
-        Err(error) => {
-            let _ = send(Event::Failed(tokenizer_api_error("tokenization", error)));
-            return false;
-        }
-    };
-    let prompt_tokens = prompt_ids.len();
-    let max_tokens = match fit_max_tokens(request.max_tokens, |cap| {
-        engine.validate(prompt_tokens, cap)
+    let (prompt_ids, max_tokens) = match encode_and_fit(tokenizer, &request, |prompt, cap| {
+        engine.validate(prompt, cap)
     }) {
-        Ok(max_tokens) => max_tokens,
+        Ok(fitted) => fitted,
         Err(error) => {
             let _ = send(Event::Failed(error));
             return false;
         }
     };
+    let prompt_tokens = prompt_ids.len();
     if !send(Event::Started { prompt_tokens }) {
         return false;
     }
@@ -870,27 +887,16 @@ fn admit_job(
         return AdmitOutcome::Rejected;
     }
     let started = Instant::now();
-    let prompt_ids = match tokenizer.encode_chat(
-        &request.messages,
-        &request.tools,
-        request.chat_template_kwargs.as_ref(),
-    ) {
-        Ok(ids) => ids,
-        Err(error) => {
-            let _ = send(Event::Failed(tokenizer_api_error("tokenization", error)));
-            return AdmitOutcome::Rejected;
-        }
-    };
-    let prompt_tokens = prompt_ids.len();
-    let max_tokens = match fit_max_tokens(request.max_tokens, |cap| {
-        engine.validate(prompt_tokens, cap)
+    let (prompt_ids, max_tokens) = match encode_and_fit(tokenizer, &request, |prompt, cap| {
+        engine.validate(prompt, cap)
     }) {
-        Ok(max_tokens) => max_tokens,
+        Ok(fitted) => fitted,
         Err(error) => {
             let _ = send(Event::Failed(error));
             return AdmitOutcome::Rejected;
         }
     };
+    let prompt_tokens = prompt_ids.len();
     if !send(Event::Started { prompt_tokens }) {
         return AdmitOutcome::Rejected;
     }
@@ -1053,19 +1059,9 @@ fn enqueue_job(
         }
     }
     let started = Instant::now();
-    let request = &job.request;
-    let fitted = tokenizer
-        .encode_chat(
-            &request.messages,
-            &request.tools,
-            request.chat_template_kwargs.as_ref(),
-        )
-        .map_err(|error| tokenizer_api_error("tokenization", error))
-        .and_then(|ids| {
-            let max_tokens =
-                fit_max_tokens(request.max_tokens, |cap| engine.validate(ids.len(), cap))?;
-            Ok((ids, max_tokens))
-        });
+    let fitted = encode_and_fit(tokenizer, &job.request, |prompt, cap| {
+        engine.validate(prompt, cap)
+    });
     let (prompt_ids, max_tokens) = match fitted {
         Ok(fitted) => fitted,
         Err(error) => {
@@ -3883,7 +3879,7 @@ mod tests {
             (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
         );
         let cause = rejected["error"]["message"].as_str().unwrap();
-        assert!(cause.contains("exceeds"), "{cause}");
+        assert!(cause.contains("leaves no room"), "{cause}");
         assert_eq!(
             waiting["error"]["message"].as_str().unwrap(),
             format!(r#"start group "bad" failed: member 1 was rejected: {cause}"#)
@@ -4687,6 +4683,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn call_then_a_block_cut_by_max_tokens_keeps_tool_calls_and_the_cut_text() {
+        const REPLY: [&str; 3] = [
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>",
+            "\n<tool_call>\n<function=get_weather>\n<param",
+            "never generated",
+        ];
+        // The newline between the call and the cut block only separates them.
+        let cut = REPLY[1].trim_start();
+        for (label, harness, _) in both_servers(REPLY, DEFAULT_MAX_CONTEXT) {
+            // The cap falls after the second part: a token is a byte in
+            // the serial mock and a part in the batched one.
+            let max_tokens = if label == "serial" {
+                REPLY[0].len() + REPLY[1].len()
+            } else {
+                2
+            };
+            let extra = json!({"tools": weather_tools(), "max_tokens": max_tokens});
+            let (_, value) = chat_json(&harness, request(user_hi(), extra)).await;
+            let choice = &value["choices"][0];
+            assert_eq!(value["usage"]["completion_tokens"], max_tokens, "{label}");
+            assert_eq!(choice["finish_reason"], "tool_calls", "{label}");
+            assert_eq!(choice["message"]["content"], cut, "{label}");
+            assert_eq!(
+                choice["message"]["tool_calls"].as_array().unwrap().len(),
+                1,
+                "{label}"
+            );
+
+            let extra = json!({"tools": weather_tools(), "max_tokens": max_tokens, "stream": true});
+            let chunks = stream_chunks(&harness, request(user_hi(), extra)).await;
+            assert_eq!(content_deltas(&chunks).concat(), cut, "{label}");
+            assert_eq!(
+                chunks.last().unwrap()["choices"][0]["finish_reason"],
+                "tool_calls",
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn tools_request_without_a_complete_call_loses_no_text() {
         // A plain answer, and a block cut off by the end of the reply.
         for parts in [
@@ -4972,11 +5008,9 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
-            assert!(
-                value["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("exceeds")
+            assert_eq!(
+                value["error"]["message"],
+                "the prompt (16 tokens) leaves no room in the context for a reply"
             );
         }
         // One position short of full still gets its one token.

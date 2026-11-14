@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 
 const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
+const FUNCTION_END: &str = "</function>";
 const PARAMETER_END: &str = "</parameter>";
 
 /// `arguments` is the JSON text of an object, as OpenAI returns it.
@@ -34,14 +35,55 @@ pub enum Piece {
     Call(ToolCall),
 }
 
-/// A value the schema declares a string stays the raw text; anything
-/// else (another declared type, or no schema for it) is JSON when it
-/// parses and the raw text when it does not.
-fn typed(raw: &str, declared: &Value) -> Value {
-    if declared == "string" {
-        return Value::String(raw.to_owned());
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+}
+
+/// The JSON Schema type names a property schema declares: its `type` (a
+/// name or a list), the types of its `enum` members, and those of every
+/// `anyOf` / `oneOf` branch. Anything else (`$ref`, `allOf`, `const`)
+/// declares nothing here.
+fn declared<'a>(schema: &'a Value, types: &mut Vec<&'a str>) {
+    match &schema["type"] {
+        Value::String(name) => types.push(name),
+        Value::Array(names) => types.extend(names.iter().filter_map(Value::as_str)),
+        _ => {}
+    }
+    if let Some(members) = schema["enum"].as_array() {
+        types.extend(members.iter().map(|member| json_type(member)));
+    }
+    for union in ["anyOf", "oneOf"] {
+        for branch in schema[union].as_array().into_iter().flatten() {
+            declared(branch, types);
+        }
+    }
+}
+
+/// Where the schema allows a string, the value is the raw text unless
+/// it is JSON of another type the schema declares (the `null` of an
+/// optional string). Otherwise (other declared types, or nothing this
+/// reads) it is JSON when it parses and the raw text when it does not.
+fn typed(raw: &str, schema: &Value) -> Value {
+    let mut types = Vec::new();
+    declared(schema, &mut types);
+    let fits = |value: &Value| {
+        !value.is_string()
+            && types.iter().any(|name| {
+                *name == json_type(value)
+                    || (*name == "integer" && (value.is_i64() || value.is_u64()))
+            })
+    };
+    match serde_json::from_str(raw) {
+        Ok(value) if !types.contains(&"string") || fits(&value) => value,
+        _ => Value::String(raw.to_owned()),
+    }
 }
 
 /// Parses one whole `<tool_call>...</tool_call>` block. `tools` are the
@@ -52,7 +94,7 @@ pub fn parse_block(block: &str, tools: &[Value]) -> Option<ToolCall> {
     let body = block.strip_prefix(OPEN)?.strip_suffix(CLOSE)?.trim();
     let body = body
         .strip_prefix("<function=")?
-        .strip_suffix("</function>")?;
+        .strip_suffix(FUNCTION_END)?;
     let (name, mut rest) = body.split_once('>')?;
     let name = name.trim();
     if name.is_empty() {
@@ -90,10 +132,7 @@ pub fn parse_block(block: &str, tools: &[Value]) -> Option<ToolCall> {
         let raw = &after[..end];
         let raw = raw.strip_prefix('\n').unwrap_or(raw);
         let raw = raw.strip_suffix('\n').unwrap_or(raw);
-        arguments.insert(
-            argument.to_owned(),
-            typed(raw, &properties[argument]["type"]),
-        );
+        arguments.insert(argument.to_owned(), typed(raw, &properties[argument]));
         rest = &after[end + PARAMETER_END.len()..];
     }
     Some(ToolCall {
@@ -104,8 +143,10 @@ pub fn parse_block(block: &str, tools: &[Value]) -> Option<ToolCall> {
 
 /// Splits a reply that arrives in pieces into content and tool calls.
 /// Text that could still become `<tool_call>` is held until it is known
-/// not to; an open block is held until it closes. A block that does not
-/// parse, or never closes, comes out as content. Whitespace that only
+/// not to; an open block is held until it closes, at a `</tool_call>`
+/// that follows `</function>`. A block that never closes comes out as
+/// content; of one that does not parse only the opening tag does, and
+/// the text after the tag is read again. Whitespace that only
 /// separates a block from the start, from another block or from the end
 /// is dropped; all other text comes out exactly once, in order.
 pub struct ToolCallStream {
@@ -142,18 +183,28 @@ impl ToolCallStream {
         let mut pieces = Vec::new();
         loop {
             if self.in_block {
-                let Some(end) = self.held.find(CLOSE) else {
+                // A value may contain `</tool_call>`; the block's own
+                // one follows `</function>`.
+                let end = self.held.match_indices(CLOSE).find_map(|(at, _)| {
+                    let before = self.held[..at].trim_end();
+                    before.ends_with(FUNCTION_END).then_some(at + CLOSE.len())
+                });
+                let Some(end) = end else {
                     break;
                 };
-                let rest = self.held.split_off(end + CLOSE.len());
-                let block = std::mem::replace(&mut self.held, rest);
-                match parse_block(&block, &self.tools) {
+                let call = parse_block(&self.held[..end], &self.tools);
+                // Not a block: the tag was a mention or a stutter, and
+                // the real block may start inside what follows it.
+                let cut = if call.is_some() { end } else { OPEN.len() };
+                let rest = self.held.split_off(cut);
+                let head = std::mem::replace(&mut self.held, rest);
+                match call {
                     Some(call) => {
                         self.calls += 1;
                         self.separator = true;
                         pieces.push(Piece::Call(call));
                     }
-                    None => content(&mut pieces, block),
+                    None => content(&mut pieces, head),
                 }
                 self.in_block = false;
                 continue;
@@ -220,6 +271,17 @@ mod tests {
                     "unit": {"type": "null"},
                 },
             }}}),
+            json!({"type": "function", "function": {"name": "search", "parameters": {
+                "type": "object",
+                "properties": {
+                    "days": {"type": "string"},
+                    "note": {"type": ["string", "null"]},
+                    "opt": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "pick": {"enum": ["1", "2"]},
+                    "id": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                    "model": {"$ref": "#/$defs/model"},
+                },
+            }}}),
             json!({"type": "function", "function": {"name": "no_schema"}}),
         ]
     }
@@ -232,14 +294,18 @@ mod tests {
         text + "</function>\n</tool_call>"
     }
 
-    /// (content, calls as (name, arguments parsed back)) of a pushed sequence.
-    fn collect(pushes: &[&str]) -> (String, Vec<(String, Value)>) {
+    fn pieces(pushes: &[&str]) -> Vec<Piece> {
         let mut stream = ToolCallStream::new(tools());
         let mut pieces: Vec<Piece> = pushes.iter().flat_map(|text| stream.push(text)).collect();
         pieces.extend(stream.finish());
+        pieces
+    }
+
+    /// (content, calls as (name, arguments parsed back)) of a pushed sequence.
+    fn collect(pushes: &[&str]) -> (String, Vec<(String, Value)>) {
         let mut text = String::new();
         let mut calls = Vec::new();
-        for piece in pieces {
+        for piece in pieces(pushes) {
             match piece {
                 Piece::Content(part) => text.push_str(&part),
                 Piece::Call(call) => calls.push((
@@ -411,27 +477,12 @@ mod tests {
         assert_eq!(stream.finish(), []);
     }
 
-    #[test]
-    fn every_split_point_gives_the_same_calls_and_content() {
-        // 'é' and the emoji are multi-byte, so some byte splits fall inside a
-        // character; the detokenizer in front holds those back, as in serving.
-        let reply = format!(
-            "Chécking 😀 <tool> first.\n\n{}\n{}",
-            block("get_weather", &[("city", "Orléans <😀>\nFrance")]),
-            block("no_schema", &[("n", "4")]),
-        );
-        let expected = collect(&[&reply]);
-        assert_eq!(expected.0, "Chécking 😀 <tool> first.\n\n");
-        assert_eq!(
-            expected.1,
-            [
-                (
-                    "get_weather".to_owned(),
-                    json!({"city": "Orléans <😀>\nFrance"})
-                ),
-                ("no_schema".to_owned(), json!({"n": 4})),
-            ]
-        );
+    /// What `reply` gives whole, after checking that it gives the same
+    /// cut in two at every byte and delivered one byte at a time. Some
+    /// cuts fall inside a multi-byte character; the detokenizer in front
+    /// holds those back, as in serving.
+    fn every_split(reply: &str) -> (String, Vec<(String, Value)>) {
+        let expected = collect(&[reply]);
         let bytes = reply.as_bytes();
         let through_detokenizer = |cuts: &[usize]| {
             let mut detok = PrefixDetokenizer::default();
@@ -439,7 +490,7 @@ mod tests {
                 .iter()
                 .map(|cut| detok.push(&String::from_utf8_lossy(&bytes[..*cut]), false))
                 .collect();
-            deltas.push(detok.push(&reply, true));
+            deltas.push(detok.push(reply, true));
             let deltas: Vec<&str> = deltas.iter().map(String::as_str).collect();
             collect(&deltas)
         };
@@ -452,5 +503,205 @@ mod tests {
             expected,
             "one byte per delta"
         );
+        expected
+    }
+
+    #[test]
+    fn every_split_point_gives_the_same_calls_and_content() {
+        let reply = format!(
+            "Chécking 😀 <tool> first.\n\n{}\n{}",
+            block("get_weather", &[("city", "Orléans <😀>\nFrance")]),
+            block("no_schema", &[("n", "4")]),
+        );
+        let (text, calls) = every_split(&reply);
+        assert_eq!(text, "Chécking 😀 <tool> first.\n\n");
+        assert_eq!(
+            calls,
+            [
+                (
+                    "get_weather".to_owned(),
+                    json!({"city": "Orléans <😀>\nFrance"})
+                ),
+                ("no_schema".to_owned(), json!({"n": 4})),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mentioned_or_stuttered_tag_does_not_swallow_the_call_after_it() {
+        let call =
+            "<tool_call>\n<function=f>\n<parameter=s>\na\n</parameter>\n</function>\n</tool_call>";
+        let calls = [("f".to_owned(), json!({"s": "a"}))];
+        assert_eq!(
+            every_split(&format!("Use <tool_call> now.\n\n{call}")),
+            ("Use <tool_call> now.\n\n".to_owned(), calls.to_vec())
+        );
+        assert_eq!(
+            every_split(&format!("<tool_call>\n{call}")),
+            ("<tool_call>\n".to_owned(), calls.to_vec())
+        );
+        // A block that closes but does not parse, with a mention inside it.
+        assert_eq!(
+            every_split(&format!(
+                "<tool_call>\n<function=f>\n<tool_call>\n</function>\n</tool_call>\n{call}"
+            )),
+            (
+                "<tool_call>\n<function=f>\n<tool_call>\n</function>\n</tool_call>\n".to_owned(),
+                calls.to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn a_value_may_contain_the_closing_tag() {
+        let value = "find(\"</tool_call>\")";
+        let reply = format!(
+            "{} after",
+            block("f", &[("s", value), ("t", "</tool_call>")])
+        );
+        assert_eq!(
+            every_split(&reply),
+            (
+                " after".to_owned(),
+                vec![("f".to_owned(), json!({"s": value, "t": "</tool_call>"}))]
+            )
+        );
+    }
+
+    #[test]
+    fn a_schema_that_allows_a_string_keeps_text_that_looks_like_other_json() {
+        for parameter in ["note", "opt"] {
+            for (raw, value) in [
+                ("123", json!("123")),
+                (r#"{"a":1}"#, json!(r#"{"a":1}"#)),
+                ("true", json!("true")),
+                (r#""quoted""#, json!(r#""quoted""#)),
+                ("plain", json!("plain")),
+                // The other declared type.
+                ("null", json!(null)),
+            ] {
+                let (_, calls) = every_split(&block("search", &[(parameter, raw)]));
+                assert_eq!(calls[0].1, json!({parameter: value}), "{parameter} {raw}");
+            }
+        }
+        let typed = |parameter: &str, raw: &str| {
+            every_split(&block("search", &[(parameter, raw)])).1[0].1[parameter].clone()
+        };
+        // An enum of strings is a string.
+        assert_eq!(typed("pick", "1"), json!("1"));
+        assert_eq!(typed("id", "7"), json!(7));
+        assert_eq!(typed("id", "7.5"), json!("7.5"));
+        assert_eq!(typed("id", "[7]"), json!("[7]"));
+        // A schema that is not understood: JSON when it parses.
+        assert_eq!(typed("model", "7"), json!(7));
+        assert_eq!(typed("model", r#"{"a":1}"#), json!({"a": 1}));
+        assert_eq!(typed("model", "seven"), json!("seven"));
+    }
+
+    #[test]
+    fn a_string_value_keeps_its_own_blank_lines_and_spaces() {
+        let value = "\n\n  indented\n\ttext  \n\n ";
+        let (_, calls) = every_split(&block("get_weather", &[("city", value)]));
+        assert_eq!(calls[0].1, json!({"city": value}));
+    }
+
+    #[test]
+    fn a_parameter_is_typed_from_the_schema_of_the_named_tool() {
+        // `days` is an integer in the first tool and a string in the second.
+        let reply = format!(
+            "{}{}",
+            block("search", &[("days", "3")]),
+            block("get_weather", &[("days", "3")])
+        );
+        assert_eq!(
+            every_split(&reply).1,
+            [
+                ("search".to_owned(), json!({"days": "3"})),
+                ("get_weather".to_owned(), json!({"days": 3})),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_block_cut_off_after_a_call_is_delivered_as_content() {
+        let cut = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOs";
+        let reply = format!("{}\n{cut}", block("get_weather", &[("city", "Paris")]));
+        assert_eq!(
+            every_split(&reply),
+            (
+                cut.to_owned(),
+                vec![("get_weather".to_owned(), json!({"city": "Paris"}))]
+            )
+        );
+    }
+
+    #[test]
+    fn generated_replies_split_anywhere_lose_nothing() {
+        const FRAGMENTS: [&str; 13] = [
+            "word ",
+            "1 < 2",
+            "\n\n",
+            "é😀",
+            "<",
+            "<tool_",
+            "<tool_call>",
+            "</tool_call>",
+            "<function=f>",
+            "</function>",
+            "<parameter=a>",
+            "</parameter>",
+            "\n",
+        ];
+        const VALUES: [&str; 3] = ["x", "say </tool_call> ok", "a <b>\n\nc"];
+        let mut seed = 0x5eed_u64;
+        let mut below = |limit: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % limit
+        };
+        let solid = |text: &str| -> String { text.split_whitespace().collect() };
+        let mut calls = 0;
+        for _ in 0..300 {
+            let mut reply = String::new();
+            for _ in 0..=below(8) {
+                if below(3) == 0 {
+                    let parameters: Vec<(&str, &str)> = ["a", "b"][..below(3)]
+                        .iter()
+                        .map(|name| (*name, VALUES[below(VALUES.len())]))
+                        .collect();
+                    reply.push_str(&block("f", &parameters));
+                } else {
+                    reply.push_str(FRAGMENTS[below(FRAGMENTS.len())]);
+                }
+            }
+            let whole = pieces(&[&reply]);
+            let mut rendered = String::new();
+            for piece in &whole {
+                match piece {
+                    Piece::Content(text) => rendered.push_str(text),
+                    Piece::Call(call) => {
+                        calls += 1;
+                        let arguments: Map<String, Value> =
+                            serde_json::from_str(&call.arguments).unwrap();
+                        let parameters: Vec<(&str, &str)> = arguments
+                            .iter()
+                            .map(|(name, value)| (name.as_str(), value.as_str().unwrap()))
+                            .collect();
+                        rendered.push_str(&block(&call.name, &parameters));
+                    }
+                }
+            }
+            assert_eq!(solid(&rendered), solid(&reply), "{reply:?}");
+            let whole = collect(&[&reply]);
+            let cuts: Vec<usize> = reply.char_indices().map(|(at, _)| at).collect();
+            for cut in &cuts {
+                let (head, tail) = reply.split_at(*cut);
+                assert_eq!(collect(&[head, tail]), whole, "{reply:?} cut at {cut}");
+            }
+            let characters: Vec<&str> = reply.split_inclusive(|_| true).collect();
+            assert_eq!(collect(&characters), whole, "{reply:?} by character");
+        }
+        assert!(calls > 300, "{calls} calls parsed");
     }
 }
