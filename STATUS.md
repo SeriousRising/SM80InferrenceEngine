@@ -1,5 +1,21 @@
 # Status — 2026-11-05
 
+## 2026-11-14: runtime slot count, and a 262,144-token context (Unit LLLL, PR open)
+
+`--slots S` (1..=16, default 16) sizes every per-request device pool for S slots, so concurrency can be traded for context. The capacity rule is now `--max-batch + --prefix-cache <= --slots`. Pool inventory, memory model and how to pick S: `docs/slots.md`. No kernel bakes in a slot count; 16 stays the ceiling because `gdn_restore_conv` packs the slot into 4 bits.
+
+Measured on VM131 at PCIe Gen2 (2b716fb, best flags, `--pp-split 26 --pp-overlap-prefill`; `baselines/2026-11-14-runtime-slots.json`):
+- **`--max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2` loads at 59,596 / 58,756 MiB** of 65,536 per card (model prediction 59,676 / 58,818). All three executors report 5 slots. With 16 slots, 16,384 loads at 50,268 / 46,558 MiB and 65,536 at 59,806 / 57,692 MiB.
+- **A 191,757-token conversation on that server:** cold first text 138.7 s (about 1,380 prompt tok/s), then decode at 53 tok/s. The next turns reuse 191,680 and 192,000 tokens and start in 0.42 and 0.39 s; decode 48 tok/s.
+- **Decode slows with depth:** about 170 tok/s on short prompts, 123-137 at 9k, 100 at 52k (65,536 context, 16 slots, cold first text 33.3 s), about 50 at 192k. The review traced two per-row costs that grow with position (`qsa_select` passes over `visible/1024` tiles, and the context-sized score grid in graphed decode). Not addressed here.
+- **Replies do not depend on the slot count or the context size.** The 9k-token conversation gives the 16-slot cache-off replies on 6 of 6 turns with 5 slots at a 16,384 context and with 5 slots at a 262,144 context.
+- **Defaults unchanged.** Alternating against the harness-compat build at 16 slots: c1 169.1 / 169.2 vs 169.0 / 169.5, c8 556.4 / 558.3 vs 552.2 / 551.4, c16 729.6 / 727.5 vs 731.5 / 719.3. Solo replies identical, reset PASS. The c8 and c16 differences are inside the day's run-to-run range for one binary (c8 546-561, c16 719-744).
+- **Rotary table at deep positions:** the torch table for all 262,144 positions, computed in the serving image, against the runtime's formula emulated with the host math library: all 32 inverse frequencies bit-identical, 1 of 1,310,720 sampled BF16 entries different, none by more than one step. An emulation, not a dump from the binary.
+
+Rust gate on a762164: 545 passed, 19 ignored, fmt and clippy clean. Worker: Fable 5.2 high, one round. Review: Fable 5.2 high, one round, MERGE-READY with four low items (an error string and two doc lines that still said 16, fixed; one startup line per executor at the default, kept; three wirings the mock cannot see, of which the drafter's slot count is confirmed by the GPU log).
+
+Not verified: 6 slots at 262,144 (2.3 GiB spare by the model, and graph capture turns itself off below 1 GiB free); selection correctness above 65,536 positions against vLLM (no capture exists there); a context filled past 192k tokens.
+
 ## 2026-11-14: tool calling and harness-shaped requests (Unit KKKK, PR open)
 
 `sm80-serve` now accepts what Hermes and the DeepSeek harness send. Before, any request with `tools` or with `max_tokens` above the context was a 400, so neither harness could call it. Contract and an example round trip: `docs/native-serve.md`.
