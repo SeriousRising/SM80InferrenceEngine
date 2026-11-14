@@ -78,6 +78,23 @@ class TokenizeTests(unittest.TestCase):
         self.assertEqual(tokenizer.calls[0][2]["enable_thinking"], True)
         self.assertEqual(tokenizer.calls[0][2]["preserve_thinking"], True)
 
+    def test_serve_encode_chat_passes_the_servers_thinking_decision(self):
+        # sm80-serve sends its per-request decision as enable_thinking, always.
+        tool = {"type": "function", "function": {"name": "get_weather"}}
+        for thinking in (True, False):
+            for tools in ([], [tool]):
+                tokenizer = Tokenizer()
+                tokenizer.calls = []
+                tokenize.serve_one(tokenizer, json.dumps({
+                    "op": "encode_chat", "messages": [{"role": "user", "content": "Hi"}],
+                    "tools": tools, "chat_template_kwargs": {"enable_thinking": thinking}}))
+                kwargs = tokenizer.calls[0][2]
+                # The template tests `enable_thinking is true` / `is false`.
+                self.assertIs(kwargs.pop("enable_thinking"), thinking)
+                self.assertEqual(kwargs, {
+                    "tokenize": True, "add_generation_prompt": True,
+                    **({"tools": tools} if tools else {})}, (thinking, tools))
+
     def test_serve_encode_chat_passes_tools_and_tool_messages_to_the_template(self):
         tokenizer = Tokenizer()
         tokenizer.calls = []

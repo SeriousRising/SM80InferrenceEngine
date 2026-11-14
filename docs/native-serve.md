@@ -26,8 +26,9 @@ Request fields honored: `model` (must match the served id when present),
 tool history as described under Tools below), `tools` and `tool_choice`
 (Tools below), `max_tokens` / `max_completion_tokens` (the latter wins; default
 `--default-max-tokens`, 256), `stream`, `stream_options.include_usage`,
-`chat_template_kwargs` (merged over `enable_thinking: false`, so thinking
-is off unless the request turns it on — matching `sm80-generate`).
+`chat_template_kwargs` and `reasoning_effort` (Thinking below; thinking
+is off unless the request or `--thinking on` turns it on — matching
+`sm80-generate`).
 Generation stops on the checkpoint EOS ids (union of `config.json` and
 `generation_config.json`, or `--eos-id`): `finish_reason` is `"stop"`,
 else `"length"` at the cap. `usage` counts templated prompt tokens and
@@ -54,8 +55,8 @@ silently greedified. Passing
 opt-in that accepts those requests and runs them greedily anyway.
 `n > 1`, `stop`, `logprobs`, `response_format`, and a `tool_choice` of
 `"required"` or a named function are 400s too (unsupported, not
-ignored). Unknown fields (`seed`, `reasoning_effort`, `store`, ...) are
-ignored, as other OpenAI servers do.
+ignored). An unknown `reasoning_effort` value is a 400 as well. Unknown
+fields (`seed`, `store`, ...) are ignored, as other OpenAI servers do.
 
 Streaming emits OpenAI chunks: a role chunk, one chunk per nonempty text
 delta, a finish chunk, an optional usage chunk (`choices: []`, only with
@@ -189,13 +190,106 @@ data: {...,"choices":[],"usage":{...}}          (with stream_options.include_usa
 data: [DONE]
 ```
 
-Not done: thinking text is not split into `reasoning_content` (with
-`enable_thinking` on it stays in `content`, and a `<tool_call>` the
-model writes while thinking would be parsed like any other); object
-keys in `tools` and in history `arguments` reach the template in
-alphabetical order, because `serde_json` is built without
+Not done: object keys in `tools` and in history `arguments` reach the
+template in alphabetical order, because `serde_json` is built without
 `preserve_order`; and both harnesses must still send `temperature: 0`
 or the server must run with `--allow-nongreedy-as-greedy`.
+
+### Thinking and `reasoning_content` (Unit MMMM)
+
+Whether a request thinks is decided per request, by the first of these
+that applies:
+
+1. `chat_template_kwargs.enable_thinking`, `true` or `false` (anything
+   else but `null` is a 400).
+2. `reasoning_effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"` and
+   `"max"` turn thinking on; `"none"`, `"off"`, `"minimal"` and
+   `"disabled"` turn it off; any other value is a 400 that lists these.
+3. The server default, `--thinking on|off`. The default is `off`, so a
+   server started without the flag answers a request that sends neither
+   field exactly as it did before this unit.
+
+The decision reaches the chat template as `enable_thinking`, on the
+chat endpoint and on `/tokenize` alike, so `/tokenize` counts the prompt
+the chat request runs.
+
+With thinking on, the level of `reasoning_effort` reaches the template
+too, as `chat_template_kwargs.reasoning_effort`. The template knows
+three levels, so the client's five map onto them:
+
+| `reasoning_effort` | Template level | System block |
+|---|---|---|
+| `"low"` | `low` | starts with "Reasoning effort is set to low. Keep your thinking brief and focused, ..." |
+| `"medium"` | `medium` | no instruction added |
+| `"high"`, `"xhigh"`, `"max"` | `xhigh` | starts with "Reasoning effort is set to xhigh. Please think carefully through the task, ..." |
+
+- A request that sets `chat_template_kwargs.reasoning_effort` itself
+  keeps its value: it wins over the mapping and is passed through
+  untouched. It must be `"low"`, `"medium"` or `"xhigh"`; with thinking
+  on, anything else (including `null`) is a 400, because the template
+  raises on it.
+- Thinking on without a level (through `enable_thinking: true` or
+  `--thinking on` alone) passes none, and the template applies its
+  default, `xhigh`.
+- With thinking off the server adds no level, and the template reads
+  none.
+
+The level is part of the system block, which is the start of the
+prompt the prefix cache matches on. A conversation should keep one
+level for all its turns: a turn sent at another level misses the cache
+(docs/prefix-cache.md, What misses).
+
+With thinking on the prompt ends with `<think>\n` and the model writes
+its reasoning, `</think>`, a blank line and then the answer. The server
+splits the reply at the first `</think>`:
+
+- The reasoning is `message.reasoning_content`, and when streaming it
+  arrives as `delta.reasoning_content` chunks, as it is generated,
+  before any `content` or `tool_calls` chunk. The newline before
+  `</think>` and the two after it are the template's and belong to
+  neither part; the model's own blank lines are kept. Text that could
+  still be that newline and tag is held back until it is known.
+- The answer is `content`, as without thinking. Tool calls are looked
+  for in the answer only: a `<tool_call>` block written inside the
+  reasoning stays reasoning text.
+- A reply that ends before `</think>` (the `max_tokens` cap, or a model
+  that never closes it) is all reasoning: `content` is `""` and
+  `finish_reason` is what the engine reported.
+- A reply that starts with `</think>` has no `reasoning_content` field.
+- `usage.completion_tokens_details.reasoning_tokens` counts the
+  generated tokens up to and including the one that completes
+  `</think>`, or every generated token when the reasoning never closed.
+  It is counted from the token ids, never estimated, and is absent with
+  thinking off.
+
+A request with thinking off is answered byte for byte as before: no
+`reasoning_content`, no `completion_tokens_details`, and a `</think>`
+in its reply is ordinary text.
+
+```bash
+curl -s http://127.0.0.1:18431/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"qwen3.8-flash-next","temperature":0,"max_tokens":32768,
+  "reasoning_effort":"high",
+  "messages":[{"role":"user","content":"What is 2 + 2?"}]}'
+# -> "message": {"role":"assistant","content":"It is 4.",
+#      "reasoning_content":"Two plus two."},
+#    "finish_reason":"stop",
+#    "usage": {...,"completion_tokens_details":{"reasoning_tokens":6}}
+```
+
+Streamed, after the role chunk:
+
+```text
+data: {...,"choices":[{"index":0,"delta":{"reasoning_content":"Two plus"},"finish_reason":null}]}
+data: {...,"choices":[{"index":0,"delta":{"reasoning_content":" two."},"finish_reason":null}]}
+data: {...,"choices":[{"index":0,"delta":{"content":"It is 4."},"finish_reason":null}]}
+data: {...,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+```
+
+A client should send each assistant turn back with its
+`reasoning_content`. The template renders it into the history, and the
+prefix cache then matches the whole previous prompt (Prefix cache
+below).
 
 ### Start groups and `/tokenize` (`--max-batch` > 1, Unit FFFF)
 
@@ -290,10 +384,14 @@ position included, is forked from it and prefills only the rest.
   Default 0 is off and changes nothing.
 - The least recently used entry goes first, except that a conversation's
   deeper copy replaces its own shallower entry when the cache is full.
-- Replies are meant to equal the cache-off server's. A request with
-  `enable_thinking: true` renders a prompt that diverges from the previous
-  turn near the start, so it misses. Start-group members neither use nor
-  feed the cache.
+- Replies are meant to equal the cache-off server's. Start-group members
+  neither use nor feed the cache.
+- Thinking does not stop the cache from hitting, as long as a
+  conversation keeps it on, or keeps it off, for every turn: the
+  previous prompt is a token prefix of the next one when the history
+  carries `reasoning_content`, and all but its last token when it does
+  not. A conversation that switches between on and off changes the
+  system block near the start of the prompt, and that turn misses.
 
 Mechanism, the capacity rule, what misses and the GPU gate:
 `docs/prefix-cache.md`. Not yet run on the GPUs.
@@ -710,9 +808,9 @@ Gates:
 - Greedy only, no logprobs/stop strings/forced tool choice (all 400,
   above). Tool calls are parsed from the reply text (Tools above); the
   template rendering of tools and the model's use of them are untested
-  on GPU. `reasoning_content` fields are never produced; turning
-  `enable_thinking` on through `chat_template_kwargs` puts any thinking
-  text in `content` as the template renders it — untested on GPU.
+  on GPU. The split of a thinking reply into `reasoning_content` and
+  `content` (Thinking above) is tested against mock replies only: what
+  the model writes with thinking on is untested on GPU.
 - Prompt tokenization stays on the worker/engine thread (both
   workers): long-prompt tokenization delays the next queued request's
   headers, and nothing is sent to the client until tokenization +
