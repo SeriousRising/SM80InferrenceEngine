@@ -316,3 +316,61 @@ def mtp_hidden_norm_kernel(
         bits = (x * scale * (1.0 + weight)).to(tl.uint32, bitcast=True)
         rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
         tl.store(out_ptr + token * W + offs, rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True))
+
+
+@triton.jit
+def lm_topk_kernel(
+    logits_ptr,
+    out_logits_ptr,
+    out_ids_ptr,
+    V,
+    BLOCK_V: tl.constexpr,
+    TILES: tl.constexpr,
+    CANDIDATES: tl.constexpr,
+):
+    # The CANDIDATES largest logits of one row, descending, lowest id first among equal logits
+    # (docs/sampling.md). Exact: the whole kernel is integer arithmetic on the BF16 bits.
+    # Lane j keeps the maximum of the strided set {j, j + BLOCK_V, ...}, so the pass over
+    # the row is an elementwise maximum with no reduction, and each of the CANDIDATES picks
+    # rescans one strided set (TILES values) instead of the row.
+    # A key is (order-preserving 16-bit value << 8) | (255 - tile): larger means a larger
+    # logit, then a lower tile; equal keys in different lanes go to the lower lane, which
+    # is the lower id. Needs CANDIDATES <= V <= BLOCK_V * TILES and TILES <= 256 (both powers of two).
+    token = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK_V)
+    best = tl.full((BLOCK_V,), -1, dtype=tl.int32)
+    nan_tile = tl.full((BLOCK_V,), TILES, dtype=tl.int32)
+    for tile in tl.range(0, TILES):
+        offs = tile * BLOCK_V + lanes
+        mask = offs < V
+        bits = tl.load(logits_ptr + token * V + offs, mask=mask, other=0.0)
+        bits = bits.to(tl.uint16, bitcast=True).to(tl.int32)
+        nan_tile = tl.minimum(nan_tile, tl.where(mask & ((bits & 0x7FFF) > 0x7F80), tile, TILES))
+        # -0.0 equals +0.0, so both get +0.0's key.
+        bits = tl.where(bits == 0x8000, 0, bits)
+        value = tl.where(bits >= 0x8000, 0xFFFF - bits, bits + 0x8000)
+        best = tl.maximum(best, tl.where(mask, (value << 8) | (255 - tile), -1))
+    tiles = tl.arange(0, TILES)
+    for pick in tl.range(0, CANDIDATES):
+        key = tl.max(best, axis=0)
+        lane = tl.min(tl.where(best == key, lanes, BLOCK_V), axis=0)
+        value = key >> 8
+        bits = tl.where(value >= 0x8000, value - 0x8000, 0xFFFF - value)
+        tl.store(out_logits_ptr + token * CANDIDATES + pick, (bits << 16).to(tl.float32, bitcast=True))
+        tl.store(out_ids_ptr + token * CANDIDATES + pick, (255 - (key & 255)) * BLOCK_V + lane)
+        # The lane's next maximum: its largest key below the one just taken.
+        offs = tiles * BLOCK_V + lane
+        mask = offs < V
+        rest = tl.load(logits_ptr + token * V + offs, mask=mask, other=0.0)
+        rest = rest.to(tl.uint16, bitcast=True).to(tl.int32)
+        rest = tl.where(rest == 0x8000, 0, rest)
+        rest = tl.where(rest >= 0x8000, 0xFFFF - rest, rest + 0x8000)
+        rest = (rest << 8) | (255 - tiles)
+        rest = tl.max(tl.where(mask & (rest < key), rest, -1), axis=0)
+        best = tl.where(lanes == lane, rest, best)
+    # A row with a NaN reports the first NaN's id with a NaN logit as its first
+    # candidate, the id lm_argmax returns for it; the host does not sample such a row.
+    nan_index = tl.min(tl.where(nan_tile < TILES, nan_tile * BLOCK_V + lanes, V), axis=0)
+    if nan_index < V:
+        tl.store(out_logits_ptr + token * CANDIDATES, float("nan"))
+        tl.store(out_ids_ptr + token * CANDIDATES, nan_index)

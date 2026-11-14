@@ -151,6 +151,9 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// commit before the slot count was a runtime choice (a3fef96, where these
 /// digests were recorded with this same function and the same scenarios):
 /// allocation sizes and order, kernel arguments, copy offsets, uploads.
+/// Recorded again when `lm_topk` joined the kernel set (Unit NNNN): one more
+/// module moves the mock's handles. On that commit the a3fef96 digests still
+/// hold with the previous kernel manifest, so greedy steps make the same calls.
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
@@ -171,10 +174,10 @@ fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     assert_eq!(
         digests,
         [
-            10369562782607936876,
-            12674693529688683117,
-            6339842196973307574,
-            2366284695490979346
+            17623197078339312832,
+            12329406172696740367,
+            7756936231613927225,
+            9390573968126065543
         ]
     );
 }

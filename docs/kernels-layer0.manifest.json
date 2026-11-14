@@ -102,6 +102,52 @@
     {
       "arguments": [
         {
+          "name": "logits_ptr",
+          "type": "*bf16"
+        },
+        {
+          "name": "out_logits_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "out_ids_ptr",
+          "type": "*i32"
+        },
+        {
+          "name": "V",
+          "type": "i32"
+        }
+      ],
+      "constexprs": {
+        "BLOCK_V": 4096,
+        "CANDIDATES": 64,
+        "TILES": 64
+      },
+      "cubin": "lm_topk.cubin",
+      "entry_symbol": "lm_topk_kernel",
+      "grid": "(M, 1, 1)",
+      "hidden_arguments": [
+        {
+          "bytes": 0,
+          "name": "global_scratch",
+          "type": "*i8"
+        },
+        {
+          "bytes": 0,
+          "name": "profile_scratch",
+          "type": "*i8"
+        }
+      ],
+      "name": "lm_topk",
+      "num_stages": 2,
+      "num_warps": 4,
+      "ptx": "lm_topk.ptx",
+      "sha256": "5c1292bc53cef975c28290d541bbf8739c370599ab5149e8474b4572233fe458",
+      "shared_memory_bytes": 16
+    },
+    {
+      "arguments": [
+        {
           "name": "x_ptr",
           "type": "*bf16"
         },

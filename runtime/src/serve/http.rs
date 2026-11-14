@@ -35,14 +35,15 @@ use tokio::task::JoinHandle;
 
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::openai::{
-    ApiError, ChatRequest, PrefixDetokenizer, Usage, chunk_json, completion_json, models_json,
-    parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json, usage_chunk_json,
-    with_reasoning,
+    ApiError, ChatRequest, PrefixDetokenizer, SamplingPolicy, Usage, chunk_json, completion_json,
+    models_json, parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json,
+    usage_chunk_json, with_reasoning,
 };
 use super::thinking::{self, Part, ReplyStream};
 use super::tokenizer::{Tokenizer, TokenizerError};
 use super::tool_calls::ToolCall;
 use crate::executor::DEFAULT_MAX_CONTEXT;
+use crate::executor::sample::Sampling;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
@@ -59,6 +60,9 @@ pub struct ServeConfig {
     /// Engine context cap; `max_tokens` above it is clamped to it at parse time.
     pub max_context: usize,
     pub allow_nongreedy_as_greedy: bool,
+    /// `--temperature`, `--top-p`, `--top-k`: what a request that omits
+    /// the field takes (batched path only). Greedy unless a flag is given.
+    pub sampling: Sampling,
     /// Requests waiting behind the running one; beyond this, 429.
     pub max_queued: usize,
     /// Requests decoded together (Unit GGG). 1 keeps the original
@@ -70,6 +74,19 @@ pub struct ServeConfig {
     pub thinking: bool,
 }
 
+impl ServeConfig {
+    /// How requests' sampling fields are treated (docs/sampling.md).
+    pub fn sampling_policy(&self) -> SamplingPolicy {
+        if self.allow_nongreedy_as_greedy {
+            SamplingPolicy::Ignore
+        } else if self.max_batch > 1 {
+            SamplingPolicy::Sample(self.sampling)
+        } else {
+            SamplingPolicy::GreedyOnly
+        }
+    }
+}
+
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
@@ -77,6 +94,7 @@ impl Default for ServeConfig {
             default_max_tokens: 256,
             max_context: DEFAULT_MAX_CONTEXT,
             allow_nongreedy_as_greedy: false,
+            sampling: Sampling::GREEDY,
             max_queued: 16,
             max_batch: 1,
             thinking: false,
@@ -971,7 +989,14 @@ fn admit_job(
     if !send(Event::Started { prompt_tokens }) {
         return AdmitOutcome::Rejected;
     }
-    match engine.submit(id, prompt_ids, max_tokens) {
+    if request.sampling.temperature > 0.0 {
+        // Carries the seed drawn for a request that sent none, so a reply can be reproduced.
+        eprintln!(
+            "sm80-serve sampling: prompt_tokens={prompt_tokens} {:?}",
+            request.sampling
+        );
+    }
+    match engine.submit_sampled(id, prompt_ids, max_tokens, request.sampling) {
         Ok(cached_tokens) => {
             // Hand text delivery to the detokenization thread. This
             // thread is the channel's only sender of per-request
@@ -1186,6 +1211,15 @@ fn admit_group(
         .collect();
     let first_id = *next_id;
     *next_id += members.len() as u64;
+    for member in &members {
+        let sampling = member.job.request.sampling;
+        if sampling.temperature > 0.0 {
+            eprintln!(
+                "sm80-serve sampling: prompt_tokens={} {sampling:?}",
+                member.prompt_ids.len()
+            );
+        }
+    }
     let submitted = members
         .iter()
         .zip(first_id..)
@@ -1193,6 +1227,7 @@ fn admit_group(
             id,
             prompt_ids: member.prompt_ids.clone(),
             max_tokens: member.job.request.max_tokens,
+            sampling: member.job.request.sampling,
         })
         .collect();
     if let Err(error) = engine.submit_group(submitted, &hints) {
@@ -1711,7 +1746,7 @@ async fn chat(
         } else {
             state.config.max_context
         },
-        state.config.allow_nongreedy_as_greedy,
+        state.config.sampling_policy(),
         state.config.thinking,
     ) {
         Ok(prepared) => prepared,
@@ -2919,6 +2954,76 @@ mod tests {
         ))
     }
 
+    /// Sampling end to end over HTTP: a seeded request gets the same
+    /// reply alone and beside others, seeds differ, `--temperature` is the
+    /// default for a request that sends none, and a server on the solo
+    /// path answers 400.
+    #[tokio::test]
+    async fn batched_server_samples_by_seed_and_the_solo_server_refuses() {
+        let body = |fields: &str| {
+            Bytes::from(format!(
+                r#"{{"messages":[{{"role":"user","content":"alpha prompt"}}]{fields}}}"#
+            ))
+        };
+        let content = |response: Response<hyper::body::Incoming>| async {
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+            value["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let harness = make_batched_harness(
+            FakeBatchBackend::default(),
+            ServeConfig {
+                max_batch: 3,
+                ..ServeConfig::default()
+            },
+        );
+        let greedy = content(post(&harness, body("")).await).await;
+        let mut seeded = Vec::new();
+        for seed in 0..8 {
+            let fields = format!(r#","temperature":0.8,"seed":{seed}"#);
+            seeded.push(content(post(&harness, body(&fields)).await).await);
+        }
+        let mut distinct = seeded.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert!(distinct.len() >= 3, "{seeded:?}");
+        let (a, b, c) = tokio::join!(
+            post(&harness, body(r#","temperature":0.8,"seed":5"#)),
+            post(&harness, body(r#","temperature":0"#)),
+            post(&harness, body(r#","temperature":0.8,"seed":6"#)),
+        );
+        assert_eq!(content(a).await, seeded[5]);
+        assert_eq!(content(b).await, greedy, "greedy beside sampled requests");
+        assert_eq!(content(c).await, seeded[6]);
+
+        // `--temperature 0.8`: the request need not send one.
+        let flagged = make_batched_harness(
+            FakeBatchBackend::default(),
+            ServeConfig {
+                max_batch: 3,
+                sampling: Sampling {
+                    temperature: 0.8,
+                    ..Sampling::GREEDY
+                },
+                ..ServeConfig::default()
+            },
+        );
+        let by_flag = content(post(&flagged, body(r#","seed":5"#)).await).await;
+        assert_eq!(by_flag, seeded[5]);
+        assert_eq!(
+            content(post(&flagged, body(r#","temperature":0"#)).await).await,
+            greedy
+        );
+
+        let solo = make_harness(MockEngine::default(), ServeConfig::default());
+        let refused = post(&solo, body(r#","temperature":0.8,"seed":5"#)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(text(refused).await.contains("--max-batch 2"));
+    }
+
     #[tokio::test]
     async fn batched_concurrent_requests_match_sequential_text() {
         let harness = make_batched_harness(
@@ -3681,11 +3786,12 @@ mod tests {
             4usize.saturating_sub(self.active.len())
         }
 
-        fn submit(
+        fn submit_sampled(
             &mut self,
             id: u64,
             _prompt_ids: Vec<i64>,
             _max_tokens: usize,
+            _sampling: Sampling,
         ) -> Result<usize, ApiError> {
             self.active.push(id);
             Ok(0)
@@ -3782,7 +3888,7 @@ mod tests {
             "qwen3.8-flash-next",
             256,
             crate::executor::DEFAULT_MAX_CONTEXT,
-            false,
+            SamplingPolicy::GreedyOnly,
             false,
         )
         .unwrap();

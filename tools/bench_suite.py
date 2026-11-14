@@ -93,6 +93,8 @@ SAMPLING = {
     # Same request as native sm80-generate: greedy, chat template with thinking disabled.
     'greedy-nothink': {**GENERATION, 'temperature': 0, 'top_p': 1.0, 'top_k': -1,
                        'chat_template_kwargs': {'enable_thinking': False}},
+    # The card's sampling with thinking disabled: the sampled twin of greedy-nothink.
+    'card-nothink': {**GENERATION, 'chat_template_kwargs': {'enable_thinking': False}},
 }
 
 

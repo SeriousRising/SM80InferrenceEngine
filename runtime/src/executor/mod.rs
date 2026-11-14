@@ -14,6 +14,7 @@ pub mod npz;
 pub mod perf;
 pub mod qsa;
 pub mod replay;
+pub mod sample;
 mod tuning;
 
 use std::cell::{Cell, RefCell};
@@ -738,6 +739,10 @@ pub struct ExecutorOptions {
     /// row's top-2 margin (near-tie analysis, docs/mtp.md). Diagnostic:
     /// the download + host scan perturbs step timing. Requires a head mode.
     pub head_margins: bool,
+    /// On sampled steps also download each sampled row's logits and fail the
+    /// step when the host's own top candidates differ from `lm_topk`'s
+    /// (docs/sampling.md). Diagnostic and slow. Requires `final_head`.
+    pub head_topk_check: bool,
     /// Materialize the last layer's delayed tuple as the [T, 10240] PP boundary payload.
     pub pipeline_payload: bool,
     /// Diagnostic worst-element dump directory (`layer0-run --dump-worst DIR`): capture
@@ -1924,9 +1929,20 @@ struct GraphKey {
     mtp_glue: bool,
     /// Generation steps skip `save_snapshots`, so their launch list differs.
     generation_step: bool,
+    /// A step with a sampled request launches `lm_topk` after `lm_argmax`.
+    head_topk: bool,
     qsa_splits: u32,
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
+}
+
+/// `lm_topk`'s outputs, `[MAX_FLAT_ROWS, TOP_K_MAX]` each, and the pinned
+/// buffers a sampled step downloads them into.
+struct TopkBuffers<'ctx> {
+    logits: DeviceBuffer<'ctx, f32>,
+    ids: DeviceBuffer<'ctx, i32>,
+    host_logits: PinnedBuffer<'ctx, f32>,
+    host_ids: PinnedBuffer<'ctx, i32>,
 }
 
 struct TimedKernel<'ctx> {
@@ -2132,6 +2148,12 @@ pub struct Layer0Executor<'ctx> {
     generation_argmax: Option<PinnedBuffer<'ctx, i32>>,
     generation_multi: Option<PinnedBuffer<'ctx, u16>>,
     generation_logits: Option<PinnedBuffer<'ctx, u16>>,
+    /// `lm_topk` outputs and their host copies, present once a request sampled.
+    topk: Option<TopkBuffers<'ctx>>,
+    /// One row of logits for `head_topk_check`.
+    topk_check_logits: Option<PinnedBuffer<'ctx, u16>>,
+    /// Sampled requests by slot (`set_sampling`); None decodes greedily.
+    samplers: Box<[Option<sample::SlotSampler>]>,
     /// One entry per request slot (`ExecutorOptions::slots`). Every request handle names
     /// an entry of this table, and every per-slot device pool has exactly `slots.len()`
     /// regions, so a validated handle always indexes inside the pools.
@@ -2156,6 +2178,9 @@ pub struct Layer0Executor<'ctx> {
     /// The in-flight step carries MTP device-glue inputs (set per step like
     /// `record_kernel_timing`); `launch_step` runs the FC GEMMs first.
     mtp_step: Cell<bool>,
+    /// The in-flight step has a sampled request, so its head also launches
+    /// `lm_topk` (set per step like `mtp_step`, read until the next step).
+    head_topk: Cell<bool>,
     /// Launch and commit semantics of the in-flight step.
     step_kind: Cell<StepKind>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
@@ -2275,6 +2300,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Margins download full-vocabulary logits rows; a pruned draft
         // head's rows are pruned-width, so the two cannot combine. (The
         // verify head is a different executor and keeps its margins.)
+        if options.head_topk_check && !options.final_head {
+            return Err(ExecutorError::InvalidPackage(
+                "head_topk_check needs final_head".to_owned(),
+            ));
+        }
         if options.mtp_head && options.head_margins && options.draft_vocab.is_some() {
             return Err(ExecutorError::InvalidPackage(
                 "head_margins cannot combine with a pruned draft vocabulary".to_owned(),
@@ -2832,6 +2862,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
+        if options.final_head && !kernels.contains_key("lm_topk") {
+            return Err(ExecutorError::Manifest(
+                "the kernel set has no lm_topk (sampling candidates); rebuild the layer-0 kernel \
+                 set"
+                .to_owned(),
+            ));
+        }
         if options.mtp_head && !kernels.contains_key("mtp_hidden_norm") {
             return Err(ExecutorError::Manifest(
                 "the kernel set has no mtp_hidden_norm (drafter hidden norm); rebuild the layer-0 \
@@ -3067,6 +3104,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     None
                 },
+                topk: None,
+                topk_check_logits: if options.head_topk_check {
+                    Some(ctx.allocate_pinned(VOCAB_SIZE)?)
+                } else {
+                    None
+                },
+                samplers: vec![None; slots].into_boxed_slice(),
                 slots: vec![Slot::FREE; slots].into_boxed_slice(),
                 slot_pool_bytes,
                 #[cfg(test)]
@@ -3085,6 +3129,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
                 mtp_step: Cell::new(false),
+                head_topk: Cell::new(false),
                 step_kind: Cell::new(StepKind::Reference),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
@@ -3780,9 +3825,47 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::StepPending);
         }
         self.slots[index].state = SlotState::Free;
+        self.samplers[index] = None;
         self.generations[index] = self.generations[index]
             .checked_add(1)
             .ok_or(ExecutorError::InvalidRequest)?;
+        Ok(())
+    }
+
+    /// Samples `request`'s tokens from now until its release
+    /// (docs/sampling.md): every generation step that includes it also
+    /// launches `lm_topk`, and its output tokens are drawn on the host. A
+    /// greedy `sampling` changes nothing. A fork does not inherit it.
+    pub fn set_sampling(
+        &mut self,
+        request: Request,
+        sampling: sample::Sampling,
+        reply_start: usize,
+    ) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
+        let index = self.validate_request(request)?;
+        if !self.final_head {
+            return Err(ExecutorError::InvalidBatch(
+                "sampling needs a final_head executor".to_owned(),
+            ));
+        }
+        if sampling.is_greedy() {
+            self.samplers[index] = None;
+            return Ok(());
+        }
+        // Allocated on first use and then kept (graph nodes name the device pair), so a
+        // server that never samples makes the driver calls it made before sampling
+        // existed. 80 KiB of device and pinned memory, outside the load-time footprint.
+        if self.topk.is_none() {
+            let rows = MAX_FLAT_ROWS * sample::TOP_K_MAX;
+            self.topk = Some(TopkBuffers {
+                logits: self.context.allocate(rows)?,
+                ids: self.context.allocate(rows)?,
+                host_logits: self.context.allocate_pinned(rows)?,
+                host_ids: self.context.allocate_pinned(rows)?,
+            });
+        }
+        self.samplers[index] = Some(sample::SlotSampler::new(sampling, reply_start as u64));
         Ok(())
     }
 
@@ -3983,6 +4066,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 host,
                 argmax_len,
             )?;
+            // A sampled step's candidates cover the same rows as its argmax ids.
+            if self.head_topk.get()
+                && let Some(topk) = &self.topk
+            {
+                let (first, len) = (
+                    argmax_first * sample::TOP_K_MAX,
+                    argmax_len * sample::TOP_K_MAX,
+                );
+                self.stream
+                    .copy_to_host_range_len(&topk.logits, first, &topk.host_logits, len)?;
+                self.stream
+                    .copy_to_host_range_len(&topk.ids, first, &topk.host_ids, len)?;
+            }
             argmax_download_seconds = download_started.elapsed().as_secs_f64();
         }
         // Multi-request rows are compact and contiguous. Download each payload
@@ -4098,7 +4194,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .map(|row| top2_margin(row))
                     .collect();
             }
-            let next_token = if let Some(last) = argmax.last() {
+            let mut next_token = if let Some(last) = argmax.last() {
                 Some(*last)
             } else if let Some(host) = &self.generation_argmax {
                 let compact = self.scratch.output_compact[slot][token_count - 1];
@@ -4106,6 +4202,42 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 None
             };
+            // A sampled request's tokens replace its argmax ids here, the one
+            // place every token source reads them from (docs/sampling.md).
+            if let (Some(sampler), Some(greedy), Some(topk)) =
+                (&self.samplers[slot], &self.generation_argmax, &self.topk)
+            {
+                let prefill = self.slots[slot].pending_kind()?.is_prefill();
+                // Prefill emits only its last row; so does a step without multi rows.
+                let rows = if prefill || argmax.is_empty() {
+                    1
+                } else {
+                    token_count
+                };
+                let first = token_count - rows;
+                let row = self.scratch.output_compact[slot][first] - argmax_first;
+                let candidates = row * sample::TOP_K_MAX..(row + rows) * sample::TOP_K_MAX;
+                let (logits, ids) = (
+                    &topk.host_logits.as_slice()?[candidates.clone()],
+                    &topk.host_ids.as_slice()?[candidates],
+                );
+                if self.topk_check_logits.is_some() {
+                    self.check_topk(slot, first, rows, logits, ids)?;
+                }
+                // Row r's input sits at absolute index position + 1 + r; it yields the next one.
+                let sampled = sampler.rows(
+                    logits,
+                    ids,
+                    &greedy.as_slice()?[row..row + rows],
+                    &self.slots[slot].step_tokens[..token_count],
+                    (self.slots[slot].position + 1) as u64,
+                    first,
+                );
+                next_token = sampled.last().copied();
+                if !argmax.is_empty() {
+                    argmax[first..].copy_from_slice(&sampled);
+                }
+            }
             requests.push(GenerationRequestOutput {
                 request: decode.request,
                 payload_bf16,
@@ -4120,6 +4252,47 @@ impl<'ctx> Layer0Executor<'ctx> {
         timing.payload_download_seconds = payload_download_seconds;
         timing.multi_download_seconds = multi_download_seconds;
         Ok((GenerationStepOutput { requests }, timing))
+    }
+
+    /// `head_topk_check`: `lm_topk`'s candidates for `rows` head rows of
+    /// `slot`, starting at its step row `first`, against a host sort of
+    /// the same logits rows.
+    fn check_topk(
+        &self,
+        slot: usize,
+        first: usize,
+        rows: usize,
+        logits: &[f32],
+        ids: &[i32],
+    ) -> Result<(), ExecutorError> {
+        let host = self
+            .topk_check_logits
+            .as_ref()
+            .expect("checked by the caller");
+        for row in 0..rows {
+            let compact = self.scratch.output_compact[slot][first + row];
+            self.stream.copy_to_host_range_len(
+                &self.scratch.head_logits,
+                compact * VOCAB_SIZE,
+                host,
+                VOCAB_SIZE,
+            )?;
+            let values: Vec<f32> = host.as_slice()?[..VOCAB_SIZE]
+                .iter()
+                .map(|bits| e1::bf16_to_f32(*bits))
+                .collect();
+            let got = row * sample::TOP_K_MAX..(row + 1) * sample::TOP_K_MAX;
+            let (got_logits, got_ids) = (&logits[got.clone()], &ids[got]);
+            let matches = sample::candidates_match(&values, got_logits, got_ids);
+            if !matches {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "lm_topk disagrees with a host sort of its logits row (slot {slot}, step row \
+                     {}): kernel ids {got_ids:?}, logits {got_logits:?}",
+                    first + row
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Device-to-device PP payload staging (docs/perf-step.md): copies
@@ -4395,6 +4568,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.record_kernel_timing.set(self.kernel_timing);
         self.mtp_step
             .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
+        self.head_topk.set(
+            self.step_kind.get().is_generation()
+                && batch
+                    .iter()
+                    .any(|decode| self.samplers[decode.request.slot_index()].is_some()),
+        );
         let result = (|| {
             let host_started = Instant::now();
             let tokens = self.stage_inputs(batch)?;
@@ -4604,6 +4783,8 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn step_inner(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
         self.mtp_step
             .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
+        // Reference steps never sample; do not inherit the last generation step's flag.
+        self.head_topk.set(false);
         let result = (|| {
             let tokens = self.stage_inputs(batch)?;
             self.launch_step_graphed(batch, tokens)
@@ -4658,6 +4839,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
             mtp_glue: batch.iter().any(|decode| decode.mtp_glue.is_some()),
             generation_step: self.step_kind.get().is_generation(),
+            head_topk: self.head_topk.get(),
             qsa_splits,
             qsa_scores_tokens,
         })
@@ -5502,7 +5684,25 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (head_rows as i32).into(),
                 mapped.into(),
             ],
-        )
+        )?;
+        // Only a final_head executor has samplers, so the rows are full-vocabulary.
+        if self.head_topk.get()
+            && let Some(topk) = &self.topk
+        {
+            self.launch(
+                "lm_topk",
+                tokens,
+                tokens,
+                1,
+                &[
+                    self.scratch.head_logits.as_arg(),
+                    topk.logits.as_arg(),
+                    topk.ids.as_arg(),
+                    (VOCAB_SIZE as i32).into(),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// PLE on the materialized streams in `streams_a`, in place: kv_proj, gate, then the
@@ -7685,6 +7885,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot.ngram_context.copy_from_slice(&context);
         }
         let slot = &mut self.slots[index];
+        // The sampler counts the reply tokens among them; a prefill chunk has none.
+        if let Some(sampler) = &mut self.samplers[index] {
+            sampler.commit(&slot.step_tokens[..=accepted], (slot.position + 1) as u64);
+        }
         slot.recurrent_index = if prefill { 0 } else { accepted };
         slot.position += accepted as i64 + 1;
         slot.finish_step()
@@ -7709,6 +7913,7 @@ const KERNEL_CONSTANTS: &[(&str, usize)] = &[
     ("MAX_TOKENS", MAX_TOKENS),
     ("STATE_LEN", PLE_STATE_LEN),
     ("TOPK", 10),
+    ("CANDIDATES", sample::TOP_K_MAX),
     ("MOE_SPLITS", MOE_SPLITS),
     ("PAGE", PAGE),
     ("RING", RING),

@@ -1918,6 +1918,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         rank0.and(rank1)
     }
 
+    /// Samples `request`'s tokens until its release (docs/sampling.md).
+    /// Rank 1 draws them where it hands back its argmax ids, so the first
+    /// token after prefill, decode steps and verify rows all sample.
+    pub fn set_sampling(
+        &mut self,
+        request: BatchedRequest,
+        sampling: super::sample::Sampling,
+        reply_start: usize,
+    ) -> Result<(), ExecutorError> {
+        self.rank1
+            .set_sampling(request.rank1, sampling, reply_start)
+    }
+
     /// Best-effort page-in of this request's next verify rows while its
     /// drafter runs. Prefixes hash exactly as the full verify step does.
     pub fn prefetch_rank0_verify(&self, request: BatchedRequest, current: i64, drafts: &[i32]) {

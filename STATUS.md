@@ -1,6 +1,31 @@
 # Status — 2026-11-05
 
-## 2026-11-14: quoted chat markers stay text (Unit OOOO, PR open)
+## 2026-11-14: sampling in batched serving (Unit NNNN, PR open, measured on VM131)
+
+`sm80-serve --max-batch N` (N > 1) now samples a request whose temperature is above 0, with MTP speculative decoding still on. The eval's repetition loops under greedy decoding are the reason. Contract: `docs/native-serve.md`. Method and exactness argument: `docs/sampling.md`. Numbers: `baselines/2026-11-14-sampler.json`.
+
+- **Request fields:** `temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, range-checked. `--temperature`, `--top-p`, `--top-k` set the default for a request that omits the field. With no flag the default is greedy, so existing clients, bench scripts and the default launch are unchanged. `--allow-nongreedy-as-greedy` still ignores every sampling field and overrides `--temperature`. With `--max-batch 1` a sampled request is a 400.
+- **Exact under speculation:** each verify row is sampled at its own position and a draft is accepted only when it equals that sample. Random numbers are a function of the seed and the token's absolute position. Drafts stay argmax.
+- **Device:** new kernel `lm_topk` writes the 64 largest logits of each head row with their ids, launched after `lm_argmax` only on a step with a sampled request (a separate CUDA graph bucket). `top_k` is therefore at most 64, and penalties act inside those 64 candidates. The layer-0 set has 37 kernels; the other 36 cubin hashes are unchanged, and a final-head executor refuses a set without `lm_topk`.
+
+GPU gate on head `40b09c2`, one pass per cell, against the build that was serving (`fc2b97e`):
+
+| aggregate tok/s | c1 | c8 | c16 |
+|---|---:|---:|---:|
+| greedy, serving build | 169.2 | 549.3 | 718.7 |
+| greedy, this build | 169.3 | 555.8 | 736.3 |
+| sampled (temperature 1.0, top_p 0.95, top_k 20), this build | 156.7 | 528.0 | 688.6 |
+
+- **Greedy is unchanged.** Solo replies equal the serving build's, 6 of 6, at both batch sizes; tok/s is inside run-to-run range.
+- **Sampling costs 5 to 7% of throughput on this workload.** Accepted drafts per round fall from 2.30 to 2.15 of 4 (c1 and c8) and from 2.31 to 2.18 (c16). On short creative prompts they fall to 1.56. `lm_topk` is not visible in the step time (verify 28.0 ms sampled against 28.8 ms greedy at c8).
+- **The kernel is correct on the device.** With `--check-topk`, 41 sampled requests ran without one row differing from a host sort.
+- **A seed reproduces a reply only for the same batch.** Repeated alone, 8 of 8 seeded replies are identical, also across server restarts. Beside seven other requests, 0 of 8 are identical; they diverge after 6 to 372 characters. Greedy replies diverge between solo and concurrent in the same way on both builds (batch-dependent rounding in BF16 logits), so this is the engine's existing behaviour, not the sampler's. The scheduler tests on the mock show the sampler itself is batch-independent.
+- **Through the harness path** (DeepSeek Harness -> LiteLLM -> proxy), requests carry no sampling fields, so they take the server defaults.
+- **Review:** one round, NEEDS-FIXES, fixed by the orchestrator and not re-reviewed. The blocker: with a penalty set, prompt tokens of a last prefill chunk of 5 tokens or fewer were counted as reply tokens.
+- **Loop check:** the five eval review tasks that looped under greedy decoding (7 of 15 runs), 3 passes each with the sampler on: running, results to follow.
+- **Not done:** drafts that are sampled or coupled to the target's random numbers (would win back acceptance), sampling defaults by reply mode, the solo path, `lm_topk` skipped on prefill chunks whose rows are not used.
+
+## 2026-11-14: quoted chat markers stay text (Unit OOOO, merged in PR #14)
 
 `encode_chat` tokenized the rendered prompt with added-token parsing, so a message that quoted `<|im_end|>`, `<|im_start|>`, `<tool_call>` or `</think>` got the control ids inside its turn (measured on the running server: 248046, 248045, 248058, 248069). `tools/tokenize_prompt.py` now replaces every added-token string in request strings (content, `reasoning_content`, tool-call names and arguments, tool results, `tools`) with sentinels before the template runs, renders as text, and tokenizes piece by piece: the template's own markers as their ids, everything else with a copy of the backend tokenizer that has no added tokens.
 

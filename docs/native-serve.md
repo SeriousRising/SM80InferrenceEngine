@@ -47,16 +47,47 @@ streaming starts (`the prompt (N tokens) leaves no room in the context
 for a reply`); requests that fit are unchanged. The response does
 not say that the cap was lowered. Oversized bodies (>8 MiB) are 413.
 
-**Greedy only.** The engine has no sampler, so `temperature > 0`,
-`top_p < 1`, finite `top_k >= 1`, nonzero presence/frequency penalties,
-`repetition_penalty != 1.0`, and `min_p != 0.0` are a clear 400 — never
-silently greedified. Passing
-`--allow-nongreedy-as-greedy` to the server is the explicit operator
-opt-in that accepts those requests and runs them greedily anyway.
+**Sampling (Unit NNNN, `--max-batch` > 1).** A request with a
+temperature above 0 is sampled; temperature 0 is greedy, as before. How
+the tokens are drawn, why speculative decoding stays exact, and the GPU
+check: `docs/sampling.md`.
+
+| Field | Accepted values | When the request omits it |
+|---|---|---|
+| `temperature` | 0 or more; 0 is greedy | `--temperature` (default 0) |
+| `top_p` | above 0, at most 1 | `--top-p` (default 1) |
+| `top_k` | an integer of -1 or more; -1 and 0 turn it off | `--top-k` (default 64) |
+| `seed` | an integer | a fresh seed per request |
+| `presence_penalty`, `frequency_penalty` | -2 to 2 | 0 |
+| `repetition_penalty` | above 0, at most 100 | 1 |
+
+- **`top_k` is at most 64.** The device hands the sampler the 64 largest
+  logits of a row. A `top_k` above 64, or off, means 64, and `top_p`
+  and the penalties work inside those 64 candidates.
+- **Penalties count generated tokens only.** A token is penalized for
+  its occurrences in the reply so far, reasoning included. Prompt
+  tokens are not counted.
+- **The same seed gives the same reply** for the same prompt and
+  parameters, whatever else the server is running.
+- **Server defaults.** With no sampling flag the server is greedy for
+  every request that sends no temperature, so existing clients and
+  bench scripts get the replies they got before. To serve the
+  checkpoint's own `generation_config.json`, start with
+  `--temperature 1.0 --top-k 20 --top-p 0.95`.
+- **Never silently greedy.** A value out of range is a 400. So is a
+  request that ends at temperature 0 but itself sets a sampling value
+  (`top_p` below 1, `top_k` of 1 or more, a penalty), and any
+  `min_p` other than 0. With `--max-batch 1` the server cannot sample:
+  a request with a temperature above 0 is a 400 there, and
+  `--temperature` above 0 is refused at startup.
+- **`--allow-nongreedy-as-greedy`** keeps its meaning: every sampling
+  field is accepted unchecked and the reply is decoded greedily. It
+  overrides `--temperature`. Use it for A/B runs against sampling.
+
 `n > 1`, `stop`, `logprobs`, `response_format`, and a `tool_choice` of
 `"required"` or a named function are 400s too (unsupported, not
 ignored). An unknown `reasoning_effort` value is a 400 as well. Unknown
-fields (`seed`, `store`, ...) are ignored, as other OpenAI servers do.
+fields (`store`, ...) are ignored, as other OpenAI servers do.
 
 Streaming emits OpenAI chunks: a role chunk, one chunk per nonempty text
 delta, a finish chunk, an optional usage chunk (`choices: []`, only with
@@ -192,8 +223,8 @@ data: [DONE]
 
 Not done: object keys in `tools` and in history `arguments` reach the
 template in alphabetical order, because `serde_json` is built without
-`preserve_order`; and both harnesses must still send `temperature: 0`
-or the server must run with `--allow-nongreedy-as-greedy`.
+`preserve_order`. A harness that sends sampling fields needs
+`--max-batch` above 1, or `--allow-nongreedy-as-greedy`.
 
 ### Thinking and `reasoning_content` (Unit MMMM)
 
@@ -501,6 +532,7 @@ Mechanism, the capacity rule, what misses and the GPU gate:
 
 - `serve::openai`: parsing (greedy-nothink bench body, defaults,
   `max_completion_tokens` precedence, text parts), every sampling
+  field with its range, the flag defaults, each sampling
   rejection and malformed body → 400, SSE framing, usage math, and
   `PrefixDetokenizer` across split 2- and 4-byte characters.
 - `serve::tokenizer`: mock byte tokenizer split-UTF-8 behavior; the
@@ -632,7 +664,8 @@ curl -s -X POST http://127.0.0.1:18431/v1/chat/completions \
 #    -> content "1 2 3 ... 20", finish_reason "stop", usage counts set.
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:18431/v1/chat/completions \
   -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":"hi"}],"temperature":1.0}'
-#    -> 400 (greedy-only).
+#    -> 400 with --max-batch 1 (the solo path is greedy-only); a batched
+#       server samples this request (docs/sampling.md).
 curl -s -X POST http://127.0.0.1:18431/v1/chat/completions \
   -H 'content-type: application/json' -d '{
     "model":"qwen3.8-flash-next","temperature":0,"max_tokens":32,
@@ -724,7 +757,8 @@ Pass criteria:
 
 - Steps 2–3: exact `"1 2 ... 20"` and `391` texts, `finish_reason:
   "stop"`, sane usage (prompt ≈ 27 for the counting prompt), 400 for
-  `temperature: 1.0`, second request independent of the first.
+  `temperature: 1.0` on a `--max-batch 1` server, second request
+  independent of the first.
 - Step 0 vs 3: served text byte-identical to `ccc-generate-hash.json`'s
   `text` (read the streamed text from step 3 or re-ask non-streaming).
 - Step 4 (reset check): the script prints `reset check OK` — long
@@ -815,8 +849,8 @@ Gates:
 
 ## Known limitations
 
-- Greedy only, no logprobs/stop strings/forced tool choice (all 400,
-  above). Tool calls are parsed from the reply text (Tools above); the
+- No logprobs/stop strings/forced tool choice (all 400, above), no
+  `min_p`, and sampling only on the batched path (Sampling above). Tool calls are parsed from the reply text (Tools above); the
   template rendering of tools and the model's use of them are untested
   on GPU. The split of a thinking reply into `reasoning_content` and
   `content` (Thinking above) is tested against mock replies only: what

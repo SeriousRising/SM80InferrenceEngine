@@ -58,7 +58,7 @@ and `timing bench_unaccounted_gpu_ms=...` lines; the JSON carries them as
 | `router` | router GEMM (512) + `router_top10` |
 | `moe` | align, `nvfp4_gate_up`/`nvfp4_down` (+finalize), shared expert GEMMs/SiLU, `moe_reduce_shared_gate` |
 | `ple` | kv_proj GEMM, `ple_gate`, `ple_short_conv` (host lookup is `bench_host_ple_*`) |
-| `final_head` | final mixer, lm_head GEMM, `lm_argmax` |
+| `final_head` | final mixer, lm_head GEMM, `lm_argmax`, and `lm_topk` on a step with a sampled request |
 | `other` | launches outside a marked section (tuners); must stay empty in a step |
 | unaccounted | step GPU time minus all timed kernels: the untimed D2D copies (below) + launch gaps |
 

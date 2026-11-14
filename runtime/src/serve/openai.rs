@@ -1,10 +1,27 @@
 //! OpenAI-compatible chat-completion parsing and response shaping (pure,
-//! no I/O). The native engine is greedy-only, so sampling controls that
-//! would change the distribution are rejected here rather than ignored.
+//! no I/O). A request's sampling fields are honoured, or refused with a
+//! 400 where the server cannot honour them; they are never silently
+//! ignored without the operator's opt-in ([`SamplingPolicy`]).
+
+use std::hash::{BuildHasher, Hasher};
 
 use serde_json::{Map, Value, json};
 
 use super::tool_calls::ToolCall;
+use crate::executor::sample::{Sampling, TOP_K_MAX};
+
+/// What the server does with a request's sampling fields.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SamplingPolicy {
+    /// `--allow-nongreedy-as-greedy`: accept them unchecked and decode greedily.
+    Ignore,
+    /// `--max-batch 1`: the one-at-a-time path cannot sample, so a request
+    /// that would is a 400.
+    GreedyOnly,
+    /// The batched path samples. The value holds `--temperature`, `--top-p`
+    /// and `--top-k`, which a request that omits the field takes.
+    Sample(Sampling),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -48,6 +65,9 @@ pub struct ChatRequest {
     pub start_group: Option<StartGroup>,
     /// Token positions up to which the group's prompts may be shared.
     pub shared_prefixes: Vec<usize>,
+    /// How the reply's tokens are drawn; greedy unless the request (or
+    /// the server defaults) set a temperature above 0.
+    pub sampling: Sampling,
 }
 
 /// `start_group` of a chat request: member `index` of `count` requests
@@ -297,16 +317,15 @@ fn template_effort(obj: &Map<String, Value>) -> Option<&'static str> {
     }
 }
 
-/// Parses and validates one `POST /v1/chat/completions` body.
-/// `allow_nongreedy_as_greedy` is the explicit operator opt-in
-/// (`--allow-nongreedy-as-greedy`); without it any request that asks for
-/// sampling is a 400, never silently greedified.
+/// Parses and validates one `POST /v1/chat/completions` body. A request
+/// whose sampling fields the server cannot honour under `sampling` is a
+/// 400, never silently greedified (`request_sampling`).
 pub fn parse_chat_request(
     body: &[u8],
     served_model: &str,
     default_max_tokens: usize,
     max_context: usize,
-    allow_nongreedy_as_greedy: bool,
+    sampling: SamplingPolicy,
     default_thinking: bool,
 ) -> Result<ChatRequest, ApiError> {
     let value: Value = serde_json::from_slice(body)
@@ -465,9 +484,7 @@ pub fn parse_chat_request(
             })?,
     };
 
-    if !allow_nongreedy_as_greedy {
-        reject_sampling(obj)?;
-    }
+    let sampling = request_sampling(obj, sampling)?;
     match obj.get("n") {
         None | Some(Value::Null) => {}
         Some(value) if value.as_u64() == Some(1) => {}
@@ -481,7 +498,7 @@ pub fn parse_chat_request(
             Some(Value::Bool(false)) if key == "logprobs" => {}
             Some(_) => {
                 return Err(ApiError::bad_request(format!(
-                    "{key} is not supported by the native greedy engine"
+                    "{key} is not supported by the native engine"
                 )));
             }
         }
@@ -513,66 +530,120 @@ pub fn parse_chat_request(
         thinking,
         start_group,
         shared_prefixes,
+        sampling,
     })
 }
 
-/// Everything that would make the output distribution non-greedy is a 400.
-/// `top_p`/`top_k` only matter with temperature, but a request that sets
-/// them to sampling values without temperature still asks to sample.
-fn reject_sampling(obj: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
-    const GREEDY: &str = "the native engine is greedy-only; send temperature 0 \
-        (or start sm80-serve with --allow-nongreedy-as-greedy to accept and ignore sampling)";
-    if let Some(temperature) = number(obj, "temperature")?
-        && temperature != 0.0
-    {
-        return Err(ApiError::bad_request(format!(
-            "temperature {temperature} is not supported: {GREEDY}"
-        )));
-    }
-    if let Some(top_p) = number(obj, "top_p")?
-        && top_p < 1.0
-    {
-        return Err(ApiError::bad_request(format!(
-            "top_p {top_p} is not supported: {GREEDY}"
-        )));
-    }
-    if let Some(top_k) = obj.get("top_k").filter(|v| !v.is_null()) {
-        // vLLM/OpenAI conventions: -1 or 0 disables top-k; k >= 1 samples.
-        let sampling = top_k
-            .as_i64()
-            .map(|k| k >= 1)
-            .ok_or_else(|| ApiError::bad_request("top_k must be an integer"))?;
-        if sampling {
-            return Err(ApiError::bad_request(format!(
-                "top_k is not supported: {GREEDY}"
-            )));
-        }
-    }
-    for key in ["presence_penalty", "frequency_penalty"] {
-        if let Some(penalty) = number(obj, key)?
-            && penalty != 0.0
-        {
-            return Err(ApiError::bad_request(format!(
-                "{key} is not supported: {GREEDY}"
-            )));
-        }
-    }
-    // Neutral values: repetition_penalty 1.0 (no scaling), min_p 0.0 (off).
-    if let Some(penalty) = number(obj, "repetition_penalty")?
-        && penalty != 1.0
-    {
-        return Err(ApiError::bad_request(format!(
-            "repetition_penalty is not supported: {GREEDY}"
-        )));
-    }
+/// A seed for a request that sends none: fresh per request, with no
+/// dependency (the standard library seeds `RandomState` from the OS).
+fn random_seed() -> u64 {
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+/// The request's sampling parameters under the server's policy, with
+/// range checks. A field the request omits takes the server default
+/// (`--temperature`, `--top-p`, `--top-k`; greedy when not given).
+/// `top_k` above [`TOP_K_MAX`], or off (-1, 0, absent), means
+/// `TOP_K_MAX`: the sampler only ever sees that many candidates.
+///
+/// Never silently greedy: a request that ends at temperature 0 but
+/// itself sets a sampling value (`top_p` below 1, `top_k` of 1 or more,
+/// any penalty) is a 400, and so is a sampled request on a server that
+/// cannot sample. `min_p` other than 0 is not supported.
+fn request_sampling(
+    obj: &serde_json::Map<String, Value>,
+    policy: SamplingPolicy,
+) -> Result<Sampling, ApiError> {
+    const IGNORE: &str =
+        "start sm80-serve with --allow-nongreedy-as-greedy to accept and ignore sampling fields";
+    let defaults = match policy {
+        SamplingPolicy::Ignore => return Ok(Sampling::GREEDY),
+        SamplingPolicy::GreedyOnly => Sampling::GREEDY,
+        SamplingPolicy::Sample(defaults) => defaults,
+    };
+    let checked = |key: &str, valid: fn(f64) -> bool, range: &str| match number(obj, key)? {
+        Some(value) if !valid(value) => Err(ApiError::bad_request(format!(
+            "{key} {value} is out of range: it must be {range}"
+        ))),
+        value => Ok(value),
+    };
+    let temperature = checked("temperature", |t| t >= 0.0, "0 or more")?;
+    let top_p = checked("top_p", |p| p > 0.0 && p <= 1.0, "above 0 and at most 1")?;
+    let presence = checked("presence_penalty", |p| p.abs() <= 2.0, "between -2 and 2")?;
+    let frequency = checked("frequency_penalty", |p| p.abs() <= 2.0, "between -2 and 2")?;
+    // Bounded so the f32 cast stays finite: an infinite penalty times a zero logit is NaN.
+    let repetition = checked(
+        "repetition_penalty",
+        |p| p > 0.0 && p <= 100.0,
+        "above 0 and at most 100",
+    )?;
+    // vLLM/OpenAI conventions: -1 or 0 turns top-k off.
+    let top_k = match obj.get("top_k").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|k| *k >= -1)
+                .ok_or_else(|| ApiError::bad_request("top_k must be an integer of -1 or more"))?,
+        ),
+    };
+    let seed = match obj.get("seed").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .or_else(|| value.as_i64().map(|seed| seed as u64))
+                .ok_or_else(|| ApiError::bad_request("seed must be an integer"))?,
+        ),
+    };
     if let Some(min_p) = number(obj, "min_p")?
         && min_p != 0.0
     {
         return Err(ApiError::bad_request(format!(
-            "min_p is not supported: {GREEDY}"
+            "min_p {min_p} is not supported: send 0 or leave it out ({IGNORE} and decode greedily)"
         )));
     }
-    Ok(())
+    let sampling = Sampling {
+        temperature: temperature.map_or(defaults.temperature, |t| t as f32),
+        top_k: match top_k {
+            None => defaults.top_k,
+            Some(k) if k >= 1 => k.min(TOP_K_MAX as i64) as u32,
+            Some(_) => TOP_K_MAX as u32,
+        },
+        top_p: top_p.map_or(defaults.top_p, |p| p as f32),
+        repetition_penalty: repetition.unwrap_or(1.0) as f32,
+        presence_penalty: presence.unwrap_or(0.0) as f32,
+        frequency_penalty: frequency.unwrap_or(0.0) as f32,
+        seed: seed.unwrap_or_else(random_seed),
+    };
+    if sampling.is_greedy() {
+        let asks = [
+            ("top_p", top_p.is_some_and(|p| p < 1.0)),
+            ("top_k", top_k.is_some_and(|k| k >= 1)),
+            ("presence_penalty", presence.is_some_and(|p| p != 0.0)),
+            ("frequency_penalty", frequency.is_some_and(|p| p != 0.0)),
+            ("repetition_penalty", repetition.is_some_and(|p| p != 1.0)),
+        ];
+        if let Some((key, _)) = asks.iter().find(|(_, set)| *set) {
+            return Err(ApiError::bad_request(format!(
+                "{key} asks for sampling, but the request's temperature is 0, which decodes \
+                 greedily and ignores it: send a temperature above 0, or leave {key} out (or \
+                 {IGNORE})"
+            )));
+        }
+        return Ok(Sampling::GREEDY);
+    }
+    if policy == SamplingPolicy::GreedyOnly {
+        return Err(ApiError::bad_request(format!(
+            "temperature {} asks for sampling, which needs the batched path: this server runs \
+             with --max-batch 1 and is greedy-only. Start it with --max-batch 2 or more, send \
+             temperature 0 (or {IGNORE})",
+            sampling.temperature
+        )));
+    }
+    Ok(sampling)
 }
 
 /// `cached_tokens` are the prompt tokens a retained prefix supplied
@@ -764,7 +835,7 @@ mod tests {
             "qwen3.8-flash-next",
             128,
             4096,
-            false,
+            SamplingPolicy::GreedyOnly,
             false,
         )
     }
@@ -855,11 +926,177 @@ mod tests {
             "qwen3.8-flash-next",
             128,
             4096,
-            true,
+            SamplingPolicy::Ignore,
             false,
         )
         .unwrap();
         assert_eq!(req.max_tokens, 128);
+        assert_eq!(req.sampling, Sampling::GREEDY);
+    }
+
+    fn sampled(fields: &str, policy: SamplingPolicy) -> Result<Sampling, ApiError> {
+        parse_chat_request(
+            format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{fields}}}"#).as_bytes(),
+            "qwen3.8-flash-next",
+            128,
+            4096,
+            policy,
+            false,
+        )
+        .map(|request| request.sampling)
+    }
+
+    /// A batched server started without sampling flags.
+    const BATCHED: SamplingPolicy = SamplingPolicy::Sample(Sampling::GREEDY);
+
+    #[test]
+    fn each_sampling_field_parses_and_is_range_checked() {
+        let all = sampled(
+            r#","temperature":0.5,"top_p":0.9,"top_k":20,"seed":42,"presence_penalty":0.5,
+                "frequency_penalty":-0.25,"repetition_penalty":1.25"#,
+            BATCHED,
+        )
+        .unwrap();
+        assert_eq!(
+            all,
+            Sampling {
+                temperature: 0.5,
+                top_k: 20,
+                top_p: 0.9,
+                repetition_penalty: 1.25,
+                presence_penalty: 0.5,
+                frequency_penalty: -0.25,
+                seed: 42,
+            }
+        );
+        // top_k above the 64 candidates, or off, means all 64.
+        for (top_k, kept) in [
+            ("1", 1),
+            ("64", 64),
+            ("65", 64),
+            ("100000", 64),
+            ("-1", 64),
+            ("0", 64),
+            ("null", 64),
+        ] {
+            let got = sampled(&format!(r#","temperature":1,"top_k":{top_k}"#), BATCHED).unwrap();
+            assert_eq!(got.top_k, kept, "top_k {top_k}");
+        }
+        // A negative seed is a seed; without one each request gets its own.
+        let negative = sampled(r#","temperature":1,"seed":-1"#, BATCHED).unwrap();
+        assert_eq!(negative.seed, u64::MAX);
+        let unseeded: Vec<u64> = (0..4)
+            .map(|_| sampled(r#","temperature":1"#, BATCHED).unwrap().seed)
+            .collect();
+        assert!(
+            unseeded.windows(2).any(|pair| pair[0] != pair[1]),
+            "{unseeded:?}"
+        );
+        // Neutral values are plain greedy, whatever the seed.
+        let neutral = sampled(
+            r#","temperature":0,"top_p":1.0,"top_k":-1,"seed":9,"presence_penalty":0,
+                "frequency_penalty":0.0,"repetition_penalty":1.0,"min_p":0"#,
+            BATCHED,
+        )
+        .unwrap();
+        assert_eq!(neutral, Sampling::GREEDY);
+        for fields in [
+            r#","temperature":-0.1"#,
+            r#","temperature":"hot""#,
+            r#","temperature":1,"top_p":0"#,
+            r#","temperature":1,"top_p":1.5"#,
+            r#","temperature":1,"top_p":-0.5"#,
+            r#","temperature":1,"top_k":-2"#,
+            r#","temperature":1,"top_k":1.5"#,
+            r#","temperature":1,"top_k":"many""#,
+            r#","temperature":1,"presence_penalty":2.5"#,
+            r#","temperature":1,"frequency_penalty":-3"#,
+            r#","temperature":1,"repetition_penalty":0"#,
+            r#","temperature":1,"repetition_penalty":-1"#,
+            r#","temperature":1,"seed":1.5"#,
+            r#","temperature":1,"seed":"lucky""#,
+            r#","temperature":1,"min_p":0.05"#,
+        ] {
+            let error = sampled(fields, BATCHED).unwrap_err();
+            assert_eq!(error.status, 400, "{fields}");
+        }
+    }
+
+    #[test]
+    fn omitted_sampling_fields_take_the_server_flags() {
+        let flags = Sampling {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            ..Sampling::GREEDY
+        };
+        let policy = SamplingPolicy::Sample(flags);
+        let plain = sampled("", policy).unwrap();
+        assert_eq!(
+            plain,
+            Sampling {
+                seed: plain.seed,
+                ..flags
+            }
+        );
+        // The request's own fields win, one by one.
+        let own = sampled(r#","temperature":0.5,"top_k":5,"seed":1"#, policy).unwrap();
+        assert_eq!(
+            own,
+            Sampling {
+                temperature: 0.5,
+                top_k: 5,
+                seed: 1,
+                ..flags
+            }
+        );
+        assert_eq!(sampled(r#","top_k":0"#, policy).unwrap().top_k, 64);
+        assert_eq!(sampled(r#","top_p":1"#, policy).unwrap().top_p, 1.0);
+        // temperature 0 stays greedy on a sampling server (the bench body).
+        assert_eq!(
+            sampled(
+                r#","temperature":0,"top_p":1.0,"top_k":-1,"seed":0"#,
+                policy
+            )
+            .unwrap(),
+            Sampling::GREEDY
+        );
+        // Without flags a request that sends nothing is greedy, as before.
+        assert_eq!(sampled("", BATCHED).unwrap(), Sampling::GREEDY);
+        assert_eq!(
+            sampled("", SamplingPolicy::GreedyOnly).unwrap(),
+            Sampling::GREEDY
+        );
+    }
+
+    #[test]
+    fn a_request_the_server_cannot_sample_is_a_400() {
+        // --max-batch 1: the solo path is greedy only.
+        let error = sampled(r#","temperature":0.7"#, SamplingPolicy::GreedyOnly).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("--max-batch 2"), "{error:?}");
+        // Batched, but the request ends at temperature 0 and still sets a
+        // sampling value: refused, not decoded greedily behind its back.
+        for fields in [
+            r#","top_p":0.9"#,
+            r#","top_k":20"#,
+            r#","temperature":0,"presence_penalty":0.5"#,
+            r#","frequency_penalty":0.5"#,
+            r#","repetition_penalty":1.1"#,
+        ] {
+            let error = sampled(fields, BATCHED).unwrap_err();
+            assert_eq!(error.status, 400, "{fields}");
+            assert!(error.message.contains("temperature"), "{fields}: {error:?}");
+        }
+        // The operator opt-in ignores every sampling field, unchecked.
+        assert_eq!(
+            sampled(
+                r#","temperature":0.7,"top_p":7,"min_p":0.05,"seed":"x""#,
+                SamplingPolicy::Ignore
+            )
+            .unwrap(),
+            Sampling::GREEDY
+        );
     }
 
     #[test]
@@ -1079,7 +1316,7 @@ mod tests {
                 "qwen3.8-flash-next",
                 128,
                 4096,
-                false,
+                SamplingPolicy::GreedyOnly,
                 default_thinking,
             )
         };
@@ -1165,7 +1402,7 @@ mod tests {
                 "qwen3.8-flash-next",
                 128,
                 4096,
-                false,
+                SamplingPolicy::GreedyOnly,
                 default_thinking,
             )
             .map(|req| req.chat_template_kwargs.unwrap())
