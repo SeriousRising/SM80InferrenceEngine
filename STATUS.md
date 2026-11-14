@@ -1,5 +1,15 @@
 # Status — 2026-11-05
 
+## 2026-11-14: Kernel Agent Eval on this engine (57 runs, composite 66.7, rank 16 of 24)
+
+Cody asked for the eval on Qwen 3.8 Flash Next NVFP4 served by this engine. It ran 08:34Z to 19:54Z through DeepSeek Harness -> LiteLLM -> `cmp-authproxy` -> `sm80-serve` on VM131 `127.0.0.1:18420`, two runs at a time, no voided runs. Full table and method: vault note "Kernel Agent Eval Scores".
+
+- Build and flags: this branch at `fc2b97e`; `--max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2 --batched-prefill --pp-pipeline-mtp --pp-overlap-prefill --thinking on --allow-nongreedy-as-greedy`.
+- Scores: implement 97.2 (17 of 18 runs solved, the highest solved rate of the 24 models), review 48.4, forecast 66.8, composite 66.7 +-8.1.
+- Engine over the run: 2,750 requests, no error in the log; 231.2 M prompt tokens, 216.3 M of them (93.6%) from the prefix cache; 3.42 M output tokens; largest prompt 163,927 tokens; memory steady at 59,636 / 58,798 MiB.
+- Seven review runs ended in a repetition loop inside thinking and stopped at the 32,768-token output cap. The engine decodes greedily; that is the likely cause and is untested. One more review run ended when the model wrote a malformed tool call, which `sm80-serve` passed on as text.
+- Not the same settings as the other rows: thinking ran at the template default (xhigh) because LiteLLM drops `reasoning_effort`, and decoding was greedy.
+
 ## 2026-11-14: runtime slot count, and a 262,144-token context (Unit LLLL, PR open)
 
 `--slots S` (1..=16, default 16) sizes every per-request device pool for S slots, so concurrency can be traded for context. The capacity rule is now `--max-batch + --prefix-cache <= --slots`. Pool inventory, memory model and how to pick S: `docs/slots.md`. No kernel bakes in a slot count; 16 stays the ceiling because `gdn_restore_conv` packs the slot into 4 bits.
