@@ -19,9 +19,11 @@ Cody asked to port the TensorFold / RTX 5090 lab work for Flash Next NVFP4 and c
 | EEEE | Slot fork on both ranks and the drafter | merged (PR #6) | worker Opus 5.5 medium, 1 round; review Fable 5.2 high, 1 round |
 | FFFF | Start groups: `start_group`, `shared_prefixes`, `/tokenize`, capability flag, scheduler barrier | PR open on `t3/branch-groups` | worker Fable 5.2 medium, 1 build + 1 fix round; review Fable 5.2 high, 2 rounds |
 | GGGG | GPU gate: 12 branches on an 8,782-token prefix, 38.6 -> 265.5 / 288.0 tok/s; fork exact; ordinary serving unchanged | done, numbers in STATUS.md | orchestrator |
+| IIII | `--pp-overlap-prefill` in the batched path: long-prompt first text 9.21 -> 4.95 s, start group 290 -> 377 tok/s, replies bit-identical | PR open on `t3/batched-prefill-overlap` | worker Fable 5.2 high, 1 build round + Fable 5.2 medium, 1 fix round; review Fable 5.2 high, 1 round |
+| JJJJ | Automatic prompt-prefix cache: keep a copy of a request's state near the end of its prompt, fork it for a later request that extends it | next, ordered by Cody 2026-11-13 | - |
 | HHHH | Confidence-based MTP stop rule (TensorFold stops a chain when the product of draft probabilities falls below 0.4) | not started | - |
 
-Next step: after Cody merges the FFFF PR, pick between (a) rank-overlapped prefill in the batched path, since the one shared prefill is now about 9 of a group's 19 s and Unit FFF cut long-prompt prefill by a third in the serial path, (b) running the lab's Oh My Pi harness against `sm80-serve` (needs `reasoning_effort` handling and probably non-greedy acceptance), (c) Unit HHHH. Blockers: none.
+Next step: Unit JJJJ. With thinking off a prompt is an exact token prefix of the next turn's prompt (measured with the real tokenizer: 0 unshared tokens over three turns), so the cache needs no client support. Open decision for Cody: Hermes and the DeepSeek harness both send native `tools` and `max_tokens` of 32,768 or more, which `sm80-serve` answers with 400, and LiteLLM routes `qwen3.8-flash-next` to VM131 `:18421` (auth proxy) -> `127.0.0.1:18420`, where the native server does not run. A harness-compatibility unit (tools in the template, `tool_calls` parsing, `max_tokens` clamp) is needed before either harness can use this engine. Blockers: none for JJJJ.
 
 ## Units (owner = one Kimi delegate per branch; Claude reviews diff and evidence, then merges)
 

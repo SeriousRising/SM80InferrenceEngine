@@ -1,5 +1,21 @@
 # Status — 2026-11-05
 
+## 2026-11-13: rank-overlapped prefill in the batched path (Unit IIII, PR open)
+
+`--pp-overlap-prefill` now works with `--max-batch` above 1 (it was stripped at startup). Rank 0 computes prefill step n+1 while a scoped device-1 worker finishes step n on rank 1 and the drafter. Default off; design, ordering argument and drain points in `docs/pp-overlap-prefill.md`.
+
+Measured on VM131 at PCIe Gen2, one binary (d09973c) with the flag off and on, `--pp-split 26 --max-context 16384 --max-batch 16`, best flags, an 8,9xx-token prompt (`baselines/2026-11-13-batched-prefill-overlap.json`):
+- **Long prompt, first text: 9.21 s -> 4.95 s** (the serial path's overlap gives 4.99 s). Twelve such requests one after another: 149.8 s -> 97.5 s.
+- **12-member start group on an 8,894-token shared prefix: 18.9 / 18.8 s -> 14.6 / 14.5 s, 290.4 / 292.8 -> 375.9 / 379.1 tok/s aggregate.** Against the unshared 38.6 tok/s this workload started at, that is about 9.8 times.
+- **Replies are bit-identical with and without the flag:** 12 of 12 solo requests and 12 of 12 group members in both passes. The fork control (identical aligned prompts, shared prefix against independent prefill) is 12 of 12 with the flag on, and the two group passes match each other.
+- **Ordinary serving is unchanged.** Alternating A/B, main binary (fd6beff) against this build with the flag: c1 169.5 / 169.6 vs 169.2 / 169.6; c16 729.5 / 733.0 vs 729.2 / 730.1; serial c1 164.5 vs 165.2; c8 over five passes each 555.4 / 561.3 / 555.4 / 559.1 / 552.1 vs 553.6 / 549.7 / 551.3 / 558.7 / 553.6 (medians 555.4 and 553.6, ranges overlap). Solo replies identical to main, reset PASS. The 2,629-token request on the batched server falls from 2.39 s to 1.36 s.
+
+Limits by design: a prompt's last chunk and the chunk before a fork run the ranks back to back; under `--batched-prefill` any step in which a request finishes is not overlapped; and while any request is decoding every prefill step drains first, so the flag buys nothing under mixed load.
+
+Rust gate on 17b695a: 474 passed, 19 ignored, fmt and clippy clean. Worker: Fable 5.2 high, one build round, then Fable 5.2 medium for one fix round. Review: Fable 5.2 high, one round (no production bug; a witness that passed without real overlap in host mode, a staged step dropped by a rejected call, and an untested group cancel), all applied. The GPU run used d09973c; 17b695a adds tests, moves one line and narrows a return type, and has not been reviewed or re-run on the GPUs.
+
+The bench prompt was cut from `STATUS.md`, which changes with every unit, so these replies cannot be compared with the start-group baseline above. `baselines/branch-groups-prefix.txt` is now the fixed prefix for later runs.
+
 ## 2026-11-13: shared-prefix start groups (Units FFFF and GGGG, PR open)
 
 Twelve requests that share an 8,782-token prompt prefix now finish in 19.1-20.7 s instead of 145.6 s: **265.5 and 288.0 tok/s aggregate against 38.6 unshared** on VM131 at PCIe Gen2 (`--pp-split 26 --max-context 16384 --max-batch 16`, best flags, 512 max tokens per branch, greedy, thinking off; `tools/bench_branches.py`; `baselines/2026-11-13-branch-groups-shared.json`). First text reaches every member at 10.1-11.3 s, within 6 ms of each other, where the last unshared request waits 141.7 s. About 9 s of the group's time is the one shared prefill at roughly 960 prompt tok/s, so prefill speed is the next lever for this workload.
