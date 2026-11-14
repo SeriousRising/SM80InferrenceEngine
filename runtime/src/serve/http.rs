@@ -1942,6 +1942,7 @@ async fn chat(
         .status(StatusCode::OK)
         .header(hyper::header::CONTENT_TYPE, "text/event-stream")
         .header(hyper::header::CACHE_CONTROL, "no-cache")
+        .header(hyper::header::SERVER, SERVER_NAME)
         .body(
             BodyInner {
                 frames: frames_rx,
@@ -1959,10 +1960,16 @@ fn api_error_response(error: &ApiError) -> Response<ResponseBody> {
     )
 }
 
+// A reverse proxy that adds its own `Server` header when the upstream sends
+// none (cmp-authproxy writes "cmp-authproxy " with a trailing space, which
+// LiteLLM refuses to relay) forwards this one instead.
+const SERVER_NAME: &str = "sm80-serve";
+
 fn json_response(status: StatusCode, value: Value) -> Response<ResponseBody> {
     Response::builder()
         .status(status)
         .header(hyper::header::CONTENT_TYPE, "application/json")
+        .header(hyper::header::SERVER, SERVER_NAME)
         .body(
             Full::new(Bytes::from(value.to_string()))
                 .map_err(|never: Infallible| match never {})
@@ -2085,6 +2092,10 @@ mod tests {
         let harness = make_harness(engine, ServeConfig::default());
         let response = post(&harness, chat_body(r#","max_tokens":16"#)).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[hyper::header::SERVER], "sm80-serve");
+        let streamed = post(&harness, chat_body(r#","max_tokens":16,"stream":true"#)).await;
+        assert_eq!(streamed.headers()[hyper::header::SERVER], "sm80-serve");
+        let _ = text(streamed).await;
         let value: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
         assert_eq!(value["object"], "chat.completion");
         assert_eq!(value["choices"][0]["message"]["content"], "hello");
