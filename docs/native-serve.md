@@ -22,8 +22,9 @@ and `tools/bench_suite.py` can measure both end to end identically.
 | anything else | 404 JSON error |
 
 Request fields honored: `model` (must match the served id when present),
-`messages` (string content or text parts; all roles pass to the template),
-`max_tokens` / `max_completion_tokens` (the latter wins; default
+`messages` (string content or text parts; all roles pass to the template;
+tool history as described under Tools below), `tools` and `tool_choice`
+(Tools below), `max_tokens` / `max_completion_tokens` (the latter wins; default
 `--default-max-tokens`, 256), `stream`, `stream_options.include_usage`,
 `chat_template_kwargs` (merged over `enable_thinking: false`, so thinking
 is off unless the request turns it on — matching `sm80-generate`).
@@ -33,12 +34,16 @@ else `"length"` at the cap. `usage` counts templated prompt tokens and
 every generated token including a terminating EOS, which renders no text.
 `usage.prompt_tokens_details.cached_tokens` is the number of prompt tokens
 a retained prefix supplied (`--prefix-cache`, below), 0 otherwise.
-Prompt + `max_tokens` + MTP drafts (K, or max(K, 2K - 2) under
-`--max-batch` > 1) past `--max-context` is a 400 before
-any streaming starts. A `max_tokens`/`max_completion_tokens` above
-`--max-context` at all (including huge values like `2^64-1`) is already
-a 400 at parse time, before allocation; oversized bodies (>8 MiB) are
-413.
+`max_tokens` is a cap, not a demand: when prompt + `max_tokens` + MTP
+drafts (K, or max(K, 2K - 2) under `--max-batch` > 1) would pass
+`--max-context`, the cap is lowered to the room the prompt leaves and
+the reply ends with `finish_reason: "length"` there. Agent harnesses
+send 32768 or 65536 on every request, so this is the normal case for
+them. A value above `--max-context` itself (including huge values like
+`2^64-1`) is lowered to the context at parse time, before allocation.
+A prompt that leaves no room for one token is still a 400 before any
+streaming starts; requests that fit are unchanged. The response does
+not say that the cap was lowered. Oversized bodies (>8 MiB) are 413.
 
 **Greedy only.** The engine has no sampler, so `temperature > 0`,
 `top_p < 1`, finite `top_k >= 1`, nonzero presence/frequency penalties,
@@ -46,15 +51,131 @@ a 400 at parse time, before allocation; oversized bodies (>8 MiB) are
 silently greedified. Passing
 `--allow-nongreedy-as-greedy` to the server is the explicit operator
 opt-in that accepts those requests and runs them greedily anyway.
-`n > 1`, `stop`, `tools`/`tool_choice`, `logprobs`, and `response_format`
-are 400s too (unsupported, not ignored). Unknown fields (`seed`,
-`reasoning_effort`, ...) are ignored, as other OpenAI servers do.
+`n > 1`, `stop`, `logprobs`, `response_format`, and a `tool_choice` of
+`"required"` or a named function are 400s too (unsupported, not
+ignored). Unknown fields (`seed`, `reasoning_effort`, `store`, ...) are
+ignored, as other OpenAI servers do.
 
 Streaming emits OpenAI chunks: a role chunk, one chunk per nonempty text
 delta, a finish chunk, an optional usage chunk (`choices: []`, only with
 `stream_options.include_usage`), then `data: [DONE]`. This is the exact
 shape `tools/bench_chat.py` consumes (verified against `--mock-engine`
 locally: `first_generated_text_seconds`, usage, finish reason all land).
+
+### Tools (Unit KKKK)
+
+Hermes and the DeepSeek harness call the server with native `tools` and
+read `tool_calls` back. The checkpoint's chat template does the model
+side: it renders `tools` into the system block and teaches the reply
+format
+
+```text
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+</function>
+</tool_call>
+```
+
+**Request.**
+
+- `tools`: a list of `{"type": "function", "function": {"name",
+  "description"?, "parameters"?}}`, passed to the template as sent.
+  `[]` and `null` mean no tools.
+- `tool_choice`: absent, `null` and `"auto"` are the same. `"none"`
+  renders the prompt without the tools and answers as a request without
+  tools. `"required"` and a named function are a 400: greedy decoding
+  cannot force a call.
+- Assistant messages may have `content: null`, `tool_calls` and
+  `reasoning_content`; `role: "tool"` messages carry `tool_call_id` and
+  string content; `name` passes through. Each tool call's
+  `function.arguments` is the usual JSON text of an object (an object
+  itself is accepted too, and `""` or `null` mean `{}`); it reaches the
+  template as an object. Text that is not a JSON object is a 400 that
+  names the message, e.g. `messages[2].tool_calls: arguments of
+  "get_weather" must be a JSON object`.
+- `/tokenize` takes the same fields, so its count is the chat
+  endpoint's prompt.
+
+**Reply.** Only a request that declared tools has its reply parsed.
+Each well-formed `<tool_call>` block becomes one tool call, with
+`finish_reason: "tool_calls"` when there is at least one (otherwise
+`stop` or `length` as before). Non-streaming, `message.tool_calls`
+holds them and `message.content` the text outside the blocks, `null`
+when there is none. Streaming, each call is one `delta.tool_calls`
+entry with `index`, `id`, `type: "function"`, `function.name` and
+`function.arguments` complete, sent when its block closes. Ids are
+`call_<created>_<request>_<index>`.
+
+- Each `<parameter=ARG>` value is typed from the tool's `parameters`
+  schema: a property declared `"type": "string"` stays the raw text;
+  anything else (another declared type, a property or function the
+  request did not declare, a schema without a plain `type`) is parsed
+  as JSON, and stays the raw text when it does not parse.
+  `function.arguments` is always JSON text of an object.
+- While streaming, text that could be the start of `<tool_call>` is held
+  until it is known not to be, and nothing of an open block reaches
+  `delta.content`. A block that does not parse, or that the reply ends
+  inside (for example at the `max_tokens` cap), is delivered as content
+  at that point, so no generated text is lost. Whitespace that only
+  separates a block from the start of the reply, from another block or
+  from the end is dropped.
+- A function name the request did not declare is still returned as a
+  call; the client decides what to do with it.
+- A value ends at the first `</parameter>` that is followed by another
+  parameter or by the end of the function, so a value may contain
+  `</parameter>` or angle brackets. A value that contains the text
+  `</tool_call>` ends its block early and the block comes out as
+  content.
+
+A round trip (`--mock-engine` cannot show this; the model writes the
+block):
+
+```bash
+curl -s http://127.0.0.1:18431/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"qwen3.8-flash-next","temperature":0,"max_tokens":32768,
+  "messages":[{"role":"user","content":"Weather in Paris?"}],
+  "tools":[{"type":"function","function":{"name":"get_weather",
+    "description":"Weather for a city","parameters":{"type":"object",
+    "properties":{"city":{"type":"string"},"days":{"type":"integer"}},
+    "required":["city"]}}}]}'
+# -> "message": {"role":"assistant","content":null,"tool_calls":[
+#      {"id":"call_1762992000_7_0","type":"function","function":
+#       {"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+#    "finish_reason":"tool_calls"
+
+# The client runs the tool and sends the call and its result back:
+curl -s http://127.0.0.1:18431/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"qwen3.8-flash-next","temperature":0,"max_tokens":32768,
+  "messages":[{"role":"user","content":"Weather in Paris?"},
+    {"role":"assistant","content":null,"tool_calls":[
+      {"id":"call_1762992000_7_0","type":"function","function":
+       {"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+    {"role":"tool","tool_call_id":"call_1762992000_7_0","content":"sunny, 21 C"}],
+  "tools":[ ...the same list... ]}'
+# -> "message": {"role":"assistant","content":"It is sunny in Paris, 21 C."},
+#    "finish_reason":"stop"
+```
+
+The same first request with `"stream": true` sends, after the role
+chunk:
+
+```text
+data: {...,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1762992000_7_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":null}]}
+data: {...,"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+data: {...,"choices":[],"usage":{...}}          (with stream_options.include_usage)
+data: [DONE]
+```
+
+Not done: thinking text is not split into `reasoning_content` (with
+`enable_thinking` on it stays in `content`, and a `<tool_call>` the
+model writes while thinking would be parsed like any other); object
+keys in `tools` and in history `arguments` reach the template in
+alphabetical order, because `serde_json` is built without
+`preserve_order`; and both harnesses must still send `temperature: 0`
+or the server must run with `--allow-nongreedy-as-greedy`.
 
 ### Start groups and `/tokenize` (`--max-batch` > 1, Unit FFFF)
 
@@ -72,9 +193,9 @@ otherwise unused) and answers
 
 `tokens` are the ids `/v1/chat/completions` would prefill for that body,
 generation prompt included (`add_generation_prompt` is ignored),
-`max_model_len` is `--max-context`. `max_tokens` above the context is
-accepted here (a chat request answers it with a 400), so a client can
-read `max_model_len` first and fit `max_tokens` to it. The request
+`max_model_len` is `--max-context`. `max_tokens` is not applied here (a
+chat request lowers it to the room the prompt leaves). `tools` and tool
+history are rendered exactly as the chat endpoint renders them. The request
 passes through the same queue limit as a chat request (429 when full)
 but takes no engine slot and is answered ahead of queued generations,
 at most 16 jobs between two scheduler steps.
@@ -214,7 +335,7 @@ Mechanism, the capacity rule, what misses and the GPU gate:
 - **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
   which now passes `-i` to docker in this mode) speaks JSON lines:
-  `{"op":"encode_chat","messages":[...],"chat_template_kwargs":...}` →
+  `{"op":"encode_chat","messages":[...],"tools":[...],"chat_template_kwargs":...}` →
   `{"prompt_ids":[...]}`, `{"op":"decode","ids":[...]}` → `{"text":...}`.
   It is spawned once at startup (before engine load, so a bad command
   fails fast); a dead helper is respawned once per failed call, while
@@ -299,6 +420,19 @@ Mechanism, the capacity rule, what misses and the GPU gate:
   text and usage equal to sequential requests, a group waiting for its
   slots, the incomplete-group timeout and a failed group's errors.
   `executor`: `BatchedMtpBackend::fork` on the mock driver.
+- Tools and the `max_tokens` clamp (Unit KKKK). `serve::tool_calls`:
+  one and several calls, text before a call, values typed from the
+  schema, values with newlines and angle brackets, undeclared functions,
+  unclosed and malformed blocks, held text released, and the same calls
+  and content for a reply split at every byte. `serve::openai`: the
+  harness request shape, `tools` / `tool_choice` forms, tool-history
+  400s naming the message. `serve::http`, serial and batched, streaming
+  and not: `tool_calls` with `finish_reason: "tool_calls"` and usage, a
+  tool-result turn reaching the tokenizer with object arguments, a
+  request without tools served as before, the 400s, `max_tokens` past
+  the room clamped to it, and `/tokenize` ids equal to the chat
+  request's. `tests/test_tokenize_prompt.py`: the helper passes `tools`
+  and tool messages to `apply_chat_template`.
 - `sm80-frontend`: upstream 400/429 pass through unchanged (status,
   body, `Retry-After`) while 5xx stays 502; the reservation reads
   `max_completion_tokens` with precedence over `max_tokens`.
@@ -549,8 +683,10 @@ Gates:
 
 ## Known limitations
 
-- Single sequence, greedy only, no tools/logprobs/stop strings (all
-  400, above). `reasoning_content` fields are never produced; turning
+- Greedy only, no logprobs/stop strings/forced tool choice (all 400,
+  above). Tool calls are parsed from the reply text (Tools above); the
+  template rendering of tools and the model's use of them are untested
+  on GPU. `reasoning_content` fields are never produced; turning
   `enable_thinking` on through `chat_template_kwargs` puts any thinking
   text in `content` as the template renders it — untested on GPU.
 - Prompt tokenization stays on the worker/engine thread (both

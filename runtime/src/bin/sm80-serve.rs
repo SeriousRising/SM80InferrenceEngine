@@ -52,7 +52,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                     "usage: sm80-serve [OPTIONS] --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
                      --listen ADDR                bind address (default 127.0.0.1:18431)\n\
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
-                     --default-max-tokens N       completion cap when the request sets none (default 256)\n\
+                     --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
                      --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\

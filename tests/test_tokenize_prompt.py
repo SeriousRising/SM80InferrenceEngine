@@ -78,6 +78,51 @@ class TokenizeTests(unittest.TestCase):
         self.assertEqual(tokenizer.calls[0][2]["enable_thinking"], True)
         self.assertEqual(tokenizer.calls[0][2]["preserve_thinking"], True)
 
+    def test_serve_encode_chat_passes_tools_and_tool_messages_to_the_template(self):
+        tokenizer = Tokenizer()
+        tokenizer.calls = []
+        tools = [{"type": "function", "function": {
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+        messages = [
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "", "reasoning_content": "look it up",
+             "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                 "name": "get_weather", "arguments": {"city": "Paris"}}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]
+        result = tokenize.serve_one(tokenizer, json.dumps({
+            "op": "encode_chat", "messages": messages, "tools": tools,
+            "chat_template_kwargs": None,
+        }))
+        self.assertEqual(result, {"prompt_ids": [11, 12, 13]})
+        _, seen_messages, kwargs = tokenizer.calls[0]
+        self.assertEqual(seen_messages, messages)
+        self.assertEqual(kwargs, {
+            "tokenize": True, "add_generation_prompt": True, "enable_thinking": False,
+            "tools": tools})
+
+    def test_serve_encode_chat_without_tools_calls_the_template_as_before(self):
+        for request_tools in ({}, {"tools": []}, {"tools": None}):
+            tokenizer = Tokenizer()
+            tokenizer.calls = []
+            tokenize.serve_one(tokenizer, json.dumps({
+                "op": "encode_chat", "messages": [{"role": "user", "content": "Hi"}],
+                **request_tools}))
+            self.assertEqual(tokenizer.calls[0][2], {
+                "tokenize": True, "add_generation_prompt": True, "enable_thinking": False},
+                request_tools)
+
+    def test_serve_encode_chat_rejects_malformed_tools(self):
+        tokenizer = Tokenizer()
+        tokenizer.calls = []
+        for tools in ("get_weather", {"type": "function"}, ["get_weather"]):
+            result = tokenize.serve_one(tokenizer, json.dumps({
+                "op": "encode_chat", "messages": [{"role": "user", "content": "Hi"}],
+                "tools": tools}))
+            self.assertIn("tools must be a list of objects", result["error"], tools)
+        self.assertEqual(tokenizer.calls, [])
+
     def test_serve_decode_and_empty_decode(self):
         tokenizer = Tokenizer()
         tokenizer.calls = []
