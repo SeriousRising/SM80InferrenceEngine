@@ -32,12 +32,14 @@ def parse_ids(text):
     return ids
 
 
-def encode_chat(tokenizer, messages, chat_template_kwargs):
+def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None):
     kwargs = {"enable_thinking": False}
     if chat_template_kwargs is not None:
         if not isinstance(chat_template_kwargs, dict):
             raise ValueError("chat_template_kwargs must be an object")
         kwargs.update(chat_template_kwargs)
+    if tools:
+        kwargs["tools"] = tools
     ids = tokenizer.apply_chat_template(
         messages, tokenize=True, add_generation_prompt=True, **kwargs
     )
@@ -66,6 +68,14 @@ def valid_messages(value):
     return value
 
 
+def valid_tools(value):
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(tool, dict) for tool in value):
+        raise ValueError("tools must be a list of objects")
+    return value
+
+
 def serve_one(tokenizer, line):
     """One request line -> one response object (never raises)."""
     try:
@@ -78,6 +88,7 @@ def serve_one(tokenizer, line):
                 tokenizer,
                 valid_messages(request.get("messages")),
                 request.get("chat_template_kwargs"),
+                valid_tools(request.get("tools")),
             )
             if not ids:
                 raise ValueError("the templated prompt is empty")

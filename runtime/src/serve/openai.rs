@@ -2,22 +2,48 @@
 //! no I/O). The native engine is greedy-only, so sampling controls that
 //! would change the distribution are rejected here rather than ignored.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+use super::tool_calls::ToolCall;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: String,
+    /// Flattened text; empty for an assistant message without content.
     pub content: String,
+    /// `tool_calls` (each call's `arguments` as an object, which is what
+    /// the chat template iterates), `tool_call_id`, `name` and
+    /// `reasoning_content`, handed to the template as they are.
+    pub extra: Map<String, Value>,
+}
+
+impl Message {
+    /// The message as the chat template receives it.
+    pub fn to_json(&self) -> Value {
+        let mut message = self.extra.clone();
+        message.insert("role".to_owned(), self.role.as_str().into());
+        message.insert("content".to_owned(), self.content.as_str().into());
+        Value::Object(message)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<Message>,
+    /// Declared function tools, as sent. Empty when the request has
+    /// none or sets `tool_choice: "none"`; only a request with tools
+    /// has its reply parsed for tool calls.
+    pub tools: Vec<Value>,
     pub max_tokens: usize,
     pub stream: bool,
     pub include_usage: bool,
+    /// The request's object with `enable_thinking` set to `thinking`
+    /// and, when thinking, `reasoning_effort` set to the template's
+    /// level for the request's, unless the client set that key.
     pub chat_template_kwargs: Option<Value>,
+    /// Whether the reply starts with reasoning ([`decide_thinking`]).
+    pub thinking: bool,
     /// Batched mode only: start this request with the rest of its group.
     pub start_group: Option<StartGroup>,
     /// Token positions up to which the group's prompts may be shared.
@@ -134,20 +160,85 @@ fn positive_tokens(
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => {
-            // Reject before any cast/allocation: a u64::MAX cap cast to
+            // Clamp before any cast/allocation: a u64::MAX cap cast to
             // usize and added into a context check wraps in release and
             // later panics Vec::with_capacity. No completion can exceed
-            // the context, so anything above it is a plain 400.
+            // the context, and agent harnesses send 32768 or 65536 as
+            // "no limit", so a larger cap means the context. The worker
+            // then fits it to the room the prompt leaves.
             let count = value.as_u64().filter(|count| *count > 0).ok_or_else(|| {
                 ApiError::bad_request(format!("{key} must be a positive integer"))
             })?;
-            if count > max_context as u64 {
-                return Err(ApiError::bad_request(format!(
-                    "{key} ({count}) exceeds the {max_context}-position context"
-                )));
-            }
-            Ok(Some(count as usize))
+            Ok(Some(count.min(max_context as u64) as usize))
         }
+    }
+}
+
+/// One assistant tool call as the chat template wants it: the call as
+/// sent, with `function.arguments` a mapping instead of JSON text.
+fn template_tool_call(call: &Value, message: usize) -> Result<Value, ApiError> {
+    let bad =
+        |what: String| ApiError::bad_request(format!("messages[{message}].tool_calls: {what}"));
+    let function = call
+        .get("function")
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("each tool call needs a function object".to_owned()))?;
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| bad("each tool call needs a function name".to_owned()))?;
+    let not_an_object = || {
+        bad(format!(
+            "arguments of {name:?} must be a JSON object, as text or as an object"
+        ))
+    };
+    let arguments = match function.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        // Clients send "" for a call without arguments.
+        Some(Value::String(text)) if text.trim().is_empty() => json!({}),
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(not_an_object)?,
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => return Err(not_an_object()),
+    };
+    let mut call = call.clone();
+    call["function"]["arguments"] = arguments;
+    Ok(call)
+}
+
+/// `tools` and `tool_choice`. Greedy decoding cannot force a call, so
+/// `"required"` and a named function are refused rather than ignored.
+fn declared_tools(obj: &Map<String, Value>) -> Result<Vec<Value>, ApiError> {
+    let tools = match obj.get("tools") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(tools)) => tools,
+        Some(_) => return Err(ApiError::bad_request("tools must be a list")),
+    };
+    for (index, tool) in tools.iter().enumerate() {
+        let function = &tool["function"];
+        let valid = tool["type"] == "function"
+            && function["name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+            && matches!(function["description"], Value::Null | Value::String(_))
+            && matches!(function["parameters"], Value::Null | Value::Object(_));
+        if !valid {
+            return Err(ApiError::bad_request(format!(
+                "tools[{index}] must be {{type: \"function\", function: {{name, description?, parameters?}}}}"
+            )));
+        }
+    }
+    match obj.get("tool_choice") {
+        None | Some(Value::Null) => Ok(tools.to_vec()),
+        Some(Value::String(choice)) if choice == "auto" => Ok(tools.to_vec()),
+        Some(Value::String(choice)) if choice == "none" => Ok(Vec::new()),
+        Some(choice) => Err(ApiError::bad_request(format!(
+            "tool_choice {choice} is not supported: the native greedy engine cannot force a \
+             tool call; send \"auto\" or \"none\""
+        ))),
     }
 }
 
@@ -161,6 +252,51 @@ fn number(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<f64>
     }
 }
 
+const EFFORT_OFF: [&str; 4] = ["none", "off", "minimal", "disabled"];
+const EFFORT_ON: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Whether a request thinks: an explicit
+/// `chat_template_kwargs.enable_thinking`, else `reasoning_effort`,
+/// else the server default (`--thinking`).
+fn decide_thinking(
+    obj: &Map<String, Value>,
+    chat_template_kwargs: Option<&Value>,
+    default_thinking: bool,
+) -> Result<bool, ApiError> {
+    match chat_template_kwargs.and_then(|kwargs| kwargs.get("enable_thinking")) {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(enable)) => return Ok(*enable),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "chat_template_kwargs.enable_thinking must be a boolean",
+            ));
+        }
+    }
+    match obj.get("reasoning_effort") {
+        None | Some(Value::Null) => Ok(default_thinking),
+        Some(Value::String(effort)) if EFFORT_OFF.contains(&effort.as_str()) => Ok(false),
+        Some(Value::String(effort)) if EFFORT_ON.contains(&effort.as_str()) => Ok(true),
+        Some(effort) => Err(ApiError::bad_request(format!(
+            "reasoning_effort {effort} is not supported: send one of {EFFORT_ON:?} to think \
+             or one of {EFFORT_OFF:?} not to"
+        ))),
+    }
+}
+
+/// The levels the chat template renders; it raises on any other.
+const TEMPLATE_EFFORTS: [&str; 3] = ["low", "medium", "xhigh"];
+
+/// The template level for the request's `reasoning_effort`, when that
+/// is a thinking level.
+fn template_effort(obj: &Map<String, Value>) -> Option<&'static str> {
+    match obj.get("reasoning_effort")?.as_str()? {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 /// Parses and validates one `POST /v1/chat/completions` body.
 /// `allow_nongreedy_as_greedy` is the explicit operator opt-in
 /// (`--allow-nongreedy-as-greedy`); without it any request that asks for
@@ -171,6 +307,7 @@ pub fn parse_chat_request(
     default_max_tokens: usize,
     max_context: usize,
     allow_nongreedy_as_greedy: bool,
+    default_thinking: bool,
 ) -> Result<ChatRequest, ApiError> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
@@ -199,7 +336,7 @@ pub fn parse_chat_request(
         .filter(|messages| !messages.is_empty())
         .ok_or_else(|| ApiError::bad_request("messages must be a nonempty list"))?;
     let mut messages = Vec::with_capacity(raw_messages.len());
-    for raw in raw_messages {
+    for (index, raw) in raw_messages.iter().enumerate() {
         let item = raw
             .as_object()
             .ok_or_else(|| ApiError::bad_request("each message must be an object"))?;
@@ -208,12 +345,46 @@ pub fn parse_chat_request(
             .and_then(Value::as_str)
             .filter(|role| !role.is_empty())
             .ok_or_else(|| ApiError::bad_request("each message needs a string role"))?;
-        let content = item
-            .get("content")
-            .ok_or_else(|| ApiError::bad_request("each message needs content"))?;
+        let content = match item.get("content") {
+            // An assistant turn that only calls tools has no content.
+            None | Some(Value::Null) if role == "assistant" => String::new(),
+            None => return Err(ApiError::bad_request("each message needs content")),
+            Some(content) => content_text(content)?,
+        };
+        let mut extra = Map::new();
+        for key in ["tool_call_id", "name", "reasoning_content"] {
+            match item.get(key) {
+                None | Some(Value::Null) => {}
+                Some(value @ Value::String(_)) => {
+                    extra.insert(key.to_owned(), value.clone());
+                }
+                Some(_) => {
+                    return Err(ApiError::bad_request(format!(
+                        "messages[{index}].{key} must be a string"
+                    )));
+                }
+            }
+        }
+        match item.get("tool_calls") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(calls)) if calls.is_empty() => {}
+            Some(Value::Array(calls)) => {
+                let calls = calls
+                    .iter()
+                    .map(|call| template_tool_call(call, index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                extra.insert("tool_calls".to_owned(), Value::Array(calls));
+            }
+            Some(_) => {
+                return Err(ApiError::bad_request(format!(
+                    "messages[{index}].tool_calls must be a list"
+                )));
+            }
+        }
         messages.push(Message {
             role: role.to_owned(),
-            content: content_text(content)?,
+            content,
+            extra,
         });
     }
 
@@ -237,6 +408,26 @@ pub fn parse_chat_request(
             ));
         }
     };
+    let thinking = decide_thinking(obj, chat_template_kwargs.as_ref(), default_thinking)?;
+    let mut chat_template_kwargs = chat_template_kwargs.unwrap_or_else(|| json!({}));
+    chat_template_kwargs["enable_thinking"] = thinking.into();
+    if thinking {
+        match chat_template_kwargs.get("reasoning_effort") {
+            None => {
+                if let Some(level) = template_effort(obj) {
+                    chat_template_kwargs["reasoning_effort"] = level.into();
+                }
+            }
+            Some(Value::String(level)) if TEMPLATE_EFFORTS.contains(&level.as_str()) => {}
+            Some(level) => {
+                return Err(ApiError::bad_request(format!(
+                    "chat_template_kwargs.reasoning_effort {level} is not a level of the chat \
+                     template: send one of {TEMPLATE_EFFORTS:?}, or leave it out and send \
+                     reasoning_effort"
+                )));
+            }
+        }
+    }
 
     let start_group = match obj.get("start_group") {
         None | Some(Value::Null) => None,
@@ -282,13 +473,8 @@ pub fn parse_chat_request(
         Some(value) if value.as_u64() == Some(1) => {}
         Some(_) => return Err(ApiError::bad_request("n > 1 is not supported")),
     }
-    for key in [
-        "stop",
-        "tools",
-        "tool_choice",
-        "logprobs",
-        "response_format",
-    ] {
+    let tools = declared_tools(obj)?;
+    for key in ["stop", "logprobs", "response_format"] {
         match obj.get(key) {
             None | Some(Value::Null) => {}
             Some(Value::Array(items)) if items.is_empty() => {}
@@ -319,10 +505,12 @@ pub fn parse_chat_request(
     Ok(ChatRequest {
         model,
         messages,
+        tools,
         max_tokens,
         stream,
         include_usage,
-        chat_template_kwargs,
+        chat_template_kwargs: Some(chat_template_kwargs),
+        thinking,
         start_group,
         shared_prefixes,
     })
@@ -389,20 +577,27 @@ fn reject_sampling(obj: &serde_json::Map<String, Value>) -> Result<(), ApiError>
 
 /// `cached_tokens` are the prompt tokens a retained prefix supplied
 /// (`--prefix-cache`), reported the way OpenAI reports prompt caching.
+/// `reasoning_tokens` are the completion tokens up to and including
+/// `</think>`; `None` (thinking off, or not counted) leaves the field out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub cached_tokens: usize,
+    pub reasoning_tokens: Option<usize>,
 }
 
 pub fn usage_json(usage: Usage) -> Value {
-    json!({
+    let mut value = json!({
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.prompt_tokens + usage.completion_tokens,
         "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
-    })
+    });
+    if let Some(reasoning_tokens) = usage.reasoning_tokens {
+        value["completion_tokens_details"] = json!({"reasoning_tokens": reasoning_tokens});
+    }
+    value
 }
 
 /// `synchronized_start` advertises start groups (batched mode); without
@@ -421,14 +616,33 @@ pub fn tokenize_json(tokens: &[i64], max_model_len: usize) -> Value {
     json!({"count": tokens.len(), "max_model_len": max_model_len, "tokens": tokens})
 }
 
+/// One returned tool call. A streamed one also carries its `index`.
+pub fn tool_call_json(id: &str, call: &ToolCall) -> Value {
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {"name": call.name, "arguments": call.arguments},
+    })
+}
+
+/// `tool_calls` are [`tool_call_json`] values; with any, `text` is the
+/// content outside the calls and an empty one is reported as null.
 pub fn completion_json(
     id: &str,
     created: u64,
     model: &str,
     text: &str,
+    tool_calls: Vec<Value>,
     finish_reason: &str,
     usage: Usage,
 ) -> Value {
+    let mut message = json!({"role": "assistant", "content": text});
+    if !tool_calls.is_empty() {
+        if text.is_empty() {
+            message["content"] = Value::Null;
+        }
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
     json!({
         "id": id,
         "object": "chat.completion",
@@ -436,11 +650,17 @@ pub fn completion_json(
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
+            "message": message,
             "finish_reason": finish_reason,
         }],
         "usage": usage_json(usage),
     })
+}
+
+/// A completion whose message also carries the reply's reasoning.
+pub fn with_reasoning(mut completion: Value, reasoning: &str) -> Value {
+    completion["choices"][0]["message"]["reasoning_content"] = reasoning.into();
+    completion
 }
 
 pub fn chunk_json(
@@ -539,7 +759,14 @@ mod tests {
     use super::*;
 
     fn parse(body: &str) -> Result<ChatRequest, ApiError> {
-        parse_chat_request(body.as_bytes(), "qwen3.8-flash-next", 128, 4096, false)
+        parse_chat_request(
+            body.as_bytes(),
+            "qwen3.8-flash-next",
+            128,
+            4096,
+            false,
+            false,
+        )
     }
 
     #[test]
@@ -574,19 +801,19 @@ mod tests {
     }
 
     #[test]
-    fn huge_max_tokens_is_400_at_parse_time() {
+    fn huge_max_tokens_is_clamped_to_the_context_at_parse_time() {
         // Regression (H1): u64::MAX used to wrap the context check in
         // release and then panic Vec::with_capacity on the worker.
         for body in [
             r#"{"messages":[{"role":"user","content":"x"}],"max_completion_tokens":18446744073709551615}"#,
             r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":18446744073709551615}"#,
             r#"{"messages":[{"role":"user","content":"x"}],"max_completion_tokens":4097}"#,
-            r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":99999}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":65536}"#,
         ] {
-            assert_eq!(parse(body).unwrap_err().status, 400, "{body}");
+            assert_eq!(parse(body).unwrap().max_tokens, 4096, "{body}");
         }
-        // Exactly the context is parseable (the worker still applies the
-        // prompt + drafts check), and neutral sampling values pass.
+        // Up to the context the cap is kept (the worker fits it to the
+        // room the prompt leaves), and neutral sampling values pass.
         let req = parse(
             r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":4096,
                 "repetition_penalty":1.0,"min_p":0.0}"#,
@@ -629,6 +856,7 @@ mod tests {
             128,
             4096,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(req.max_tokens, 128);
@@ -659,6 +887,380 @@ mod tests {
     }
 
     #[test]
+    fn agent_harness_request_parses_with_tools_and_tool_history() {
+        // What Hermes and the DeepSeek harness send on a second turn.
+        let req = parse(
+            r#"{"model":"qwen3.8-flash-next","stream":true,"stream_options":{"include_usage":true},
+                "max_tokens":65536,"reasoning_effort":"high","store":false,
+                "tools":[{"type":"function","function":{"name":"read_file","description":"Read a file",
+                    "parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+                "messages":[
+                    {"role":"system","content":"sys"},
+                    {"role":"user","content":"open it"},
+                    {"role":"assistant","content":null,"reasoning_content":"I should read it",
+                     "tool_calls":[{"id":"call_1","type":"function",
+                        "function":{"name":"read_file","arguments":"{\"path\": \"a.txt\", \"lines\": [1, 2]}"}}]},
+                    {"role":"tool","tool_call_id":"call_1","name":"read_file","content":"hello"},
+                    {"role":"assistant","content":"done","tool_calls":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(req.max_tokens, 4096);
+        assert_eq!(req.tools.len(), 1);
+        assert_eq!(req.tools[0]["function"]["name"], "read_file");
+        let rendered: Vec<Value> = req.messages.iter().map(Message::to_json).collect();
+        assert_eq!(
+            rendered[2..],
+            [
+                // Null content is empty text; arguments are an object.
+                json!({"role": "assistant", "content": "", "reasoning_content": "I should read it",
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                        "name": "read_file", "arguments": {"path": "a.txt", "lines": [1, 2]}}}]}),
+                json!({"role": "tool", "tool_call_id": "call_1", "name": "read_file", "content": "hello"}),
+                json!({"role": "assistant", "content": "done"}),
+            ]
+        );
+        // A plain message renders as role and content only, as before tools.
+        assert_eq!(rendered[1], json!({"role": "user", "content": "open it"}));
+    }
+
+    #[test]
+    fn tools_and_tool_choice_forms() {
+        let with = |extra: &str| {
+            parse(&format!(
+                r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#
+            ))
+        };
+        let tool = r#"{"type":"function","function":{"name":"f"}}"#;
+        for none in [
+            String::new(),
+            r#","tools":[]"#.to_owned(),
+            r#","tools":null,"tool_choice":null"#.to_owned(),
+            r#","tools":[],"tool_choice":"auto""#.to_owned(),
+            // "none" renders and answers as a request without tools.
+            format!(r#","tools":[{tool}],"tool_choice":"none""#),
+        ] {
+            assert!(with(&none).unwrap().tools.is_empty(), "{none}");
+        }
+        for some in [
+            format!(r#","tools":[{tool}]"#),
+            format!(r#","tools":[{tool}],"tool_choice":"auto""#),
+        ] {
+            assert_eq!(with(&some).unwrap().tools.len(), 1, "{some}");
+        }
+        for (bad, says) in [
+            (
+                format!(r#","tools":[{tool}],"tool_choice":"required""#),
+                "tool_choice",
+            ),
+            (
+                format!(
+                    r#","tools":[{tool}],"tool_choice":{{"type":"function","function":{{"name":"f"}}}}"#
+                ),
+                "tool_choice",
+            ),
+            (
+                r#","tools":{"type":"function"}"#.to_owned(),
+                "tools must be a list",
+            ),
+            (r#","tools":[{"type":"function"}]"#.to_owned(), "tools[0]"),
+            (
+                format!(r#","tools":[{tool},{{"type":"retrieval","function":{{"name":"g"}}}}]"#),
+                "tools[1]",
+            ),
+            (
+                r#","tools":[{"type":"function","function":{"name":"f","parameters":[]}}]"#
+                    .to_owned(),
+                "tools[0]",
+            ),
+        ] {
+            let error = with(&bad).unwrap_err();
+            assert_eq!(error.status, 400, "{bad}");
+            assert!(error.message.contains(says), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn tool_history_errors_name_the_message() {
+        let with = |assistant: &str| {
+            parse(&format!(
+                r#"{{"messages":[{{"role":"user","content":"x"}},{assistant}]}}"#
+            ))
+        };
+        let call = |arguments: &str| {
+            format!(
+                r#"{{"role":"assistant","content":null,"tool_calls":[{{"id":"c","type":"function","function":{{"name":"f","arguments":{arguments}}}}}]}}"#
+            )
+        };
+        for arguments in [r#""not json""#, r#""[1, 2]""#, r#""7""#, "7", "[]"] {
+            let error = with(&call(arguments)).unwrap_err();
+            assert_eq!(error.status, 400, "{arguments}");
+            assert!(
+                error.message.contains("messages[1]") && error.message.contains("JSON object"),
+                "{arguments}: {error}"
+            );
+        }
+        // An object, and the empty text clients send for no arguments, pass.
+        for (arguments, expected) in [
+            (r#"{"a": 1}"#, json!({"a": 1})),
+            (r#""""#, json!({})),
+            ("null", json!({})),
+        ] {
+            let req = with(&call(arguments)).unwrap();
+            assert_eq!(
+                req.messages[1].extra["tool_calls"][0]["function"]["arguments"], expected,
+                "{arguments}"
+            );
+        }
+        for (bad, says) in [
+            (
+                r#"{"role":"assistant","content":null,"tool_calls":{}}"#,
+                "messages[1].tool_calls",
+            ),
+            (
+                r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c"}]}"#,
+                "messages[1].tool_calls",
+            ),
+            (
+                r#"{"role":"tool","content":"r","tool_call_id":5}"#,
+                "messages[1].tool_call_id",
+            ),
+            (
+                r#"{"role":"assistant","content":"a","reasoning_content":[]}"#,
+                "messages[1].reasoning_content",
+            ),
+            // Only an assistant message may leave content out.
+            (r#"{"role":"tool","tool_call_id":"c"}"#, "content"),
+            (r#"{"role":"user","content":null}"#, "content"),
+        ] {
+            let error = with(bad).unwrap_err();
+            assert_eq!(error.status, 400, "{bad}");
+            assert!(error.message.contains(says), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn completion_with_tool_calls_has_null_content_only_when_there_is_none() {
+        let counts = Usage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            cached_tokens: 0,
+            reasoning_tokens: None,
+        };
+        let call = ToolCall {
+            name: "f".into(),
+            arguments: r#"{"a":1}"#.into(),
+        };
+        let entry = tool_call_json("call_9", &call);
+        assert_eq!(
+            entry,
+            json!({"id": "call_9", "type": "function",
+                "function": {"name": "f", "arguments": "{\"a\":1}"}})
+        );
+        let only = completion_json("c", 7, "m", "", vec![entry.clone()], "tool_calls", counts);
+        assert_eq!(
+            only["choices"][0]["message"],
+            json!({"role": "assistant", "content": null, "tool_calls": [entry]})
+        );
+        let both = completion_json("c", 7, "m", "text", vec![entry], "tool_calls", counts);
+        assert_eq!(both["choices"][0]["message"]["content"], "text");
+        // No calls: the message is what it was before tools existed.
+        let plain = completion_json("c", 7, "m", "", Vec::new(), "stop", counts);
+        assert_eq!(
+            plain["choices"][0]["message"],
+            json!({"role": "assistant", "content": ""})
+        );
+    }
+
+    #[test]
+    fn thinking_is_decided_by_kwargs_then_effort_then_the_server_default() {
+        let decide = |extra: &str, default_thinking: bool| {
+            parse_chat_request(
+                format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes(),
+                "qwen3.8-flash-next",
+                128,
+                4096,
+                false,
+                default_thinking,
+            )
+        };
+        let kwargs =
+            |enable: &str| format!(r#","chat_template_kwargs":{{"enable_thinking":{enable}}}"#);
+        let effort = |effort: &str| format!(r#","reasoning_effort":{effort}"#);
+        for default_thinking in [false, true] {
+            // Neither field (or nulls): the server default.
+            for neither in [
+                String::new(),
+                effort("null"),
+                kwargs("null"),
+                r#","chat_template_kwargs":{"preserve_thinking":true}"#.to_owned(),
+            ] {
+                let req = decide(&neither, default_thinking).unwrap();
+                assert_eq!(req.thinking, default_thinking, "{neither}");
+            }
+            for (value, thinks) in [
+                ("none", false),
+                ("off", false),
+                ("minimal", false),
+                ("disabled", false),
+                ("low", true),
+                ("medium", true),
+                ("high", true),
+                ("xhigh", true),
+                ("max", true),
+            ] {
+                let quoted = format!("{value:?}");
+                let req = decide(&effort(&quoted), default_thinking).unwrap();
+                assert_eq!(req.thinking, thinks, "{value}");
+                // An explicit enable_thinking wins over the effort, both ways.
+                for explicit in [false, true] {
+                    let both = kwargs(&explicit.to_string()) + &effort(&quoted);
+                    let req = decide(&both, default_thinking).unwrap();
+                    assert_eq!(req.thinking, explicit, "{both}");
+                }
+            }
+            for bad in ["\"extreme\"", "\"High\"", "\"\"", "3", "true"] {
+                let error = decide(&effort(bad), default_thinking).unwrap_err();
+                assert_eq!(error.status, 400, "{bad}");
+                for accepted in EFFORT_ON.iter().chain(&EFFORT_OFF) {
+                    assert!(error.message.contains(accepted), "{bad}: {error}");
+                }
+                // Not consulted under an explicit enable_thinking.
+                let both = kwargs("false") + &effort(bad);
+                assert!(!decide(&both, default_thinking).unwrap().thinking);
+            }
+            for bad in ["\"true\"", "1", "[]"] {
+                let error = decide(&kwargs(bad), default_thinking).unwrap_err();
+                assert_eq!(error.status, 400, "{bad}");
+                assert!(error.message.contains("enable_thinking"), "{error}");
+            }
+            // A null enable_thinking is no decision: the effort decides.
+            for (value, thinks) in [("\"none\"", false), ("\"high\"", true)] {
+                let both = kwargs("null") + &effort(value);
+                assert_eq!(decide(&both, default_thinking).unwrap().thinking, thinks);
+            }
+        }
+        // The template is always told, and the other kwargs are kept.
+        let req = decide(
+            r#","reasoning_effort":"high","chat_template_kwargs":{"preserve_thinking":true}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            req.chat_template_kwargs,
+            Some(json!({"preserve_thinking": true, "enable_thinking": true,
+                "reasoning_effort": "xhigh"}))
+        );
+        let req = decide("", false).unwrap();
+        assert_eq!(
+            req.chat_template_kwargs,
+            Some(json!({"enable_thinking": false}))
+        );
+    }
+
+    #[test]
+    fn effort_level_reaches_the_template_as_one_of_its_own() {
+        let kwargs = |extra: &str, default_thinking: bool| {
+            parse_chat_request(
+                format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes(),
+                "qwen3.8-flash-next",
+                128,
+                4096,
+                false,
+                default_thinking,
+            )
+            .map(|req| req.chat_template_kwargs.unwrap())
+        };
+        for (sent, level) in [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "xhigh"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            let effort = format!(r#","reasoning_effort":"{sent}""#);
+            for default_thinking in [false, true] {
+                assert_eq!(
+                    kwargs(&effort, default_thinking).unwrap(),
+                    json!({"enable_thinking": true, "reasoning_effort": level}),
+                    "{sent}"
+                );
+            }
+            // With thinking on by enable_thinking the level still passes.
+            let on = effort.clone() + r#","chat_template_kwargs":{"enable_thinking":true}"#;
+            assert_eq!(kwargs(&on, false).unwrap()["reasoning_effort"], level);
+            // Thinking off: no level.
+            let off = effort + r#","chat_template_kwargs":{"enable_thinking":false}"#;
+            assert_eq!(
+                kwargs(&off, true).unwrap(),
+                json!({"enable_thinking": false})
+            );
+        }
+        // Thinking on without an effort: the template's default applies.
+        for on in [
+            "",
+            r#","chat_template_kwargs":{"enable_thinking":true}"#,
+            r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true}"#,
+        ] {
+            assert_eq!(
+                kwargs(on, true).unwrap(),
+                json!({"enable_thinking": true}),
+                "{on}"
+            );
+        }
+        for off in ["", r#","reasoning_effort":"none""#] {
+            assert_eq!(
+                kwargs(off, false).unwrap(),
+                json!({"enable_thinking": false})
+            );
+        }
+        // The client's own key wins, untouched.
+        assert_eq!(
+            kwargs(
+                r#","reasoning_effort":"high","chat_template_kwargs":{"reasoning_effort":"low"}"#,
+                false
+            )
+            .unwrap(),
+            json!({"enable_thinking": true, "reasoning_effort": "low"})
+        );
+        // A level the template would raise on is refused here.
+        for bad in ["\"high\"", "\"none\"", "3", "null"] {
+            let extra = format!(r#","chat_template_kwargs":{{"reasoning_effort":{bad}}}"#);
+            let error = kwargs(&extra, true).unwrap_err();
+            assert_eq!(error.status, 400, "{bad}");
+            assert!(
+                error
+                    .message
+                    .contains("chat_template_kwargs.reasoning_effort")
+                    && error.message.contains("xhigh"),
+                "{error}"
+            );
+            // The template does not read it with thinking off.
+            assert_eq!(kwargs(&extra, false).unwrap()["enable_thinking"], false);
+        }
+    }
+
+    #[test]
+    fn reasoning_shapes_in_usage_and_message() {
+        let counts = Usage {
+            prompt_tokens: 3,
+            completion_tokens: 9,
+            cached_tokens: 0,
+            reasoning_tokens: Some(6),
+        };
+        assert_eq!(
+            usage_json(counts),
+            json!({"prompt_tokens": 3, "completion_tokens": 9, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 6}})
+        );
+        let done = completion_json("c", 7, "m", "4", Vec::new(), "stop", counts);
+        assert_eq!(
+            with_reasoning(done, "2+2")["choices"][0]["message"],
+            json!({"role": "assistant", "content": "4", "reasoning_content": "2+2"})
+        );
+    }
+
+    #[test]
     fn sse_framing_and_usage_accounting() {
         let chunk = chunk_json("chatcmpl-1", 7, "m", json!({"content": "hi"}), None);
         let framed = sse_event(&chunk);
@@ -669,16 +1271,19 @@ mod tests {
             prompt_tokens: 11,
             completion_tokens: 5,
             cached_tokens: 8,
+            reasoning_tokens: None,
         };
         assert_eq!(usage_json(counts)["total_tokens"], 16);
+        // Without reasoning the usage is what it was before thinking.
         assert_eq!(
-            usage_json(counts)["prompt_tokens_details"],
-            json!({"cached_tokens": 8})
+            usage_json(counts),
+            json!({"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 8}})
         );
         let usage = usage_chunk_json("chatcmpl-1", 7, "m", counts);
         assert_eq!(usage["choices"], json!([]));
         assert_eq!(usage["usage"]["completion_tokens"], 5);
-        let done = completion_json("chatcmpl-1", 7, "m", "hi", "stop", counts);
+        let done = completion_json("chatcmpl-1", 7, "m", "hi", Vec::new(), "stop", counts);
         assert_eq!(done["object"], "chat.completion");
         assert_eq!(done["usage"]["total_tokens"], 16);
     }

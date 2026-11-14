@@ -1,5 +1,65 @@
 # Status — 2026-11-05
 
+## 2026-11-14: Kernel Agent Eval on this engine (57 runs, composite 66.7, rank 16 of 24)
+
+Cody asked for the eval on Qwen 3.8 Flash Next NVFP4 served by this engine. It ran 08:34Z to 19:54Z through DeepSeek Harness -> LiteLLM -> `cmp-authproxy` -> `sm80-serve` on VM131 `127.0.0.1:18420`, two runs at a time, no voided runs. Full table and method: vault note "Kernel Agent Eval Scores".
+
+- Build and flags: this branch at `fc2b97e`; `--max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2 --batched-prefill --pp-pipeline-mtp --pp-overlap-prefill --thinking on --allow-nongreedy-as-greedy`.
+- Scores: implement 97.2 (17 of 18 runs solved, the highest solved rate of the 24 models), review 48.4, forecast 66.8, composite 66.7 +-8.1.
+- Engine over the run: 2,750 requests, no error in the log; 231.2 M prompt tokens, 216.3 M of them (93.6%) from the prefix cache; 3.42 M output tokens; largest prompt 163,927 tokens; memory steady at 59,636 / 58,798 MiB.
+- Seven review runs ended in a repetition loop inside thinking and stopped at the 32,768-token output cap. The engine decodes greedily; that is the likely cause and is untested. One more review run ended when the model wrote a malformed tool call, which `sm80-serve` passed on as text.
+- Not the same settings as the other rows: thinking ran at the template default (xhigh) because LiteLLM drops `reasoning_effort`, and decoding was greedy.
+
+## 2026-11-14: runtime slot count, and a 262,144-token context (Unit LLLL, PR open)
+
+`--slots S` (1..=16, default 16) sizes every per-request device pool for S slots, so concurrency can be traded for context. The capacity rule is now `--max-batch + --prefix-cache <= --slots`. Pool inventory, memory model and how to pick S: `docs/slots.md`. No kernel bakes in a slot count; 16 stays the ceiling because `gdn_restore_conv` packs the slot into 4 bits.
+
+Measured on VM131 at PCIe Gen2 (2b716fb, best flags, `--pp-split 26 --pp-overlap-prefill`; `baselines/2026-11-14-runtime-slots.json`):
+- **`--max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2` loads at 59,596 / 58,756 MiB** of 65,536 per card (model prediction 59,676 / 58,818). All three executors report 5 slots. With 16 slots, 16,384 loads at 50,268 / 46,558 MiB and 65,536 at 59,806 / 57,692 MiB.
+- **A 191,757-token conversation on that server:** cold first text 138.7 s (about 1,380 prompt tok/s), then decode at 53 tok/s. The next turns reuse 191,680 and 192,000 tokens and start in 0.42 and 0.39 s; decode 48 tok/s.
+- **Decode slows with depth:** about 170 tok/s on short prompts, 123-137 at 9k, 100 at 52k (65,536 context, 16 slots, cold first text 33.3 s), about 50 at 192k. The review traced two per-row costs that grow with position (`qsa_select` passes over `visible/1024` tiles, and the context-sized score grid in graphed decode). Not addressed here.
+- **Replies do not depend on the slot count or the context size.** The 9k-token conversation gives the 16-slot cache-off replies on 6 of 6 turns with 5 slots at a 16,384 context and with 5 slots at a 262,144 context.
+- **Defaults unchanged.** Alternating against the harness-compat build at 16 slots: c1 169.1 / 169.2 vs 169.0 / 169.5, c8 556.4 / 558.3 vs 552.2 / 551.4, c16 729.6 / 727.5 vs 731.5 / 719.3. Solo replies identical, reset PASS. The c8 and c16 differences are inside the day's run-to-run range for one binary (c8 546-561, c16 719-744).
+- **Rotary table at deep positions:** the torch table for all 262,144 positions, computed in the serving image, against the runtime's formula emulated with the host math library: all 32 inverse frequencies bit-identical, 1 of 1,310,720 sampled BF16 entries different, none by more than one step. An emulation, not a dump from the binary.
+
+Rust gate on a762164: 545 passed, 19 ignored, fmt and clippy clean. Worker: Fable 5.2 high, one round. Review: Fable 5.2 high, one round, MERGE-READY with four low items (an error string and two doc lines that still said 16, fixed; one startup line per executor at the default, kept; three wirings the mock cannot see, of which the drafter's slot count is confirmed by the GPU log).
+
+Not verified: 6 slots at 262,144 (2.3 GiB spare by the model, and graph capture turns itself off below 1 GiB free); selection correctness above 65,536 positions against vLLM (no capture exists there); a context filled past 192k tokens.
+## 2026-11-14: thinking (Unit MMMM, PR open)
+
+`sm80-serve` now thinks when a request asks for it and returns the reasoning apart from the answer. Both of Cody's harnesses send `reasoning_effort` on every request, so they now get thinking replies. Contract: `docs/native-serve.md`.
+
+- **Decision per request:** an explicit `chat_template_kwargs.enable_thinking`, else `reasoning_effort` (`none`, `off`, `minimal`, `disabled` mean off; `low`, `medium`, `high`, `xhigh`, `max` mean on; anything else is a 400), else the new server default `--thinking on|off` (default off, so a server started as before answers requests that send neither field exactly as before).
+- **Level:** the client's level reaches the template: `low` -> `low`, `medium` -> `medium` (no instruction text), `high` and above -> `xhigh`. The level is part of the system block, so a conversation should keep one level for the prefix cache to keep hitting.
+- **Reply:** reasoning comes back as `reasoning_content` (body and streamed chunks) and the answer as `content`; tool calls are parsed only in the answer; `usage.completion_tokens_details.reasoning_tokens` is exact.
+- **Prefix cache:** thinking does not break it. With thinking on for every turn a prompt is an exact token prefix of the next turn's prompt when the history carries `reasoning_content` (measured with the real tokenizer). The earlier statement in this file that thinking prompts miss was wrong: it compared a thinking-on prompt with a thinking-off one.
+
+Measured on VM131 at PCIe Gen2 (846c17f, `--max-context 16384 --max-batch 12 --prefix-cache 4`, `tools/smoke_tools.py` at `reasoning_effort: "medium"`, `baselines/2026-11-14-thinking.json`):
+- **Thinking, then a tool call, then the answer.** The model wrote 33 reasoning tokens, called `get_weather` with `{"city":"Paris","days":3}` (`finish_reason: "tool_calls"`), and after the tool result wrote 32 reasoning tokens and the answer. No think tags or block text leak into content or arguments.
+- **The cache hits with thinking on.** On a 9,274-token prompt the second step reused 9,200 of 9,383 tokens: first reasoning chunk after 0.20 s and first answer text after 0.32 s, against 5.64 s and 5.99 s for the first step.
+- **Thinking off is unchanged.** The smoke test with thinking off passes; the multi-turn replies equal the earlier run on 6 of 6 turns; solo bench replies equal the harness-compat build's; reset PASS; one A/B pass c1 169.7 vs 169.6, c8 546.5 vs 551.8, c16 734.1 vs 736.0.
+
+Gate on 846c17f: Rust 549 passed, 19 ignored, fmt and clippy clean; Python 172 OK. Worker: Fable 5.2 medium, one build and one fix round. Review: Fable 5.2 high, one round (no blocker; the effort level did not reach the template, the smoke test had silently changed meaning, three test gaps), all applied. The fix commit has not been reviewed.
+
+Not verified: thinking at the strongest level (`high` from Hermes) and how long it runs; a long agent session; `tools/quality_gate.py` and `tools/bench_chat.py` send `reasoning_effort` and so now run with thinking on against this server.
+
+## 2026-11-14: tool calling and harness-shaped requests (Unit KKKK, PR open)
+
+`sm80-serve` now accepts what Hermes and the DeepSeek harness send. Before, any request with `tools` or with `max_tokens` above the context was a 400, so neither harness could call it. Contract and an example round trip: `docs/native-serve.md`.
+
+- **Requests:** `tools` (function tools), assistant messages with `tool_calls` and null content, `role: "tool"` messages and `reasoning_content` are passed to the checkpoint's chat template (`tools/tokenize_prompt.py`); `tool_choice` absent, `"auto"` or `"none"` is accepted and a forced choice is a 400; `/tokenize` takes the same fields. `store` is ignored and the sampling rules are unchanged (`reasoning_effort` was ignored until Unit MMMM).
+- **Replies:** the model's `<tool_call>` blocks come back as OpenAI `tool_calls`, in the body and as one streaming delta per call, with `finish_reason: "tool_calls"`. Arguments are typed from each tool's JSON schema (a parameter that allows a string keeps text that merely looks like a number or an object). A block that never closes or does not parse is delivered as content, so no output is lost. Parsing runs only for requests that declared tools.
+- **`max_tokens`:** clamped to the room left in the context; a prompt that leaves no room is still a 400.
+
+Measured on VM131 at PCIe Gen2 (54efb39, `--max-context 16384 --max-batch 12 --pp-overlap-prefill --prefix-cache 4`, `tools/smoke_tools.py`, `baselines/2026-11-14-harness-compat.json`):
+- **A real tool round trip works.** With two tools declared, streaming, `max_tokens` 65536 and `reasoning_effort` set, the model called `get_weather` with `{"city":"Paris","days":3}`, `finish_reason: "tool_calls"`, no block text in the content. Fed the tool result, it answered from it. On a 385-token prompt the second step reused 320 tokens and started in 0.15 s; on a 9,276-token prompt it reused 9,200 of 9,364 and started in 0.18 s against 5.37 s for the first step.
+- **Requests without tools are unchanged.** A request asked to write the literal `<tool_call>` gets it back as content. The multi-turn replies equal the cache build's (6 of 6) and the 12-member group's replies equal (12 of 12). Solo replies equal the cache build's in all six bench comparisons, reset PASS.
+- **Ordinary serving:** alternating against the cache build, both with `--prefix-cache 4` at c1 and c8: c1 169.2-169.8 vs 169.3-169.6; c8 546.1 / 547.3 / 559.2 vs 551.5 / 556.0 / 559.4 (overlap build 549.0 / 550.3 / 559.5); c16 730.8 / 737.0 vs 727.3 / 738.6; serial c1 165.0 vs 165.3. This build contains the cache code, so the 0.9% c8 gap noted for Unit JJJJ does not reproduce.
+
+Gate on 54efb39: Rust 529 passed, 19 ignored, fmt and clippy clean; Python 171 OK (worker's run). Worker: Fable 5.2 medium, one build and one fix round. Review: Fable 5.2 high, one round (no blocker; a `<tool_call>` mentioned in prose swallowed the call after it, a value containing `</tool_call>` lost the call, optional string parameters lost their type, four test gaps), all applied. The fix commit has not been reviewed.
+
+Not verified: a harness session. One scripted tool conversation shows the format and the round trip, not how the model behaves over a long agent run. Known limits: object keys of tools and arguments reach the template in alphabetical order; nothing is streamed while a tool-call block is open (Hermes drops a stream after 180 s without chunks); thinking was off because `reasoning_effort` was ignored (changed by Unit MMMM); a non-zero `temperature` is a 400 without `--allow-nongreedy-as-greedy`; nothing above `--max-context 16384` has been loaded.
+
 ## 2026-11-14: automatic prompt-prefix cache (Unit JJJJ, PR open)
 
 `--prefix-cache K` (default 0) makes a resent conversation prefill only its new tokens. Each ungrouped request leaves a copy of its state at the last `--prefill-chunk` boundary that still has a prompt token after it; a later request whose prompt starts with the same tokens through that position plus one forks the copy and starts there. No client support is needed, and `usage.prompt_tokens_details.cached_tokens` reports what was reused. Design, the capacity rule and what misses: `docs/prefix-cache.md`.
@@ -10,7 +70,7 @@ Measured on VM131 at PCIe Gen2, one binary with `--prefix-cache 0` and `4`, `--p
 - The fixed head (feaaf2b, after the review) repeats the turn result: replies equal the cache-off run on 6 of 6 turns, first text 0.23-0.26 s on turns 2 and 3.
 - **Ordinary serving:** alternating against the overlap build, c1 169.2 / 169.5 vs 169.1-169.8 over five starts; c16 (cache off) 731.9 / 733.5 vs 726.4-738.9 over four; serial c1 165.2 vs 164.8; c8 with `--prefix-cache 4` over five starts each 549.0-559.5 (median 552.7) vs 546.1-559.2 (median 547.6). The c8 medians differ by 0.9% with overlapping ranges; the bench prompts are shorter than one chunk and leave no copies. Solo replies identical, reset PASS.
 
-Rules a deployment must know: `--max-batch + --prefix-cache <= 16` (the usual `--max-batch 16` leaves no room; use for example `--max-batch 12 --prefix-cache 4`); start groups neither take nor use copies; a request whose prefill step carried another request leaves no copy, so under load only requests that prefill alone seed the cache; with `enable_thinking: true` prompts stop being prefixes of each other and miss; `cached_tokens: 0` now appears in every response, including with the cache off and on the serial server.
+Rules a deployment must know: `--max-batch + --prefix-cache <= 16` (the usual `--max-batch 16` leaves no room; use for example `--max-batch 12 --prefix-cache 4`); start groups neither take nor use copies; a request whose prefill step carried another request leaves no copy, so under load only requests that prefill alone seed the cache; (corrected by Unit MMMM: thinking-on conversations do hit; a conversation that switches thinking or its level misses); `cached_tokens: 0` now appears in every response, including with the cache off and on the serial server.
 
 Rust gate on feaaf2b: 496 passed, 19 ignored, fmt and clippy clean. Worker: Fable 5.2 high, one build round, then Fable 5.2 medium for one fix round. Review: Fable 5.2 high, one round (no blocker; a copy could come from a prefill step shared with another request at chunk sizes below 80, an untested retain path, two doc errors, a branch below an entry leaving no copy), all applied. The fix commit has not been reviewed. Not measured: hit rate under concurrent load, and any context above 16,384.
 

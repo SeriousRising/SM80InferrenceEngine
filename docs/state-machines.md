@@ -458,8 +458,8 @@ crate-internal APIs can still be misused by a future caller.
   out of its pipeline groups and live count (SM12).
 - **Reachable illegal states.** None found through `BatchedScheduler`. The
   copy follows a drained limit step. A hit drains the staged step first.
-  `capacity()` and `retain` count entries against the 16 slots, and
-  `sm80-serve` rejects `--max-batch` + `--prefix-cache` above 16.
+  `capacity()` and `retain` count entries against the `--slots` slots, and
+  `sm80-serve` rejects `--max-batch` + `--prefix-cache` above `--slots`.
 - **Hot path.** One lookup per ungrouped admission and one pass over the
   request list per prefill step. The pass also runs with the cache off and
   finds no request owing a copy. Design:

@@ -1063,6 +1063,8 @@ pub(crate) mod mock {
         /// Stream-ordered operations in enqueue order, across threads.
         stream_log: Vec<StreamOp>,
         allocated_bytes: usize,
+        /// Every cuMemAlloc since the last reset, in order: (pointer, bytes).
+        allocations: Vec<(DevicePointer, usize)>,
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
         uploads: Vec<Upload>,
@@ -1163,6 +1165,10 @@ pub(crate) mod mock {
     /// Bytes requested from cuMemAlloc since the last reset (frees are not subtracted).
     pub(crate) fn allocated_bytes() -> usize {
         STATE.with(|state| state.borrow().allocated_bytes)
+    }
+
+    pub(crate) fn allocations() -> Vec<(DevicePointer, usize)> {
+        STATE.with(|state| state.borrow().allocations.clone())
     }
 
     pub(crate) fn set_memory_info(free: usize, total: usize) {
@@ -1670,6 +1676,9 @@ pub(crate) mod mock {
             unsafe { *pointer = handle() as DevicePointer };
             // SAFETY: the output pointer was just initialized above.
             register(unsafe { *pointer } as usize);
+            // SAFETY: as above.
+            let allocation = (unsafe { *pointer }, bytes);
+            STATE.with(|state| state.borrow_mut().allocations.push(allocation));
         }
         result
     }
@@ -2013,6 +2022,8 @@ pub(crate) mod mock {
                     "hc_gated_mix_kernel" => (3, &[]),
                     "hc_gated_mix_chunks_kernel" => (3, &[]),
                     "gdn_conv_prepare_kernel" => (24, &[17, 18, 19, 20, 21]),
+                    // The conv ABI's batch and num_cache_lines scalars.
+                    "causal_conv1d_update_kernel" | "gdn_conv_prefill_kernel" => (12, &[10, 11]),
                     "gdn_recurrent_prepared_kernel" => (13, &[]),
                     "gdn_restore_conv_kernel" => (4, &[]),
                     "mtp_hidden_norm_kernel" => (8, &[7]),
