@@ -42,10 +42,12 @@ sm80-serve --listen 127.0.0.1:18431 --pp-peer on \
   --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json \
   --cuda-graph --max-context 4096 --device0 0 --device1 1 \
   --tokenizer-command ../tools/tokenize_image.sh \
-  --max-batch N --batched-prefill --pp-pipeline-mtp
+  --max-batch N --batched-prefill --pp-pipeline-mtp --pp-overlap-prefill
 ```
 
 For a dedicated single-user server, replace the last line with `--max-batch 1 --pp-overlap-prefill`; this is the serial path.
+
+`--pp-overlap-prefill` also applies with `--max-batch` above 1 (Unit IIII): it overlaps the two ranks across prefill steps for long prompts and shared-prefix start groups. It is opt-in and not part of the recommended line until its GPU gate has run ([pp-overlap-prefill.md](pp-overlap-prefill.md), "Batched path").
 
 `sm80-serve` exits on SIGTERM with status 143. A script running under `set -e` must tolerate that (`wait "$pid" || [ $? -eq 143 ]`).
 

@@ -416,6 +416,27 @@ crate-internal APIs can still be misused by a future caller.
 - **Hot path.** Capture and isolated replay only, not production generation.
   Leave unchanged.
 
+### SM26. Batched prefill overlap (Unit IIII, added after this inventory)
+
+- **Encoding and states.** `PrefillOverlap::{Disabled, Ready,
+  Staged(Box<PendingPrefill>)}` in `BatchedGenerator`
+  (`runtime/src/executor/generate.rs`). `Staged` holds one prefill step that
+  rank 0 has stepped and committed and rank 1 and the drafter have not seen.
+- **Transitions.** `prefill_overlapped` takes the staged step, finishes it on a
+  scoped device-1 worker while rank 0 runs the next step, and stages that one.
+  `prefill_drain` takes and finishes it serially. Both leave `Ready` on error.
+  `set_overlap_prefill(false)` is rejected while a step is staged.
+- **Illegal states.** A decode, verify or serial prefill step, a fork, or the
+  release of a staged request while a step is staged. The generator rejects
+  each of them. A staged step beside a staged MTP group (SM12) is rejected by
+  the backend and by `verify_rank0_stage`.
+- **Reachable illegal states.** None found through `BatchedScheduler`, which
+  drains before a decode turn, a fork, a cancel and a prompt's last chunk.
+  `SchedPhase` (SM13) is unchanged: a request with a staged chunk is
+  `Prefilling`, mid-prompt.
+- **Hot path.** Every prefill step with `--pp-overlap-prefill` and
+  `--max-batch` above 1. Design: `docs/pp-overlap-prefill.md`.
+
 ## Refactor scope
 
 The behavior-preserving work targeted SM01, SM02, SM12, and SM13. These machines

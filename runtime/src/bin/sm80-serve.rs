@@ -52,7 +52,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256)\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
-                     --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; --pp-overlap-prefill ignored at >1; docs/batched-serving.md)\n\
+                     --max-batch N                concurrent greedy requests decoded together, 1..=16 (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
                      --batched-prefill            prefill waiting requests together, up to 80 flattened rows (only with --max-batch > 1; default off)\n\
@@ -173,8 +173,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let max_batch = arguments.max_batch;
             let prefill_chunk = arguments.engine.prefill_chunk;
             let mtp = arguments.engine.mtp;
+            let prefill_overlap = arguments.engine.pp_overlap_prefill;
             eprintln!(
-                "batched serving: up to {max_batch} concurrent requests, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}"
+                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}"
             );
             (
                 spawn_worker_batched(move || {
@@ -184,6 +185,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 FakeBatchBackend {
                                     mtp,
                                     mtp_pipeline: pipeline_mtp,
+                                    prefill_overlap,
                                     ..FakeBatchBackend::default()
                                 },
                                 max_batch,
@@ -225,15 +227,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         eprintln!("eos token ids: {eos:?}");
         // Batched serving keeps MTP (Unit III): with `--mtp K` the
         // drafter loads as usual and each request drafts in its own
-        // drafter slot. Overlapped prefill does not apply to either
-        // serial or multi-request prefill, and pipelined decode does
-        // not apply to MTP verify rounds (Unit OOO's
-        // `--pp-pipeline-mtp` pipelines those instead).
-        let mut config = arguments.engine.clone();
-        if config.pp_overlap_prefill {
-            eprintln!("--max-batch > 1: --pp-overlap-prefill ignored");
-            config.pp_overlap_prefill = false;
-        }
+        // drafter slot. Pipelined decode does not apply to MTP verify
+        // rounds (Unit OOO's `--pp-pipeline-mtp` pipelines those
+        // instead).
+        let config = arguments.engine.clone();
         if config.mtp > 0 && arguments.pipeline_decode {
             eprintln!(
                 "--max-batch > 1 with --mtp {}: --pp-pipeline-decode ignored \
@@ -242,10 +239,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, pipeline decode {}, MTP drafts {}, pipeline MTP {}",
+            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, pipeline decode {}, MTP drafts {}, pipeline MTP {}",
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
+            config.pp_overlap_prefill,
             arguments.pipeline_decode && config.mtp == 0,
             config.mtp,
             pipeline_mtp

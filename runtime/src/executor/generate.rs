@@ -2,7 +2,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 use super::mtp::{
-    Accepted, BatchedMtpDrafter, DraftNextInput, MAX_DRAFTS, MtpDrafter, greedy_accept,
+    Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter,
+    TargetMulti, greedy_accept,
 };
 use super::{
     DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
@@ -750,6 +751,440 @@ fn verify_rank0_stage_on(
     })
 }
 
+/// What the drafter needs to absorb one request's prefill chunk under
+/// batched MTP: its slot, the next chunk's first prompt token (`None` on
+/// the prompt's last chunk, where the chunk's own greedy token follows
+/// the last row) and whether that last chunk drafts the first round.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillAbsorb {
+    pub drafter: Request,
+    pub next_first: Option<i64>,
+    pub want_drafts: bool,
+}
+
+/// The drafter half of one batched-MTP prefill step, shared by the serial
+/// and the overlapped path: every chunk's multi rows are absorbed with
+/// the token after each row, and a prompt's last chunk drafts the first
+/// round when asked. `flattened` is the multi-request step
+/// (`prefill_chunks`); otherwise there is one chunk, absorbed the way
+/// `prefill_chunk_mtp` callers always have. Drafts come back per chunk,
+/// empty unless drafted.
+pub fn absorb_prefill(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    flattened: bool,
+    absorbs: &[(PrefillAbsorb, &[i64])],
+    chunks: &[BatchedPrefillChunk],
+    draft_count: usize,
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    if absorbs.len() != chunks.len()
+        || if flattened {
+            absorbs.is_empty()
+        } else {
+            absorbs.len() != 1
+        }
+    {
+        return Err(ExecutorError::InvalidBatch(
+            "a prefill absorb needs one drafter input per stepped chunk".to_owned(),
+        ));
+    }
+    let next_ids: Vec<Vec<i64>> = absorbs
+        .iter()
+        .zip(chunks)
+        .map(|((absorb, token_ids), chunk)| {
+            let mut ids = token_ids[1..].to_vec();
+            ids.push(absorb.next_first.unwrap_or(i64::from(chunk.next_token)));
+            ids
+        })
+        .collect();
+    let drafts_first_round =
+        |absorb: &PrefillAbsorb| absorb.next_first.is_none() && absorb.want_drafts;
+    if !flattened {
+        let (absorb, multi) = (&absorbs[0].0, &chunks[0].multi_bf16);
+        return Ok(vec![if drafts_first_round(absorb) {
+            drafter.draft_after_target(absorb.drafter, &next_ids[0], multi, draft_count)?
+        } else {
+            drafter.absorb(absorb.drafter, &next_ids[0], multi)?;
+            Vec::new()
+        }]);
+    }
+    let inputs: Vec<DraftBatchInput<'_>> = absorbs
+        .iter()
+        .zip(chunks)
+        .zip(&next_ids)
+        .map(|(((absorb, _), chunk), ids)| DraftBatchInput {
+            request: absorb.drafter,
+            next_token_ids: ids,
+            target_multi: TargetMulti::Host(&chunk.multi_bf16),
+        })
+        .collect();
+    let absorbed = drafter.absorb_prefill_batched(&inputs)?;
+    let chaining: Vec<_> = absorbs
+        .iter()
+        .zip(absorbed)
+        .filter(|((absorb, _), _)| drafts_first_round(absorb))
+        .map(|((absorb, _), step)| (absorb.drafter, step))
+        .collect();
+    let mut chained = if chaining.is_empty() {
+        Vec::new()
+    } else {
+        drafter.draft_chains_batched(chaining, draft_count)?
+    }
+    .into_iter();
+    Ok(absorbs
+        .iter()
+        .map(|(absorb, _)| {
+            if drafts_first_round(absorb) {
+                chained.next().expect("one draft chain per requesting slot")
+            } else {
+                Vec::new()
+            }
+        })
+        .collect())
+}
+
+/// One request's chunk of an overlapped prefill step
+/// ([`BatchedGenerator::prefill_overlapped`]). `absorb` is set for every
+/// chunk exactly when the caller passes a drafter.
+pub struct PrefillStepInput<'a> {
+    pub request: BatchedRequest,
+    pub token_ids: &'a [i64],
+    pub absorb: Option<PrefillAbsorb>,
+}
+
+/// A staged step's PP payload, one entry per request in step order: the
+/// downloaded rows, or raw handles into rank 0's `streams_a`, which the
+/// next rank-0 step must not overwrite before rank 1's copy completes.
+enum PrefillPayload {
+    Host(Vec<Vec<u16>>),
+    Peer(Vec<PeerPayloadHandle>),
+}
+
+/// One prefill step between its rank-0 half and its device-1 half
+/// (`--pp-overlap-prefill` in the batched path). Rank 0 has stepped and
+/// committed every listed chunk; rank 1 and the drafter have not seen
+/// it, so no executor holds a pending step and this is plain data owned
+/// by the generator. The staged requests' rank-1 and drafter state is
+/// one chunk behind rank 0 until the step finishes.
+struct PendingPrefill {
+    requests: Vec<BatchedRequest>,
+    token_ids: Vec<Vec<i64>>,
+    absorbs: Option<Vec<PrefillAbsorb>>,
+    payload: PrefillPayload,
+    flattened: bool,
+}
+
+/// Overlapped batched prefill: at most one prefill step is staged.
+#[derive(Default)]
+enum PrefillOverlap {
+    #[default]
+    Disabled,
+    Ready,
+    Staged(Box<PendingPrefill>),
+}
+
+impl PrefillOverlap {
+    fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    fn staged(&self) -> Option<&PendingPrefill> {
+        match self {
+            Self::Staged(pending) => Some(pending),
+            Self::Disabled | Self::Ready => None,
+        }
+    }
+
+    fn take(&mut self) -> Option<PendingPrefill> {
+        match std::mem::take(self) {
+            Self::Staged(pending) => {
+                *self = Self::Ready;
+                Some(*pending)
+            }
+            state => {
+                *self = state;
+                None
+            }
+        }
+    }
+
+    fn stage(&mut self, pending: PendingPrefill) -> Result<(), ExecutorError> {
+        match self {
+            Self::Ready => {
+                *self = Self::Staged(Box::new(pending));
+                Ok(())
+            }
+            Self::Disabled => Err(ExecutorError::InvalidBatch(
+                "cannot stage a prefill step while overlapped prefill is disabled".to_owned(),
+            )),
+            Self::Staged(_) => Err(ExecutorError::InvalidBatch(
+                "cannot stage a second prefill step before the first finishes".to_owned(),
+            )),
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), ExecutorError> {
+        match (enabled, &*self) {
+            (true, Self::Disabled) => *self = Self::Ready,
+            (false, Self::Ready) => *self = Self::Disabled,
+            (false, Self::Staged(_)) => {
+                return Err(ExecutorError::InvalidBatch(
+                    "cannot disable overlapped prefill with a staged step".to_owned(),
+                ));
+            }
+            (true, Self::Ready | Self::Staged(_)) | (false, Self::Disabled) => {}
+        }
+        Ok(())
+    }
+}
+
+struct PrefillRank1Job {
+    pending: PendingPrefill,
+    draft_count: usize,
+    phase_timing: bool,
+}
+
+/// Rank 0's half of an overlapped prefill step: the rank-0 step and
+/// commit of the serial path for these chunks, with the payload kept
+/// for rank 1. The caller resolves pending steps on error.
+fn prefill_rank0_stage_on(
+    rank0: &mut Layer0Executor<'_>,
+    peer: bool,
+    inputs: &[PrefillStepInput<'_>],
+    flattened: bool,
+) -> Result<PendingPrefill, ExecutorError> {
+    let batch0: Vec<DecodeRequest> = inputs
+        .iter()
+        .map(|input| DecodeRequest {
+            request: input.request.rank0,
+            tokens_bf16: Vec::new(),
+            token_ids: input.token_ids.to_vec(),
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: false,
+        })
+        .collect();
+    let (mut output0, _) = match (flattened, peer) {
+        (false, false) => rank0.step_generation_timed(&batch0)?,
+        (false, true) => rank0.step_generation_timed_keep_payload(&batch0)?,
+        (true, false) => rank0.step_generation_prefill_timed(&batch0)?,
+        (true, true) => rank0.step_generation_prefill_timed_keep_payload(&batch0)?,
+    };
+    let payload = if peer {
+        PrefillPayload::Peer(
+            inputs
+                .iter()
+                .map(|input| rank0.peer_payload_handle(input.request.rank0, input.token_ids.len()))
+                .collect::<Result<_, _>>()?,
+        )
+    } else {
+        let mut rows = Vec::with_capacity(inputs.len());
+        for (input, output) in inputs.iter().zip(&mut output0.requests) {
+            let payload = std::mem::take(&mut output.payload_bf16);
+            if payload.len() != input.token_ids.len() * super::HC_WIDTH {
+                return Err(ExecutorError::InvalidBatch(
+                    "rank 0 returned the wrong prefill payload row count".to_owned(),
+                ));
+            }
+            rows.push(payload);
+        }
+        PrefillPayload::Host(rows)
+    };
+    let commits0: Vec<_> = inputs
+        .iter()
+        .map(|input| (input.request.rank0, input.token_ids.len() - 1))
+        .collect();
+    rank0.commit_many(&commits0)?;
+    Ok(PendingPrefill {
+        requests: inputs.iter().map(|input| input.request).collect(),
+        token_ids: inputs
+            .iter()
+            .map(|input| input.token_ids.to_vec())
+            .collect(),
+        absorbs: inputs.iter().map(|input| input.absorb).collect(),
+        payload,
+        flattened,
+    })
+}
+
+/// The device-1 half of a staged prefill step: the peer payload copy
+/// (publishing its completion event through `copy_done` when given, so
+/// rank 0 can wait before reusing the payload rows), the rank-1 step and
+/// commit, and the drafter absorb: the serial path's device-1 sequence
+/// for these chunks. Returns each chunk's greedy next token and drafts.
+/// On error every rank-1 pending step of the job is resolved before
+/// returning; the drafter resolves its own.
+fn prefill_rank1_finish(
+    rank1: &mut Layer0Executor<'_>,
+    drafter: Option<&mut BatchedMtpDrafter<'_>>,
+    job: PrefillRank1Job,
+    copy_done: Option<&Sender<usize>>,
+    copy_ack: Option<&Receiver<()>>,
+) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+    let pending = job.pending;
+    let resolve_rank1 = |rank1: &mut Layer0Executor<'_>| {
+        for request in &pending.requests {
+            let _ = rank1.resolve_failed_generation_step(request.rank1);
+        }
+    };
+    let peer = matches!(pending.payload, PrefillPayload::Peer(_));
+    let (mut payloads, copy) = match pending.payload {
+        PrefillPayload::Host(rows) => (
+            rows,
+            PeerCopyAck {
+                copy: None,
+                ack: None,
+            },
+        ),
+        PrefillPayload::Peer(handles) => {
+            let rows: Vec<_> = handles
+                .into_iter()
+                .zip(&pending.token_ids)
+                .map(|(handle, ids)| (handle, ids.len()))
+                .collect();
+            let copy = rank1.copy_peer_payload_handles_into_inputs(&rows, job.phase_timing)?;
+            let mut copy = PeerCopyAck {
+                copy: Some(copy),
+                ack: None,
+            };
+            if let Some(done) = copy_done
+                && done.send(copy.raw_completion()).is_err()
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "rank 0 exited before receiving the prefill payload event".into(),
+                ));
+            }
+            // The handle is with the parent now; hold the event
+            // until it acks its wait (see `PeerCopyAck`).
+            copy.ack = copy_ack;
+            (Vec::new(), copy)
+        }
+    };
+    let batch1: Vec<DecodeRequest> = pending
+        .requests
+        .iter()
+        .zip(&pending.token_ids)
+        .enumerate()
+        .map(|(index, (request, ids))| DecodeRequest {
+            request: request.rank1,
+            tokens_bf16: if peer {
+                Vec::new()
+            } else {
+                std::mem::take(&mut payloads[index])
+            },
+            token_ids: ids.clone(),
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: peer,
+        })
+        .collect();
+    let stepped = if pending.flattened {
+        rank1.step_generation_prefill_timed(&batch1)
+    } else {
+        rank1.step_generation_timed(&batch1)
+    };
+    let stepped = stepped.and_then(|(output1, _)| {
+        copy.gpu_seconds()?;
+        let mut chunks = Vec::with_capacity(pending.requests.len());
+        for output in output1.requests {
+            chunks.push(BatchedPrefillChunk {
+                next_token: output.next_token.ok_or_else(|| {
+                    ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
+                })?,
+                multi_bf16: output.multi_bf16,
+            });
+        }
+        let commits1: Vec<_> = pending
+            .requests
+            .iter()
+            .zip(&pending.token_ids)
+            .map(|(request, ids)| (request.rank1, ids.len() - 1))
+            .collect();
+        rank1.commit_many(&commits1)?;
+        Ok(chunks)
+    });
+    let chunks = match stepped {
+        Ok(chunks) => chunks,
+        Err(error) => {
+            resolve_rank1(rank1);
+            return Err(error);
+        }
+    };
+    let (drafter, absorbs) = match (drafter, &pending.absorbs) {
+        (Some(drafter), Some(absorbs)) => (drafter, absorbs),
+        (None, None) => {
+            return Ok(chunks
+                .into_iter()
+                .map(|chunk| (chunk.next_token, Vec::new()))
+                .collect());
+        }
+        _ => {
+            return Err(ExecutorError::InvalidBatch(
+                "a staged prefill step finishes with a drafter exactly when it carries \
+                 absorb inputs"
+                    .to_owned(),
+            ));
+        }
+    };
+    if chunks
+        .iter()
+        .zip(&pending.token_ids)
+        .any(|(chunk, ids)| chunk.multi_bf16.len() != ids.len() * super::HC_WIDTH)
+    {
+        return Err(no_verify_multi_rows());
+    }
+    let absorbs: Vec<(PrefillAbsorb, &[i64])> = absorbs
+        .iter()
+        .zip(&pending.token_ids)
+        .map(|(absorb, ids)| (*absorb, ids.as_slice()))
+        .collect();
+    let drafts = absorb_prefill(
+        drafter,
+        pending.flattened,
+        &absorbs,
+        &chunks,
+        job.draft_count,
+    )?;
+    Ok(chunks
+        .into_iter()
+        .map(|chunk| chunk.next_token)
+        .zip(drafts)
+        .collect())
+}
+
+struct PrefillRank1Worker<'a, 'ctx, 'dctx> {
+    rank1: &'a mut Layer0Executor<'ctx>,
+    drafter: Option<&'a mut BatchedMtpDrafter<'dctx>>,
+    job: PrefillRank1Job,
+    copy_done: Sender<usize>,
+    copy_ack: Receiver<()>,
+}
+
+// SAFETY: the scoped overlap step gives this worker exclusive access to
+// rank 1 and the batched drafter (both device 1) until it is joined;
+// rank 0 stays on the parent thread. The job carries only slot ids,
+// host payload bytes and raw peer handles.
+unsafe impl Send for PrefillRank1Worker<'_, '_, '_> {}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<PrefillRank1Job>();
+};
+
+impl PrefillRank1Worker<'_, '_, '_> {
+    fn run(self) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+        self.rank1.context.make_current()?;
+        prefill_rank1_finish(
+            self.rank1,
+            self.drafter,
+            self.job,
+            Some(&self.copy_done),
+            Some(&self.copy_ack),
+        )
+    }
+}
+
 pub struct TwoRankGenerator<'ctx0, 'ctx1> {
     rank0: Layer0Executor<'ctx0>,
     rank1: Layer0Executor<'ctx1>,
@@ -1176,6 +1611,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             phase_timing: self.phase_timing,
             pipeline_decode: false,
             decode_steps: 0,
+            prefill_overlap: PrefillOverlap::Disabled,
         })
     }
 
@@ -1309,6 +1745,7 @@ pub struct BatchedGenerator<'ctx0, 'ctx1> {
     phase_timing: bool,
     pipeline_decode: bool,
     decode_steps: u64,
+    prefill_overlap: PrefillOverlap,
 }
 
 /// Graph step counters are logged this often; serve exits by signal, so the
@@ -1334,6 +1771,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             phase_timing: false,
             pipeline_decode: false,
             decode_steps: 0,
+            prefill_overlap: PrefillOverlap::Disabled,
         })
     }
 
@@ -1347,6 +1785,36 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
 
     pub fn set_pipeline_decode(&mut self, enabled: bool) {
         self.pipeline_decode = enabled;
+    }
+
+    /// Enables [`Self::prefill_overlapped`] (`--pp-overlap-prefill` with
+    /// `--max-batch > 1`). Default off: every other entry point is unchanged.
+    pub fn set_overlap_prefill(&mut self, enabled: bool) -> Result<(), ExecutorError> {
+        self.prefill_overlap.set_enabled(enabled)
+    }
+
+    pub fn overlap_prefill(&self) -> bool {
+        self.prefill_overlap.enabled()
+    }
+
+    /// Whether `request`'s latest prefill chunk is staged: run on rank 0,
+    /// not yet on rank 1.
+    pub fn prefill_staged_contains(&self, request: BatchedRequest) -> bool {
+        self.prefill_overlap
+            .staged()
+            .is_some_and(|pending| pending.requests.contains(&request))
+    }
+
+    /// A staged prefill step owes rank 1 and the drafter its chunks and,
+    /// in peer mode, still names rank 0's payload rows. Only the next
+    /// overlapped prefill step or the drain may follow it.
+    fn no_staged_prefill(&self, what: &str) -> Result<(), ExecutorError> {
+        if self.prefill_overlap.staged().is_some() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "{what} needs the staged prefill step drained first"
+            )));
+        }
+        Ok(())
     }
 
     /// Same payload-path selection as [`TwoRankGenerator::configure_payload`].
@@ -1420,6 +1888,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// Forks `source`'s committed state into a fresh slot on both ranks
     /// ([`Layer0Executor::fork`]). A failed fork leaks nothing, as `admit`.
     pub fn fork(&mut self, source: BatchedRequest) -> Result<BatchedRequest, ExecutorError> {
+        self.no_staged_prefill("a fork")?;
         let rank0 = self.rank0.fork(source.rank0)?;
         match self.rank1.fork(source.rank1) {
             Ok(rank1) => Ok(BatchedRequest { rank0, rank1 }),
@@ -1433,6 +1902,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// Releases both ranks' slots. Both releases are attempted even when
     /// the first fails; the first error wins.
     pub fn release(&mut self, request: BatchedRequest) -> Result<(), ExecutorError> {
+        if self.prefill_staged_contains(request) {
+            return Err(ExecutorError::InvalidBatch(
+                "cannot release a request whose prefill chunk is staged before draining it"
+                    .to_owned(),
+            ));
+        }
         let rank0 = self.rank0.release(request.rank0);
         let rank1 = self.rank1.release(request.rank1);
         rank0.and(rank1)
@@ -1501,6 +1976,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         token_ids: &[i64],
         require_multi: bool,
     ) -> Result<BatchedPrefillChunk, ExecutorError> {
+        self.no_staged_prefill("a prefill chunk")?;
         if token_ids.is_empty() || token_ids.len() > super::MAX_STEP_TOKENS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "a prefill chunk needs 1..={} tokens",
@@ -1607,6 +2083,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         chunks: &[(BatchedRequest, &[i64])],
         require_multi: bool,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
+        self.no_staged_prefill("a prefill step")?;
         let total: usize = chunks.iter().map(|(_, ids)| ids.len()).sum();
         if chunks.is_empty()
             || chunks.len() > super::MAX_REQUESTS
@@ -1731,6 +2208,136 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         Ok(outputs)
     }
 
+    /// One overlapped prefill step (`--pp-overlap-prefill` in the batched
+    /// path): runs `inputs` on rank 0 only (step and commit, on this
+    /// thread) and stages them, while a scoped device-1 worker finishes
+    /// the step staged by the previous call (rank-1 step and commit, the
+    /// drafter absorb). `flattened` selects the multi-request step of
+    /// [`Self::prefill_chunks`]; otherwise `inputs` is one request's
+    /// chunk, stepped as [`Self::prefill_chunk`] steps it. In peer mode
+    /// rank 0 enqueues `cuStreamWaitEvent` on the worker's payload-copy
+    /// completion event before its first launch, so it cannot overwrite
+    /// the `streams_a` rows the copy is reading.
+    ///
+    /// Per request, rank 0, rank 1 and the drafter each see exactly the
+    /// unflagged step and commit sequence; only the interleaving across
+    /// devices changes. The finished step's outcome is dropped: a step
+    /// whose token or drafts are needed is drained instead. Invalid
+    /// `inputs` are rejected with the staged step left in place. Until [`Self::prefill_drain`] or the next call finishes the staged
+    /// step, every other step, a fork, and a release of a staged request
+    /// are rejected. On error nothing stays staged or pending.
+    pub fn prefill_overlapped(
+        &mut self,
+        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        inputs: &[PrefillStepInput<'_>],
+        flattened: bool,
+        draft_count: usize,
+    ) -> Result<(), ExecutorError> {
+        if !self.prefill_overlap.enabled() {
+            return Err(ExecutorError::InvalidBatch(
+                "overlapped prefill is disabled".to_owned(),
+            ));
+        }
+        let total: usize = inputs.iter().map(|input| input.token_ids.len()).sum();
+        let absorbing = inputs.iter().filter(|input| input.absorb.is_some()).count();
+        if inputs.is_empty()
+            || inputs.len() > if flattened { super::MAX_REQUESTS } else { 1 }
+            || total > super::MAX_STEP_TOKENS
+            || inputs.iter().any(|input| input.token_ids.is_empty())
+            || absorbing != if drafter.is_some() { inputs.len() } else { 0 }
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "an overlapped prefill step needs nonempty chunks, at most {} flattened rows \
+                 (one request unless flattened), and absorb inputs exactly with a drafter",
+                super::MAX_STEP_TOKENS
+            )));
+        }
+        // Taken only once the call is accepted: a rejected call must leave
+        // the staged step for the next one or the drain.
+        let finish = self.prefill_overlap.take();
+        let peer = self.payload_mode == PpPayloadMode::Peer;
+        let rank0 = &mut self.rank0;
+        let stage = |rank0: &mut Layer0Executor<'_>| {
+            prefill_rank0_stage_on(rank0, peer, inputs, flattened).inspect_err(|_| {
+                for input in inputs {
+                    let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                }
+            })
+        };
+        let Some(finish) = finish else {
+            let staged = stage(rank0)?;
+            return self.prefill_overlap.stage(staged);
+        };
+        let job = PrefillRank1Job {
+            pending: finish,
+            draft_count,
+            phase_timing: self.phase_timing,
+        };
+        let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let rank1 = &mut self.rank1;
+        let staged = std::thread::scope(|scope| {
+            let worker = PrefillRank1Worker {
+                rank1,
+                drafter,
+                job,
+                copy_done: copy_tx,
+                copy_ack: ack_rx,
+            };
+            let handle = scope.spawn(move || worker.run());
+            // `ack_tx` lives only in this block, which ends before the
+            // join below: sending after the wait releases the worker's
+            // copy event, and dropping it on this thread's error path
+            // disconnects the ack and releases it too.
+            let produced = {
+                let ack_tx = ack_tx;
+                (|| {
+                    if peer {
+                        let event = copy_rx.recv().map_err(|_| {
+                            ExecutorError::InvalidBatch(
+                                "rank-1 worker exited before publishing its prefill payload copy"
+                                    .into(),
+                            )
+                        })?;
+                        rank0.wait_for_peer_payload(event)?;
+                        let _ = ack_tx.send(());
+                    }
+                    stage(rank0)
+                })()
+            };
+            let worker_result = handle.join().map_err(|_| {
+                ExecutorError::InvalidBatch("rank-1 prefill overlap worker panicked".to_owned())
+            })?;
+            match (produced, worker_result) {
+                (Err(_), Err(worker_error)) => Err(worker_error),
+                (Err(error), Ok(_)) => Err(error),
+                (Ok(_), Err(error)) => Err(error),
+                (Ok(staged), Ok(_)) => Ok(staged),
+            }
+        })?;
+        self.prefill_overlap.stage(staged)
+    }
+
+    /// Finishes the staged prefill step on this thread: its device-1 half
+    /// in serial order, with no rank-0 partner. Returns its next tokens
+    /// and drafts (empty when nothing is staged). On error nothing stays
+    /// staged or pending.
+    pub fn prefill_drain(
+        &mut self,
+        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        draft_count: usize,
+    ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+        let Some(pending) = self.prefill_overlap.take() else {
+            return Ok(Vec::new());
+        };
+        let job = PrefillRank1Job {
+            pending,
+            draft_count,
+            phase_timing: self.phase_timing,
+        };
+        prefill_rank1_finish(&mut self.rank1, drafter, job, None, None)
+    }
+
     /// One batched decode step: every `(request, token)` pair contributes
     /// one flattened row to a single generation step per rank, then every
     /// request commits its token (accepted index 0) on both ranks.
@@ -1739,6 +2346,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64)],
     ) -> Result<Vec<i32>, ExecutorError> {
+        self.no_staged_prefill("a decode step")?;
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
             log_graph_steps(0, &self.rank0);
@@ -1797,6 +2405,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
     ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
+        self.no_staged_prefill("a verify step")?;
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
             log_graph_steps(0, &self.rank0);
@@ -1829,6 +2438,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
     ) -> Result<PendingVerify, ExecutorError> {
+        self.no_staged_prefill("a pipelined verify stage")?;
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
             log_graph_steps(0, &self.rank0);
@@ -1898,6 +2508,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         start_inputs: &[(BatchedRequest, i64, &[i32])],
         draft_count: usize,
     ) -> Result<(PendingVerify, MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
+        self.no_staged_prefill("a pipelined verify step")?;
         let step_started = Instant::now();
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
@@ -2379,6 +2990,42 @@ mod tests {
         rank0_to_rank1: true,
         rank1_to_rank0: false,
     });
+
+    /// Dropping a held peer copy blocks until the parent acks its wait
+    /// or drops the ack sender. The parent side sleeps first, so a drop
+    /// that does not wait returns before `released` is set.
+    #[test]
+    fn peer_copy_ack_drop_waits_for_the_ack_or_a_dropped_sender() {
+        use crate::cuda::{Context, ffi::mock};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        mock::reset();
+        let context = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = context.stream().unwrap();
+        for acked in [true, false] {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let released = AtomicBool::new(false);
+            let held = PeerCopyAck {
+                copy: Some(OverlapPeerCopy {
+                    start: None,
+                    end: stream.record_event().unwrap(),
+                }),
+                ack: Some(&ack_rx),
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    released.store(true, Ordering::SeqCst);
+                    if acked {
+                        ack_tx.send(()).unwrap();
+                    } else {
+                        drop(ack_tx);
+                    }
+                });
+                drop(held);
+                assert!(released.load(Ordering::SeqCst), "acked={acked}");
+            });
+        }
+    }
 
     #[test]
     fn payload_mode_selection_falls_back_unless_peer_is_proven() {

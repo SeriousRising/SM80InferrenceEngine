@@ -14,11 +14,12 @@ use crate::cuda::Context;
 use crate::execution_package::ExecutionPackage;
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpPipelineFinish, PeerAccess,
-    PendingVerify, PpPayloadMode, PpPeerRequest, TwoRankGenerator,
+    PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput, TwoRankGenerator,
+    absorb_prefill,
 };
 use crate::executor::mtp::{
-    BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter, TargetMulti,
-    draft_next_round_with_hook, greedy_accept,
+    BatchedMtpDrafter, DraftNextInput, MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook,
+    greedy_accept,
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
@@ -111,7 +112,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
  --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
- --pp-overlap-prefill          overlap rank 0 chunk N+1 with rank 1 + drafter chunk N (opt-in)\n\
+ --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
 
 impl EngineConfig {
@@ -1141,6 +1142,41 @@ pub trait BatchBackend {
         Ok(outcomes)
     }
 
+    /// Overlapped prefill (Unit IIII, `--pp-overlap-prefill` with
+    /// `--max-batch > 1`): when true, the scheduler drives
+    /// `prefill_overlapped` and `prefill_drain` instead of the prefill
+    /// calls above. Default off; every other path is unchanged.
+    fn prefill_overlap_enabled(&self) -> bool {
+        false
+    }
+
+    /// Runs `inputs` on rank 0 only and stages them, while the step the
+    /// previous call staged finishes on device 1 (rank 1, its commit,
+    /// the drafter absorb). `flattened` is the multi-request step of
+    /// `prefill_chunks`; otherwise `inputs` is one request's chunk,
+    /// stepped as `prefill_chunk` steps it. The finished step's outcome
+    /// is dropped: the scheduler leaves only mid-prompt chunks staged
+    /// across calls, and drains a step whose token or drafts it needs.
+    fn prefill_overlapped(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+    ) -> Result<(), ApiError> {
+        let _ = (inputs, flattened);
+        Err(ApiError::internal(
+            "batched backend has no overlapped prefill",
+        ))
+    }
+
+    /// Finishes the staged prefill step and returns its outcomes in
+    /// input order (empty when nothing is staged). While a step is
+    /// staged its requests' rank-1 and drafter state is one chunk
+    /// behind, so the scheduler drains before a decode or MTP round, a
+    /// fork, and a cancel.
+    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        Ok(Vec::new())
+    }
+
     /// One batched MTP round over every `(slot, current, drafts)`
     /// input: a flattened verify step, per-request greedy acceptance
     /// and commits, then a batched drafter step for the next round's
@@ -1238,6 +1274,33 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
             .collect())
     }
 
+    fn prefill_overlap_enabled(&self) -> bool {
+        self.overlap_prefill()
+    }
+
+    fn prefill_overlapped(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+    ) -> Result<(), ApiError> {
+        let steps: Vec<_> = inputs
+            .iter()
+            .map(|input| PrefillStepInput {
+                request: input.slot,
+                token_ids: input.token_ids,
+                absorb: None,
+            })
+            .collect();
+        BatchedGenerator::prefill_overlapped(self, None, &steps, flattened, 0)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        BatchedGenerator::prefill_drain(self, None, 0)
+            .map(prefill_outcomes)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
     fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
         BatchedGenerator::decode_step(self, inputs).map_err(|e| ApiError::internal(e.to_string()))
     }
@@ -1245,6 +1308,13 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         BatchedGenerator::release(self, slot).map_err(|e| ApiError::internal(e.to_string()))
     }
+}
+
+fn prefill_outcomes(finished: Vec<(i32, Vec<i32>)>) -> Vec<BatchPrefillOutcome> {
+    finished
+        .into_iter()
+        .map(|(next_token, drafts)| BatchPrefillOutcome { next_token, drafts })
+        .collect()
 }
 
 /// One served request's slots under batched MTP: its two-rank target
@@ -1799,6 +1869,17 @@ impl BatchedMtpBackend {
     }
 }
 
+fn mtp_absorb<'a>(input: &BatchPrefillInput<'a, BatchedMtpSlot>) -> (PrefillAbsorb, &'a [i64]) {
+    (
+        PrefillAbsorb {
+            drafter: input.slot.drafter,
+            next_first: input.next_first,
+            want_drafts: input.want_drafts,
+        },
+        input.token_ids,
+    )
+}
+
 impl BatchBackend for BatchedMtpBackend {
     type Slot = BatchedMtpSlot;
 
@@ -1842,6 +1923,11 @@ impl BatchBackend for BatchedMtpBackend {
                 "cannot release a staged pipelined request before draining it",
             ));
         }
+        if self.generator.prefill_staged_contains(slot.target) {
+            return Err(ApiError::internal(
+                "cannot release a request whose prefill chunk is staged before draining it",
+            ));
+        }
         // Both releases are attempted even when the first fails; the
         // first error wins (as in `BatchedGenerator::release`).
         // Staged slots are never released; cancel drains first. A
@@ -1881,19 +1967,20 @@ impl BatchBackend for BatchedMtpBackend {
         // The token after each chunk row: the rest of the chunk, then
         // the next chunk's first token — or, on the last chunk, the
         // chunk's greedy next token (the serial engine's absorb ids).
-        let mut next_ids: Vec<i64> = token_ids[1..].to_vec();
-        next_ids.push(next_first.unwrap_or(i64::from(chunk.next_token)));
-        let drafts = if next_first.is_none() && want_drafts {
-            self.drafter
-                .draft_after_target(slot.drafter, &next_ids, &chunk.multi_bf16, self.draft_count)
-                .map_err(internal)?
-        } else {
-            self.drafter
-                .absorb(slot.drafter, &next_ids, &chunk.multi_bf16)
-                .map_err(internal)?;
-            Vec::new()
+        let absorb = PrefillAbsorb {
+            drafter: slot.drafter,
+            next_first,
+            want_drafts,
         };
-        Ok((chunk.next_token, drafts))
+        let mut drafts = absorb_prefill(
+            &mut self.drafter,
+            false,
+            &[(absorb, token_ids)],
+            std::slice::from_ref(&chunk),
+            self.draft_count,
+        )
+        .map_err(internal)?;
+        Ok((chunk.next_token, drafts.pop().expect("one absorbed chunk")))
     }
 
     fn prefill_chunks(
@@ -1909,55 +1996,53 @@ impl BatchBackend for BatchedMtpBackend {
             .generator
             .prefill_chunks_mtp(&target_chunks)
             .map_err(internal)?;
-        let next_ids: Vec<Vec<i64>> = inputs
-            .iter()
-            .zip(&chunks)
-            .map(|(input, chunk)| {
-                let mut ids = input.token_ids[1..].to_vec();
-                ids.push(input.next_first.unwrap_or(i64::from(chunk.next_token)));
-                ids
-            })
-            .collect();
-        let absorb: Vec<DraftBatchInput<'_>> = inputs
-            .iter()
-            .zip(&chunks)
-            .zip(&next_ids)
-            .map(|((input, chunk), ids)| DraftBatchInput {
-                request: input.slot.drafter,
-                next_token_ids: ids,
-                target_multi: TargetMulti::Host(&chunk.multi_bf16),
-            })
-            .collect();
-        let absorbed = self
-            .drafter
-            .absorb_prefill_batched(&absorb)
+        let absorbs: Vec<_> = inputs.iter().map(mtp_absorb).collect();
+        let drafts = absorb_prefill(&mut self.drafter, true, &absorbs, &chunks, self.draft_count)
             .map_err(internal)?;
-        let chaining: Vec<_> = inputs
-            .iter()
-            .zip(absorbed)
-            .filter(|(input, _)| input.next_first.is_none() && input.want_drafts)
-            .map(|(input, step)| (input.slot.drafter, step))
-            .collect();
-        let mut chained = if chaining.is_empty() {
-            Vec::new()
-        } else {
-            self.drafter
-                .draft_chains_batched(chaining, self.draft_count)
-                .map_err(internal)?
-        }
-        .into_iter();
-        Ok(inputs
-            .iter()
-            .zip(chunks)
-            .map(|(input, chunk)| BatchPrefillOutcome {
+        Ok(chunks
+            .into_iter()
+            .zip(drafts)
+            .map(|(chunk, drafts)| BatchPrefillOutcome {
                 next_token: chunk.next_token,
-                drafts: if input.next_first.is_none() && input.want_drafts {
-                    chained.next().expect("one draft chain per requesting slot")
-                } else {
-                    Vec::new()
-                },
+                drafts,
             })
             .collect())
+    }
+
+    fn prefill_overlap_enabled(&self) -> bool {
+        self.generator.overlap_prefill()
+    }
+
+    fn prefill_overlapped(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+    ) -> Result<(), ApiError> {
+        // The two stages exclude each other: each would step the other's
+        // staged slots' executors out of order.
+        if self.pipeline.pending().is_some() {
+            return Err(ApiError::internal(
+                "an overlapped prefill step needs the staged pipelined MTP group drained first",
+            ));
+        }
+        let steps: Vec<_> = inputs
+            .iter()
+            .map(|input| PrefillStepInput {
+                request: input.slot.target,
+                token_ids: input.token_ids,
+                absorb: Some(mtp_absorb(input).0),
+            })
+            .collect();
+        self.generator
+            .prefill_overlapped(Some(&mut self.drafter), &steps, flattened, self.draft_count)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        self.generator
+            .prefill_drain(Some(&mut self.drafter), self.draft_count)
+            .map(prefill_outcomes)
+            .map_err(|e| ApiError::internal(e.to_string()))
     }
 
     fn mtp_round(
@@ -2613,21 +2698,35 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Ok(())
     }
 
+    /// One prefill step over the waiting requests: all that fit with
+    /// `--batched-prefill`, else the first one's chunk (overlapped
+    /// prefill only; the plain serial step stays in `step`).
+    ///
+    /// With overlapped prefill a request's `prefilled` counts what rank 0
+    /// has committed. Rank 1 and the drafter trail by the staged step,
+    /// which the backend owns. Only a step of mid-prompt chunks stays
+    /// staged across turns: one that completes a prompt or reaches a
+    /// fork cut is drained here, so first tokens, `Held`, forks and
+    /// releases happen in the same turn as without the flag.
     fn step_prefill_batch(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        let overlap = self.backend.prefill_overlap_enabled();
         let mut rows = 0usize;
         let mut plans = Vec::new();
+        let mut boundary = false;
         for request in self
             .requests
             .iter()
             .filter(|request| request.is_prefilling())
         {
-            if rows == MAX_STEP_TOKENS {
+            if rows == MAX_STEP_TOKENS || (!self.batched_prefill && !plans.is_empty()) {
                 break;
             }
             let start = request.prefilled().expect("prefill phase selected");
+            let limit = self.prefill_limit(request);
             let end = (start + self.prefill_chunk)
-                .min(self.prefill_limit(request))
+                .min(limit)
                 .min(start + MAX_STEP_TOKENS - rows);
+            boundary |= end == limit;
             let is_last = end == request.prompt.len();
             let next_first = (!is_last).then(|| request.prompt[end]);
             let want_drafts = is_last && request.max_tokens > 1;
@@ -2652,14 +2751,29 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 },
             )
             .collect();
-        let outcomes = self.backend.prefill_chunks(&inputs)?;
-        if outcomes.len() != plans.len() {
+        let outcomes = if !overlap {
+            Some(self.backend.prefill_chunks(&inputs)?)
+        } else {
+            self.backend
+                .prefill_overlapped(&inputs, self.batched_prefill)?;
+            if boundary {
+                Some(self.backend.prefill_drain()?)
+            } else {
+                None
+            }
+        };
+        if outcomes
+            .as_ref()
+            .is_some_and(|outcomes| outcomes.len() != plans.len())
+        {
             return Err(ApiError::internal(
                 "batched prefill backend returned the wrong outcome count",
             ));
         }
+        let mut outcomes = outcomes.map(Vec::into_iter);
         let mut finished = Vec::new();
-        for ((id, _, _, end, _, _), outcome) in plans.into_iter().zip(outcomes) {
+        for (id, _, _, end, _, _) in plans {
+            let outcome = outcomes.as_mut().and_then(Iterator::next);
             let held = self.in_group(id);
             let request = self
                 .requests
@@ -2668,6 +2782,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .expect("prefill ids collected from requests");
             request.advance_prefill(end)?;
             if end == request.prompt.len() {
+                let outcome = outcome.ok_or_else(|| {
+                    ApiError::internal("a prompt's last prefill chunk was left staged")
+                })?;
                 request.complete_prefill(outcome.next_token, outcome.drafts, held)?;
                 if held {
                     continue;
@@ -2925,6 +3042,9 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
+        // A request with a staged prefill chunk cannot be released; the
+        // staged chunks are mid-prompt, so the drain emits nothing.
+        self.backend.prefill_drain()?;
         // Before its first decode round a start group fails as a whole;
         // no member has decoded, so none is staged in the MTP pipeline.
         if let Some(index) = self.groups.iter().position(|group| {
@@ -2976,7 +3096,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             // pipelined group must finish first (see
             // `drain_mtp_pipeline` for the admission-burst cost).
             self.drain_mtp_pipeline(None, events)?;
-            if self.batched_prefill {
+            if self.batched_prefill || self.backend.prefill_overlap_enabled() {
                 self.step_prefill_batch(events)?;
                 return self.advance_groups(events);
             }
@@ -3025,6 +3145,9 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             }
             return self.advance_groups(events);
         }
+        // A staged prefill step owes rank 1 and the drafter its chunk, and
+        // in peer mode still names rank 0's payload rows.
+        self.backend.prefill_drain()?;
         if has_decode && self.backend.draft_count() > 0 {
             self.prefill_turn = true;
             return self.step_mtp_round(events);
@@ -3089,7 +3212,8 @@ pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
 /// normally loaded engine: with a drafter loaded (`--mtp K`) it runs
 /// batched MTP, otherwise plain batched greedy decode. Pipelined
 /// decode applies only without MTP; pipelined MTP (`pipeline_mtp`,
-/// Unit OOO) applies only with it. The caller logs ignored
+/// Unit OOO) applies only with it. `config.pp_overlap_prefill` overlaps
+/// the ranks across prefill steps (Unit IIII). The caller logs ignored
 /// combinations.
 pub fn native_batched_engine(
     loaded: LoadedEngine,
@@ -3105,6 +3229,9 @@ pub fn native_batched_engine(
     } = loaded;
     let mut generator = generator
         .into_batched()
+        .map_err(|error| error.to_string())?;
+    generator
+        .set_overlap_prefill(config.pp_overlap_prefill)
         .map_err(|error| error.to_string())?;
     match drafter {
         Some(drafter) => {
@@ -3219,6 +3346,22 @@ pub struct FakeBatchBackend {
     pub pipeline_steps: usize,
     /// Parity the next pipeline fill prefers; toggles per fill.
     pub pipeline_next_fill: usize,
+    /// Overlapped prefill (Unit IIII): a staged step's chunks reach the
+    /// slots only when it finishes, and every call the real generator
+    /// rejects while a step is staged fails here too.
+    pub prefill_overlap: bool,
+    pub prefill_staged: Option<FakeStagedPrefill>,
+    /// Staged steps finished by the next overlapped call (witness).
+    pub prefill_overlap_steps: usize,
+    /// Staged steps finished by a drain (witness).
+    pub prefill_drains: usize,
+}
+
+/// One staged prefill step of the fake: each chunk's slot, tokens,
+/// `next_first` and `want_drafts`.
+pub struct FakeStagedPrefill {
+    pub chunks: Vec<(usize, Vec<i64>, Option<i64>, bool)>,
+    pub flattened: bool,
 }
 
 impl Default for FakeBatchBackend {
@@ -3253,6 +3396,10 @@ impl Default for FakeBatchBackend {
             pipeline_pending: None,
             pipeline_steps: 0,
             pipeline_next_fill: 0,
+            prefill_overlap: false,
+            prefill_staged: None,
+            prefill_overlap_steps: 0,
+            prefill_drains: 0,
         }
     }
 }
@@ -3276,6 +3423,46 @@ impl FakeBatchBackend {
         }
         hash ^= (generation as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         33 + (hash % 90) as i32
+    }
+
+    fn no_staged_prefill(&self, what: &str) -> Result<(), ApiError> {
+        if self.prefill_staged.is_some() {
+            return Err(ApiError::internal(format!(
+                "fake backend {what} while a prefill step is staged"
+            )));
+        }
+        Ok(())
+    }
+
+    fn finish_staged_prefill(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        let Some(staged) = self.prefill_staged.take() else {
+            return Ok(Vec::new());
+        };
+        let inputs: Vec<_> = staged
+            .chunks
+            .iter()
+            .map(|(slot, ids, next_first, want_drafts)| BatchPrefillInput {
+                slot: *slot,
+                token_ids: ids,
+                next_first: *next_first,
+                want_drafts: *want_drafts,
+            })
+            .collect();
+        if staged.flattened {
+            return self.prefill_chunks(&inputs);
+        }
+        let input = &inputs[0];
+        let (next_token, drafts) = if self.mtp > 0 {
+            self.prefill_chunk_mtp(
+                input.slot,
+                input.token_ids,
+                input.next_first,
+                input.want_drafts,
+            )?
+        } else {
+            (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
+        };
+        Ok(vec![BatchPrefillOutcome { next_token, drafts }])
     }
 
     /// Drafts the fake drafter produces for a slot about to emit
@@ -3334,6 +3521,7 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.no_staged_prefill("fork")?;
         self.fork_calls += 1;
         if self.fail_fork_on_call == Some(self.fork_calls) {
             return Err(ApiError::internal("fake backend fork failure"));
@@ -3361,6 +3549,7 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        self.no_staged_prefill("prefill")?;
         self.prefill_calls += 1;
         if self.fail_prefill_on_call == Some(self.prefill_calls) {
             return Err(ApiError::internal("fake backend prefill failure"));
@@ -3377,6 +3566,7 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
+        self.no_staged_prefill("decode")?;
         self.decode_calls += 1;
         self.max_decode_batch = self.max_decode_batch.max(inputs.len());
         if inputs.len() > 1
@@ -3410,6 +3600,15 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        if self
+            .prefill_staged
+            .as_ref()
+            .is_some_and(|staged| staged.chunks.iter().any(|chunk| chunk.0 == slot))
+        {
+            return Err(ApiError::internal(
+                "fake backend release of a slot whose prefill chunk is staged",
+            ));
+        }
         let Some(finished) = self.slots.remove(&slot) else {
             return Err(ApiError::internal("fake backend double release"));
         };
@@ -3429,6 +3628,7 @@ impl BatchBackend for FakeBatchBackend {
         next_first: Option<i64>,
         want_drafts: bool,
     ) -> Result<(i32, Vec<i32>), ApiError> {
+        self.no_staged_prefill("prefill")?;
         self.prefill_calls += 1;
         if self.fail_prefill_on_call == Some(self.prefill_calls) {
             return Err(ApiError::internal("fake backend prefill failure"));
@@ -3463,6 +3663,7 @@ impl BatchBackend for FakeBatchBackend {
         &mut self,
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        self.no_staged_prefill("prefill")?;
         self.max_prefill_batch = self.max_prefill_batch.max(inputs.len());
         self.prefill_batch_rows
             .push(inputs.iter().map(|input| input.token_ids.len()).collect());
@@ -3488,6 +3689,7 @@ impl BatchBackend for FakeBatchBackend {
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.no_staged_prefill("MTP round")?;
         self.mtp_calls += 1;
         self.max_mtp_batch = self.max_mtp_batch.max(inputs.len());
         if inputs.len() > 1
@@ -3549,6 +3751,61 @@ impl BatchBackend for FakeBatchBackend {
         Ok(outcomes)
     }
 
+    fn prefill_overlap_enabled(&self) -> bool {
+        self.prefill_overlap
+    }
+
+    fn prefill_overlapped(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+    ) -> Result<(), ApiError> {
+        if self.pipeline_pending.is_some() {
+            return Err(ApiError::internal(
+                "fake backend overlapped prefill while an MTP group is staged",
+            ));
+        }
+        if inputs.is_empty() || (!flattened && inputs.len() != 1) {
+            return Err(ApiError::internal(
+                "fake backend overlapped prefill needs one chunk unless flattened",
+            ));
+        }
+        if self.prefill_staged.is_some() {
+            self.prefill_overlap_steps += 1;
+        }
+        self.finish_staged_prefill()?;
+        if inputs
+            .iter()
+            .any(|input| !self.slots.contains_key(&input.slot))
+        {
+            return Err(ApiError::internal(
+                "fake backend prefill on a released slot",
+            ));
+        }
+        self.prefill_staged = Some(FakeStagedPrefill {
+            chunks: inputs
+                .iter()
+                .map(|input| {
+                    (
+                        input.slot,
+                        input.token_ids.to_vec(),
+                        input.next_first,
+                        input.want_drafts,
+                    )
+                })
+                .collect(),
+            flattened,
+        });
+        Ok(())
+    }
+
+    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        if self.prefill_staged.is_some() {
+            self.prefill_drains += 1;
+        }
+        self.finish_staged_prefill()
+    }
+
     fn mtp_pipeline_enabled(&self) -> bool {
         self.mtp_pipeline && self.mtp > 0
     }
@@ -3567,6 +3824,7 @@ impl BatchBackend for FakeBatchBackend {
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
     ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        self.no_staged_prefill("pipelined MTP round")?;
         if inputs.is_empty() {
             return Err(ApiError::internal(
                 "fake backend pipelined MTP round needs inputs",
@@ -5629,5 +5887,493 @@ mod tests {
         mtp.prefill_chunk_mtp(slot, &[2], None, true).unwrap();
         assert!(mtp.fork(slot).is_err());
         assert_eq!(mtp.live_slots(), 2);
+    }
+
+    // ---- Overlapped batched prefill (Unit IIII, docs/pp-overlap-prefill.md) ----
+
+    fn overlap_scheduler(max_batch: usize, mode: Mode, overlap: bool) -> MockBatchedEngine {
+        let mut engine = mode_scheduler(max_batch, mode);
+        engine.backend_mut().prefill_overlap = overlap;
+        engine
+    }
+
+    /// Calls `script(step, engine)` before every step until the engine
+    /// is idle at or past step `last`. Returns each step's events. After
+    /// every step, a staged chunk is mid-prompt (its request cannot be
+    /// `Held` or `Decoding`) and no MTP group is staged beside it.
+    fn overlap_run(
+        engine: &mut MockBatchedEngine,
+        last: usize,
+        script: &dyn Fn(usize, &mut MockBatchedEngine),
+    ) -> Vec<Vec<BatchEvent>> {
+        let mut steps = Vec::new();
+        for step in 0..10_000 {
+            script(step, engine);
+            if engine.is_idle() {
+                if step >= last {
+                    return steps;
+                }
+                continue;
+            }
+            steps.push(step_events(engine));
+            let backend = engine.backend();
+            if let Some(staged) = &backend.prefill_staged {
+                assert!(
+                    staged.chunks.iter().all(|chunk| chunk.2.is_some()),
+                    "a prompt's last chunk stayed staged across turns"
+                );
+                assert!(
+                    backend.pipeline_pending.is_none(),
+                    "a prefill step and an MTP group are staged together"
+                );
+            }
+        }
+        panic!("scheduler did not go idle");
+    }
+
+    fn long_prompt(first: i64, len: usize) -> Vec<i64> {
+        (0..len as i64).map(|at| first + at * 3).collect()
+    }
+
+    /// With the flag the scheduler emits the same events in the same
+    /// steps, and the backend sees the same prefill chunks, batches,
+    /// forks, rounds and final slot states, as without it: long and short
+    /// requests arriving while others decode, a request that ends on its
+    /// first token, and a start group with a forked prefix, with and
+    /// without MTP, pipelined MTP and batched prefill. With the flag,
+    /// prefill steps really are finished by the following prefill step.
+    #[test]
+    fn overlapped_prefill_scheduler_matches_the_unflagged_one_step_for_step() {
+        let script = |step: usize, engine: &mut MockBatchedEngine| match step {
+            0 => {
+                engine.submit(1, long_prompt(7, 19), 5).unwrap();
+                engine.submit(2, vec![11, 20, 21], 6).unwrap();
+            }
+            4 => {
+                let prompts = branch_prompts(13, 3);
+                let members = prompts
+                    .iter()
+                    .zip([4, 1, 3])
+                    .zip(10u64..)
+                    .map(|((prompt, max_tokens), id)| GroupMember {
+                        id,
+                        prompt_ids: prompt.clone(),
+                        max_tokens,
+                    })
+                    .collect();
+                engine.submit_group(members, &[13]).unwrap();
+            }
+            9 => engine.submit(3, long_prompt(15, 9), 1).unwrap(),
+            40 => engine.submit(4, long_prompt(6, 26), 3).unwrap(),
+            _ => {}
+        };
+        for chunk in [4, 2] {
+            for (mtp, pipeline) in [(0, false), (4, false), (4, true)] {
+                for batched_prefill in [false, true] {
+                    let mode = Mode {
+                        chunk,
+                        mtp,
+                        pipeline,
+                        batched_prefill,
+                    };
+                    let mut off = overlap_scheduler(8, mode, false);
+                    let mut on = overlap_scheduler(8, mode, true);
+                    let off_steps = overlap_run(&mut off, 40, &script);
+                    let on_steps = overlap_run(&mut on, 40, &script);
+                    assert_eq!(on_steps, off_steps, "{mode:?}");
+                    let (on, off) = (on.backend(), off.backend());
+                    assert_eq!(on.prefill_log, off.prefill_log, "{mode:?}");
+                    assert_eq!(on.prefill_batch_rows, off.prefill_batch_rows, "{mode:?}");
+                    assert_eq!(on.forks, off.forks, "{mode:?}");
+                    assert_eq!(on.round_accepts, off.round_accepts, "{mode:?}");
+                    let finished = |backend: &FakeBatchBackend| -> Vec<_> {
+                        backend
+                            .finished_slots
+                            .iter()
+                            .map(|slot| {
+                                (
+                                    slot.prompt.clone(),
+                                    slot.position,
+                                    slot.accepts.clone(),
+                                    slot.absorb_calls,
+                                    slot.decode_count,
+                                )
+                            })
+                            .collect()
+                    };
+                    assert_eq!(finished(on), finished(off), "{mode:?}");
+                    assert_eq!((on.live_slots(), on.released), (0, 7), "{mode:?}");
+                    assert_eq!((off.prefill_overlap_steps, off.prefill_drains), (0, 0));
+                    // Request 4 prefills alone: every chunk but its last is
+                    // finished by the step after it.
+                    assert!(
+                        on.prefill_overlap_steps >= 26usize.div_ceil(chunk) - 1,
+                        "{mode:?}"
+                    );
+                    assert!(on.prefill_drains > 0, "{mode:?}");
+                }
+            }
+        }
+    }
+
+    /// One request alone: each chunk's rank-1 half runs beside the next
+    /// chunk's rank-0 half, and only the last chunk is drained, in the
+    /// step that emits the first token.
+    #[test]
+    fn overlapped_prefill_overlaps_every_chunk_but_the_last() {
+        for batched_prefill in [false, true] {
+            for mtp in [0, 4] {
+                let mode = Mode {
+                    chunk: 2,
+                    mtp,
+                    pipeline: false,
+                    batched_prefill,
+                };
+                let prompt = long_prompt(7, 9);
+                let mut engine = overlap_scheduler(1, mode, true);
+                engine.submit(1, prompt.clone(), 3).unwrap();
+                for chunk in 1..=5 {
+                    let events = step_events(&mut engine);
+                    let backend = engine.backend();
+                    assert_eq!(backend.prefill_overlap_steps, chunk - 1, "{mode:?}");
+                    assert_eq!(backend.prefill_staged.is_some(), chunk < 5, "{mode:?}");
+                    assert_eq!(backend.prefill_drains, usize::from(chunk == 5));
+                    // Rank 1 and the drafter trail rank 0 by the staged chunk.
+                    assert_eq!(
+                        backend.slots[&0].prompt.len(),
+                        if chunk < 5 { 2 * (chunk - 1) } else { 9 },
+                        "{mode:?}"
+                    );
+                    let first = BatchEvent::Token {
+                        id: 1,
+                        token: FakeBatchBackend::token(backend.eos_token, &prompt, 0),
+                    };
+                    assert_eq!(events, if chunk < 5 { vec![] } else { vec![first] });
+                }
+                run_to_idle(&mut engine, &mut std::collections::HashMap::new());
+                assert_eq!(engine.backend().live_slots(), 0);
+            }
+        }
+    }
+
+    /// A decode turn that arrives between two prefill steps finishes the
+    /// staged chunk before it steps, and so does a pipelined-MTP stage.
+    #[test]
+    fn overlapped_prefill_drains_before_a_decode_turn() {
+        for (mtp, pipeline) in [(0, false), (4, false), (4, true)] {
+            let mode = Mode {
+                chunk: 2,
+                mtp,
+                pipeline,
+                batched_prefill: false,
+            };
+            let decoder = vec![7, 1];
+            let long = long_prompt(9, 9);
+            let mut engine = overlap_scheduler(2, mode, true);
+            engine.submit(1, decoder.clone(), 64).unwrap();
+            engine.submit(2, long.clone(), 64).unwrap();
+            let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+                std::collections::HashMap::new();
+            let mut decode_turns_after_a_staged_chunk = 0;
+            for _ in 0..200 {
+                if engine.is_idle() {
+                    break;
+                }
+                let staged = engine.backend().prefill_staged.is_some();
+                let drains = engine.backend().prefill_drains;
+                let rounds = engine.backend().decode_calls + engine.backend().mtp_calls;
+                for event in step_events(&mut engine) {
+                    match event {
+                        BatchEvent::Token { id, token } => {
+                            outputs.entry(id).or_default().0.push(token)
+                        }
+                        BatchEvent::Finished { id, stop } => {
+                            outputs.entry(id).or_default().1 = Some(stop)
+                        }
+                        BatchEvent::Failed { id, .. } => panic!("request {id} failed"),
+                    }
+                }
+                let backend = engine.backend();
+                if staged && backend.decode_calls + backend.mtp_calls > rounds {
+                    decode_turns_after_a_staged_chunk += 1;
+                    assert_eq!(backend.prefill_drains, drains + 1, "{mode:?}");
+                    assert!(backend.prefill_staged.is_none(), "{mode:?}");
+                }
+            }
+            assert!(decode_turns_after_a_staged_chunk > 0, "{mode:?}");
+            let solo = |prompt: &[i64]| mode_solo(prompt, 64, mode).0;
+            assert_eq!(outputs[&1], solo(&decoder), "{mode:?}");
+            assert_eq!(outputs[&2], solo(&long), "{mode:?}");
+            assert_eq!(engine.backend().live_slots(), 0);
+        }
+    }
+
+    /// An MTP group staged by the pipeline is drained before a prefill
+    /// step is staged, and no group is staged while a request prefills.
+    #[test]
+    fn overlapped_prefill_and_a_staged_mtp_group_exclude_each_other() {
+        let mode = Mode {
+            chunk: 2,
+            mtp: 4,
+            pipeline: true,
+            batched_prefill: false,
+        };
+        let (first, second, joiner) = (vec![7, 1, 2], vec![11, 20, 21], long_prompt(15, 9));
+        let mut engine = overlap_scheduler(3, mode, true);
+        engine.submit(1, first.clone(), 64).unwrap();
+        engine.submit(2, second.clone(), 64).unwrap();
+        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+            std::collections::HashMap::new();
+        let mut joined = false;
+        let mut staged_prefill_seen = false;
+        for _ in 0..200 {
+            if engine.is_idle() {
+                break;
+            }
+            if !joined && engine.backend().mtp_pipeline_pending() {
+                engine.submit(3, joiner.clone(), 64).unwrap();
+                joined = true;
+            }
+            for event in step_events(&mut engine) {
+                match event {
+                    BatchEvent::Token { id, token } => outputs.entry(id).or_default().0.push(token),
+                    BatchEvent::Finished { id, stop } => {
+                        outputs.entry(id).or_default().1 = Some(stop)
+                    }
+                    BatchEvent::Failed { id, .. } => panic!("request {id} failed"),
+                }
+            }
+            let backend = engine.backend();
+            staged_prefill_seen |= backend.prefill_staged.is_some();
+            assert!(
+                backend.prefill_staged.is_none() || backend.pipeline_pending.is_none(),
+                "both stages hold a request group"
+            );
+        }
+        assert!(joined && staged_prefill_seen);
+        for (id, prompt) in [(1, &first), (2, &second), (3, &joiner)] {
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0, "request {id}");
+        }
+        assert_eq!(engine.backend().live_slots(), 0);
+    }
+
+    /// Cancelling a request finishes the staged chunk before its slot is
+    /// released: the released slot holds every chunk rank 0 ran. A request
+    /// that ends on its first token is released in the step that drains
+    /// its last chunk.
+    #[test]
+    fn overlapped_prefill_drains_before_cancel_and_release() {
+        for (mtp, batched_prefill) in [(0, false), (4, false), (0, true), (4, true)] {
+            let mode = Mode {
+                chunk: 2,
+                mtp,
+                pipeline: false,
+                batched_prefill,
+            };
+            let (long, other) = (long_prompt(9, 9), long_prompt(8, 7));
+            for cancelled in [1u64, 2] {
+                let mut engine = overlap_scheduler(2, mode, true);
+                engine.submit(1, long.clone(), 64).unwrap();
+                engine.submit(2, other.clone(), 64).unwrap();
+                step_events(&mut engine);
+                step_events(&mut engine);
+                let staged = engine.backend().prefill_staged.as_ref().expect("staged");
+                let staged_rows: usize = staged
+                    .chunks
+                    .iter()
+                    .filter(|chunk| chunk.0 as u64 + 1 == cancelled)
+                    .map(|chunk| chunk.1.len())
+                    .sum();
+                let finished_rows = engine.backend().slots[&(cancelled as usize - 1)]
+                    .prompt
+                    .len();
+                engine.cancel(cancelled).unwrap();
+                let backend = engine.backend();
+                assert_eq!(backend.prefill_drains, 1, "{mode:?}");
+                assert!(backend.prefill_staged.is_none(), "{mode:?}");
+                assert_eq!(backend.released, 1, "{mode:?}");
+                assert_eq!(
+                    backend.finished_slots[0].prompt.len(),
+                    finished_rows + staged_rows,
+                    "{mode:?}"
+                );
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                let survivor = 3 - cancelled;
+                let prompt = if survivor == 1 { &long } else { &other };
+                assert_eq!(
+                    outputs[&survivor],
+                    mode_solo(prompt, 64, mode).0,
+                    "{mode:?}"
+                );
+                assert!(!outputs.contains_key(&cancelled), "{mode:?}");
+                assert_eq!(engine.backend().live_slots(), 0);
+            }
+
+            let mut engine = overlap_scheduler(1, mode, true);
+            engine.submit(1, long.clone(), 1).unwrap();
+            let mut steps = Vec::new();
+            while !engine.is_idle() {
+                steps.push(step_events(&mut engine));
+            }
+            let first = FakeBatchBackend::token(engine.backend().eos_token, &long, 0);
+            assert_eq!(steps.len(), 5, "{mode:?}");
+            assert!(steps[..4].iter().all(Vec::is_empty), "{mode:?}");
+            assert_eq!(
+                steps[4],
+                [
+                    BatchEvent::Token {
+                        id: 1,
+                        token: first
+                    },
+                    BatchEvent::Finished {
+                        id: 1,
+                        stop: first == engine.backend().eos_token
+                    }
+                ],
+                "{mode:?}"
+            );
+            assert_eq!(engine.backend().finished_slots[0].prompt, long, "{mode:?}");
+        }
+    }
+
+    /// A start group's prefix chunks overlap, and its forks copy the whole
+    /// prefix: the cut chunk is finished on rank 1 and the drafter before
+    /// any slot is forked, and the members' first tokens leave together.
+    #[test]
+    fn overlapped_prefill_forks_only_a_finished_prefix() {
+        for (mtp, batched_prefill) in [(0, false), (4, false), (0, true), (4, true)] {
+            let mode = Mode {
+                chunk: 4,
+                mtp,
+                pipeline: false,
+                batched_prefill,
+            };
+            let prompts = branch_prompts(23, 3);
+            let mut engine = overlap_scheduler(3, mode, true);
+            engine
+                .submit_group(group_of(&prompts, &[64, 64, 64]), &[23])
+                .unwrap();
+            // Five prefix chunks reach the cut at 20; the fifth is the fork point.
+            for chunk in 1..=5 {
+                assert!(engine.backend().forks.is_empty(), "{mode:?}");
+                assert!(step_events(&mut engine).is_empty(), "{mode:?}");
+                assert_eq!(
+                    engine.backend().prefill_overlap_steps,
+                    chunk - 1,
+                    "{mode:?}"
+                );
+            }
+            let backend = engine.backend();
+            assert!(backend.prefill_staged.is_none(), "{mode:?}");
+            assert_eq!(backend.forks, [(0, 1, 20), (0, 2, 20)], "{mode:?}");
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            for (index, prompt) in prompts.iter().enumerate() {
+                assert_eq!(
+                    outputs[&(index as u64 + 1)],
+                    mode_solo(prompt, 64, mode).0,
+                    "{mode:?}"
+                );
+            }
+            assert_eq!(engine.backend().live_slots(), 0);
+        }
+    }
+
+    /// A backend failure while a staged chunk finishes, beside the next
+    /// chunk or in a drain, is a step error that leaves nothing staged
+    /// and every slot releasable.
+    #[test]
+    fn overlapped_prefill_error_leaves_every_slot_releasable() {
+        let mode = Mode {
+            chunk: 2,
+            mtp: 4,
+            pipeline: false,
+            batched_prefill: false,
+        };
+        // Alone, the long request's second chunk fails beside its third.
+        let mut engine = overlap_scheduler(2, mode, true);
+        engine.backend_mut().fail_prefill_on_call = Some(2);
+        engine.submit(1, long_prompt(9, 9), 64).unwrap();
+        let mut events = Vec::new();
+        engine.step(&mut events).unwrap();
+        engine.step(&mut events).unwrap();
+        assert!(engine.step(&mut events).is_err());
+        assert!(engine.backend().prefill_staged.is_none());
+        engine.cancel(1).unwrap();
+        assert_eq!(engine.backend().live_slots(), 0);
+
+        // Beside a decoder, the long request's first chunk fails in the
+        // decode turn's drain.
+        let mut engine = overlap_scheduler(2, mode, true);
+        engine.backend_mut().fail_prefill_on_call = Some(2);
+        engine.submit(1, vec![7, 1], 64).unwrap();
+        engine.submit(2, long_prompt(9, 9), 64).unwrap();
+        let mut failed_at = None;
+        for step in 0..6 {
+            if engine.step(&mut events).is_err() {
+                failed_at = Some((step, engine.backend().mtp_calls));
+                break;
+            }
+        }
+        assert_eq!(failed_at, Some((3, 1)), "the drain fails before the round");
+        assert!(engine.backend().prefill_staged.is_none());
+        engine.cancel(1).unwrap();
+        engine.cancel(2).unwrap();
+        assert_eq!(engine.backend().live_slots(), 0);
+    }
+
+    /// The fake refuses what the real generator refuses while a prefill
+    /// step is staged, so a scheduler that skips a drain fails the tests
+    /// above instead of passing on stale slot state.
+    #[test]
+    fn fake_backend_rejects_steps_behind_a_staged_prefill() {
+        let mut backend = FakeBatchBackend {
+            mtp: 4,
+            prefill_overlap: true,
+            mtp_pipeline: true,
+            ..FakeBatchBackend::default()
+        };
+        let decoding = backend.admit().unwrap();
+        let (current, drafts) = backend
+            .prefill_chunk_mtp(decoding, &[7, 1], None, true)
+            .unwrap();
+        let round = [(decoding, i64::from(current), drafts)];
+        let staged = backend.admit().unwrap();
+        let chunk = |token_ids| BatchPrefillInput {
+            slot: staged,
+            token_ids,
+            next_first: Some(5),
+            want_drafts: false,
+        };
+        backend
+            .prefill_overlapped(&[chunk(&[9, 3])], false)
+            .unwrap();
+        assert!(backend.slots[&staged].prompt.is_empty());
+        assert!(
+            backend
+                .decode_step(&[(decoding, i64::from(current))])
+                .is_err()
+        );
+        assert!(backend.mtp_round(&round).is_err());
+        assert!(backend.mtp_round_pipelined(&round).is_err());
+        assert!(backend.fork(staged).is_err());
+        assert!(backend.release(staged).is_err());
+        assert!(backend.prefill_chunk(staged, &[4]).is_err());
+        assert!(backend.prefill_chunks(&[chunk(&[4])]).is_err());
+        assert_eq!(backend.prefill_drain().unwrap().len(), 1);
+        assert_eq!(backend.slots[&staged].prompt, [9, 3]);
+        assert!(backend.prefill_drain().unwrap().is_empty());
+        assert!(backend.mtp_round_pipelined(&round).unwrap().is_empty());
+        assert!(
+            backend
+                .prefill_overlapped(&[chunk(&[4, 4])], false)
+                .is_err()
+        );
+        assert!(
+            FakeBatchBackend::default()
+                .prefill_overlapped(&[], true)
+                .is_err()
+        );
     }
 }
