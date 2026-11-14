@@ -531,6 +531,27 @@
       "expected_models": [
         "qwen4-max-preview*"
       ]
+    },
+    "qwen-3-8-flash-next-sm80-high": {
+      "kind": "command",
+      "model": "[\"litellm\",\"qwen3.8-flash-next\"]",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--",
+        "/home/charrison/.local/bin/dsh-desktop-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Qwen 3.8 Flash Next NVFP4 on the native SM80 engine (sm80-serve, branch t3/serve-integration, VM131: 262,144 context, 5 slots, prefix cache, --thinking on) through the DeepSeek Harness over ACP and LiteLLM. LiteLLM drops reasoning_effort, so thinking comes from the server default at the template's default level (xhigh). Greedy decoding.",
+      "effort": "high",
+      "expected_models": [
+        "*qwen3.8-flash-next*"
+      ]
     }
   }
 }
