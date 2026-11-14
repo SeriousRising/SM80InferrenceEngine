@@ -257,6 +257,8 @@ any pair that sums to 16 or less), so run the cache-off side at
 9. **Ordinary serving.** `tools/bench_suite.py` c1 and c8 and the reset check
    with the cache on and off. The bench resends fixed prompts, so hits are
    expected and prefill time falls; compare decode throughput, and report
-   the hit count from the periodic log line.
+   the hit count from the periodic log line. `bench_suite.py` divides
+   `prompt_tokens` by the first-text time and does not read `cached_tokens`,
+   so its `prefill_tokens_per_second` overstates prefill speed on a hit.
 10. **Memory.** `nvidia-smi` used memory with the cache on equals the
     cache-off figure: entries live in slots that are already allocated.
