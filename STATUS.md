@@ -1,5 +1,22 @@
 # Status — 2026-11-05
 
+## 2026-11-14: tool calling and harness-shaped requests (Unit KKKK, PR open)
+
+`sm80-serve` now accepts what Hermes and the DeepSeek harness send. Before, any request with `tools` or with `max_tokens` above the context was a 400, so neither harness could call it. Contract and an example round trip: `docs/native-serve.md`.
+
+- **Requests:** `tools` (function tools), assistant messages with `tool_calls` and null content, `role: "tool"` messages and `reasoning_content` are passed to the checkpoint's chat template (`tools/tokenize_prompt.py`); `tool_choice` absent, `"auto"` or `"none"` is accepted and a forced choice is a 400; `/tokenize` takes the same fields. `reasoning_effort` and `store` are ignored, and the sampling rules are unchanged.
+- **Replies:** the model's `<tool_call>` blocks come back as OpenAI `tool_calls`, in the body and as one streaming delta per call, with `finish_reason: "tool_calls"`. Arguments are typed from each tool's JSON schema (a parameter that allows a string keeps text that merely looks like a number or an object). A block that never closes or does not parse is delivered as content, so no output is lost. Parsing runs only for requests that declared tools.
+- **`max_tokens`:** clamped to the room left in the context; a prompt that leaves no room is still a 400.
+
+Measured on VM131 at PCIe Gen2 (54efb39, `--max-context 16384 --max-batch 12 --pp-overlap-prefill --prefix-cache 4`, `tools/smoke_tools.py`, `baselines/2026-11-14-harness-compat.json`):
+- **A real tool round trip works.** With two tools declared, streaming, `max_tokens` 65536 and `reasoning_effort` set, the model called `get_weather` with `{"city":"Paris","days":3}`, `finish_reason: "tool_calls"`, no block text in the content. Fed the tool result, it answered from it. On a 385-token prompt the second step reused 320 tokens and started in 0.15 s; on a 9,276-token prompt it reused 9,200 of 9,364 and started in 0.18 s against 5.37 s for the first step.
+- **Requests without tools are unchanged.** A request asked to write the literal `<tool_call>` gets it back as content. The multi-turn replies equal the cache build's (6 of 6) and the 12-member group's replies equal (12 of 12). Solo replies equal the cache build's in all six bench comparisons, reset PASS.
+- **Ordinary serving:** alternating against the cache build, both with `--prefix-cache 4` at c1 and c8: c1 169.2-169.8 vs 169.3-169.6; c8 546.1 / 547.3 / 559.2 vs 551.5 / 556.0 / 559.4 (overlap build 549.0 / 550.3 / 559.5); c16 730.8 / 737.0 vs 727.3 / 738.6; serial c1 165.0 vs 165.3. This build contains the cache code, so the 0.9% c8 gap noted for Unit JJJJ does not reproduce.
+
+Gate on 54efb39: Rust 529 passed, 19 ignored, fmt and clippy clean; Python 171 OK (worker's run). Worker: Fable 5.2 medium, one build and one fix round. Review: Fable 5.2 high, one round (no blocker; a `<tool_call>` mentioned in prose swallowed the call after it, a value containing `</tool_call>` lost the call, optional string parameters lost their type, four test gaps), all applied. The fix commit has not been reviewed.
+
+Not verified: a harness session. One scripted tool conversation shows the format and the round trip, not how the model behaves over a long agent run. Known limits: object keys of tools and arguments reach the template in alphabetical order; nothing is streamed while a tool-call block is open (Hermes drops a stream after 180 s without chunks); thinking stays off because `reasoning_effort` is ignored; a non-zero `temperature` is a 400 without `--allow-nongreedy-as-greedy`; nothing above `--max-context 16384` has been loaded.
+
 ## 2026-11-14: automatic prompt-prefix cache (Unit JJJJ, PR open)
 
 `--prefix-cache K` (default 0) makes a resent conversation prefill only its new tokens. Each ungrouped request leaves a copy of its state at the last `--prefill-chunk` boundary that still has a prompt token after it; a later request whose prompt starts with the same tokens through that position plus one forks the copy and starts there. No client support is needed, and `usage.prompt_tokens_details.cached_tokens` reports what was reused. Design, the capacity rule and what misses: `docs/prefix-cache.md`.
