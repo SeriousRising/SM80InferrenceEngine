@@ -67,6 +67,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --top-p P                    top_p of a request that sends none, above 0 and at most 1 (default 1)\n\
                      --top-k K                    top_k of a request that sends none, 1..=64; a request's top_k above 64 or off means 64 (default 64)\n\
                      --check-topk                 on every sampled row, download its logits and stop the engine if the device's 64 candidates differ from a host sort (diagnostic, slow)\n\
+                     --lookup-shadow              per request, log how a lookup draft from its own prompt and reply would have scored at each MTP round; the draft is never used (only with --max-batch > 1 and --mtp K; default off; docs/lookup-shadow.md)\n\
                      --allow-nongreedy-as-greedy  accept requests' sampling fields (temperature/top_p/top_k/penalties/seed) unchecked and decode greedily; overrides --temperature\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -75,6 +76,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
             "--check-topk" => engine.check_topk = true,
+            "--lookup-shadow" => engine.lookup_shadow = true,
             "--mock-engine" => mock_engine = true,
             "--pp-pipeline-decode" => pipeline_decode = true,
             "--pp-pipeline-mtp" => pipeline_mtp = true,
@@ -244,6 +246,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.batched_prefill && !batched {
         eprintln!("--batched-prefill ignored without --max-batch > 1");
     }
+    let lookup_shadow = arguments.engine.lookup_shadow && batched && arguments.engine.mtp > 0;
+    if arguments.engine.lookup_shadow && !lookup_shadow {
+        eprintln!("--lookup-shadow ignored without --max-batch > 1 and --mtp K");
+    }
     let prefix_cache = if batched { arguments.prefix_cache } else { 0 };
     if arguments.prefix_cache > 0 && !batched {
         eprintln!("--prefix-cache ignored without --max-batch > 1");
@@ -278,7 +284,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 vec![eos],
                             )
                             .with_batched_prefill(batched_prefill)
-                            .with_prefix_cache(prefix_cache),
+                            .with_prefix_cache(prefix_cache)
+                            .with_lookup_shadow(lookup_shadow),
                         ) as Box<dyn sm80_runtime::serve::BatchedEngine>,
                         Box::new(MockTokenizer::default())
                             as Box<dyn sm80_runtime::serve::Tokenizer>,
@@ -469,6 +476,7 @@ mod tests {
         assert_eq!(mock.serve.sampling, Sampling::GREEDY);
         assert_eq!(mock.serve.sampling_policy(), SamplingPolicy::GreedyOnly);
         assert!(!mock.engine.check_topk);
+        assert!(!mock.engine.lookup_shadow);
         let batched = parse(&["--mock-engine", "--max-batch", "4"])
             .unwrap()
             .unwrap();
@@ -487,6 +495,7 @@ mod tests {
             "--top-p",
             "0.95",
             "--check-topk",
+            "--lookup-shadow",
         ])
         .unwrap()
         .unwrap();
@@ -498,6 +507,7 @@ mod tests {
         };
         assert_eq!(card.serve.sampling_policy(), SamplingPolicy::Sample(flags));
         assert!(card.engine.check_topk);
+        assert!(card.engine.lookup_shadow);
         let ignored = parse(&[
             "--mock-engine",
             "--max-batch",

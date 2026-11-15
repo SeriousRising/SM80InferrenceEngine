@@ -1,5 +1,26 @@
 # Status — 2026-11-05
 
+## 2026-11-15: lookup-draft shadow measurement (Unit PPPP, PR open, measured on agent traffic)
+
+`sm80-serve --max-batch N --mtp K --lookup-shadow` measures, without changing any reply, how much a lookup draft would help: when the last 4 tokens of a request's sequence occur earlier in its prompt + reply, the draft is the up to 8 tokens that followed there (the longest match among the 8 most recent occurrences). Each MTP round's lookup draft is scored against what the reply then produced and counted by match length beside the MTP draft's accepted count. Method, line format, bias: `docs/lookup-shadow.md`. Numbers: `baselines/2026-11-15-lookup-shadow.json`.
+
+**Result: on this traffic a lookup draft does not beat the drafter at the current draft width of 4. The only gain is from verifying more than 4 tokens when the match is long, and it is small.** Five eval tasks (two implement, two review, one forecast) through the harness path, sampling on, thinking on: 159 requests, 118,202 rounds, 318,475 reply tokens, no server error.
+
+| match length | share of rounds | MTP accepted of 4 | lookup, width 4 | lookup, width 8 |
+|---|---:|---:|---:|---:|
+| none | 78.0% | 1.43 | | |
+| 4 to 7 | 13.3% | 2.27 | 1.18 | 1.53 |
+| 8 to 15 | 4.2% | 2.84 | 2.19 | 3.31 |
+| 16 and over | 4.5% | 3.57 | 3.55 | 6.61 |
+
+- **Width 4:** MTP alone accepts 1.694 drafts a round. Replacing its draft with the lookup draft never helps: 1.521 with every match, 1.666 from 8 tokens, 1.694 from 16. Where the context repeats, the drafter already predicts it (3.57 of 4 on long matches).
+- **Width 8:** using an 8-token lookup draft when the match is 8 or longer gives 1.852 accepted a round, so 2.85 tokens a round against 2.69 (+6%). In prompts over 100,000 tokens it is 3.10 against 2.79 (+11%). This does not price the wider verify step, and an 8-wide round needs the per-request row limit raised from 5.
+- **What it means for the queue:** lookup drafts as built elsewhere (QEngine, `sa_spec`: +33% on a code-editing set) are not worth building here for this kind of traffic. The useful finding is that the 4-token width is the limit on about 5% of rounds. Traffic that rewrites whole files would copy more than these runs, which are mostly reasoning text; that is not measured.
+- **Cost on VM131:** the index build took at most 6.4 ms per request (at about 150,000 prompt tokens).
+- **Bias** (all in `docs/lookup-shadow.md`): rounds are scored where MTP rounds really started, which is where the drafter had just missed; one traffic mix and one sampling setting; five runs.
+- **Checks, CPU only:** index unit tests, a hand-scored scheduler stream, the report's self-check; mutations of the hit rule, the scoring offset, the final-round credit and the candidate count each fail tests. Review: one round, MERGE-READY with fixes requested before the run; applied by the orchestrator, not re-reviewed.
+- **Off by default, and off changes nothing.** Port 18420 runs this build with the flag on since 2026-11-15 03:30Z.
+
 ## 2026-11-14: sampling in batched serving (Unit NNNN, PR open, measured on VM131)
 
 `sm80-serve --max-batch N` (N > 1) now samples a request whose temperature is above 0, with MTP speculative decoding still on. The eval's repetition loops under greedy decoding are the reason. Contract: `docs/native-serve.md`. Method and exactness argument: `docs/sampling.md`. Numbers: `baselines/2026-11-14-sampler.json`.

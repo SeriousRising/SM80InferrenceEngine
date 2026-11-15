@@ -427,6 +427,17 @@ position included, is forked from it and prefills only the rest.
 Mechanism, the capacity rule, what misses and the GPU gate:
 `docs/prefix-cache.md`. Not yet run on the GPUs.
 
+### Lookup-draft shadow measurement (`--lookup-shadow`, Unit PPPP)
+
+Diagnostic, default off, only with `--max-batch` > 1 and `--mtp K`. At
+each MTP round the server works out the draft a lookup in the request's
+own prompt and reply would have given, scores it against the tokens the
+reply then produced, and prints one `sm80-serve lookup-shadow:` line
+when the request ends. The draft is never used: replies and device
+launches are unchanged. Line format, the report tool
+(`tools/lookup_shadow_report.py`) and the bias of the numbers:
+`docs/lookup-shadow.md`. Not yet run on live traffic.
+
 ## Design
 
 - **One worker thread owns everything.** The executors are not `Send`

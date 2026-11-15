@@ -5,6 +5,7 @@
 //! lifetime, and the executors borrow their CUDA contexts.
 
 use std::error::Error;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,6 +29,7 @@ use crate::executor::{
     open_host_tensors, pp_layer_ranges,
 };
 
+use super::lookup_shadow::{LookupShadow, LookupTotals};
 use super::openai::ApiError;
 use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
 use crate::executor::sample::{Sampling, sample};
@@ -58,6 +60,8 @@ pub struct EngineConfig {
     /// `sm80-serve --check-topk`: rank 1 checks `lm_topk` against a host
     /// sort on every sampled row (`ExecutorOptions::head_topk_check`).
     pub check_topk: bool,
+    /// `sm80-serve --lookup-shadow` (docs/lookup-shadow.md).
+    pub lookup_shadow: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -86,6 +90,7 @@ impl Default for EngineConfig {
             tokenizer_timeout: DEFAULT_READ_TIMEOUT,
             options: ExecutorOptions::default(),
             check_topk: false,
+            lookup_shadow: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -2586,6 +2591,8 @@ struct SchedRequest<S: Copy> {
     prompt: Vec<i64>,
     max_tokens: usize,
     phase: SchedPhase,
+    /// `--lookup-shadow`: built at the request's first MTP round.
+    shadow: Option<LookupShadow>,
 }
 
 impl<S: Copy> SchedRequest<S> {
@@ -2599,6 +2606,7 @@ impl<S: Copy> SchedRequest<S> {
                 prefilled: 0,
                 retain_at: None,
             },
+            shadow: None,
         }
     }
 
@@ -2723,6 +2731,9 @@ pub struct BatchedScheduler<B: BatchBackend> {
     queued_events: Vec<BatchEvent>,
     groups: Vec<StartGroup>,
     prefix_cache: PrefixCache<B::Slot>,
+    /// `--lookup-shadow`: None is off, else the totals of every request
+    /// that has ended (docs/lookup-shadow.md).
+    lookup_shadow: Option<LookupTotals>,
 }
 
 impl<B: BatchBackend> BatchedScheduler<B> {
@@ -2749,6 +2760,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 entries: Vec::new(),
                 stats: PrefixCacheStats::default(),
             },
+            lookup_shadow: None,
         }
     }
 
@@ -2763,6 +2775,30 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
     pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
         self.prefix_cache.stats
+    }
+
+    /// Measures lookup drafts on every MTP round without using them
+    /// (`--lookup-shadow`, docs/lookup-shadow.md).
+    pub fn with_lookup_shadow(mut self, enabled: bool) -> Self {
+        self.lookup_shadow = enabled.then(LookupTotals::default);
+        self
+    }
+
+    /// Prints an ended request's lookup-shadow line. A request that
+    /// never ran an MTP round has no shadow and prints nothing.
+    fn end_lookup_shadow(&mut self, shadow: Option<LookupShadow>, end: &str) {
+        let drafts = self.backend.draft_count();
+        if let (Some(sum), Some(mut shadow)) = (&mut self.lookup_shadow, shadow) {
+            shadow.finish();
+            // Also called from Drop: a closed stderr must not panic there.
+            let _ = writeln!(std::io::stderr(), "{}", shadow.line(drafts, end));
+            for (sum, bucket) in sum.iter_mut().zip(shadow.totals) {
+                sum.rounds += bucket.rounds;
+                sum.mtp += bucket.mtp;
+                sum.a4 += bucket.a4;
+                sum.a8 += bucket.a8;
+            }
+        }
     }
 
     pub fn with_batched_prefill(mut self, enabled: bool) -> Self {
@@ -2788,6 +2824,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             return Ok(());
         };
         let request = self.requests.remove(position);
+        self.end_lookup_shadow(request.shadow, "finished");
         self.backend.release(request.slot)?;
         events.push(BatchEvent::Finished { id, stop });
         Ok(())
@@ -3262,19 +3299,38 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 continue;
             }
             let max_tokens = request.max_tokens;
+            let mut shadow = request.shadow.take();
+            let mut bucket = 0;
+            if self.lookup_shadow.is_some()
+                && let Some(decoding) = request.decoding()
+            {
+                // MTP rounds are the only decode steps of a drafting
+                // backend, so at the first one the reply is the token
+                // the prefill produced.
+                bucket = shadow
+                    .get_or_insert_with(|| LookupShadow::new(&request.prompt, decoding.last_token))
+                    .round();
+            }
             let decoding = request
                 .decoding_mut()
                 .expect("rounds need decoding requests");
             let remaining = max_tokens - decoding.generated;
+            let before = decoding.generated;
             let mut stop = false;
             for token in outcome.emitted.iter().take(remaining) {
                 decoding.generated += 1;
                 decoding.last_token = *token;
                 events.push(BatchEvent::Token { id, token: *token });
+                if let Some(shadow) = &mut shadow {
+                    shadow.push(*token);
+                }
                 if self.eos_ids.contains(&i64::from(*token)) {
                     stop = true;
                     break;
                 }
+            }
+            if let Some(shadow) = &mut shadow {
+                shadow.credit(bucket, outcome.accepted.min(decoding.generated - before));
             }
             if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
@@ -3286,6 +3342,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 }
                 decoding.drafts = outcome.next_drafts;
             }
+            request.shadow = shadow;
         }
         for (id, stop) in finished {
             self.finish(id, stop, events)?;
@@ -3413,6 +3470,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 impl<B: BatchBackend> Drop for BatchedScheduler<B> {
     fn drop(&mut self) {
         self.clear_prefix_cache();
+        // A failed step drops the engine with its requests still in it.
+        for index in 0..self.requests.len() {
+            let shadow = self.requests[index].shadow.take();
+            self.end_lookup_shadow(shadow, "dropped");
+        }
     }
 }
 
@@ -3580,6 +3642,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             return Ok(());
         };
         let request = self.requests.remove(position);
+        self.end_lookup_shadow(request.shadow, "cancelled");
         self.backend.release(request.slot)
     }
 
@@ -3646,7 +3709,8 @@ pub fn native_batched_engine(
                     eos_ids,
                 )
                 .with_batched_prefill(batched_prefill)
-                .with_prefix_cache(prefix_cache),
+                .with_prefix_cache(prefix_cache)
+                .with_lookup_shadow(config.lookup_shadow),
             ))
         }
         None => {
@@ -5137,6 +5201,176 @@ mod tests {
         assert_eq!(outputs[&1], solo_output_mtp(&keep, 64));
         assert_eq!(engine.backend().live_slots(), 0);
         assert_eq!(engine.backend().admitted, engine.backend().released);
+    }
+
+    /// Puts a request straight into decode with `first` as its first
+    /// reply token, so a test can script its MTP rounds.
+    fn push_decoding(engine: &mut MockBatchedEngine, id: u64, prompt: Vec<i64>, first: i32) {
+        let slot = engine.backend_mut().admit().unwrap();
+        let mut request = SchedRequest::new(id, slot, prompt, 64);
+        request.advance_prefill(request.prompt.len()).unwrap();
+        request.complete_prefill(first, vec![0; 4], false).unwrap();
+        engine.requests.push(request);
+    }
+
+    /// Two scripted requests, every expected number worked out by hand
+    /// in the comments; returns the events and the totals.
+    fn scripted_lookup_shadow(enabled: bool) -> (Vec<BatchEvent>, Option<LookupTotals>) {
+        const EOS: i32 = super::super::tokenizer::MOCK_EOS;
+        let mut engine = mock_mtp_scheduler(2).with_lookup_shadow(enabled);
+        let mut events = Vec::new();
+        let mut round = |engine: &mut MockBatchedEngine, id: u64, accepted, emitted: &[i32]| {
+            let slot = engine.requests.iter().find(|r| r.id == id).unwrap().slot;
+            let outcome = MtpRoundOutcome {
+                emitted: emitted.to_vec(),
+                accepted,
+                next_drafts: vec![0; 4],
+            };
+            engine
+                .apply_mtp_outcomes(vec![(slot, outcome)], None, &mut events)
+                .unwrap();
+        };
+        // Request 1. Sequence before round 1 (index 0..=14):
+        //   1 2 3 4 5 6 7 8 9 10 20 1 2 3 | 4
+        push_decoding(
+            &mut engine,
+            1,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 1, 2, 3],
+            4,
+        );
+        // Request 2: 100..=119, 99, 100..=115 | 116 (index 0..=37).
+        let prompt2 = (100..120).chain([99]).chain(100..116).collect();
+        push_decoding(&mut engine, 2, prompt2, 116);
+        // p=15, suffix 1 2 3 4 found at 0: L=4, draft 5 6 7 8 9 10 20 1.
+        round(&mut engine, 1, 2, &[5, 6, 7]);
+        // p=38, suffix 113..116 found at 13: L=17, draft 117 118 119 99 ...
+        round(&mut engine, 2, 1, &[117, 118]);
+        // p=18, suffix 4 5 6 7 found at 3: L=7, draft 8 9 10 20 1 2 3 4.
+        round(&mut engine, 1, 0, &[8]);
+        // p=19, suffix 5 6 7 8: L=8, draft 9 10 20 1 2 3 4 5.
+        round(&mut engine, 1, 4, &[9, 10, 20, 1, 2]);
+        // p=40, suffix 115..118: L=19, draft 119 99 100 ...
+        round(&mut engine, 2, 0, &[119]);
+        // p=24, suffix 10 20 1 2 found at 9: L=13 (index 0..=12 equals
+        // 11..=23), draft 3 4 5 6 7 8 9 10.
+        round(&mut engine, 1, 1, &[3, 77]);
+        // Request 2 is cancelled with 3 and 1 truth tokens:
+        //   p=38: truth 117 118 119, a4=a8=3; p=40: truth 119, a4=a8=1.
+        engine.cancel(2).unwrap();
+        // p=26, suffix 1 2 3 77: unmatched. The outcome reports 2 accepted
+        // drafts, but the first is the end token: only it reaches the
+        // reply, so the MTP round is credited 1.
+        round(&mut engine, 1, 2, &[EOS, 88, 89]);
+        // Request 1 ended as 5 6 7 | 8 | 9 10 20 1 2 | 3 77 | EOS from 15:
+        //   p=15: truth 5 6 7 8 9 10 20 1, a4=4, a8=8
+        //   p=18: truth 8 9 10 20 1 2 3 77, a4=4, a8=7
+        //   p=19: truth 9 10 20 1 2 3 77 EOS, a4=4, a8=6
+        //   p=24: truth 3 77 EOS (request end), a4=1, a8=1
+        assert!(engine.is_idle());
+        assert_eq!(engine.backend().live_slots(), 0);
+        (events, engine.lookup_shadow)
+    }
+
+    #[test]
+    fn lookup_shadow_totals_match_a_hand_scored_stream() {
+        use super::super::lookup_shadow::LookupBucket;
+        let bucket = |rounds, mtp, a4, a8| LookupBucket {
+            rounds,
+            mtp,
+            a4,
+            a8,
+        };
+        let (events, totals) = scripted_lookup_shadow(true);
+        assert_eq!(
+            totals,
+            Some([
+                bucket(1, 1, 0, 0),
+                bucket(2, 2, 8, 15),
+                bucket(2, 5, 5, 7),
+                bucket(2, 1, 4, 4),
+            ])
+        );
+        let (plain_events, off) = scripted_lookup_shadow(false);
+        assert_eq!(off, None);
+        assert_eq!(events, plain_events);
+        assert_eq!(
+            events.last(),
+            Some(&BatchEvent::Finished { id: 1, stop: true })
+        );
+    }
+
+    /// The shadow changes no token, no round and no launch: whole runs
+    /// on the fake, serial and pipelined, with the flag on and off.
+    #[test]
+    fn lookup_shadow_leaves_replies_and_rounds_unchanged() {
+        // A long prompt whose reply the fake derives from it, plus the
+        // prompts whose draft plans cover every accepted count.
+        let prompts: Vec<Vec<i64>> = vec![
+            vec![7, 10, 11, 7, 10, 11, 7, 10, 11],
+            vec![11, 20, 21],
+            vec![15, 30, 31],
+            vec![4, 50, 51],
+            vec![9, 10, 10],
+        ];
+        for pipeline in [false, true] {
+            let run = |enabled: bool| {
+                let mut engine = mock_mtp_scheduler(3).with_lookup_shadow(enabled);
+                engine.backend_mut().mtp_pipeline = pipeline;
+                let mut outputs = std::collections::HashMap::new();
+                for (index, prompt) in prompts.iter().enumerate() {
+                    if engine.capacity() == 0 {
+                        let mut events = Vec::new();
+                        while engine.capacity() == 0 {
+                            engine.step(&mut events).unwrap();
+                        }
+                        for event in events {
+                            match event {
+                                BatchEvent::Token { id, token } => outputs
+                                    .entry(id)
+                                    .or_insert((Vec::new(), None))
+                                    .0
+                                    .push(token),
+                                BatchEvent::Finished { id, stop } => {
+                                    outputs.entry(id).or_default().1 = Some(stop)
+                                }
+                                BatchEvent::Failed { id, .. } => panic!("request {id} failed"),
+                            }
+                        }
+                    }
+                    engine.submit(index as u64 + 1, prompt.clone(), 64).unwrap();
+                }
+                run_to_idle(&mut engine, &mut outputs);
+                let backend = engine.backend();
+                (
+                    outputs,
+                    backend.round_accepts.clone(),
+                    backend.prefill_log.clone(),
+                    engine.lookup_shadow,
+                )
+            };
+            let (outputs, rounds, prefills, totals) = run(true);
+            let (plain_outputs, plain_rounds, plain_prefills, off) = run(false);
+            assert_eq!(outputs, plain_outputs, "pipeline={pipeline}");
+            assert_eq!(rounds, plain_rounds, "pipeline={pipeline}");
+            assert_eq!(prefills, plain_prefills, "pipeline={pipeline}");
+            assert_eq!(off, None);
+            // Every round of every request was counted once. Its credit is
+            // the accepted count the backend reported, less the drafts a
+            // reply's last round lost to its end token or `max_tokens`.
+            let totals = totals.unwrap();
+            let accepted: Vec<usize> = rounds.into_iter().flatten().collect();
+            assert!(!accepted.is_empty());
+            assert_eq!(
+                totals.iter().map(|bucket| bucket.rounds).sum::<u64>(),
+                accepted.len() as u64
+            );
+            let credited = totals.iter().map(|bucket| bucket.mtp).sum::<u64>();
+            let reported = accepted.iter().sum::<usize>() as u64;
+            assert!(
+                credited <= reported && reported <= credited + 4 * prompts.len() as u64,
+                "credited {credited}, reported {reported}"
+            );
+        }
     }
 
     #[test]
