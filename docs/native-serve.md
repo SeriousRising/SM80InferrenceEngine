@@ -51,8 +51,8 @@ them. A value above `--max-context` itself (including huge values like
 `2^64-1`) is lowered to the context at parse time, before allocation.
 A prompt that leaves no room for one token is a 400 before any
 streaming starts, in OpenAI's form so gateways and harnesses recognise
-it and compact the conversation (Unit RRRR), with `C` = `--max-context`
-and `N` = the prompt's tokens:
+it and compact the conversation (Unit RRRR), with `N` = the prompt's tokens
+and `C` as described below the example:
 
 ```json
 {"error": {"message": "This model's maximum context length is C tokens. However, your messages resulted in N tokens. Please reduce the length of the messages.",
@@ -60,8 +60,8 @@ and `N` = the prompt's tokens:
 ```
 
 `C` is the room a prompt can use: `--max-context` less the positions MTP
-reserves for drafts (4 on the serial path, `max(K, 2K - 2)` on the batched
-one), so a refused prompt is never shorter than the limit the message names.
+reserves for drafts (`K` on the serial path, `max(K, 2K - 2)` on the batched
+one; `/tokenize` still reports `--max-context` as `max_model_len`), so a refused prompt is never shorter than the limit the message names.
 Every other 400 keeps `{"message", "type": "invalid_request_error", "code":
 "invalid_request_error"}`, including the one the other members of a start
 group get when a member is refused this way; theirs says only that the

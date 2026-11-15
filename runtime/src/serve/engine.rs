@@ -933,23 +933,34 @@ impl NativeEngine {
     }
 }
 
+/// Refuses a request whose prompt, cap and `reserve` (positions MTP steps
+/// touch past the last emitted token) do not fit `max_context`. Checked:
+/// an unchecked sum wraps in release for a huge cap. The error names the
+/// limit a prompt can use: the reserved positions are not the client's,
+/// and a refused prompt is then never below the limit it is told.
+fn check_context(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    reserve: usize,
+    max_context: usize,
+) -> Result<(), ApiError> {
+    let needed = prompt_tokens
+        .checked_add(max_tokens)
+        .and_then(|sum| sum.checked_add(reserve));
+    if needed.is_none_or(|needed| needed > max_context) {
+        return Err(ApiError::context_length_exceeded(
+            max_context.saturating_sub(reserve),
+            prompt_tokens,
+        ));
+    }
+    Ok(())
+}
+
 impl Engine for NativeEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
         // MTP verify/draft steps touch up to `mtp` speculative positions
         // past the last emitted token (sm80-generate reserves them too).
-        // Checked: an unchecked sum wraps in release for huge max_tokens.
-        let needed = prompt_tokens
-            .checked_add(max_tokens)
-            .and_then(|sum| sum.checked_add(self.mtp));
-        if needed.is_none_or(|needed| needed > self.max_context) {
-            // The limit a prompt can use: the draft positions are not the
-            // client's, and a refused prompt is then never below it.
-            return Err(ApiError::context_length_exceeded(
-                self.max_context.saturating_sub(self.mtp),
-                prompt_tokens,
-            ));
-        }
-        Ok(())
+        check_context(prompt_tokens, max_tokens, self.mtp, self.max_context)
     }
 
     fn generate(
@@ -996,14 +1007,7 @@ impl Default for MockEngine {
 
 impl Engine for MockEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        let needed = prompt_tokens.checked_add(max_tokens);
-        if needed.is_none_or(|needed| needed > self.max_context) {
-            return Err(ApiError::context_length_exceeded(
-                self.max_context,
-                prompt_tokens,
-            ));
-        }
-        Ok(())
+        check_context(prompt_tokens, max_tokens, 0, self.max_context)
     }
 
     fn generate(
@@ -3511,18 +3515,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         // Checked arithmetic throughout.
         let drafts = self.backend.draft_count();
         let reserve = drafts.max((2 * drafts).saturating_sub(2));
-        let needed = prompt_tokens
-            .checked_add(max_tokens)
-            .and_then(|sum| sum.checked_add(reserve));
-        if needed.is_none_or(|needed| needed > self.max_context) {
-            // The limit a prompt can use: the draft positions are not the
-            // client's, and a refused prompt is then never below it.
-            return Err(ApiError::context_length_exceeded(
-                self.max_context.saturating_sub(reserve),
-                prompt_tokens,
-            ));
-        }
-        Ok(())
+        check_context(prompt_tokens, max_tokens, reserve, self.max_context)
     }
 
     fn capacity(&self) -> usize {
