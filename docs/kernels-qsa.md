@@ -61,20 +61,53 @@ Required states are `qsa_key`/`qsa_value` BF16 `[262144,2,256]`, `qsa_index_ring
 | `qsa_index_prep` | `(M, 5)` | 4 indexer Q heads norm+RoPE; per token: ring write, and the compressed key when it closes a group | 32 / 8 B |
 | `qsa_index_ring_write` | `(M)` | long-prefill-only deferred raw-key ring write after every index-prep program completes | 25 / 0 |
 | `qsa_index_scores` | `(M, cdiv(maxvisible, 64))` | block scores; launched only when some row sees more than 512 blocks | 80 / 20 KiB |
-| `qsa_select` | `(M)` | packed selection; dense fast path, else a 32-pass radix search for the 512th key, then compaction in block order (ties go to the lower block). `BLOCK` 4096, 32 warps (Unit QQQQ; it was 1024 and 4) | 50 / 512 B |
+| `qsa_select` | `(M)` | packed selection; dense fast path, else the 512th-largest key (a radix search over the row, or over a few candidates at depth, see below), then compaction in block order (ties go to the lower block). `BLOCK` 4096, 32 warps | 58 / 2 KiB |
 | `qsa_attention` | `(M, 2)` | split-free GQA, writes the gated BF16 output | 255 / 40 KiB |
 | `qsa_attention_split` + `qsa_attention_merge` | `(M, 2, splits)`, `(M, 24)` | split-K partials (float32 + log2-sum-exp), then merge + gate | 255 / 40 KiB, 64 / 0 |
 
 Rounding follows vLLM: BF16 after RMSNorm, per-op BF16 rounding in the indexer RoPE, a BF16 pooled mean, BF16 P for the PV MMA, and BF16 attention output before the float32 gate. The index-prep program for a group-closing token reads group members inside the step from `qkv` and older members from the ring. With at most 5 tokens per request, a ring row written this step never aliases one being read. Long prefill uses the `prefill` index-prep build with ring writes disabled and launches `qsa_index_ring_write` afterward, so older groups finish before any ring row is replaced. All builds have zero Triton scratch and ≤ 48 KiB shared memory, and pass the PTX parameter-count check. The attention kernels sit at 255 registers with no spills.
 
-`tests/test_qsa_kernels.py` runs these specializations under `TRITON_INTERPRET=1` with a numpy-backed tensor shim. It patches the 3.7.1 interpreter's BF16 `tl.dot`, which multiplies raw bits. The test uses two requests, shuffled physical pages and uneven steps (5/3, 5/5, 2/5, …). It checks K/V cache rows, the ring (exact), compressed rows, Q, the selection (exact) and the gated attention against the reference (max 0.03, about 2 BF16 ulps). It also checks split+merge against direct (identical) and the over-budget select with heavy ties against `select_blocks` (exact). The T=80 prefill case checks that index prep leaves the ring unchanged and the deferred write matches sequential 5-token chunks exactly. It needs Triton; run it with `.local/triton-venv/bin/python -m unittest tests.test_qsa_kernels` (Triton 3.7.1, matching the image).
+### `qsa_select` at depth (Unit QQQQ)
+
+The row's 512 best blocks are the blocks with a key above a cutoff key `T`, plus the lowest-numbered ties at `T`. A key is the score's bits reordered so integer order equals float order, with -0.0 equal to 0.0. Three regimes, by the row's visible blocks:
+
+| Visible blocks | How `T` is found | Passes over the score row |
+|---|---|---|
+| at most 512 | not needed: every position is selected | 0 |
+| 513 to `PREFILTER_MIN` - 1 | direct: a radix search over the row, one key bit per pass, then one pass counting keys above `T` | 34 (32 + count + compaction) |
+| `PREFILTER_MIN` and more | prefilter, below | 3, plus 32 passes over `visible / SELECT_GROUP` maxima and 33 over the candidates |
+
+The prefilter, for one row:
+
+1. **Pass A** writes the largest key of every group of `SELECT_GROUP` consecutive blocks to the row's scratch.
+2. **Lower bound.** `floor` is the 512th largest group maximum (the same radix search, over the maxima). At least 512 blocks have a key of `floor` or more, so `T >= floor`.
+3. **Pass B** counts the blocks with a key of `floor` or more and copies their scores, in block order, into the row's candidate area.
+4. **Cutoff.** `T` is the 512th largest candidate, and the count of keys above `T` is taken over the candidates. Every block at or above `T` is a candidate, so both equal what the direct search finds on the whole row.
+5. **Pass C** is the compaction the direct path uses, unchanged.
+
+If pass B counts more blocks than `SELECT_CANDIDATES` (many blocks tie at `floor`), the row uses the direct search instead. The output is the same for every input and every choice of the three constants; only the time changes. With fewer than 512 groups `floor` is the lowest key and every block is a candidate.
+
+| Build constant | Value | Meaning |
+|---|---:|---|
+| `BLOCK` | 4096 | scores per loop iteration, with 32 warps (it was 1024 and 4 warps) |
+| `SELECT_GROUP` | 8 | blocks per group maximum; must divide `BLOCK` |
+| `PREFILTER_MIN` | 16384 | visible blocks (65,536 positions) from which the prefilter runs |
+| `SELECT_CANDIDATES` | 4096 | candidate capacity; 512 groups of 8 fit exactly when no group maxima tie |
+
+At 185,000 positions (46,250 blocks, 12 iterations a pass) the direct search runs 408 loop iterations and the prefilter 133: 12 each for passes A, B and C, 64 for the maxima and 33 for the candidates.
+
+**Scratch.** `scratch_ptr` and `scratch_stride` address one float32 row per program: `SELECT_CANDIDATES` candidate scores, then one maximum per group (`ceil(max_context / 4 / SELECT_GROUP)`). The executor owns one buffer of 80 rows (`QsaScratch::select_scratch`, 3.75 MiB at 262,144 positions, counted in `qsa_scratch`), shared by its QSA layers because each select finishes before the next starts. It is allocated at load, so CUDA graphs capture a fixed pointer. `SELECT_GROUP` and `SELECT_CANDIDATES` size it, so the executor refuses a build whose manifest has other values (`KERNEL_CONSTANTS`), and refuses a set built before this unit by its argument list. A program reads only entries it wrote in the same launch.
+
+**Barriers.** Passes A and B store to the scratch and the next loop loads those entries from other warps. Triton orders nothing between a store and a later load, so each pass is followed by `tl.debug_barrier()` (two more `bar.sync` in the PTX than without them). The CPU interpreter runs a program as one thread and cannot show this; `tests/test_qsa_kernels.py --gpu` does.
+
+`tests/test_qsa_kernels.py` runs these specializations under `TRITON_INTERPRET=1` with a numpy-backed tensor shim. It patches the 3.7.1 interpreter's BF16 `tl.dot`, which multiplies raw bits. The test uses two requests, shuffled physical pages and uneven steps (5/3, 5/5, 2/5, …). It checks K/V cache rows, the ring (exact), compressed rows, Q, the selection (exact) and the gated attention against the reference (max 0.03, about 2 BF16 ulps). It also checks split+merge against direct (identical), and `qsa_select` against `select_blocks` (exact) on 32 rows of different depth in one launch, then again in reverse order on the used scratch: every regime, depths at and around 512 blocks, `PREFILTER_MIN`, group and `BLOCK` boundaries and 262,144 positions, with random, all-equal, tied-at-the-cutoff, negative, signed-zero and infinite scores, and rows whose candidates overflow. The scratch contents show which path each row took and that nothing else was written. The T=80 prefill case checks that index prep leaves the ring unchanged and the deferred write matches sequential 5-token chunks exactly. It needs Triton; run it with `.local/triton-venv/bin/python -m unittest tests.test_qsa_kernels` (Triton 3.7.1, matching the image).
 
 ## Launch plan (`runtime/src/executor/qsa.rs`)
 
 `plan(&QsaStep)` returns the ordered ops for one layer step. Short contexts get 28 launches; contexts over 2,048 positions add `qsa_index_scores`; a step without splits drops the merge.
 
 1. HC combine, then the attention mix (norm, down/inject GEMM, 2 copies per token, low-rank SiLU, up GEMM, gated mix).
-2. `qkv_index_proj` GEMM (N=13952), then `qsa_qk_norm_rope_cache`, `qsa_index_prep`, `qsa_index_ring_write` (long prefill only), optionally `qsa_index_scores`, then `qsa_select`.
+2. `qkv_index_proj` GEMM (N=13952), then `qsa_qk_norm_rope_cache`, `qsa_index_prep`, `qsa_index_ring_write` (long prefill only), optionally `qsa_index_scores`, then `qsa_select` (scores, selection and the select scratch).
 3. `qsa_attention`, or `qsa_attention_split` + `qsa_attention_merge`, then the `o_proj` GEMM.
 4. HC combine, the MLP mix, and the layer-0 MoE sequence.
 
@@ -83,7 +116,10 @@ The layer-0 kernels are reused unchanged. `default_splits` sizes split-K so a sm
 ## GPU window steps (not run)
 
 ```sh
-# CPU, before the window: build the QSA cubins in the serving image (hashes differ from the local build).
+# CPU, before the window: build the QSA cubins in the serving image. Its cubin bytes and hashes differ
+# from the local build recorded in docs/kernels-qsa.manifest.json; the executor checks each cubin
+# against the manifest.json written beside it by this build, and the argument lists and constants
+# against its own. Rebuild after any change to kernels/qsa/qsa.py or the qsa_select build constants.
 docker run --rm --entrypoint /opt/v/bin/python -v "$REPO:/repo" -w /repo IMAGE \
   tools/build_kernels.py --set qsa --out build/kernels/qsa
 # In the window (one GPU, seconds): the kernel checks on real sm_80 MMA numerics.
@@ -95,5 +131,6 @@ docker run --rm --gpus '"device=0"' --entrypoint /opt/v/bin/python -v "$REPO:/re
 
 - The QSA kernels passed `tests/test_qsa_kernels.py --gpu` on SM80 (JIT builds; selections and cache writes exact, worst abs errors q 0.022, attention 0.014, k_cache 0.031). The AOT cubins and the native layer step have not been compared with the capture yet. The `--gpu` check uses JIT builds of the same source and constexprs, not the AOT cubins.
 - The over-budget path is unverified against vLLM: no capture reaches 2,049 positions. vLLM's `persistent_topk` order is not reproduced (it does not change the attention), and at fp32 near-ties native and vLLM can pick different blocks.
-- Performance is unmeasured. The select kernel's radix search reads the score row 33 times (fine to a few thousand blocks; up to 65,536 blocks it needs a histogram pass). Attention uses 255 registers per thread with 4 warps, and `default_splits` is untuned.
+- `qsa_select` on the GPU (`baselines/2026-11-15-decode-depth.json`): the direct search with `BLOCK` 1024 and 4 warps took 1.705 ms per 5-row launch at 185,000 positions; with `BLOCK` 4096 and 32 warps 0.659 ms. The direct search reads the score row 34 times. The prefilter build is not measured yet and has not run on a GPU; `tools/bench_qsa_select.py` times it beside the direct search for several `SELECT_GROUP:PREFILTER_MIN` choices. Scores containing NaN are ordered by their bits in every regime and are not covered by a test.
+- Attention uses 255 registers per thread with 4 warps, and `default_splits` is untuned.
 - The cos/sin table is computed in f32 by Rust and NumPy (`powf`/`cos`). vLLM computes it in torch; BF16 rounding can differ in rare lanes.

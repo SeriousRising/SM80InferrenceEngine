@@ -1,5 +1,20 @@
 # Status — 2026-11-05
 
+## 2026-11-15: decode speed at depth, `qsa_select` (Unit QQQQ, PR open, change 2 not measured yet)
+
+Decode slows as a conversation grows: 142 tok/s at 8,000 tokens of context, 103-112 at 96,000, 55-62 at 185,000 (`baselines/2026-11-15-decode-depth.json`). Per-kernel timing at 185,000 tokens puts 9.4 ms per rank per verify step, 45-47% of each rank's GPU time, in one kernel: `qsa_select`, the exact choice of the 512 best blocks for the sparse attention. It read the whole score row 34 times in one program per row.
+
+Two changes, both selecting exactly the same blocks (`docs/kernels-qsa.md`, "`qsa_select` at depth"):
+
+1. **Build constants** (own commit): `BLOCK` 4096 and 32 warps, was 1024 and 4. Measured on the GPU micro-benchmark before this unit: 0.659 ms per 5-row launch at 185,000 tokens against 1.705 ms, 0.235 against 0.647 at 96,000, no change at 8,000.
+2. **Prefilter by group maxima.** From 16,384 visible blocks (65,536 positions) a row first takes the maximum of every 8 blocks, finds the 512th largest maximum, keeps only the blocks at or above it as candidates (4,096 at most) and finds the cutoff among those. Three passes over the row instead of 34; a row with more candidates than fit uses the old search. **GPU numbers: not measured yet.** By loop iterations the kernel does 133 instead of 408 at 185,000 tokens.
+
+- **New executor buffer:** one select scratch per QSA executor, 80 rows of 12,288 float32 at 262,144 positions (3.75 MiB), allocated at load and counted in `qsa_scratch`. The kernel takes it as a pointer and a stride.
+- **Kernel sets:** `qsa_select` has two more arguments and three more build constants. The executor refuses a QSA set built before this unit ("kernel argument list mismatch: qsa_select ... rebuild it") and a build whose group or candidate constants differ from its own. The three attention cubins also get new hashes with identical code, because a cubin's debug info records source line numbers and theirs moved; the QSA set is rebuilt as a whole. The layer-0 set is unchanged.
+- **Checks, CPU only:** `tests/test_qsa_kernels.py` in the Triton interpreter compares 32 rows in one launch, and again reversed on the used scratch, with the host reference: every regime, depths around 512 blocks, 16,384 blocks, group and block boundaries and 262,144 positions, and random, all-equal, tied, negative, signed-zero and infinite scores. Mutations of the lower bound, the overflow fallback and the tie count each fail it. Mock-driver tests cover the buffer, the launch arguments and the refusals. The set compiles for sm_80 (58 registers, no spills).
+- **Not shown by the interpreter:** the kernel now reads scratch entries that other warps of the same program stored, ordered by two explicit barriers. Only `tests/test_qsa_kernels.py --gpu` on VM131 can confirm that, with real warps and register use.
+- **Next, in a GPU window:** rebuild the QSA set in the serving image, `tests/test_qsa_kernels.py --gpu`, `tools/bench_qsa_select.py` to choose the group size and the depth where the prefilter starts, then `tools/bench_depth.py` against the baseline.
+
 ## 2026-11-15: lookup-draft shadow measurement (Unit PPPP, PR open, measured on agent traffic)
 
 `sm80-serve --max-batch N --mtp K --lookup-shadow` measures, without changing any reply, how much a lookup draft would help: when the last 4 tokens of a request's sequence occur earlier in its prompt + reply, the draft is the up to 8 tokens that followed there (the longest match among the 8 most recent occurrences). Each MTP round's lookup draft is scored against what the reply then produced and counted by match length beside the MTP draft's accepted count. Method, line format, bias: `docs/lookup-shadow.md`. Numbers: `baselines/2026-11-15-lookup-shadow.json`.

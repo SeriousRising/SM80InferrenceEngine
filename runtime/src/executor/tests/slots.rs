@@ -156,6 +156,9 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// hold with the previous kernel manifest, so greedy steps make the same calls.
 /// Recorded again for `qsa_select` with 32 warps (Unit QQQQ): with that launch's
 /// block size and shared memory mapped back to the old build's, the NNNN digests hold.
+/// And again for its group-maximum prefilter: with the select scratch allocation and
+/// the select launch's arguments left out of the trace and its shared memory mapped
+/// back, the 32-warp digests hold.
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
@@ -176,10 +179,10 @@ fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     assert_eq!(
         digests,
         [
-            912954227991152892,
-            8391974130368761867,
-            2471268539076821101,
-            13486842652872594788
+            111769054612594265,
+            3087191365110097106,
+            6096233535095440864,
+            1768426906366058407
         ]
     );
 }

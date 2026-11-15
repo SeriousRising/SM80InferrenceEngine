@@ -344,12 +344,23 @@
         {
           "name": "selection_ptr",
           "type": "*i32"
+        },
+        {
+          "name": "scratch_ptr",
+          "type": "*fp32"
+        },
+        {
+          "name": "scratch_stride",
+          "type": "i32"
         }
       ],
       "constexprs": {
         "BLOCK": 4096,
         "BLOCK_TOPK": 512,
+        "PREFILTER_MIN": 16384,
         "RATIO": 4,
+        "SELECT_CANDIDATES": 4096,
+        "SELECT_GROUP": 8,
         "SEL_STRIDE": 2052
       },
       "cubin": "qsa_select.cubin",
@@ -371,8 +382,8 @@
       "num_stages": 2,
       "num_warps": 32,
       "ptx": "qsa_select.ptx",
-      "sha256": "f782e8fa5d5f8c804ff4dc529e20e70f50edbb1a12e1908d29c5b8b0c78accc3",
-      "shared_memory_bytes": 512
+      "sha256": "7bc7193db65486fa264af10d6ce285616d768b7d85fd05abf64a663eb2f81056",
+      "shared_memory_bytes": 2048
     },
     {
       "arguments": [
@@ -459,7 +470,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "qsa_attention.ptx",
-      "sha256": "f34317d820ff76bdd46aae29b8f80e6e9fc7947a556d0354cce07ab9859e8288",
+      "sha256": "81426e56a40eb86f73ae5c7759ff881998e127c539daa8a8ae4d34235271f676",
       "shared_memory_bytes": 40960
     },
     {
@@ -547,7 +558,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "qsa_attention_split.ptx",
-      "sha256": "7ddff9484129278f58f3ea7f99c994ce80887cb7333d8c965e263fc049cb8485",
+      "sha256": "83b8d305804cb55a15e56341dae31319025a862c306f61fbe89e946591496955",
       "shared_memory_bytes": 40960
     },
     {
@@ -598,7 +609,7 @@
       "num_stages": 2,
       "num_warps": 4,
       "ptx": "qsa_attention_merge.ptx",
-      "sha256": "cbb26f31874df28d3851cbe4cc124b6d1ed25195fc409cfc66dcac812f78347a",
+      "sha256": "7046640853153dcfbfb9796facace9387cd49a036bde726ade349814b9f4251b",
       "shared_memory_bytes": 0
     }
   ],

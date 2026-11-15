@@ -4646,6 +4646,89 @@ fn hybrid_load_requires_verified_qsa_kernels() {
 }
 
 #[test]
+fn qsa_select_launches_get_the_one_scratch_the_executor_allocated_at_load() {
+    let ctx = context();
+    let package = hybrid_package_through(7, false);
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let kinds: Vec<_> = executor.layer_kinds().collect();
+    let request = executor.acquire().unwrap();
+    executor
+        .initialize(request, &fresh_state_for(&kinds))
+        .unwrap();
+    let scratch = match executor.qsa_operand(3, qsa::Buffer::SelectScratch).unwrap() {
+        QsaOperand::F32(buffer) => buffer.address(),
+        _ => unreachable!(),
+    };
+    let stride = qsa::select_scratch_stride(DEFAULT_MAX_CONTEXT);
+    assert_eq!(
+        stride,
+        qsa::SELECT_CANDIDATES + DEFAULT_MAX_CONTEXT / 4 / qsa::SELECT_GROUP
+    );
+    // One f32 per entry, a row per flattened token.
+    assert!(mock::allocations().contains(&(scratch, MAX_FLAT_ROWS * stride * 4)));
+    let allocated = mock::allocated_bytes();
+    for _ in 0..2 {
+        mock::clear_launches();
+        executor.step(&[decode(request, 2)]).unwrap();
+        executor.commit(request, 1).unwrap();
+        let selects: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|launch| launch.name == "qsa_select_kernel")
+            .collect();
+        // Layers 3 and 7 share it: each select finishes before the next starts.
+        assert_eq!(selects.len(), 2);
+        for select in selects {
+            assert_eq!(select.arguments[4..6], [scratch, stride as u64]);
+        }
+    }
+    assert_eq!(mock::allocated_bytes(), allocated);
+}
+
+#[test]
+fn a_qsa_kernel_set_from_before_the_select_scratch_is_refused() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table) = (kernels(), ple_directory());
+    let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let qsa = qsa_kernels();
+        let path = qsa.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let select = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|kernel| kernel["name"] == "qsa_select")
+            .unwrap();
+        edit(select);
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &hybrid_options(&package, &table, &qsa),
+        )
+        .err()
+        .unwrap()
+    };
+    // The build before Unit QQQQ: no scratch pointer and stride.
+    let error = load(&|select| select["arguments"].as_array_mut().unwrap().truncate(4));
+    assert!(
+        matches!(&error, ExecutorError::KernelArgumentMismatch(name) if name == "qsa_select"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("rebuild it"), "{error}");
+    // A build whose groups would not fit the scratch the executor sizes.
+    let error = load(&|select| select["constexprs"]["SELECT_GROUP"] = 4.into());
+    assert!(
+        matches!(&error, ExecutorError::Manifest(message) if message.contains("SELECT_GROUP=4")),
+        "{error}"
+    );
+}
+
+#[test]
 fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
     let ctx = context();
     let package = hybrid_package();
