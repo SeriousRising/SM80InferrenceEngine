@@ -9,6 +9,32 @@ Two server fixes for agent harnesses that reach `sm80-serve` through an OpenAI-c
 - **Checks, CPU only:** `cargo fmt --check`, `clippy -D warnings`, `cargo test` (542 passed), `python3 -m unittest discover -s tests`. Mutations: not adding the token fails 1 test; the old error wording fails 3.
 - **Not checked:** the solo `NativeEngine` loop and the real tokenizer need the GPU and the checkpoint. The reference `tokenizer_config.json` has exactly one `<|im_start|>` entry, id 248045, marked special, and the detokenizer helper decodes with `skip_special_tokens=True`. First start on VM131 should print `eos token ids: [248044, 248046, 248045]`.
 
+## 2026-11-15: decode speed at depth, `qsa_select` (Unit QQQQ, measured end to end on VM131)
+
+**Decode at 185,000 tokens of context went from 55-62 to 102-114 tok/s, with every reply identical.** Decode slowed as a conversation grew because of one kernel: `qsa_select`, the exact choice of the 512 best blocks for the sparse attention. Per-kernel timing at 185,000 tokens put 9.4 ms per rank per verify step in it, 45-47% of each rank's GPU time. It read the whole score row 34 times in one program per row. Numbers: `baselines/2026-11-15-decode-depth.json`. Kernel description: `docs/kernels-qsa.md`, "`qsa_select` at depth".
+
+| context | decode tok/s before | after | round before | after |
+|---|---:|---:|---:|---:|
+| 1,418 tokens | 134-135 | 135-136 | 24.7 ms | 24.5 ms |
+| 8,373 | 141-145 | 146-149 | 25.7 | 25.0 |
+| 47,469 | 122-131 | 134-144 | 29.5 | 27.0 |
+| 96,129 | 103-112 | 127-139 | 34.4 | 28.0 |
+| 184,722 | 55-62 | 102-114 | 55.7 | 31.0 |
+
+Greedy, thinking off, one stream, two requests per depth, production flags (`--max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2 --mtp 4 --cuda-graph`). A round is verify + draft + the gap to the next round, from the server's own stats line.
+
+- **Replies:** identical to the baseline at every depth, 10 of 10. Greedy solo replies on short prompts equal the previous build's, 6 of 6 at both batch sizes.
+- **Short prompts are unchanged:** c1 / c8 / c16 169.1 / 553.1 / 717.7 tok/s (169.3 / 555.8 / 736.3 on the sampler gate; c16 read 718.7 on the serving build the same night). One pass per cell.
+- **What changed, two commits that select exactly the same blocks:**
+  1. Build constants: `BLOCK` 4096 and 32 warps, was 1024 and 4. On the GPU micro-benchmark 0.659 ms per 5-row launch at 185,000 tokens against 1.705.
+  2. A prefilter for rows of 16,384 blocks (65,536 positions) and more: the maximum of every 16 blocks, the 512th largest maximum as a lower bound, the blocks at or above it as candidates (8,192 at most), the cutoff among those. Three passes over the row instead of 34. 0.234 ms at 185,000 tokens. A row with more candidates than fit uses the old search.
+- **What is left at depth:** a round still grows from 24.5 to 31.0 ms. Verify is 21.7 ms at 185,000 tokens against 17.4 at 1,418, the draft 3.6 against 2.5, the gap 5.7 against 4.7. The select kernel still costs about 0.23 ms per call there; the score kernel 0.07.
+- **New executor buffer:** one select scratch per QSA executor, 80 rows of 12,288 float32 at 262,144 positions (3.75 MiB), allocated at load and counted in `qsa_scratch`.
+- **Kernel sets:** `qsa_select` has two more arguments and three more build constants. The executor refuses a QSA set built before this unit and a build whose group or candidate constants differ from its own. The QSA set is rebuilt as a whole (in the serving image on VM131); the layer-0 set is unchanged.
+- **Checks:** `tests/test_qsa_kernels.py` compares 35 rows in one launch with the host reference in the Triton interpreter and passed three times on the two GPUs with these constants. Mutations of the lower bound, the overflow boundary, the tie count and the group-maximum round trip each change the selection in a test. Mock-driver tests cover the buffer, the launch arguments and the refusals.
+- **Review:** round 1 NEEDS-FIXES (one NaN bit pattern lost in the group maxima, then a write past the selection row; unreachable from device scores, fixed, and the final pass is now bounded); round 2 MERGE-READY, its test and doc findings applied. Worker Fable 5.2 high, reviews Fable 5.2 high.
+- **Deployed:** port 18420 runs this build since 2026-11-15 06:58Z.
+
 ## 2026-11-15: lookup-draft shadow measurement (Unit PPPP, PR open, measured on agent traffic)
 
 `sm80-serve --max-batch N --mtp K --lookup-shadow` measures, without changing any reply, how much a lookup draft would help: when the last 4 tokens of a request's sequence occur earlier in its prompt + reply, the draft is the up to 8 tokens that followed there (the longest match among the 8 most recent occurrences). Each MTP round's lookup draft is scored against what the reply then produced and counted by match length beside the MTP draft's accepted count. Method, line format, bias: `docs/lookup-shadow.md`. Numbers: `baselines/2026-11-15-lookup-shadow.json`.

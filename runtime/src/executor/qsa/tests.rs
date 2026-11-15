@@ -123,6 +123,34 @@ fn graphed_decode_scores_the_full_context_but_graphed_prefill_does_not() {
 }
 
 #[test]
+fn select_is_passed_the_scratch_with_a_row_for_candidates_and_group_maxima() {
+    let ops = attention_ops(&QsaStep {
+        max_context: 262_144,
+        ..step(5, 1, 185_000, 1)
+    })
+    .unwrap();
+    let select = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Launch {
+                kernel: "qsa_select",
+                args,
+                ..
+            } => Some(args),
+            _ => None,
+        })
+        .unwrap();
+    // 4,096 candidates and one maximum for each 8 of the 65,536 blocks.
+    assert_eq!(
+        select[4..],
+        [
+            Operand::Buffer(Buffer::SelectScratch),
+            Operand::I32(4096 + 8192)
+        ]
+    );
+}
+
+#[test]
 fn plan_rejects_shapes_outside_the_package_bounds() {
     assert!(plan(&step(80, 1, 79, 1)).is_ok());
     for bad in [

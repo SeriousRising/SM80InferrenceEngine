@@ -244,11 +244,34 @@ def qsa_index_scores_kernel(
 
 
 @triton.jit
+def _ordered_bits(score):
+    """Map float32 to int32 with the same order; -0.0 counts as 0.0. The map is its own inverse."""
+    bits = tl.where(score == 0.0, 0.0, score).to(tl.int32, bitcast=True)
+    return tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+
+
+@triton.jit
 def _ordered_key(score):
     """Map float32 to int64 keys in [0, 2^32) with the same order; -0.0 counts as 0.0."""
-    bits = tl.where(score == 0.0, 0.0, score).to(tl.int32, bitcast=True)
-    flipped = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
-    return flipped.to(tl.int64) + 2147483648
+    return _ordered_bits(score).to(tl.int64) + 2147483648
+
+
+@triton.jit
+def _kth_largest_key(source, total, K: tl.constexpr, BLOCK: tl.constexpr):
+    """The K-th largest ordered key of `total` float32 scores, or 0 when there are fewer than K:
+    a radix search, one bit per pass from the top."""
+    offsets = tl.arange(0, BLOCK)
+    threshold = tl.zeros((), tl.int64)
+    for bit in tl.static_range(32):
+        candidate = threshold | (1 << (31 - bit))
+        above = tl.zeros((), tl.int32)
+        for start in range(0, total, BLOCK):
+            columns = start + offsets
+            live = columns < total
+            key = _ordered_key(tl.load(source + columns, mask=live, other=0.0))
+            above += tl.sum((live & (key >= candidate)).to(tl.int32), axis=0)
+        threshold = tl.where(above >= K, candidate, threshold)
+    return threshold
 
 
 @triton.jit
@@ -257,15 +280,25 @@ def qsa_select_kernel(
     scores_stride,
     positions_ptr,
     selection_ptr,
+    scratch_ptr,
+    scratch_stride,
     BLOCK_TOPK: tl.constexpr,
     RATIO: tl.constexpr,
     SEL_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
+    SELECT_GROUP: tl.constexpr,
+    PREFILTER_MIN: tl.constexpr,
+    SELECT_CANDIDATES: tl.constexpr,
 ):
     """Packed selection row: the BLOCK_TOPK best visible blocks (ties to the lower block) expanded to
     tokens in ascending order, the open group's causal tail, -1 padding, then the valid count.
     Same contents as vLLM's expand_qsa_block_indices; vLLM's top-k order beyond the budget is not
-    reproduced (attention does not depend on it)."""
+    reproduced (attention does not depend on it).
+
+    Rows with at least PREFILTER_MIN blocks find the cutoff key among a few candidates instead of the
+    whole row (docs/kernels-qsa.md). The row's scratch holds [SELECT_CANDIDATES candidate scores |
+    one maximum per SELECT_GROUP blocks]; every entry read was written by this program first."""
+    tl.static_assert(BLOCK % SELECT_GROUP == 0)
     row = tl.program_id(0)
     WIDTH: tl.constexpr = SEL_STRIDE - 1
     position = tl.load(positions_ptr + row)
@@ -279,22 +312,51 @@ def qsa_select_kernel(
             tl.store(output + columns, tl.where(columns < count, columns, -1), mask=columns < WIDTH)
     else:
         scores = scores_ptr + row * scores_stride
-        # Radix search for the BLOCK_TOPK-th largest key, one bit per pass from the top.
-        threshold = tl.zeros((), tl.int64)
-        for bit in tl.static_range(32):
-            candidate = threshold | (1 << (31 - bit))
-            above = tl.zeros((), tl.int32)
+        source = scores
+        total = visible
+        if visible >= PREFILTER_MIN:
+            candidates = scratch_ptr + row * scratch_stride
+            maxima = candidates + SELECT_CANDIDATES
+            groups = tl.arange(0, BLOCK // SELECT_GROUP)
+            lanes = tl.arange(0, SELECT_GROUP)
+            for start in range(0, visible, BLOCK):
+                columns = start + groups[:, None] * SELECT_GROUP + lanes[None, :]
+                live = columns < visible
+                bits = _ordered_bits(tl.load(scores + columns, mask=live, other=0.0))
+                best = tl.max(tl.where(live, bits, -2147483648), axis=1)
+                first = start + groups * SELECT_GROUP
+                # Back to the score with that key. Not `_ordered_bits`: its zero rule would turn the
+                # lowest key (a negative NaN of all ones) into 0.0 and lift the lower bound.
+                tl.store(
+                    maxima + first // SELECT_GROUP,
+                    tl.where(best >= 0, best, best ^ 0x7FFFFFFF).to(tl.float32, bitcast=True),
+                    mask=first < visible,
+                )
+            # Other warps read these stores next; nothing else orders a store before a later load.
+            tl.debug_barrier()
+            # At least BLOCK_TOPK blocks reach the BLOCK_TOPK-th largest group maximum, so the cutoff
+            # key is at least `floor` and every block at or above the cutoff is a candidate.
+            floor = _kth_largest_key(maxima, tl.cdiv(visible, SELECT_GROUP), BLOCK_TOPK, BLOCK)
+            kept = tl.zeros((), tl.int32)
             for start in range(0, visible, BLOCK):
                 columns = start + offsets
                 live = columns < visible
-                key = _ordered_key(tl.load(scores + columns, mask=live, other=0.0))
-                above += tl.sum((live & (key >= candidate)).to(tl.int32), axis=0)
-            threshold = tl.where(above >= BLOCK_TOPK, candidate, threshold)
+                score = tl.load(scores + columns, mask=live, other=0.0)
+                keep = (live & (_ordered_key(score) >= floor)).to(tl.int32)
+                destination = kept + tl.cumsum(keep, axis=0) - keep
+                tl.store(candidates + destination, score, mask=(keep != 0) & (destination < SELECT_CANDIDATES))
+                kept += tl.sum(keep, axis=0)
+            tl.debug_barrier()
+            # More candidates than the scratch holds (heavy ties at `floor`): search the whole row.
+            if kept <= SELECT_CANDIDATES:
+                source = candidates
+                total = kept
+        threshold = _kth_largest_key(source, total, BLOCK_TOPK, BLOCK)
         greater = tl.zeros((), tl.int32)
-        for start in range(0, visible, BLOCK):
+        for start in range(0, total, BLOCK):
             columns = start + offsets
-            live = columns < visible
-            key = _ordered_key(tl.load(scores + columns, mask=live, other=0.0))
+            live = columns < total
+            key = _ordered_key(tl.load(source + columns, mask=live, other=0.0))
             greater += tl.sum((live & (key > threshold)).to(tl.int32), axis=0)
         ties_needed = BLOCK_TOPK - greater
         written = tl.zeros((), tl.int32)
@@ -307,8 +369,14 @@ def qsa_select_kernel(
             tie_rank = ties_seen + tl.cumsum(tie, axis=0) - tie
             take = ((live & (key > threshold)) | ((tie != 0) & (tie_rank < ties_needed))).to(tl.int32)
             destination = written + tl.cumsum(take, axis=0) - take
+            # `destination` stays below BLOCK_TOPK when the cutoff is right; the bound keeps a wrong
+            # one from writing past the row.
             for member in tl.static_range(RATIO):
-                tl.store(output + destination * RATIO + member, columns * RATIO + member, mask=take != 0)
+                tl.store(
+                    output + destination * RATIO + member,
+                    columns * RATIO + member,
+                    mask=(take != 0) & (destination < BLOCK_TOPK),
+                )
             written += tl.sum(take, axis=0)
             ties_seen += tl.sum(tie, axis=0)
         tail_start = visible * RATIO

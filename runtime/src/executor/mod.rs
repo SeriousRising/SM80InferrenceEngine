@@ -938,7 +938,7 @@ pub struct DeviceFootprint {
     pub gdn_state: usize,
     /// QSA K/V, compressed-key and ring caches plus per-layer gated/selection, all QSA layers.
     pub qsa_cache: usize,
-    /// Shared QSA step scratch (projections, scores, split partials, RoPE table, metadata).
+    /// Shared QSA step scratch (projections, scores, split partials, select scratch, RoPE table, metadata).
     pub qsa_scratch: usize,
     pub ple_state: usize,
     /// Step scratch, metadata and per-layer step-output snapshots.
@@ -1127,7 +1127,10 @@ impl fmt::Display for ExecutorError {
                 write!(formatter, "cubin SHA-256 mismatch: {kernel}")
             }
             Self::KernelArgumentMismatch(kernel) => {
-                write!(formatter, "kernel argument list mismatch: {kernel}")
+                write!(
+                    formatter,
+                    "kernel argument list mismatch: {kernel} (this kernel set was built for another executor version; rebuild it with tools/build_kernels.py)"
+                )
             }
             Self::MissingTensor(tensor) => write!(formatter, "missing prepared tensor: {tensor}"),
             Self::InvalidPackage(message) => {
@@ -6392,6 +6395,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             B::PartialOut => F32(&scratch.partial_out),
             B::PartialLse => F32(&scratch.partial_lse),
             B::Selection => I32(&caches.selection),
+            B::SelectScratch => F32(&scratch.select_scratch),
             B::Positions => I32(&scratch.positions),
             B::RequestSlot => I32(&scratch.request_slot),
             B::PageTable => I32(&scratch.page_table),
@@ -7920,6 +7924,8 @@ const KERNEL_CONSTANTS: &[(&str, usize)] = &[
     ("RATIO", COMPRESS_RATIO),
     ("BLOCK_TOPK", qsa::BLOCK_TOPK),
     ("SEL_STRIDE", SELECTION_STRIDE),
+    ("SELECT_GROUP", qsa::SELECT_GROUP),
+    ("SELECT_CANDIDATES", qsa::SELECT_CANDIDATES),
     ("QKV_STRIDE", qsa::QKV_INDEX_ROWS),
     ("HEADS", qsa::NUM_HEADS),
     ("KV_HEADS", KV_HEADS),
@@ -8420,6 +8426,7 @@ struct QsaScratch<'ctx> {
     cos_sin: DeviceBuffer<'ctx, u16>,
     partial_out: DeviceBuffer<'ctx, f32>,
     partial_lse: DeviceBuffer<'ctx, f32>,
+    select_scratch: DeviceBuffer<'ctx, f32>,
     positions: DeviceBuffer<'ctx, i32>,
     request_slot: DeviceBuffer<'ctx, i32>,
     page_table: DeviceBuffer<'ctx, i32>,
@@ -8435,6 +8442,7 @@ impl<'ctx> QsaScratch<'ctx> {
         2 * (flat * (qsa::QKV_INDEX_ROWS + qsa::ATTENTION_WIDTH + qsa::INDEX_HEADS * INDEX_DIM)
             + max_context * crate::reference::qsa::ROTARY_DIM)
             + 4 * (flat * splits * (qsa::ATTENTION_WIDTH + qsa::NUM_HEADS)
+                + flat * qsa::select_scratch_stride(max_context)
                 + flat
                 + MAX_REQUESTS
                 + MAX_REQUESTS * max_context / PAGE)
@@ -8456,6 +8464,7 @@ impl<'ctx> QsaScratch<'ctx> {
             cos_sin: ctx.allocate(max_context * rotary)?,
             partial_out: ctx.allocate(flat * qsa::MAX_SPLITS as usize * qsa::ATTENTION_WIDTH)?,
             partial_lse: ctx.allocate(flat * qsa::MAX_SPLITS as usize * qsa::NUM_HEADS)?,
+            select_scratch: ctx.allocate(flat * qsa::select_scratch_stride(max_context))?,
             positions: ctx.allocate(flat)?,
             request_slot: ctx.allocate(MAX_REQUESTS)?,
             page_table: ctx.allocate(MAX_REQUESTS * max_context / PAGE)?,

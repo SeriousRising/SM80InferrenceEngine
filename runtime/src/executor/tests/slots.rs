@@ -154,6 +154,15 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// Recorded again when `lm_topk` joined the kernel set (Unit NNNN): one more
 /// module moves the mock's handles. On that commit the a3fef96 digests still
 /// hold with the previous kernel manifest, so greedy steps make the same calls.
+/// Recorded again for `qsa_select` with 32 warps (Unit QQQQ): with that launch's
+/// block size and shared memory mapped back to the old build's, the NNNN digests hold.
+/// And again for its group-maximum prefilter: with the select scratch allocation and
+/// the select launch's arguments left out of the trace and its shared memory mapped
+/// back, the 32-warp digests hold.
+/// And once more when the group size became 16 and the candidate area 8192 (measured on the
+/// GPUs): the scratch allocation's size and, on select launches, the shared memory and the
+/// `scratch_stride` argument are the only trace inputs that changed (the re-review reproduced
+/// both sets of digests from the two sets of constants).
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
@@ -174,10 +183,10 @@ fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     assert_eq!(
         digests,
         [
-            17623197078339312832,
-            12329406172696740367,
-            7756936231613927225,
-            9390573968126065543
+            18041193562508612545,
+            14296198241571662810,
+            15069992994299339896,
+            7405524779453606727
         ]
     );
 }
