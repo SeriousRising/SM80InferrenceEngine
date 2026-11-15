@@ -55,7 +55,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
                 println!(
                     "usage: sm80-generate --output FILE (--prompt TEXT | --prompt-ids IDS) [OPTIONS]\n\
                      --prompt TEXT                apply chat template with enable_thinking=false\n\
-                     --prompt-ids IDS             pre-templated comma/space-separated ids\n\
+                     --prompt-ids IDS             pre-templated comma/space-separated ids, or @FILE holding them\n\
                      --max-tokens N               maximum greedy output tokens (default 64)\n\
                      --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
                      Engine flags (shared with sm80-serve):\n{ENGINE_USAGE}"
@@ -69,7 +69,16 @@ fn arguments() -> Result<Option<Arguments>, String> {
                     .ok_or_else(|| format!("missing value for {argument}"))?;
                 match argument.as_str() {
                     "--prompt" => prompt = Some(value),
-                    "--prompt-ids" => prompt_ids = Some(parse_ids(&value)?),
+                    "--prompt-ids" => {
+                        // One argument is capped at 128 KiB by the kernel; a
+                        // 100k-token prompt has to come from a file.
+                        let text = match value.strip_prefix('@') {
+                            Some(path) => std::fs::read_to_string(path)
+                                .map_err(|error| format!("{path}: {error}"))?,
+                            None => value,
+                        };
+                        prompt_ids = Some(parse_ids(&text)?)
+                    }
                     "--max-tokens" => {
                         max_tokens = value
                             .parse::<usize>()
