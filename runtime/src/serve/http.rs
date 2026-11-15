@@ -1154,16 +1154,26 @@ fn enqueue_job(
         Err(error) => {
             // The group cannot complete without this member.
             if let Some(Queued::Group { members, .. }) = position.and_then(|at| queue.remove(at)) {
+                // The other members' own prompts fit, so they must not be
+                // told to shorten them: neither the code nor OpenAI's
+                // sentence, which gateways match on, reaches them.
+                let too_long = error.code == "context_length_exceeded";
                 let cause = ApiError {
-                    message: format!(
-                        "start group {:?} failed: member {} was rejected: {}",
-                        start.id, start.index, error.message
-                    ),
-                    // The other members' own prompts fit, so they must
-                    // not be told to shorten them.
-                    code: match error.code {
-                        "context_length_exceeded" => "invalid_request_error",
-                        code => code,
+                    message: if too_long {
+                        format!(
+                            "start group {:?} failed: member {}'s prompt does not fit the context",
+                            start.id, start.index
+                        )
+                    } else {
+                        format!(
+                            "start group {:?} failed: member {} was rejected: {}",
+                            start.id, start.index, error.message
+                        )
+                    },
+                    code: if too_long {
+                        "invalid_request_error"
+                    } else {
+                        error.code
                     },
                     ..error.clone()
                 };
@@ -4140,9 +4150,11 @@ mod tests {
         assert!(cause.contains("maximum context length"), "{cause}");
         assert_eq!(rejected["error"]["code"], "context_length_exceeded");
         assert_eq!(waiting["error"]["code"], "invalid_request_error");
+        // The waiting member's own prompt fits: it gets neither the code
+        // nor the sentence a gateway would read as "compact".
         assert_eq!(
             waiting["error"]["message"].as_str().unwrap(),
-            format!(r#"start group "bad" failed: member 1 was rejected: {cause}"#)
+            r#"start group "bad" failed: member 1's prompt does not fit the context"#
         );
     }
 

@@ -515,10 +515,12 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|tokenizer| im_start_id(&tokenizer));
-    if let Some(id) = im_start
-        && !ids.contains(&id)
-    {
-        ids.push(id);
+    match im_start {
+        Some(id) if !ids.contains(&id) => ids.push(id),
+        Some(_) => {}
+        None => eprintln!(
+            "no <|im_start|> id in the checkpoint's tokenizer_config.json: a generated <|im_start|> will not end a reply"
+        ),
     }
     Ok(ids)
 }
@@ -940,8 +942,10 @@ impl Engine for NativeEngine {
             .checked_add(max_tokens)
             .and_then(|sum| sum.checked_add(self.mtp));
         if needed.is_none_or(|needed| needed > self.max_context) {
+            // The limit a prompt can use: the draft positions are not the
+            // client's, and a refused prompt is then never below it.
             return Err(ApiError::context_length_exceeded(
-                self.max_context,
+                self.max_context.saturating_sub(self.mtp),
                 prompt_tokens,
             ));
         }
@@ -3511,8 +3515,10 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             .checked_add(max_tokens)
             .and_then(|sum| sum.checked_add(reserve));
         if needed.is_none_or(|needed| needed > self.max_context) {
+            // The limit a prompt can use: the draft positions are not the
+            // client's, and a refused prompt is then never below it.
             return Err(ApiError::context_length_exceeded(
-                self.max_context,
+                self.max_context.saturating_sub(reserve),
                 prompt_tokens,
             ));
         }
@@ -5884,6 +5890,17 @@ mod tests {
         assert!(tight.validate(20, 6).is_ok(), "20 + 6 + 6 reserved fits 32");
         assert_eq!(tight.validate(20, 7).unwrap_err().status, 400);
         assert_eq!(tight.validate(27, usize::MAX).unwrap_err().status, 400);
+        // The message names the limit a prompt can use (32 less the 6
+        // reserved), so a prompt refused at a cap of 1 is never below it.
+        assert!(tight.validate(25, 1).is_ok());
+        let refused = tight.validate(26, 1).unwrap_err();
+        assert!(
+            refused.message.starts_with(
+                "This model's maximum context length is 26 tokens. However, your messages resulted in 26 tokens."
+            ),
+            "{}",
+            refused.message
+        );
     }
 
     fn batched_prefill_scheduler(max_batch: usize, chunk: usize, mtp: usize) -> MockBatchedEngine {

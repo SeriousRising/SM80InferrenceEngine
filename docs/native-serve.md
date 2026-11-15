@@ -59,11 +59,14 @@ and `N` = the prompt's tokens:
            "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
 ```
 
-With MTP the draft reserve counts too, so the refusal starts at
-`N + 1 + reserve > C` and `N` can be a few tokens under `C`. Every other
-400 keeps `{"message", "type": "invalid_request_error", "code":
+`C` is the room a prompt can use: `--max-context` less the positions MTP
+reserves for drafts (4 on the serial path, `max(K, 2K - 2)` on the batched
+one), so a refused prompt is never shorter than the limit the message names.
+Every other 400 keeps `{"message", "type": "invalid_request_error", "code":
 "invalid_request_error"}`, including the one the other members of a start
-group get when a member is refused this way. `/tokenize` never refuses on
+group get when a member is refused this way; theirs says only that the
+member's prompt does not fit. `sm80-generate` shares the end set, so it
+also stops on a generated `<|im_start|>`. `/tokenize` never refuses on
 length. Requests that fit are unchanged. The response does not say that
 the cap was lowered. Oversized bodies (>8 MiB) are 413.
 
