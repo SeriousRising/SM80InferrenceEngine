@@ -100,7 +100,7 @@ impl Default for EngineConfig {
 pub const ENGINE_USAGE: &str = "\
  --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
- --eos-id N                   override checkpoint text_config.eos_token_id\n\
+ --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
@@ -478,7 +478,17 @@ pub fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i
     ids
 }
 
-/// EOS ids from the checkpoint configs, or the `--eos-id` override.
+/// The id `tokenizer_config.json` gives `<|im_start|>`.
+pub fn im_start_id(tokenizer_config: &Value) -> Option<i64> {
+    tokenizer_config["added_tokens_decoder"]
+        .as_object()?
+        .iter()
+        .find(|(_, token)| token["content"] == "<|im_start|>")
+        .and_then(|(id, _)| id.parse().ok())
+}
+
+/// End ids from the checkpoint configs plus `<|im_start|>`, or exactly the
+/// `--eos-id` override.
 pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(id) = config.eos_id {
         return Ok(vec![id]);
@@ -495,9 +505,20 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let ids = eos_ids_from_configs(&config_json, generation.as_ref());
+    let mut ids = eos_ids_from_configs(&config_json, generation.as_ref());
     if ids.is_empty() {
         return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
+    }
+    // A generated `<|im_start|>` opens a made-up next turn, so it ends the
+    // reply too. Without the file or the token the set stays as it was.
+    let im_start = std::fs::read(checkpoint.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|tokenizer| im_start_id(&tokenizer));
+    if let Some(id) = im_start
+        && !ids.contains(&id)
+    {
+        ids.push(id);
     }
     Ok(ids)
 }
@@ -919,11 +940,10 @@ impl Engine for NativeEngine {
             .checked_add(max_tokens)
             .and_then(|sum| sum.checked_add(self.mtp));
         if needed.is_none_or(|needed| needed > self.max_context) {
-            return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus drafts ({}) \
-                 exceeds the {}-position context",
-                self.mtp, self.max_context
-            )));
+            return Err(ApiError::context_length_exceeded(
+                self.max_context,
+                prompt_tokens,
+            ));
         }
         Ok(())
     }
@@ -974,10 +994,10 @@ impl Engine for MockEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
         let needed = prompt_tokens.checked_add(max_tokens);
         if needed.is_none_or(|needed| needed > self.max_context) {
-            return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) exceeds the {}-position context",
-                self.max_context
-            )));
+            return Err(ApiError::context_length_exceeded(
+                self.max_context,
+                prompt_tokens,
+            ));
         }
         Ok(())
     }
@@ -3491,11 +3511,10 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             .checked_add(max_tokens)
             .and_then(|sum| sum.checked_add(reserve));
         if needed.is_none_or(|needed| needed > self.max_context) {
-            return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus the draft reserve ({reserve}) \
-                 exceeds the {}-position context",
-                self.max_context
-            )));
+            return Err(ApiError::context_length_exceeded(
+                self.max_context,
+                prompt_tokens,
+            ));
         }
         Ok(())
     }
@@ -4790,6 +4809,83 @@ mod tests {
             [248044, 248046]
         );
         assert_eq!(eos_ids_from_configs(&config, None), [248044]);
+    }
+
+    #[test]
+    fn im_start_joins_the_checkpoint_end_set_but_not_an_eos_id_override() {
+        let dir = std::env::temp_dir().join(format!("sm80-im-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = EngineConfig::default();
+        config.options.host_dir = Some(dir.clone());
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"text_config": {"eos_token_id": 248044}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": [248046, 248044]}"#,
+        )
+        .unwrap();
+        // No tokenizer_config.json: as before.
+        assert_eq!(eos_ids(&config).unwrap(), [248044, 248046]);
+        let tokenizer = |names: &[(&str, &str)]| {
+            let tokens: serde_json::Map<String, Value> = names
+                .iter()
+                .map(|(id, content)| ((*id).to_owned(), json!({"content": content})))
+                .collect();
+            json!({"added_tokens_decoder": tokens}).to_string()
+        };
+        // The file does not name the token: as before.
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            tokenizer(&[("248046", "<|im_end|>")]),
+        )
+        .unwrap();
+        assert_eq!(eos_ids(&config).unwrap(), [248044, 248046]);
+        // The id comes from the file, by content.
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            tokenizer(&[("248046", "<|im_end|>"), ("77", "<|im_start|>")]),
+        )
+        .unwrap();
+        assert_eq!(eos_ids(&config).unwrap(), [248044, 248046, 77]);
+        config.eos_id = Some(5);
+        assert_eq!(eos_ids(&config).unwrap(), [5]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batched_scheduler_cuts_the_reply_at_a_second_end_token() {
+        // The fake repeats its last token for ever; here that token is the
+        // second id of the end set, standing in for `<|im_start|>`.
+        let im_start = 258;
+        let prompt = [7, 1, 2]; // five text tokens, then `im_start`
+        let mut expected: Vec<i32> = (0..5)
+            .map(|generation| FakeBatchBackend::token(im_start, &prompt, generation))
+            .collect();
+        expected.push(im_start);
+        for mtp in [0, 4] {
+            let mut engine = BatchedScheduler::new(
+                FakeBatchBackend {
+                    eos_token: im_start,
+                    mtp,
+                    ..FakeBatchBackend::default()
+                },
+                2,
+                2,
+                DEFAULT_MAX_CONTEXT,
+                vec![
+                    i64::from(super::super::tokenizer::MOCK_EOS),
+                    i64::from(im_start),
+                ],
+            );
+            engine.submit(1, prompt.to_vec(), 20).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&1], (expected.clone(), Some(true)), "mtp {mtp}");
+            assert_eq!(engine.backend().live_slots(), 0);
+        }
     }
 
     #[test]
