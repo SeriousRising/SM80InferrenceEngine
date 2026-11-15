@@ -173,6 +173,12 @@ entry with `index`, `id`, `type: "function"`, `function.name` and
 `function.arguments` complete, sent when its block closes. Ids are
 `call_<created>_<request>_<index>`.
 
+A block is opened and closed by the `<tool_call>` and `</tool_call>`
+tokens, never by the same strings written as plain text (Unit UUUU; see
+"Reply tags are tokens" under Design notes). A model that quotes a whole
+block in its answer, for example while reading a chat template, makes no
+call and the quote is delivered as content.
+
 - Each `<parameter=ARG>` value is typed from that property's schema in
   the named tool's `parameters`. Three things are read from it: `type`
   (a name or a list of names), `enum` (the JSON types of its members)
@@ -188,9 +194,9 @@ entry with `index`, `id`, `type: "function"`, `function.name` and
   `$ref` branch next to a string branch adds no type (an object written
   for it stays text). `function.arguments` is always JSON text of an
   object.
-- While streaming, text that could be the start of `<tool_call>` is held
-  until it is known not to be, and nothing of an open block reaches
-  `delta.content`. A block the reply ends inside (for example at the
+- While streaming, nothing of an open block reaches `delta.content`.
+  Text is not held back for a tag that might follow: a tag token arrives
+  whole. A block the reply ends inside (for example at the
   `max_tokens` cap) is delivered as content at that point. Of a closed
   block that does not parse, only the `<tool_call>` tag is content and
   the text after it is read again, so a `<tool_call>` mentioned in
@@ -206,12 +212,14 @@ entry with `index`, `id`, `type: "function"`, `function.name` and
   call; the client decides what to do with it.
 - A value ends at the first `</parameter>` that is followed by another
   parameter or by the end of the function, and a block ends at the
-  first `</tool_call>` that follows `</function>` (whitespace between
-  them allowed), so a value may contain `</parameter>`, `</tool_call>`
-  or angle brackets. What remains ambiguous is a value that quotes the
-  end of this format itself: `</function>` followed by `</tool_call>`
-  inside a value ends the block there, and it then comes out as a
-  shorter call (when `</parameter>` came just before) or as content.
+  first `</tool_call>` token that follows `</function>` (whitespace
+  between them allowed), so a value may contain `</parameter>`,
+  `</tool_call>` or angle brackets. A value that quotes the end of this
+  format as plain text, `</function>` then `</tool_call>`, no longer
+  ends the block. What remains ambiguous is a value that holds
+  `</function>` followed by the `</tool_call>` token itself: it ends the
+  block there, which then comes out as a shorter call (when
+  `</parameter>` came just before) or as content.
 
 A round trip (`--mock-engine` cannot show this; the model writes the
 block):
@@ -303,14 +311,17 @@ level for all its turns: a turn sent at another level misses the cache
 
 With thinking on the prompt ends with `<think>\n` and the model writes
 its reasoning, `</think>`, a blank line and then the answer. The server
-splits the reply at the first `</think>`:
+splits the reply at the first `</think>` token. `</think>` written as
+plain text is text: quoted in the reasoning it stays in
+`reasoning_content`, and in the answer it stays in `content`.
 
 - The reasoning is `message.reasoning_content`, and when streaming it
   arrives as `delta.reasoning_content` chunks, as it is generated,
   before any `content` or `tool_calls` chunk. The newline before
   `</think>` and the two after it are the template's and belong to
-  neither part; the model's own blank lines are kept. Text that could
-  still be that newline and tag is held back until it is known.
+  neither part; the model's own blank lines are kept. A newline that
+  could still be the one before the tag is held back until the next
+  text arrives.
 - The answer is `content`, as without thinking. Tool calls are looked
   for in the answer only: a `<tool_call>` block written inside the
   reasoning stays reasoning text.
@@ -319,14 +330,14 @@ splits the reply at the first `</think>`:
   `finish_reason` is what the engine reported.
 - A reply that starts with `</think>` has no `reasoning_content` field.
 - `usage.completion_tokens_details.reasoning_tokens` counts the
-  generated tokens up to and including the one that completes
-  `</think>`, or every generated token when the reasoning never closed.
+  generated tokens up to and including the `</think>` token, or every
+  generated token when the reasoning never closed.
   It is counted from the token ids, never estimated, and is absent with
   thinking off.
 
 A request with thinking off is answered byte for byte as before: no
 `reasoning_content`, no `completion_tokens_details`, and a `</think>`
-in its reply is ordinary text.
+in its reply, token or plain text, is ordinary text.
 
 ```bash
 curl -s http://127.0.0.1:18431/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -534,11 +545,37 @@ launches are unchanged. Line format, the report tool
   `reasoning_effort`, `preserve_thinking`, `add_vision_id`); any other key
   is a 400. Check against the real
   tokenizer: `tools/check_content_markers.py --checkpoint-dir DIR`.
+- **Reply tags are tokens (Unit UUUU).** `<think>`, `</think>`,
+  `<tool_call>` and `</tool_call>` are single tokens (added tokens that
+  are not flagged special, so a decode renders them as their text), and
+  a model can also write the same strings out of ordinary tokens when
+  it quotes them. The helper's `decode_marked` op tells the two apart
+  for the server (`decode` stays plain text; the server asks for
+  `decode_marked` once at start and refuses a helper from an older
+  tree): each of the four tokens is written with its `<` replaced by
+  U+FDD1, a Unicode noncharacter, and the splitters in `thinking.rs`
+  and `tool_calls.rs` search for those marked forms only. Everything
+  sent to the client (reasoning, content, tool-call names and values, a
+  block that did not parse) is unmarked first, so a tag token that
+  split nothing reads as its text. A U+FDD1 the model wrote itself is
+  escaped by the helper as U+FDD2 `1`, and a U+FDD2 as U+FDD2 `2`: two
+  characters, because a decode can yield any single character and a
+  lone surrogate cannot cross the JSON line protocol. Both come back
+  unchanged. The helper finds the four ids in the tokenizer by content
+  and decodes the id list in runs around them. That gives the same text
+  as one decode: the ByteLevel decoder joins the bytes of all tokens
+  and decodes once, a tag is ASCII, and an ASCII byte is never part of
+  a multi-byte sequence. A mark is one character and an escape comes
+  from one decoded character, so a window or delta boundary cannot
+  split either. The one-shot `--decode-ids` prints unmarked text.
+  Check against the real tokenizer: `tools/check_content_markers.py
+  --checkpoint-dir DIR`, cases `(e)`.
 - **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
   which now passes `-i` to docker in this mode) speaks JSON lines:
   `{"op":"encode_chat","messages":[...],"tools":[...],"chat_template_kwargs":...}` →
-  `{"prompt_ids":[...]}`, `{"op":"decode","ids":[...]}` → `{"text":...}`.
+  `{"prompt_ids":[...]}`, `{"op":"decode","ids":[...]}` → `{"text":...}`
+  (marked, see "Reply tags are tokens" above).
   It is spawned once at startup (before engine load, so a bad command
   fails fast); a dead helper is respawned once per failed call, while
   helper-level errors (bad template input) surface as 400s without a

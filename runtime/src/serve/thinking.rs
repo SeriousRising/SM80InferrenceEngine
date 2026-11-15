@@ -11,14 +11,21 @@
 //! [`ThinkSplit`] separates the two in text that arrives in pieces and
 //! [`ReplyStream`] puts it in front of the tool-call parser, which then
 //! reads the answer only.
+//!
+//! The tag is the `</think>` token, which the tokenizer's decode writes
+//! marked ([`MARK`](super::tokenizer::MARK)). `</think>` written as
+//! plain text (a quoted template, this file) is text on either side.
 
 use serde_json::Value;
 
+use super::tokenizer::unmark;
 use super::tool_calls::{Piece, ToolCall, ToolCallStream};
 
-pub const CLOSE: &str = "</think>";
+/// The `</think>` token as decoded.
+pub const CLOSE: &str = "\u{fdd1}/think>";
 
-/// Splits a thinking reply at its first `</think>`. The newline the
+/// Splits a thinking reply at its first `</think>` token. Both sides
+/// come out as decoded, marks included. The newline the
 /// template puts before the tag and the two after it belong to neither
 /// side; the model's own blank lines do. Text that could still become
 /// that newline and tag is held until it is known not to. A reply that
@@ -40,9 +47,14 @@ impl ThinkSplit {
             None => {
                 self.held.push_str(text);
                 let Some(at) = self.held.find(CLOSE) else {
+                    // `get`: the mark is three bytes, not every length is a cut.
                     let partial = (1..CLOSE.len())
                         .rev()
-                        .find(|len| self.held.ends_with(&CLOSE[..*len]))
+                        .find(|len| {
+                            CLOSE
+                                .get(..*len)
+                                .is_some_and(|start| self.held.ends_with(start))
+                        })
                         .unwrap_or(0);
                     let mut from = self.held.len() - partial;
                     if self.held[..from].ends_with('\n') {
@@ -94,7 +106,8 @@ pub enum Part {
 /// A reply in pieces as what the client is sent: reasoning up to
 /// `</think>` for a thinking request, then content, with the tool
 /// calls of a request that declared tools taken out of the content. A
-/// `<tool_call>` inside the reasoning is reasoning.
+/// `<tool_call>` inside the reasoning is reasoning. What comes out is
+/// unmarked: a tag token that split nothing is its text.
 pub struct ReplyStream {
     think: Option<ThinkSplit>,
     tools: Option<ToolCallStream>,
@@ -115,12 +128,12 @@ impl ReplyStream {
         };
         let mut parts = Vec::new();
         if !reasoning.is_empty() {
-            parts.push(Part::Reasoning(reasoning));
+            parts.push(Part::Reasoning(unmark(reasoning)));
         }
         match &mut self.tools {
             Some(tools) => parts.extend(tools.push(&answer).into_iter().map(Part::from)),
             None if answer.is_empty() => {}
-            None => parts.push(Part::Content(answer)),
+            None => parts.push(Part::Content(unmark(answer))),
         }
         parts
     }
@@ -130,7 +143,7 @@ impl ReplyStream {
         let mut parts = Vec::new();
         let reasoning = self.think.as_mut().map(ThinkSplit::finish);
         if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
-            parts.push(Part::Reasoning(reasoning));
+            parts.push(Part::Reasoning(unmark(reasoning)));
         }
         if let Some(tools) = &mut self.tools {
             parts.extend(tools.finish().into_iter().map(Part::from));
@@ -212,28 +225,32 @@ mod tests {
     #[test]
     fn reasoning_then_answer_without_the_template_framing() {
         assert_eq!(
-            every_split("Two plus two.\n</think>\n\nIt is 4."),
+            every_split(&format!("Two plus two.\n{CLOSE}\n\nIt is 4.")),
             pair("Two plus two.", "It is 4.")
         );
     }
 
     #[test]
-    fn tags_brackets_and_multibyte_text_inside_the_reasoning_stay_reasoning() {
-        let reasoning = "<think> I could <tool_call>\n<function=f>\n</function>\n</tool_call> \
-                         but 1 < 2 > 0, </thin is not a tag, né 😀 </";
+    fn only_the_token_splits_and_the_tag_as_plain_text_is_text() {
+        // The tag quoted with the template's framing, a cut one, other
+        // tag tokens and multi-byte text: all reasoning.
+        let reasoning = "\u{fdd1}think> I could \u{fdd1}tool_call>\n<function=f>\n</function>\n\u{fdd1}/tool_call> \
+                         but 1 < 2 > 0, </thin is not a tag, the template writes \n</think>\n\n here, né 😀 </";
+        let answer = format!("Döne 😀 </think> once, {CLOSE} twice");
         assert_eq!(
-            every_split(&format!("{reasoning}\n</think>\n\nDöne 😀 </think> twice")),
-            pair(reasoning, "Döne 😀 </think> twice")
+            every_split(&format!("{reasoning}\n{CLOSE}\n\n{answer}")),
+            pair(reasoning, &answer)
         );
     }
 
     #[test]
     fn empty_reasoning_gives_only_the_answer() {
-        for reply in ["</think>\n\nHi.", "\n</think>\n\nHi.", "</think>Hi."] {
-            assert_eq!(every_split(reply), pair("", "Hi."), "{reply:?}");
+        for (before, after) in [("", "\n\n"), ("\n", "\n\n"), ("", "")] {
+            let reply = format!("{before}{CLOSE}{after}Hi.");
+            assert_eq!(every_split(&reply), pair("", "Hi."), "{reply:?}");
         }
-        assert_eq!(every_split("</think>"), pair("", ""));
-        assert_eq!(every_split("</think>\n\n"), pair("", ""));
+        assert_eq!(every_split(CLOSE), pair("", ""));
+        assert_eq!(every_split(&format!("{CLOSE}\n\n")), pair("", ""));
     }
 
     #[test]
@@ -241,8 +258,9 @@ mod tests {
         for reply in [
             "Still thinking",
             "ends on a newline\n",
-            "cut in the tag\n</thi",
-            "<tool_call>\n<function=f>\n</function>\n</tool_call>",
+            "the tag as text\n</think>\n\nstill reasoning",
+            "cut in the token\n\u{fdd1}/thi",
+            "\u{fdd1}tool_call>\n<function=f>\n</function>\n\u{fdd1}/tool_call>",
         ] {
             assert_eq!(every_split(reply), pair(reply, ""), "{reply:?}");
         }
@@ -252,27 +270,35 @@ mod tests {
     fn only_the_template_newlines_are_removed() {
         // The model's own blank lines stay, on both sides.
         assert_eq!(
-            every_split("\na\n\nb\n\n\n</think>\n\n\n\nc\n"),
+            every_split(&format!("\na\n\nb\n\n\n{CLOSE}\n\n\n\nc\n")),
             pair("\na\n\nb\n\n", "\n\nc\n")
         );
         // Less framing than the template writes: nothing else is taken.
-        assert_eq!(every_split("a</think>\nb"), pair("a", "b"));
-        assert_eq!(every_split("a </think> b"), pair("a ", " b"));
-        assert_eq!(every_split("a\n</think>b\n\n"), pair("a", "b\n\n"));
+        assert_eq!(every_split(&format!("a{CLOSE}\nb")), pair("a", "b"));
+        assert_eq!(every_split(&format!("a {CLOSE} b")), pair("a ", " b"));
+        assert_eq!(every_split(&format!("a\n{CLOSE}b\n\n")), pair("a", "b\n\n"));
     }
 
     #[test]
-    fn held_text_is_released_as_soon_as_it_is_not_the_tag() {
+    fn only_a_newline_that_could_frame_the_token_is_held() {
         let mut think = ThinkSplit::default();
         assert_eq!(think.push("a\n"), pair("a", ""));
-        assert_eq!(think.push("</thi"), pair("", ""));
-        assert_eq!(think.push("ck> b"), pair("\n</thick> b", ""));
+        // The tag as plain text, cut across pushes: it cannot become
+        // the token, so nothing of it waits.
+        assert_eq!(think.push("</thi"), pair("\n</thi", ""));
+        assert_eq!(think.push("nk> b\n"), pair("nk> b", ""));
         assert!(!think.answering());
-        assert_eq!(think.push("\n</think>\n"), pair("", ""));
+        assert_eq!(think.push(&format!("{CLOSE}\n")), pair("", ""));
         assert!(think.answering());
         assert_eq!(think.push("\nc"), pair("", "c"));
-        assert_eq!(think.push("\n</think>\n"), pair("", "\n</think>\n"));
+        let again = format!("\n{CLOSE}\n");
+        assert_eq!(think.push(&again), pair("", &again));
         assert_eq!(think.finish(), "");
+        // A cut token (no decode writes one) waits until it is known
+        // not to be the tag.
+        let mut think = ThinkSplit::default();
+        assert_eq!(think.push("a\n\u{fdd1}/thi"), pair("a", ""));
+        assert_eq!(think.push("ck> b"), pair("\n\u{fdd1}/thick> b", ""));
     }
 
     fn tools() -> Vec<Value> {
@@ -282,7 +308,9 @@ mod tests {
         ]
     }
 
-    const CALL: &str =
+    /// A block between its two tokens, and the same block as text.
+    const CALL: &str = "\u{fdd1}tool_call>\n<function=f>\n<parameter=s>\na\n</parameter>\n</function>\n\u{fdd1}/tool_call>";
+    const CALL_TEXT: &str =
         "<tool_call>\n<function=f>\n<parameter=s>\na\n</parameter>\n</function>\n</tool_call>";
 
     /// (reasoning, content, arguments of each call) of a pushed sequence.
@@ -306,9 +334,9 @@ mod tests {
 
     #[test]
     fn a_call_after_the_reasoning_is_returned_and_one_inside_it_is_not() {
-        let whole = format!("Maybe {CALL}?\n</think>\n\nCalling.\n\n{CALL}");
+        let whole = format!("Maybe {CALL}?\n{CLOSE}\n\nCalling.\n\n{CALL}");
         let expected = (
-            format!("Maybe {CALL}?"),
+            format!("Maybe {CALL_TEXT}?"),
             "Calling.\n\n".to_owned(),
             vec![json!({"s": "a"})],
         );
@@ -325,27 +353,124 @@ mod tests {
         assert_eq!(reply(true, tools(), &characters), expected);
         // A call is the whole answer: no content, as without thinking.
         assert_eq!(
-            reply(true, tools(), &[&format!("Go.\n</think>\n\n{CALL}")]),
+            reply(true, tools(), &[&format!("Go.\n{CLOSE}\n\n{CALL}")]),
             ("Go.".to_owned(), String::new(), vec![json!({"s": "a"})])
         );
         // Never closed: the call was only thought about.
         assert_eq!(
             reply(true, tools(), &[CALL]),
-            (CALL.to_owned(), String::new(), Vec::new())
+            (CALL_TEXT.to_owned(), String::new(), Vec::new())
         );
         // No tools declared: a block in the answer is content.
         assert_eq!(
-            reply(true, Vec::new(), &[&format!("x\n</think>\n\n{CALL}")]),
-            ("x".to_owned(), CALL.to_owned(), Vec::new())
+            reply(true, Vec::new(), &[&format!("x\n{CLOSE}\n\n{CALL}")]),
+            ("x".to_owned(), CALL_TEXT.to_owned(), Vec::new())
         );
     }
 
     #[test]
-    fn without_thinking_the_closing_tag_is_ordinary_text() {
-        let text = format!("a\n</think>\n\nb {CALL}");
+    fn tags_quoted_as_plain_text_split_nothing_and_make_no_call() {
+        // An agent quoting this format: the closing tag with its framing
+        // and a whole block, in the reasoning and again in the answer.
+        let quoted = format!("the template writes \n</think>\n\n then {CALL_TEXT}.");
+        let whole = format!("So {quoted}\n{CLOSE}\n\nAnswer: {quoted}\n\n{CALL}");
+        let expected = (
+            format!("So {quoted}"),
+            format!("Answer: {quoted}\n\n"),
+            vec![json!({"s": "a"})],
+        );
+        // Whole: the token arrives in the same push as the quoted tags.
+        assert_eq!(reply(true, tools(), &[&whole]), expected);
+        // Cut anywhere: a quoted tag straddles two pushes.
+        for (cut, _) in whole.char_indices() {
+            let (head, tail) = whole.split_at(cut);
+            assert_eq!(
+                reply(true, tools(), &[head, tail]),
+                expected,
+                "cut at {cut}"
+            );
+        }
+        let characters: Vec<&str> = whole.split_inclusive(|_| true).collect();
+        assert_eq!(reply(true, tools(), &characters), expected);
+        // Thinking off and no tools: the whole reply is content.
+        let quoted_only = format!("{quoted} and {quoted}");
+        for (thinking, tools) in [(false, Vec::new()), (false, tools())] {
+            assert_eq!(
+                reply(thinking, tools, &[&quoted_only]),
+                (String::new(), quoted_only.clone(), Vec::new())
+            );
+        }
+        // Thinking on: never closed, so reasoning throughout.
+        assert_eq!(
+            reply(true, tools(), &[&quoted_only]),
+            (quoted_only.clone(), String::new(), Vec::new())
+        );
+        // A cut token held to the end (no decode writes one) is text too.
+        assert_eq!(
+            reply(true, tools(), &["cut\n\u{fdd1}/thi"]),
+            ("cut\n</thi".to_owned(), String::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn tag_tokens_that_split_nothing_and_literal_marks_come_out_as_their_text() {
+        // As decoded: a `<think>` token, then a mark and an escape
+        // character the model wrote itself, the mark before `/think>`.
+        let odd = "\u{fdd1}think> \u{fdd2}1/think> \u{fdd2}2";
+        let text = "<think> \u{fdd1}/think> \u{fdd2}";
+        let call = CALL.replace("\na\n", &format!("\n{odd}\n"));
+        let whole = format!("{odd}\n{CLOSE}\n\n{odd} {CLOSE}{call}");
+        let expected = |thinking: bool, tools: bool| {
+            let reasoning = if thinking { text } else { "" };
+            let before = if thinking {
+                String::new()
+            } else {
+                format!("{text}\n</think>\n\n")
+            };
+            let call_text = CALL_TEXT.replace("\na\n", &format!("\n{text}\n"));
+            let (after, calls) = match tools {
+                true => (String::new(), vec![json!({"s": text})]),
+                false => (call_text, Vec::new()),
+            };
+            (
+                reasoning.to_owned(),
+                format!("{before}{text} </think>{after}"),
+                calls,
+            )
+        };
+        // An escape is one decoded character, so no delta cuts it.
+        let cuts: Vec<usize> = whole
+            .char_indices()
+            .map(|(at, _)| at)
+            .filter(|at| !whole[..*at].ends_with('\u{fdd2}'))
+            .collect();
+        for thinking in [true, false] {
+            for with_tools in [true, false] {
+                let declared = || if with_tools { tools() } else { Vec::new() };
+                let expected = expected(thinking, with_tools);
+                assert_eq!(reply(thinking, declared(), &[&whole]), expected);
+                for cut in &cuts {
+                    let (head, tail) = whole.split_at(*cut);
+                    assert_eq!(
+                        reply(thinking, declared(), &[head, tail]),
+                        expected,
+                        "thinking {thinking}, tools {with_tools}, cut at {cut}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_thinking_the_closing_token_is_ordinary_text() {
+        let text = format!("a\n{CLOSE}\n\nb {CALL}");
         assert_eq!(
             reply(false, Vec::new(), &[&text]),
-            (String::new(), text.clone(), Vec::new())
+            (
+                String::new(),
+                format!("a\n</think>\n\nb {CALL_TEXT}"),
+                Vec::new()
+            )
         );
         assert_eq!(
             reply(false, tools(), &[&text]),
@@ -361,7 +486,8 @@ mod tests {
 
     #[test]
     fn generated_replies_split_anywhere_lose_nothing() {
-        const FRAGMENTS: [&str; 12] = [
+        // The tags as plain text, cut and whole, beside the tokens.
+        const FRAGMENTS: [&str; 16] = [
             "word ",
             "1 < 2",
             "\n",
@@ -373,7 +499,11 @@ mod tests {
             "<think>",
             "</think>",
             "\n</think>\n\n",
-            "<tool_call>",
+            "\u{fdd1}/thi",
+            "\u{fdd1}think>",
+            "\u{fdd1}/think>",
+            "\n\u{fdd1}/think>\n\n",
+            "\u{fdd1}tool_call>",
         ];
         let mut seed = 0x5eed_u64;
         let mut below = |limit: usize| {

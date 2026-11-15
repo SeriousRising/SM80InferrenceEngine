@@ -14,11 +14,19 @@
 //! [`parse_block`] turns one such block into an OpenAI tool call and
 //! [`ToolCallStream`] finds the blocks in text that arrives in pieces.
 //! Text that is not a well-formed block is always delivered as content.
+//!
+//! A block's `<tool_call>` and `</tool_call>` are the tokens, which the
+//! tokenizer's decode writes marked ([`MARK`](super::tokenizer::MARK)).
+//! The same strings as plain text are text: a quoted block makes no
+//! call. Content, names and values come out unmarked.
 
 use serde_json::{Map, Value};
 
-const OPEN: &str = "<tool_call>";
-const CLOSE: &str = "</tool_call>";
+use super::tokenizer::unmark;
+
+/// The `<tool_call>` and `</tool_call>` tokens as decoded.
+const OPEN: &str = "\u{fdd1}tool_call>";
+const CLOSE: &str = "\u{fdd1}/tool_call>";
 const FUNCTION_END: &str = "</function>";
 const PARAMETER_END: &str = "</parameter>";
 
@@ -92,6 +100,7 @@ fn typed(raw: &str, schema: &Value) -> Value {
 /// block does not have the shape above.
 pub fn parse_block(block: &str, tools: &[Value]) -> Option<ToolCall> {
     let body = block.strip_prefix(OPEN)?.strip_suffix(CLOSE)?.trim();
+    let body = unmark(body.to_owned());
     let body = body
         .strip_prefix("<function=")?
         .strip_suffix(FUNCTION_END)?;
@@ -160,6 +169,7 @@ pub struct ToolCallStream {
 }
 
 fn content(pieces: &mut Vec<Piece>, text: String) {
+    let text = unmark(text);
     match pieces.last_mut() {
         _ if text.is_empty() => {}
         Some(Piece::Content(last)) => last.push_str(&text),
@@ -226,9 +236,13 @@ impl ToolCallStream {
                     self.in_block = true;
                 }
                 None => {
+                    // `get`: the mark is three bytes, not every length is a cut.
                     let keep = (1..OPEN.len())
                         .rev()
-                        .find(|len| self.held.ends_with(&OPEN[..*len]))
+                        .find(|len| {
+                            OPEN.get(..*len)
+                                .is_some_and(|start| self.held.ends_with(start))
+                        })
                         .unwrap_or(0);
                     let rest = self.held.split_off(self.held.len() - keep);
                     content(&mut pieces, std::mem::replace(&mut self.held, rest));
@@ -286,12 +300,19 @@ mod tests {
         ]
     }
 
+    /// A block between its two tokens, as decoded.
     fn block(name: &str, parameters: &[(&str, &str)]) -> String {
-        let mut text = format!("<tool_call>\n<function={name}>\n");
+        let mut text = format!("{OPEN}\n<function={name}>\n");
         for (argument, value) in parameters {
             text.push_str(&format!("<parameter={argument}>\n{value}\n</parameter>\n"));
         }
-        text + "</function>\n</tool_call>"
+        text + "</function>\n" + CLOSE
+    }
+
+    /// `text` with its tags as the tokens, as decoded.
+    fn real(text: &str) -> String {
+        text.replace("<tool_call>", OPEN)
+            .replace("</tool_call>", CLOSE)
     }
 
     fn pieces(pushes: &[&str]) -> Vec<Piece> {
@@ -426,7 +447,7 @@ mod tests {
     #[test]
     fn unclosed_block_is_delivered_as_content() {
         let reply = "On it.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nPar";
-        assert_eq!(collect(&[reply]), (reply.to_owned(), Vec::new()));
+        assert_eq!(collect(&[&real(reply)]), (reply.to_owned(), Vec::new()));
         // Only whitespace generated: nothing was a separator, so it is content.
         assert_eq!(collect(&["\n\n"]), ("\n\n".to_owned(), Vec::new()));
     }
@@ -440,12 +461,17 @@ mod tests {
             "<tool_call>\n<function=get_weather>\nstray text\n</function>\n</tool_call>",
             "<tool_call></tool_call>",
         ] {
-            assert_eq!(collect(&[reply]), (reply.to_owned(), Vec::new()), "{reply}");
+            // Passed on as the text the tokens stand for.
+            assert_eq!(
+                collect(&[&real(reply)]),
+                (reply.to_owned(), Vec::new()),
+                "{reply}"
+            );
         }
         // Text around a malformed block and a good block after it both survive.
         let good = block("get_weather", &[("city", "Paris")]);
         let reply = format!("a <tool_call>oops</tool_call> b {good} c");
-        let (text, calls) = collect(&[&reply]);
+        let (text, calls) = collect(&[&real(&reply)]);
         assert_eq!(text, "a <tool_call>oops</tool_call> b  c");
         assert_eq!(calls.len(), 1);
     }
@@ -453,15 +479,64 @@ mod tests {
     #[test]
     fn held_text_is_released_when_it_is_not_a_block() {
         let mut stream = ToolCallStream::new(tools());
-        assert_eq!(stream.push("a <"), [Piece::Content("a ".into())]);
+        // The tag as plain text cannot become the token: nothing waits.
+        assert_eq!(
+            stream.push("a <tool_ca"),
+            [Piece::Content("a <tool_ca".into())]
+        );
+        // A cut token (no decode writes one) is held.
+        assert_eq!(stream.push(" b \u{fdd1}"), [Piece::Content(" b ".into())]);
         assert_eq!(stream.push("tool_ca"), []);
         // Not a block after all: everything held comes out with the new text.
         assert_eq!(
-            stream.push("ke> b"),
-            [Piece::Content("<tool_cake> b".into())]
+            stream.push("ke> c"),
+            [Piece::Content("<tool_cake> c".into())]
         );
-        assert_eq!(stream.push(" x <tool_call"), [Piece::Content(" x ".into())]);
+        assert_eq!(
+            stream.push(" x \u{fdd1}tool_call"),
+            [Piece::Content(" x ".into())]
+        );
         assert_eq!(stream.finish(), [Piece::Content("<tool_call".into())]);
+    }
+
+    #[test]
+    fn a_block_written_as_plain_text_is_text_and_makes_no_call() {
+        let quoted = block("get_weather", &[("city", "Paris")]).replace('\u{fdd1}', "<");
+        assert!(quoted.starts_with("<tool_call>") && quoted.ends_with("</tool_call>"));
+        assert_eq!(every_split(&quoted), (quoted.clone(), Vec::new()));
+        // Beside a real call, and quoted again as that call's value.
+        let reply = format!(
+            "Like {quoted}:\n\n{}",
+            block("get_weather", &[("city", &quoted)])
+        );
+        assert_eq!(
+            every_split(&reply),
+            (
+                format!("Like {quoted}:\n\n"),
+                vec![("get_weather".to_owned(), json!({"city": quoted}))]
+            )
+        );
+    }
+
+    #[test]
+    fn tag_tokens_inside_text_and_literal_marks_come_out_as_their_text() {
+        // As decoded: a `<think>` token, then a mark and an escape
+        // character the model wrote itself, the mark before `tool_call>`.
+        let odd = "\u{fdd1}think> \u{fdd2}1tool_call> \u{fdd2}2";
+        let text = "<think> \u{fdd1}tool_call> \u{fdd2}";
+        let reply = format!("{odd} {}", block("no_schema", &[("v", odd)]));
+        assert_eq!(
+            collect(&[&reply]),
+            (
+                format!("{text} "),
+                vec![("no_schema".to_owned(), json!({"v": text}))]
+            )
+        );
+        // A block that never closes is content, tokens and all.
+        assert_eq!(
+            collect(&[&format!("{OPEN}{odd}{CLOSE}")]),
+            (format!("<tool_call>{text}</tool_call>"), Vec::new())
+        );
     }
 
     #[test]
@@ -529,22 +604,22 @@ mod tests {
 
     #[test]
     fn a_mentioned_or_stuttered_tag_does_not_swallow_the_call_after_it() {
-        let call =
-            "<tool_call>\n<function=f>\n<parameter=s>\na\n</parameter>\n</function>\n</tool_call>";
+        // Every tag here is the token: mentions the model made with it.
+        let call = block("f", &[("s", "a")]);
         let calls = [("f".to_owned(), json!({"s": "a"}))];
         assert_eq!(
-            every_split(&format!("Use <tool_call> now.\n\n{call}")),
+            every_split(&real(&format!("Use <tool_call> now.\n\n{call}"))),
             ("Use <tool_call> now.\n\n".to_owned(), calls.to_vec())
         );
         assert_eq!(
-            every_split(&format!("<tool_call>\n{call}")),
+            every_split(&real(&format!("<tool_call>\n{call}"))),
             ("<tool_call>\n".to_owned(), calls.to_vec())
         );
         // A block that closes but does not parse, with a mention inside it.
         assert_eq!(
-            every_split(&format!(
+            every_split(&real(&format!(
                 "<tool_call>\n<function=f>\n<tool_call>\n</function>\n</tool_call>\n{call}"
-            )),
+            ))),
             (
                 "<tool_call>\n<function=f>\n<tool_call>\n</function>\n</tool_call>\n".to_owned(),
                 calls.to_vec()
@@ -554,16 +629,20 @@ mod tests {
 
     #[test]
     fn a_value_may_contain_the_closing_tag() {
+        // As plain text in two values, and as the token in a third.
         let value = "find(\"</tool_call>\")";
         let reply = format!(
             "{} after",
-            block("f", &[("s", value), ("t", "</tool_call>")])
+            block("f", &[("s", value), ("t", "</tool_call>"), ("u", CLOSE)])
         );
         assert_eq!(
             every_split(&reply),
             (
                 " after".to_owned(),
-                vec![("f".to_owned(), json!({"s": value, "t": "</tool_call>"}))]
+                vec![(
+                    "f".to_owned(),
+                    json!({"s": value, "t": "</tool_call>", "u": "</tool_call>"})
+                )]
             )
         );
     }
@@ -625,7 +704,11 @@ mod tests {
     #[test]
     fn a_block_cut_off_after_a_call_is_delivered_as_content() {
         let cut = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOs";
-        let reply = format!("{}\n{cut}", block("get_weather", &[("city", "Paris")]));
+        let reply = format!(
+            "{}\n{}",
+            block("get_weather", &[("city", "Paris")]),
+            real(cut)
+        );
         assert_eq!(
             every_split(&reply),
             (
@@ -637,7 +720,8 @@ mod tests {
 
     #[test]
     fn generated_replies_split_anywhere_lose_nothing() {
-        const FRAGMENTS: [&str; 13] = [
+        // The tags as plain text, cut and whole, beside the tokens.
+        const FRAGMENTS: [&str; 16] = [
             "word ",
             "1 < 2",
             "\n\n",
@@ -646,6 +730,9 @@ mod tests {
             "<tool_",
             "<tool_call>",
             "</tool_call>",
+            "\u{fdd1}tool_",
+            "\u{fdd1}tool_call>",
+            "\u{fdd1}/tool_call>",
             "<function=f>",
             "</function>",
             "<parameter=a>",
@@ -660,7 +747,9 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) as usize % limit
         };
-        let solid = |text: &str| -> String { text.split_whitespace().collect() };
+        // Without whitespace, each token as its text.
+        let solid =
+            |text: &str| -> String { text.replace('\u{fdd1}', "<").split_whitespace().collect() };
         let mut calls = 0;
         for _ in 0..300 {
             let mut reply = String::new();

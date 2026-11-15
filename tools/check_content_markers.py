@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit OOOO: check marker protection in encode_chat against the real tokenizer.
+"""Units OOOO and UUUU: check marker protection in encode_chat and the marked decode against the real tokenizer.
 
 Run inside the tokenizer image (needs transformers). Prints one PASS/FAIL line per case; exits 1 on any FAIL.
 """
@@ -27,6 +27,50 @@ def report(name, ok, detail=""):
 
 def controls(ids):
     return sum(i >= FIRST_CONTROL for i in ids)
+
+
+def byte_ids(tok, data):
+    """Ids of the single-byte tokens of data, through the ByteLevel byte-to-character table."""
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    others = [b for b in range(256) if b not in printable]
+    table = {**{b: chr(b) for b in printable}, **{b: chr(256 + k) for k, b in enumerate(others)}}
+    return [tok.convert_tokens_to_ids(table[b]) for b in data]
+
+
+def decode_checks(tok):
+    """Unit UUUU: decode marks the four tag tokens and nothing else, and changes no other text."""
+    vocab = tok.get_added_vocab()
+    for tag in tp.TAGS:
+        got = tp.decode(tok, [vocab[tag]])
+        report(f"(e) the {tag} token decodes marked", got == tp.MARK + tag[1:], repr(got))
+        plain = tp.plain_encode(tok, tag)
+        got = tp.decode(tok, plain)
+        report(f"(e) {tag} as plain text decodes unmarked", vocab[tag] not in plain and got == tag, f"{plain} -> {got!r}")
+    for literal in ("a" + tp.MARK + "/think>" + tp.ESC + "1", tp.ESC + "2" + tp.ESC + "22" + tp.MARK + "2"):
+        got = tp.decode(tok, tp.plain_encode(tok, literal))
+        report("(e) a literal mark or escape character is escaped and comes back",
+               tp.MARK not in got and tp.unmark(got) == literal, repr(got))
+    tags = [vocab[tag] for tag in tp.TAGS]
+    for literal in (tp.MARK, tp.ESC):
+        got = tp.decode(tok, tp.plain_encode(tok, literal) + [tags[1]] + tp.plain_encode(tok, literal + "1"))
+        report(f"(e) a literal U+{ord(literal):04X} on both sides of a tag token",
+               got.count(tp.MARK) == 1 and tp.unmark(got) == literal + tp.TAGS[1] + literal + "1", repr(got))
+    skipped = vocab["<|im_end|>"]
+    text = "né 😀 日本語 quoted </think> and <tool_call> here"
+    # Single bytes put a tag token inside a character, where a decode in runs could differ from the whole decode.
+    # A skipped special token follows the tag: it must vanish without moving the split.
+    for name, ids in (("plain text", tp.plain_encode(tok, text)), ("single-byte tokens", byte_ids(tok, text.encode()))):
+        if None in ids:
+            report(f"(e) a tag token at every position of {name}", False, "a byte has no single-byte token")
+            continue
+        bad = []
+        for k in range(len(ids) + 1):
+            mixed = ids[:k] + [tags[k % 4], skipped] + ids[k:] + [tags[(k + 1) % 4]]
+            got = tp.decode(tok, mixed)
+            if got.count(tp.MARK) != 2 or got.replace(tp.MARK, "<") != tok.decode(mixed, skip_special_tokens=True):
+                bad.append(k)
+        report(f"(e) a tag token at every position of {name}: decode is the tokenizer's with the marks put in",
+               not bad, f"positions {bad}")
 
 
 def main():
@@ -124,6 +168,8 @@ def main():
                  "tool_calls": [{"function": {"name": "f", "arguments": {"a" + text: "v"}}}]}], None)
 
         report(f"(c) argument key ending in {partial!r}", controls(key(partial)) == controls(key("X")))
+
+    decode_checks(tok)
 
     sys.exit(1 if failures else 0)
 
