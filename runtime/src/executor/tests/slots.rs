@@ -160,8 +160,9 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// the select launch's arguments left out of the trace and its shared memory mapped
 /// back, the 32-warp digests hold.
 /// And once more when the group size became 16 and the candidate area 8192 (measured on the
-/// GPUs): the scratch allocation's size and the select launch's shared memory are the only
-/// trace inputs that changed; not re-derived by hiding them.
+/// GPUs): the scratch allocation's size and, on select launches, the shared memory and the
+/// `scratch_stride` argument are the only trace inputs that changed (the re-review reproduced
+/// both sets of digests from the two sets of constants).
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();

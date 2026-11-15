@@ -402,17 +402,24 @@ def run_checks(gpu=False):
             base[rng.permutation(visible)[:600]] = -np.inf
             return base
         if name == "negative_nan":  # the lowest key of all: a quarter of the row, whole groups of it
-            row = np.full(visible, -1.0, np.float32)
+            # Distinct scores elsewhere, so the row stays on the prefilter path and a lifted lower
+            # bound changes the selection itself.
+            row = (-1 - rng.random(visible)).astype(np.float32)
             row[: visible // 4].view(np.uint32)[:] = 0xFFFFFFFF
             return row
         low = rng.random(visible).astype(np.float32) * 0.9
         if name in ("at_capacity", "over_capacity"):
             # BLOCK_TOPK - 1 distinct peaks in as many groups, then blocks tied at the lower bound that
             # fill other whole groups: exactly the candidate capacity, or one more.
+            # The last candidate in block order is a peak and group 0 stays below the bound: a kernel
+            # that keeps one candidate too many drops that peak and reads group 0's maximum instead,
+            # which changes the selection.
             tied = capacity - (topk - 1) + (name == "over_capacity")
-            order = rng.permutation(visible // group)
-            low[order[: topk - 1] * group + rng.integers(0, group, topk - 1)] = 10 + rng.permutation(topk - 1)
-            slots = (order[topk - 1 : topk - 1 + -(-tied // group)][:, None] * group + np.arange(group)).reshape(-1)
+            groups = visible // group
+            order = 1 + rng.permutation(groups - 2)
+            peaks = np.concatenate([order[: topk - 2] * group + rng.integers(0, group, topk - 2), [groups * group - 1]])
+            low[peaks] = 10 + rng.permutation(topk - 1)
+            slots = (order[topk - 2 : topk - 2 + -(-tied // group)][:, None] * group + np.arange(group)).reshape(-1)
             low[slots[:tied]] = 2.0
             return low
         if name == "peaks":  # exactly BLOCK_TOPK candidates: one distinct peak in each of BLOCK_TOPK groups

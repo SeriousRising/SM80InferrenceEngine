@@ -210,5 +210,45 @@
    0.575,
    0.59
   ]
+ },
+ "qsa_select_prefilter_microbench_ms_per_launch_5_rows": {
+  "how": "tools/bench_qsa_select.py --variants 16:16384 on GPU 0 beside the live server, head 345024f (BLOCK 4096, 32 warps, SELECT_GROUP 16, 8192 candidates), random scores; tests/test_qsa_kernels.py --gpu passed three times on this build (GPU 0 twice, GPU 1 once)",
+  "tokens": [
+   8000,
+   16000,
+   32000,
+   48000,
+   65536,
+   96000,
+   185000,
+   262000
+  ],
+  "direct": [
+   0.055,
+   0.056,
+   0.105,
+   0.119,
+   0.204,
+   0.303,
+   0.659,
+   0.693
+  ],
+  "prefilter_from_16384_blocks": [
+   0.053,
+   0.057,
+   0.106,
+   0.119,
+   0.205,
+   0.14,
+   0.234,
+   0.219
+  ],
+  "group_choice_at_185000": {
+   "4": 0.319,
+   "8": 0.281,
+   "16": 0.239,
+   "32": 0.235
+  },
+  "tie_heavy_rows_that_overflow_at_185000": 0.61
  }
 }
