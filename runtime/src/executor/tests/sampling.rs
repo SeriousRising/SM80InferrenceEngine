@@ -302,8 +302,353 @@ fn sampled_rows_follow_the_request_and_count_only_its_committed_reply() {
     generator.release(b).unwrap();
 }
 
+/// Queues one drafter step's `lm_topk` downloads: each head row's leading
+/// `(row, logit)` candidates; the rest of a row is row 127 at -inf, a
+/// padding row on the pruned head and never drawn on any.
+fn queue_drafter_topk(drafter: &mtp::BatchedMtpDrafter<'_>, rows: &[&[(i32, f32)]]) {
+    let topk = drafter.executor().topk.as_ref().unwrap();
+    let (mut logits, mut ids) = (Vec::new(), Vec::new());
+    for row in rows {
+        for index in 0..TOP_K_MAX {
+            let (id, logit) = row.get(index).copied().unwrap_or((127, f32::NEG_INFINITY));
+            logits.extend(logit.to_le_bytes());
+            ids.extend(id.to_le_bytes());
+        }
+    }
+    mock::queue_download_contents(topk.logits.address(), logits);
+    mock::queue_download_contents(topk.ids.address(), ids);
+}
+
+fn queue_drafter_ids(drafter: &mtp::BatchedMtpDrafter<'_>, argmax: &[i32]) {
+    mock::queue_download_contents(
+        drafter.executor().scratch.head_argmax.address(),
+        argmax.iter().flat_map(|id| id.to_le_bytes()).collect(),
+    );
+}
+
+/// A batched drafter whose W8A16 head keeps five tokens, most frequent
+/// first, in 128 rows: rows 5..128 are padding.
+const DRAFT_TOKENS: [i32; 5] = [5, 3, 7, 1, 0];
+
+fn pruned_test_drafter(ctx: &Context) -> mtp::BatchedMtpDrafter<'_> {
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let vocab = std::sync::Arc::new(DraftVocab::new(DRAFT_TOKENS.to_vec()).unwrap());
+    assert_eq!(vocab.padded_rows(), 128);
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab),
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let mut executor = load_range(ctx, &package, &directory, &options).unwrap();
+    executor
+        .install_quantized_lm_head(pruned_quantized_lm_head(ctx, 128))
+        .unwrap();
+    mtp::MtpDrafter::new(executor, host)
+        .unwrap()
+        .into_batched()
+        .unwrap()
+}
+
+/// With `--draft-sampling` a drafter step that has a sampled slot launches
+/// `lm_topk` straight after `lm_argmax` over the pruned head's 128 rows
+/// and nothing else new. The sampled slot's drafts are drawn from its
+/// candidates with the padding rows dropped and the others mapped to
+/// token ids, each at the absolute index of the token it stands for; its
+/// greedy neighbour keeps the argmax ids, and a step without a sampled
+/// slot launches what it did before.
 #[test]
-fn sampling_needs_a_final_head_executor() {
+fn sampled_drafter_step_adds_lm_topk_over_its_head_rows_and_draws_mapped_candidates() {
+    use mtp::{DraftBatchInput, TargetMulti};
+    let ctx = context();
+    let mut drafter = pruned_test_drafter(&ctx);
+    let a = drafter.admit().unwrap();
+    let b = drafter.admit().unwrap();
+    let multi = vec![0u16; 2 * HC_WIDTH];
+    // `first` absorbs two rows and `b` one, then both chain to four drafts.
+    let round = |drafter: &mut mtp::BatchedMtpDrafter<'_>, first: Request| {
+        drafter
+            .draft_batched(
+                &[
+                    DraftBatchInput {
+                        request: first,
+                        next_token_ids: &[1, 2],
+                        target_multi: TargetMulti::Host(&multi),
+                    },
+                    DraftBatchInput {
+                        request: b,
+                        next_token_ids: &[3],
+                        target_multi: TargetMulti::Host(&multi[..HC_WIDTH]),
+                    },
+                ],
+                4,
+            )
+            .unwrap()
+    };
+    mock::clear_launches();
+    round(&mut drafter, a);
+    let greedy = head_launches();
+    assert!(greedy.iter().all(|(name, _)| name != "lm_topk_kernel"));
+    assert!(drafter.executor().topk.is_none(), "no buffers yet");
+    assert!(drafter.proposals(a).is_empty());
+
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 9,
+        ..Sampling::GREEDY
+    };
+    drafter.set_sampling(a, sampling).unwrap();
+    // The absorb step: a's rows 0 and 1, b's row 2. Only a's last row is a
+    // draft. Its candidates name head rows: 1 and 0 are tokens 3 and 5, rows
+    // 5 and 127 are padding, row 4 is token 0. Then three chained steps, a's
+    // row first: one candidate each, the last behind a padding row with a
+    // larger logit.
+    let queue_round = |drafter: &mtp::BatchedMtpDrafter<'_>| {
+        queue_drafter_ids(drafter, &[2, 2, 4]);
+        let absorbed = [(1, 1.0_f32), (0, 0.5), (5, 0.5), (127, 0.5), (4, 0.0)];
+        queue_drafter_topk(drafter, &[&[], &absorbed, &[]]);
+        let chained: [&[(i32, f32)]; 3] = [&[(2, 0.0)], &[(3, 0.0)], &[(64, 3.0), (0, 0.0)]];
+        for (candidates, neighbour) in chained.iter().zip([5, 6, 7]) {
+            queue_drafter_ids(drafter, &[2, neighbour]);
+            queue_drafter_topk(drafter, &[candidates, &[]]);
+        }
+    };
+    queue_round(&drafter);
+    mock::clear_launches();
+    let drafts = round(&mut drafter, a);
+    // a's base is 1 from the first round; the two absorbed rows sit at 2 and
+    // 3, so the first draft is the token at 5 and the chain follows.
+    let first = sample::draft(&[1.0, 0.5, 0.0], &[3, 5, 0], &sampling, 5).unwrap();
+    assert_eq!(first.q.len(), 3, "padding rows are no candidates");
+    let one = |position: u64, token: i32| sample::Proposal {
+        position,
+        token,
+        q: vec![(token, 1.0)],
+    };
+    let expected = [first.clone(), one(6, 7), one(7, 1), one(8, 5)];
+    assert_eq!(drafter.proposals(a), expected);
+    assert_eq!(drafts[0], [first.token, 7, 1, 5], "the drawn tokens");
+    assert_eq!(drafts[1], [4, 5, 6, 7], "the greedy neighbour's argmax ids");
+    assert!(drafter.proposals(b).is_empty());
+
+    let sampled = mock::launches();
+    let executor = drafter.executor();
+    let topk = executor.topk.as_ref().unwrap();
+    let topk_at: Vec<usize> = (0..sampled.len())
+        .filter(|index| sampled[*index].name == "lm_topk_kernel")
+        .collect();
+    assert_eq!(topk_at.len(), 4, "one per draft step");
+    for (&at, rows) in topk_at.iter().zip([3, 2, 2, 2]) {
+        assert_eq!(sampled[at].grid, [rows, 1, 1], "one program per head row");
+        assert_eq!(sampled[at - 1].name, "lm_argmax_kernel");
+        assert_eq!(
+            sampled[at].arguments,
+            [
+                executor.scratch.head_logits.address(),
+                topk.logits.address(),
+                topk.ids.address(),
+                128
+            ],
+            "V is the head's row stride"
+        );
+    }
+    let without: Vec<_> = head_launches()
+        .into_iter()
+        .filter(|(name, _)| name != "lm_topk_kernel")
+        .collect();
+    assert_eq!(without, greedy, "lm_topk is the only added launch");
+
+    // The verify step takes the proposals once.
+    assert_eq!(drafter.take_proposals(a), expected);
+    assert!(drafter.take_proposals(a).is_empty());
+    // An absorb rewinds the chain: its slot's proposals go with it.
+    queue_round(&drafter);
+    round(&mut drafter, a);
+    assert_eq!(drafter.proposals(a).len(), 4);
+    drafter.absorb(a, &[6], &multi[..HC_WIDTH]).unwrap();
+    assert!(drafter.proposals(a).is_empty());
+    // A released slot's next request is greedy and starts with none.
+    queue_round(&drafter);
+    round(&mut drafter, a);
+    assert_eq!(drafter.proposals(a).len(), 4);
+    drafter.release(a).unwrap();
+    let reused = drafter.admit().unwrap();
+    assert_eq!(reused.slot_index(), a.slot_index());
+    assert!(drafter.proposals(reused).is_empty());
+    mock::clear_launches();
+    round(&mut drafter, reused);
+    assert_eq!(head_launches(), greedy, "today's launch list");
+    assert!(drafter.proposals(reused).is_empty());
+    drafter.release(reused).unwrap();
+    drafter.release(b).unwrap();
+}
+
+/// One MTP round for `input` alone, serial or pipelined (where the first
+/// call only stages rank 0).
+fn mtp_round_of(
+    backend: &mut crate::serve::engine::BatchedMtpBackend,
+    pipeline: bool,
+    input: (crate::serve::engine::BatchedMtpSlot, i64, Vec<i32>),
+) -> crate::serve::engine::MtpRoundOutcome {
+    use crate::serve::engine::BatchBackend;
+    let inputs = [input];
+    if !pipeline {
+        return backend.mtp_round(&inputs).unwrap().remove(0);
+    }
+    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    backend.mtp_round_pipelined(&inputs).unwrap().remove(0).1
+}
+
+/// The whole path with `--draft-sampling`, serial and pipelined: the
+/// drafts the prefill hand-off and a round draw reach the verify step
+/// that checks them, at the positions the target draws those tokens at,
+/// and the rule decides (target and drafter agree here, so every draft is
+/// accepted, which sample-then-compare would not do). Drafts that are not
+/// the drawn ones fall back to sample-then-compare. With the flag off the
+/// drafter launches no `lm_topk` and keeps no proposal.
+#[test]
+fn drawn_drafts_are_verified_with_their_proposals_and_other_drafts_fall_back() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 2,
+        ..Sampling::GREEDY
+    };
+    // Four equally likely tokens, for the drafter and for the target.
+    let equal: Vec<(i32, f32)> = (4..8).map(|id| (id, 0.0)).collect();
+    let (logits, ids) = ([0.0_f32; 4], [4, 5, 6, 7]);
+    let plain = |position: u64| sample::sample(&logits, &ids, 0, &sampling, position, |_| 0);
+    for (pipeline, draft_sampling) in [(false, true), (true, true), (false, false)] {
+        let says = format!("pipeline={pipeline} draft_sampling={draft_sampling}");
+        mock::reset();
+        let ctx0: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+        let ctx1: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+        let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+        let drafter = batched_test_drafter(ctx1);
+        let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+            .unwrap()
+            .with_draft_sampling(draft_sampling);
+        backend.set_pipeline_mtp(pipeline).unwrap();
+        let a = backend.admit().unwrap();
+        backend.set_sampling(a, sampling, 3).unwrap();
+        let drafter_topk = |backend: &BatchedMtpBackend| {
+            let logits = backend.drafter().executor().scratch.head_logits.address();
+            mock::launches()
+                .into_iter()
+                .filter(|launch| launch.name == "lm_topk_kernel" && launch.arguments[0] == logits)
+                .collect::<Vec<_>>()
+        };
+
+        // The prompt is 3 tokens: the first reply token sits at 3, the drafts at 4..=7.
+        queue_topk(backend.generator(), &[&[], &[], &[(6, 0.0)]]);
+        if draft_sampling {
+            queue_drafter_topk(backend.drafter(), &[&[], &[], &equal]);
+            for _ in 0..3 {
+                queue_drafter_topk(backend.drafter(), &[&equal]);
+            }
+        }
+        mock::clear_launches();
+        let (current, drafts) = backend
+            .prefill_chunk_mtp(a, &[1, 2, 3], None, true)
+            .unwrap();
+        assert_eq!(current, 6, "{says}");
+        if !draft_sampling {
+            assert!(drafter_topk(&backend).is_empty(), "{says}");
+            assert!(backend.drafter().executor().topk.is_none(), "{says}");
+            assert!(backend.drafter().proposals(a.drafter).is_empty());
+            assert_eq!(drafts, [0; 4], "{says}: argmax drafts");
+            backend.release(a).unwrap();
+            continue;
+        }
+        let launches = drafter_topk(&backend);
+        assert_eq!(
+            launches.len(),
+            4,
+            "{says}: the absorb and three chained steps"
+        );
+        assert!(
+            launches
+                .iter()
+                .all(|launch| launch.arguments[3] == VOCAB_SIZE as u64),
+            "{says}: a full-vocabulary draft head"
+        );
+        let expected: Vec<sample::Proposal> = (4..8)
+            .map(|position| sample::draft(&logits, &ids, &sampling, position).unwrap())
+            .collect();
+        assert_eq!(backend.drafter().proposals(a.drafter), expected, "{says}");
+        let tokens: Vec<i32> = expected.iter().map(|proposal| proposal.token).collect();
+        assert_eq!(drafts, tokens, "{says}");
+        let compared: Vec<i32> = (4..8).map(plain).collect();
+        assert_ne!(compared, drafts, "the seed separates the two rules");
+
+        // Round 1: the target's rows equal the drafter's, so p(d) / q(d) is 1
+        // and every draft stays; the bonus row draws plainly (one candidate).
+        queue_verify_argmax(backend.generator(), &[0; 5]);
+        queue_topk(
+            backend.generator(),
+            &[&equal, &equal, &equal, &equal, &[(2, 0.0)]],
+        );
+        queue_drafter_topk(backend.drafter(), &[&[], &[], &[], &[], &equal]);
+        for _ in 0..3 {
+            queue_drafter_topk(backend.drafter(), &[&equal]);
+        }
+        let outcome = mtp_round_of(&mut backend, pipeline, (a, 6, drafts.clone()));
+        assert_eq!(outcome.accepted, 4, "{says}");
+        assert_eq!(
+            outcome.emitted,
+            [tokens.as_slice(), &[2]].concat(),
+            "{says}"
+        );
+        assert!(
+            backend.drafter().proposals(a.drafter).len() == 4,
+            "{says}: the next round's proposals wait in the drafter"
+        );
+
+        // Round 2: the reply continues at 8 with drafts for 9..=12. The first
+        // draft presented is not the one drawn, so every row is a plain draw.
+        let mut other = outcome.next_drafts.clone();
+        other[0] = if other[0] == 4 { 5 } else { 4 };
+        assert_ne!(plain(9), outcome.next_drafts[0], "the seed separates");
+        queue_verify_argmax(backend.generator(), &[0; 5]);
+        queue_topk(
+            backend.generator(),
+            &[&equal, &equal, &equal, &equal, &equal],
+        );
+        let outcome = mtp_round_of(&mut backend, pipeline, (a, 2, other.clone()));
+        let compared: Vec<i32> = (9..14).map(plain).collect();
+        let expected = mtp::greedy_accept(&other, &compared).unwrap();
+        assert_eq!(outcome.emitted, expected.emitted, "{says}");
+        assert_eq!(outcome.accepted, expected.count, "{says}");
+
+        // The slot's next request starts with no proposal and no sampler.
+        backend.release(a).unwrap();
+        let reused = backend.admit().unwrap();
+        assert_eq!(reused.drafter.slot_index(), a.drafter.slot_index());
+        assert!(backend.drafter().proposals(reused.drafter).is_empty());
+        mock::clear_launches();
+        let (current, drafts) = backend
+            .prefill_chunk_mtp(reused, &[1, 2, 3], None, true)
+            .unwrap();
+        mtp_round_of(&mut backend, pipeline, (reused, i64::from(current), drafts));
+        assert!(
+            mock::launches()
+                .iter()
+                .all(|launch| launch.name != "lm_topk_kernel"),
+            "{says}"
+        );
+        backend.release(reused).unwrap();
+    }
+}
+
+#[test]
+fn sampling_needs_a_head_executor() {
     let ctx = context();
     let mut executor = load_with(
         &ctx,
@@ -318,5 +663,8 @@ fn sampling_needs_a_final_head_executor() {
         ..Sampling::GREEDY
     };
     let error = executor.set_sampling(request, warm, 0).unwrap_err();
-    assert!(error.to_string().contains("final_head"), "{error}");
+    assert!(
+        error.to_string().contains("final_head or mtp_head"),
+        "{error}"
+    );
 }

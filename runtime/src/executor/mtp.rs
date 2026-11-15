@@ -10,6 +10,7 @@ use std::time::Instant;
 use crate::host_tensors::HostTensors;
 
 use super::e1::{bf16_to_f32, f32_to_bf16};
+use super::sample::{Proposal, Sampling};
 use super::{
     DecodeRequest, DeviceMultiRows, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE,
     Layer0Executor, MAX_FLAT_ROWS, MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER,
@@ -295,8 +296,11 @@ pub fn draft_next_round_with_hook(
 /// One drafter step's outputs and timings.
 #[derive(Clone, Debug)]
 pub struct DraftStep {
-    /// Draft token per row (device argmax of the selected draft lm_head).
+    /// Draft token per row (device argmax of the selected draft lm_head;
+    /// on a sampled slot the last row's is drawn, see `proposal`).
     pub argmax: Vec<i32>,
+    /// What the last row's token was drawn from (`--draft-sampling`).
+    pub proposal: Option<Proposal>,
     /// Pre-mixer multi rows `[tokens, 10240]` for the next draft step.
     /// Empty from the batched drafter, whose rows stay on device.
     pub multi_bf16: Vec<u16>,
@@ -491,6 +495,7 @@ impl<'ctx> MtpDrafter<'ctx> {
         let commit_seconds = commit_started.elapsed().as_secs_f64();
         Ok(DraftStep {
             argmax: result.argmax.clone(),
+            proposal: None,
             multi_bf16: result.multi_bf16.clone(),
             timing,
             glue_seconds,
@@ -585,6 +590,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             glue: self.glue,
             base_positions: [-1; MAX_REQUESTS],
             round_phases: DraftPhaseTiming::default(),
+            proposals: std::array::from_fn(|_| Vec::new()),
         })
     }
 }
@@ -650,6 +656,10 @@ pub struct BatchedMtpDrafter<'ctx> {
     base_positions: [i64; MAX_REQUESTS],
     /// Decode-round draft phases since the last [`Self::take_round_phases`].
     round_phases: DraftPhaseTiming,
+    /// Per slot, what each draft of its latest chain was drawn from
+    /// (`--draft-sampling`), until the verify step takes them. An absorb
+    /// rewinds the chain and empties its slot's entry.
+    proposals: [Vec<Proposal>; MAX_REQUESTS],
 }
 
 impl<'ctx> BatchedMtpDrafter<'ctx> {
@@ -667,6 +677,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             glue: MtpGlue::from_host(host)?,
             base_positions: [-1; MAX_REQUESTS],
             round_phases: DraftPhaseTiming::default(),
+            proposals: std::array::from_fn(|_| Vec::new()),
         })
     }
 
@@ -688,18 +699,43 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             return Err(error);
         }
         self.base_positions[request.slot_index()] = -1;
+        self.proposals[request.slot_index()].clear();
         Ok(request)
+    }
+
+    /// Draws `request`'s drafts from the drafter's distribution from now
+    /// until its release (`--draft-sampling`, docs/sampling.md): its
+    /// temperature, top-k and top-p, no penalties.
+    pub fn set_sampling(
+        &mut self,
+        request: Request,
+        sampling: Sampling,
+    ) -> Result<(), ExecutorError> {
+        // The drafter applies no penalties: a reply start no token reaches
+        // keeps its sampler's counts empty.
+        self.executor.set_sampling(request, sampling, usize::MAX)
+    }
+
+    /// The proposals behind the drafts of `request`'s latest chain, in
+    /// draft order, for the verify step that checks those drafts. Empty
+    /// for a greedy slot; shorter than the chain when a row had no
+    /// distribution to draw from.
+    pub fn take_proposals(&mut self, request: Request) -> Vec<Proposal> {
+        std::mem::take(&mut self.proposals[request.slot_index()])
     }
 
     /// Forks `source`'s drafter slot and `base_position` into a fresh slot.
     pub fn fork(&mut self, source: Request) -> Result<Request, ExecutorError> {
         let request = self.executor.fork(source)?;
         self.base_positions[request.slot_index()] = self.base_positions[source.slot_index()];
+        self.proposals[request.slot_index()].clear();
         Ok(request)
     }
 
     pub fn release(&mut self, request: Request) -> Result<(), ExecutorError> {
-        self.executor.release(request)
+        self.executor.release(request)?;
+        self.proposals[request.slot_index()].clear();
+        Ok(())
     }
 
     pub fn base_position(&self, request: Request) -> i64 {
@@ -718,6 +754,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     #[cfg(test)]
     pub(crate) fn base_positions(&self) -> &[i64] {
         &self.base_positions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proposals(&self, request: Request) -> &[Proposal] {
+        &self.proposals[request.slot_index()]
     }
 
     /// One committed flattened drafter step: every `(request, token_ids,
@@ -800,6 +841,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|result| DraftStep {
                 argmax: result.argmax.clone(),
+                proposal: result.proposal.clone(),
                 multi_bf16: Vec::new(),
                 timing: timing.clone(),
                 glue_seconds,
@@ -852,6 +894,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         for input in inputs {
             let base = self.base_positions[input.request.slot_index()];
             self.executor.rewind(input.request, base)?;
+            self.proposals[input.request.slot_index()].clear();
         }
         let rows: Vec<(Request, &[i64], TargetMulti<'_>)> = inputs
             .iter()
@@ -941,7 +984,8 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|(_, step)| vec![*step.argmax.last().expect("checked rows")])
             .collect();
-        for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
+        for ((request, step), tokens) in absorbed.iter().zip(&drafts) {
+            self.proposals[request.slot_index()].extend(step.proposal.clone());
             on_draft(*request, tokens);
         }
         let mut phases = DraftPhaseTiming::default();
@@ -957,8 +1001,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             }
             let steps = self.step_rows_batched(&rows, false)?;
             phases.add_step(&steps[0]);
-            for (tokens, step) in drafts.iter_mut().zip(steps) {
+            for (((request, _), tokens), step) in absorbed.iter().zip(&mut drafts).zip(steps) {
                 tokens.push(step.argmax[0]);
+                self.proposals[request.slot_index()].extend(step.proposal);
             }
             for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
                 on_draft(*request, tokens);
@@ -1099,6 +1144,7 @@ mod tests {
     fn draft_phase_timing_sums_steps_and_averages_per_call() {
         let step = DraftStep {
             argmax: Vec::new(),
+            proposal: None,
             multi_bf16: Vec::new(),
             timing: StepTiming {
                 stage_inputs_seconds: 0.002,

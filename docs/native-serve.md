@@ -106,6 +106,14 @@ check: `docs/sampling.md`.
 - **`--allow-nongreedy-as-greedy`** keeps its meaning: every sampling
   field is accepted unchecked and the reply is decoded greedily. It
   overrides `--temperature`. Use it for A/B runs against sampling.
+- **`--draft-sampling`** (Unit SSSS, default off, only with
+  `--max-batch` > 1 and `--mtp K`; ignored with a notice otherwise): a
+  sampled request's MTP drafts are drawn from the drafter's own
+  distribution and verified with the speculative-sampling rule, so more
+  of them can be accepted. The reply keeps the target's distribution.
+  A seeded reply with the flag on is not the flag-off reply for the
+  same seed; greedy requests are unaffected. Not measured on the GPUs
+  yet. Rule, proof and GPU steps: `docs/sampling.md`.
 
 `n > 1`, `stop`, `logprobs`, `response_format`, and a `tool_choice` of
 `"required"` or a named function are 400s too (unsupported, not

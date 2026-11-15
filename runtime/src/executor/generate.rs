@@ -530,6 +530,9 @@ fn mtp_rank1_finish(
             (Vec::new(), copy)
         }
     };
+    for (request, slot) in pending.requests.iter().zip(&job.drafter_slots) {
+        rank1.set_draft_proposals(request.rank1, drafter.take_proposals(*slot))?;
+    }
     let batch1: Vec<DecodeRequest> = pending
         .requests
         .iter()
@@ -1929,6 +1932,16 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     ) -> Result<(), ExecutorError> {
         self.rank1
             .set_sampling(request.rank1, sampling, reply_start)
+    }
+
+    /// Hands `request` the proposals its next verify step's drafts were
+    /// drawn from ([`BatchedMtpDrafter::take_proposals`]).
+    pub fn set_draft_proposals(
+        &mut self,
+        request: BatchedRequest,
+        proposals: Vec<super::sample::Proposal>,
+    ) -> Result<(), ExecutorError> {
+        self.rank1.set_draft_proposals(request.rank1, proposals)
     }
 
     /// Best-effort page-in of this request's next verify rows while its

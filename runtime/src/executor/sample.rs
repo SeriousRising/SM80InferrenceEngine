@@ -44,37 +44,53 @@ fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Independent uniform streams of one seed: the numbers one token position
+/// can need (docs/sampling.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// A token drawn straight from the target's distribution.
+    Plain,
+    /// A draft token drawn from the drafter's distribution.
+    Draft,
+    /// The accept test of a drawn draft.
+    Accept,
+    /// The token that replaces a rejected draft.
+    Residual,
+}
+
 /// The uniform draw in `[0, 1)` for the token at absolute `position` of a
 /// sequence (prompt tokens included): splitmix64 output number `position`
-/// of the stream `seed` names. A function of the two only, so batching,
-/// draft alignment and prefix-cache hits cannot change a reply.
-pub fn uniform(seed: u64, position: u64) -> f64 {
+/// of the stream that `seed` and `stream` name. A function of the three
+/// only, so batching and prefix-cache hits cannot change a reply.
+pub fn uniform(seed: u64, position: u64, stream: Stream) -> f64 {
+    // Plain is salt 0: the values requests drew before streams existed.
+    let salt = match stream {
+        Stream::Plain => 0,
+        Stream::Draft => 0xD1B5_4A32_D192_ED03,
+        Stream::Accept => 0x8CB9_2BA7_2F3D_8DD7,
+        Stream::Residual => 0xABC9_8388_FB8F_AC03,
+    };
     let state =
-        mix(seed).wrapping_add(position.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        mix(seed ^ salt).wrapping_add(position.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     (mix(state) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// The token at absolute `position`, drawn from one head row. `logits`
-/// and `ids` are the row's candidates in `lm_topk` order, `argmax` is the
-/// device argmax of the row, and `count(id)` is how often the reply so
-/// far contains `id`.
+/// The tokens one draw of a head row can return, most likely first, each
+/// with its weight, and the weights' sum. None for a greedy request and
+/// for a row whose largest logit is not finite (a NaN row, or nothing but
+/// infinities).
 ///
 /// Order: repetition penalty (divide a positive logit, multiply a
 /// negative one), presence and frequency penalties, temperature, top-k,
-/// top-p (the shortest descending prefix whose mass reaches `top_p`),
-/// then an inverse-CDF draw. A greedy request, and a row whose largest
-/// logit is not finite (a NaN row, or nothing but infinities), takes
-/// `argmax`, which is what greedy decoding emits for it.
-pub fn sample(
+/// top-p (the shortest descending prefix whose mass reaches `top_p`).
+fn nucleus(
     logits: &[f32],
     ids: &[i32],
-    argmax: i32,
     sampling: &Sampling,
-    position: u64,
     count: impl Fn(i32) -> u32,
-) -> i32 {
+) -> Option<(Vec<(i32, f64)>, f64)> {
     if sampling.is_greedy() || !logits.first().is_some_and(|top| top.is_finite()) {
-        return argmax;
+        return None;
     }
     let mut scored: Vec<(f64, i32)> = logits
         .iter()
@@ -112,15 +128,135 @@ pub fn sample(
             break;
         }
     }
-    let mut draw = uniform(sampling.seed, position) * mass;
-    for (weight, (_, id)) in weights[..nucleus].iter().zip(&scored) {
+    let kept = scored[..nucleus]
+        .iter()
+        .zip(&weights)
+        .map(|((_, id), weight)| (*id, *weight))
+        .collect();
+    Some((kept, mass))
+}
+
+/// Inverse-CDF draw over `weights`, which sum to `mass`.
+fn pick(weights: &[(i32, f64)], mass: f64, uniform: f64) -> i32 {
+    let mut draw = uniform * mass;
+    for (id, weight) in weights {
         if draw < *weight {
             return *id;
         }
         draw -= weight;
     }
-    // Rounding left the draw at the end of the nucleus.
-    scored[nucleus - 1].1
+    // Rounding left the draw at the end.
+    weights[weights.len() - 1].0
+}
+
+/// The token at absolute `position`, drawn from one head row. `logits`
+/// and `ids` are the row's candidates in `lm_topk` order, `argmax` is the
+/// device argmax of the row, and `count(id)` is how often the reply so
+/// far contains `id`.
+///
+/// The draw is inverse-CDF over the row's `nucleus`. A greedy request,
+/// and a row whose largest logit is not finite, takes `argmax`, which is
+/// what greedy decoding emits for it.
+pub fn sample(
+    logits: &[f32],
+    ids: &[i32],
+    argmax: i32,
+    sampling: &Sampling,
+    position: u64,
+    count: impl Fn(i32) -> u32,
+) -> i32 {
+    verify(logits, ids, argmax, sampling, position, count, None)
+}
+
+/// A draft token for one position and the distribution it was drawn from
+/// (`--draft-sampling`, docs/sampling.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proposal {
+    /// Absolute index of the token the draft stands for.
+    pub position: u64,
+    pub token: i32,
+    /// Every token the draw could have returned, with its probability.
+    pub q: Vec<(i32, f64)>,
+}
+
+/// Draws the draft for the token at absolute `position` from one drafter
+/// head row: the request's temperature, top-k and top-p, no penalties.
+/// None where [`sample`] would take the argmax.
+pub fn draft(logits: &[f32], ids: &[i32], sampling: &Sampling, position: u64) -> Option<Proposal> {
+    let (weights, mass) = nucleus(logits, ids, sampling, |_| 0)?;
+    Some(Proposal {
+        position,
+        token: pick(
+            &weights,
+            mass,
+            uniform(sampling.seed, position, Stream::Draft),
+        ),
+        q: weights
+            .iter()
+            .map(|(id, weight)| (*id, weight / mass))
+            .collect(),
+    })
+}
+
+/// [`sample`] for a verify row. With the `proposal` its draft came from,
+/// this is the speculative-sampling rule: keep the draft `d` with
+/// probability `min(1, p(d) / q(d))`, otherwise return a draw from the
+/// normalised `max(p - q, 0)`, which is never `d`. The returned token is
+/// distributed as `p`, the row's own distribution, for any `q`.
+pub fn verify(
+    logits: &[f32],
+    ids: &[i32],
+    argmax: i32,
+    sampling: &Sampling,
+    position: u64,
+    count: impl Fn(i32) -> u32,
+    proposal: Option<&Proposal>,
+) -> i32 {
+    let Some((weights, mass)) = nucleus(logits, ids, sampling, count) else {
+        return argmax;
+    };
+    let Some(proposal) = proposal else {
+        return pick(
+            &weights,
+            mass,
+            uniform(sampling.seed, position, Stream::Plain),
+        );
+    };
+    let draft = proposal.token;
+    let of = |candidates: &[(i32, f64)], id: i32| {
+        candidates
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map_or(0.0, |(_, weight)| *weight)
+    };
+    let others: Vec<(i32, f64)> = weights
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != draft)
+        .collect();
+    // With no other token p is all on the draft, and the test below can only pass.
+    if others.is_empty()
+        || uniform(sampling.seed, position, Stream::Accept) * of(&proposal.q, draft)
+            < of(&weights, draft) / mass
+    {
+        return draft;
+    }
+    let mut residual: Vec<(i32, f64)> = others
+        .iter()
+        .map(|(id, weight)| (*id, weight / mass - of(&proposal.q, *id)))
+        .filter(|(_, weight)| *weight > 0.0)
+        .collect();
+    // A rejection means p(d) < q(d), so some other token has p > q; only rounding
+    // can leave none, and then p without the draft stands in.
+    if residual.is_empty() {
+        residual = others;
+    }
+    let total = residual.iter().map(|(_, weight)| weight).sum();
+    pick(
+        &residual,
+        total,
+        uniform(sampling.seed, position, Stream::Residual),
+    )
 }
 
 /// Whether `logits` and `ids` are what `lm_topk` must write for the row
@@ -155,6 +291,9 @@ pub struct SlotSampler {
     /// cannot tell prompt tokens from reply tokens; the index can.
     reply_start: u64,
     counts: HashMap<i32, u32>,
+    /// The proposals behind the drafts of the slot's next verify step
+    /// (`--draft-sampling`); empty otherwise.
+    proposals: Vec<Proposal>,
 }
 
 impl SlotSampler {
@@ -163,7 +302,18 @@ impl SlotSampler {
             sampling,
             reply_start,
             counts: HashMap::new(),
+            proposals: Vec::new(),
         }
+    }
+
+    pub fn sampling(&self) -> &Sampling {
+        &self.sampling
+    }
+
+    /// Hands over the proposals the slot's next verify step's drafts were
+    /// drawn from, in draft order. They are used by that step only.
+    pub fn set_proposals(&mut self, proposals: Vec<Proposal>) {
+        self.proposals = proposals;
     }
 
     /// The reply tokens among `inputs`, whose first sits at absolute index `at`.
@@ -176,6 +326,12 @@ impl SlotSampler {
     /// token the step feeds, row by row, the first at absolute index `at`;
     /// row `r` yields the token at `at + r + 1` and counts the reply
     /// tokens among `inputs[..=r]` (the current token, then the drafts).
+    ///
+    /// When the drafts fed (`inputs[1..]`) are exactly the stashed
+    /// proposals' tokens at their positions, each draft's row applies the
+    /// speculative-sampling rule ([`verify`]). Otherwise every row is a
+    /// plain draw, which is exact for any draft once the caller accepts
+    /// only equal tokens.
     pub fn rows(
         &self,
         logits: &[f32],
@@ -185,13 +341,19 @@ impl SlotSampler {
         at: u64,
         first: usize,
     ) -> Vec<i32> {
+        let proposed = inputs.len() == self.proposals.len() + 1
+            && self.proposals.iter().zip(&inputs[1..]).zip(at + 1..).all(
+                |((proposal, fed), position)| {
+                    i64::from(proposal.token) == *fed && proposal.position == position
+                },
+            );
         argmax
             .iter()
             .enumerate()
             .map(|(row, &argmax)| {
                 let step_row = first + row;
                 let fed = self.reply(&inputs[..inputs.len().min(step_row + 1)], at);
-                sample(
+                verify(
                     &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX],
                     &ids[row * TOP_K_MAX..(row + 1) * TOP_K_MAX],
                     argmax,
@@ -201,14 +363,16 @@ impl SlotSampler {
                         self.counts.get(&id).copied().unwrap_or(0)
                             + fed.iter().filter(|fed| **fed == i64::from(id)).count() as u32
                     },
+                    self.proposals.get(step_row).filter(|_| proposed),
                 )
             })
             .collect()
     }
 
     /// Counts the reply tokens among a step's committed inputs, the first
-    /// of which sits at absolute index `at`.
+    /// of which sits at absolute index `at`, and drops the step's proposals.
     pub fn commit(&mut self, tokens: &[i64], at: u64) {
+        self.proposals.clear();
         for token in self.reply(tokens, at) {
             *self.counts.entry(*token as i32).or_insert(0) += 1;
         }
@@ -406,15 +570,334 @@ mod tests {
     }
 
     #[test]
-    fn the_draw_depends_on_the_seed_and_on_the_position() {
-        let draws: Vec<f64> = (0..64).map(|position| uniform(1, position)).collect();
+    fn the_draw_depends_on_the_seed_the_position_and_the_stream() {
+        let plain = |seed, position| uniform(seed, position, Stream::Plain);
+        let draws: Vec<f64> = (0..64).map(|position| plain(1, position)).collect();
         assert!(draws.iter().all(|draw| (0.0..1.0).contains(draw)));
         let mut distinct = draws.clone();
         distinct.sort_by(f64::total_cmp);
         distinct.dedup();
         assert_eq!(distinct.len(), draws.len(), "one seed, 64 positions");
-        assert_ne!(uniform(1, 5), uniform(2, 5));
-        assert_eq!(uniform(1, 5), uniform(1, 5));
+        assert_ne!(plain(1, 5), plain(2, 5));
+        assert_eq!(plain(1, 5), plain(1, 5));
+        // The plain stream is the generator from before streams existed: these
+        // bits were recorded on main at 25dd519, so seeded replies keep their tokens.
+        for (seed, position, bits) in [
+            (0, 0, 0x3fec_4415_072f_63b9_u64),
+            (1, 5, 0x3fe3_1087_e915_296f),
+            (11, 13, 0x3fe9_fc10_9c10_4f2d),
+            (u64::MAX, 262_143, 0x3fe5_b0c3_57a9_79fd),
+            (0xDEAD_BEEF, 1 << 40, 0x3fe5_3633_40ca_25b4),
+        ] {
+            assert_eq!(plain(seed, position).to_bits(), bits, "{seed} {position}");
+        }
+        // One position, four numbers.
+        let mut streams: Vec<f64> = [
+            Stream::Plain,
+            Stream::Draft,
+            Stream::Accept,
+            Stream::Residual,
+        ]
+        .iter()
+        .flat_map(|stream| (0..64).map(|position| uniform(1, position, *stream)))
+        .collect();
+        streams.sort_by(f64::total_cmp);
+        streams.dedup();
+        assert_eq!(streams.len(), 4 * 64);
+    }
+
+    /// One `lm_topk` row holding `probabilities` (token id, probability) at
+    /// temperature 1: 64 candidates, the unused ones id 0 at -inf.
+    fn row(probabilities: &[(i32, f64)]) -> (Vec<f32>, Vec<i32>) {
+        let mut sorted = probabilities.to_vec();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut logits = vec![f32::NEG_INFINITY; TOP_K_MAX];
+        let mut ids = vec![0; TOP_K_MAX];
+        for (index, (id, probability)) in sorted.iter().enumerate() {
+            logits[index] = probability.ln() as f32;
+            ids[index] = *id;
+        }
+        (logits, ids)
+    }
+
+    /// Hand-written (p, q) pairs for the speculative-sampling rule.
+    type Pair = (&'static str, Vec<(i32, f64)>, Vec<(i32, f64)>);
+    fn pairs() -> Vec<Pair> {
+        vec![
+            (
+                "q far from p",
+                vec![(1, 0.7), (2, 0.2), (3, 0.1)],
+                vec![(1, 0.05), (2, 0.15), (3, 0.8)],
+            ),
+            (
+                "q misses part of p's support",
+                vec![(1, 0.5), (2, 0.3), (3, 0.2)],
+                vec![(1, 0.6), (2, 0.4)],
+            ),
+            (
+                "drafts with p(d) = 0",
+                vec![(1, 0.6), (2, 0.4)],
+                vec![(2, 0.3), (3, 0.5), (4, 0.2)],
+            ),
+            (
+                "q is one token of p",
+                vec![(1, 0.25), (2, 0.75)],
+                vec![(1, 1.0)],
+            ),
+            (
+                "q is one token outside p",
+                vec![(1, 0.25), (2, 0.75)],
+                vec![(9, 1.0)],
+            ),
+            (
+                "q equals p",
+                vec![(1, 0.5), (2, 0.3), (3, 0.2)],
+                vec![(1, 0.5), (2, 0.3), (3, 0.2)],
+            ),
+            ("p is one token", vec![(1, 1.0)], vec![(1, 0.4), (2, 0.6)]),
+        ]
+    }
+
+    /// The rule is exact for any q: drawing the draft from q and verifying
+    /// it against p emits tokens with p's frequencies. Token by token the
+    /// accepted branch carries min(p, q) and the rejected branch
+    /// max(p - q, 0), so the acceptance rate is sum(min(p, q)); a rejected
+    /// row never reports its draft.
+    #[test]
+    fn a_drawn_draft_verified_by_the_rule_keeps_the_target_distribution() {
+        let seeds = 40_000;
+        // Standard deviations are below 0.0025 (40,000 draws); the tolerance is 0.015.
+        for (name, p, q) in pairs() {
+            let (p_logits, p_ids) = row(&p);
+            let (q_logits, q_ids) = row(&q);
+            let of = |pairs: &[(i32, f64)], id: i32| {
+                pairs
+                    .iter()
+                    .find(|(candidate, _)| *candidate == id)
+                    .map_or(0.0, |(_, probability)| *probability)
+            };
+            let mut drafted = HashMap::new();
+            let mut accepted = HashMap::new();
+            let mut rejected = HashMap::new();
+            for seed in 0..seeds {
+                let sampling = Sampling { seed, ..warm(1.0) };
+                // The verify row's input sits at 99, so it yields the token at 100.
+                let proposal = draft(&q_logits, &q_ids, &sampling, 100).unwrap();
+                let token = proposal.token;
+                *drafted.entry(token).or_insert(0.0) += 1.0 / seeds as f64;
+                let mut sampler = SlotSampler::new(sampling, 0);
+                sampler.set_proposals(vec![proposal]);
+                let emitted = sampler.rows(
+                    &p_logits,
+                    &p_ids,
+                    &[p_ids[0]],
+                    &[50, i64::from(token)],
+                    99,
+                    0,
+                )[0];
+                // The accept test, redone from the hand-written numbers; draws at
+                // the boundary are left to the frequencies below.
+                let (ratio, target) = (
+                    uniform(seed, 100, Stream::Accept) * of(&q, token),
+                    of(&p, token),
+                );
+                if ratio > target + 1e-6 {
+                    assert_ne!(emitted, token, "{name}: a rejected draft is not emitted");
+                } else if ratio < target - 1e-6 {
+                    assert_eq!(emitted, token, "{name}: an accepted draft is emitted");
+                }
+                let branch = if emitted == token {
+                    &mut accepted
+                } else {
+                    &mut rejected
+                };
+                *branch.entry(emitted).or_insert(0.0) += 1.0 / seeds as f64;
+            }
+            let mut ids: Vec<i32> = p.iter().chain(&q).map(|(id, _)| *id).collect();
+            ids.sort();
+            ids.dedup();
+            let mut rate = 0.0;
+            for id in ids {
+                let (p, q) = (of(&p, id), of(&q, id));
+                let says = format!("{name}, token {id}: {accepted:?} {rejected:?}");
+                assert!(close(drafted.get(&id), q), "{says}: drafts follow q");
+                assert!(close(accepted.get(&id), p.min(q)), "{says}: accepted");
+                assert!(
+                    close(rejected.get(&id), (p - q).max(0.0)),
+                    "{says}: rejected"
+                );
+                let emitted = accepted.get(&id).unwrap_or(&0.0) + rejected.get(&id).unwrap_or(&0.0);
+                assert!(close(Some(&emitted), p), "{says}: emitted follows p");
+                rate += p.min(q);
+            }
+            let measured: f64 = accepted.values().sum();
+            assert!(
+                close(Some(&measured), rate),
+                "{name}: acceptance {measured}"
+            );
+        }
+    }
+
+    /// The draft for the token at a position is the inverse-CDF draw with
+    /// that position's number of the draft stream, over the request's
+    /// temperature, top-k and top-p without penalties, and the proposal
+    /// keeps what could have been drawn.
+    #[test]
+    fn the_draft_draw_uses_the_draft_stream_at_the_tokens_position() {
+        // Four equal candidates: the draw is the quarter the number falls in.
+        let (logits, ids) = ([0.0_f32; 4], [10, 11, 12, 13]);
+        let mut differs_from_plain = false;
+        for seed in 0..200 {
+            let sampling = Sampling { seed, ..warm(1.0) };
+            for position in [0, 7, 262_143] {
+                let quarter = |stream| 10 + (uniform(seed, position, stream) * 4.0).floor() as i32;
+                let proposal = draft(&logits, &ids, &sampling, position).unwrap();
+                assert_eq!(proposal.token, quarter(Stream::Draft));
+                assert_eq!(proposal.position, position);
+                assert_eq!(proposal.q, [(10, 0.25), (11, 0.25), (12, 0.25), (13, 0.25)]);
+                differs_from_plain |= quarter(Stream::Draft) != quarter(Stream::Plain);
+            }
+        }
+        assert!(differs_from_plain, "the seeds separate the two streams");
+        // Probabilities 0.5, 0.25, 0.125, 0.125: top-k 2 leaves 2/3 and 1/3,
+        // top-p 0.5 the first alone, and a colder draw sharpens them.
+        let logits = [0.0, -(2.0_f32.ln()), -(4.0_f32.ln()), -(4.0_f32.ln())];
+        let q = |sampling: Sampling| draft(&logits, &ids, &sampling, 3).unwrap().q;
+        let top2 = q(Sampling {
+            top_k: 2,
+            ..warm(1.0)
+        });
+        assert_eq!(top2.len(), 2);
+        assert!((top2[0].1 - 2.0 / 3.0).abs() < 1e-6 && top2[0].0 == 10);
+        let half = q(Sampling {
+            top_p: 0.5,
+            ..warm(1.0)
+        });
+        assert_eq!(half, [(10, 1.0)]);
+        assert!((q(warm(0.5))[0].1 - 16.0 / 22.0).abs() < 1e-6);
+        // A penalty is the target's business: the draft's q ignores it.
+        let penalized = Sampling {
+            presence_penalty: 100.0,
+            repetition_penalty: 3.0,
+            ..warm(1.0)
+        };
+        assert_eq!(q(penalized), q(warm(1.0)));
+        // No distribution, no proposal: the caller keeps the argmax draft.
+        assert_eq!(draft(&logits, &ids, &Sampling::GREEDY, 3), None);
+        assert_eq!(draft(&[f32::NAN, 0.0], &[1, 2], &warm(1.0), 3), None);
+        assert_eq!(draft(&[], &[], &warm(1.0), 3), None);
+    }
+
+    /// A verify step applies the rule only to drafts that are exactly the
+    /// stashed proposals at their positions; the bonus row, a step fed other
+    /// drafts, and every step after the commit draw plainly.
+    #[test]
+    fn slot_rows_use_proposals_only_for_the_drafts_they_were_drawn_as() {
+        let sampling = Sampling {
+            seed: 21,
+            ..warm(1.0)
+        };
+        // Five equal rows over tokens 1..=4; the drafter prefers 4.
+        let p: Vec<(i32, f64)> = (1..=4).map(|id| (id, 0.25)).collect();
+        let (row_logits, row_ids) = row(&p);
+        let (logits, ids) = (row_logits.repeat(5), row_ids.repeat(5));
+        let (q_logits, q_ids) = row(&[(4, 0.97), (3, 0.01), (2, 0.01), (1, 0.01)]);
+        let at = 40;
+        let proposals: Vec<Proposal> = (0..4)
+            .map(|draft_index| draft(&q_logits, &q_ids, &sampling, at + 1 + draft_index).unwrap())
+            .collect();
+        let mut inputs = vec![9_i64];
+        inputs.extend(proposals.iter().map(|proposal| i64::from(proposal.token)));
+        let plain_at = |at: u64| -> Vec<i32> {
+            (0..5)
+                .map(|row| sample(&row_logits, &row_ids, 1, &sampling, at + 1 + row, |_| 0))
+                .collect()
+        };
+        let plain = plain_at(at);
+        let ruled: Vec<i32> = (0..4)
+            .map(|row| {
+                let proposal = Some(&proposals[row as usize]);
+                verify(
+                    &row_logits,
+                    &row_ids,
+                    1,
+                    &sampling,
+                    at + 1 + row,
+                    |_| 0,
+                    proposal,
+                )
+            })
+            .collect();
+        assert_ne!(
+            ruled,
+            plain[..4],
+            "the seed separates the rule from a plain draw"
+        );
+
+        let mut sampler = SlotSampler::new(sampling, 0);
+        let rows = |sampler: &SlotSampler, inputs: &[i64], at: u64| {
+            sampler.rows(&logits, &ids, &[1; 5], inputs, at, 0)
+        };
+        assert_eq!(rows(&sampler, &inputs, at), plain, "no proposals");
+        sampler.set_proposals(proposals.clone());
+        let got = rows(&sampler, &inputs, at);
+        assert_eq!(got[..4], ruled, "each draft's row applies the rule");
+        assert_eq!(got[4], plain[4], "the bonus row has no draft");
+        // Another draft, another position, or another count: plain draws.
+        let mut other = inputs.clone();
+        other[2] += 1;
+        assert_eq!(rows(&sampler, &other, at), plain, "a draft differs");
+        assert_eq!(
+            rows(&sampler, &inputs, at + 1),
+            plain_at(at + 1),
+            "a position differs"
+        );
+        assert_eq!(
+            sampler.rows(&logits, &ids, &[1; 4], &inputs[..4], at, 0),
+            plain[..4],
+            "fewer drafts than proposals"
+        );
+        sampler.set_proposals(proposals[..3].to_vec());
+        assert_eq!(
+            rows(&sampler, &inputs, at),
+            plain,
+            "fewer proposals than drafts"
+        );
+        // The commit ends the proposals' step.
+        sampler.set_proposals(proposals);
+        sampler.commit(&inputs[..1], at);
+        assert_eq!(rows(&sampler, &inputs, at), plain, "after the commit");
+    }
+
+    /// Penalties shape p on a row with a proposal as on any other row.
+    #[test]
+    fn penalties_still_apply_to_the_target_of_a_proposed_row() {
+        let (logits, ids) = row(&[(7, 0.6), (8, 0.4)]);
+        let run = |presence_penalty: f32| -> HashMap<i32, u32> {
+            let mut emitted = HashMap::new();
+            for seed in 0..400 {
+                let sampling = Sampling {
+                    seed,
+                    presence_penalty,
+                    ..warm(1.0)
+                };
+                let mut sampler = SlotSampler::new(sampling, 0);
+                sampler.set_proposals(vec![Proposal {
+                    position: 31,
+                    token: 7,
+                    q: vec![(7, 1.0)],
+                }]);
+                // The current token is 7, so the row counts one 7 in the reply.
+                let token = sampler.rows(&logits, &ids, &[7], &[7, 7], 30, 0)[0];
+                *emitted.entry(token).or_insert(0) += 1;
+            }
+            emitted
+        };
+        // Unpenalized, p(7) = 0.6 against q(7) = 1: accepted six times in ten.
+        let free = run(0.0);
+        assert!((200..280).contains(&free[&7]), "{free:?}");
+        // Penalized, p(7) is nothing: every draft is rejected for 8.
+        assert_eq!(run(100.0), HashMap::from([(8, 400)]));
     }
 
     /// Sample-then-compare keeps the target distribution: over many seeds

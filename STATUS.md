@@ -1,5 +1,19 @@
 # Status — 2026-11-05
 
+## 2026-11-15: sampled MTP drafts (Unit SSSS, PR open, CPU checks only)
+
+`sm80-serve --max-batch N --mtp K --draft-sampling` draws a sampled request's drafts from the drafter's own distribution and verifies them with the speculative-sampling rule. **Not measured on the GPUs yet: no acceptance or tok/s number exists for it.** Default off. Method and proof: `docs/sampling.md`, "Sampled drafts".
+
+- **Why:** with sampling on, the drafts were still the drafter's argmax and a draft was accepted only when the target's sampled token equalled it: 1.69 accepted of 4 on agent traffic, and 2.15 to 2.18 on the bench prompts against 2.30 to 2.31 under greedy decoding. A fixed draft cannot be accepted more often than the target's probability of that token.
+- **The rule:** the draft `d` is drawn from the drafter's `q`; the verify row keeps it with probability `min(1, p(d) / q(d))` and otherwise emits a draw from the normalised `max(p - q, 0)`. The emitted token has the target's distribution `p` for any `q`, and the acceptance rate is `sum(min(p, q))`.
+- **No kernel change.** A drafter step with a sampled request launches the existing `lm_topk` over its own head rows (a separate CUDA graph bucket) and downloads 64 candidates a row. On a pruned draft head the padding rows are dropped and the rest mapped to token ids on the host.
+- **Random numbers** are `uniform(seed, position, stream)` with four streams (plain, draft, accept, residual). The plain stream keeps its old values.
+- **Off is unchanged:** no `lm_topk` on the drafter, argmax drafts, sample-then-compare. Seeded replies of the mock backend equal the ones recorded on main before this unit in all nine scheduling modes.
+- **On:** a seeded reply differs from the flag-off one. It is the same alone, repeated, beside other requests, in a start group, after a prefix-cache hit and after a cancelled request (mock backend).
+- **Fallback:** a verify step whose drafts are not exactly the drawn ones samples each row and accepts only equal tokens, as before.
+- **Checks, CPU only:** `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `python3 -m unittest discover -s tests`. Statistical test of the rule on seven hand-written `(p, q)` pairs, 40,000 seeds each, tolerance 0.015 per token. Mutations: inverted accept ratio, replacement drawn from `p`, draft drawn on the plain stream; each fails a test.
+- **Not checked:** anything on the device. `lm_topk` has not run at the draft head's 65,536 rows (the GPU kernel test now includes that shape), and `--check-topk` covers the target's head only. A sampled request's prefill absorbs also launch `lm_topk` on the drafter; that cost is not measured.
+
 ## 2026-11-15: stop on `<|im_start|>`, OpenAI's context error (Unit RRRR, PR open, CPU checks only)
 
 Two server fixes for agent harnesses that reach `sm80-serve` through an OpenAI-compatible gateway. Contract: `docs/native-serve.md`.

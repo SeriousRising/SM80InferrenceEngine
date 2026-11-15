@@ -326,10 +326,11 @@ def run_topk_checks(gpu=False):
 
     rng = np.random.default_rng(20261114)
     # (vocab, BLOCK_V, TILES, CANDIDATES): a small shape with a partial last tile, one with
-    # more picks than lanes, and (GPU only, slow in the interpreter) the production shape.
+    # more picks than lanes, and (GPU only, slow in the interpreter) the production shapes:
+    # the target's vocabulary and the 65,536-row draft head that --draft-sampling scans.
     shapes = [(200, 64, 4, 8), (5000, 32, 256, 64)]
     if gpu:
-        shapes.append((248320, 4096, 64, 64))
+        shapes += [(248320, 4096, 64, 64), (65536, 4096, 64, 64)]
     for vocab, block, tiles, topk in shapes:
         rows = rng.standard_normal((9, vocab)).astype(np.float32) * 4.0
         rows[1] = np.round(rows[1])  # many exact ties
