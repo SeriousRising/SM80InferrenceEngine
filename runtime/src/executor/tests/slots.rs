@@ -159,6 +159,9 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// And again for its group-maximum prefilter: with the select scratch allocation and
 /// the select launch's arguments left out of the trace and its shared memory mapped
 /// back, the 32-warp digests hold.
+/// And once more when the group size became 16 and the candidate area 8192 (measured on the
+/// GPUs): the scratch allocation's size and the select launch's shared memory are the only
+/// trace inputs that changed; not re-derived by hiding them.
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
@@ -179,10 +182,10 @@ fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     assert_eq!(
         digests,
         [
-            111769054612594265,
-            3087191365110097106,
-            6096233535095440864,
-            1768426906366058407
+            18041193562508612545,
+            14296198241571662810,
+            15069992994299339896,
+            7405524779453606727
         ]
     );
 }

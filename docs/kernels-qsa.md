@@ -90,9 +90,9 @@ If pass B counts more blocks than `SELECT_CANDIDATES` (many blocks tie at `floor
 | Build constant | Value | Meaning |
 |---|---:|---|
 | `BLOCK` | 4096 | scores per loop iteration, with 32 warps (it was 1024 and 4 warps) |
-| `SELECT_GROUP` | 8 | blocks per group maximum; must divide `BLOCK` |
+| `SELECT_GROUP` | 16 | blocks per group maximum; must divide `BLOCK` |
 | `PREFILTER_MIN` | 16384 | visible blocks (65,536 positions) from which the prefilter runs |
-| `SELECT_CANDIDATES` | 4096 | candidate capacity; 512 groups of 8 fit exactly when no group maxima tie |
+| `SELECT_CANDIDATES` | 8192 | candidate capacity; 512 groups of 16 fit exactly when no group maxima tie |
 
 At 185,000 positions (46,250 blocks, 12 iterations a pass) the direct search runs 408 loop iterations and the prefilter 133: 12 each for passes A, B and C, 64 for the maxima and 33 for the candidates.
 
@@ -131,6 +131,6 @@ docker run --rm --gpus '"device=0"' --entrypoint /opt/v/bin/python -v "$REPO:/re
 
 - The QSA kernels passed `tests/test_qsa_kernels.py --gpu` on SM80 (JIT builds; selections and cache writes exact, worst abs errors q 0.022, attention 0.014, k_cache 0.031). The AOT cubins and the native layer step have not been compared with the capture yet. The `--gpu` check uses JIT builds of the same source and constexprs, not the AOT cubins.
 - The over-budget path is unverified against vLLM: no capture reaches 2,049 positions. vLLM's `persistent_topk` order is not reproduced (it does not change the attention), and at fp32 near-ties native and vLLM can pick different blocks.
-- `qsa_select` on the GPU (`baselines/2026-11-15-decode-depth.json`): the direct search with `BLOCK` 1024 and 4 warps took 1.705 ms per 5-row launch at 185,000 positions; with `BLOCK` 4096 and 32 warps 0.659 ms. The direct search reads the score row 34 times. The prefilter build is not measured yet and has not run on a GPU; `tools/bench_qsa_select.py` times it beside the direct search for several `SELECT_GROUP:PREFILTER_MIN` choices. Scores containing NaN are ordered by their bits in every regime and are not covered by a test.
+- `qsa_select` on the GPU (`baselines/2026-11-15-decode-depth.json`): the direct search with `BLOCK` 1024 and 4 warps took 1.705 ms per 5-row launch at 185,000 positions; with `BLOCK` 4096 and 32 warps 0.659 ms. The direct search reads the score row 34 times. The prefilter (group 16, 8192 candidates) takes 0.138 / 0.124 / 0.239 / 0.223 ms at 65,536 / 96,000 / 185,000 / 262,000 positions on random scores (`tools/bench_qsa_select.py`, GPU 0 beside the live server); below about 65,000 positions the direct search is faster, which is where `PREFILTER_MIN` sits. Rows whose candidates overflow cost the prefilter plus the direct search (0.61 ms at 185,000). `tests/test_qsa_kernels.py --gpu` passed four times on the two cards before the constants changed and must be rerun for this build. Real score rows are not random: if the best blocks cluster in few groups the candidates grow, up to the capacity; the end-to-end run is the check. Scores containing NaN are ordered by their bits in every regime; one NaN pattern (all ones, the lowest key) is in the test because the first version of the prefilter lost it in the group maxima and then wrote past the selection row (found in review). The device scores are sums of ReLU outputs, so they are never negative.
 - Attention uses 255 registers per thread with 4 warps, and `default_splits` is untuned.
 - The cos/sin table is computed in f32 by Rust and NumPy (`powf`/`cos`). vLLM computes it in torch; BF16 rounding can differ in rare lanes.

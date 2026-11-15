@@ -325,9 +325,11 @@ def qsa_select_kernel(
                 bits = _ordered_bits(tl.load(scores + columns, mask=live, other=0.0))
                 best = tl.max(tl.where(live, bits, -2147483648), axis=1)
                 first = start + groups * SELECT_GROUP
+                # Back to the score with that key. Not `_ordered_bits`: its zero rule would turn the
+                # lowest key (a negative NaN of all ones) into 0.0 and lift the lower bound.
                 tl.store(
                     maxima + first // SELECT_GROUP,
-                    _ordered_bits(best.to(tl.float32, bitcast=True)).to(tl.float32, bitcast=True),
+                    tl.where(best >= 0, best, best ^ 0x7FFFFFFF).to(tl.float32, bitcast=True),
                     mask=first < visible,
                 )
             # Other warps read these stores next; nothing else orders a store before a later load.
@@ -367,8 +369,14 @@ def qsa_select_kernel(
             tie_rank = ties_seen + tl.cumsum(tie, axis=0) - tie
             take = ((live & (key > threshold)) | ((tie != 0) & (tie_rank < ties_needed))).to(tl.int32)
             destination = written + tl.cumsum(take, axis=0) - take
+            # `destination` stays below BLOCK_TOPK when the cutoff is right; the bound keeps a wrong
+            # one from writing past the row.
             for member in tl.static_range(RATIO):
-                tl.store(output + destination * RATIO + member, columns * RATIO + member, mask=take != 0)
+                tl.store(
+                    output + destination * RATIO + member,
+                    columns * RATIO + member,
+                    mask=(take != 0) & (destination < BLOCK_TOPK),
+                )
             written += tl.sum(take, axis=0)
             ties_seen += tl.sum(tie, axis=0)
         tail_start = visible * RATIO

@@ -401,7 +401,20 @@ def run_checks(gpu=False):
             base[rng.permutation(visible)[:600]] = np.inf
             base[rng.permutation(visible)[:600]] = -np.inf
             return base
+        if name == "negative_nan":  # the lowest key of all: a quarter of the row, whole groups of it
+            row = np.full(visible, -1.0, np.float32)
+            row[: visible // 4].view(np.uint32)[:] = 0xFFFFFFFF
+            return row
         low = rng.random(visible).astype(np.float32) * 0.9
+        if name in ("at_capacity", "over_capacity"):
+            # BLOCK_TOPK - 1 distinct peaks in as many groups, then blocks tied at the lower bound that
+            # fill other whole groups: exactly the candidate capacity, or one more.
+            tied = capacity - (topk - 1) + (name == "over_capacity")
+            order = rng.permutation(visible // group)
+            low[order[: topk - 1] * group + rng.integers(0, group, topk - 1)] = 10 + rng.permutation(topk - 1)
+            slots = (order[topk - 1 : topk - 1 + -(-tied // group)][:, None] * group + np.arange(group)).reshape(-1)
+            low[slots[:tied]] = 2.0
+            return low
         if name == "peaks":  # exactly BLOCK_TOPK candidates: one distinct peak in each of BLOCK_TOPK groups
             groups = rng.permutation(visible // group)[:topk]
             low[groups * group + rng.integers(0, group, topk)] = 10 + rng.permutation(topk)
@@ -409,8 +422,8 @@ def run_checks(gpu=False):
             chosen = rng.permutation(visible)[:2400]
             low[chosen[:2000]] = 2.0
             low[chosen[2000:]] = 3 + rng.permutation(400)
-        elif name == "overflow":  # 5,000 blocks tied at the lower bound, then 300 better ones after them
-            low[:5000] = 1.0
+        elif name == "overflow":  # more blocks tied at the lower bound than the candidates hold, then 300 better ones
+            low[: capacity + 904] = 1.0
             low[-300:] = 2 + rng.permutation(300)
         else:
             raise AssertionError(name)
@@ -428,6 +441,7 @@ def run_checks(gpu=False):
         (46250, 0, "normal"), (46250, 3, "cutoff_ties"), (max_blocks - 1, 3, "normal"), (max_blocks, 0, "ties"),
         (prefilter_min, 2, "equal"), (17000, 3, "zeros"), (prefilter_min, 0, "overflow"),
         (40000, 1, "overflow"), (max_blocks, 0, "equal"),
+        (prefilter_min, 0, "negative_nan"), (40000, 2, "at_capacity"), (40000, 3, "over_capacity"),
     ]
     rows = len(cases)
     positions = np.array([visible * 4 + extra - 1 for visible, extra, _ in cases], np.int32)

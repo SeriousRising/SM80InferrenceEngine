@@ -23,8 +23,8 @@ pub const SELECTION_STRIDE: usize = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO
 pub const MAX_SPLITS: u32 = 16;
 /// `qsa_select` build constants that size its scratch: blocks per group maximum and the
 /// candidate capacity (checked against the manifest at load).
-pub const SELECT_GROUP: usize = 8;
-pub const SELECT_CANDIDATES: usize = 4096;
+pub const SELECT_GROUP: usize = 16;
+pub const SELECT_CANDIDATES: usize = 8192;
 const LOWRANK: usize = 320;
 const DOWN_INJECT_ROWS: usize = 336;
 const EXPERTS: usize = 512;

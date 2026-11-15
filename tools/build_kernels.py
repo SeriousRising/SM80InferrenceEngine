@@ -538,7 +538,7 @@ def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
             },
             {
                 "BLOCK_TOPK": 512, "RATIO": 4, "SEL_STRIDE": 2052, "BLOCK": 4096,
-                "SELECT_GROUP": 8, "PREFILTER_MIN": 16384, "SELECT_CANDIDATES": 4096,
+                "SELECT_GROUP": 16, "PREFILTER_MIN": 16384, "SELECT_CANDIDATES": 8192,
             },
             32, 2, "(M, 1, 1)",
         ),
