@@ -32,7 +32,7 @@ use crate::executor::{
 use super::lookup_shadow::{LookupShadow, LookupTotals};
 use super::openai::ApiError;
 use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
-use crate::executor::sample::{Sampling, sample};
+use crate::executor::sample::{Proposal, Sampling, draft, verify};
 
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
 #[derive(Clone)]
@@ -62,6 +62,8 @@ pub struct EngineConfig {
     pub check_topk: bool,
     /// `sm80-serve --lookup-shadow` (docs/lookup-shadow.md).
     pub lookup_shadow: bool,
+    /// `sm80-serve --draft-sampling` (docs/sampling.md).
+    pub draft_sampling: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -91,6 +93,7 @@ impl Default for EngineConfig {
             options: ExecutorOptions::default(),
             check_topk: false,
             lookup_shadow: false,
+            draft_sampling: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -1827,6 +1830,10 @@ pub struct BatchedMtpBackend {
     /// never changes group while its slot lives. A retained slot
     /// (`retain`) has no entry.
     groups: [Option<(Request, u8)>; MAX_REQUESTS],
+    /// `--draft-sampling`: a sampled request's drafts are drawn from the
+    /// drafter's distribution and verified with the speculative-sampling
+    /// rule (docs/sampling.md). Default off.
+    draft_sampling: bool,
 }
 
 impl BatchedMtpBackend {
@@ -1850,7 +1857,15 @@ impl BatchedMtpBackend {
             live_slots: 0,
             pipeline: MtpPipelineState::Disabled,
             groups: [None; MAX_REQUESTS],
+            draft_sampling: false,
         })
+    }
+
+    /// Enables sampled drafts (`--draft-sampling`). Default off keeps
+    /// argmax drafts and the sample-then-compare verify.
+    pub fn with_draft_sampling(mut self, enabled: bool) -> Self {
+        self.draft_sampling = enabled;
+        self
     }
 
     /// Enables pipelined batched MTP (`--pp-pipeline-mtp`): two
@@ -2039,9 +2054,16 @@ impl BatchBackend for BatchedMtpBackend {
         sampling: Sampling,
         reply_start: usize,
     ) -> Result<(), ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         self.generator
             .set_sampling(slot.target, sampling, reply_start)
-            .map_err(|e| ApiError::internal(e.to_string()))
+            .map_err(internal)?;
+        if self.draft_sampling {
+            self.drafter
+                .set_sampling(slot.drafter, sampling)
+                .map_err(internal)?;
+        }
+        Ok(())
     }
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
@@ -2203,6 +2225,14 @@ impl BatchBackend for BatchedMtpBackend {
             .iter()
             .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
             .collect();
+        // The proposals behind each request's drafts go to its verify rows
+        // (empty unless `--draft-sampling` drew them).
+        for (slot, _, _) in inputs {
+            let proposals = self.drafter.take_proposals(slot.drafter);
+            self.generator
+                .set_draft_proposals(slot.target, proposals)
+                .map_err(internal)?;
+        }
         let verify_started = std::time::Instant::now();
         self.timing.round_started(verify_started);
         let (verified, verify_timing) = self
@@ -3717,7 +3747,8 @@ pub fn native_batched_engine(
         Some(drafter) => {
             let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
             let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
-                .with_pipeline_mtp(pipeline_mtp);
+                .with_pipeline_mtp(pipeline_mtp)
+                .with_draft_sampling(config.draft_sampling);
             Ok(Box::new(
                 BatchedScheduler::new(
                     backend,
@@ -3777,6 +3808,8 @@ pub struct FakeSlot {
     pub absorbed_next: Option<i64>,
     /// Set by `set_sampling`; None is greedy.
     pub sampling: Option<Sampling>,
+    /// What `drafts` were drawn from (`draft_sampling`); empty otherwise.
+    pub proposals: Vec<Proposal>,
 }
 
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
@@ -3785,12 +3818,17 @@ pub struct FakeSlot {
 /// ASCII, then `eos_token` last), so solo and batched runs must agree
 /// token for token. A sampled slot draws each token with the real
 /// sampler among that token and its two successors, keyed like the
-/// executor by the seed and the token's absolute position. Call counters
-/// witness that decode steps really batch and that releases really happen.
+/// executor by the seed and the token's absolute position. With
+/// `draft_sampling` a sampled slot's drafts are drawn too, from the same
+/// candidates in the opposite order of preference, and verified with the
+/// real rule. Call counters witness that decode steps really batch and
+/// that releases really happen.
 pub struct FakeBatchBackend {
     pub eos_token: i32,
     /// MTP drafts per round; 0 (the default) keeps plain greedy decode.
     pub mtp: usize,
+    /// `--draft-sampling` (docs/sampling.md).
+    pub draft_sampling: bool,
     /// 1-indexed prefill/decode call that fails once (error-path tests).
     pub fail_prefill_on_call: Option<usize>,
     pub fail_decode_on_call: Option<usize>,
@@ -3868,6 +3906,7 @@ impl Default for FakeBatchBackend {
         Self {
             eos_token: super::tokenizer::MOCK_EOS,
             mtp: 0,
+            draft_sampling: false,
             fail_prefill_on_call: None,
             fail_decode_on_call: None,
             fail_mtp_on_call: None,
@@ -3928,27 +3967,41 @@ impl FakeBatchBackend {
         33 + (hash % 90) as i32
     }
 
+    /// The target's candidates for one token: the greedy token and its two
+    /// successors, most likely first, or the EOS alone.
+    fn candidates(eos_token: i32, prompt: &[i64], generation: usize) -> (Vec<f32>, Vec<i32>) {
+        let greedy = Self::token(eos_token, prompt, generation);
+        if greedy == eos_token {
+            (vec![0.0], vec![greedy])
+        } else {
+            (vec![1.0, 0.5, 0.0], vec![greedy, greedy + 1, greedy + 2])
+        }
+    }
+
     /// `token` for a slot with `sampling`: the reply keeps its length, and
     /// each token before the EOS is drawn among the greedy one and its two
-    /// successors.
+    /// successors; with the `proposal` its draft came from, by the
+    /// speculative-sampling rule.
     fn slot_token(
         eos_token: i32,
         prompt: &[i64],
         generation: usize,
         sampling: Option<&Sampling>,
+        proposal: Option<&Proposal>,
     ) -> i32 {
-        let greedy = Self::token(eos_token, prompt, generation);
-        match sampling {
-            Some(sampling) if greedy != eos_token => sample(
-                &[1.0, 0.5, 0.0],
-                &[greedy, greedy + 1, greedy + 2],
-                greedy,
-                sampling,
-                (prompt.len() + generation) as u64,
-                |_| 0,
-            ),
-            _ => greedy,
-        }
+        let Some(sampling) = sampling else {
+            return Self::token(eos_token, prompt, generation);
+        };
+        let (logits, ids) = Self::candidates(eos_token, prompt, generation);
+        verify(
+            &logits,
+            &ids,
+            ids[0],
+            sampling,
+            (prompt.len() + generation) as u64,
+            |_| 0,
+            proposal,
+        )
     }
 
     fn free_slot(&self) -> Result<(), ApiError> {
@@ -4012,21 +4065,38 @@ impl FakeBatchBackend {
         round: usize,
         drafts: usize,
         sampling: Option<&Sampling>,
-    ) -> Vec<i32> {
+        draft_sampling: bool,
+    ) -> (Vec<i32>, Vec<Proposal>) {
+        // Drawn drafts: one per position from the drafter's distribution,
+        // keyed like the executor's by the token's absolute position.
+        if let (true, Some(sampling)) = (draft_sampling, sampling) {
+            let proposals: Option<Vec<Proposal>> = (generation..generation + drafts)
+                .map(|generation| {
+                    let (mut logits, ids) = Self::candidates(eos_token, prompt, generation);
+                    logits.reverse();
+                    draft(&logits, &ids, sampling, (prompt.len() + generation) as u64)
+                })
+                .collect();
+            if let Some(proposals) = proposals {
+                return (proposals.iter().map(|p| p.token).collect(), proposals);
+            }
+        }
         let seed = prompt.iter().fold(0usize, |acc, id| {
             acc.wrapping_add(id.unsigned_abs() as usize)
         });
         let planned = (seed + round) % (drafts + 1);
-        (0..drafts)
+        let drafts = (0..drafts)
             .map(|index| {
-                let target = Self::slot_token(eos_token, prompt, generation + index, sampling);
+                let target =
+                    Self::slot_token(eos_token, prompt, generation + index, sampling, None);
                 if index < planned {
                     target
                 } else {
                     target + 1000
                 }
             })
-            .collect()
+            .collect();
+        (drafts, Vec::new())
     }
 }
 
@@ -4056,6 +4126,7 @@ impl BatchBackend for FakeBatchBackend {
                 round: 0,
                 absorbed_next: None,
                 sampling: None,
+                proposals: Vec::new(),
             },
         );
         Ok(slot)
@@ -4080,6 +4151,7 @@ impl BatchBackend for FakeBatchBackend {
         }
         let mut copy = fake.clone();
         copy.sampling = None;
+        copy.proposals.clear();
         self.free_slot()?;
         let slot = self.next_slot;
         self.next_slot += 1;
@@ -4125,7 +4197,13 @@ impl BatchBackend for FakeBatchBackend {
             .get_mut(&slot)
             .ok_or_else(|| ApiError::internal("fake backend prefill on a released slot"))?;
         fake.prompt.extend_from_slice(token_ids);
-        let token = Self::slot_token(self.eos_token, &fake.prompt, 0, fake.sampling.as_ref());
+        let token = Self::slot_token(
+            self.eos_token,
+            &fake.prompt,
+            0,
+            fake.sampling.as_ref(),
+            None,
+        );
         fake.last_output = Some(token);
         Ok(token)
     }
@@ -4162,6 +4240,7 @@ impl BatchBackend for FakeBatchBackend {
                 &fake.prompt,
                 fake.decode_count,
                 fake.sampling.as_ref(),
+                None,
             );
             fake.last_output = Some(token);
             next.push(token);
@@ -4209,6 +4288,7 @@ impl BatchBackend for FakeBatchBackend {
         self.prefill_log.push((slot, token_ids.len()));
         let eos = self.eos_token;
         let drafts = self.mtp;
+        let draft_sampling = self.draft_sampling;
         let fake = self
             .slots
             .get_mut(&slot)
@@ -4224,7 +4304,7 @@ impl BatchBackend for FakeBatchBackend {
         fake.absorbed_next = next_first;
         fake.absorb_calls += 1;
         fake.prompt.extend_from_slice(token_ids);
-        let token = Self::slot_token(eos, &fake.prompt, 0, fake.sampling.as_ref());
+        let token = Self::slot_token(eos, &fake.prompt, 0, fake.sampling.as_ref(), None);
         if next_first.is_some() {
             return Ok((token, Vec::new()));
         }
@@ -4232,12 +4312,14 @@ impl BatchBackend for FakeBatchBackend {
         fake.generation = 1;
         fake.position = fake.prompt.len() as i64 - 1;
         fake.round = 0;
-        let drafted = if want_drafts {
-            Self::make_drafts(eos, &fake.prompt, 1, 0, drafts, fake.sampling.as_ref())
+        let (drafted, proposals) = if want_drafts {
+            let sampling = fake.sampling.as_ref();
+            Self::make_drafts(eos, &fake.prompt, 1, 0, drafts, sampling, draft_sampling)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         fake.drafts = drafted.clone();
+        fake.proposals = proposals;
         Ok((token, drafted))
     }
 
@@ -4306,9 +4388,12 @@ impl BatchBackend for FakeBatchBackend {
         }
         let eos = self.eos_token;
         let draft_count = self.mtp;
+        let draft_sampling = self.draft_sampling;
         let mut outcomes = Vec::with_capacity(inputs.len());
         for (slot, _, drafts) in inputs {
             let fake = self.slots.get_mut(slot).expect("validated slot");
+            // The presented drafts are the slot's own (validated above), so its
+            // proposals, when it has any, are theirs; the bonus row has none.
             let target: Vec<i32> = (0..=draft_count)
                 .map(|index| {
                     Self::slot_token(
@@ -4316,6 +4401,7 @@ impl BatchBackend for FakeBatchBackend {
                         &fake.prompt,
                         fake.generation + index,
                         fake.sampling.as_ref(),
+                        fake.proposals.get(index),
                     )
                 })
                 .collect();
@@ -4326,15 +4412,17 @@ impl BatchBackend for FakeBatchBackend {
             fake.generation += accepted.emitted.len();
             fake.last_output = Some(*accepted.emitted.last().expect("round emits"));
             fake.round += 1;
-            let next_drafts = Self::make_drafts(
+            let (next_drafts, proposals) = Self::make_drafts(
                 eos,
                 &fake.prompt,
                 fake.generation,
                 fake.round,
                 draft_count,
                 fake.sampling.as_ref(),
+                draft_sampling,
             );
             fake.drafts = next_drafts.clone();
+            fake.proposals = proposals;
             outcomes.push(MtpRoundOutcome {
                 emitted: accepted.emitted,
                 accepted: accepted.count,
@@ -8131,6 +8219,188 @@ mod tests {
         run_to_idle(&mut engine, &mut outputs);
         assert_eq!(engine.backend().live_slots(), 0);
         outputs.remove(&1).expect("solo output").0
+    }
+
+    /// `sampled_solo` on a backend with `--draft-sampling`.
+    fn drafted_scheduler(max_batch: usize, mode: Mode, overlap: bool) -> MockBatchedEngine {
+        let mut engine = overlap_scheduler(max_batch, mode, overlap);
+        engine.backend_mut().draft_sampling = true;
+        engine
+    }
+
+    fn drafted_solo(prompt: &[i64], sampling: Sampling, mode: Mode, overlap: bool) -> Vec<i32> {
+        let mut engine = drafted_scheduler(1, mode, overlap);
+        engine
+            .submit_sampled(1, prompt.to_vec(), 64, sampling)
+            .unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(engine.backend().live_slots(), 0);
+        outputs.remove(&1).expect("solo output").0
+    }
+
+    /// Without `--draft-sampling` a seeded reply is the one it was before
+    /// the flag existed: these were recorded on main at 25dd519.
+    #[test]
+    fn seeded_replies_without_draft_sampling_are_the_ones_from_before_it() {
+        let short = branch_prompts(9, 1).remove(0);
+        let long = branch_prompts(23, 1).remove(0);
+        let recorded = [
+            (1, [52, 51, 55, 46, 97, 256], [79, 58, 60, 86, 50, 256]),
+            (2, [51, 51, 53, 46, 97, 256], [80, 56, 59, 86, 49, 256]),
+            (7, [53, 50, 55, 47, 97, 256], [80, 58, 59, 86, 49, 256]),
+        ];
+        for (mode, overlap) in sampling_modes() {
+            for (seed, short_reply, long_reply) in recorded {
+                let says = format!("{mode:?} overlap={overlap} seed={seed}");
+                assert_eq!(
+                    sampled_solo(&short, warm(seed), mode, overlap),
+                    short_reply,
+                    "{says}"
+                );
+                assert_eq!(
+                    sampled_solo(&long, warm(seed), mode, overlap),
+                    long_reply,
+                    "{says}"
+                );
+            }
+        }
+    }
+
+    /// With `--draft-sampling` a sampled reply is still a function of its
+    /// prompt and seed: the same alone, repeated, and beside other requests
+    /// in every mode, each token one the target can draw at its position.
+    /// The drafts are really drawn (the replies differ from the flag-off
+    /// ones where a mode drafts), and greedy requests keep their replies.
+    #[test]
+    fn drawn_drafts_give_a_seeded_reply_alone_repeated_and_beside_others() {
+        let prompts = branch_prompts(9, 2);
+        for (mode, overlap) in sampling_modes() {
+            let says = format!("{mode:?} overlap={overlap}");
+            let greedy = mode_solo(&prompts[0], 64, mode).0.0;
+            let solo: Vec<Vec<i32>> = (0..8)
+                .map(|seed| drafted_solo(&prompts[0], warm(seed), mode, overlap))
+                .collect();
+            for (seed, reply) in (0..).zip(&solo) {
+                assert_eq!(
+                    *reply,
+                    drafted_solo(&prompts[0], warm(seed), mode, overlap),
+                    "{says}: seed {seed} repeated"
+                );
+                assert_eq!(reply.len(), greedy.len(), "{says}");
+                assert!(
+                    reply
+                        .iter()
+                        .zip(&greedy)
+                        .all(|(token, greedy)| (0..3).contains(&(token - greedy))),
+                    "{says}: {reply:?} is outside the target's candidates"
+                );
+            }
+            let plain: Vec<Vec<i32>> = (0..8)
+                .map(|seed| sampled_solo(&prompts[0], warm(seed), mode, overlap))
+                .collect();
+            assert_eq!(solo != plain, mode.mtp > 0, "{says}: drafts are drawn");
+
+            let mut engine = drafted_scheduler(5, mode, overlap);
+            engine.submit(1, prompts[1].clone(), 64).unwrap();
+            for (id, seed) in [(2, 1), (3, 2), (4, 1)] {
+                engine
+                    .submit_sampled(id, prompts[0].clone(), 64, warm(seed))
+                    .unwrap();
+            }
+            engine.submit(5, prompts[0].clone(), 64).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&2].0, solo[1], "{says}");
+            assert_eq!(outputs[&3].0, solo[2], "{says}");
+            assert_eq!(outputs[&4].0, solo[1], "{says}: same seed, same reply");
+            assert_eq!(outputs[&5].0, greedy, "{says}: greedy beside sampled");
+            assert_eq!(
+                outputs[&1].0,
+                mode_solo(&prompts[1], 64, mode).0.0,
+                "{says}"
+            );
+            assert_eq!(engine.backend().live_slots(), 0, "{says}");
+        }
+    }
+
+    /// With `--draft-sampling`, start-group members, a prefix-cache hit and
+    /// a request that follows a cancelled one all reply as they do alone:
+    /// no proposal outlives its request or crosses to another.
+    #[test]
+    fn drawn_drafts_keep_start_groups_cache_hits_and_cancels_clean() {
+        for (mode, overlap) in sampling_modes() {
+            if mode.mtp == 0 {
+                continue;
+            }
+            let says = format!("{mode:?} overlap={overlap}");
+            let prompts = branch_prompts(23, 3);
+            let samplings = [warm(1), Sampling::GREEDY, warm(2)];
+            let mut members = group_of(&prompts, &[64, 64, 64]);
+            for (member, sampling) in members.iter_mut().zip(samplings) {
+                member.sampling = sampling;
+            }
+            let mut engine = drafted_scheduler(3, mode, overlap);
+            engine.submit_group(members, &[23]).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(engine.backend().fork_calls, 2, "{says}");
+            for (index, (prompt, sampling)) in prompts.iter().zip(samplings).enumerate() {
+                assert_eq!(
+                    outputs[&(index as u64 + 1)].0,
+                    drafted_solo(prompt, sampling, mode, overlap),
+                    "{says}: member {index}"
+                );
+            }
+            assert_eq!(engine.backend().live_slots(), 0, "{says}");
+
+            // The same prompt twice: the second forks the retained prefix.
+            let mut engine = drafted_scheduler(2, mode, overlap).with_prefix_cache(1);
+            let alone = drafted_solo(&prompts[0], warm(7), mode, overlap);
+            for id in [1, 2] {
+                let cached = engine
+                    .submit_sampled(id, prompts[0].clone(), 64, warm(7))
+                    .unwrap();
+                assert_eq!(cached > 0, id == 2, "{says}");
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                assert_eq!(outputs[&id].0, alone, "{says}: request {id}");
+            }
+
+            // A request cancelled at any point, then its seed again.
+            let again = drafted_solo(&prompts[0], warm(3), mode, overlap);
+            for steps in 0..8 {
+                let mut engine = drafted_scheduler(2, mode, overlap);
+                for (id, seed) in [(1, 3), (2, 4)] {
+                    engine
+                        .submit_sampled(id, prompts[0].clone(), 64, warm(seed))
+                        .unwrap();
+                }
+                let mut events = Vec::new();
+                for _ in 0..steps {
+                    engine.step(&mut events).unwrap();
+                }
+                engine.cancel(1).unwrap();
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                assert_eq!(engine.backend().live_slots(), 0, "{says} {steps}");
+                if steps == 0 {
+                    assert_eq!(
+                        outputs[&2].0,
+                        drafted_solo(&prompts[0], warm(4), mode, overlap),
+                        "{says}: the survivor is unaffected"
+                    );
+                }
+                engine
+                    .submit_sampled(3, prompts[0].clone(), 64, warm(3))
+                    .unwrap();
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                assert_eq!(outputs[&3].0, again, "{says}: after a cancel at {steps}");
+                let backend = engine.backend();
+                assert_eq!(backend.released, backend.admitted + backend.fork_calls);
+            }
+        }
     }
 
     /// A sampled reply is a function of its prompt and seed: the same alone

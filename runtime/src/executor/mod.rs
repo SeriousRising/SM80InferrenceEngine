@@ -1555,6 +1555,9 @@ pub struct GenerationRequestOutput {
     pub multi_bf16: Vec<u16>,
     /// Top-2 logit margin per input token; empty unless `head_margins`.
     pub margins: Vec<TokenMargin>,
+    /// On a sampled drafter slot, what the last row's token was drawn from
+    /// (`--draft-sampling`); that token replaces the row's argmax id.
+    pub proposal: Option<sample::Proposal>,
 }
 
 #[derive(Clone, Debug)]
@@ -3839,6 +3842,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// (docs/sampling.md): every generation step that includes it also
     /// launches `lm_topk`, and its output tokens are drawn on the host. A
     /// greedy `sampling` changes nothing. A fork does not inherit it.
+    ///
+    /// On the MTP drafter (`--draft-sampling`) the token drawn is the last
+    /// row's draft, from the drafter's own candidates without penalties,
+    /// and the step reports the [`sample::Proposal`] behind it.
     pub fn set_sampling(
         &mut self,
         request: Request,
@@ -3847,9 +3854,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
-        if !self.final_head {
+        if !self.head_active() || !self.kernels.contains_key("lm_topk") {
             return Err(ExecutorError::InvalidBatch(
-                "sampling needs a final_head executor".to_owned(),
+                "sampling needs a final_head or mtp_head executor and a kernel set with lm_topk"
+                    .to_owned(),
             ));
         }
         if sampling.is_greedy() {
@@ -3870,6 +3878,39 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.samplers[index] = Some(sample::SlotSampler::new(sampling, reply_start as u64));
         Ok(())
+    }
+
+    /// Hands a sampled `request` the proposals its next verify step's
+    /// drafts were drawn from (`SlotSampler::rows`). A greedy request
+    /// keeps none.
+    pub fn set_draft_proposals(
+        &mut self,
+        request: Request,
+        proposals: Vec<sample::Proposal>,
+    ) -> Result<(), ExecutorError> {
+        let index = self.validate_request(request)?;
+        if let Some(sampler) = &mut self.samplers[index] {
+            sampler.set_proposals(proposals);
+        }
+        Ok(())
+    }
+
+    /// One drafter head row's `lm_topk` candidates as token ids. A pruned
+    /// head's padding rows are copies of row 0, not tokens: they are
+    /// dropped, and the other rows map through the draft vocabulary.
+    fn draft_candidates(&self, logits: &[f32], rows: &[i32]) -> (Vec<f32>, Vec<i32>) {
+        let vocab = self
+            .draft_vocab
+            .as_ref()
+            .filter(|_| self.draft_head == DraftHead::W8a16);
+        logits
+            .iter()
+            .zip(rows)
+            .filter_map(|(logit, row)| match vocab {
+                Some(vocab) => Some((*logit, *vocab.ids().get(*row as usize)?)),
+                None => Some((*logit, *row)),
+            })
+            .unzip()
     }
 
     pub fn committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
@@ -4207,12 +4248,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
             // A sampled request's tokens replace its argmax ids here, the one
             // place every token source reads them from (docs/sampling.md).
+            let mut proposal = None;
             if let (Some(sampler), Some(greedy), Some(topk)) =
                 (&self.samplers[slot], &self.generation_argmax, &self.topk)
             {
                 let prefill = self.slots[slot].pending_kind()?.is_prefill();
-                // Prefill emits only its last row; so does a step without multi rows.
-                let rows = if prefill || argmax.is_empty() {
+                // Prefill emits only its last row; so does a step without multi rows,
+                // and only a drafter step's last row is ever a draft.
+                let rows = if prefill || argmax.is_empty() || self.mtp_head {
                     1
                 } else {
                     token_count
@@ -4227,15 +4270,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if self.topk_check_logits.is_some() {
                     self.check_topk(slot, first, rows, logits, ids)?;
                 }
-                // Row r's input sits at absolute index position + 1 + r; it yields the next one.
-                let sampled = sampler.rows(
-                    logits,
-                    ids,
-                    &greedy.as_slice()?[row..row + rows],
-                    &self.slots[slot].step_tokens[..token_count],
-                    (self.slots[slot].position + 1) as u64,
-                    first,
-                );
+                let sampled = if self.mtp_head {
+                    // A drafter row at position p holds the target's hidden row of p and
+                    // the token at p + 1, so it drafts the token at p + 2: the index the
+                    // target's verify row draws that token at.
+                    let (logits, ids) = self.draft_candidates(logits, ids);
+                    proposal = sample::draft(
+                        &logits,
+                        &ids,
+                        sampler.sampling(),
+                        (self.slots[slot].position + token_count as i64 + 2) as u64,
+                    );
+                    vec![
+                        proposal
+                            .as_ref()
+                            .map_or(greedy.as_slice()?[row], |p| p.token),
+                    ]
+                } else {
+                    // Row r's input sits at absolute index position + 1 + r; it yields the
+                    // next one.
+                    sampler.rows(
+                        logits,
+                        ids,
+                        &greedy.as_slice()?[row..row + rows],
+                        &self.slots[slot].step_tokens[..token_count],
+                        (self.slots[slot].position + 1) as u64,
+                        first,
+                    )
+                };
                 next_token = sampled.last().copied();
                 if !argmax.is_empty() {
                     argmax[first..].copy_from_slice(&sampled);
@@ -4248,6 +4310,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 argmax,
                 multi_bf16,
                 margins,
+                proposal,
             });
         }
         timing.output_download_seconds = started.elapsed().as_secs_f64();
@@ -5688,7 +5751,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 mapped.into(),
             ],
         )?;
-        // Only a final_head executor has samplers, so the rows are full-vocabulary.
+        // The candidates of a sampled step: the target's over the full vocabulary, a
+        // drafter's (`--draft-sampling`) over its own head rows, padding included.
         if self.head_topk.get()
             && let Some(topk) = &self.topk
         {
@@ -5701,7 +5765,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.head_logits.as_arg(),
                     topk.logits.as_arg(),
                     topk.ids.as_arg(),
-                    (VOCAB_SIZE as i32).into(),
+                    (head_rows as i32).into(),
                 ],
             )?;
         }
