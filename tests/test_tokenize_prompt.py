@@ -237,7 +237,7 @@ class DecodeTests(unittest.TestCase):
     def test_marks_and_escapes_cross_the_json_line_protocol(self):
         ids = [*ids_of("a" + tokenize.MARK + tokenize.ESC), 1003, 1004]
         stdout = io.StringIO()
-        tokenize.serve(MarkerTokenizer(), io.StringIO(json.dumps({"op": "decode", "ids": ids}) + "\n"), stdout)
+        tokenize.serve(MarkerTokenizer(), io.StringIO(json.dumps({"op": "decode_marked", "ids": ids}) + "\n"), stdout)
         line = stdout.getvalue()
         # The helper's stdout is UTF-8: a lone surrogate would fail to encode here.
         text = json.loads(line.encode("utf-8"))["text"]
@@ -258,7 +258,7 @@ class DecodeTests(unittest.TestCase):
             check.decode_checks(ByteTokenizer())
             failures = check.failures
         lines = stdout.getvalue().splitlines()
-        self.assertEqual((failures, len(lines)), (0, 11), stdout.getvalue())
+        self.assertEqual((failures, len(lines)), (0, 14), stdout.getvalue())
         self.assertTrue(all(line.startswith("PASS (e) ") for line in lines), stdout.getvalue())
 
 
@@ -382,6 +382,15 @@ class TokenizeTests(unittest.TestCase):
         self.assertEqual(result, {"text": "generated text"})
         self.assertEqual(
             tokenize.serve_one(tokenizer, '{"op": "decode", "ids": []}'), {"text": ""})
+
+    def test_serve_decode_is_plain_and_decode_marked_marks(self):
+        # A server from before the marks asks for "decode" and must keep getting plain text.
+        ids = [*ids_of("a "), MARKERS["</think>"], *ids_of(" b")]
+        line = json.dumps({"ids": ids})[1:]
+        self.assertEqual(tokenize.serve_one(MarkerTokenizer(), '{"op": "decode", ' + line), {"text": "a </think> b"})
+        self.assertEqual(tokenize.serve_one(MarkerTokenizer(), '{"op": "decode_marked", ' + line),
+                         {"text": "a " + tokenize.MARK + "/think> b"})
+        self.assertEqual(tokenize.serve_one(MarkerTokenizer(), '{"op": "decode_marked", "ids": []}'), {"text": ""})
 
     def test_serve_bad_requests_return_error_and_survive(self):
         tokenizer = Tokenizer()

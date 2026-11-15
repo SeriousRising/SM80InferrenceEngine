@@ -46,20 +46,26 @@ def decode_checks(tok):
         plain = tp.plain_encode(tok, tag)
         got = tp.decode(tok, plain)
         report(f"(e) {tag} as plain text decodes unmarked", vocab[tag] not in plain and got == tag, f"{plain} -> {got!r}")
-    literal = "a" + tp.MARK + "/think>" + tp.ESC + "1"
-    got = tp.decode(tok, tp.plain_encode(tok, literal))
-    report("(e) a literal mark or escape character is escaped and comes back",
-           tp.MARK not in got and tp.unmark(got) == literal, repr(got))
+    for literal in ("a" + tp.MARK + "/think>" + tp.ESC + "1", tp.ESC + "2" + tp.ESC + "22" + tp.MARK + "2"):
+        got = tp.decode(tok, tp.plain_encode(tok, literal))
+        report("(e) a literal mark or escape character is escaped and comes back",
+               tp.MARK not in got and tp.unmark(got) == literal, repr(got))
     tags = [vocab[tag] for tag in tp.TAGS]
+    for literal in (tp.MARK, tp.ESC):
+        got = tp.decode(tok, tp.plain_encode(tok, literal) + [tags[1]] + tp.plain_encode(tok, literal + "1"))
+        report(f"(e) a literal U+{ord(literal):04X} on both sides of a tag token",
+               got.count(tp.MARK) == 1 and tp.unmark(got) == literal + tp.TAGS[1] + literal + "1", repr(got))
+    skipped = vocab["<|im_end|>"]
     text = "né 😀 日本語 quoted </think> and <tool_call> here"
     # Single bytes put a tag token inside a character, where a decode in runs could differ from the whole decode.
+    # A skipped special token follows the tag: it must vanish without moving the split.
     for name, ids in (("plain text", tp.plain_encode(tok, text)), ("single-byte tokens", byte_ids(tok, text.encode()))):
         if None in ids:
             report(f"(e) a tag token at every position of {name}", False, "a byte has no single-byte token")
             continue
         bad = []
         for k in range(len(ids) + 1):
-            mixed = ids[:k] + [tags[k % 4]] + ids[k:] + [tags[(k + 1) % 4]]
+            mixed = ids[:k] + [tags[k % 4], skipped] + ids[k:] + [tags[(k + 1) % 4]]
             got = tp.decode(tok, mixed)
             if got.count(tp.MARK) != 2 or got.replace(tp.MARK, "<") != tok.decode(mixed, skip_special_tokens=True):
                 bad.append(k)

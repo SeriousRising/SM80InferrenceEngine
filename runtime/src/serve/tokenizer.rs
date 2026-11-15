@@ -231,6 +231,17 @@ impl PersistentTokenizer {
             container: None,
         };
         tokenizer.respawn()?;
+        // The splitters act on marked tags only: with a helper that cannot
+        // mark them no reply would ever close its thinking or return a
+        // tool call, silently. A helper from an older tree fails here.
+        tokenizer
+            .call_once(&json!({"op": "decode_marked", "ids": []}))
+            .map_err(|error| {
+                format!(
+                    "the tokenizer helper does not answer decode_marked ({error}); \
+                     the server binary and tools/tokenize_prompt.py must come from the same tree"
+                )
+            })?;
         Ok(tokenizer)
     }
 
@@ -380,7 +391,7 @@ impl Tokenizer for PersistentTokenizer {
         if ids.is_empty() {
             return Ok(String::new());
         }
-        let response = self.call(&json!({"op": "decode", "ids": ids}))?;
+        let response = self.call(&json!({"op": "decode_marked", "ids": ids}))?;
         response["text"]
             .as_str()
             .map(str::to_owned)
@@ -674,6 +685,7 @@ mod tests {
              \x20   if r.get('explode'): sys.exit(3)\n\
              \x20   op=r['op']\n\
              \x20   out={'prompt_ids':[4,5]} if op=='encode_chat' else {'text':'ok'}\n\
+             \x20   if op=='decode': out={'error':'this server must ask for decode_marked'}\n\
              \x20   if r.get('ids')==[2]: out={'text':'a\\ufdd1/think>\\ufdd21\\ufdd22'}\n\
              \x20   if r.get('tools'): out={'prompt_ids':list(json.dumps([r['messages'],r['tools']]).encode())}\n\
              \x20   if r.get('bad'): out={'error':'template blew up'}\n\
@@ -723,12 +735,12 @@ mod tests {
         assert_eq!(marked, "a\u{fdd1}/think>\u{fdd2}1\u{fdd2}2");
         assert_eq!(unmark(marked), "a</think>\u{fdd1}\u{fdd2}");
         let error = tokenizer
-            .call(&json!({"op": "decode", "ids": [1], "bad": true}))
+            .call(&json!({"op": "decode_marked", "ids": [1], "bad": true}))
             .unwrap_err();
         assert!(error.message().contains("template blew up"), "{error}");
         assert!(matches!(error, TokenizerError::Helper(_)));
         // A crashed helper respawns once and the retry succeeds.
-        let _ = tokenizer.call(&json!({"op": "decode", "ids": [1], "explode": true}));
+        let _ = tokenizer.call(&json!({"op": "decode_marked", "ids": [1], "explode": true}));
         assert_eq!(tokenizer.decode(&[1]).unwrap(), "ok");
         drop(tokenizer);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -759,7 +771,7 @@ mod tests {
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let started = std::time::Instant::now();
         let error = tokenizer
-            .call(&json!({"op": "decode", "ids": [1], "hang": true}))
+            .call(&json!({"op": "decode_marked", "ids": [1], "hang": true}))
             .unwrap_err();
         assert!(matches!(error, TokenizerError::Timeout(_)), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5), "timeout fired");

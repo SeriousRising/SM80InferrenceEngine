@@ -236,7 +236,10 @@ def serve_one(tokenizer, line):
             if not ids:
                 raise ValueError("the templated prompt is empty")
             return {"prompt_ids": ids}
-        if op == "decode":
+        if op == "decode":  # plain text, for a server built before the reply tags were marked
+            ids = valid_ids(request.get("ids"), allow_empty=True)
+            return {"text": tokenizer.decode(ids, skip_special_tokens=True) if ids else ""}
+        if op == "decode_marked":
             ids = valid_ids(request.get("ids"), allow_empty=True)
             return {"text": decode(tokenizer, ids)}
         raise ValueError(f"unknown op: {op!r}")
