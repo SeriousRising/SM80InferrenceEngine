@@ -22,7 +22,8 @@ The thinking splitter and the tool-call parser now react to the `</think>`, `<to
 | Quoted `<tool_call>` block in an answer with tools defined | 2 of 2 stay text, no call |
 | One request through CLIProxyAPI | answered, reasoning separated |
 
-- **Not checked:** speed (no engine code changed; the binary differs from `main` only in `runtime/src/serve`), and a request through LiteLLM.
+- **Agent traffic through LiteLLM and the harness, 10:36Z to 11:30Z:** five eval tasks, one pass (note `uuuu1`): scores 0.893, 1.000, 1.000, 0.600, 0.703. 181 requests, all ended normally; no mark character in any transcript; no tool call in the wrong format this time (the run before had one).
+- **Not checked:** speed (no engine code changed; the binary differs from `main` only in `runtime/src/serve`).
 - **Review:** 1 round, Fable 5.2 high, NEEDS-FIXES with no blocker; its findings (the contract check above, three more real-tokenizer cases) are applied and not re-reviewed. Worker Fable 5.2 high, 1 build round.
 
 ## 2026-11-15: sampled MTP drafts (Unit SSSS, measured on VM131)
