@@ -6,6 +6,7 @@
 
 pub mod engine;
 pub mod http;
+mod lookup_shadow;
 pub mod openai;
 pub mod thinking;
 pub mod tokenizer;

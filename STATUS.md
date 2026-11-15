@@ -1,5 +1,16 @@
 # Status — 2026-11-05
 
+## 2026-11-15: lookup-draft shadow measurement (Unit PPPP, PR open, not run on traffic yet)
+
+`sm80-serve --max-batch N --mtp K --lookup-shadow` measures, without changing any reply, how much a lookup draft would help: when the last 4 tokens of a request's sequence occur earlier in its prompt + reply, the draft is the up to 8 tokens that followed there. Each MTP round's lookup draft is scored against what the reply then produced and counted by match length (unmatched, 4-7, 8-15, 16 and over) beside the MTP draft's accepted count. Method, line format, bias: `docs/lookup-shadow.md`.
+
+- **One line per ended request** (`sm80-serve lookup-shadow: ...`); `tools/lookup_shadow_report.py LOG...` sums them overall and by prompt size, with the hybrid "lookup when the match is at least 4 / 8 / 16 tokens, else MTP" at draft width 4 and 8.
+- **Off by default, and off changes nothing.** On, replies, rounds and prefill calls are identical on the fake backend, serial and pipelined (scheduler test).
+- **Checks, CPU only:** index unit tests, a hand-scored scheduler stream (a cancelled request, a round resolved at request end), the report's self-check, and two mutations (a hit that matches the suffix itself; scoring one position late) that each fail tests.
+- **Cost, estimated from a desktop CPU:** index build 0.3 ms at 20k prompt tokens, 4.7 ms at 262k, once per request on the engine thread; about 0.1 microsecond per round. Not measured on VM131.
+- **Known bias:** rounds are scored where the MTP rounds really started; a real hybrid would move the round boundaries.
+- **Not done:** the measurement itself (needs this build on port 18420 with the flag, Cody's go-ahead), and using the draft.
+
 ## 2026-11-14: sampling in batched serving (Unit NNNN, PR open, measured on VM131)
 
 `sm80-serve --max-batch N` (N > 1) now samples a request whose temperature is above 0, with MTP speculative decoding still on. The eval's repetition loops under greedy decoding are the reason. Contract: `docs/native-serve.md`. Method and exactness argument: `docs/sampling.md`. Numbers: `baselines/2026-11-14-sampler.json`.
