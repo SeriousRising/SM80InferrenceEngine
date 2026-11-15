@@ -62,7 +62,33 @@ pub trait Tokenizer {
         chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError>;
     /// Decodes ids with special tokens skipped (EOS renders as nothing).
+    /// A `<think>`, `</think>`, `<tool_call>` or `</tool_call>` token is
+    /// written with [`MARK`] in place of its `<`, so the reply splitters
+    /// can tell the token from the same string written as plain text;
+    /// [`unmark`] gives the text itself.
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError>;
+}
+
+/// Stands for the `<` of a real tag token in decoded text. A Unicode
+/// noncharacter, as the prompt side's sentinel is (Unit OOOO).
+pub const MARK: char = '\u{fdd1}';
+/// A `MARK` or `ESCAPE` the model wrote itself is `ESCAPE` plus a digit:
+/// a decode can yield any character, so no single one is free.
+const ESCAPE: char = '\u{fdd2}';
+const LITERAL_MARK: &str = "\u{fdd2}1";
+const LITERAL_ESCAPE: &str = "\u{fdd2}2";
+
+/// Decoded text as the text it stands for. A piece of decoded text can
+/// be unmarked on its own when it does not cut an escape in two: the
+/// detokenizers cut where a decode ended and the splitters beside a
+/// tag, a newline or whitespace, and an escape is one decoded character.
+pub fn unmark(text: String) -> String {
+    if !text.contains([MARK, ESCAPE]) {
+        return text;
+    }
+    text.replace(MARK, "<")
+        .replace(LITERAL_MARK, "\u{fdd1}")
+        .replace(LITERAL_ESCAPE, "\u{fdd2}")
 }
 
 /// How to spawn the persistent helper: either an explicit command
@@ -382,6 +408,13 @@ pub struct MockTokenizer {
 
 pub const MOCK_EOS: i32 = 256;
 pub const MOCK_THINKING: i64 = 259;
+/// The tag tokens, by the marked text they decode to.
+const MOCK_TAGS: [(i32, &str); 4] = [
+    (260, "\u{fdd1}think>"),
+    (261, "\u{fdd1}/think>"),
+    (262, "\u{fdd1}tool_call>"),
+    (263, "\u{fdd1}/tool_call>"),
+];
 
 impl Default for MockTokenizer {
     fn default() -> Self {
@@ -440,14 +473,27 @@ impl Tokenizer for MockTokenizer {
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
         self.decode_calls += 1;
         self.decoded_ids += ids.len();
-        let bytes: Vec<u8> = ids
-            .iter()
-            .filter(|id| (0..=255).contains(*id))
-            .map(|id| *id as u8)
-            .collect();
-        // Lossy on purpose: an incomplete trailing sequence becomes
-        // U+FFFD, exactly the signal PrefixDetokenizer holds back.
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let tag = |id: &i32| MOCK_TAGS.iter().find(|(tag, _)| tag == id);
+        let mut text = String::new();
+        // Runs of byte ids around the tag tokens, as the helper decodes.
+        for run in ids.split_inclusive(|id| tag(id).is_some()) {
+            let bytes: Vec<u8> = run
+                .iter()
+                .filter(|id| (0..=255).contains(*id))
+                .map(|id| *id as u8)
+                .collect();
+            // Lossy on purpose: an incomplete trailing sequence becomes
+            // U+FFFD, exactly the signal PrefixDetokenizer holds back.
+            text.push_str(
+                &String::from_utf8_lossy(&bytes)
+                    .replace(ESCAPE, LITERAL_ESCAPE)
+                    .replace(MARK, LITERAL_MARK),
+            );
+            if let Some((_, marked)) = run.last().and_then(tag) {
+                text.push_str(marked);
+            }
+        }
+        Ok(text)
     }
 }
 
@@ -535,9 +581,26 @@ impl Tokenizer for ControlledMockTokenizer {
     }
 }
 
-/// Token ids for a mock reply string plus a trailing mock EOS.
+/// Token ids for a mock reply string plus a trailing mock EOS. A tag
+/// written marked (`"\u{fdd1}/think>"`) is its token; anything else,
+/// the same tag as plain text included, is spelled out in byte ids. So
+/// a reply without a lone `MARK` or `ESCAPE` decodes to `text`.
 pub fn mock_reply_ids(text: &str) -> Vec<i32> {
-    let mut ids: Vec<i32> = text.bytes().map(i32::from).collect();
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let len = match MOCK_TAGS.iter().find(|(_, tag)| rest.starts_with(tag)) {
+            Some((id, tag)) => {
+                ids.push(*id);
+                tag.len()
+            }
+            None => {
+                ids.extend(rest[..first.len_utf8()].bytes().map(i32::from));
+                first.len_utf8()
+            }
+        };
+        rest = &rest[len..];
+    }
     ids.push(MOCK_EOS);
     ids
 }
@@ -567,6 +630,36 @@ mod tests {
     }
 
     #[test]
+    fn mock_tokenizer_marks_tag_tokens_only() {
+        let mut tokenizer = MockTokenizer::default();
+        for (id, marked) in MOCK_TAGS {
+            let plain = marked.replace(MARK, "<");
+            let reply = format!("quoted {plain} then {marked}é");
+            let ids = mock_reply_ids(&reply);
+            assert_eq!(ids.iter().filter(|other| **other > 255).count(), 2);
+            assert!(ids.contains(&id));
+            assert_eq!(tokenizer.decode(&ids).unwrap(), reply);
+            assert_eq!(unmark(reply), format!("quoted {plain} then {plain}é"));
+        }
+        // A mark or an escape the model wrote, spelled in byte ids, is
+        // neither, and comes back.
+        let literal = "a\u{fdd1}/think>\u{fdd2}1\u{fdd2}\u{fdd2}2\u{fdd1}";
+        let bytes: Vec<i32> = literal.bytes().map(i32::from).collect();
+        let decoded = tokenizer.decode(&bytes).unwrap();
+        assert_eq!(
+            decoded,
+            "a\u{fdd2}1/think>\u{fdd2}21\u{fdd2}2\u{fdd2}22\u{fdd2}1"
+        );
+        assert_eq!(unmark(decoded), literal);
+        // A character split by a tag token stays split, as in the
+        // helper: the tag is ASCII and ends the byte run.
+        assert_eq!(
+            tokenizer.decode(&[0xC3, 261, 0xA9]).unwrap(),
+            "\u{fffd}\u{fdd1}/think>\u{fffd}"
+        );
+    }
+
+    #[test]
     fn persistent_tokenizer_speaks_the_line_protocol() {
         // A tiny shell stand-in for tools/tokenize_prompt.py --serve, so
         // the spawn/line/error/respawn paths run without a checkpoint.
@@ -581,9 +674,10 @@ mod tests {
              \x20   if r.get('explode'): sys.exit(3)\n\
              \x20   op=r['op']\n\
              \x20   out={'prompt_ids':[4,5]} if op=='encode_chat' else {'text':'ok'}\n\
+             \x20   if r.get('ids')==[2]: out={'text':'a\\ufdd1/think>\\ufdd21\\ufdd22'}\n\
              \x20   if r.get('tools'): out={'prompt_ids':list(json.dumps([r['messages'],r['tools']]).encode())}\n\
              \x20   if r.get('bad'): out={'error':'template blew up'}\n\
-             \x20   print(json.dumps(out),flush=True)\n",
+             \x20   print(json.dumps(out,ensure_ascii=False),flush=True)\n",
         )
         .unwrap();
         let spec = TokenizerCommand {
@@ -623,6 +717,11 @@ mod tests {
             ])
         );
         assert_eq!(tokenizer.decode(&[1]).unwrap(), "ok");
+        // Marks and escapes cross the line protocol as the helper
+        // prints them, raw UTF-8.
+        let marked = tokenizer.decode(&[2]).unwrap();
+        assert_eq!(marked, "a\u{fdd1}/think>\u{fdd2}1\u{fdd2}2");
+        assert_eq!(unmark(marked), "a</think>\u{fdd1}\u{fdd2}");
         let error = tokenizer
             .call(&json!({"op": "decode", "ids": [1], "bad": true}))
             .unwrap_err();

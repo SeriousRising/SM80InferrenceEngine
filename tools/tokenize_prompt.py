@@ -14,6 +14,13 @@ CODE_BASE = 0xE000
 # The only variables the chat template reads. Anything else (tools, chat_template, tokenizer_kwargs)
 # would reach apply_chat_template past the guard below.
 TEMPLATE_KWARGS = {"enable_thinking", "reasoning_effort", "preserve_thinking", "add_vision_id"}
+# Reply side (Unit UUUU): decode() writes a real tag token with MARK in place of its "<", so the
+# server's splitters react to the token and never to the same string written as plain text.
+MARK = "\ufdd1"
+# No single character is free to stand for a MARK the model wrote itself (a decode can yield any
+# code point, and a lone surrogate cannot cross the JSON line protocol): ESC plus a digit does.
+ESC = "\ufdd2"
+TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
 
 
 class Markers:
@@ -95,6 +102,39 @@ def plain_encode(tokenizer, text):
         data["added_tokens"] = []
         plain = _PLAIN[id(tokenizer)] = Tokenizer.from_str(json.dumps(data))
     return plain.encode(text, add_special_tokens=False).ids
+
+
+_TAG_IDS = {}
+
+
+def decode(tokenizer, ids):
+    """Text of ids, special tokens skipped, with each real tag token marked and a literal MARK or ESC escaped.
+
+    The ids are decoded in runs around the tag tokens. The ByteLevel decoder joins the bytes of all
+    tokens and decodes them once, replacing bad sequences. A tag is ASCII, and an ASCII byte is never
+    part of a multi-byte sequence, so that one decode splits exactly at each tag: the result is the
+    whole-list decode with the marks put in.
+    """
+    held = _TAG_IDS.get(id(tokenizer))
+    if held is None:
+        vocab = tokenizer.get_added_vocab()
+        # The tokenizer is kept with its entry so its id() cannot be reused by another one.
+        held = _TAG_IDS[id(tokenizer)] = (tokenizer, {vocab[t]: MARK + t[1:] for t in TAGS if t in vocab})
+    tags = held[1]
+    out, start = [], 0
+    for at in [k for k, i in enumerate(ids) if i in tags] + [len(ids)]:
+        if at > start:
+            text = tokenizer.decode(ids[start:at], skip_special_tokens=True)
+            out.append(text.replace(ESC, ESC + "2").replace(MARK, ESC + "1"))
+        if at < len(ids):
+            out.append(tags[ids[at]])
+        start = at + 1
+    return "".join(out)
+
+
+def unmark(text):
+    """decode() output as the text it stands for."""
+    return text.replace(MARK, "<").replace(ESC + "1", MARK).replace(ESC + "2", ESC)
 
 
 def arguments():
@@ -198,7 +238,7 @@ def serve_one(tokenizer, line):
             return {"prompt_ids": ids}
         if op == "decode":
             ids = valid_ids(request.get("ids"), allow_empty=True)
-            return {"text": tokenizer.decode(ids, skip_special_tokens=True) if ids else ""}
+            return {"text": decode(tokenizer, ids)}
         raise ValueError(f"unknown op: {op!r}")
     except Exception as error:  # one bad request must not kill the server
         return {"error": str(error)}
@@ -230,7 +270,7 @@ def main():
     elif args.raw_ids is not None:
         print(json.dumps({"prompt_ids": parse_ids(args.raw_ids)}))
     else:
-        text = tokenizer.decode(parse_ids(args.decode_ids), skip_special_tokens=True)
+        text = unmark(decode(tokenizer, parse_ids(args.decode_ids)))
         print(json.dumps({"text": text}, ensure_ascii=False))
 
 

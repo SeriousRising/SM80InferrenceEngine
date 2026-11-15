@@ -1,5 +1,17 @@
 # Status — 2026-11-05
 
+## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, PR open, CPU checks only)
+
+The thinking splitter and the tool-call parser now react to the `</think>`, `<tool_call>` and `</tool_call>` tokens, never to the same strings written as plain text. **A model that quotes `</think>` in its reasoning no longer has the rest of its reasoning delivered as `content`, and a quoted `<tool_call>` block makes no call.** Not yet run against the real tokenizer or the live server. Details: `docs/native-serve.md`, "Reply tags are tokens".
+
+- **The fault, reproduced on the running server before this change:** asked to quote `</think>` while thinking, the model wrote it as plain text. The reply's ids held one real `</think>` token, further on. The server split at the quoted text.
+- **How:** `tools/tokenize_prompt.py` writes each of the four tag tokens (`<think>` included) with its `<` replaced by U+FDD1 when it decodes. `thinking.rs` and `tool_calls.rs` search for the marked forms and unmark everything they hand on. A U+FDD1 or U+FDD2 the model wrote itself is escaped as U+FDD2 plus a digit and comes back unchanged.
+- **Unchanged:** the text of a reply without a quoted tag, and `reasoning_tokens`, still counted to the `</think>` token. One difference in chunking: text ending in `<` or a partial tag is no longer held for the next delta, because a tag token arrives whole.
+- **Checks (CPU):** Rust tests on the splitters, the windowed detokenizer and both HTTP paths; Python tests with fake tokenizers, one of them byte-level. Mutations that fail a test: the thinking splitter accepting the plain tag, a plain `<tool_call>` opening a block, dropping the unmark at each of its 7 call sites, and the helper not marking or not escaping.
+- **Found on the way:** the splitters cut the tag by byte length to see if held text could still become it. With a 3-byte mark that panics on a non-boundary index; they use `str::get` now.
+- **Not done, for the orchestrator:** `tools/check_content_markers.py` gained decode cases `(e)` and must be run in the tokenizer image; the quoting request must be repeated on VM131 after a deploy. The deployed helper and server must be updated together: an old server with the new helper would show U+FDD1 to clients.
+- **Review:** not reviewed yet. Worker Fable 5.2, 1 build round.
+
 ## 2026-11-15: sampled MTP drafts (Unit SSSS, measured on VM131)
 
 `sm80-serve --max-batch N --mtp K --draft-sampling` draws a sampled request's drafts from the drafter's own distribution and verifies them with the speculative-sampling rule. **On thinking-on runs accepted drafts rise from 1.48-1.49 of 4 to 1.83-2.04 and decode speed by 13 to 18%.** Default off. Method and proof: `docs/sampling.md`. Numbers: `baselines/2026-11-15-draft-sampling.json`.

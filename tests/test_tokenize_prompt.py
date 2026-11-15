@@ -17,6 +17,12 @@ SPEC.loader.exec_module(tokenize)
 # below model that copy with their split_special_tokens flag.
 tokenize.plain_encode = lambda tokenizer, text: tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
 
+# The real-tokenizer check script; its decode cases also run here, against a byte-level fake.
+SPEC = importlib.util.spec_from_file_location("check_content_markers", Path(__file__).resolve().parents[1] / "tools/check_content_markers.py")
+check = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(check)
+check.tp.plain_encode = tokenize.plain_encode
+
 
 class Tokenizer:
     calls = []
@@ -34,7 +40,7 @@ class Tokenizer:
 
 
 MARKERS = {"<|im_start|>": 1000, "<|im_end|>": 1001, "<think>": 1002, "</think>": 1003,
-           "<tool_call>": 1004, "<tool_response>": 1005, "</tool_response>": 1006}
+           "<tool_call>": 1004, "<tool_response>": 1005, "</tool_response>": 1006, "</tool_call>": 1007}
 
 
 class MarkerTokenizer:
@@ -54,6 +60,12 @@ class MarkerTokenizer:
             ids.append(MARKERS[hit] if hit else ord(text[0]))
             text = text[len(hit or text[0]):]
         return ids
+
+    def decode(self, ids, skip_special_tokens=False):
+        self.calls.append(("decode", list(ids), skip_special_tokens))
+        names = {i: m for m, i in MARKERS.items()}
+        return "".join("" if skip_special_tokens and names.get(i, "").startswith("<|") else names.get(i) or chr(i)
+                       for i in ids)
 
     def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, tools=None, **kwargs):
         self.calls.append(("template", messages, tokenize, tools))
@@ -80,6 +92,27 @@ class MarkerTokenizer:
                 out += "<tool_response>\n" + content + "\n</tool_response>"
         out += "<|im_start|>assistant\n"
         return out if not tokenize else self.encode(out, add_special_tokens=False)
+
+
+class ByteTokenizer:
+    """An id below 256 is that byte. Decode joins the bytes of all tokens and replaces bad sequences, as ByteLevel does."""
+
+    ADDED = {"<think>": 300, "</think>": 301, "<tool_call>": 302, "</tool_call>": 303, "<|im_end|>": 304}
+
+    def get_added_vocab(self):
+        return dict(self.ADDED)
+
+    def encode(self, text, add_special_tokens=False, split_special_tokens=True):
+        return list(text.encode())
+
+    def convert_tokens_to_ids(self, token):
+        return check.byte_ids(types.SimpleNamespace(convert_tokens_to_ids=lambda c: c), range(256)).index(token)
+
+    def decode(self, ids, skip_special_tokens=False):
+        names = {i: m for m, i in self.ADDED.items()}
+        data = b"".join(bytes([i]) if i < 256 else b"" if skip_special_tokens and names[i].startswith("<|")
+                        else names[i].encode() for i in ids)
+        return data.decode("utf-8", errors="replace")
 
 
 def ids_of(text):
@@ -168,9 +201,70 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(ids.count(1001), 1)
 
 
+class DecodeTests(unittest.TestCase):
+    """Reply side (Unit UUUU): only a real tag token is marked."""
+
+    def test_each_tag_token_is_marked_and_the_same_string_as_plain_text_is_not(self):
+        for tag in tokenize.TAGS:
+            marked = tokenize.MARK + tag[1:]
+            self.assertEqual(len(marked), len(tag))
+            ids = [*ids_of("quoted " + tag + " then "), MARKERS[tag], *ids_of(" after")]
+            self.assertEqual(tokenize.decode(MarkerTokenizer(), ids), "quoted " + tag + " then " + marked + " after")
+            self.assertEqual(tokenize.decode(MarkerTokenizer(), [MARKERS[tag]]), marked)
+
+    def test_a_mixed_list_is_the_whole_decode_with_the_marks_put_in(self):
+        tokenizer = MarkerTokenizer()
+        ids = [1003, 1003, *ids_of("a <think> é😀"), 1002, 1001, 1004, *ids_of("</tool_call>"), 1005, 1007, 1000]
+        decoded = tokenize.decode(tokenizer, ids)
+        self.assertEqual(decoded.count(tokenize.MARK), 5)
+        self.assertEqual(decoded.replace(tokenize.MARK, "<"), tokenizer.decode(ids, skip_special_tokens=True))
+        self.assertEqual(tokenize.unmark(decoded), tokenizer.decode(ids, skip_special_tokens=True))
+
+    def test_without_a_tag_token_the_decode_is_the_tokenizers_own(self):
+        tokenizer = MarkerTokenizer()
+        ids = [1000, *ids_of("user\nhé 😀 </think> <"), 1005, 1001]
+        self.assertEqual(tokenize.decode(tokenizer, ids), "user\nhé 😀 </think> <<tool_response>")
+        self.assertEqual(tokenizer.calls, [("decode", ids, True)])
+
+    def test_a_literal_mark_or_escape_character_is_not_a_mark_and_comes_back(self):
+        mark, esc = tokenize.MARK, tokenize.ESC
+        text = "x" + mark + "/think>" + esc + "1" + esc + esc + "2" + mark
+        decoded = tokenize.decode(MarkerTokenizer(), [*ids_of(text), 1003])
+        self.assertEqual(decoded.count(mark), 1)
+        self.assertTrue(decoded.endswith(mark + "/think>"))
+        self.assertEqual(tokenize.unmark(decoded), text + "</think>")
+
+    def test_marks_and_escapes_cross_the_json_line_protocol(self):
+        ids = [*ids_of("a" + tokenize.MARK + tokenize.ESC), 1003, 1004]
+        stdout = io.StringIO()
+        tokenize.serve(MarkerTokenizer(), io.StringIO(json.dumps({"op": "decode", "ids": ids}) + "\n"), stdout)
+        line = stdout.getvalue()
+        # The helper's stdout is UTF-8: a lone surrogate would fail to encode here.
+        text = json.loads(line.encode("utf-8"))["text"]
+        self.assertEqual(text, tokenize.decode(MarkerTokenizer(), ids))
+        self.assertEqual(tokenize.unmark(text), "a" + tokenize.MARK + tokenize.ESC + "</think><tool_call>")
+
+
+    def test_a_tag_token_inside_a_split_character_decodes_as_the_whole_list_does(self):
+        tokenizer = ByteTokenizer()
+        ids = [*"né".encode()[:2], 301, *"né".encode()[2:], 304, 0xF0, 0x9F, 302, 0x98, 0x80]
+        self.assertEqual(tokenizer.decode(ids, skip_special_tokens=True), "n\ufffd</think>\ufffd\ufffd<tool_call>\ufffd\ufffd")
+        self.assertEqual(tokenize.decode(tokenizer, ids).replace(tokenize.MARK, "<"),
+                         tokenizer.decode(ids, skip_special_tokens=True))
+
+    def test_the_real_tokenizer_decode_checks_pass_on_a_byte_level_fake(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), patch.object(check, "failures", 0):
+            check.decode_checks(ByteTokenizer())
+            failures = check.failures
+        lines = stdout.getvalue().splitlines()
+        self.assertEqual((failures, len(lines)), (0, 11), stdout.getvalue())
+        self.assertTrue(all(line.startswith("PASS (e) ") for line in lines), stdout.getvalue())
+
+
 class TokenizeTests(unittest.TestCase):
-    def run_helper(self, *arguments):
-        tokenizer = Tokenizer()
+    def run_helper(self, *arguments, tokenizer=None):
+        tokenizer = tokenizer or Tokenizer()
         tokenizer.calls = []
         transformers = types.SimpleNamespace(
             AutoTokenizer=types.SimpleNamespace(
@@ -308,6 +402,12 @@ class TokenizeTests(unittest.TestCase):
         result, calls = self.run_helper("--decode-ids", "11, 12 13")
         self.assertEqual(result, {"text": "generated text"})
         self.assertEqual(calls, [("decode", [11, 12, 13], {"skip_special_tokens": True})])
+
+    def test_one_shot_decode_prints_the_text_without_marks(self):
+        text = "so </think> " + tokenize.MARK
+        ids = [*ids_of(text), 1003, 1004]
+        result, _ = self.run_helper("--decode-ids", " ".join(map(str, ids)), tokenizer=MarkerTokenizer())
+        self.assertEqual(result, {"text": text + "</think><tool_call>"})
 
 
 if __name__ == "__main__":
