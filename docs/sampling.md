@@ -66,7 +66,7 @@ A fixed draft cannot be accepted more often than the target's probability of tha
 **What `q` is.**
 
 - A drafter step that has a sampled request also launches `lm_topk` on the drafter's head logits, with `V` equal to the head's row stride, and downloads the 64 candidates per row with the argmax ids. The choice is the same `head_topk` graph-key field as on the target. No kernel changed.
-- With a pruned draft head the candidates name head rows. Rows at or beyond the draft vocabulary are padding (copies of row 0) and are dropped; the others map to token ids through the draft vocabulary. A 65,536-row head has no padding.
+- With a pruned draft head the candidates name head rows. Rows at or beyond the draft vocabulary are padding (copies of row 0) and are dropped; the others map to token ids through the draft vocabulary. Padding ties with row 0 and takes the candidate slots after it, so when row 0's token is among the best 64 the candidates that would have followed it are lost and `q` is shorter, down to that one token when it is the best. This stays exact and costs only acceptance. The serving draft vocabulary has 65,545 ids in 65,664 rows, so 119 rows are padding; a vocabulary that is a multiple of 128 has none.
 - Then the request's temperature, top-k and top-p, with the code the target's draw uses. No penalties.
 - `q` is the surviving tokens with their probabilities. Everything that truncates it (64 candidates, dropped rows, top-k, top-p) only makes it a different proposal; the rule is exact for all of them.
 - The drawn token is what the next draft step is fed. Only a drafter step's last row is a draft, so only that row is drawn.

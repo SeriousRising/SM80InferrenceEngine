@@ -184,6 +184,14 @@ pub struct Proposal {
 /// None where [`sample`] would take the argmax.
 pub fn draft(logits: &[f32], ids: &[i32], sampling: &Sampling, position: u64) -> Option<Proposal> {
     let (weights, mass) = nucleus(logits, ids, sampling, |_| 0)?;
+    // The rule reads q(d) by the first match, so an id listed twice would understate it.
+    debug_assert!(
+        weights
+            .iter()
+            .enumerate()
+            .all(|(index, (id, _))| weights[..index].iter().all(|(earlier, _)| earlier != id)),
+        "a draft candidate id is listed twice"
+    );
     Some(Proposal {
         position,
         token: pick(
@@ -655,6 +663,13 @@ mod tests {
                 vec![(1, 0.5), (2, 0.3), (3, 0.2)],
             ),
             ("p is one token", vec![(1, 1.0)], vec![(1, 0.4), (2, 0.6)]),
+            // A partial rejection with two replacement tokens: the replacement draw must
+            // not share its random number with the accept test.
+            (
+                "partly rejected, two replacements",
+                vec![(1, 0.1), (2, 0.45), (3, 0.45)],
+                vec![(1, 0.9), (2, 0.05), (3, 0.05)],
+            ),
         ]
     }
 
