@@ -166,6 +166,14 @@ def run_checks(gpu=False):
                 result = tensors[key].cpu()
                 array[...] = (result.view(torch.int16).numpy().view(np.uint16) if array.dtype == np.uint16 else result.numpy())
 
+    select = specs["qsa_select"].constants
+    topk, group, capacity = select["BLOCK_TOPK"], select["SELECT_GROUP"], select["SELECT_CANDIDATES"]
+    prefilter_min = select["PREFILTER_MIN"]
+
+    def select_scratch(rows, blocks):
+        """The executor's layout: per row, the candidates then one maximum per group; NaN marks unwritten entries."""
+        return np.full((rows, capacity + -(-blocks // group)), np.nan, np.float32)
+
     c = QSAConfig(
         hidden_size=2560, num_heads=24, num_kv_heads=2, head_dim=256, rotary_dim=64, rope_theta=1e7,
         index_heads=4, index_head_dim=128, index_topk=2048, compress_ratio=4, rms_norm_eps=1e-6,
@@ -219,8 +227,10 @@ def run_checks(gpu=False):
                **common, positions_ptr=positions, token_request_ptr=token_request, scores_ptr=scores,
                scores_stride=scores.shape[1])
         selection = np.zeros((tokens, 2052), np.int32)
+        scratch = select_scratch(tokens, scores.shape[1])
         launch("qsa_select", tokens, 2, 1, scores_ptr=scores, scores_stride=scores.shape[1],
-               positions_ptr=positions, selection_ptr=selection)
+               positions_ptr=positions, selection_ptr=selection, scratch_ptr=scratch,
+               scratch_stride=scratch.shape[1])
         attention = dict(q_ptr=q_out, qkv_ptr=qkv, k_cache_ptr=k_cache, v_cache_ptr=v_cache,
                          selection_ptr=selection, **common, token_request_ptr=token_request)
         direct = np.zeros((tokens, 24 * 256), np.uint16)
@@ -365,18 +375,122 @@ def run_checks(gpu=False):
         np.testing.assert_array_equal(actual, expected, f"multi-sequence {label}")
     print("PASS qsa_multi_prefill/b2/t80 exact cache+index state+outputs vs solo prefill", flush=True)
 
-    # Over-budget selection (contexts beyond 2,048 tokens), with many exact ties at the cutoff.
-    rows = 3
-    positions = np.array([2050, 4095, 4402], np.int32)
-    scores = np.round(rng.standard_normal((rows, 1104)).astype(np.float32) * 4) / 4
-    scores[2, :700] = 1.0
+    # qsa_select against the host reference in every regime (docs/kernels-qsa.md): identity, the direct
+    # radix search, the group-maximum prefilter, and the prefilter falling back to the direct search when
+    # the candidates overflow. Rows of every depth share one launch; the scratch shows which path ran.
+    max_blocks = 65536  # 262,144 positions, the largest context served
+
+    def ordered(values):
+        """The kernel's key order as int32: -0.0 equals 0.0."""
+        bits = np.where(values == 0, np.float32(0), values).astype(np.float32).view(np.int32)
+        return np.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+
+    def pattern(name, visible):
+        base = rng.standard_normal(visible).astype(np.float32) * 4
+        if name == "normal":
+            return base
+        if name == "ties":  # every value is shared by many blocks, the cutoff included
+            return np.round(base * 4) / 4
+        if name == "equal":
+            return np.ones(visible, np.float32)
+        if name == "zeros":
+            return np.where(rng.random(visible) < 0.5, np.float32(0.0), np.float32(-0.0))
+        if name == "negative":  # the best blocks are a few thousand zeros of either sign
+            return np.where(rng.random(visible) < 0.1, np.float32(-0.0), -np.abs(base))
+        if name == "infinite":  # more +inf than the budget, and -inf
+            base[rng.permutation(visible)[:600]] = np.inf
+            base[rng.permutation(visible)[:600]] = -np.inf
+            return base
+        if name == "negative_nan":  # the lowest key of all: a quarter of the row, whole groups of it
+            # Distinct scores elsewhere, so the row stays on the prefilter path and a lifted lower
+            # bound changes the selection itself.
+            row = (-1 - rng.random(visible)).astype(np.float32)
+            row[: visible // 4].view(np.uint32)[:] = 0xFFFFFFFF
+            return row
+        low = rng.random(visible).astype(np.float32) * 0.9
+        if name in ("at_capacity", "over_capacity"):
+            # BLOCK_TOPK - 1 distinct peaks in as many groups, then blocks tied at the lower bound that
+            # fill other whole groups: exactly the candidate capacity, or one more.
+            # The last candidate in block order is a peak and group 0 stays below the bound: a kernel
+            # that keeps one candidate too many drops that peak and reads group 0's maximum instead,
+            # which changes the selection.
+            tied = capacity - (topk - 1) + (name == "over_capacity")
+            groups = visible // group
+            order = 1 + rng.permutation(groups - 2)
+            peaks = np.concatenate([order[: topk - 2] * group + rng.integers(0, group, topk - 2), [groups * group - 1]])
+            low[peaks] = 10 + rng.permutation(topk - 1)
+            slots = (order[topk - 2 : topk - 2 + -(-tied // group)][:, None] * group + np.arange(group)).reshape(-1)
+            low[slots[:tied]] = 2.0
+            return low
+        if name == "peaks":  # exactly BLOCK_TOPK candidates: one distinct peak in each of BLOCK_TOPK groups
+            groups = rng.permutation(visible // group)[:topk]
+            low[groups * group + rng.integers(0, group, topk)] = 10 + rng.permutation(topk)
+        elif name == "cutoff_ties":  # 400 blocks above the cutoff and 2,000 tied at it
+            chosen = rng.permutation(visible)[:2400]
+            low[chosen[:2000]] = 2.0
+            low[chosen[2000:]] = 3 + rng.permutation(400)
+        elif name == "overflow":  # more blocks tied at the lower bound than the candidates hold, then 300 better ones
+            low[: capacity + 904] = 1.0
+            low[-300:] = 2 + rng.permutation(300)
+        else:
+            raise AssertionError(name)
+        return low
+
+    # (visible blocks, position + 1 - 4 * visible, scores)
+    cases = [
+        (0, 1, "normal"), (511, 3, "normal"), (512, 0, "normal"), (512, 3, "ties"),
+        (513, 0, "normal"), (513, 1, "equal"), (1104, 2, "ties"), (4095, 3, "normal"), (4096, 0, "ties"),
+        (4097, 1, "zeros"), (5000, 2, "negative"), (8192, 0, "infinite"),
+        (prefilter_min - 1, 3, "normal"), (prefilter_min - 1, 2, "equal"),
+        (prefilter_min, 0, "normal"), (prefilter_min, 1, "peaks"), (prefilter_min + 1, 2, "ties"),
+        (prefilter_min + group - 1, 3, "normal"), (prefilter_min + group, 0, "cutoff_ties"),
+        (20480, 1, "normal"), (20481, 2, "peaks"), (24576, 1, "infinite"), (30000, 2, "negative"),
+        (46250, 0, "normal"), (46250, 3, "cutoff_ties"), (max_blocks - 1, 3, "normal"), (max_blocks, 0, "ties"),
+        (prefilter_min, 2, "equal"), (17000, 3, "zeros"), (prefilter_min, 0, "overflow"),
+        (40000, 1, "overflow"), (max_blocks, 0, "equal"),
+        (prefilter_min, 0, "negative_nan"), (40000, 2, "at_capacity"), (40000, 3, "over_capacity"),
+    ]
+    rows = len(cases)
+    positions = np.array([visible * 4 + extra - 1 for visible, extra, _ in cases], np.int32)
+    scores = rng.standard_normal((rows, max_blocks)).astype(np.float32)  # beyond `visible`: never read
+    for row, (visible, _, name) in enumerate(cases):
+        scores[row, :visible] = pattern(name, visible)
+    expected = np.stack([
+        packed_selection(select_blocks(scores[row, :visible], topk), int(positions[row]), c)
+        for row, (visible, _, _) in enumerate(cases)
+    ])
+    scratch = select_scratch(rows + 1, max_blocks)  # one guard row no program owns
     selection = np.zeros((rows, 2052), np.int32)
-    launch("qsa_select", rows, 1, 1, scores_ptr=scores, scores_stride=scores.shape[1], positions_ptr=positions,
-           selection_ptr=selection)
-    for row in range(rows):
-        visible = (positions[row] + 1) // 4
-        expected = packed_selection(select_blocks(scores[row, :visible], 512), int(positions[row]), c)
-        np.testing.assert_array_equal(selection[row], expected)
+    launch("qsa_select", rows, 1, 1, scores_ptr=scores, scores_stride=max_blocks, positions_ptr=positions,
+           selection_ptr=selection, scratch_ptr=scratch, scratch_stride=scratch.shape[1])
+    regimes = {}
+    for row, (visible, extra, name) in enumerate(cases):
+        np.testing.assert_array_equal(selection[row], expected[row], f"select row {row}: {visible} blocks, {name}")
+        candidates, maxima = scratch[row, :capacity], scratch[row, capacity:]
+        if visible <= topk or visible < prefilter_min:
+            regime, stored, groups = "identity" if visible <= topk else "direct", 0, 0
+        else:
+            keys = ordered(scores[row, :visible])
+            groups = -(-visible // group)
+            padded = np.full(groups * group, np.iinfo(np.int32).min, np.int32)
+            padded[:visible] = keys
+            best = padded.reshape(groups, group).max(axis=1)
+            np.testing.assert_array_equal(ordered(maxima[:groups]), best, f"group maxima, row {row}")
+            kept = scores[row, :visible][keys >= np.sort(best)[-topk]]
+            regime, stored = ("prefilter" if kept.size <= capacity else "overflow"), min(kept.size, capacity)
+            np.testing.assert_array_equal(candidates[:stored].view(np.uint32), kept[:stored].view(np.uint32),
+                                          f"candidates, row {row}")
+        # Nothing else in the row's scratch was written.
+        assert np.isnan(candidates[stored:]).all() and np.isnan(maxima[groups:]).all(), (row, regime)
+        regimes[regime] = regimes.get(regime, 0) + 1
+    assert np.isnan(scratch[rows]).all()
+    assert set(regimes) == {"identity", "direct", "prefilter", "overflow"}, regimes
+    # Across launches: the same rows in reverse order over the scratch the first launch left behind.
+    launch("qsa_select", rows, 1, 1, scores_ptr=scores[::-1].copy(), scores_stride=max_blocks,
+           positions_ptr=positions[::-1].copy(), selection_ptr=selection, scratch_ptr=scratch,
+           scratch_stride=scratch.shape[1])
+    np.testing.assert_array_equal(selection, expected[::-1])
+    print(f"PASS qsa_select {rows} rows in one launch and relaunched on a used scratch: {regimes}", flush=True)
     print("worst abs errors:", {name: round(value, 5) for name, value in worst.items()})
 
 

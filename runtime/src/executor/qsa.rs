@@ -21,6 +21,10 @@ pub const PAGE: usize = 64;
 pub const RING: usize = 8;
 pub const SELECTION_STRIDE: usize = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO;
 pub const MAX_SPLITS: u32 = 16;
+/// `qsa_select` build constants that size its scratch: blocks per group maximum and the
+/// candidate capacity (checked against the manifest at load).
+pub const SELECT_GROUP: usize = 16;
+pub const SELECT_CANDIDATES: usize = 8192;
 const LOWRANK: usize = 320;
 const DOWN_INJECT_ROWS: usize = 336;
 const EXPERTS: usize = 512;
@@ -93,6 +97,8 @@ pub(crate) fn qsa_expected_arguments(
         ("scores_stride", "i32"),
         ("positions_ptr", "*i32"),
         ("selection_ptr", "*i32"),
+        ("scratch_ptr", "*fp32"),
+        ("scratch_stride", "i32"),
     ];
     const ATTENTION: &[(&str, &str)] = &[
         ("q_ptr", "*bf16"),
@@ -151,6 +157,7 @@ pub enum Buffer {
     IndexQuery,
     Scores,
     Selection,
+    SelectScratch,
     PartialOut,
     PartialLse,
     Gated,
@@ -228,6 +235,11 @@ pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
         .div_ceil(ATTENTION_TILE) as u32;
     let programs = tokens * KV_HEADS as u32;
     128_u32.div_ceil(programs).clamp(1, MAX_SPLITS.min(tiles))
+}
+
+/// Entries of one row of the `qsa_select` scratch: the candidates, then one maximum per group.
+pub fn select_scratch_stride(max_context: usize) -> usize {
+    SELECT_CANDIDATES + (max_context / COMPRESS_RATIO).div_ceil(SELECT_GROUP)
 }
 
 fn invalid(reason: &str) -> ExecutorError {
@@ -363,6 +375,8 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
         scores_stride,
         Buf(B::Positions),
         Buf(B::Selection),
+        Buf(B::SelectScratch),
+        I32(select_scratch_stride(step.max_context as usize) as i32),
     ];
     launch(&mut ops, "qsa_select", 1, args);
     let mut attention = vec![
