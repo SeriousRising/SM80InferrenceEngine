@@ -1,5 +1,14 @@
 # Status — 2026-11-05
 
+## 2026-11-15: stop on `<|im_start|>`, OpenAI's context error (Unit RRRR, PR open, CPU checks only)
+
+Two server fixes for agent harnesses that reach `sm80-serve` through an OpenAI-compatible gateway. Contract: `docs/native-serve.md`.
+
+- **A generated `<|im_start|>` ends the reply.** The end set was the checkpoint's EOS ids (`[248044, 248046]`), so a model that started a made-up next turn kept going. `eos_ids` now adds the id that `tokenizer_config.json` in `--checkpoint-dir` gives `<|im_start|>` (248045 here; read by content, not hard-coded). `finish_reason` is `"stop"`, the token is counted in usage and renders no text. Without the file or the entry the set is as before; `--eos-id N` stays exactly `[N]`. Every end check (the solo generator's four, the batched scheduler's five, the mock engine) reads that one list, so none of them changed.
+- **A prompt that leaves no room gets OpenAI's error.** HTTP 400, `code` `context_length_exceeded`, `type` `invalid_request_error`, `param` `messages`, message `This model's maximum context length is C tokens. However, your messages resulted in N tokens. Please reduce the length of the messages.`, streaming or not, in place of `the prompt (N tokens) leaves no room in the context for a reply`. `max_tokens` is still lowered to the room the prompt leaves. Other 400s keep their shape; the other members of a start group whose member is refused this way get a plain `invalid_request_error`.
+- **Checks, CPU only:** `cargo fmt --check`, `clippy -D warnings`, `cargo test` (545 passed after the merge with Unit QQQQ), `python3 -m unittest discover -s tests`. Mutations: not adding the token fails 1 test; the old error wording fails 3.
+- **Not checked:** the solo `NativeEngine` loop and the real tokenizer need the GPU and the checkpoint. The reference `tokenizer_config.json` has exactly one `<|im_start|>` entry, id 248045, marked special, and the detokenizer helper decodes with `skip_special_tokens=True`. First start on VM131 should print `eos token ids: [248044, 248046, 248045]`.
+
 ## 2026-11-15: decode speed at depth, `qsa_select` (Unit QQQQ, measured end to end on VM131)
 
 **Decode at 185,000 tokens of context went from 55-62 to 102-114 tok/s, with every reply identical.** Decode slowed as a conversation grew because of one kernel: `qsa_select`, the exact choice of the 512 best blocks for the sparse attention. Per-kernel timing at 185,000 tokens put 9.4 ms per rank per verify step in it, 45-47% of each rank's GPU time. It read the whole score row 34 times in one program per row. Numbers: `baselines/2026-11-15-decode-depth.json`. Kernel description: `docs/kernels-qsa.md`, "`qsa_select` at depth".
@@ -137,7 +146,7 @@ Not verified: thinking at the strongest level (`high` from Hermes) and how long 
 
 - **Requests:** `tools` (function tools), assistant messages with `tool_calls` and null content, `role: "tool"` messages and `reasoning_content` are passed to the checkpoint's chat template (`tools/tokenize_prompt.py`); `tool_choice` absent, `"auto"` or `"none"` is accepted and a forced choice is a 400; `/tokenize` takes the same fields. `store` is ignored and the sampling rules are unchanged (`reasoning_effort` was ignored until Unit MMMM).
 - **Replies:** the model's `<tool_call>` blocks come back as OpenAI `tool_calls`, in the body and as one streaming delta per call, with `finish_reason: "tool_calls"`. Arguments are typed from each tool's JSON schema (a parameter that allows a string keeps text that merely looks like a number or an object). A block that never closes or does not parse is delivered as content, so no output is lost. Parsing runs only for requests that declared tools.
-- **`max_tokens`:** clamped to the room left in the context; a prompt that leaves no room is still a 400.
+- **`max_tokens`:** clamped to the room left in the context; a prompt that leaves no room is still a 400 (since Unit RRRR in OpenAI's `context_length_exceeded` form).
 
 Measured on VM131 at PCIe Gen2 (54efb39, `--max-context 16384 --max-batch 12 --pp-overlap-prefill --prefix-cache 4`, `tools/smoke_tools.py`, `baselines/2026-11-14-harness-compat.json`):
 - **A real tool round trip works.** With two tools declared, streaming, `max_tokens` 65536 and `reasoning_effort` set, the model called `get_weather` with `{"city":"Paris","days":3}`, `finish_reason: "tool_calls"`, no block text in the content. Fed the tool result, it answered from it. On a 385-token prompt the second step reused 320 tokens and started in 0.15 s; on a 9,276-token prompt it reused 9,200 of 9,364 and started in 0.18 s against 5.37 s for the first step.

@@ -30,9 +30,16 @@ tool history as described under Tools below), `tools` and `tool_choice`
 is off unless the request or `--thinking on` turns it on — matching
 `sm80-generate`).
 Generation stops on the checkpoint EOS ids (union of `config.json` and
-`generation_config.json`, or `--eos-id`): `finish_reason` is `"stop"`,
-else `"length"` at the cap. `usage` counts templated prompt tokens and
-every generated token including a terminating EOS, which renders no text.
+`generation_config.json`) and on a generated `<|im_start|>` (Unit RRRR):
+`finish_reason` is `"stop"`, else `"length"` at the cap. A generated
+`<|im_start|>` is the model opening a made-up next turn, so it ends the
+reply like an EOS. Its id is read from `tokenizer_config.json` in
+`--checkpoint-dir` (the `added_tokens_decoder` entry whose `content` is
+`<|im_start|>`; 248045 for this checkpoint, so the server prints
+`eos token ids: [248044, 248046, 248045]`). Without that file or that
+entry the set is the EOS ids alone. `--eos-id N` replaces the whole set
+with `N` and adds nothing. `usage` counts templated prompt tokens and
+every generated token including the terminating one, which renders no text.
 `usage.prompt_tokens_details.cached_tokens` is the number of prompt tokens
 a retained prefix supplied (`--prefix-cache`, below), 0 otherwise.
 `max_tokens` is a cap, not a demand: when prompt + `max_tokens` + MTP
@@ -42,10 +49,26 @@ the reply ends with `finish_reason: "length"` there. Agent harnesses
 send 32768 or 65536 on every request, so this is the normal case for
 them. A value above `--max-context` itself (including huge values like
 `2^64-1`) is lowered to the context at parse time, before allocation.
-A prompt that leaves no room for one token is still a 400 before any
-streaming starts (`the prompt (N tokens) leaves no room in the context
-for a reply`); requests that fit are unchanged. The response does
-not say that the cap was lowered. Oversized bodies (>8 MiB) are 413.
+A prompt that leaves no room for one token is a 400 before any
+streaming starts, in OpenAI's form so gateways and harnesses recognise
+it and compact the conversation (Unit RRRR), with `N` = the prompt's tokens
+and `C` as described below the example:
+
+```json
+{"error": {"message": "This model's maximum context length is C tokens. However, your messages resulted in N tokens. Please reduce the length of the messages.",
+           "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
+```
+
+`C` is the room a prompt can use: `--max-context` less the positions MTP
+reserves for drafts (`K` on the serial path, `max(K, 2K - 2)` on the batched
+one; `/tokenize` still reports `--max-context` as `max_model_len`), so a refused prompt is never shorter than the limit the message names.
+Every other 400 keeps `{"message", "type": "invalid_request_error", "code":
+"invalid_request_error"}`, including the one the other members of a start
+group get when a member is refused this way; theirs says only that the
+member's prompt does not fit. `sm80-generate` shares the end set, so it
+also stops on a generated `<|im_start|>`. `/tokenize` never refuses on
+length. Requests that fit are unchanged. The response does not say that
+the cap was lowered. Oversized bodies (>8 MiB) are 413.
 
 **Sampling (Unit NNNN, `--max-batch` > 1).** A request with a
 temperature above 0 is sampled; temperature 0 is greedy, as before. How
@@ -608,6 +631,16 @@ launches are unchanged. Line format, the report tool
   the room clamped to it, and `/tokenize` ids equal to the chat
   request's. `tests/test_tokenize_prompt.py`: the helper passes `tools`
   and tool messages to `apply_chat_template`.
+- Stop on `<|im_start|>` and the context error (Unit RRRR).
+  `serve::engine`: the id is read from `tokenizer_config.json` by
+  content, a missing file or entry and `--eos-id` leave the set alone,
+  and the batched scheduler cuts a reply at a second end id with and
+  without MTP. `serve::http`, serial and batched (plain and MTP),
+  streaming and not: the reply ends at the token with `finish_reason:
+  "stop"`, it is counted and renders no text, and an end set without it
+  runs on as before; a prompt that fills the context gets the exact
+  `context_length_exceeded` body, `/tokenize` still answers, one position
+  of room still gets its one token, and another 400 keeps its shape.
 - `sm80-frontend`: upstream 400/429 pass through unchanged (status,
   body, `Retry-After`) while 5xx stays 502; the reservation reads
   `max_completion_tokens` with precedence over `max_tokens`.

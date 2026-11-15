@@ -95,6 +95,20 @@ impl ApiError {
             code: "invalid_request_error",
         }
     }
+    /// OpenAI's wording and code for a prompt that leaves no room for a
+    /// reply: gateways and harnesses match on them to compact the
+    /// conversation.
+    pub fn context_length_exceeded(max_context: usize, prompt_tokens: usize) -> Self {
+        Self {
+            status: 400,
+            message: format!(
+                "This model's maximum context length is {max_context} tokens. However, your \
+                 messages resulted in {prompt_tokens} tokens. Please reduce the length of the \
+                 messages."
+            ),
+            code: "context_length_exceeded",
+        }
+    }
     pub fn not_found(message: impl Into<String>) -> Self {
         Self {
             status: 404,
@@ -131,6 +145,10 @@ impl ApiError {
         }
     }
     pub fn body(&self) -> Value {
+        if self.code == "context_length_exceeded" {
+            return json!({"error": {"message": self.message, "type": "invalid_request_error",
+                "param": "messages", "code": self.code}});
+        }
         json!({"error": {"message": self.message, "type": self.code, "code": self.code}})
     }
 }

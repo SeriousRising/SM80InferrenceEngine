@@ -391,7 +391,8 @@ impl WindowDetokenizer {
 
 /// The completion cap to run with: `max_tokens`, or the largest smaller
 /// cap `validate` accepts when the prompt leaves less room than that. A
-/// prompt with no room for one token keeps its 400. `validate` only
+/// prompt with no room for one token gets `validate`'s 400
+/// (`context_length_exceeded`). `validate` only
 /// gets stricter as the cap grows, so a search finds the room without
 /// this layer repeating each engine's draft reserve.
 fn fit_max_tokens(
@@ -427,18 +428,7 @@ fn encode_and_fit(
             request.chat_template_kwargs.as_ref(),
         )
         .map_err(|error| tokenizer_api_error("tokenization", error))?;
-    // The engine's message names the cap of 1 tried last, which the
-    // client never sent.
-    let max_tokens =
-        fit_max_tokens(request.max_tokens, |cap| validate(ids.len(), cap)).map_err(|error| {
-            ApiError {
-                message: format!(
-                    "the prompt ({} tokens) leaves no room in the context for a reply",
-                    ids.len()
-                ),
-                ..error
-            }
-        })?;
+    let max_tokens = fit_max_tokens(request.max_tokens, |cap| validate(ids.len(), cap))?;
     Ok((ids, max_tokens))
 }
 
@@ -1164,11 +1154,27 @@ fn enqueue_job(
         Err(error) => {
             // The group cannot complete without this member.
             if let Some(Queued::Group { members, .. }) = position.and_then(|at| queue.remove(at)) {
+                // The other members' own prompts fit, so they must not be
+                // told to shorten them: neither the code nor OpenAI's
+                // sentence, which gateways match on, reaches them.
+                let too_long = error.code == "context_length_exceeded";
                 let cause = ApiError {
-                    message: format!(
-                        "start group {:?} failed: member {} was rejected: {}",
-                        start.id, start.index, error.message
-                    ),
+                    message: if too_long {
+                        format!(
+                            "start group {:?} failed: member {}'s prompt does not fit the context",
+                            start.id, start.index
+                        )
+                    } else {
+                        format!(
+                            "start group {:?} failed: member {} was rejected: {}",
+                            start.id, start.index, error.message
+                        )
+                    },
+                    code: if too_long {
+                        "invalid_request_error"
+                    } else {
+                        error.code
+                    },
                     ..error.clone()
                 };
                 fail_members(&members, &cause);
@@ -4141,10 +4147,14 @@ mod tests {
             (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
         );
         let cause = rejected["error"]["message"].as_str().unwrap();
-        assert!(cause.contains("leaves no room"), "{cause}");
+        assert!(cause.contains("maximum context length"), "{cause}");
+        assert_eq!(rejected["error"]["code"], "context_length_exceeded");
+        assert_eq!(waiting["error"]["code"], "invalid_request_error");
+        // The waiting member's own prompt fits: it gets neither the code
+        // nor the sentence a gateway would read as "compact".
         assert_eq!(
             waiting["error"]["message"].as_str().unwrap(),
-            format!(r#"start group "bad" failed: member 1 was rejected: {cause}"#)
+            r#"start group "bad" failed: member 1's prompt does not fit the context"#
         );
     }
 
@@ -5281,10 +5291,7 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
-            assert_eq!(
-                value["error"]["message"],
-                "the prompt (16 tokens) leaves no room in the context for a reply"
-            );
+            assert_eq!(value["error"]["code"], "context_length_exceeded");
         }
         // One position short of full still gets its one token.
         let nearly = json!([{"role": "user", "content": "x".repeat(14)}]);
@@ -5316,6 +5323,174 @@ mod tests {
         let (status, value) =
             chat_json(&batched, request(full, json!({"max_tokens": 65536}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    }
+
+    // ---- Stop on `<|im_start|>`, OpenAI's context error (Unit RRRR) ----
+
+    #[tokio::test]
+    async fn prompt_past_the_context_gets_openais_context_length_error() {
+        let parts = ["one ", "two ", "three"];
+        for (label, harness, _) in both_servers(parts, 8) {
+            // One marker token and seven bytes fill the 8 positions.
+            let full = json!([{"role": "user", "content": "x".repeat(7)}]);
+            for extra in [json!({}), json!({"max_tokens": 1}), json!({"stream": true})] {
+                let (status, value) = chat_json(&harness, request(full.clone(), extra)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+                assert_eq!(
+                    value,
+                    json!({"error": {
+                        "message": "This model's maximum context length is 8 tokens. However, \
+                                    your messages resulted in 8 tokens. Please reduce the length \
+                                    of the messages.",
+                        "type": "invalid_request_error",
+                        "param": "messages",
+                        "code": "context_length_exceeded",
+                    }}),
+                    "{label}"
+                );
+            }
+            if label == "batched" {
+                let (status, value) = send(
+                    &harness,
+                    Method::POST,
+                    "/tokenize",
+                    request(full, json!({})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{value}");
+                assert_eq!(value["count"], 8);
+            }
+            // One position of room: max_tokens is lowered, not refused.
+            let nearly = json!([{"role": "user", "content": "x".repeat(6)}]);
+            let (status, value) =
+                chat_json(&harness, request(nearly, json!({"max_tokens": 65536}))).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {value}");
+            assert_eq!(value["usage"]["completion_tokens"], 1, "{label}");
+            // Any other 400 keeps the plain shape.
+            let (_, value) = chat_json(&harness, request(json!([]), json!({}))).await;
+            assert_eq!(value["error"]["code"], "invalid_request_error", "{label}");
+            assert!(value["error"].get("param").is_none(), "{label}");
+        }
+    }
+
+    /// Stands in for `<|im_start|>`: a control id the mock tokenizer
+    /// renders as nothing.
+    const IM_START: i32 = 258;
+
+    /// A serial server whose model says "ab", `IM_START`, "cd", and
+    /// batched servers (plain and MTP 4) whose model says three
+    /// characters and then `IM_START` for ever; all end on `ends`.
+    fn im_start_servers(ends: &[i64]) -> Vec<(&'static str, Harness)> {
+        let address = "127.0.0.1:0".parse().unwrap();
+        let mut reply = mock_reply_ids("ab");
+        reply.splice(2..2, [IM_START, 99, 100]);
+        let engine = MockEngine {
+            reply,
+            ..MockEngine::default()
+        };
+        let serial_ends = ends.to_vec();
+        let worker = spawn_worker(serial_ends, move || {
+            Ok((
+                Box::new(engine) as Box<dyn Engine>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let mut servers = vec![(
+            "serial",
+            Harness {
+                server: Server::start(address, ServeConfig::default(), &worker).unwrap(),
+                _worker: worker,
+            },
+        )];
+        for (label, mtp) in [("batched", 0), ("batched mtp", 4)] {
+            let ends = ends.to_vec();
+            let worker = spawn_worker_batched(move || {
+                Ok((
+                    Box::new(crate::serve::engine::BatchedScheduler::new(
+                        FakeBatchBackend {
+                            eos_token: IM_START,
+                            mtp,
+                            ..FakeBatchBackend::default()
+                        },
+                        2,
+                        2,
+                        DEFAULT_MAX_CONTEXT,
+                        ends,
+                    )) as Box<dyn BatchedEngine>,
+                    Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
+                    Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+                ))
+            })
+            .unwrap();
+            let config = ServeConfig {
+                max_batch: 2,
+                ..ServeConfig::default()
+            };
+            servers.push((
+                label,
+                Harness {
+                    server: Server::start(address, config, &worker).unwrap(),
+                    _worker: worker,
+                },
+            ));
+        }
+        servers
+    }
+
+    #[tokio::test]
+    async fn a_generated_im_start_ends_the_reply() {
+        let ends = [i64::from(MOCK_EOS), i64::from(IM_START)];
+        for (label, harness) in im_start_servers(&ends) {
+            // Text characters before the token, which is counted and renders nothing.
+            let text = if label == "serial" { 2 } else { 3 };
+            let (status, value) =
+                chat_json(&harness, request(user_hi(), json!({"max_tokens": 12}))).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {value}");
+            assert_eq!(value["choices"][0]["finish_reason"], "stop", "{label}");
+            assert_eq!(value["usage"]["completion_tokens"], text + 1, "{label}");
+            let content = value["choices"][0]["message"]["content"].as_str().unwrap();
+            assert_eq!(content.len(), text, "{label}: {content:?}");
+            if label == "serial" {
+                assert_eq!(content, "ab");
+            }
+            let chunks = stream_chunks(
+                &harness,
+                request(
+                    user_hi(),
+                    json!({"max_tokens": 12, "stream": true, "stream_options": {"include_usage": true}}),
+                ),
+            )
+            .await;
+            assert_eq!(content_deltas(&chunks).concat(), content, "{label}");
+            assert_eq!(
+                chunks[chunks.len() - 2]["choices"][0]["finish_reason"],
+                "stop",
+                "{label}"
+            );
+            assert_eq!(
+                chunks.last().unwrap()["usage"]["completion_tokens"],
+                text + 1,
+                "{label}"
+            );
+        }
+        // An end set without the token (a checkpoint that does not name it,
+        // or --eos-id) runs past it as before.
+        for (label, harness) in im_start_servers(&[i64::from(MOCK_EOS)]) {
+            let (_, value) =
+                chat_json(&harness, request(user_hi(), json!({"max_tokens": 12}))).await;
+            let (content, finish, tokens) = if label == "serial" {
+                ("abcd", "stop", 6)
+            } else {
+                ("", "length", 12)
+            };
+            assert_eq!(value["choices"][0]["finish_reason"], finish, "{label}");
+            assert_eq!(value["usage"]["completion_tokens"], tokens, "{label}");
+            if label == "serial" {
+                assert_eq!(value["choices"][0]["message"]["content"], content);
+            }
+        }
     }
 
     #[test]

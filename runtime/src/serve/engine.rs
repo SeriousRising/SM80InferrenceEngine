@@ -100,7 +100,7 @@ impl Default for EngineConfig {
 pub const ENGINE_USAGE: &str = "\
  --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
- --eos-id N                   override checkpoint text_config.eos_token_id\n\
+ --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
@@ -478,7 +478,17 @@ pub fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i
     ids
 }
 
-/// EOS ids from the checkpoint configs, or the `--eos-id` override.
+/// The id `tokenizer_config.json` gives `<|im_start|>`.
+pub fn im_start_id(tokenizer_config: &Value) -> Option<i64> {
+    tokenizer_config["added_tokens_decoder"]
+        .as_object()?
+        .iter()
+        .find(|(_, token)| token["content"] == "<|im_start|>")
+        .and_then(|(id, _)| id.parse().ok())
+}
+
+/// End ids from the checkpoint configs plus `<|im_start|>`, or exactly the
+/// `--eos-id` override.
 pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(id) = config.eos_id {
         return Ok(vec![id]);
@@ -495,9 +505,22 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let ids = eos_ids_from_configs(&config_json, generation.as_ref());
+    let mut ids = eos_ids_from_configs(&config_json, generation.as_ref());
     if ids.is_empty() {
         return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
+    }
+    // A generated `<|im_start|>` opens a made-up next turn, so it ends the
+    // reply too. Without the file or the token the set stays as it was.
+    let im_start = std::fs::read(checkpoint.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|tokenizer| im_start_id(&tokenizer));
+    match im_start {
+        Some(id) if !ids.contains(&id) => ids.push(id),
+        Some(_) => {}
+        None => eprintln!(
+            "no <|im_start|> id in the checkpoint's tokenizer_config.json: a generated <|im_start|> will not end a reply"
+        ),
     }
     Ok(ids)
 }
@@ -910,22 +933,34 @@ impl NativeEngine {
     }
 }
 
+/// Refuses a request whose prompt, cap and `reserve` (positions MTP steps
+/// touch past the last emitted token) do not fit `max_context`. Checked:
+/// an unchecked sum wraps in release for a huge cap. The error names the
+/// limit a prompt can use: the reserved positions are not the client's,
+/// and a refused prompt is then never below the limit it is told.
+fn check_context(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    reserve: usize,
+    max_context: usize,
+) -> Result<(), ApiError> {
+    let needed = prompt_tokens
+        .checked_add(max_tokens)
+        .and_then(|sum| sum.checked_add(reserve));
+    if needed.is_none_or(|needed| needed > max_context) {
+        return Err(ApiError::context_length_exceeded(
+            max_context.saturating_sub(reserve),
+            prompt_tokens,
+        ));
+    }
+    Ok(())
+}
+
 impl Engine for NativeEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
         // MTP verify/draft steps touch up to `mtp` speculative positions
         // past the last emitted token (sm80-generate reserves them too).
-        // Checked: an unchecked sum wraps in release for huge max_tokens.
-        let needed = prompt_tokens
-            .checked_add(max_tokens)
-            .and_then(|sum| sum.checked_add(self.mtp));
-        if needed.is_none_or(|needed| needed > self.max_context) {
-            return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus drafts ({}) \
-                 exceeds the {}-position context",
-                self.mtp, self.max_context
-            )));
-        }
-        Ok(())
+        check_context(prompt_tokens, max_tokens, self.mtp, self.max_context)
     }
 
     fn generate(
@@ -972,14 +1007,7 @@ impl Default for MockEngine {
 
 impl Engine for MockEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        let needed = prompt_tokens.checked_add(max_tokens);
-        if needed.is_none_or(|needed| needed > self.max_context) {
-            return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) exceeds the {}-position context",
-                self.max_context
-            )));
-        }
-        Ok(())
+        check_context(prompt_tokens, max_tokens, 0, self.max_context)
     }
 
     fn generate(
@@ -3487,17 +3515,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         // Checked arithmetic throughout.
         let drafts = self.backend.draft_count();
         let reserve = drafts.max((2 * drafts).saturating_sub(2));
-        let needed = prompt_tokens
-            .checked_add(max_tokens)
-            .and_then(|sum| sum.checked_add(reserve));
-        if needed.is_none_or(|needed| needed > self.max_context) {
-            return Err(ApiError::bad_request(format!(
-                "prompt ({prompt_tokens} tokens) plus max_tokens ({max_tokens}) plus the draft reserve ({reserve}) \
-                 exceeds the {}-position context",
-                self.max_context
-            )));
-        }
-        Ok(())
+        check_context(prompt_tokens, max_tokens, reserve, self.max_context)
     }
 
     fn capacity(&self) -> usize {
@@ -4793,6 +4811,83 @@ mod tests {
     }
 
     #[test]
+    fn im_start_joins_the_checkpoint_end_set_but_not_an_eos_id_override() {
+        let dir = std::env::temp_dir().join(format!("sm80-im-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = EngineConfig::default();
+        config.options.host_dir = Some(dir.clone());
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"text_config": {"eos_token_id": 248044}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": [248046, 248044]}"#,
+        )
+        .unwrap();
+        // No tokenizer_config.json: as before.
+        assert_eq!(eos_ids(&config).unwrap(), [248044, 248046]);
+        let tokenizer = |names: &[(&str, &str)]| {
+            let tokens: serde_json::Map<String, Value> = names
+                .iter()
+                .map(|(id, content)| ((*id).to_owned(), json!({"content": content})))
+                .collect();
+            json!({"added_tokens_decoder": tokens}).to_string()
+        };
+        // The file does not name the token: as before.
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            tokenizer(&[("248046", "<|im_end|>")]),
+        )
+        .unwrap();
+        assert_eq!(eos_ids(&config).unwrap(), [248044, 248046]);
+        // The id comes from the file, by content.
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            tokenizer(&[("248046", "<|im_end|>"), ("77", "<|im_start|>")]),
+        )
+        .unwrap();
+        assert_eq!(eos_ids(&config).unwrap(), [248044, 248046, 77]);
+        config.eos_id = Some(5);
+        assert_eq!(eos_ids(&config).unwrap(), [5]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batched_scheduler_cuts_the_reply_at_a_second_end_token() {
+        // The fake repeats its last token for ever; here that token is the
+        // second id of the end set, standing in for `<|im_start|>`.
+        let im_start = 258;
+        let prompt = [7, 1, 2]; // five text tokens, then `im_start`
+        let mut expected: Vec<i32> = (0..5)
+            .map(|generation| FakeBatchBackend::token(im_start, &prompt, generation))
+            .collect();
+        expected.push(im_start);
+        for mtp in [0, 4] {
+            let mut engine = BatchedScheduler::new(
+                FakeBatchBackend {
+                    eos_token: im_start,
+                    mtp,
+                    ..FakeBatchBackend::default()
+                },
+                2,
+                2,
+                DEFAULT_MAX_CONTEXT,
+                vec![
+                    i64::from(super::super::tokenizer::MOCK_EOS),
+                    i64::from(im_start),
+                ],
+            );
+            engine.submit(1, prompt.to_vec(), 20).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&1], (expected.clone(), Some(true)), "mtp {mtp}");
+            assert_eq!(engine.backend().live_slots(), 0);
+        }
+    }
+
+    #[test]
     fn mock_engine_stops_on_eos_caps_and_aborts() {
         let mut engine = MockEngine {
             reply: vec![10, 11, 256, 12],
@@ -5788,6 +5883,17 @@ mod tests {
         assert!(tight.validate(20, 6).is_ok(), "20 + 6 + 6 reserved fits 32");
         assert_eq!(tight.validate(20, 7).unwrap_err().status, 400);
         assert_eq!(tight.validate(27, usize::MAX).unwrap_err().status, 400);
+        // The message names the limit a prompt can use (32 less the 6
+        // reserved), so a prompt refused at a cap of 1 is never below it.
+        assert!(tight.validate(25, 1).is_ok());
+        let refused = tight.validate(26, 1).unwrap_err();
+        assert!(
+            refused.message.starts_with(
+                "This model's maximum context length is 26 tokens. However, your messages resulted in 26 tokens."
+            ),
+            "{}",
+            refused.message
+        );
     }
 
     fn batched_prefill_scheduler(max_batch: usize, chunk: usize, mtp: usize) -> MockBatchedEngine {
