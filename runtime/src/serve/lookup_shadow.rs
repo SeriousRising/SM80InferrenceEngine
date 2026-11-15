@@ -9,6 +9,8 @@ use std::collections::{HashMap, VecDeque};
 const NGRAM: usize = 4;
 const MAX_MATCH: usize = 64;
 const DRAFT: usize = 8;
+/// Earlier occurrences of the last 4 tokens that a lookup compares.
+const CANDIDATES: usize = 8;
 
 fn ngram_hash(ngram: &[i32]) -> u64 {
     ngram.iter().fold(0xcbf2_9ce4_8422_2325, |hash, token| {
@@ -21,6 +23,9 @@ struct LookupIndex {
     /// Hash of `tokens[i - 4..i]` -> `i`, for the most recent such `i`
     /// that has a token at it.
     after: HashMap<u64, u32>,
+    /// `previous[i]`: the entry `after` held before `i` replaced it (0 for
+    /// none), so the occurrences of one 4-token group form a chain.
+    previous: Vec<u32>,
 }
 
 impl LookupIndex {
@@ -28,6 +33,7 @@ impl LookupIndex {
         Self {
             tokens: Vec::with_capacity(tokens),
             after: HashMap::with_capacity(tokens),
+            previous: Vec::with_capacity(tokens),
         }
     }
 
@@ -35,28 +41,43 @@ impl LookupIndex {
         let end = self.tokens.len();
         // An n-gram enters the map only once a token follows it, so the
         // last 4 tokens can never be found as their own occurrence.
-        if end >= NGRAM {
+        let previous = if end >= NGRAM {
             self.after
-                .insert(ngram_hash(&self.tokens[end - NGRAM..]), end as u32);
-        }
+                .insert(ngram_hash(&self.tokens[end - NGRAM..]), end as u32)
+        } else {
+            None
+        };
+        self.previous.push(previous.unwrap_or(0));
         self.tokens.push(token);
     }
 
-    /// The most recent earlier occurrence of the last 4 tokens: (match
-    /// length going backwards, capped at 64; index of the token that
-    /// followed it).
+    /// The longest match among the 8 most recent earlier occurrences of
+    /// the last 4 tokens, the more recent one on a tie: (match length
+    /// going backwards, capped at 64; index of the token that followed
+    /// it). The most recent occurrence alone is often a short unrelated
+    /// one (a newline and its indent) inside a longer copy.
     fn lookup(&self) -> Option<(usize, usize)> {
         let suffix = self.tokens.len().checked_sub(NGRAM)?;
-        let hit = *self.after.get(&ngram_hash(&self.tokens[suffix..]))? as usize;
-        let matched = self.tokens[..hit]
-            .iter()
-            .rev()
-            .zip(self.tokens.iter().rev())
-            .take(MAX_MATCH)
-            .take_while(|(earlier, last)| earlier == last)
-            .count();
-        // Fewer than 4 equal tokens is a hash collision.
-        (matched >= NGRAM).then_some((matched, hit))
+        let mut hit = *self.after.get(&ngram_hash(&self.tokens[suffix..]))? as usize;
+        let mut best = None;
+        for _ in 0..CANDIDATES {
+            if hit == 0 {
+                break;
+            }
+            let matched = self.tokens[..hit]
+                .iter()
+                .rev()
+                .zip(self.tokens.iter().rev())
+                .take(MAX_MATCH)
+                .take_while(|(earlier, last)| earlier == last)
+                .count();
+            // Fewer than 4 equal tokens is a hash collision.
+            if matched >= NGRAM && best.is_none_or(|(longest, _)| matched > longest) {
+                best = Some((matched, hit));
+            }
+            hit = self.previous[hit] as usize;
+        }
+        best
     }
 }
 
@@ -102,9 +123,9 @@ impl LookupShadow {
         }
     }
 
-    /// One MTP round that accepted `mtp` drafts, before its tokens are
-    /// pushed.
-    pub fn round(&mut self, mtp: usize) {
+    /// One MTP round, before its tokens are pushed: its match-length
+    /// bucket, to pass to [`Self::credit`] once the round's tokens are in.
+    pub fn round(&mut self) -> usize {
         let bucket = match self.index.lookup() {
             None => 0,
             Some((matched, hit)) => {
@@ -115,6 +136,13 @@ impl LookupShadow {
             }
         };
         self.totals[bucket].rounds += 1;
+        bucket
+    }
+
+    /// The drafts the MTP round got into the reply. A round cut short by
+    /// `max_tokens` or an end token passes only those that were emitted,
+    /// the same tokens the lookup draft is scored against.
+    pub fn credit(&mut self, bucket: usize, mtp: usize) {
         self.totals[bucket].mtp += mtp as u64;
     }
 
@@ -151,12 +179,13 @@ impl LookupShadow {
         self.totals[bucket].a8 += a8 as u64;
     }
 
-    pub fn line(&self) -> String {
+    /// `drafts` is the MTP draft count the `mtp` sums are out of; `end` says how the request ended.
+    pub fn line(&self, drafts: usize, end: &str) -> String {
         let [unmatched, l4, l8, l16] = self.totals;
         let bucket = |b: LookupBucket| format!("({},{},{},{})", b.rounds, b.mtp, b.a4, b.a8);
         format!(
             "sm80-serve lookup-shadow: prompt_tokens={} reply_tokens={} index_ms={:.3} rounds={} \
-             unmatched=({},{}) l4={} l8={} l16={}",
+             unmatched=({},{}) l4={} l8={} l16={} k={drafts} end={end}",
             self.prompt_tokens,
             self.index.tokens.len() - self.prompt_tokens,
             self.index_ms,
@@ -250,7 +279,8 @@ mod tests {
     fn draft_is_shorter_than_8_near_the_end_and_scores_what_exists() {
         // 1 2 3 4 | 5 6 | 1 2 3 4: only 5 6 1 2 3 4 follow the hit.
         let mut shadow = LookupShadow::new(&[1, 2, 3, 4, 5, 6, 1, 2, 3], 4);
-        shadow.round(3);
+        let bucket = shadow.round();
+        shadow.credit(bucket, 3);
         assert_eq!(shadow.pending, [(10, 4, 1)]);
         // Truth repeats the draft and goes on: only its 6 tokens count,
         // although the sequence has since grown past the draft's end.
@@ -274,16 +304,48 @@ mod tests {
                 Default::default()
             ]
         );
+        let line = shadow.line(4, "finished");
         assert_eq!(
-            shadow.line().split_once("index_ms=").unwrap().0,
+            line.split_once("index_ms=").unwrap().0,
             "sm80-serve lookup-shadow: prompt_tokens=9 reply_tokens=9 "
         );
         assert!(
-            shadow
-                .line()
-                .ends_with(" rounds=1 unmatched=(0,0) l4=(1,3,4,6) l8=(0,0,0,0) l16=(0,0,0,0)"),
-            "{}",
-            shadow.line()
+            line.ends_with(
+                " rounds=1 unmatched=(0,0) l4=(1,3,4,6) l8=(0,0,0,0) l16=(0,0,0,0) k=4 end=finished"
+            ),
+            "{line}"
         );
+    }
+
+    #[test]
+    fn lookup_takes_the_longest_of_the_eight_most_recent_occurrences() {
+        // 5 6 7 8 follows 1 2 3 4 at the start and stands alone after 90:
+        // the nearer occurrence matches 4 tokens, the older one all 8.
+        let copy = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut tokens = copy.to_vec();
+        tokens.extend([90, 5, 6, 7, 8, 91]);
+        tokens.extend(copy);
+        assert_eq!(index(&tokens).lookup(), Some((8, 8)));
+        // Eight nearer short occurrences: the long one is the ninth back
+        // and is not compared.
+        let mut tokens = copy.to_vec();
+        for block in 0..8 {
+            tokens.extend([90 + block, 5, 6, 7, 8]);
+        }
+        tokens.push(99);
+        tokens.extend(copy);
+        assert_eq!(index(&tokens).lookup(), Some((4, 48)));
+    }
+
+    #[test]
+    fn buckets_split_at_match_lengths_8_and_16() {
+        for (length, bucket) in [(4, 1), (7, 1), (8, 2), (15, 2), (16, 3), (40, 3)] {
+            // 1..=length, a separator, then 1..=length again as the suffix.
+            let mut prompt: Vec<i64> = (1..=length).collect();
+            prompt.push(0);
+            prompt.extend(1..length);
+            let mut shadow = LookupShadow::new(&prompt, length as i32);
+            assert_eq!(shadow.round(), bucket, "match length {length}");
+        }
     }
 }

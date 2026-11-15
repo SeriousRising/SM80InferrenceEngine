@@ -4,6 +4,7 @@
 usage: lookup_shadow_report.py LOG...      (or --self-check)
 """
 import re
+import statistics
 import sys
 
 BUCKET4 = r"\((\d+),(\d+),(\d+),(\d+)\)"
@@ -11,6 +12,7 @@ LINE = re.compile(
     r"sm80-serve lookup-shadow: prompt_tokens=(\d+) reply_tokens=(\d+) index_ms=([\d.]+) rounds=(\d+) "
     rf"unmatched=\((\d+),(\d+)\) l4={BUCKET4} l8={BUCKET4} l16={BUCKET4}"
 )
+SKIPPED = [0]  # lines that look like ours but do not parse or add up (a log read while written)
 SIZES = ["all", "prompt under 20k", "prompt 20k to 100k", "prompt over 100k"]
 BUCKETS = ["unmatched", "L 4-7", "L 8-15", "L 16+"]
 
@@ -22,10 +24,13 @@ def parse(lines):
     for line in lines:
         found = LINE.search(line)
         if not found:
+            SKIPPED[0] += "sm80-serve lookup-shadow:" in line
             continue
         n = [int(value) for index, value in enumerate(found.groups()) if index != 2]
         buckets = [[n[3], n[4], 0, 0], n[5:9], n[9:13], n[13:17]]
-        assert sum(bucket[0] for bucket in buckets) == n[2], f"rounds do not add up: {line.strip()}"
+        if sum(bucket[0] for bucket in buckets) != n[2]:
+            SKIPPED[0] += 1
+            continue
         requests.append((n[0], n[1], float(found.group(3)), buckets))
     return requests
 
@@ -57,8 +62,23 @@ def hybrid(buckets, threshold, width):
     return accepted / max(1, sum(bucket[0] for bucket in buckets))
 
 
+def spread(requests):
+    """Round-weighted totals can be one long (or looping) reply: the largest request's share of
+    all rounds, and the per-request median of MTP alone and of the L >= 4 hybrid at width 4."""
+    ran = [buckets for _, _, _, buckets in requests if sum(bucket[0] for bucket in buckets)]
+    if not ran:
+        return "no rounds"
+    rounds = [sum(bucket[0] for bucket in buckets) for buckets in ran]
+    mtp = statistics.median(sum(bucket[1] for bucket in buckets) / n for buckets, n in zip(ran, rounds))
+    mixed = statistics.median(hybrid(buckets, 4, 4) for buckets in ran)
+    return (f"largest request {100 * max(rounds) / sum(rounds):.1f}% of rounds; per-request median accepted: "
+            f"MTP alone {mtp:.3f}, lookup when L >= 4 {mixed:.3f} (width 4)")
+
+
 def report(requests):
-    out = []
+    out = [spread(requests)]
+    if SKIPPED[0]:
+        out.append(f"skipped {SKIPPED[0]} unreadable lookup-shadow lines")
     for name, group in zip(SIZES, summarize(requests)):
         buckets = group["buckets"]
         rounds = sum(bucket[0] for bucket in buckets)
@@ -94,11 +114,11 @@ def self_check():
     text = report(requests)
     assert "prompt under 20k: 1 requests, 10 rounds, 41 reply tokens" in text
     assert "MTP alone: 1.500 accepted per round" in text and "prompt 20k to 100k: 0 requests" in text
-    try:
-        parse([lines[0].replace("rounds=10", "rounds=11")])
-    except AssertionError:
-        return
-    raise AssertionError("a line whose buckets do not add up to its rounds must be refused")
+    assert text.startswith("largest request 83.3% of rounds; per-request median accepted: MTP alone 1.750")
+    # A line whose buckets do not add up, or that is cut off, is skipped and counted.
+    before = SKIPPED[0]
+    assert parse([lines[0].replace("rounds=10", "rounds=11"), lines[0][:80]]) == []
+    assert SKIPPED[0] == before + 2
 
 
 if __name__ == "__main__":

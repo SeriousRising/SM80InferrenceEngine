@@ -5,6 +5,7 @@
 //! lifetime, and the executors borrow their CUDA contexts.
 
 use std::error::Error;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -2785,10 +2786,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
     /// Prints an ended request's lookup-shadow line. A request that
     /// never ran an MTP round has no shadow and prints nothing.
-    fn end_lookup_shadow(&mut self, shadow: Option<LookupShadow>) {
+    fn end_lookup_shadow(&mut self, shadow: Option<LookupShadow>, end: &str) {
+        let drafts = self.backend.draft_count();
         if let (Some(sum), Some(mut shadow)) = (&mut self.lookup_shadow, shadow) {
             shadow.finish();
-            eprintln!("{}", shadow.line());
+            // Also called from Drop: a closed stderr must not panic there.
+            let _ = writeln!(std::io::stderr(), "{}", shadow.line(drafts, end));
             for (sum, bucket) in sum.iter_mut().zip(shadow.totals) {
                 sum.rounds += bucket.rounds;
                 sum.mtp += bucket.mtp;
@@ -2821,7 +2824,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             return Ok(());
         };
         let request = self.requests.remove(position);
-        self.end_lookup_shadow(request.shadow);
+        self.end_lookup_shadow(request.shadow, "finished");
         self.backend.release(request.slot)?;
         events.push(BatchEvent::Finished { id, stop });
         Ok(())
@@ -3297,20 +3300,22 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             }
             let max_tokens = request.max_tokens;
             let mut shadow = request.shadow.take();
+            let mut bucket = 0;
             if self.lookup_shadow.is_some()
                 && let Some(decoding) = request.decoding()
             {
                 // MTP rounds are the only decode steps of a drafting
                 // backend, so at the first one the reply is the token
                 // the prefill produced.
-                shadow
+                bucket = shadow
                     .get_or_insert_with(|| LookupShadow::new(&request.prompt, decoding.last_token))
-                    .round(outcome.accepted);
+                    .round();
             }
             let decoding = request
                 .decoding_mut()
                 .expect("rounds need decoding requests");
             let remaining = max_tokens - decoding.generated;
+            let before = decoding.generated;
             let mut stop = false;
             for token in outcome.emitted.iter().take(remaining) {
                 decoding.generated += 1;
@@ -3323,6 +3328,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     stop = true;
                     break;
                 }
+            }
+            if let Some(shadow) = &mut shadow {
+                shadow.credit(bucket, outcome.accepted.min(decoding.generated - before));
             }
             if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
@@ -3465,7 +3473,7 @@ impl<B: BatchBackend> Drop for BatchedScheduler<B> {
         // A failed step drops the engine with its requests still in it.
         for index in 0..self.requests.len() {
             let shadow = self.requests[index].shadow.take();
-            self.end_lookup_shadow(shadow);
+            self.end_lookup_shadow(shadow, "dropped");
         }
     }
 }
@@ -3634,7 +3642,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             return Ok(());
         };
         let request = self.requests.remove(position);
-        self.end_lookup_shadow(request.shadow);
+        self.end_lookup_shadow(request.shadow, "cancelled");
         self.backend.release(request.slot)
     }
 
@@ -5250,13 +5258,14 @@ mod tests {
         //   p=38: truth 117 118 119, a4=a8=3; p=40: truth 119, a4=a8=1.
         engine.cancel(2).unwrap();
         // p=26, suffix 1 2 3 77: unmatched. The outcome reports 2 accepted
-        // and the reply stops at the end token, one token earlier.
-        round(&mut engine, 1, 2, &[88, EOS, 89]);
-        // Request 1 ended as 5 6 7 | 8 | 9 10 20 1 2 | 3 77 | 88 EOS from 15:
+        // drafts, but the first is the end token: only it reaches the
+        // reply, so the MTP round is credited 1.
+        round(&mut engine, 1, 2, &[EOS, 88, 89]);
+        // Request 1 ended as 5 6 7 | 8 | 9 10 20 1 2 | 3 77 | EOS from 15:
         //   p=15: truth 5 6 7 8 9 10 20 1, a4=4, a8=8
         //   p=18: truth 8 9 10 20 1 2 3 77, a4=4, a8=7
-        //   p=19: truth 9 10 20 1 2 3 77 88, a4=4, a8=6
-        //   p=24: truth 3 77 88 EOS (request end), a4=1, a8=1
+        //   p=19: truth 9 10 20 1 2 3 77 EOS, a4=4, a8=6
+        //   p=24: truth 3 77 EOS (request end), a4=1, a8=1
         assert!(engine.is_idle());
         assert_eq!(engine.backend().live_slots(), 0);
         (events, engine.lookup_shadow)
@@ -5275,7 +5284,7 @@ mod tests {
         assert_eq!(
             totals,
             Some([
-                bucket(1, 2, 0, 0),
+                bucket(1, 1, 0, 0),
                 bucket(2, 2, 8, 15),
                 bucket(2, 5, 5, 7),
                 bucket(2, 1, 4, 4),
@@ -5345,8 +5354,9 @@ mod tests {
             assert_eq!(rounds, plain_rounds, "pipeline={pipeline}");
             assert_eq!(prefills, plain_prefills, "pipeline={pipeline}");
             assert_eq!(off, None);
-            // Every round of every request was counted once, with the
-            // accepted count the backend reported.
+            // Every round of every request was counted once. Its credit is
+            // the accepted count the backend reported, less the drafts a
+            // reply's last round lost to its end token or `max_tokens`.
             let totals = totals.unwrap();
             let accepted: Vec<usize> = rounds.into_iter().flatten().collect();
             assert!(!accepted.is_empty());
@@ -5354,9 +5364,11 @@ mod tests {
                 totals.iter().map(|bucket| bucket.rounds).sum::<u64>(),
                 accepted.len() as u64
             );
-            assert_eq!(
-                totals.iter().map(|bucket| bucket.mtp).sum::<u64>(),
-                accepted.iter().sum::<usize>() as u64
+            let credited = totals.iter().map(|bucket| bucket.mtp).sum::<u64>();
+            let reported = accepted.iter().sum::<usize>() as u64;
+            assert!(
+                credited <= reported && reported <= credited + 4 * prompts.len() as u64,
+                "credited {credited}, reported {reported}"
             );
         }
     }
