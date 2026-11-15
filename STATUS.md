@@ -1,19 +1,30 @@
 # Status — 2026-11-05
 
-## 2026-11-15: decode speed at depth, `qsa_select` (Unit QQQQ, PR open, change 2 not measured yet)
+## 2026-11-15: decode speed at depth, `qsa_select` (Unit QQQQ, measured end to end on VM131)
 
-Decode slows as a conversation grows: 142 tok/s at 8,000 tokens of context, 103-112 at 96,000, 55-62 at 185,000 (`baselines/2026-11-15-decode-depth.json`). Per-kernel timing at 185,000 tokens puts 9.4 ms per rank per verify step, 45-47% of each rank's GPU time, in one kernel: `qsa_select`, the exact choice of the 512 best blocks for the sparse attention. It read the whole score row 34 times in one program per row.
+**Decode at 185,000 tokens of context went from 55-62 to 102-114 tok/s, with every reply identical.** Decode slowed as a conversation grew because of one kernel: `qsa_select`, the exact choice of the 512 best blocks for the sparse attention. Per-kernel timing at 185,000 tokens put 9.4 ms per rank per verify step in it, 45-47% of each rank's GPU time. It read the whole score row 34 times in one program per row. Numbers: `baselines/2026-11-15-decode-depth.json`. Kernel description: `docs/kernels-qsa.md`, "`qsa_select` at depth".
 
-Two changes, both selecting exactly the same blocks (`docs/kernels-qsa.md`, "`qsa_select` at depth"):
+| context | decode tok/s before | after | round before | after |
+|---|---:|---:|---:|---:|
+| 1,418 tokens | 134-135 | 135-136 | 24.7 ms | 24.5 ms |
+| 8,373 | 141-145 | 146-149 | 25.7 | 25.0 |
+| 47,469 | 122-131 | 134-144 | 29.5 | 27.0 |
+| 96,129 | 103-112 | 127-139 | 34.4 | 28.0 |
+| 184,722 | 55-62 | 102-114 | 55.7 | 31.0 |
 
-1. **Build constants** (own commit): `BLOCK` 4096 and 32 warps, was 1024 and 4. Measured on the GPU micro-benchmark before this unit: 0.659 ms per 5-row launch at 185,000 tokens against 1.705 ms, 0.235 against 0.647 at 96,000, no change at 8,000.
-2. **Prefilter by group maxima.** From 16,384 visible blocks (65,536 positions) a row first takes the maximum of every 8 blocks, finds the 512th largest maximum, keeps only the blocks at or above it as candidates (4,096 at most) and finds the cutoff among those. Three passes over the row instead of 34; a row with more candidates than fit uses the old search. **GPU numbers: not measured yet.** By loop iterations the kernel does 133 instead of 408 at 185,000 tokens.
+Greedy, thinking off, one stream, two requests per depth, production flags (`--max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2 --mtp 4 --cuda-graph`). A round is verify + draft + the gap to the next round, from the server's own stats line.
 
-- **New executor buffer:** one select scratch per QSA executor, 80 rows of 12,288 float32 at 262,144 positions (3.75 MiB), allocated at load and counted in `qsa_scratch`. The kernel takes it as a pointer and a stride.
-- **Kernel sets:** `qsa_select` has two more arguments and three more build constants. The executor refuses a QSA set built before this unit ("kernel argument list mismatch: qsa_select ... rebuild it") and a build whose group or candidate constants differ from its own. The three attention cubins also get new hashes with identical code, because a cubin's debug info records source line numbers and theirs moved; the QSA set is rebuilt as a whole. The layer-0 set is unchanged.
-- **Checks, CPU only:** `tests/test_qsa_kernels.py` in the Triton interpreter compares 32 rows in one launch, and again reversed on the used scratch, with the host reference: every regime, depths around 512 blocks, 16,384 blocks, group and block boundaries and 262,144 positions, and random, all-equal, tied, negative, signed-zero and infinite scores. Mutations of the lower bound, the overflow fallback and the tie count each fail it. Mock-driver tests cover the buffer, the launch arguments and the refusals. The set compiles for sm_80 (58 registers, no spills).
-- **Not shown by the interpreter:** the kernel now reads scratch entries that other warps of the same program stored, ordered by two explicit barriers. Only `tests/test_qsa_kernels.py --gpu` on VM131 can confirm that, with real warps and register use.
-- **Next, in a GPU window:** rebuild the QSA set in the serving image, `tests/test_qsa_kernels.py --gpu`, `tools/bench_qsa_select.py` to choose the group size and the depth where the prefilter starts, then `tools/bench_depth.py` against the baseline.
+- **Replies:** identical to the baseline at every depth, 10 of 10. Greedy solo replies on short prompts equal the previous build's, 6 of 6 at both batch sizes.
+- **Short prompts are unchanged:** c1 / c8 / c16 169.1 / 553.1 / 717.7 tok/s (169.3 / 555.8 / 736.3 on the sampler gate; c16 read 718.7 on the serving build the same night). One pass per cell.
+- **What changed, two commits that select exactly the same blocks:**
+  1. Build constants: `BLOCK` 4096 and 32 warps, was 1024 and 4. On the GPU micro-benchmark 0.659 ms per 5-row launch at 185,000 tokens against 1.705.
+  2. A prefilter for rows of 16,384 blocks (65,536 positions) and more: the maximum of every 16 blocks, the 512th largest maximum as a lower bound, the blocks at or above it as candidates (8,192 at most), the cutoff among those. Three passes over the row instead of 34. 0.234 ms at 185,000 tokens. A row with more candidates than fit uses the old search.
+- **What is left at depth:** a round still grows from 24.5 to 31.0 ms. Verify is 21.7 ms at 185,000 tokens against 17.4 at 1,418, the draft 3.6 against 2.5, the gap 5.7 against 4.7. The select kernel still costs about 0.23 ms per call there; the score kernel 0.07.
+- **New executor buffer:** one select scratch per QSA executor, 80 rows of 12,288 float32 at 262,144 positions (3.75 MiB), allocated at load and counted in `qsa_scratch`.
+- **Kernel sets:** `qsa_select` has two more arguments and three more build constants. The executor refuses a QSA set built before this unit and a build whose group or candidate constants differ from its own. The QSA set is rebuilt as a whole (in the serving image on VM131); the layer-0 set is unchanged.
+- **Checks:** `tests/test_qsa_kernels.py` compares 35 rows in one launch with the host reference in the Triton interpreter and passed three times on the two GPUs with these constants. Mutations of the lower bound, the overflow boundary, the tie count and the group-maximum round trip each change the selection in a test. Mock-driver tests cover the buffer, the launch arguments and the refusals.
+- **Review:** round 1 NEEDS-FIXES (one NaN bit pattern lost in the group maxima, then a write past the selection row; unreachable from device scores, fixed, and the final pass is now bounded); round 2 MERGE-READY, its test and doc findings applied. Worker Fable 5.2 high, reviews Fable 5.2 high.
+- **Deployed:** port 18420 runs this build since 2026-11-15 06:58Z.
 
 ## 2026-11-15: lookup-draft shadow measurement (Unit PPPP, PR open, measured on agent traffic)
 

@@ -250,5 +250,99 @@
    "32": 0.235
   },
   "tie_heavy_rows_that_overflow_at_185000": 0.61
+ },
+ "after_unit_qqqq": {
+  "commit": "345024f (t3/qsa-select-depth-optimization; kernel and binary), QSA set built in the serving image",
+  "when": "2026-11-15T06:34Z to 07:05Z, production stopped for the window",
+  "server": "same flags as the baseline, port 18420",
+  "depths": [
+   {
+    "prompt_tokens": 1418,
+    "decode_tok_s": [
+     135.09,
+     135.98
+    ],
+    "per_round_ms": {
+     "verify_ms": 17.44,
+     "draft_ms": 2.45,
+     "gap_ms": 4.65,
+     "r0_gpu": 8.51,
+     "r1_gpu": 7.94,
+     "accepted": 1.645
+    }
+   },
+   {
+    "prompt_tokens": 8373,
+    "decode_tok_s": [
+     146.07,
+     149.11
+    ],
+    "per_round_ms": {
+     "verify_ms": 17.69,
+     "draft_ms": 2.6,
+     "gap_ms": 4.66,
+     "r0_gpu": 8.78,
+     "r1_gpu": 8.18,
+     "accepted": 1.938
+    }
+   },
+   {
+    "prompt_tokens": 47469,
+    "decode_tok_s": [
+     133.92,
+     143.93
+    ],
+    "per_round_ms": {
+     "verify_ms": 19.02,
+     "draft_ms": 2.96,
+     "gap_ms": 5.0,
+     "r0_gpu": 9.5,
+     "r1_gpu": 8.82,
+     "accepted": 2.32
+    }
+   },
+   {
+    "prompt_tokens": 96129,
+    "decode_tok_s": [
+     126.76,
+     138.68
+    ],
+    "per_round_ms": {
+     "verify_ms": 19.72,
+     "draft_ms": 3.14,
+     "gap_ms": 5.17,
+     "r0_gpu": 9.85,
+     "r1_gpu": 9.18,
+     "accepted": 1.984
+    }
+   },
+   {
+    "prompt_tokens": 184722,
+    "decode_tok_s": [
+     101.76,
+     113.51
+    ],
+    "per_round_ms": {
+     "verify_ms": 21.68,
+     "draft_ms": 3.59,
+     "gap_ms": 5.73,
+     "r0_gpu": 10.93,
+     "r1_gpu": 10.03,
+     "accepted": 1.656
+    }
+   }
+  ],
+  "replies": "identical to the baseline's at every depth, 10 of 10 (two requests at each of five depths)",
+  "short_prompts_aggregate_tok_s": {
+   "c1": 169.1,
+   "c8": 553.1,
+   "c16": 717.7,
+   "before_c1_c8_c16": [
+    169.3,
+    555.8,
+    736.3
+   ],
+   "note": "one pass per cell; greedy solo replies equal the previous build's, 6 of 6 at both batch sizes; c16 read 718.7 on the serving build earlier the same night"
+  }
  }
 }
