@@ -1,16 +1,29 @@
 # Status — 2026-11-05
 
-## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, PR open, CPU checks only)
+## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, checked live on port 18420)
 
-The thinking splitter and the tool-call parser now react to the `</think>`, `<tool_call>` and `</tool_call>` tokens, never to the same strings written as plain text. **A model that quotes `</think>` in its reasoning no longer has the rest of its reasoning delivered as `content`, and a quoted `<tool_call>` block makes no call.** Not yet run against the real tokenizer or the live server. Details: `docs/native-serve.md`, "Reply tags are tokens".
+The thinking splitter and the tool-call parser now react to the `</think>`, `<tool_call>` and `</tool_call>` tokens, never to the same strings written as plain text. **A model that quotes `</think>` in its reasoning no longer has the rest of its reasoning delivered as `content`, and a quoted `<tool_call>` block makes no call.** Details: `docs/native-serve.md`, "Reply tags are tokens".
 
 - **The fault, reproduced on the running server before this change:** asked to quote `</think>` while thinking, the model wrote it as plain text. The reply's ids held one real `</think>` token, further on. The server split at the quoted text.
 - **How:** `tools/tokenize_prompt.py` writes each of the four tag tokens (`<think>` included) with its `<` replaced by U+FDD1 when it decodes. `thinking.rs` and `tool_calls.rs` search for the marked forms and unmark everything they hand on. A U+FDD1 or U+FDD2 the model wrote itself is escaped as U+FDD2 plus a digit and comes back unchanged.
 - **Unchanged:** the text of a reply without a quoted tag, and `reasoning_tokens`, still counted to the `</think>` token. One difference in chunking: text ending in `<` or a partial tag is no longer held for the next delta, because a tag token arrives whole.
 - **Checks (CPU):** Rust tests on the splitters, the windowed detokenizer and both HTTP paths; Python tests with fake tokenizers, one of them byte-level. Mutations that fail a test: the thinking splitter accepting the plain tag, a plain `<tool_call>` opening a block, dropping the unmark at each of its 7 call sites, and the helper not marking or not escaping.
 - **Found on the way:** the splitters cut the tag by byte length to see if held text could still become it. With a 3-byte mark that panics on a non-boundary index; they use `str::get` now.
-- **Not done, for the orchestrator:** `tools/check_content_markers.py` gained decode cases `(e)` and must be run in the tokenizer image; the quoting request must be repeated on VM131 after a deploy. The deployed helper and server must be updated together: an old server with the new helper would show U+FDD1 to clients.
-- **Review:** not reviewed yet. Worker Fable 5.2, 1 build round.
+- **Helper and server are one pair:** the marked text has its own helper op, `decode_marked`; `decode` stays plain. The server asks for `decode_marked` once at start and refuses to run with a helper from an older tree.
+- **Real tokenizer (VM131, tokenizer image, CPU):** `tools/check_content_markers.py` 89 of 89, with a tag token at every position of a mixed-script text, between single-byte tokens, beside a skipped special token and beside literal U+FDD1 and U+FDD2.
+- **Live, port 18420 from 10:32Z** (`sm80-serve-u4`, tree `SM80u4`, branch head 6d05253, production flags; script `.local/tf/uuuu_live.py`):
+
+| Check | Result |
+|---|---|
+| Quote `</think>` while thinking, answer `DONE` (2 seeds, stream and non-stream) | 4 of 4: reasoning holds the quoted tag 9 to 10 times, answer `DONE` |
+| Second quoting prompt (2 seeds, stream and non-stream) | 4 of 4 split at the real token; the model wrote a paragraph as its answer, not `DONE` |
+| `reasoning_tokens` against the position of the one real `</think>` token in the logged ids | equal in 8 of 8 |
+| Tool call, tool result answered (stream and non-stream) | 2 of 2 |
+| Quoted `<tool_call>` block in an answer with tools defined | 2 of 2 stay text, no call |
+| One request through CLIProxyAPI | answered, reasoning separated |
+
+- **Not checked:** speed (no engine code changed; the binary differs from `main` only in `runtime/src/serve`), and a request through LiteLLM.
+- **Review:** 1 round, Fable 5.2 high, NEEDS-FIXES with no blocker; its findings (the contract check above, three more real-tokenizer cases) are applied and not re-reviewed. Worker Fable 5.2 high, 1 build round.
 
 ## 2026-11-15: sampled MTP drafts (Unit SSSS, measured on VM131)
 
