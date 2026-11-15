@@ -549,8 +549,10 @@ launches are unchanged. Line format, the report tool
   `<tool_call>` and `</tool_call>` are single tokens (added tokens that
   are not flagged special, so a decode renders them as their text), and
   a model can also write the same strings out of ordinary tokens when
-  it quotes them. The helper's `decode` tells the two apart for the
-  server: each of the four tokens is written with its `<` replaced by
+  it quotes them. The helper's `decode_marked` op tells the two apart
+  for the server (`decode` stays plain text; the server asks for
+  `decode_marked` once at start and refuses a helper from an older
+  tree): each of the four tokens is written with its `<` replaced by
   U+FDD1, a Unicode noncharacter, and the splitters in `thinking.rs`
   and `tool_calls.rs` search for those marked forms only. Everything
   sent to the client (reasoning, content, tool-call names and values, a
