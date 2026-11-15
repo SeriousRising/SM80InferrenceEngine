@@ -61,7 +61,7 @@ Required states are `qsa_key`/`qsa_value` BF16 `[262144,2,256]`, `qsa_index_ring
 | `qsa_index_prep` | `(M, 5)` | 4 indexer Q heads norm+RoPE; per token: ring write, and the compressed key when it closes a group | 32 / 8 B |
 | `qsa_index_ring_write` | `(M)` | long-prefill-only deferred raw-key ring write after every index-prep program completes | 25 / 0 |
 | `qsa_index_scores` | `(M, cdiv(maxvisible, 64))` | block scores; launched only when some row sees more than 512 blocks | 80 / 20 KiB |
-| `qsa_select` | `(M)` | packed selection; dense fast path, else a 32-pass radix search for the 512th key, then compaction in block order (ties go to the lower block) | 72 / 128 B |
+| `qsa_select` | `(M)` | packed selection; dense fast path, else a 32-pass radix search for the 512th key, then compaction in block order (ties go to the lower block). `BLOCK` 4096, 32 warps (Unit QQQQ; it was 1024 and 4) | 50 / 512 B |
 | `qsa_attention` | `(M, 2)` | split-free GQA, writes the gated BF16 output | 255 / 40 KiB |
 | `qsa_attention_split` + `qsa_attention_merge` | `(M, 2, splits)`, `(M, 24)` | split-K partials (float32 + log2-sum-exp), then merge + gate | 255 / 40 KiB, 64 / 0 |
 

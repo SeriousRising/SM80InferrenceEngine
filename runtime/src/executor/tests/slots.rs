@@ -154,6 +154,8 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// Recorded again when `lm_topk` joined the kernel set (Unit NNNN): one more
 /// module moves the mock's handles. On that commit the a3fef96 digests still
 /// hold with the previous kernel manifest, so greedy steps make the same calls.
+/// Recorded again for `qsa_select` with 32 warps (Unit QQQQ): with that launch's
+/// block size and shared memory mapped back to the old build's, the NNNN digests hold.
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
@@ -174,10 +176,10 @@ fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     assert_eq!(
         digests,
         [
-            17623197078339312832,
-            12329406172696740367,
-            7756936231613927225,
-            9390573968126065543
+            912954227991152892,
+            8391974130368761867,
+            2471268539076821101,
+            13486842652872594788
         ]
     );
 }

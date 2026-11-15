@@ -347,7 +347,7 @@
         }
       ],
       "constexprs": {
-        "BLOCK": 1024,
+        "BLOCK": 4096,
         "BLOCK_TOPK": 512,
         "RATIO": 4,
         "SEL_STRIDE": 2052
@@ -369,10 +369,10 @@
       ],
       "name": "qsa_select",
       "num_stages": 2,
-      "num_warps": 4,
+      "num_warps": 32,
       "ptx": "qsa_select.ptx",
-      "sha256": "fef5dae6f39ef41f579ba74806a8427c3857d57d569ee33d4e56678585691f73",
-      "shared_memory_bytes": 128
+      "sha256": "f782e8fa5d5f8c804ff4dc529e20e70f50edbb1a12e1908d29c5b8b0c78accc3",
+      "shared_memory_bytes": 512
     },
     {
       "arguments": [
