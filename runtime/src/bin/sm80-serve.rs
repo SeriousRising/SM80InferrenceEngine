@@ -20,6 +20,7 @@ use sm80_runtime::serve::engine::{
     native_batched_engine,
 };
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
+use sm80_runtime::serve::tool_calls::HeaderIds;
 use sm80_runtime::serve::{
     BatchedScheduler, FakeBatchBackend, PersistentTokenizer, ServeConfig, Server, spawn_worker,
     spawn_worker_batched,
@@ -69,6 +70,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --check-topk                 on every sampled row, download its logits and stop the engine if the device's 64 candidates differ from a host sort (diagnostic, slow)\n\
                      --lookup-shadow              per request, log how a lookup draft from its own prompt and reply would have scored at each MTP round; the draft is never used (only with --max-batch > 1 and --mtp K; default off; docs/lookup-shadow.md)\n\
                      --draft-sampling             draw a sampled request's MTP drafts from the drafter's distribution and verify them with the speculative-sampling rule (only with --max-batch > 1 and --mtp K; default off = argmax drafts; docs/sampling.md)\n\
+                     --tool-call-header-newline   in a reply's tool call, the token after <function=NAME> is the newline whatever the model chose; each replaced token is logged (only with --max-batch > 1; default off; docs/native-serve.md)\n\
                      --allow-nongreedy-as-greedy  accept requests' sampling fields (temperature/top_p/top_k/penalties/seed) unchecked and decode greedily; overrides --temperature\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -79,6 +81,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--check-topk" => engine.check_topk = true,
             "--lookup-shadow" => engine.lookup_shadow = true,
             "--draft-sampling" => engine.draft_sampling = true,
+            "--tool-call-header-newline" => engine.tool_call_header_newline = true,
             "--mock-engine" => mock_engine = true,
             "--pp-pipeline-decode" => pipeline_decode = true,
             "--pp-pipeline-mtp" => pipeline_mtp = true,
@@ -201,6 +204,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 .to_owned(),
         );
     }
+    if max_batch == 1 && engine.tool_call_header_newline {
+        return Err(
+            "--tool-call-header-newline needs --max-batch 2 or more: only the batched path applies it"
+                .to_owned(),
+        );
+    }
     serve.max_batch = max_batch;
     Ok(Some(Arguments {
         listen,
@@ -223,6 +232,24 @@ fn describe(error: &dyn Error) -> String {
         source = error.source();
     }
     text
+}
+
+/// `--tool-call-header-newline`: the header's token ids as `tokenizer`
+/// has them, or None, and one line saying which.
+fn header_ids(tokenizer: &mut dyn sm80_runtime::serve::Tokenizer) -> Option<HeaderIds> {
+    match HeaderIds::read(tokenizer) {
+        Ok(ids) => {
+            eprintln!(
+                "tool-call header newline: on; token ids: <tool_call> {}, newline {}, < {}, function {}, > {}",
+                ids.tool_call, ids.newline, ids.lt, ids.function, ids.gt
+            );
+            Some(ids)
+        }
+        Err(reason) => {
+            eprintln!("--tool-call-header-newline is off: {reason}");
+            None
+        }
+    }
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -274,6 +301,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             eprintln!(
                 "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}, prefix cache {prefix_cache}"
             );
+            let header = arguments
+                .engine
+                .tool_call_header_newline
+                .then(|| header_ids(&mut MockTokenizer::default()))
+                .flatten();
             (
                 spawn_worker_batched(move || {
                     Ok((
@@ -294,7 +326,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             )
                             .with_batched_prefill(batched_prefill)
                             .with_prefix_cache(prefix_cache)
-                            .with_lookup_shadow(lookup_shadow),
+                            .with_lookup_shadow(lookup_shadow)
+                            .with_tool_call_header_newline(header),
                         ) as Box<dyn sm80_runtime::serve::BatchedEngine>,
                         Box::new(MockTokenizer::default())
                             as Box<dyn sm80_runtime::serve::Tokenizer>,
@@ -357,8 +390,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 // Two helper processes (Unit MMM): admission encoding
                 // keeps one on the engine thread; detokenization owns
                 // the other on its own thread.
-                let tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
+                let mut tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 let detok_tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
+                // Only the flag asks the helper for ids.
+                let header = config
+                    .tool_call_header_newline
+                    .then(|| header_ids(&mut tokenizer))
+                    .flatten();
                 let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
                 let engine = native_batched_engine(
                     loaded,
@@ -369,6 +407,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     batched_prefill,
                     prefix_cache,
                     eos.clone(),
+                    header,
                 )?;
                 Ok((
                     engine,
@@ -487,6 +526,7 @@ mod tests {
         assert!(!mock.engine.check_topk);
         assert!(!mock.engine.lookup_shadow);
         assert!(!mock.engine.draft_sampling);
+        assert!(!mock.engine.tool_call_header_newline);
         let batched = parse(&["--mock-engine", "--max-batch", "4"])
             .unwrap()
             .unwrap();
@@ -535,6 +575,14 @@ mod tests {
             .err()
             .expect("the solo path cannot sample");
         assert!(solo.contains("--max-batch 2"), "{solo}");
+        let header = ["--mock-engine", "--tool-call-header-newline"];
+        let solo = parse(&header).err().expect("the solo path has no rule");
+        assert!(
+            solo.contains("--tool-call-header-newline") && solo.contains("--max-batch 2"),
+            "{solo}"
+        );
+        let batched = parse(&[header[0], header[1], "--max-batch", "2"]);
+        assert!(batched.unwrap().unwrap().engine.tool_call_header_newline);
         // --top-p and --top-k alone leave the server greedy.
         assert!(parse(&["--mock-engine", "--top-p", "0.9", "--top-k", "20"]).is_ok());
         for bad in [

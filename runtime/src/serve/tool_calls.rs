@@ -19,16 +19,97 @@
 //! tokenizer's decode writes marked ([`MARK`](super::tokenizer::MARK)).
 //! The same strings as plain text are text: a quoted block makes no
 //! call. Content, names and values come out unmarked.
+//!
+//! [`forced_next`] is the generation side of the same shape: the token
+//! that must follow a block's `<function=NAME>` line
+//! (`--tool-call-header-newline`, docs/native-serve.md).
 
 use serde_json::{Map, Value};
 
-use super::tokenizer::unmark;
+use super::tokenizer::{Tokenizer, unmark};
 
 /// The `<tool_call>` and `</tool_call>` tokens as decoded.
 const OPEN: &str = "\u{fdd1}tool_call>";
 const CLOSE: &str = "\u{fdd1}/tool_call>";
 const FUNCTION_END: &str = "</function>";
 const PARAMETER_END: &str = "</parameter>";
+
+/// The token ids of a tool call's header, `<tool_call>\n<function=NAME>`,
+/// as the checkpoint's tokenizer writes it. `tool_call` is the added
+/// token; the other four are ordinary vocabulary tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderIds {
+    pub tool_call: i64,
+    pub newline: i64,
+    pub lt: i64,
+    pub function: i64,
+    pub gt: i64,
+}
+
+impl HeaderIds {
+    /// Tokens of a function name at most.
+    pub const NAME_TOKENS: usize = 16;
+    /// The longest header in tokens: [`forced_next`] reads no further back.
+    pub const LONGEST: usize = 4 + Self::NAME_TOKENS + 1;
+
+    /// Reads the five ids from `tokenizer`: `<tool_call>` as an added
+    /// token, each of the others as the single id its text encodes to.
+    /// The error names what is missing.
+    pub fn read(tokenizer: &mut dyn Tokenizer) -> Result<Self, String> {
+        let texts = ["\n", "<", "function", ">"];
+        let (tool_call, plain) = tokenizer
+            .token_ids("<tool_call>", &texts)
+            .map_err(|error| error.to_string())?;
+        let tool_call =
+            tool_call.ok_or_else(|| "the tokenizer has no <tool_call> token".to_owned())?;
+        let single = |index: usize| match plain.get(index).map(Vec::as_slice) {
+            Some([id]) => Ok(*id),
+            other => Err(format!(
+                "{:?} is not one token (ids {:?})",
+                texts[index],
+                other.unwrap_or(&[])
+            )),
+        };
+        let ids = Self {
+            tool_call,
+            newline: single(0)?,
+            lt: single(1)?,
+            function: single(2)?,
+            gt: single(3)?,
+        };
+        let mut all = [ids.tool_call, ids.newline, ids.lt, ids.function, ids.gt];
+        all.sort_unstable();
+        if all.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(format!("two of the header tokens share an id ({ids:?})"));
+        }
+        Ok(ids)
+    }
+}
+
+/// The token that must come next when `tail`, the end of a reply so far,
+/// is exactly a tool call's header: the `<tool_call>` token, `\n`, `<`,
+/// `function`, 1 to [`HeaderIds::NAME_TOKENS`] name tokens none of which
+/// is `\n`, `<` or `>`, then `>`. That token is `\n`: the template's
+/// format puts every `<function=NAME>` on its own line, and a model that
+/// skips the newline there goes on to write a block that does not parse.
+/// None for every other tail. `tail` holds reply tokens only, never
+/// prompt tokens, and may start anywhere before the header.
+pub fn forced_next(tail: &[i64], ids: &HeaderIds) -> Option<i64> {
+    let (last, before) = tail.split_last()?;
+    if *last != ids.gt {
+        return None;
+    }
+    // Back from the `>` to the nearest `\n`, `<` or `>`: `function` and the name.
+    let line = before
+        .iter()
+        .rev()
+        .take_while(|token| ![ids.newline, ids.lt, ids.gt].contains(token))
+        .count();
+    let (opening, line) = before.split_at(before.len() - line);
+    let named = (1..=HeaderIds::NAME_TOKENS).contains(&line.len().saturating_sub(1));
+    (named && line[0] == ids.function && opening.ends_with(&[ids.tool_call, ids.newline, ids.lt]))
+        .then_some(ids.newline)
+}
 
 /// `arguments` is the JSON text of an object, as OpenAI returns it.
 #[derive(Clone, Debug, PartialEq)]
@@ -792,5 +873,179 @@ mod tests {
             assert_eq!(collect(&characters), whole, "{reply:?} by character");
         }
         assert!(calls > 300, "{calls} calls parsed");
+    }
+
+    /// The header's ids in the checkpoint's vocabulary, as measured on the
+    /// production logs (docs/native-serve.md).
+    const IDS: HeaderIds = HeaderIds {
+        tool_call: 248058,
+        newline: 198,
+        lt: 27,
+        function: 1628,
+        gt: 29,
+    };
+
+    /// `<tool_call>\n<function` + `name` + `>`.
+    fn header(name: &[i64]) -> Vec<i64> {
+        let mut tail = vec![IDS.tool_call, IDS.newline, IDS.lt, IDS.function];
+        tail.extend_from_slice(name);
+        tail.push(IDS.gt);
+        tail
+    }
+
+    #[test]
+    fn forced_next_fires_on_the_exact_header_only() {
+        let newline = Some(IDS.newline);
+        // `=b` `ash`, and `=` alone followed by the name.
+        assert_eq!(forced_next(&header(&[22, 1047]), &IDS), newline);
+        assert_eq!(forced_next(&header(&[28, 77, 78, 79]), &IDS), newline);
+        // Reply text in front of the block changes nothing.
+        let mut after_text = vec![5, IDS.gt, 6, IDS.newline, IDS.lt];
+        after_text.extend(header(&[22]));
+        assert_eq!(forced_next(&after_text, &IDS), newline);
+        // 1 to 16 name tokens.
+        assert_eq!(forced_next(&header(&[]), &IDS), None, "no name");
+        assert_eq!(forced_next(&header(&[7; 16]), &IDS), newline);
+        assert_eq!(forced_next(&header(&[7; 17]), &IDS), None, "17 name tokens");
+        assert_eq!(HeaderIds::LONGEST, header(&[7; 16]).len());
+        // A name token is none of `\n`, `<` and `>`.
+        for inside in [IDS.newline, IDS.lt, IDS.gt] {
+            assert_eq!(forced_next(&header(&[22, inside, 23]), &IDS), None);
+        }
+        assert_eq!(forced_next(&[], &IDS), None);
+    }
+
+    #[test]
+    fn forced_next_needs_the_whole_header_at_the_end_of_the_tail() {
+        let full = header(&[22, 1047]);
+        for cut in 0..full.len() {
+            assert_eq!(forced_next(&full[..cut], &IDS), None, "first {cut} tokens");
+        }
+        for cut in 1..=full.len() {
+            assert_eq!(
+                forced_next(&full[cut..], &IDS),
+                None,
+                "without the first {cut}"
+            );
+        }
+        // Any token after the `>` ends it, the newline itself included.
+        for next in [IDS.newline, IDS.lt, 99] {
+            let mut tail = full.clone();
+            tail.push(next);
+            assert_eq!(forced_next(&tail, &IDS), None, "then {next}");
+        }
+    }
+
+    #[test]
+    fn forced_next_ignores_every_other_gt_in_a_block() {
+        // `\n<parameter=command>`: a second `>` later in the block.
+        let mut block = header(&[22, 1047]);
+        block.extend([IDS.newline, IDS.lt, 15704, 28, 5443, IDS.gt]);
+        assert_eq!(forced_next(&block, &IDS), None, "parameter line");
+        // `\na > b`, then `x>`: a `>` inside a parameter value.
+        block.extend([IDS.newline, 64, IDS.gt]);
+        assert_eq!(forced_next(&block, &IDS), None, "value");
+        block.extend([65, 66, IDS.gt]);
+        assert_eq!(forced_next(&block, &IDS), None, "value");
+        // `<function=x>` written again inside a value, without the tag token.
+        block.extend([IDS.newline, IDS.lt, IDS.function, 22, IDS.gt]);
+        assert_eq!(forced_next(&block, &IDS), None, "quoted function line");
+    }
+
+    #[test]
+    fn forced_next_needs_the_tool_call_token_not_its_text() {
+        // `<tool_call>` as plain text is `<`, `tool`, `_call`, `>`.
+        let mut quoted = vec![IDS.lt, 14506, 13634, IDS.gt];
+        quoted.extend(&header(&[22, 1047])[1..]);
+        assert_eq!(forced_next(&quoted, &IDS), None);
+        // Another added token in its place is not it either.
+        let mut other = header(&[22, 1047]);
+        other[0] = IDS.tool_call + 1;
+        assert_eq!(forced_next(&other, &IDS), None);
+    }
+
+    /// Answers `token_ids` with a fixed vocabulary.
+    struct Vocabulary {
+        tool_call: Option<i64>,
+        function: Vec<i64>,
+        gt: Vec<i64>,
+    }
+
+    impl Tokenizer for Vocabulary {
+        fn encode_chat(
+            &mut self,
+            _: &[crate::serve::openai::Message],
+            _: &[Value],
+            _: Option<&Value>,
+        ) -> Result<Vec<i64>, crate::serve::tokenizer::TokenizerError> {
+            unreachable!()
+        }
+
+        fn decode(&mut self, _: &[i32]) -> Result<String, crate::serve::tokenizer::TokenizerError> {
+            unreachable!()
+        }
+
+        fn token_ids(
+            &mut self,
+            added: &str,
+            plain: &[&str],
+        ) -> Result<(Option<i64>, Vec<Vec<i64>>), crate::serve::tokenizer::TokenizerError> {
+            assert_eq!(
+                (added, plain),
+                ("<tool_call>", &["\n", "<", "function", ">"][..])
+            );
+            let ids = vec![vec![198], vec![27], self.function.clone(), self.gt.clone()];
+            Ok((self.tool_call, ids))
+        }
+    }
+
+    #[test]
+    fn header_ids_are_read_from_the_tokenizer_or_refused() {
+        let vocabulary = || Vocabulary {
+            tool_call: Some(248058),
+            function: vec![1628],
+            gt: vec![29],
+        };
+        assert_eq!(HeaderIds::read(&mut vocabulary()), Ok(IDS));
+        let mock = HeaderIds::read(&mut crate::serve::tokenizer::MockTokenizer::default());
+        assert_eq!(
+            mock,
+            Ok(HeaderIds {
+                tool_call: 262,
+                newline: 10,
+                lt: 60,
+                function: 264,
+                gt: 62,
+            })
+        );
+        let refused = |change: &dyn Fn(&mut Vocabulary), names: &str| {
+            let mut tokenizer = vocabulary();
+            change(&mut tokenizer);
+            let error = HeaderIds::read(&mut tokenizer).expect_err(names);
+            assert!(error.contains(names), "{error}");
+        };
+        refused(&|v| v.tool_call = None, "<tool_call>");
+        refused(&|v| v.function = vec![1380, 596], "\"function\"");
+        refused(&|v| v.gt = Vec::new(), "\">\"");
+        refused(&|v| v.gt = vec![27], "share an id");
+        // A tokenizer without the lookup leaves the rule off.
+        struct Old;
+        impl Tokenizer for Old {
+            fn encode_chat(
+                &mut self,
+                _: &[crate::serve::openai::Message],
+                _: &[Value],
+                _: Option<&Value>,
+            ) -> Result<Vec<i64>, crate::serve::tokenizer::TokenizerError> {
+                unreachable!()
+            }
+            fn decode(
+                &mut self,
+                _: &[i32],
+            ) -> Result<String, crate::serve::tokenizer::TokenizerError> {
+                unreachable!()
+            }
+        }
+        assert!(HeaderIds::read(&mut Old).is_err());
     }
 }

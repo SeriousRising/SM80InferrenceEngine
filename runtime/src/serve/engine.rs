@@ -19,8 +19,8 @@ use crate::executor::generate::{
     absorb_prefill,
 };
 use crate::executor::mtp::{
-    BatchedMtpDrafter, DraftNextInput, MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook,
-    greedy_accept,
+    BatchedMtpDrafter, DraftNextInput, ForcedRows, MAX_DRAFTS, MtpDrafter,
+    draft_next_round_with_hook, forced_accept, forced_rows_of,
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
@@ -32,6 +32,7 @@ use crate::executor::{
 use super::lookup_shadow::{LookupShadow, LookupTotals};
 use super::openai::ApiError;
 use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
+use super::tool_calls::{HeaderIds, forced_next};
 use crate::executor::sample::{Proposal, Sampling, draft, verify};
 
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
@@ -64,6 +65,8 @@ pub struct EngineConfig {
     pub lookup_shadow: bool,
     /// `sm80-serve --draft-sampling` (docs/sampling.md).
     pub draft_sampling: bool,
+    /// `sm80-serve --tool-call-header-newline` (docs/native-serve.md).
+    pub tool_call_header_newline: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -94,6 +97,7 @@ impl Default for EngineConfig {
             check_topk: false,
             lookup_shadow: false,
             draft_sampling: false,
+            tool_call_header_newline: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -1142,6 +1146,9 @@ pub struct MtpRoundOutcome {
     pub emitted: Vec<i32>,
     pub accepted: usize,
     pub next_drafts: Vec<i32>,
+    /// The forced rows among `emitted` where the model chose another
+    /// token, with that token; empty without forced rows.
+    pub replaced: ForcedRows,
 }
 
 pub struct BatchPrefillInput<'a, S: Copy> {
@@ -1192,7 +1199,19 @@ pub trait BatchBackend {
     /// Steps one prefill chunk and returns the token after its last row.
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
     /// Steps every `(slot, token)` pair as one batch; next tokens in order.
-    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError>;
+    ///
+    /// `forced`, here and in the MTP rounds, is empty or holds one entry
+    /// per input: the rows of that request's step whose token the caller
+    /// fixes whatever the model chooses (`--tool-call-header-newline`;
+    /// a decode step has row 0 only). The backend settles such a row
+    /// before anything reads its token ([`forced_accept`]). Each next
+    /// token comes with the token the model chose when a forced row
+    /// replaced it.
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError>;
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError>;
 
     /// MTP drafts per round; 0 (the default) runs plain greedy decode.
@@ -1282,12 +1301,15 @@ pub trait BatchBackend {
     /// and commits, then a batched drafter step for the next round's
     /// drafts (drafted for every input; the scheduler discards them
     /// for requests the round finished). Only called when
-    /// `draft_count() > 0`, with every `drafts` of that length.
+    /// `draft_count() > 0`, with every `drafts` of that length. `forced`
+    /// as in [`Self::decode_step`]: a forced row emits its token, and its
+    /// draft is accepted only when it is that token.
     fn mtp_round(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        let _ = inputs;
+        let _ = (inputs, forced);
         Err(ApiError::internal("batched backend has no MTP drafter"))
     }
 
@@ -1306,13 +1328,18 @@ pub trait BatchBackend {
     /// Returns outcomes only for the completed group's slots; the
     /// staged group's inputs are snapshotted by the backend and must
     /// be presented unchanged on the next call. The default is one
-    /// whole `mtp_round` (correct, unpipelined).
+    /// whole `mtp_round` (correct, unpipelined). A staged group keeps
+    /// the `forced` rows it was staged with.
     fn mtp_round_pipelined(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
     ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
         let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
-        Ok(slots.into_iter().zip(self.mtp_round(inputs)?).collect())
+        Ok(slots
+            .into_iter()
+            .zip(self.mtp_round(inputs, forced)?)
+            .collect())
     }
 
     /// Whether a staged group is waiting for its device-1 half.
@@ -1415,13 +1442,35 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
-    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
-        BatchedGenerator::decode_step(self, inputs).map_err(|e| ApiError::internal(e.to_string()))
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+        // Nothing has read a decode step's tokens yet: its commit covers the inputs only.
+        BatchedGenerator::decode_step(self, inputs)
+            .map_err(|e| ApiError::internal(e.to_string()))
+            .and_then(|next| settle_decoded(next, forced))
     }
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         BatchedGenerator::release(self, slot).map_err(|e| ApiError::internal(e.to_string()))
     }
+}
+
+/// A decode step's next tokens with each request's forced row 0 applied.
+fn settle_decoded(
+    next: Vec<i32>,
+    forced: &[ForcedRows],
+) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+    next.into_iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let (accepted, replaced) = forced_accept(&[], &[token], forced_rows_of(forced, index))
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            Ok((accepted.bonus, replaced.first().map(|(_, token)| *token)))
+        })
+        .collect()
 }
 
 fn prefill_outcomes(finished: Vec<(i32, Vec<i32>)>) -> Vec<BatchPrefillOutcome> {
@@ -1713,6 +1762,14 @@ struct PendingMtpGroup {
     verify: PendingVerify,
 }
 
+/// One pipeline group's part of a round's inputs, with each request's
+/// forced rows beside it.
+#[derive(Default)]
+struct MtpGroupInputs {
+    inputs: Vec<(BatchedMtpSlot, i64, Vec<i32>)>,
+    forced: Vec<ForcedRows>,
+}
+
 #[derive(Default)]
 enum MtpPipelineState {
     #[default]
@@ -1974,6 +2031,7 @@ impl BatchedMtpBackend {
                         emitted: outcome.accepted.emitted,
                         accepted: outcome.accepted.count,
                         next_drafts: drafts,
+                        replaced: outcome.replaced,
                     },
                 )
             })
@@ -2072,7 +2130,11 @@ impl BatchBackend for BatchedMtpBackend {
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
-    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
         let inputs: Vec<_> = inputs
             .iter()
             .map(|(slot, token)| (slot.target, *token))
@@ -2080,6 +2142,7 @@ impl BatchBackend for BatchedMtpBackend {
         self.generator
             .decode_step(&inputs)
             .map_err(|e| ApiError::internal(e.to_string()))
+            .and_then(|next| settle_decoded(next, forced))
     }
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
@@ -2219,6 +2282,7 @@ impl BatchBackend for BatchedMtpBackend {
     fn mtp_round(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = inputs
@@ -2237,7 +2301,7 @@ impl BatchBackend for BatchedMtpBackend {
         self.timing.round_started(verify_started);
         let (verified, verify_timing) = self
             .generator
-            .verify_step_timed(&verify_inputs)
+            .verify_step_timed(&verify_inputs, forced)
             .map_err(internal)?;
         let draft_started = std::time::Instant::now();
         let next_inputs: Vec<DraftNextInput<'_>> = inputs
@@ -2271,6 +2335,7 @@ impl BatchBackend for BatchedMtpBackend {
                 emitted: outcome.accepted.emitted,
                 accepted: outcome.accepted.count,
                 next_drafts: drafts,
+                replaced: outcome.replaced,
             })
             .collect();
         self.note_acceptance(&counts);
@@ -2294,6 +2359,7 @@ impl BatchBackend for BatchedMtpBackend {
     fn mtp_round_pipelined(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
     ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         if !self.pipeline.enabled() {
@@ -2306,13 +2372,22 @@ impl BatchBackend for BatchedMtpBackend {
                 "pipelined MTP round needs at least one input",
             ));
         }
+        // The groups below take their rows by input index.
+        if !forced.is_empty() && forced.len() != inputs.len() {
+            return Err(ApiError::internal(
+                "pipelined MTP round needs forced rows for every input or for none",
+            ));
+        }
         // Partition by stable group, preserving scheduler order
         // within each group (the group steps as its own flattened
         // batch, exactly like an unpipelined call over those slots).
-        let mut by_group: [Vec<(BatchedMtpSlot, i64, Vec<i32>)>; 2] = [Vec::new(), Vec::new()];
-        for (slot, current, drafts) in inputs {
-            let group = self.group_of(*slot);
-            by_group[usize::from(group)].push((*slot, *current, drafts.clone()));
+        let mut by_group = [MtpGroupInputs::default(), MtpGroupInputs::default()];
+        for (index, (slot, current, drafts)) in inputs.iter().enumerate() {
+            let group = &mut by_group[usize::from(self.group_of(*slot))];
+            group.inputs.push((*slot, *current, drafts.clone()));
+            if !forced.is_empty() {
+                group.forced.push(forced_rows_of(forced, index).to_vec());
+            }
         }
         let started = std::time::Instant::now();
         self.timing.round_started(started);
@@ -2322,18 +2397,24 @@ impl BatchBackend for BatchedMtpBackend {
             // preferred group, so a fill after a drain does not
             // always re-stage group 0.
             let preferred = self.pipeline.next_fill_group();
-            let group = if by_group[usize::from(preferred)].is_empty() {
+            let group = if by_group[usize::from(preferred)].inputs.is_empty() {
                 1 - preferred
             } else {
                 preferred
             };
             self.pipeline.set_next_fill_group(1 - group);
-            let start = std::mem::take(&mut by_group[usize::from(group)]);
+            let MtpGroupInputs {
+                inputs: start,
+                forced: start_forced,
+            } = std::mem::take(&mut by_group[usize::from(group)]);
             let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = start
                 .iter()
                 .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
                 .collect();
-            return match self.generator.verify_rank0_stage(&verify_inputs) {
+            return match self
+                .generator
+                .verify_rank0_stage(&verify_inputs, &start_forced)
+            {
                 Ok(verify) => {
                     self.pipeline.stage(PendingMtpGroup {
                         group,
@@ -2353,7 +2434,7 @@ impl BatchBackend for BatchedMtpBackend {
         // exact inputs their staged step consumed; the scheduler
         // never touches a staged request's current token or drafts,
         // so a mismatch is a scheduler bug, never a new round.
-        let presented = &by_group[usize::from(pending.group)];
+        let presented = &by_group[usize::from(pending.group)].inputs;
         let snapshot_ok = presented.len() == pending.slots.len()
             && presented
                 .iter()
@@ -2373,7 +2454,10 @@ impl BatchBackend for BatchedMtpBackend {
         }
         let finish_slots = pending.slots.clone();
         let finish_drafter_slots: Vec<_> = finish_slots.iter().map(|slot| slot.drafter).collect();
-        let start = std::mem::take(&mut by_group[usize::from(1 - pending.group)]);
+        let MtpGroupInputs {
+            inputs: start,
+            forced: start_forced,
+        } = std::mem::take(&mut by_group[usize::from(1 - pending.group)]);
         if start.is_empty() {
             // Only the staged group is decoding: finish it serially
             // (no overlap partner this call).
@@ -2397,6 +2481,7 @@ impl BatchBackend for BatchedMtpBackend {
             pending.verify,
             &finish_drafter_slots,
             &start_inputs,
+            &start_forced,
             self.draft_count,
         ) {
             Ok((verify, finish, step_timing)) => {
@@ -2535,6 +2620,37 @@ struct DecodingState {
     /// This request's drafts for its next MTP round (empty unless the
     /// backend drafts); owned per request from prefill to release.
     drafts: Vec<i32>,
+    /// The reply so far, `last_token` last. Prompt tokens are never in it.
+    reply: Vec<i32>,
+}
+
+impl DecodingState {
+    fn emit(&mut self, token: i32) {
+        self.generated += 1;
+        self.last_token = token;
+        self.reply.push(token);
+    }
+}
+
+/// The rows of a request's next step that `--tool-call-header-newline`
+/// fixes: row `r` yields the token after `reply` and `drafts[..r]`, so it
+/// is forced when those end in a tool call's header ([`forced_next`]). A
+/// decode step has no drafts and row 0 only.
+fn header_forced_rows(ids: &HeaderIds, reply: &[i32], drafts: &[i32]) -> ForcedRows {
+    let mut tail: Vec<i64> = reply[reply.len().saturating_sub(HeaderIds::LONGEST)..]
+        .iter()
+        .map(|token| i64::from(*token))
+        .collect();
+    let mut forced = Vec::new();
+    for row in 0..=drafts.len() {
+        if let Some(token) = forced_next(&tail, ids) {
+            forced.push((row, token as i32));
+        }
+        if let Some(draft) = drafts.get(row) {
+            tail.push(i64::from(*draft));
+        }
+    }
+    forced
 }
 
 enum SchedPhase {
@@ -2731,6 +2847,7 @@ impl<S: Copy> SchedRequest<S> {
                     generated: 1,
                     last_token: next_token,
                     drafts,
+                    reply: vec![next_token],
                 };
                 self.phase = if held {
                     SchedPhase::Held(state)
@@ -2792,6 +2909,10 @@ pub struct BatchedScheduler<B: BatchBackend> {
     /// `--lookup-shadow`: None is off, else the totals of every request
     /// that has ended (docs/lookup-shadow.md).
     lookup_shadow: Option<LookupTotals>,
+    /// `--tool-call-header-newline`: None is off.
+    header: Option<HeaderIds>,
+    /// Tokens that rule has replaced since startup.
+    header_newlines: u64,
 }
 
 impl<B: BatchBackend> BatchedScheduler<B> {
@@ -2819,7 +2940,33 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 stats: PrefixCacheStats::default(),
             },
             lookup_shadow: None,
+            header: None,
+            header_newlines: 0,
         }
+    }
+
+    /// The token after a tool call's `<function=NAME>` is a newline
+    /// whatever the model chose (`--tool-call-header-newline`,
+    /// docs/native-serve.md). None, the default, is off.
+    pub fn with_tool_call_header_newline(mut self, ids: Option<HeaderIds>) -> Self {
+        self.header = ids;
+        self
+    }
+
+    /// Tokens `--tool-call-header-newline` has replaced since startup.
+    pub fn tool_call_header_newlines(&self) -> u64 {
+        self.header_newlines
+    }
+
+    /// One log line per replaced token, so traffic shows how often the
+    /// rule fires. `at` is the token's index in the request's reply.
+    fn note_header_newline(&mut self, id: u64, at: usize, replaced: i32) {
+        self.header_newlines += 1;
+        eprintln!(
+            "sm80-serve: tool-call header newline: request {id}, reply token {at}: the model \
+             wrote token {replaced} after <function=NAME>, replaced by the newline ({} since start)",
+            self.header_newlines
+        );
     }
 
     /// Keeps up to `entries` prompt prefixes for later requests to fork
@@ -3269,6 +3416,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         let draft_count = self.backend.draft_count();
         let mut inputs = Vec::new();
+        let mut forced = Vec::new();
         for request in self.requests.iter().filter(|request| request.is_decoding()) {
             let decoding = request.decoding().expect("decoding phase selected");
             if decoding.drafts.len() != draft_count {
@@ -3281,6 +3429,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 i64::from(decoding.last_token),
                 decoding.drafts.clone(),
             ));
+            if let Some(ids) = &self.header {
+                forced.push(header_forced_rows(ids, &decoding.reply, &decoding.drafts));
+            }
         }
         // Pipelined rounds return outcomes for the completed group
         // only; the staged group's requests keep their current token
@@ -3294,10 +3445,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let use_pipeline = self.backend.mtp_pipeline_enabled()
             && !(has_prefill && !self.backend.mtp_pipeline_pending());
         let outcomes = if use_pipeline {
-            self.backend.mtp_round_pipelined(&inputs)?
+            self.backend.mtp_round_pipelined(&inputs, &forced)?
         } else {
             let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
-            let outcomes = self.backend.mtp_round(&inputs)?;
+            let outcomes = self.backend.mtp_round(&inputs, &forced)?;
             if outcomes.len() != slots.len() {
                 return Err(ApiError::internal(
                     "batched MTP backend returned the wrong outcome count",
@@ -3341,6 +3492,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     ) -> Result<(), ApiError> {
         let draft_count = self.backend.draft_count();
         let mut finished = Vec::new();
+        let mut replaced = Vec::new();
         for (slot, outcome) in outcomes {
             if outcome.emitted.is_empty() || outcome.accepted >= outcome.emitted.len() {
                 return Err(ApiError::internal(
@@ -3376,8 +3528,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let before = decoding.generated;
             let mut stop = false;
             for token in outcome.emitted.iter().take(remaining) {
-                decoding.generated += 1;
-                decoding.last_token = *token;
+                decoding.emit(*token);
                 events.push(BatchEvent::Token { id, token: *token });
                 if let Some(shadow) = &mut shadow {
                     shadow.push(*token);
@@ -3390,6 +3541,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             if let Some(shadow) = &mut shadow {
                 shadow.credit(bucket, outcome.accepted.min(decoding.generated - before));
             }
+            // A row past the cap or an end token was not delivered.
+            let delivered = decoding.generated - before;
+            replaced.extend(
+                outcome
+                    .replaced
+                    .iter()
+                    .filter(|(row, _)| *row < delivered)
+                    .map(|(row, token)| (id, before + row, *token)),
+            );
             if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
             } else {
@@ -3401,6 +3561,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 decoding.drafts = outcome.next_drafts;
             }
             request.shadow = shadow;
+        }
+        for (id, at, token) in replaced {
+            self.note_header_newline(id, at, token);
         }
         for (id, stop) in finished {
             self.finish(id, stop, events)?;
@@ -3493,14 +3656,24 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .filter(|request| request.is_decoding())
                 .map(|request| request.id)
                 .collect();
-            let next_tokens = self.backend.decode_step(&inputs)?;
+            let forced: Vec<ForcedRows> = match &self.header {
+                Some(ids) => self
+                    .requests
+                    .iter()
+                    .filter_map(SchedRequest::decoding)
+                    .map(|decoding| header_forced_rows(ids, &decoding.reply, &[]))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let next_tokens = self.backend.decode_step(&inputs, &forced)?;
             if next_tokens.len() != ids.len() {
                 return Err(ApiError::internal(
                     "batched backend returned the wrong token count",
                 ));
             }
             let mut finished = Vec::new();
-            for (id, next) in ids.into_iter().zip(next_tokens) {
+            let mut replaced = Vec::new();
+            for (id, (next, model)) in ids.into_iter().zip(next_tokens) {
                 let request = self
                     .requests
                     .iter_mut()
@@ -3508,13 +3681,16 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     .expect("decoding ids collected from requests");
                 let max_tokens = request.max_tokens;
                 let decoding = request.decoding_mut().expect("decode ids are decoding");
-                decoding.generated += 1;
-                decoding.last_token = next;
+                replaced.extend(model.map(|token| (id, decoding.generated, token)));
+                decoding.emit(next);
                 events.push(BatchEvent::Token { id, token: next });
                 let stop = self.eos_ids.contains(&i64::from(next));
                 if stop || decoding.generated >= max_tokens {
                     finished.push((id, stop));
                 }
+            }
+            for (id, at, token) in replaced {
+                self.note_header_newline(id, at, token);
             }
             for (id, stop) in finished {
                 self.finish(id, stop, events)?;
@@ -3722,7 +3898,8 @@ pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
 /// Unit OOO) applies only with it. `config.pp_overlap_prefill` overlaps
 /// the ranks across prefill steps (Unit IIII). `prefix_cache` retained
 /// prefixes (Unit JJJJ) must fit beside `max_batch` in the executors'
-/// `--slots`. The caller logs ignored combinations.
+/// `--slots`. `header` turns `--tool-call-header-newline` on. The caller
+/// logs ignored combinations.
 #[allow(clippy::too_many_arguments)]
 pub fn native_batched_engine(
     loaded: LoadedEngine,
@@ -3733,6 +3910,7 @@ pub fn native_batched_engine(
     batched_prefill: bool,
     prefix_cache: usize,
     eos_ids: Vec<i64>,
+    header: Option<HeaderIds>,
 ) -> Result<Box<dyn BatchedEngine>, String> {
     let LoadedEngine {
         generator, drafter, ..
@@ -3759,7 +3937,8 @@ pub fn native_batched_engine(
                 )
                 .with_batched_prefill(batched_prefill)
                 .with_prefix_cache(prefix_cache)
-                .with_lookup_shadow(config.lookup_shadow),
+                .with_lookup_shadow(config.lookup_shadow)
+                .with_tool_call_header_newline(header),
             ))
         }
         None => {
@@ -3773,7 +3952,8 @@ pub fn native_batched_engine(
                     eos_ids,
                 )
                 .with_batched_prefill(batched_prefill)
-                .with_prefix_cache(prefix_cache),
+                .with_prefix_cache(prefix_cache)
+                .with_tool_call_header_newline(header),
             ))
         }
     }
@@ -3823,6 +4003,11 @@ pub struct FakeSlot {
 /// candidates in the opposite order of preference, and verified with the
 /// real rule. Call counters witness that decode steps really batch and
 /// that releases really happen.
+///
+/// A prompt that starts with [`FakeBatchBackend::SCRIPT`] scripts its own
+/// reply ([`FakeBatchBackend::scripted_prompt`]): the candidates of each
+/// reply token in turn, most likely first, then the EOS. Its drafts are
+/// each token's least likely candidate, or drawn like any others.
 pub struct FakeBatchBackend {
     pub eos_token: i32,
     /// MTP drafts per round; 0 (the default) keeps plain greedy decode.
@@ -3878,7 +4063,9 @@ pub struct FakeBatchBackend {
     /// Pipelined MTP (Unit OOO): groups are slot parity, a staged
     /// group's round runs on the next pipelined call or drain.
     pub mtp_pipeline: bool,
-    pub pipeline_pending: Option<Vec<(usize, i64, Vec<i32>)>>,
+    pub pipeline_pending: Option<Vec<FakeRoundInput>>,
+    /// The staged group's forced rows, beside `pipeline_pending`.
+    pub pipeline_forced: Vec<ForcedRows>,
     /// Pipelined calls that ran with a group staged (witness).
     pub pipeline_steps: usize,
     /// Parity the next pipeline fill prefers; toggles per fill.
@@ -3893,6 +4080,9 @@ pub struct FakeBatchBackend {
     /// Staged steps finished by a drain (witness).
     pub prefill_drains: usize,
 }
+
+/// One request's input to a round of the fake: slot, current token, drafts.
+pub type FakeRoundInput = (usize, i64, Vec<i32>);
 
 /// One staged prefill step of the fake: each chunk's slot, tokens,
 /// `next_first` and `want_drafts`.
@@ -3936,6 +4126,7 @@ impl Default for FakeBatchBackend {
             next_slot: 0,
             mtp_pipeline: false,
             pipeline_pending: None,
+            pipeline_forced: Vec::new(),
             pipeline_steps: 0,
             pipeline_next_fill: 0,
             prefill_overlap: false,
@@ -3955,7 +4146,45 @@ impl FakeBatchBackend {
         3 + (prompt.first().copied().unwrap_or(0).unsigned_abs() % 4) as usize
     }
 
+    /// First id of a prompt that scripts its reply; no tokenizer yields it.
+    pub const SCRIPT: i64 = -1;
+    /// Ends each reply token's candidates in a scripted prompt.
+    const SCRIPT_NEXT: i64 = -2;
+
+    /// A prompt whose reply is `reply`, each token given as its
+    /// candidates, most likely first, and then the EOS.
+    pub fn scripted_prompt(reply: &[&[i32]]) -> Vec<i64> {
+        let mut prompt = vec![Self::SCRIPT];
+        for candidates in reply {
+            prompt.extend(candidates.iter().map(|id| i64::from(*id)));
+            prompt.push(Self::SCRIPT_NEXT);
+        }
+        prompt
+    }
+
+    /// A scripted prompt's candidates for reply token `generation`, or
+    /// the EOS alone past its end. None for any other prompt.
+    fn scripted(eos_token: i32, prompt: &[i64], generation: usize) -> Option<Vec<i32>> {
+        let (first, script) = prompt.split_first()?;
+        if *first != Self::SCRIPT {
+            return None;
+        }
+        // The last piece is what follows the final separator: a token still being prefilled.
+        let mut tokens: Vec<&[i64]> = script.split(|id| *id == Self::SCRIPT_NEXT).collect();
+        tokens.pop();
+        Some(
+            tokens
+                .get(generation)
+                .map_or(vec![eos_token], |candidates| {
+                    candidates.iter().map(|id| *id as i32).collect()
+                }),
+        )
+    }
+
     fn token(eos_token: i32, prompt: &[i64], generation: usize) -> i32 {
+        if let Some(candidates) = Self::scripted(eos_token, prompt, generation) {
+            return candidates[0];
+        }
         if generation + 1 >= Self::reply_len(prompt) {
             return eos_token;
         }
@@ -3970,6 +4199,10 @@ impl FakeBatchBackend {
     /// The target's candidates for one token: the greedy token and its two
     /// successors, most likely first, or the EOS alone.
     fn candidates(eos_token: i32, prompt: &[i64], generation: usize) -> (Vec<f32>, Vec<i32>) {
+        if let Some(ids) = Self::scripted(eos_token, prompt, generation) {
+            let logits = (0..ids.len()).map(|rank| 1.0 - 0.5 * rank as f32).collect();
+            return (logits, ids);
+        }
         let greedy = Self::token(eos_token, prompt, generation);
         if greedy == eos_token {
             (vec![0.0], vec![greedy])
@@ -4080,6 +4313,15 @@ impl FakeBatchBackend {
             if let Some(proposals) = proposals {
                 return (proposals.iter().map(|p| p.token).collect(), proposals);
             }
+        }
+        if Self::scripted(eos_token, prompt, generation).is_some() {
+            let drafts = (generation..generation + drafts)
+                .map(|generation| {
+                    let (_, ids) = Self::candidates(eos_token, prompt, generation);
+                    *ids.last().expect("a scripted token has a candidate")
+                })
+                .collect();
+            return (drafts, Vec::new());
         }
         let seed = prompt.iter().fold(0usize, |acc, id| {
             acc.wrapping_add(id.unsigned_abs() as usize)
@@ -4208,7 +4450,11 @@ impl BatchBackend for FakeBatchBackend {
         Ok(token)
     }
 
-    fn decode_step(&mut self, inputs: &[(Self::Slot, i64)]) -> Result<Vec<i32>, ApiError> {
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
         self.no_staged_prefill("decode")?;
         self.decode_calls += 1;
         self.max_decode_batch = self.max_decode_batch.max(inputs.len());
@@ -4224,7 +4470,7 @@ impl BatchBackend for FakeBatchBackend {
             std::thread::sleep(self.decode_delay);
         }
         let mut next = Vec::with_capacity(inputs.len());
-        for (slot, input) in inputs {
+        for (index, (slot, input)) in inputs.iter().enumerate() {
             let fake = self
                 .slots
                 .get_mut(slot)
@@ -4242,8 +4488,10 @@ impl BatchBackend for FakeBatchBackend {
                 fake.sampling.as_ref(),
                 None,
             );
-            fake.last_output = Some(token);
-            next.push(token);
+            let (accepted, replaced) = forced_accept(&[], &[token], forced_rows_of(forced, index))
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            fake.last_output = Some(accepted.bonus);
+            next.push((accepted.bonus, replaced.first().map(|(_, token)| *token)));
         }
         Ok(next)
     }
@@ -4352,6 +4600,7 @@ impl BatchBackend for FakeBatchBackend {
     fn mtp_round(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         self.no_staged_prefill("MTP round")?;
         self.mtp_calls += 1;
@@ -4390,7 +4639,7 @@ impl BatchBackend for FakeBatchBackend {
         let draft_count = self.mtp;
         let draft_sampling = self.draft_sampling;
         let mut outcomes = Vec::with_capacity(inputs.len());
-        for (slot, _, drafts) in inputs {
+        for (index, (slot, _, drafts)) in inputs.iter().enumerate() {
             let fake = self.slots.get_mut(slot).expect("validated slot");
             // The presented drafts are the slot's own (validated above), so its
             // proposals, when it has any, are theirs; the bonus row has none.
@@ -4405,8 +4654,9 @@ impl BatchBackend for FakeBatchBackend {
                     )
                 })
                 .collect();
-            let accepted = greedy_accept(drafts, &target)
-                .map_err(|error| ApiError::internal(error.to_string()))?;
+            let (accepted, replaced) =
+                forced_accept(drafts, &target, forced_rows_of(forced, index))
+                    .map_err(|error| ApiError::internal(error.to_string()))?;
             fake.position += accepted.count as i64 + 1;
             fake.accepts.push(accepted.count);
             fake.generation += accepted.emitted.len();
@@ -4427,6 +4677,7 @@ impl BatchBackend for FakeBatchBackend {
                 emitted: accepted.emitted,
                 accepted: accepted.count,
                 next_drafts,
+                replaced,
             });
         }
         self.round_accepts
@@ -4506,6 +4757,7 @@ impl BatchBackend for FakeBatchBackend {
     fn mtp_round_pipelined(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
     ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
         self.no_staged_prefill("pipelined MTP round")?;
         if inputs.is_empty() {
@@ -4513,6 +4765,15 @@ impl BatchBackend for FakeBatchBackend {
                 "fake backend pipelined MTP round needs inputs",
             ));
         }
+        // The inputs of one parity, each with its forced rows.
+        let staged = |parity: usize| -> (Vec<FakeRoundInput>, Vec<ForcedRows>) {
+            inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, (slot, _, _))| slot % 2 == parity)
+                .map(|(index, input)| (input.clone(), forced_rows_of(forced, index).to_vec()))
+                .unzip()
+        };
         let Some(pending) = self.pipeline_pending.take() else {
             // Fills alternate the preferred parity, like the real
             // backend's groups.
@@ -4523,13 +4784,9 @@ impl BatchBackend for FakeBatchBackend {
                 1 - preferred
             };
             self.pipeline_next_fill = 1 - parity;
-            self.pipeline_pending = Some(
-                inputs
-                    .iter()
-                    .filter(|(slot, _, _)| slot % 2 == parity)
-                    .cloned()
-                    .collect(),
-            );
+            let (next, next_forced) = staged(parity);
+            self.pipeline_pending = Some(next);
+            self.pipeline_forced = next_forced;
             return Ok(Vec::new());
         };
         self.pipeline_steps += 1;
@@ -4545,13 +4802,11 @@ impl BatchBackend for FakeBatchBackend {
         }
         let pending_parity = pending[0].0 % 2;
         let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
-        let outcomes = self.mtp_round(&pending)?;
-        let next: Vec<_> = inputs
-            .iter()
-            .filter(|(slot, _, _)| slot % 2 != pending_parity)
-            .cloned()
-            .collect();
+        let pending_forced = std::mem::take(&mut self.pipeline_forced);
+        let outcomes = self.mtp_round(&pending, &pending_forced)?;
+        let (next, next_forced) = staged(1 - pending_parity);
         self.pipeline_pending = (!next.is_empty()).then_some(next);
+        self.pipeline_forced = next_forced;
         Ok(slots.into_iter().zip(outcomes).collect())
     }
 
@@ -4560,7 +4815,8 @@ impl BatchBackend for FakeBatchBackend {
             return Ok(Vec::new());
         };
         let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
-        let outcomes = self.mtp_round(&pending)?;
+        let pending_forced = std::mem::take(&mut self.pipeline_forced);
+        let outcomes = self.mtp_round(&pending, &pending_forced)?;
         Ok(slots.into_iter().zip(outcomes).collect())
     }
 }
@@ -5408,6 +5664,7 @@ mod tests {
                 emitted: emitted.to_vec(),
                 accepted,
                 next_drafts: vec![0; 4],
+                replaced: Vec::new(),
             };
             engine
                 .apply_mtp_outcomes(vec![(slot, outcome)], None, &mut events)
@@ -6189,19 +6446,25 @@ mod tests {
         // rejected round mutates neither slot.
         assert!(
             backend
-                .mtp_round(&[
-                    (a, i64::from(token_a), drafts_b.clone()),
-                    (b, i64::from(token_b), drafts_a.clone()),
-                ])
+                .mtp_round(
+                    &[
+                        (a, i64::from(token_a), drafts_b.clone()),
+                        (b, i64::from(token_b), drafts_a.clone()),
+                    ],
+                    &[],
+                )
                 .is_err(),
             "request a carrying request b's drafts must fail"
         );
         assert!(
             backend
-                .mtp_round(&[
-                    (a, i64::from(token_b), drafts_a.clone()),
-                    (b, i64::from(token_a), drafts_b.clone()),
-                ])
+                .mtp_round(
+                    &[
+                        (a, i64::from(token_b), drafts_a.clone()),
+                        (b, i64::from(token_a), drafts_b.clone()),
+                    ],
+                    &[],
+                )
                 .is_err(),
             "request a carrying request b's current token must fail"
         );
@@ -6211,10 +6474,13 @@ mod tests {
         // different counts in the same call, and commits each slot's
         // own position.
         let outcomes = backend
-            .mtp_round(&[
-                (a, i64::from(token_a), drafts_a),
-                (b, i64::from(token_b), drafts_b),
-            ])
+            .mtp_round(
+                &[
+                    (a, i64::from(token_a), drafts_a),
+                    (b, i64::from(token_b), drafts_b),
+                ],
+                &[],
+            )
             .unwrap();
         assert_eq!(outcomes[0].accepted, 3);
         assert_eq!(outcomes[1].accepted, 2);
@@ -6812,7 +7078,7 @@ mod tests {
         let fork = plain.fork(slot).unwrap();
         assert_eq!(plain.slots[&fork].prompt, [7, 1]);
         assert_eq!(plain.forks, [(slot, fork, 2)]);
-        plain.decode_step(&[(slot, i64::from(first))]).unwrap();
+        plain.decode_step(&[(slot, i64::from(first))], &[]).unwrap();
         assert!(plain.fork(slot).is_err());
         plain.release(fork).unwrap();
         assert!(plain.fork(fork).is_err(), "released slot");
@@ -7302,11 +7568,11 @@ mod tests {
         assert!(backend.slots[&staged].prompt.is_empty());
         assert!(
             backend
-                .decode_step(&[(decoding, i64::from(current))])
+                .decode_step(&[(decoding, i64::from(current))], &[])
                 .is_err()
         );
-        assert!(backend.mtp_round(&round).is_err());
-        assert!(backend.mtp_round_pipelined(&round).is_err());
+        assert!(backend.mtp_round(&round, &[]).is_err());
+        assert!(backend.mtp_round_pipelined(&round, &[]).is_err());
         assert!(backend.fork(staged).is_err());
         assert!(backend.release(staged).is_err());
         assert!(backend.prefill_chunk(staged, &[4]).is_err());
@@ -7314,7 +7580,7 @@ mod tests {
         assert_eq!(backend.prefill_drain().unwrap().len(), 1);
         assert_eq!(backend.slots[&staged].prompt, [9, 3]);
         assert!(backend.prefill_drain().unwrap().is_empty());
-        assert!(backend.mtp_round_pipelined(&round).unwrap().is_empty());
+        assert!(backend.mtp_round_pipelined(&round, &[]).unwrap().is_empty());
         assert!(
             backend
                 .prefill_overlapped(&[chunk(&[4, 4])], false)
@@ -8567,5 +8833,353 @@ mod tests {
             assert_eq!(engine.backend().live_slots(), 0, "{mode:?}");
             assert!(engine.is_idle());
         }
+    }
+
+    /// The tool-call header's ids in the mock tokenizer's vocabulary.
+    const HEADER: HeaderIds = HeaderIds {
+        tool_call: 262,
+        newline: 10,
+        lt: 60,
+        function: 264,
+        gt: 62,
+    };
+    const NEWLINE: i32 = 10;
+    /// What the model wrote instead of the newline in the measured fault: `<`.
+    const BAD: i32 = 60;
+
+    /// A scripted reply: each token as its candidates, most likely first.
+    type Script = Vec<Vec<i32>>;
+
+    fn spell(script: &mut Script, text: &str) {
+        script.extend(text.bytes().map(|byte| vec![i32::from(byte)]));
+    }
+
+    /// A reply that calls `name` with one `command` parameter, and the
+    /// index of the token after the header, whose candidates are `after`.
+    /// `opening` is the block's first token, or its text spelled out. With
+    /// `prelude` two drawn letters come first, and the value's first two
+    /// letters are drawn in any case; every other token has one candidate.
+    /// The value holds a `>` that no newline follows.
+    fn call_script(
+        opening: &[Vec<i32>],
+        prelude: bool,
+        name: &str,
+        after: &[i32],
+    ) -> (Script, usize) {
+        let mut script = Script::new();
+        if prelude {
+            script.extend([vec![111, 97, 101], vec![107, 104, 121]]);
+        }
+        script.extend(opening.iter().cloned());
+        script.extend([vec![NEWLINE], vec![BAD], vec![HEADER.function as i32]]);
+        spell(&mut script, &format!("={name}>"));
+        let at = script.len();
+        script.push(after.to_vec());
+        spell(&mut script, "<parameter=command>\n");
+        script.extend([vec![108, 109, 110], vec![115, 116, 117]]);
+        spell(&mut script, ">f\n</parameter>\n</function>\n");
+        script.push(vec![263]);
+        (script, at)
+    }
+
+    fn real_call(prelude: bool, name: &str, after: &[i32]) -> (Script, usize) {
+        call_script(&[vec![HEADER.tool_call as i32]], prelude, name, after)
+    }
+
+    struct HeaderRun {
+        reply: Vec<i32>,
+        /// Tokens the rule replaced.
+        fired: u64,
+        /// The request's accepted drafts, round by round.
+        accepts: Vec<usize>,
+    }
+
+    /// One request with `prompt` beside an ordinary greedy neighbour.
+    fn header_run_prompt(
+        (mode, overlap, draft_sampling): (Mode, bool, bool),
+        sampling: Sampling,
+        prompt: Vec<i64>,
+        max_tokens: usize,
+        rule: bool,
+    ) -> HeaderRun {
+        let mut engine = overlap_scheduler(2, mode, overlap)
+            .with_tool_call_header_newline(rule.then_some(HEADER));
+        engine.backend_mut().draft_sampling = draft_sampling;
+        engine
+            .submit_sampled(1, prompt.clone(), max_tokens, sampling)
+            .unwrap();
+        engine.submit(2, vec![5, 6, 7], 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(outputs[&2], mode_solo(&[5, 6, 7], 64, mode).0, "neighbour");
+        let slot = engine
+            .backend()
+            .finished_slots
+            .iter()
+            .find(|slot| slot.prompt == prompt)
+            .expect("the request's slot");
+        HeaderRun {
+            reply: outputs.remove(&1).expect("the request's reply").0,
+            fired: engine.tool_call_header_newlines(),
+            accepts: slot.accepts.clone(),
+        }
+    }
+
+    fn header_run(
+        how: (Mode, bool, bool),
+        sampling: Sampling,
+        script: &Script,
+        rule: bool,
+    ) -> HeaderRun {
+        let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply);
+        header_run_prompt(how, sampling, prompt, 256, rule)
+    }
+
+    /// The tool call the HTTP layer would return for a reply.
+    fn parsed_call(reply: &[i32]) -> Option<super::super::tool_calls::ToolCall> {
+        use super::super::tokenizer::{MockTokenizer, Tokenizer};
+        use super::super::tool_calls::{Piece, ToolCallStream};
+        let text = MockTokenizer::default().decode(reply).unwrap();
+        let mut stream = ToolCallStream::new(Vec::new());
+        let mut pieces = stream.push(&text);
+        pieces.extend(stream.finish());
+        pieces.into_iter().find_map(|piece| match piece {
+            Piece::Call(call) => Some(call),
+            Piece::Content(_) => None,
+        })
+    }
+
+    /// Runs `script` with the rule off and on. The two replies agree up
+    /// to the token after the header. Where the model wrote the newline
+    /// itself they are one reply, drawn tokens included. Where it did not,
+    /// the rule's reply has the newline there and parses as a call, the
+    /// other does not parse, and every token behind is the same again
+    /// (no draw moved) unless drafts are drawn, where a token's draw
+    /// depends on the round it falls in. Returns (off, on).
+    fn header_pair(
+        how: (Mode, bool, bool),
+        sampling: Sampling,
+        script: &Script,
+        at: usize,
+    ) -> (HeaderRun, HeaderRun) {
+        let says = format!("{how:?} {sampling:?} at {at}");
+        let off = header_run(how, sampling, script, false);
+        let on = header_run(how, sampling, script, true);
+        assert_eq!(off.fired, 0, "{says}");
+        assert_eq!(off.reply.len(), script.len() + 1, "{says}");
+        assert_eq!(on.reply[..at], off.reply[..at], "{says}");
+        if off.reply[at] == NEWLINE {
+            assert_eq!(on.reply, off.reply, "{says}: the model's own newline");
+            assert_eq!(on.fired, 0, "{says}");
+            return (off, on);
+        }
+        assert_eq!(on.reply[at], NEWLINE, "{says}");
+        assert_eq!(on.fired, 1, "{says}");
+        assert_eq!(on.reply.len(), off.reply.len(), "{says}");
+        if how.2 {
+            for (token, candidates) in on.reply[at + 1..].iter().zip(&script[at + 1..]) {
+                assert!(candidates.contains(token), "{says}: {token}");
+            }
+        } else {
+            assert_eq!(on.reply[at + 1..], off.reply[at + 1..], "{says}");
+        }
+        assert_eq!(parsed_call(&off.reply), None, "{says}: the fault");
+        let call = parsed_call(&on.reply).unwrap_or_else(|| panic!("{says}: no call parsed"));
+        let arguments: Value = serde_json::from_str(&call.arguments).unwrap();
+        let value = arguments["command"].as_str().expect("the command");
+        assert!(value.len() == 4 && value.ends_with(">f"), "{says}: {value}");
+        (off, on)
+    }
+
+    /// Every scheduling mode, with drawn drafts where the mode drafts.
+    fn header_modes(sampled: bool) -> Vec<(Mode, bool, bool)> {
+        let mut modes = Vec::new();
+        for (mode, overlap) in sampling_modes() {
+            modes.push((mode, overlap, false));
+            if sampled && mode.mtp > 0 {
+                modes.push((mode, overlap, true));
+            }
+        }
+        modes
+    }
+
+    #[test]
+    fn header_newline_replaces_the_token_after_the_header_in_every_mode() {
+        for prelude in [false, true] {
+            let (script, at) = real_call(prelude, "bash", &[BAD]);
+            let greedy: Vec<i32> = script.iter().map(|candidates| candidates[0]).collect();
+            for how in header_modes(false) {
+                let (off, on) = header_pair(how, Sampling::GREEDY, &script, at);
+                assert_eq!(off.reply[..script.len()], greedy, "{how:?}");
+                assert_eq!(off.reply[script.len()], super::super::tokenizer::MOCK_EOS);
+                let mut fixed = greedy.clone();
+                fixed[at] = NEWLINE;
+                assert_eq!(on.reply[..script.len()], fixed, "{how:?}");
+                let call = parsed_call(&on.reply).unwrap();
+                assert_eq!(call.name, "bash");
+                assert_eq!(call.arguments, r#"{"command":"ls>f"}"#);
+            }
+            for how in header_modes(true) {
+                for seed in 0..6 {
+                    let (_, on) = header_pair(how, warm(seed), &script, at);
+                    assert_eq!(on.fired, 1, "{how:?} seed {seed}");
+                }
+            }
+        }
+    }
+
+    /// The header ends on each row of a verify step in turn, the bonus
+    /// row included, so it is split between steps at every place. A draft
+    /// at the forced row is accepted when it is the newline, with the
+    /// rows behind it, and rejected when it is the model's own token.
+    #[test]
+    fn header_newline_accepts_only_a_newline_draft_at_the_forced_row() {
+        let mut rows = Vec::new();
+        for pipeline in [false, true] {
+            let mode = Mode {
+                chunk: 4,
+                mtp: 4,
+                pipeline,
+                batched_prefill: false,
+            };
+            let how = (mode, false, false);
+            for name in ["b", "ba", "bas", "bash", "bashx"] {
+                // The reply's token `at` is row `row` of round `round`: the prefill
+                // gives token 0 and a round whose drafts all hold gives five more.
+                let at = 4 + name.len() + 2;
+                let (round, row) = ((at - 1) / 5, (at - 1) % 5);
+                rows.push(row);
+                // The scripted drafter proposes a token's last candidate.
+                let (script, script_at) = real_call(false, name, &[BAD]);
+                assert_eq!(script_at, at);
+                let (off, on) = header_pair(how, Sampling::GREEDY, &script, at);
+                assert_eq!(
+                    off.accepts[round], 4,
+                    "{name}: the model's own token drafted"
+                );
+                assert_eq!(
+                    on.accepts[round],
+                    row.min(4),
+                    "{name}: that draft at a forced row"
+                );
+                assert_eq!(on.reply.len(), off.reply.len());
+                let (script, _) = real_call(false, name, &[BAD, NEWLINE]);
+                let (off, on) = header_pair(how, Sampling::GREEDY, &script, at);
+                assert_eq!(
+                    off.accepts[round],
+                    row.min(4),
+                    "{name}: a newline draft, rule off"
+                );
+                assert_eq!(
+                    on.accepts[round], 4,
+                    "{name}: a newline draft at a forced row"
+                );
+                assert!(on.accepts.len() <= off.accepts.len());
+            }
+        }
+        rows.sort();
+        rows.dedup();
+        assert_eq!(rows, [0, 1, 2, 3, 4]);
+    }
+
+    /// The token after the header is drawn between the newline and `<`:
+    /// each seed takes one branch of `header_pair`, with plain and with
+    /// drawn drafts, and both branches occur.
+    #[test]
+    fn header_newline_leaves_a_sampled_reply_with_its_own_newline_alone() {
+        for after in [[NEWLINE, BAD], [BAD, NEWLINE]] {
+            let (script, at) = real_call(true, "bash", &after);
+            let (mut own, mut replaced) = (0, 0);
+            for how in header_modes(true) {
+                for seed in 0..10 {
+                    let (off, on) = header_pair(how, warm(seed), &script, at);
+                    if on.fired == 0 {
+                        own += 1;
+                        assert_eq!(on.accepts, off.accepts, "{how:?} seed {seed}");
+                    } else {
+                        replaced += 1;
+                    }
+                }
+            }
+            assert!(
+                own > 20 && replaced > 20,
+                "{after:?}: {own} own, {replaced} replaced"
+            );
+        }
+        // A reply whose only candidate there is the newline, greedy and sampled.
+        let (script, at) = real_call(true, "bash", &[NEWLINE]);
+        for how in header_modes(true) {
+            for sampling in [Sampling::GREEDY, warm(3), warm(4)] {
+                let (off, on) = header_pair(how, sampling, &script, at);
+                assert_eq!((on.fired, &on.reply), (0, &off.reply));
+                assert!(parsed_call(&on.reply).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn header_newline_needs_the_real_token_in_the_reply_itself() {
+        // `<tool_call>` quoted as text, then the same header and the same fault.
+        let mut quoted = Script::new();
+        spell(&mut quoted, "<tool_call>");
+        let (script, at) = call_script(&quoted, false, "bash", &[BAD]);
+        // A prompt that ends in the header: its tokens are not the reply's.
+        let header = [262, 10, 60, 264, 61, 98, 62];
+        for how in header_modes(true) {
+            for sampling in [Sampling::GREEDY, warm(7)] {
+                let off = header_run(how, sampling, &script, false);
+                let on = header_run(how, sampling, &script, true);
+                assert_eq!(off.reply[at], BAD, "{how:?}");
+                assert_eq!((on.fired, &on.reply), (0, &off.reply), "{how:?}: quoted");
+                let off = header_run_prompt(how, sampling, header.to_vec(), 64, false);
+                let on = header_run_prompt(how, sampling, header.to_vec(), 64, true);
+                assert_ne!(off.reply[0], NEWLINE);
+                assert_eq!((on.fired, &on.reply), (0, &off.reply), "{how:?}: prompt");
+            }
+        }
+    }
+
+    /// A reply cut by its cap before the forced token has none replaced.
+    #[test]
+    fn header_newline_counts_only_a_delivered_token() {
+        let (script, at) = real_call(false, "bash", &[BAD]);
+        let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply);
+        for how in header_modes(false) {
+            let cut = header_run_prompt(how, Sampling::GREEDY, prompt.clone(), at, true);
+            assert_eq!((cut.reply.len(), cut.fired), (at, 0), "{how:?}");
+            assert_eq!(cut.reply.last(), Some(&(HEADER.gt as i32)));
+            let kept = header_run_prompt(how, Sampling::GREEDY, prompt.clone(), at + 1, true);
+            assert_eq!((kept.reply.len(), kept.fired), (at + 1, 1), "{how:?}");
+            assert_eq!(kept.reply.last(), Some(&NEWLINE));
+        }
+    }
+
+    #[test]
+    fn header_forced_rows_follow_the_reply_and_the_drafts_before_each_row() {
+        let rows = |reply: &[i32], drafts: &[i32]| header_forced_rows(&HEADER, reply, drafts);
+        let header = [262, 10, 60, 264, 61, 98, 62];
+        assert_eq!(rows(&header, &[]), [(0, NEWLINE)]);
+        assert_eq!(rows(&header, &[NEWLINE, 60, 1, 2]), [(0, NEWLINE)]);
+        // The header ends inside the drafts: the row behind its last draft.
+        for cut in 1..header.len() {
+            let mut drafts = header[cut..].to_vec();
+            drafts.resize(header.len(), 7);
+            let row = header.len() - cut;
+            assert_eq!(rows(&header[..cut], &drafts), [(row, NEWLINE)], "{cut}");
+            assert_eq!(rows(&header[..cut], &drafts[..row - 1]), [], "{cut}");
+        }
+        assert_eq!(rows(&[], &header[..4]), []);
+        assert_eq!(rows(&[5], &header[..6]), []);
+        // Only the reply's end is read, and the longest name still fits.
+        let mut long = vec![33; 500];
+        long.extend([262, 10, 60, 264]);
+        long.extend([97; 16]);
+        long.push(62);
+        assert_eq!(rows(&long, &[1]), [(0, NEWLINE)]);
+        long.insert(504, 97);
+        assert_eq!(rows(&long, &[1]), []);
     }
 }
