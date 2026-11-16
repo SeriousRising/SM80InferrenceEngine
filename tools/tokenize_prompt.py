@@ -242,6 +242,12 @@ def serve_one(tokenizer, line):
         if op == "decode_marked":
             ids = valid_ids(request.get("ids"), allow_empty=True)
             return {"text": decode(tokenizer, ids)}
+        if op == "token_ids":  # asked once at start by sm80-serve --tool-call-header-newline
+            added, plain = request.get("added"), request.get("plain")
+            if not isinstance(added, str) or not isinstance(plain, list) or not all(isinstance(t, str) for t in plain):
+                raise ValueError("token_ids needs a string added and a list of strings plain")
+            return {"added": tokenizer.get_added_vocab().get(added),
+                    "plain": [[int(i) for i in plain_encode(tokenizer, text)] for text in plain]}
         raise ValueError(f"unknown op: {op!r}")
     except Exception as error:  # one bad request must not kill the server
         return {"error": str(error)}
