@@ -14,15 +14,15 @@
 use std::error::Error;
 use std::net::SocketAddr;
 
-use sm80_runtime::executor::sample::TOP_K_MAX;
+use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, eos_ids, load_engine,
     native_batched_engine,
 };
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
 use sm80_runtime::serve::{
-    BatchedScheduler, FakeBatchBackend, PersistentTokenizer, ServeConfig, Server, spawn_worker,
-    spawn_worker_batched,
+    BatchedScheduler, FakeBatchBackend, MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING,
+    PersistentTokenizer, ServeConfig, Server, spawn_worker, spawn_worker_batched,
 };
 
 struct Arguments {
@@ -47,8 +47,16 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut batched_prefill = false;
     let mut prefix_cache: usize = 0;
     let mut engine = EngineConfig::default();
+    // The first flag given that --model-card-sampling cannot be combined with.
+    let mut own_defaults: Option<String> = None;
     let mut args = raw_args.into_iter();
     while let Some(argument) = args.next() {
+        if matches!(
+            argument.as_str(),
+            "--temperature" | "--top-p" | "--top-k" | "--allow-nongreedy-as-greedy"
+        ) {
+            own_defaults.get_or_insert_with(|| argument.clone());
+        }
         match argument.as_str() {
             "--help" => {
                 println!(
@@ -66,6 +74,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --temperature T              temperature of a request that sends none (default 0 = greedy; above 0 needs --max-batch > 1; docs/sampling.md)\n\
                      --top-p P                    top_p of a request that sends none, above 0 and at most 1 (default 1)\n\
                      --top-k K                    top_k of a request that sends none, 1..=64; a request's top_k above 64 or off means 64 (default 64)\n\
+                     --model-card-sampling        a request that omits a sampling field takes the model card's value for its reply mode: thinking temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0; non-thinking 0.7, 0.8, 20, 1.5 (needs --max-batch > 1; not with --temperature, --top-p, --top-k or --allow-nongreedy-as-greedy; docs/sampling.md)\n\
                      --check-topk                 on every sampled row, download its logits and stop the engine if the device's 64 candidates differ from a host sort (diagnostic, slow)\n\
                      --lookup-shadow              per request, log how a lookup draft from its own prompt and reply would have scored at each MTP round; the draft is never used (only with --max-batch > 1 and --mtp K; default off; docs/lookup-shadow.md)\n\
                      --draft-sampling             draw a sampled request's MTP drafts from the drafter's distribution and verify them with the speculative-sampling rule (only with --max-batch > 1 and --mtp K; default off = argmax drafts; docs/sampling.md)\n\
@@ -76,6 +85,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 return Ok(None);
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
+            "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
             "--lookup-shadow" => engine.lookup_shadow = true,
             "--draft-sampling" => engine.draft_sampling = true,
@@ -201,6 +211,20 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 .to_owned(),
         );
     }
+    if serve.model_card_sampling {
+        if let Some(flag) = own_defaults {
+            return Err(format!(
+                "--model-card-sampling cannot be combined with {flag}: it sets the defaults \
+                 itself, by reply mode"
+            ));
+        }
+        if max_batch == 1 {
+            return Err(
+                "--model-card-sampling needs --max-batch 2 or more: only the batched path samples"
+                    .to_owned(),
+            );
+        }
+    }
     serve.max_batch = max_batch;
     Ok(Some(Arguments {
         listen,
@@ -257,6 +281,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
         eprintln!("--draft-sampling ignored without --max-batch > 1 and --mtp K");
     } else if draft_sampling {
         eprintln!("draft sampling: sampled requests draw their MTP drafts (docs/sampling.md)");
+    }
+    if arguments.serve.model_card_sampling {
+        let set = |s: Sampling| {
+            format!(
+                "temperature {} top_p {} top_k {} presence_penalty {}",
+                s.temperature, s.top_p, s.top_k, s.presence_penalty
+            )
+        };
+        eprintln!(
+            "sampling defaults (--model-card-sampling): thinking {}; non-thinking {}",
+            set(MODEL_CARD_THINKING),
+            set(MODEL_CARD_NON_THINKING)
+        );
     }
     let prefix_cache = if batched { arguments.prefix_cache } else { 0 };
     if arguments.prefix_cache > 0 && !batched {
@@ -492,7 +529,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             batched.serve.sampling_policy(),
-            SamplingPolicy::Sample(Sampling::GREEDY)
+            SamplingPolicy::flags(Sampling::GREEDY)
         );
         let card = parse(&[
             "--mock-engine",
@@ -516,7 +553,7 @@ mod tests {
             top_p: 0.95,
             ..Sampling::GREEDY
         };
-        assert_eq!(card.serve.sampling_policy(), SamplingPolicy::Sample(flags));
+        assert_eq!(card.serve.sampling_policy(), SamplingPolicy::flags(flags));
         assert!(card.engine.check_topk);
         assert!(card.engine.lookup_shadow);
         assert!(card.engine.draft_sampling);
@@ -548,6 +585,49 @@ mod tests {
             let args = ["--mock-engine", "--max-batch", "4", bad[0], bad[1]];
             assert!(parse(&args).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn model_card_sampling_replaces_the_default_flags_and_needs_the_batched_path() {
+        use sm80_runtime::serve::SamplingPolicy;
+        let card = parse(&["--mock-engine", "--max-batch", "4", "--model-card-sampling"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.serve.sampling_policy(), SamplingPolicy::MODEL_CARD);
+        let off = parse(&["--mock-engine", "--max-batch", "4"])
+            .unwrap()
+            .unwrap();
+        assert!(!off.serve.model_card_sampling);
+        // Even a flag that restates its default is a conflict.
+        for conflict in [
+            &["--temperature", "0"][..],
+            &["--top-p", "1"],
+            &["--top-k", "64"],
+            &["--allow-nongreedy-as-greedy"],
+        ] {
+            for card_first in [true, false] {
+                let mut args = vec!["--mock-engine", "--max-batch", "4"];
+                if card_first {
+                    args.push("--model-card-sampling");
+                }
+                args.extend_from_slice(conflict);
+                if !card_first {
+                    args.push("--model-card-sampling");
+                }
+                let error = parse(&args).err().expect("conflicting flags");
+                assert!(
+                    error.contains("--model-card-sampling") && error.contains(conflict[0]),
+                    "{error}"
+                );
+            }
+        }
+        let solo = parse(&["--mock-engine", "--model-card-sampling"])
+            .err()
+            .expect("the solo path cannot sample");
+        assert!(
+            solo.contains("--model-card-sampling") && solo.contains("--max-batch 2"),
+            "{solo}"
+        );
     }
 
     #[test]
