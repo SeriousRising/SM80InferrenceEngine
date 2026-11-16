@@ -1,5 +1,53 @@
 # Status — 2026-11-05
 
+## 2026-11-16: three drafts against four on sampled long-context prompts (measured, no change)
+
+`--mtp 3` and `--mtp 4` tie on single-stream sampled traffic, as they did at c8 and c16 under greedy decoding. **`--mtp 4` stays.**
+
+| 8 sampled thinking-on requests of 2,000 tokens, one at a time | `--mtp 4` | `--mtp 3` |
+|---|---|---|
+| 8,416 prompt tokens: decode tok/s | 142.0 | 137.7 |
+| tokens a round; verify + draft ms | 3.09; 18.3 + 3.3 | 2.74; 17.4 + 2.5 |
+| 96,172 prompt tokens: decode tok/s | 121.0 | 123.8 |
+| tokens a round; verify + draft ms | 2.94; 20.3 + 3.8 | 2.74; 19.2 + 2.9 |
+
+- **Reading:** the fourth draft adds 0.2 to 0.35 tokens a round and costs 1.7 to 2.0 ms, which is break-even. Requests within one setting spread about 7% either way, more than the difference between the settings.
+- **What it means for the confidence stop:** a rule that drops the fourth draft only when the drafter is unsure has at most a few percent to win, and a step with uneven row counts has no CUDA graph today.
+
+## 2026-11-16: an opt-in cap on reasoning tokens (Unit XXXX, measured on VM131, off in production)
+
+`sm80-serve --max-batch N --thinking-budget N` closes a thinking reply's reasoning after `N` reply tokens. **It exists so that the cost of a cap in answer quality can be measured against the time it saves. Neither is measured yet.** Default off. Details: `docs/native-serve.md`, "Thinking budget".
+
+- **Why:** agents wait on the server for about 95% of a run's wall time. On 1,351 logged agent requests, 83% of generated tokens are reasoning. The median reply has about 400 reasoning tokens, 5% have more than 5,000 and the longest has 24,000 (counted before this unit, not counted again here).
+- **The rule:** a thinking reply with `N` reply tokens and no `</think>` token among them gets the `</think>` token as reply token `N`, whatever the model chose. After that nothing is constrained. A reply that closes within the budget and a reply that does not think are identical to the flag-off reply, sampled tokens included.
+- **How:** the rule adds one row to the forced rows of Unit WWWW (`budget_forced_row` and `forced_rows`, `runtime/src/serve/engine.rs`). No second mechanism. Each request keeps a reply-token count (it already had one) and the `</think>` id while its reasoning is open. The thinking decision reaches the scheduler as `GroupMember::thinking`, through the new `BatchedEngine::submit_request`. The scheduler does not read the prompt for it.
+- **Both rules on one row:** the `</think>` stands.
+- **Token id:** read at start with the helper's `token_ids` op (`thinking::close_id`). A tokenizer without the token leaves the rule off with one line.
+- **Log:** one line per forced close, with the request counter, the reply token index and the replaced id. A reply whose own token `N` is `</think>` prints nothing.
+- **`reasoning_tokens` of a cut reply is `N + 1`,** not `N`. The server has always counted through the closing token, and this unit does not change that count. `reasoning_content` holds exactly `N` tokens.
+- **Seen in the HTTP test:** when the model writes `</think>` again after a forced close, the second one reaches the client as text in `content`. Only the first closing token splits a reply.
+- **Unchanged:** the solo path, `sm80-generate`, the kernels and the backends. No API field and no summary-line field is added.
+- **Checks (CPU):** `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (586 passed, 15 ignored in the library; every other target passed), `python3 -m unittest discover -s tests` (193 tests, 26 skipped). Nine new tests, listed in `docs/native-serve.md`.
+- **Mutations, each failed by a named test and then restored (12):** the rule never fires; it fires at `N + 1`; at `N - 1`; on replies that do not think; again after the reply closed (three variants: the close arrives in a step, in the prefill's token, or in a draft of the same round); a forced row accepts a draft that is not `</think>`; the count includes prompt tokens; a `</think>` id in the prompt closes the reply; the header rule wins the shared row; a close past the cap is counted.
+- **Binary on the mock engine:** `--mock-engine --max-batch 2 --thinking-budget 2` prints `thinking budget: on; 2 reply tokens, </think> token id 261` (the mock tokenizer's id). A thinking request came back with 2 reasoning tokens, `reasoning_tokens` 3 and one log line. Without `--max-batch 2` the server refuses to start.
+- **Measured on VM131 (one pass of the five eval tasks per setting; `baselines/2026-11-16-thinking-budget.json`):**
+
+| | no budget (two passes) | budget 4,000 | budget 2,000 |
+|---|---|---|---|
+| Mean score of the five tasks | 0.839, 0.836 | 0.815 | 0.764 |
+| near-tie / quantizer / wide tiles / chunk prefill / roofline | 0.893 1 1 0.600 0.703; 1 1 1 0.240 0.940 | 0.857 1 1 0.480 0.736 | 0.964 1 1 0.120 0.736 |
+| Wall time of the five runs | 3,195 s, 2,945 s | 2,491 s | 2,165 s |
+| Server time on agent requests | 3,038 s, 2,802 s | 2,364 s | 2,034 s |
+| Completion tokens | 316,388, 301,133 | 258,219 | 216,912 |
+| Replies cut at the budget | - | 18 of 182 (9.9%) | 47 of 175 (26.9%) |
+
+- **Reading:** against the mean of the two passes without a budget, 4,000 gives 16% fewer tokens and 19% less server and wall time; 2,000 gives 30% fewer tokens, 30% less server time and 29% less wall time. The score differences are inside the noise of one pass: the chunk-prefill task alone scored 0.24, 0.60 and 0.92 in three passes without a budget. This sample cannot show a quality cost at 4,000 and cannot rule one out at 2,000.
+- **After a cut the model carries on:** all 65 cut replies went on to call a tool, with a median of about 170 tokens after the forced close and never fewer than 3. One reply in 357 wrote a second `</think>`.
+- **On the GPU:** the start-up line read `</think> token id 248069`; 28 of 28 fixed-seed non-thinking replies were identical to the build without the flag at both budgets.
+- **Production runs without a budget.** Turning one on is Cody's call.
+- **Not checked:** more than one pass per setting, budgets other than 4,000 and 2,000, and tasks outside these five. The two-rank backend on the fake CUDA driver was not rerun with a budget row.
+- **Review:** none yet. Worker Fable 5.2 medium, 1 build round.
+
 ## 2026-11-16: the newline after a tool call's function header (Unit WWWW, running on port 18420, the rule has not fired yet)
 
 `sm80-serve --max-batch N --tool-call-header-newline` makes the token after a tool call's `<function=NAME>` the newline, whatever the model chose. **That newline is the one token the model leaves out in the tool calls that reach the harness as text.** Default off. Details: `docs/native-serve.md`, "Tool-call header newline".

@@ -1,0 +1,18 @@
+{
+ "date": "2026-11-16",
+ "commit": "4ddc392 (PR #30; budget stages), main ec6fcd0 code for the passes without a budget",
+ "method": "five kernel-agent eval tasks (a-near-tie-gate, a-nvfp4-quantizer, c-sss-wide-dense-tiles, c-eee-chunk-prefill, d-moe-roofline), one pass, one run at a time, through LiteLLM and the harness to port 18420; server flags --model-card-sampling --draft-sampling --tool-call-header-newline --thinking on --mtp 4; tokens and server time summed over the agent requests in the server log (prompt of 3,000 tokens or more)",
+ "caveat": "one pass per setting; c-eee-chunk-prefill alone ranged 0.24 to 0.92 across three passes without a budget",
+ "passes": {
+  "none-uuuu1": {"scores": [0.893, 1.0, 1.0, 0.6, 0.703], "wall_seconds": [473, 985, 824, 687, 226], "agent_requests": 168, "completion_tokens": 316388, "reasoning_tokens": 253845, "server_seconds": 3038},
+  "none-wwww1": {"scores": [1.0, 1.0, 1.0, 0.24, 0.94], "wall_seconds": [355, 944, 650, 754, 242], "agent_requests": 170, "completion_tokens": 301133, "reasoning_tokens": 236367, "server_seconds": 2802},
+  "budget-4000": {"scores": [0.857, 1.0, 1.0, 0.48, 0.736], "wall_seconds": [531, 562, 530, 544, 324], "agent_requests": 182, "completion_tokens": 258219, "reasoning_tokens": 182193, "server_seconds": 2364, "replies_cut": 18, "cut_replies_that_then_called_a_tool": 18, "replies_with_two_close_tokens": 0},
+  "budget-2000": {"scores": [0.964, 1.0, 1.0, 0.12, 0.736], "wall_seconds": [240, 698, 559, 467, 201], "agent_requests": 175, "completion_tokens": 216912, "reasoning_tokens": 155178, "server_seconds": 2034, "replies_cut": 47, "cut_replies_that_then_called_a_tool": 47, "replies_with_two_close_tokens": 1}
+ },
+ "mtp_3_against_4": {
+  "method": ".local/tf/mtp_ab.py: 8 sampled thinking-on requests of 2,000 tokens at each depth, seeds 1 to 8, one at a time, no budget",
+  "mtp_4": {"8416_prompt_tokens": {"decode_tok_s": 142.0, "emitted_per_round": 3.092, "verify_ms": 18.34, "draft_ms": 3.30}, "96172_prompt_tokens": {"decode_tok_s": 121.0, "emitted_per_round": 2.937, "verify_ms": 20.26, "draft_ms": 3.80}},
+  "mtp_3": {"8416_prompt_tokens": {"decode_tok_s": 137.7, "emitted_per_round": 2.744, "verify_ms": 17.44, "draft_ms": 2.46}, "96172_prompt_tokens": {"decode_tok_s": 123.8, "emitted_per_round": 2.743, "verify_ms": 19.15, "draft_ms": 2.86}},
+  "per_request_spread": "about +-7% within a setting"
+ }
+}

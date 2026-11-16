@@ -992,7 +992,13 @@ fn admit_job(
             request.sampling
         );
     }
-    match engine.submit_sampled(id, prompt_ids, max_tokens, request.sampling) {
+    match engine.submit_request(GroupMember {
+        id,
+        prompt_ids,
+        max_tokens,
+        sampling: request.sampling,
+        thinking: request.thinking,
+    }) {
         Ok(cached_tokens) => {
             // Hand text delivery to the detokenization thread. This
             // thread is the channel's only sender of per-request
@@ -1240,6 +1246,7 @@ fn admit_group(
             prompt_ids: member.prompt_ids.clone(),
             max_tokens: member.job.request.max_tokens,
             sampling: member.job.request.sampling,
+            thinking: member.job.request.thinking,
         })
         .collect();
     if let Err(error) = engine.submit_group(submitted, &hints) {
@@ -3876,14 +3883,8 @@ mod tests {
             4usize.saturating_sub(self.active.len())
         }
 
-        fn submit_sampled(
-            &mut self,
-            id: u64,
-            _prompt_ids: Vec<i64>,
-            _max_tokens: usize,
-            _sampling: Sampling,
-        ) -> Result<usize, ApiError> {
-            self.active.push(id);
+        fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError> {
+            self.active.push(request.id);
             Ok(0)
         }
 
@@ -6346,6 +6347,84 @@ mod tests {
             let call = &choice["message"]["tool_calls"][0]["function"];
             assert_eq!(call["name"], "bash", "{label}");
             assert_eq!(call["arguments"], r#"{"command":"ls"}"#, "{label}");
+        }
+    }
+
+    /// `--thinking-budget` at the client: a mock model reasons for ten
+    /// tokens and closes. With a budget of four the reasoning is its first
+    /// four tokens and the answer is what the model wrote behind the
+    /// forced `</think>`. `reasoning_tokens` counts through the closing
+    /// token, as for a reply that closes itself, so it is the budget plus
+    /// one. A request that does not think is answered as without the flag.
+    #[tokio::test]
+    async fn thinking_budget_cuts_the_reasoning_and_the_answer_follows() {
+        use crate::serve::engine::{BatchedScheduler, ThinkingBudget};
+        const BUDGET: usize = 4;
+        let close = thinking::close_id(&mut MockTokenizer::default()).unwrap();
+        let mut reply: Vec<Vec<i32>> = "0123456789".bytes().map(|b| vec![i32::from(b)]).collect();
+        reply.push(vec![close]);
+        reply.extend("\n\nDone.".bytes().map(|b| vec![i32::from(b)]));
+        let reply: Vec<&[i32]> = reply.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply);
+        for (mtp, budget) in [(0, None), (0, Some(BUDGET)), (4, None), (4, Some(BUDGET))] {
+            let label = format!("mtp={mtp} budget={budget:?}");
+            let prompt = prompt.clone();
+            let config = ServeConfig {
+                max_batch: 2,
+                ..ServeConfig::default()
+            };
+            let worker = spawn_worker_batched(move || {
+                let backend = FakeBatchBackend {
+                    mtp,
+                    ..FakeBatchBackend::default()
+                };
+                let eos = vec![i64::from(MOCK_EOS)];
+                let scheduler =
+                    BatchedScheduler::new(backend, 2, 4, crate::executor::DEFAULT_MAX_CONTEXT, eos)
+                        .with_thinking_budget(
+                            budget.map(|tokens| ThinkingBudget { tokens, close }),
+                        );
+                let tokenizer = MockTokenizer {
+                    encoded: Some(prompt),
+                    ..MockTokenizer::default()
+                };
+                Ok((
+                    Box::new(scheduler) as Box<dyn BatchedEngine>,
+                    Box::new(tokenizer) as Box<dyn Tokenizer>,
+                    Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+                ))
+            })
+            .unwrap();
+            let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+            let harness = Harness {
+                server,
+                _worker: worker,
+            };
+            let thinks = answered(&harness, json!({"reasoning_effort": "low"}), &label).await;
+            let expected = match budget {
+                // Token 4, the model's `4`, became the close.
+                Some(_) => json!({"finish_reason": "stop", "reasoning": "0123",
+                    "content": "56789</think>\n\nDone.",
+                    "calls": [], "reasoning_tokens": BUDGET + 1}),
+                None => json!({"finish_reason": "stop", "reasoning": "0123456789",
+                    "content": "Done.", "calls": [], "reasoning_tokens": 11}),
+            };
+            assert_eq!(thinks, expected, "{label}");
+            // A start-group member's thinking decision reaches the scheduler too.
+            let group = json!({"reasoning_effort": "low",
+                "start_group": {"id": "g", "count": 1, "index": 0}});
+            assert_eq!(
+                answered(&harness, group, &label).await,
+                expected,
+                "{label}: group"
+            );
+            let plain = answered(&harness, json!({"reasoning_effort": "none"}), &label).await;
+            assert_eq!(plain["reasoning"], "", "{label}");
+            assert_eq!(plain["reasoning_tokens"], Value::Null, "{label}");
+            assert!(
+                plain["content"].as_str().unwrap().starts_with("0123456789"),
+                "{label}: {plain}"
+            );
         }
     }
 }

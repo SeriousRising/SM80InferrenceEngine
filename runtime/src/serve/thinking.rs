@@ -24,6 +24,17 @@ use super::tool_calls::{Piece, ToolCall, ToolCallStream};
 /// The `</think>` token as decoded.
 pub const CLOSE: &str = "\u{fdd1}/think>";
 
+/// The id of the real `</think>` token as `tokenizer` has it
+/// (`--thinking-budget`). The error names what is missing.
+pub fn close_id(tokenizer: &mut dyn super::tokenizer::Tokenizer) -> Result<i32, String> {
+    let (close, _) = tokenizer
+        .token_ids("</think>", &[])
+        .map_err(|error| error.to_string())?;
+    close
+        .and_then(|id| i32::try_from(id).ok())
+        .ok_or_else(|| "the tokenizer has no </think> token".to_owned())
+}
+
 /// Splits a thinking reply at its first `</think>` token. Both sides
 /// come out as decoded, marks included. The newline the
 /// template puts before the tag and the two after it belong to neither
@@ -540,5 +551,27 @@ mod tests {
             assert_eq!(split(&characters), whole, "{reply:?} by character");
         }
         assert!(closed > 100, "{closed} replies closed their reasoning");
+    }
+
+    #[test]
+    fn close_id_is_the_tokenizers_added_token_or_an_error() {
+        use crate::serve::tokenizer::{MockTokenizer, Tokenizer, TokenizerError};
+        assert_eq!(close_id(&mut MockTokenizer::default()), Ok(261));
+        /// A tokenizer that keeps the default `token_ids`.
+        struct Old;
+        impl Tokenizer for Old {
+            fn encode_chat(
+                &mut self,
+                _messages: &[crate::serve::openai::Message],
+                _tools: &[Value],
+                _chat_template_kwargs: Option<&Value>,
+            ) -> Result<Vec<i64>, TokenizerError> {
+                Ok(vec![1])
+            }
+            fn decode(&mut self, _ids: &[i32]) -> Result<String, TokenizerError> {
+                Ok(String::new())
+            }
+        }
+        assert!(close_id(&mut Old).is_err());
     }
 }

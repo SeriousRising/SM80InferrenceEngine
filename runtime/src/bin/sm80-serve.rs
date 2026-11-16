@@ -16,9 +16,10 @@ use std::net::SocketAddr;
 
 use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
-    ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, eos_ids, load_engine,
+    ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, ThinkingBudget, eos_ids, load_engine,
     native_batched_engine,
 };
+use sm80_runtime::serve::thinking::close_id;
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
 use sm80_runtime::serve::tool_calls::HeaderIds;
 use sm80_runtime::serve::{
@@ -80,6 +81,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --lookup-shadow              per request, log how a lookup draft from its own prompt and reply would have scored at each MTP round; the draft is never used (only with --max-batch > 1 and --mtp K; default off; docs/lookup-shadow.md)\n\
                      --draft-sampling             draw a sampled request's MTP drafts from the drafter's distribution and verify them with the speculative-sampling rule (only with --max-batch > 1 and --mtp K; default off = argmax drafts; docs/sampling.md)\n\
                      --tool-call-header-newline   in a reply's tool call, the token after <function=NAME> is the newline whatever the model chose; each replaced token is logged (only with --max-batch > 1; default off; docs/native-serve.md)\n\
+                     --thinking-budget N          a thinking reply with N reply tokens and no </think> token among them gets </think> as its next token whatever the model chose, then answers unconstrained; each forced close is logged (N >= 1; only with --max-batch > 1; default off; docs/native-serve.md)\n\
                      --allow-nongreedy-as-greedy  accept requests' sampling fields (temperature/top_p/top_k/penalties/seed) unchecked and decode greedily; overrides --temperature\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -105,6 +107,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             | "--temperature"
             | "--top-p"
             | "--top-k"
+            | "--thinking-budget"
             | "--prefix-cache" => {
                 let value = args
                     .next()
@@ -172,6 +175,17 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                             .filter(|k| (1..=TOP_K_MAX as u32).contains(k))
                             .ok_or_else(|| format!("--top-k must be in 1..={TOP_K_MAX}"))?
                     }
+                    "--thinking-budget" => {
+                        engine.thinking_budget = Some(
+                            value
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|tokens| *tokens >= 1)
+                                .ok_or_else(|| {
+                                    "--thinking-budget must be an integer of 1 or more".to_owned()
+                                })?,
+                        )
+                    }
                     "--prefix-cache" => {
                         prefix_cache = value.parse().map_err(|_| {
                             "--prefix-cache must be a nonnegative integer".to_owned()
@@ -217,6 +231,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     if max_batch == 1 && engine.tool_call_header_newline {
         return Err(
             "--tool-call-header-newline needs --max-batch 2 or more: only the batched path applies it"
+                .to_owned(),
+        );
+    }
+    if max_batch == 1 && engine.thinking_budget.is_some() {
+        return Err(
+            "--thinking-budget needs --max-batch 2 or more: only the batched path applies it"
                 .to_owned(),
         );
     }
@@ -274,6 +294,22 @@ fn header_ids(tokenizer: &mut dyn sm80_runtime::serve::Tokenizer) -> Option<Head
             None
         }
     }
+}
+
+/// `--thinking-budget N`: the rule with the `</think>` id as `tokenizer`
+/// has it, and one line saying so. Without the id the server does not
+/// start: a run that asked for a cap must not serve uncapped.
+fn thinking_budget(
+    tokens: Option<usize>,
+    tokenizer: &mut dyn sm80_runtime::serve::Tokenizer,
+) -> Result<Option<ThinkingBudget>, String> {
+    let Some(tokens) = tokens else {
+        return Ok(None);
+    };
+    let close = close_id(tokenizer)
+        .map_err(|reason| format!("--thinking-budget cannot be applied: {reason}"))?;
+    eprintln!("thinking budget: on; {tokens} reply tokens, </think> token id {close}");
+    Ok(Some(ThinkingBudget { tokens, close }))
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -343,6 +379,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 .tool_call_header_newline
                 .then(|| header_ids(&mut MockTokenizer::default()))
                 .flatten();
+            let budget = thinking_budget(
+                arguments.engine.thinking_budget,
+                &mut MockTokenizer::default(),
+            )?;
             (
                 spawn_worker_batched(move || {
                     Ok((
@@ -364,7 +404,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             .with_batched_prefill(batched_prefill)
                             .with_prefix_cache(prefix_cache)
                             .with_lookup_shadow(lookup_shadow)
-                            .with_tool_call_header_newline(header),
+                            .with_tool_call_header_newline(header)
+                            .with_thinking_budget(budget),
                         ) as Box<dyn sm80_runtime::serve::BatchedEngine>,
                         Box::new(MockTokenizer::default())
                             as Box<dyn sm80_runtime::serve::Tokenizer>,
@@ -434,6 +475,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     .tool_call_header_newline
                     .then(|| header_ids(&mut tokenizer))
                     .flatten();
+                let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
                 let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
                 let engine = native_batched_engine(
                     loaded,
@@ -445,6 +487,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     prefix_cache,
                     eos.clone(),
                     header,
+                    budget,
                 )?;
                 Ok((
                     engine,
@@ -620,6 +663,19 @@ mod tests {
         );
         let batched = parse(&[header[0], header[1], "--max-batch", "2"]);
         assert!(batched.unwrap().unwrap().engine.tool_call_header_newline);
+        assert_eq!(mock.engine.thinking_budget, None);
+        let budget = ["--mock-engine", "--thinking-budget", "512"];
+        let solo = parse(&budget).err().expect("the solo path has no rule");
+        assert!(
+            solo.contains("--thinking-budget") && solo.contains("--max-batch 2"),
+            "{solo}"
+        );
+        let batched = parse(&[budget[0], budget[1], budget[2], "--max-batch", "2"]);
+        assert_eq!(batched.unwrap().unwrap().engine.thinking_budget, Some(512));
+        for bad in ["0", "-1", "many"] {
+            let refused = parse(&["--mock-engine", "--max-batch", "2", budget[1], bad]);
+            assert!(refused.err().unwrap().contains("1 or more"), "{bad}");
+        }
         // --top-p and --top-k alone leave the server greedy.
         assert!(parse(&["--mock-engine", "--top-p", "0.9", "--top-k", "20"]).is_ok());
         for bad in [

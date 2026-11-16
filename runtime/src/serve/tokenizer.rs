@@ -70,7 +70,8 @@ pub trait Tokenizer {
     /// The id of `added` when it is one of the vocabulary's added tokens,
     /// and for each of `plain` the ids its text encodes to with no added
     /// token matched. Asked at start by `--tool-call-header-newline`
-    /// only; a tokenizer that cannot answer leaves that rule off.
+    /// and `--thinking-budget` only; a tokenizer that cannot answer
+    /// leaves those rules off.
     fn token_ids(
         &mut self,
         added: &str,

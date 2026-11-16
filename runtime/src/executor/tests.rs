@@ -14709,6 +14709,7 @@ mod overlap_prefill {
                                     prompt_ids: prompt.clone(),
                                     max_tokens: *max_tokens,
                                     sampling: sample::Sampling::GREEDY,
+                                    thinking: false,
                                 })
                                 .collect(),
                             &[*hint],
@@ -14988,9 +14989,19 @@ mod overlap_prefill {
             let mut config = EngineConfig::default();
             config.pp_overlap_prefill = overlap;
             config.prefill_chunk = 6;
-            let mut engine =
-                native_batched_engine(loaded, &config, 2, false, false, false, 0, vec![-1], None)
-                    .unwrap();
+            let mut engine = native_batched_engine(
+                loaded,
+                &config,
+                2,
+                false,
+                false,
+                false,
+                0,
+                vec![-1],
+                None,
+                None,
+            )
+            .unwrap();
             engine.submit(1, ids(14, 0), 2).unwrap();
             let mark = mock::stream_log().len();
             let mut events = Vec::new();
