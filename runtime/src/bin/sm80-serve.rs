@@ -14,7 +14,7 @@
 use std::error::Error;
 use std::net::SocketAddr;
 
-use sm80_runtime::executor::sample::TOP_K_MAX;
+use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, eos_ids, load_engine,
     native_batched_engine,
@@ -283,9 +283,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
         eprintln!("draft sampling: sampled requests draw their MTP drafts (docs/sampling.md)");
     }
     if arguments.serve.model_card_sampling {
+        let set = |s: Sampling| {
+            format!(
+                "temperature {} top_p {} top_k {} presence_penalty {}",
+                s.temperature, s.top_p, s.top_k, s.presence_penalty
+            )
+        };
         eprintln!(
-            "sampling defaults (--model-card-sampling): thinking {MODEL_CARD_THINKING:?}; \
-             non-thinking {MODEL_CARD_NON_THINKING:?}"
+            "sampling defaults (--model-card-sampling): thinking {}; non-thinking {}",
+            set(MODEL_CARD_THINKING),
+            set(MODEL_CARD_NON_THINKING)
         );
     }
     let prefix_cache = if batched { arguments.prefix_cache } else { 0 };

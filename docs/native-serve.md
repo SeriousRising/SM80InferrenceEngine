@@ -77,11 +77,11 @@ check: `docs/sampling.md`.
 
 | Field | Accepted values | When the request omits it |
 |---|---|---|
-| `temperature` | 0 or more; 0 is greedy | `--temperature` (default 0) |
-| `top_p` | above 0, at most 1 | `--top-p` (default 1) |
-| `top_k` | an integer of -1 or more; -1 and 0 turn it off | `--top-k` (default 64) |
+| `temperature` | 0 or more; 0 is greedy | `--temperature` (default 0); the model card's value for the reply mode under `--model-card-sampling` |
+| `top_p` | above 0, at most 1 | `--top-p` (default 1); the card's value under `--model-card-sampling` |
+| `top_k` | an integer of -1 or more; -1 and 0 turn it off | `--top-k` (default 64); the card's value under `--model-card-sampling` |
 | `seed` | an integer | a fresh seed per request |
-| `presence_penalty`, `frequency_penalty` | -2 to 2 | 0 |
+| `presence_penalty`, `frequency_penalty` | -2 to 2 | 0; presence 1.5 on a non-thinking reply under `--model-card-sampling` |
 | `repetition_penalty` | above 0, at most 100 | 1 |
 
 - **`top_k` is at most 64.** The device hands the sampler the 64 largest

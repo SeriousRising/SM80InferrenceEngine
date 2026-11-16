@@ -23,7 +23,7 @@ A request that omits a sampling field takes the server's default for it. `--temp
 - **Start-up.** The flag cannot be combined with `--temperature`, `--top-p`, `--top-k` or `--allow-nongreedy-as-greedy`, and needs `--max-batch` 2 or more. The server prints both sets on a `sampling defaults (--model-card-sampling):` line.
 - **Where it lives.** `SamplingPolicy::Sample` holds a thinking and a non-thinking `Sampling`; the card's values are `MODEL_CARD_THINKING` and `MODEL_CARD_NON_THINKING` (`runtime/src/serve/openai.rs`). `request_sampling` picks the set. The sampler, the engine and the kernels are unchanged.
 - **Checks (CPU).** `model_card_defaults_follow_the_reply_mode_field_by_field` (`serve/openai.rs`): both modes through each of the three ways a request's mode is decided, with no field, each single field, and `temperature: 0`. `model_card_sampling_replaces_the_default_flags_and_needs_the_batched_path` (`bin/sm80-serve.rs`): the four conflicts in both orders and the solo path. Swapping the two sets fails the first test.
-- **Not checked:** how replies read under the non-thinking set (a presence penalty of 1.5 inside 64 candidates, generated tokens only), and the loop check of Unit NNNN.
+- **Not checked:** how replies read under the non-thinking set (a presence penalty of 1.5 inside 64 candidates, generated tokens only), the loop check of Unit NNNN, and `--draft-sampling` on non-thinking replies: drafts are drawn without penalties and verified against the penalised distribution, which stays exact but may accept fewer drafts.
 
 ## What runs where
 
