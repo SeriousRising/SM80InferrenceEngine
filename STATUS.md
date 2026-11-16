@@ -1,6 +1,32 @@
 # Status — 2026-11-05
 
-## 2026-11-16: sampling defaults by reply mode (Unit VVVV, PR open, not deployed)
+## 2026-11-16: what still slows decoding in long conversations (measured, no code change)
+
+Per-kernel timing on the serving code at 8,373 and 184,722 tokens of context. **Nearly all the remaining growth is the block-selection kernel `qsa_select` and its score pass.** Numbers: `baselines/2026-11-16-depth-kernels.json`.
+
+| GPU ms per verify step | 8k tokens | 185k tokens | growth |
+|---|---|---|---|
+| `qsa_select`, rank 0 / rank 1 | 0.295 / 0.298 | 1.596 / 1.596 | +1.30 each |
+| `qsa_index_scores`, rank 0 / rank 1 | 0.069 / 0.070 | 0.406 / 0.407 | +0.34 each |
+| every other kernel, largest change | | | +0.05 |
+| all kernels, rank 0 / rank 1 | 13.18 / 12.09 | 14.96 / 13.84 | +1.77 / +1.75 |
+| drafter, per round | 3.11 | 4.07 | +0.97 |
+
+- **Method:** `sm80-generate --kernel-timing --phase-timing` (eager steps, one slot, greedy, `--mtp 4`, 160 tokens), means over the speculative verify steps (52 and 65). Eager steps are slower than the server's graph replay: a round here is 31.3 ms at 8k and 35.9 ms at 185k, against 20.3 and 25.3 ms of verify plus draft on the server (Unit QQQQ series; the 24.5 and 31.0 ms quoted there included a counting error in the logged gap, PR #27).
+- **Reading:** selection costs 0.27 ms per QSA layer at 185k (six layers a rank), the same as Unit QQQQ's micro-benchmark. The two ranks and the drafter together account for 4.5 of the 4.6 ms a round grows in this mode.
+- **What a fix could give (estimate, not measured):** on the server a round grows from 19.9 ms at 1.4k tokens to 22.9 ms at 96k and 25.3 ms at 185k (verify plus draft, Unit QQQQ series), and this table says nearly all of that is selection. Removing all of it would be worth about 15% tok/s at 96k and 27% at 185k; a kernel that halves it, about half of that. Agent requests have a median prompt of 80k tokens.
+- **Tried and dropped the same day:** settling 2 or 4 key bits per pass in the radix search (`_kth_largest_key`) instead of 1. On GPU 0 beside the live server (`tools/bench_qsa_select.py`, ms per 5-row launch, random scores, prefilter path):
+
+| positions | current kernel | 1 bit, new code | 2 bits | 4 bits |
+|---|---|---|---|---|
+| 8,000 | 0.054 | 0.086 | 0.068 | 0.095 |
+| 96,000 | 0.140 | 0.172 | 0.180 | 0.196 |
+| 185,000 | 0.234 | 0.303 | 0.269 | 0.334 |
+
+  Fewer passes do not pay for the wider compare in each pass. The prototype is not kept. A real gain needs a different shape, for example several programs per row.
+- **Window:** port 18420 was down 14:22Z to 14:59Z. The first attempt failed after 8 minutes because the script lacked `--tokenizer-command`; `sm80-generate` now checks the helper at start (PR #25).
+
+## 2026-11-16: sampling defaults by reply mode (Unit VVVV, merged, not deployed)
 
 `sm80-serve --max-batch N --model-card-sampling` gives a request that omits a sampling field the model card's value for its reply mode. **An agent harness that sends no sampling fields gets temperature 1.0, top_p 0.95, top_k 20 on thinking replies and 0.7, 0.8, 20 with presence penalty 1.5 on non-thinking ones.** Default off; without the flag every request resolves as before. Details: `docs/sampling.md`, "Defaults by reply mode".
 
