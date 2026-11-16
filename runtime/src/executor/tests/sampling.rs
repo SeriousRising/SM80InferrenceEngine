@@ -498,10 +498,19 @@ fn mtp_round_of(
     use crate::serve::engine::BatchBackend;
     let inputs = [input];
     if !pipeline {
-        return backend.mtp_round(&inputs).unwrap().remove(0);
+        return backend.mtp_round(&inputs, &[]).unwrap().remove(0);
     }
-    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
-    backend.mtp_round_pipelined(&inputs).unwrap().remove(0).1
+    assert!(
+        backend
+            .mtp_round_pipelined(&inputs, &[])
+            .unwrap()
+            .is_empty()
+    );
+    backend
+        .mtp_round_pipelined(&inputs, &[])
+        .unwrap()
+        .remove(0)
+        .1
 }
 
 /// The whole path with `--draft-sampling`, serial and pipelined: the
@@ -667,4 +676,169 @@ fn sampling_needs_a_head_executor() {
         error.to_string().contains("final_head or mtp_head"),
         "{error}"
     );
+}
+
+/// Forced rows on the real backends (`--tool-call-header-newline`): the
+/// two-rank generator settles them before it accepts, so the commit on
+/// both ranks, the drafter's absorb and the reported tokens all follow
+/// the forced token, serial and pipelined. A decode step's only row is
+/// settled the same way.
+#[test]
+fn forced_rows_settle_before_the_commit_and_the_drafter_round() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    for pipeline in [false, true] {
+        mock::reset();
+        let ctx0: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+        let ctx1: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+        let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+        let drafter = batched_test_drafter(ctx1);
+        let mut backend = BatchedMtpBackend::new(generator, drafter, 4).unwrap();
+        backend.set_pipeline_mtp(pipeline).unwrap();
+        let a = backend.admit().unwrap();
+        let b = backend.admit().unwrap();
+        for slot in [a, b] {
+            let (current, drafts) = backend
+                .prefill_chunk_mtp(slot, &[1, 2, 3], None, true)
+                .unwrap();
+            assert_eq!((current, drafts), (0, vec![0; 4]), "the mock's zero ids");
+        }
+        let inputs = [(a, 0, vec![0; 4]), (b, 0, vec![0; 4])];
+        // A forced list for one request of two is refused before any step.
+        assert!(backend.mtp_round(&inputs, &[vec![(0, 7)]]).is_err());
+        if pipeline {
+            let short = backend.mtp_round_pipelined(&inputs, &[vec![(0, 7)]]);
+            assert!(short.is_err());
+            assert!(!backend.mtp_pipeline_pending());
+        }
+        // The model's rows. Unforced, each request would emit [0, 0, 5].
+        let (rows_a, rows_b) = ([0, 0, 5, 0, 0], [0, 0, 5, 0, 6]);
+        // a: row 1 is 7, so the draft 0 there is rejected though the model agreed with it.
+        // b: row 2 is 0, so the draft the model rejected is accepted, and the bonus row is 3.
+        // The test package's vocabulary is 0..=7.
+        let forced = [vec![(1, 7)], vec![(2, 0), (4, 3)]];
+        let outcomes = if pipeline {
+            assert!(
+                backend
+                    .mtp_round_pipelined(&inputs, &forced)
+                    .unwrap()
+                    .is_empty()
+            );
+            queue_verify_argmax(backend.generator(), &rows_a);
+            let mut first = backend.mtp_round_pipelined(&inputs, &forced).unwrap();
+            assert_eq!(first.len(), 1, "a's group finishes while b's is staged");
+            assert_eq!(first[0].0, a);
+            queue_verify_argmax(backend.generator(), &rows_b);
+            let mut second = backend.mtp_pipeline_drain().unwrap();
+            assert_eq!(second[0].0, b);
+            vec![first.remove(0).1, second.remove(0).1]
+        } else {
+            queue_verify_argmax(backend.generator(), &[rows_a, rows_b].concat());
+            backend.mtp_round(&inputs, &forced).unwrap()
+        };
+        let says = format!("pipeline={pipeline}");
+        assert_eq!(outcomes[0].emitted, [0, 7], "{says}");
+        assert_eq!(outcomes[0].accepted, 1, "{says}");
+        assert_eq!(outcomes[0].replaced, [(1, 0)], "{says}");
+        assert_eq!(outcomes[1].emitted, [0, 0, 0, 0, 3], "{says}");
+        assert_eq!(outcomes[1].accepted, 4, "{says}");
+        assert_eq!(outcomes[1].replaced, [(2, 5), (4, 6)], "{says}");
+        // Both ranks and the drafter committed each request's accepted rows.
+        for (slot, position) in [(a, 4), (b, 7)] {
+            assert_eq!(
+                backend
+                    .generator()
+                    .committed_positions(slot.target)
+                    .unwrap(),
+                (position, position),
+                "{says}"
+            );
+            assert_eq!(
+                backend.drafter().base_position(slot.drafter),
+                position,
+                "{says}"
+            );
+        }
+        // The drafter absorbs what the round emitted: a forced token outside
+        // the test package's embedding table stops its round, by name, and
+        // leaves every slot releasable.
+        let next = [(a, 7, outcomes[0].next_drafts.clone())];
+        let outside = [vec![(0, 9)]];
+        let error = if pipeline {
+            assert!(
+                backend
+                    .mtp_round_pipelined(&next, &outside)
+                    .unwrap()
+                    .is_empty()
+            );
+            backend.mtp_pipeline_drain().unwrap_err()
+        } else {
+            backend.mtp_round(&next, &outside).unwrap_err()
+        };
+        assert!(
+            error.message.contains("draft token id 9"),
+            "{says}: {error:?}"
+        );
+        backend.release(a).unwrap();
+        backend.release(b).unwrap();
+    }
+
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let mut generator = batched_test_generator_opts(ctx0, ctx1, false, false, false);
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator.prefill_chunk(request, &[1, 2, 3]).unwrap();
+    }
+    queue_verify_argmax(&generator, &[3, 4]);
+    let forced = [vec![(0, 3)], vec![(0, 7)]];
+    let next = BatchBackend::decode_step(&mut generator, &[(a, 0), (b, 0)], &forced).unwrap();
+    assert_eq!(next, [(3, None), (7, Some(4))]);
+    queue_verify_argmax(&generator, &[3, 4]);
+    let next = BatchBackend::decode_step(&mut generator, &[(a, 3), (b, 7)], &[]).unwrap();
+    assert_eq!(next, [(3, None), (4, None)]);
+    generator.release(a).unwrap();
+    generator.release(b).unwrap();
+
+    // A sampled request: the forced row replaces the token the sampler
+    // drew for it, and the rows around it keep their own draws.
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let mut generator = batched_test_generator_opts(&ctx0, &ctx1, false, false, true);
+    let a = generator.admit().unwrap();
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 11,
+        ..Sampling::GREEDY
+    };
+    generator.set_sampling(a, sampling, 3).unwrap();
+    queue_topk(&generator, &[&[], &[], &[(1, 0.0)]]);
+    assert_eq!(
+        generator
+            .prefill_chunk_mtp(a, &[1, 2, 3])
+            .unwrap()
+            .next_token,
+        1
+    );
+    // The argmax ids say 0 everywhere; the candidates say 1, 5, 2.
+    queue_verify_argmax(&generator, &[0; 5]);
+    let only = |id: i32| vec![(id, 0.0_f32)];
+    let (r0, r1, r2) = (only(1), only(5), only(2));
+    queue_topk(&generator, &[&r0, &r1, &r2, &[], &[]]);
+    let (outcomes, _) = generator
+        .verify_step_timed(&[(a, 1, &[1, 2, 3, 4])], &[vec![(1, 2)]])
+        .unwrap();
+    assert_eq!(outcomes[0].accepted.emitted, [1, 2, 2]);
+    assert_eq!(
+        outcomes[0].replaced,
+        [(1, 5)],
+        "the drawn token, not the argmax id"
+    );
+    generator.release(a).unwrap();
 }

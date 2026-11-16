@@ -9443,10 +9443,13 @@ fn batched_mtp_backend_runs_prefill_verify_and_draft_across_slots() {
     // A accepts all 4 (mock drafts are 0), B accepts 2 then bonus 5.
     queue_verify_argmax(backend.generator(), &[0, 0, 0, 0, 0, 0, 0, 5, 0, 0]);
     let outcomes = backend
-        .mtp_round(&[
-            (a, currents[0], all_drafts[0].clone()),
-            (b, currents[1], all_drafts[1].clone()),
-        ])
+        .mtp_round(
+            &[
+                (a, currents[0], all_drafts[0].clone()),
+                (b, currents[1], all_drafts[1].clone()),
+            ],
+            &[],
+        )
         .unwrap();
     assert_eq!(outcomes[0].accepted, 4);
     assert_eq!(outcomes[0].emitted, [0, 0, 0, 0, 0]);
@@ -9475,10 +9478,13 @@ fn batched_mtp_backend_runs_prefill_verify_and_draft_across_slots() {
     mock::fail_once_with(Operation::CopyDeviceToHost, 700);
     assert!(
         backend
-            .mtp_round(&[
-                (a, 0, outcomes[0].next_drafts.clone()),
-                (b, 5, outcomes[1].next_drafts.clone()),
-            ])
+            .mtp_round(
+                &[
+                    (a, 0, outcomes[0].next_drafts.clone()),
+                    (b, 5, outcomes[1].next_drafts.clone()),
+                ],
+                &[],
+            )
             .is_err()
     );
     backend.release(a).unwrap();
@@ -9570,7 +9576,7 @@ fn backend_mtp_pipeline_run(
                     active.iter().copied().filter(|i| i % 2 == group).collect();
                 queue_group_argmax(&backend, &members, &round);
             }
-            let outcomes = backend.mtp_round_pipelined(&inputs).unwrap();
+            let outcomes = backend.mtp_round_pipelined(&inputs, &[]).unwrap();
             let other = active.iter().any(|i| i % 2 != staged.unwrap_or(2));
             staged = match staged {
                 None => Some(if active.iter().any(|i| i % 2 == 0) {
@@ -9584,7 +9590,7 @@ fn backend_mtp_pipeline_run(
             outcomes
         } else {
             queue_group_argmax(&backend, &active, &round);
-            slots_rounds_zip(&active, backend.mtp_round(&inputs).unwrap(), &slots)
+            slots_rounds_zip(&active, backend.mtp_round(&inputs, &[]).unwrap(), &slots)
         };
         for (slot, outcome) in outcomes {
             let i = slots.iter().position(|s| *s == slot).expect("own slot");
@@ -9725,7 +9731,12 @@ fn batched_mtp_pipeline_routes_rows_and_waits_on_peer_payload() {
             );
         }
         // Call 1 stages group {0, 2} on rank 0 only.
-        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        assert!(
+            backend
+                .mtp_round_pipelined(&inputs, &[])
+                .unwrap()
+                .is_empty()
+        );
         assert!(backend.mtp_pipeline_pending());
         queue_verify_argmax(backend.generator(), &group_argmax(&[0, 2]));
         if !peer {
@@ -9740,7 +9751,7 @@ fn batched_mtp_pipeline_routes_rows_and_waits_on_peer_payload() {
             );
         }
         // Call 2 finishes {0, 2} on device 1 while staging {1, 3}.
-        let finished = backend.mtp_round_pipelined(&inputs).unwrap();
+        let finished = backend.mtp_round_pipelined(&inputs, &[]).unwrap();
         assert_eq!(finished.len(), 2);
         assert!(finished.iter().all(|(_, outcome)| outcome.accepted == 4));
         queue_verify_argmax(backend.generator(), &group_argmax(&[1, 3]));
@@ -9949,9 +9960,14 @@ fn batched_mtp_pipeline_peer_copy_event_outlives_rank0_wait() {
             .collect()
     };
     let stream_start = mock::stream_log().len();
-    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    assert!(
+        backend
+            .mtp_round_pipelined(&inputs, &[])
+            .unwrap()
+            .is_empty()
+    );
     queue_verify_argmax(backend.generator(), &group_argmax(&[0, 2]));
-    let finished = backend.mtp_round_pipelined(&inputs).unwrap();
+    let finished = backend.mtp_round_pipelined(&inputs, &[]).unwrap();
     assert_eq!(finished.len(), 2);
 
     let full_log = mock::stream_log();
@@ -10024,7 +10040,12 @@ fn batched_mtp_pipeline_fill_alternates_groups_after_drain() {
             .collect()
     };
     // Fill 1 stages group {0, 2}; the drain completes exactly it.
-    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    assert!(
+        backend
+            .mtp_round_pipelined(&inputs, &[])
+            .unwrap()
+            .is_empty()
+    );
     queue_verify_argmax(backend.generator(), &group_argmax(&[0, 2]));
     let drained = backend.mtp_pipeline_drain().unwrap();
     assert_eq!(
@@ -10041,7 +10062,12 @@ fn batched_mtp_pipeline_fill_alternates_groups_after_drain() {
         );
     }
     // Fill 2 must stage group {1, 3}.
-    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    assert!(
+        backend
+            .mtp_round_pipelined(&inputs, &[])
+            .unwrap()
+            .is_empty()
+    );
     queue_verify_argmax(backend.generator(), &group_argmax(&[1, 3]));
     let drained = backend.mtp_pipeline_drain().unwrap();
     assert_eq!(
@@ -10063,7 +10089,12 @@ fn batched_mtp_pipeline_rejects_invalid_staged_transitions() {
         .iter()
         .map(|slot| (*slot, 0, drafts.clone()))
         .collect();
-    assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+    assert!(
+        backend
+            .mtp_round_pipelined(&inputs, &[])
+            .unwrap()
+            .is_empty()
+    );
     assert!(backend.release(slots[0]).is_err());
     assert!(backend.set_pipeline_mtp(false).is_err());
     assert!(backend.mtp_pipeline_pending());
@@ -10074,7 +10105,7 @@ fn batched_mtp_pipeline_rejects_invalid_staged_transitions() {
         backend.release(*slot).unwrap();
     }
     backend.set_pipeline_mtp(false).unwrap();
-    assert!(backend.mtp_round_pipelined(&inputs).is_err());
+    assert!(backend.mtp_round_pipelined(&inputs, &[]).is_err());
 }
 
 #[test]
@@ -10091,9 +10122,17 @@ fn batched_mtp_pipeline_error_leaves_no_pending_step() {
             .iter()
             .map(|slot| (*slot, 0, drafts.clone()))
             .collect();
-        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        assert!(
+            backend
+                .mtp_round_pipelined(&inputs, &[])
+                .unwrap()
+                .is_empty()
+        );
         mock::fail_once_with(operation, 700);
-        assert!(backend.mtp_round_pipelined(&inputs).is_err(), "peer={peer}");
+        assert!(
+            backend.mtp_round_pipelined(&inputs, &[]).is_err(),
+            "peer={peer}"
+        );
         assert!(!backend.mtp_pipeline_pending(), "peer={peer}");
         for slot in &slots {
             backend.release(*slot).unwrap();
@@ -10107,7 +10146,7 @@ fn batched_mtp_pipeline_error_leaves_no_pending_step() {
         backend.prefill_chunk_mtp(fresh, &[3], None, true).unwrap();
         assert!(
             backend
-                .mtp_round_pipelined(&[(fresh, 0, drafts.clone())])
+                .mtp_round_pipelined(&[(fresh, 0, drafts.clone())], &[])
                 .unwrap()
                 .is_empty()
         );
@@ -10123,7 +10162,12 @@ fn batched_mtp_pipeline_error_leaves_no_pending_step() {
             .iter()
             .map(|slot| (*slot, 0, drafts.clone()))
             .collect();
-        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        assert!(
+            backend
+                .mtp_round_pipelined(&inputs, &[])
+                .unwrap()
+                .is_empty()
+        );
         mock::fail_once_with(operation, 700);
         assert!(backend.mtp_pipeline_drain().is_err(), "peer={peer}");
         assert!(!backend.mtp_pipeline_pending(), "peer={peer}");
@@ -10138,7 +10182,7 @@ fn batched_mtp_pipeline_error_leaves_no_pending_step() {
         .map(|slot| (*slot, 0, vec![1, 2, 3, 4]))
         .collect();
     mock::fail_once_with(Operation::CopyDeviceToHost, 700);
-    assert!(backend.mtp_round_pipelined(&inputs).is_err());
+    assert!(backend.mtp_round_pipelined(&inputs, &[]).is_err());
     assert!(!backend.mtp_pipeline_pending());
     for slot in &slots {
         backend.release(*slot).unwrap();
@@ -10834,7 +10878,12 @@ fn batched_mtp_backend_retained_slot_is_forked_but_is_no_request() {
             .iter()
             .map(|slot| (*slot, 0, drafts.clone()))
             .collect();
-        assert!(backend.mtp_round_pipelined(&inputs).unwrap().is_empty());
+        assert!(
+            backend
+                .mtp_round_pipelined(&inputs, &[])
+                .unwrap()
+                .is_empty()
+        );
         assert!(backend.mtp_pipeline_pending(), "peer={peer}");
         let fork = backend.fork(retained).unwrap();
         assert_eq!(backend.request_accounting(), (5, [3, 2]), "peer={peer}");
@@ -14940,7 +14989,7 @@ mod overlap_prefill {
             config.pp_overlap_prefill = overlap;
             config.prefill_chunk = 6;
             let mut engine =
-                native_batched_engine(loaded, &config, 2, false, false, false, 0, vec![-1])
+                native_batched_engine(loaded, &config, 2, false, false, false, 0, vec![-1], None)
                     .unwrap();
             engine.submit(1, ids(14, 0), 2).unwrap();
             let mark = mock::stream_log().len();
@@ -15373,14 +15422,17 @@ mod overlap_prefill {
                 (2, -1),
                 "rank 0 committed the staged chunk, rank 1 has not seen it"
             );
-            assert!(backend.mtp_round(&round).is_err(), "verify: peer={peer}");
             assert!(
-                backend.mtp_round_pipelined(&round).is_err(),
+                backend.mtp_round(&round, &[]).is_err(),
+                "verify: peer={peer}"
+            );
+            assert!(
+                backend.mtp_round_pipelined(&round, &[]).is_err(),
                 "pipelined MTP stage: peer={peer}"
             );
             assert!(!backend.mtp_pipeline_pending());
             assert!(
-                backend.decode_step(&[(decoding, 0)]).is_err(),
+                backend.decode_step(&[(decoding, 0)], &[]).is_err(),
                 "decode: peer={peer}"
             );
             assert!(backend.fork(staged).is_err(), "fork: peer={peer}");
@@ -15418,7 +15470,7 @@ mod overlap_prefill {
 
             // The reverse exclusion: no prefill step is staged behind a
             // staged MTP group.
-            assert!(backend.mtp_round_pipelined(&round).unwrap().is_empty());
+            assert!(backend.mtp_round_pipelined(&round, &[]).unwrap().is_empty());
             assert!(backend.mtp_pipeline_pending());
             assert!(
                 backend

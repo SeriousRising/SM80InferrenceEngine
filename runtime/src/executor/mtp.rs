@@ -69,6 +69,50 @@ pub fn greedy_accept(drafts: &[i32], target_argmax: &[i32]) -> Result<Accepted, 
     })
 }
 
+/// Rows of one request's step, each with a token: `(row, token)`. Going
+/// into a step, the rows whose token the caller fixes whatever the model
+/// chooses; coming out, the rows where that replaced the model's token,
+/// with the token the model chose.
+pub type ForcedRows = Vec<(usize, i32)>;
+
+/// [`greedy_accept`] after each `forced` row's target is set to its token:
+/// that row emits the token, its draft is accepted only when equal to it,
+/// and the rows behind it count only behind an accepted draft, as always.
+/// A step without drafts (`drafts` empty, one target row) is a plain
+/// decode step. Also returns the forced rows the round reached where the
+/// model's token was another one.
+pub fn forced_accept(
+    drafts: &[i32],
+    targets: &[i32],
+    forced: &[(usize, i32)],
+) -> Result<(Accepted, ForcedRows), ExecutorError> {
+    if forced.is_empty() {
+        return Ok((greedy_accept(drafts, targets)?, Vec::new()));
+    }
+    let mut fixed = targets.to_vec();
+    for &(row, token) in forced {
+        *fixed.get_mut(row).ok_or_else(|| {
+            ExecutorError::InvalidBatch(format!(
+                "forced row {row} is outside the step's {} target rows",
+                targets.len()
+            ))
+        })? = token;
+    }
+    let accepted = greedy_accept(drafts, &fixed)?;
+    let replaced = forced
+        .iter()
+        .filter(|(row, token)| *row <= accepted.count && targets[*row] != *token)
+        .map(|(row, _)| (*row, targets[*row]))
+        .collect();
+    Ok((accepted, replaced))
+}
+
+/// The forced rows of request `index` in a batch; an empty `forced` means
+/// no request has any.
+pub fn forced_rows_of(forced: &[ForcedRows], index: usize) -> &[(usize, i32)] {
+    forced.get(index).map_or(&[], Vec::as_slice)
+}
+
 /// Gemma RMSNorm in f32: `x * rsqrt(mean(x^2) + eps) * (1 + w)`.
 fn gemma_rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     let mean_square = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
@@ -1095,6 +1139,45 @@ mod tests {
         let none = greedy_accept(&[7], &[8, 9]).unwrap();
         assert_eq!(none.emitted, [8]);
         assert!(greedy_accept(&[1, 2], &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn forced_accept_fixes_a_row_and_accepts_only_its_token_there() {
+        let (drafts, targets) = ([10, 20, 30, 40], [10, 20, 99, 40, 50]);
+        let plain = greedy_accept(&drafts, &targets).unwrap();
+        assert_eq!(
+            forced_accept(&drafts, &targets, &[]).unwrap(),
+            (plain, vec![])
+        );
+        // Row 2 is forced to 7: the model's 99 goes, and so does the draft 30.
+        let (accepted, replaced) = forced_accept(&drafts, &targets, &[(2, 7)]).unwrap();
+        assert_eq!((accepted.count, accepted.bonus), (2, 7));
+        assert_eq!(accepted.emitted, [10, 20, 7]);
+        assert_eq!(replaced, [(2, 99)]);
+        // A draft equal to the model's own token is no better.
+        let own = forced_accept(&[10, 20, 99, 40], &targets, &[(2, 7)]).unwrap();
+        assert_eq!(own.0.emitted, [10, 20, 7]);
+        // A draft that is the forced token is accepted, and the rows behind it count.
+        let (accepted, replaced) = forced_accept(&[10, 20, 7, 40], &targets, &[(2, 7)]).unwrap();
+        assert_eq!(accepted.emitted, [10, 20, 7, 40, 50]);
+        assert_eq!(replaced, [(2, 99)]);
+        // The model chose the token itself: nothing was replaced.
+        let (accepted, replaced) = forced_accept(&drafts, &targets, &[(1, 20)]).unwrap();
+        assert_eq!((accepted.emitted, replaced), (vec![10, 20, 99], vec![]));
+        // A forced row behind a rejected draft was never reached.
+        let (accepted, replaced) = forced_accept(&drafts, &targets, &[(3, 7)]).unwrap();
+        assert_eq!((accepted.emitted, replaced), (vec![10, 20, 99], vec![]));
+        // The bonus row, and a decode step's only row.
+        let all = [10, 20, 99, 40];
+        let (accepted, replaced) = forced_accept(&all, &targets, &[(4, 7)]).unwrap();
+        assert_eq!((accepted.count, accepted.bonus), (4, 7));
+        assert_eq!(replaced, [(4, 50)]);
+        let (accepted, replaced) = forced_accept(&[], &[5], &[(0, 9)]).unwrap();
+        assert_eq!((accepted.emitted, replaced), (vec![9], vec![(0, 5)]));
+        assert!(forced_accept(&[], &[5], &[(1, 9)]).is_err());
+        // An empty list stands for no forced rows in the whole batch.
+        assert!(forced_rows_of(&[], 3).is_empty());
+        assert_eq!(forced_rows_of(&[vec![], vec![(0, 9)]], 1), [(0, 9)]);
     }
 
     /// The property the whole design rests on: for any target argmax stream

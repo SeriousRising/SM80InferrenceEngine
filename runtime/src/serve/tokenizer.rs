@@ -67,6 +67,20 @@ pub trait Tokenizer {
     /// can tell the token from the same string written as plain text;
     /// [`unmark`] gives the text itself.
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError>;
+    /// The id of `added` when it is one of the vocabulary's added tokens,
+    /// and for each of `plain` the ids its text encodes to with no added
+    /// token matched. Asked at start by `--tool-call-header-newline`
+    /// only; a tokenizer that cannot answer leaves that rule off.
+    fn token_ids(
+        &mut self,
+        added: &str,
+        plain: &[&str],
+    ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
+        let _ = (added, plain);
+        Err(TokenizerError::helper(
+            "this tokenizer cannot look up token ids",
+        ))
+    }
 }
 
 /// Stands for the `<` of a real tag token in decoded text. A Unicode
@@ -397,6 +411,29 @@ impl Tokenizer for PersistentTokenizer {
             .map(str::to_owned)
             .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no text"))
     }
+
+    fn token_ids(
+        &mut self,
+        added: &str,
+        plain: &[&str],
+    ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
+        let response = self.call(&json!({"op": "token_ids", "added": added, "plain": plain}))?;
+        let malformed = || TokenizerError::unavailable("tokenizer helper returned no token ids");
+        let ids = response["plain"]
+            .as_array()
+            .filter(|lists| lists.len() == plain.len())
+            .ok_or_else(malformed)?
+            .iter()
+            .map(|list| {
+                list.as_array()?
+                    .iter()
+                    .map(Value::as_i64)
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(malformed)?;
+        Ok((response["added"].as_i64(), ids))
+    }
 }
 
 /// Byte-level mock: token ids 0..=255 are raw bytes, `SPECIAL_BASE + n`
@@ -419,6 +456,10 @@ pub struct MockTokenizer {
 
 pub const MOCK_EOS: i32 = 256;
 pub const MOCK_THINKING: i64 = 259;
+/// The word `function` as one token, as the checkpoint's vocabulary has
+/// it (the tool-call header rule needs it to be one). Only a reply that
+/// holds this id uses it: text is still spelled in bytes.
+pub const MOCK_FUNCTION: i32 = 264;
 /// The tag tokens, by the marked text they decode to.
 const MOCK_TAGS: [(i32, &str); 4] = [
     (260, "\u{fdd1}think>"),
@@ -490,8 +531,11 @@ impl Tokenizer for MockTokenizer {
         for run in ids.split_inclusive(|id| tag(id).is_some()) {
             let bytes: Vec<u8> = run
                 .iter()
-                .filter(|id| (0..=255).contains(*id))
-                .map(|id| *id as u8)
+                .flat_map(|id| match *id {
+                    0..=255 => vec![*id as u8],
+                    MOCK_FUNCTION => b"function".to_vec(),
+                    _ => Vec::new(),
+                })
                 .collect();
             // Lossy on purpose: an incomplete trailing sequence becomes
             // U+FFFD, exactly the signal PrefixDetokenizer holds back.
@@ -505,6 +549,25 @@ impl Tokenizer for MockTokenizer {
             }
         }
         Ok(text)
+    }
+
+    fn token_ids(
+        &mut self,
+        added: &str,
+        plain: &[&str],
+    ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
+        let tag = MOCK_TAGS
+            .iter()
+            .find(|(_, marked)| marked.replace(MARK, "<") == added)
+            .map(|(id, _)| i64::from(*id));
+        let ids = plain
+            .iter()
+            .map(|text| match *text {
+                "function" => vec![i64::from(MOCK_FUNCTION)],
+                text => text.bytes().map(i64::from).collect(),
+            })
+            .collect();
+        Ok((tag, ids))
     }
 }
 
@@ -638,6 +701,18 @@ mod tests {
         // Half of 'é' decodes lossy; the full pair is exact; EOS is silent.
         assert_eq!(tokenizer.decode(&[0xC3]).unwrap(), "\u{fffd}");
         assert_eq!(tokenizer.decode(&[0xC3, 0xA9, MOCK_EOS]).unwrap(), "é");
+        // The one word token, and the ids the header rule asks for.
+        assert_eq!(
+            tokenizer.decode(&[60, MOCK_FUNCTION, 61]).unwrap(),
+            "<function="
+        );
+        assert_eq!(
+            tokenizer
+                .token_ids("</think>", &["function", "ab"])
+                .unwrap(),
+            (Some(261), vec![vec![264], vec![97, 98]])
+        );
+        assert_eq!(tokenizer.token_ids("function", &[]).unwrap().0, None);
     }
 
     #[test]
@@ -686,6 +761,7 @@ mod tests {
              \x20   op=r['op']\n\
              \x20   out={'prompt_ids':[4,5]} if op=='encode_chat' else {'text':'ok'}\n\
              \x20   if op=='decode': out={'error':'this server must ask for decode_marked'}\n\
+             \x20   if op=='token_ids': out={'added':7 if r['added']=='<tool_call>' else None,'plain':[[1],[2,3]]}\n\
              \x20   if r.get('ids')==[2]: out={'text':'a\\ufdd1/think>\\ufdd21\\ufdd22'}\n\
              \x20   if r.get('tools'): out={'prompt_ids':list(json.dumps([r['messages'],r['tools']]).encode())}\n\
              \x20   if r.get('bad'): out={'error':'template blew up'}\n\
@@ -734,6 +810,14 @@ mod tests {
         let marked = tokenizer.decode(&[2]).unwrap();
         assert_eq!(marked, "a\u{fdd1}/think>\u{fdd2}1\u{fdd2}2");
         assert_eq!(unmark(marked), "a</think>\u{fdd1}\u{fdd2}");
+        // The header-token lookup: an added token's id or none, and one
+        // id list per text; an answer of another shape is an error.
+        assert_eq!(
+            tokenizer.token_ids("<tool_call>", &["a", "b"]).unwrap(),
+            (Some(7), vec![vec![1], vec![2, 3]])
+        );
+        assert_eq!(tokenizer.token_ids("x", &["a", "b"]).unwrap().0, None);
+        assert!(tokenizer.token_ids("<tool_call>", &["a"]).is_err());
         let error = tokenizer
             .call(&json!({"op": "decode_marked", "ids": [1], "bad": true}))
             .unwrap_err();

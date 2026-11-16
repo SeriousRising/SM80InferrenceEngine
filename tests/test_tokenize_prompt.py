@@ -392,6 +392,21 @@ class TokenizeTests(unittest.TestCase):
                          {"text": "a " + tokenize.MARK + "/think> b"})
         self.assertEqual(tokenize.serve_one(MarkerTokenizer(), '{"op": "decode_marked", "ids": []}'), {"text": ""})
 
+    def test_serve_token_ids_gives_the_added_token_and_plain_encodings(self):
+        ask = lambda added, plain: tokenize.serve_one(
+            MarkerTokenizer(), json.dumps({"op": "token_ids", "added": added, "plain": plain}))
+        # The added token by name; every text as plain text, an added token's own string included.
+        self.assertEqual(ask("<tool_call>", ["\n", "<", ">", "fn", "<tool_call>"]),
+                         {"added": MARKERS["<tool_call>"],
+                          "plain": [[10], [60], [62], ids_of("fn"), ids_of("<tool_call>")]})
+        self.assertEqual(ask("<tool_call>", []), {"added": MARKERS["<tool_call>"], "plain": []})
+        # A string that is not an added token has no id, whatever it encodes to.
+        self.assertEqual(ask("function", ["x"]), {"added": None, "plain": [[120]]})
+        for bad in ({"op": "token_ids"}, {"op": "token_ids", "added": 1, "plain": []},
+                    {"op": "token_ids", "added": "<tool_call>", "plain": "<"},
+                    {"op": "token_ids", "added": "<tool_call>", "plain": [1]}):
+            self.assertIn("error", tokenize.serve_one(MarkerTokenizer(), json.dumps(bad)), bad)
+
     def test_serve_bad_requests_return_error_and_survive(self):
         tokenizer = Tokenizer()
         for line in ("not json", '{"op": "nope"}',

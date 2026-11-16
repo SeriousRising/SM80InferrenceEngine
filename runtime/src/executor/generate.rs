@@ -2,8 +2,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 use super::mtp::{
-    Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, MAX_DRAFTS, MtpDrafter,
-    TargetMulti, greedy_accept,
+    Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, ForcedRows, MAX_DRAFTS,
+    MtpDrafter, TargetMulti, forced_accept, forced_rows_of, greedy_accept,
 };
 use super::{
     DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
@@ -567,25 +567,31 @@ fn mtp_rank1_finish(
     let accept_started = Instant::now();
     let mut outcomes = Vec::with_capacity(pending.requests.len());
     let mut commits1 = Vec::with_capacity(pending.requests.len());
-    for ((request, drafts), output) in pending
+    for (index, ((request, drafts), output)) in pending
         .requests
         .iter()
         .zip(&pending.drafts)
         .zip(output1.requests)
+        .enumerate()
     {
         let Some(multi) = verify_multi_rows(rank1, request.rank1, rows) else {
             resolve_rank1(rank1);
             return Err(no_verify_multi_rows());
         };
-        let accepted = match greedy_accept(drafts, &output.argmax) {
-            Ok(accepted) => accepted,
+        let forced = forced_rows_of(&pending.forced, index);
+        let (accepted, replaced) = match forced_accept(drafts, &output.argmax, forced) {
+            Ok(settled) => settled,
             Err(error) => {
                 resolve_rank1(rank1);
                 return Err(error);
             }
         };
         commits1.push((request.rank1, accepted.count));
-        outcomes.push(BatchedVerifyOutcome { accepted, multi });
+        outcomes.push(BatchedVerifyOutcome {
+            accepted,
+            multi,
+            replaced,
+        });
     }
     let accept_seconds = accept_started.elapsed().as_secs_f64();
     let commit_started = Instant::now();
@@ -692,6 +698,7 @@ fn verify_rank0_stage_on(
     rank0: &mut Layer0Executor<'_>,
     peer: bool,
     inputs: &[(BatchedRequest, i64, &[i32])],
+    forced: &[ForcedRows],
 ) -> Result<PendingVerify, ExecutorError> {
     let rows = inputs[0].2.len() + 1;
     let token_ids: Vec<Vec<i64>> = inputs
@@ -747,6 +754,7 @@ fn verify_rank0_stage_on(
             .iter()
             .map(|(_, _, drafts)| drafts.to_vec())
             .collect(),
+        forced: forced.to_vec(),
         payload,
         rows,
         timing0,
@@ -1658,6 +1666,9 @@ pub struct BatchedPrefillChunk {
 pub struct BatchedVerifyOutcome {
     pub accepted: Accepted,
     pub multi: super::DeviceMultiRows,
+    /// The forced rows the round reached where the model chose another
+    /// token, with that token ([`forced_accept`]).
+    pub replaced: ForcedRows,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1686,6 +1697,8 @@ pub struct PendingVerify {
     requests: Vec<BatchedRequest>,
     token_ids: Vec<Vec<i64>>,
     drafts: Vec<Vec<i32>>,
+    /// Each request's forced rows, applied when the group is accepted.
+    forced: Vec<ForcedRows>,
     payload: Rank0Payload,
     rows: usize,
     timing0: StepTiming,
@@ -2427,14 +2440,18 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
     ) -> Result<Vec<BatchedVerifyOutcome>, ExecutorError> {
-        self.verify_step_timed(inputs).map(|(outcomes, _)| outcomes)
+        self.verify_step_timed(inputs, &[])
+            .map(|(outcomes, _)| outcomes)
     }
 
     /// [`Self::verify_step`] with the host/GPU phase breakdown used by the
     /// batched-MTP interval log. Timing adds host `Instant`s only.
+    /// `forced` holds each request's forced rows ([`forced_accept`]), or
+    /// is empty when no request has any.
     pub fn verify_step_timed(
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
+        forced: &[ForcedRows],
     ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
         self.no_staged_prefill("a verify step")?;
         self.decode_steps += 1;
@@ -2442,8 +2459,8 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             log_graph_steps(0, &self.rank0);
             log_graph_steps(1, &self.rank1);
         }
-        check_verify_inputs(inputs)?;
-        match self.verify_step_inner(inputs) {
+        check_verify_inputs(inputs, forced)?;
+        match self.verify_step_inner(inputs, forced) {
             Ok(outcomes) => Ok(outcomes),
             Err(error) => {
                 let requests: Vec<_> = inputs.iter().map(|(request, _, _)| *request).collect();
@@ -2468,6 +2485,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     pub fn verify_rank0_stage(
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
+        forced: &[ForcedRows],
     ) -> Result<PendingVerify, ExecutorError> {
         self.no_staged_prefill("a pipelined verify stage")?;
         self.decode_steps += 1;
@@ -2475,9 +2493,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             log_graph_steps(0, &self.rank0);
             log_graph_steps(1, &self.rank1);
         }
-        check_verify_inputs(inputs)?;
+        check_verify_inputs(inputs, forced)?;
         let peer = self.payload_mode == PpPayloadMode::Peer;
-        match verify_rank0_stage_on(&mut self.rank0, peer, inputs) {
+        match verify_rank0_stage_on(&mut self.rank0, peer, inputs, forced) {
             Ok(pending) => Ok(pending),
             Err(error) => {
                 for (request, _, _) in inputs {
@@ -2537,6 +2555,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         finish: PendingVerify,
         finish_drafter_slots: &[Request],
         start_inputs: &[(BatchedRequest, i64, &[i32])],
+        start_forced: &[ForcedRows],
         draft_count: usize,
     ) -> Result<(PendingVerify, MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
         self.no_staged_prefill("a pipelined verify step")?;
@@ -2546,7 +2565,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             log_graph_steps(0, &self.rank0);
             log_graph_steps(1, &self.rank1);
         }
-        check_verify_inputs(start_inputs)?;
+        check_verify_inputs(start_inputs, start_forced)?;
         if finish_drafter_slots.len() != finish.requests().len() {
             return Err(ExecutorError::InvalidBatch(
                 "pipelined verify needs one drafter slot per finished request".to_owned(),
@@ -2592,7 +2611,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
                     }
-                    verify_rank0_stage_on(rank0, peer, start_inputs)
+                    verify_rank0_stage_on(rank0, peer, start_inputs, start_forced)
                 })()
             };
             let worker_result = handle.join().map_err(|_| {
@@ -2634,6 +2653,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     fn verify_step_inner(
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
+        forced: &[ForcedRows],
     ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
         let rows = inputs[0].2.len() + 1;
         let token_ids: Vec<Vec<i64>> = inputs
@@ -2720,13 +2740,20 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let mut outcomes = Vec::with_capacity(inputs.len());
         let mut commits0 = Vec::with_capacity(inputs.len());
         let mut commits1 = Vec::with_capacity(inputs.len());
-        for ((request, _, drafts), output) in inputs.iter().zip(output1.requests) {
+        for (index, ((request, _, drafts), output)) in
+            inputs.iter().zip(output1.requests).enumerate()
+        {
             let multi = verify_multi_rows(&self.rank1, request.rank1, rows)
                 .ok_or_else(no_verify_multi_rows)?;
-            let accepted = greedy_accept(drafts, &output.argmax)?;
+            let (accepted, replaced) =
+                forced_accept(drafts, &output.argmax, forced_rows_of(forced, index))?;
             commits0.push((request.rank0, accepted.count));
             commits1.push((request.rank1, accepted.count));
-            outcomes.push(BatchedVerifyOutcome { accepted, multi });
+            outcomes.push(BatchedVerifyOutcome {
+                accepted,
+                multi,
+                replaced,
+            });
         }
         let accept_seconds = accept_started.elapsed().as_secs_f64();
         let commit_started = Instant::now();
@@ -2955,7 +2982,17 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
 /// The shared shape contract of every batched verify entry point:
 /// 1..=16 requests, one uniform draft count in `1..=MAX_DRAFTS`, at
 /// most `MAX_FLAT_ROWS` flattened rows.
-fn check_verify_inputs(inputs: &[(BatchedRequest, i64, &[i32])]) -> Result<(), ExecutorError> {
+fn check_verify_inputs(
+    inputs: &[(BatchedRequest, i64, &[i32])],
+    forced: &[ForcedRows],
+) -> Result<(), ExecutorError> {
+    if !forced.is_empty() && forced.len() != inputs.len() {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "a batched verify step with forced rows needs them for each of its {} requests, got {}",
+            inputs.len(),
+            forced.len()
+        )));
+    }
     if inputs.is_empty() || inputs.len() > super::MAX_REQUESTS {
         return Err(ExecutorError::InvalidBatch(format!(
             "a batched verify step needs 1..={} requests",

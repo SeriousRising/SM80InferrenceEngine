@@ -6273,4 +6273,79 @@ mod tests {
             }
         }
     }
+
+    /// `--tool-call-header-newline` at the client: a mock model writes `<`
+    /// straight after `<function=bash>` (the measured fault). Without the
+    /// rule the block comes back as text; with it, as a tool call.
+    #[tokio::test]
+    async fn header_newline_returns_the_faulty_block_as_a_tool_call() {
+        use crate::serve::engine::BatchedScheduler;
+        use crate::serve::tokenizer::MOCK_FUNCTION;
+        use crate::serve::tool_calls::HeaderIds;
+        fn spell(text: &str) -> impl Iterator<Item = Vec<i32>> + '_ {
+            text.bytes().map(|byte| vec![i32::from(byte)])
+        }
+        let mut reply = vec![vec![262], vec![10], vec![60], vec![MOCK_FUNCTION]];
+        reply.extend(spell("=bash>"));
+        reply.push(vec![60]);
+        reply.extend(spell(
+            "<parameter=command>\nls\n</parameter>\n</function>\n",
+        ));
+        reply.push(vec![263]);
+        let reply: Vec<&[i32]> = reply.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply);
+        for (mtp, rule) in [(0, false), (0, true), (4, false), (4, true)] {
+            let label = format!("mtp={mtp} rule={rule}");
+            let prompt = prompt.clone();
+            let config = ServeConfig {
+                max_batch: 2,
+                ..ServeConfig::default()
+            };
+            let worker = spawn_worker_batched(move || {
+                let ids = HeaderIds::read(&mut MockTokenizer::default())?;
+                let backend = FakeBatchBackend {
+                    mtp,
+                    ..FakeBatchBackend::default()
+                };
+                let eos = vec![i64::from(MOCK_EOS)];
+                let scheduler =
+                    BatchedScheduler::new(backend, 2, 4, crate::executor::DEFAULT_MAX_CONTEXT, eos)
+                        .with_tool_call_header_newline(rule.then_some(ids));
+                let tokenizer = MockTokenizer {
+                    encoded: Some(prompt),
+                    ..MockTokenizer::default()
+                };
+                Ok((
+                    Box::new(scheduler) as Box<dyn BatchedEngine>,
+                    Box::new(tokenizer) as Box<dyn Tokenizer>,
+                    Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+                ))
+            })
+            .unwrap();
+            let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+            let harness = Harness {
+                server,
+                _worker: worker,
+            };
+            let tools = json!([{"type": "function", "function": {"name": "bash"}}]);
+            let body = request(user_hi(), json!({"tools": tools, "max_tokens": 256}));
+            let (status, value) = chat_json(&harness, body).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {value}");
+            let choice = &value["choices"][0];
+            if !rule {
+                assert_eq!(choice["finish_reason"], "stop", "{label}");
+                assert!(choice["message"].get("tool_calls").is_none(), "{label}");
+                let content = choice["message"]["content"].as_str().unwrap();
+                assert!(
+                    content.contains("<function=bash><<parameter"),
+                    "{label}: {content}"
+                );
+                continue;
+            }
+            assert_eq!(choice["finish_reason"], "tool_calls", "{label}: {value}");
+            let call = &choice["message"]["tool_calls"][0]["function"];
+            assert_eq!(call["name"], "bash", "{label}");
+            assert_eq!(call["arguments"], r#"{"command":"ls"}"#, "{label}");
+        }
+    }
 }
