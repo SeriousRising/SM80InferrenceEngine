@@ -63,6 +63,8 @@ pub struct ServeConfig {
     /// `--temperature`, `--top-p`, `--top-k`: what a request that omits
     /// the field takes (batched path only). Greedy unless a flag is given.
     pub sampling: Sampling,
+    /// `--model-card-sampling`: defaults by reply mode, in place of `sampling`.
+    pub model_card_sampling: bool,
     /// Requests waiting behind the running one; beyond this, 429.
     pub max_queued: usize,
     /// Requests decoded together (Unit GGG). 1 keeps the original
@@ -80,7 +82,11 @@ impl ServeConfig {
         if self.allow_nongreedy_as_greedy {
             SamplingPolicy::Ignore
         } else if self.max_batch > 1 {
-            SamplingPolicy::Sample(self.sampling)
+            if self.model_card_sampling {
+                SamplingPolicy::MODEL_CARD
+            } else {
+                SamplingPolicy::flags(self.sampling)
+            }
         } else {
             SamplingPolicy::GreedyOnly
         }
@@ -95,6 +101,7 @@ impl Default for ServeConfig {
             max_context: DEFAULT_MAX_CONTEXT,
             allow_nongreedy_as_greedy: false,
             sampling: Sampling::GREEDY,
+            model_card_sampling: false,
             max_queued: 16,
             max_batch: 1,
             thinking: false,

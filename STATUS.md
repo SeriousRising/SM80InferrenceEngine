@@ -1,5 +1,17 @@
 # Status — 2026-11-05
 
+## 2026-11-16: sampling defaults by reply mode (Unit VVVV, PR open, CPU checks only)
+
+`sm80-serve --max-batch N --model-card-sampling` gives a request that omits a sampling field the model card's value for its reply mode. **An agent harness that sends no sampling fields gets temperature 1.0, top_p 0.95, top_k 20 on thinking replies and 0.7, 0.8, 20 with presence penalty 1.5 on non-thinking ones.** Default off; without the flag every request resolves as before. Details: `docs/sampling.md`, "Defaults by reply mode".
+
+- **Why:** the server had one set of defaults for both modes, and the card recommends different ones.
+- **How:** `SamplingPolicy::Sample` holds a thinking and a non-thinking `Sampling`. `request_sampling` picks one by the thinking decision the server already makes for the request. `--temperature`, `--top-p` and `--top-k` fill both with the same value.
+- **A field the request sends wins, field by field.** Its own `temperature: 0` is greedy and is not refused for the default presence penalty. The "never silently greedy" 400s still cover only values the request sends.
+- **Start-up:** the flag is refused with `--temperature`, `--top-p`, `--top-k` or `--allow-nongreedy-as-greedy`, and with `--max-batch 1`. It prints both sets.
+- **Checks, CPU only:** `cargo fmt --check`, `clippy -D warnings`, `cargo test` (563 passed in the library, 6 in `sm80-serve`), `python3 -m unittest discover -s tests` (192, 26 skipped). Mutation: swapping the two sets fails `model_card_defaults_follow_the_reply_mode_field_by_field`.
+- **Not checked:** nothing was run on a GPU or deployed. How replies read under the non-thinking set, and the loop check, are open.
+- **Unchanged:** the sampler, the engine, the executor and the kernels.
+
 ## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, checked live on port 18420)
 
 The thinking splitter and the tool-call parser now react to the `</think>`, `<tool_call>` and `</tool_call>` tokens, never to the same strings written as plain text. **A model that quotes `</think>` in its reasoning no longer has the rest of its reasoning delivered as `content`, and a quoted `<tool_call>` block makes no call.** Details: `docs/native-serve.md`, "Reply tags are tokens".

@@ -97,6 +97,14 @@ check: `docs/sampling.md`.
   bench scripts get the replies they got before. To serve the
   checkpoint's own `generation_config.json`, start with
   `--temperature 1.0 --top-k 20 --top-p 0.95`.
+- **`--model-card-sampling`** (Unit VVVV, default off, needs
+  `--max-batch` > 1) replaces those three flags: a request that omits a
+  field takes the model card's value for its reply mode. Thinking:
+  temperature 1.0, top_p 0.95, top_k 20, presence penalty 0.
+  Non-thinking: 0.7, 0.8, 20, 1.5. A field the request sends wins, and
+  its own `temperature: 0` is greedy. Not with `--temperature`,
+  `--top-p`, `--top-k` or `--allow-nongreedy-as-greedy`. CPU checks
+  only; `docs/sampling.md`.
 - **Never silently greedy.** A value out of range is a 400. So is a
   request that ends at temperature 0 but itself sets a sampling value
   (`top_p` below 1, `top_k` of 1 or more, a penalty), and any

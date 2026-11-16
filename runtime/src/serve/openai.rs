@@ -18,9 +18,47 @@ pub enum SamplingPolicy {
     /// `--max-batch 1`: the one-at-a-time path cannot sample, so a request
     /// that would is a 400.
     GreedyOnly,
-    /// The batched path samples. The value holds `--temperature`, `--top-p`
-    /// and `--top-k`, which a request that omits the field takes.
-    Sample(Sampling),
+    /// The batched path samples. A request that omits a field takes it
+    /// from the set of its reply mode. `--temperature`, `--top-p` and
+    /// `--top-k` give both modes one set ([`SamplingPolicy::flags`]);
+    /// `--model-card-sampling` gives [`SamplingPolicy::MODEL_CARD`].
+    Sample {
+        thinking: Sampling,
+        non_thinking: Sampling,
+    },
+}
+
+/// The model card's recommended sampling for a reply that thinks.
+pub const MODEL_CARD_THINKING: Sampling = Sampling {
+    temperature: 1.0,
+    top_k: 20,
+    top_p: 0.95,
+    ..Sampling::GREEDY
+};
+
+/// The model card's recommended sampling for a reply that does not think.
+pub const MODEL_CARD_NON_THINKING: Sampling = Sampling {
+    temperature: 0.7,
+    top_k: 20,
+    top_p: 0.8,
+    presence_penalty: 1.5,
+    ..Sampling::GREEDY
+};
+
+impl SamplingPolicy {
+    /// `--model-card-sampling`.
+    pub const MODEL_CARD: Self = Self::Sample {
+        thinking: MODEL_CARD_THINKING,
+        non_thinking: MODEL_CARD_NON_THINKING,
+    };
+
+    /// One set of defaults for both reply modes.
+    pub const fn flags(defaults: Sampling) -> Self {
+        Self::Sample {
+            thinking: defaults,
+            non_thinking: defaults,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -502,7 +540,7 @@ pub fn parse_chat_request(
             })?,
     };
 
-    let sampling = request_sampling(obj, sampling)?;
+    let sampling = request_sampling(obj, sampling, thinking)?;
     match obj.get("n") {
         None | Some(Value::Null) => {}
         Some(value) if value.as_u64() == Some(1) => {}
@@ -561,8 +599,10 @@ fn random_seed() -> u64 {
 }
 
 /// The request's sampling parameters under the server's policy, with
-/// range checks. A field the request omits takes the server default
-/// (`--temperature`, `--top-p`, `--top-k`; greedy when not given).
+/// range checks. A field the request omits takes the server default of
+/// its reply mode (`thinking`): `--temperature`, `--top-p`, `--top-k`
+/// (greedy when not given), or the model card's with
+/// `--model-card-sampling`.
 /// `top_k` above [`TOP_K_MAX`], or off (-1, 0, absent), means
 /// `TOP_K_MAX`: the sampler only ever sees that many candidates.
 ///
@@ -573,13 +613,15 @@ fn random_seed() -> u64 {
 fn request_sampling(
     obj: &serde_json::Map<String, Value>,
     policy: SamplingPolicy,
+    thinking: bool,
 ) -> Result<Sampling, ApiError> {
     const IGNORE: &str =
         "start sm80-serve with --allow-nongreedy-as-greedy to accept and ignore sampling fields";
     let defaults = match policy {
         SamplingPolicy::Ignore => return Ok(Sampling::GREEDY),
         SamplingPolicy::GreedyOnly => Sampling::GREEDY,
-        SamplingPolicy::Sample(defaults) => defaults,
+        SamplingPolicy::Sample { thinking: set, .. } if thinking => set,
+        SamplingPolicy::Sample { non_thinking, .. } => non_thinking,
     };
     let checked = |key: &str, valid: fn(f64) -> bool, range: &str| match number(obj, key)? {
         Some(value) if !valid(value) => Err(ApiError::bad_request(format!(
@@ -631,9 +673,9 @@ fn request_sampling(
             Some(_) => TOP_K_MAX as u32,
         },
         top_p: top_p.map_or(defaults.top_p, |p| p as f32),
-        repetition_penalty: repetition.unwrap_or(1.0) as f32,
-        presence_penalty: presence.unwrap_or(0.0) as f32,
-        frequency_penalty: frequency.unwrap_or(0.0) as f32,
+        repetition_penalty: repetition.map_or(defaults.repetition_penalty, |p| p as f32),
+        presence_penalty: presence.map_or(defaults.presence_penalty, |p| p as f32),
+        frequency_penalty: frequency.map_or(defaults.frequency_penalty, |p| p as f32),
         seed: seed.unwrap_or_else(random_seed),
     };
     if sampling.is_greedy() {
@@ -953,19 +995,27 @@ mod tests {
     }
 
     fn sampled(fields: &str, policy: SamplingPolicy) -> Result<Sampling, ApiError> {
+        sampled_in_mode(fields, policy, false)
+    }
+
+    fn sampled_in_mode(
+        fields: &str,
+        policy: SamplingPolicy,
+        default_thinking: bool,
+    ) -> Result<Sampling, ApiError> {
         parse_chat_request(
             format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{fields}}}"#).as_bytes(),
             "qwen3.8-flash-next",
             128,
             4096,
             policy,
-            false,
+            default_thinking,
         )
         .map(|request| request.sampling)
     }
 
     /// A batched server started without sampling flags.
-    const BATCHED: SamplingPolicy = SamplingPolicy::Sample(Sampling::GREEDY);
+    const BATCHED: SamplingPolicy = SamplingPolicy::flags(Sampling::GREEDY);
 
     #[test]
     fn each_sampling_field_parses_and_is_range_checked() {
@@ -1048,7 +1098,7 @@ mod tests {
             top_p: 0.95,
             ..Sampling::GREEDY
         };
-        let policy = SamplingPolicy::Sample(flags);
+        let policy = SamplingPolicy::flags(flags);
         let plain = sampled("", policy).unwrap();
         assert_eq!(
             plain,
@@ -1085,6 +1135,127 @@ mod tests {
             sampled("", SamplingPolicy::GreedyOnly).unwrap(),
             Sampling::GREEDY
         );
+    }
+
+    #[test]
+    fn model_card_defaults_follow_the_reply_mode_field_by_field() {
+        let card = SamplingPolicy::MODEL_CARD;
+        let thinking = Sampling {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            seed: 7,
+        };
+        let non_thinking = Sampling {
+            temperature: 0.7,
+            top_p: 0.8,
+            presence_penalty: 1.5,
+            ..thinking
+        };
+        // The mode is the request's own decision, else the server default.
+        for (mode_fields, default_thinking, expected) in [
+            ("", true, thinking),
+            ("", false, non_thinking),
+            (r#","reasoning_effort":"high""#, false, thinking),
+            (r#","reasoning_effort":"none""#, true, non_thinking),
+            (
+                r#","chat_template_kwargs":{"enable_thinking":true}"#,
+                false,
+                thinking,
+            ),
+            (
+                r#","chat_template_kwargs":{"enable_thinking":false}"#,
+                true,
+                non_thinking,
+            ),
+        ] {
+            let resolve = |fields: &str| {
+                sampled_in_mode(
+                    &format!(r#"{mode_fields},"seed":7{fields}"#),
+                    card,
+                    default_thinking,
+                )
+                .unwrap_or_else(|error| panic!("{mode_fields} {fields}: {error:?}"))
+            };
+            assert_eq!(resolve(""), expected, "{mode_fields}");
+            // A field the request sends wins; the others keep the mode's value.
+            for (fields, sent) in [
+                (
+                    r#","temperature":0.3"#,
+                    Sampling {
+                        temperature: 0.3,
+                        ..expected
+                    },
+                ),
+                (
+                    r#","top_p":0.5"#,
+                    Sampling {
+                        top_p: 0.5,
+                        ..expected
+                    },
+                ),
+                (
+                    r#","top_k":5"#,
+                    Sampling {
+                        top_k: 5,
+                        ..expected
+                    },
+                ),
+                (
+                    r#","top_k":0"#,
+                    Sampling {
+                        top_k: 64,
+                        ..expected
+                    },
+                ),
+                (
+                    r#","presence_penalty":0.25"#,
+                    Sampling {
+                        presence_penalty: 0.25,
+                        ..expected
+                    },
+                ),
+                (
+                    r#","presence_penalty":0"#,
+                    Sampling {
+                        presence_penalty: 0.0,
+                        ..expected
+                    },
+                ),
+                (
+                    r#","frequency_penalty":0.5"#,
+                    Sampling {
+                        frequency_penalty: 0.5,
+                        ..expected
+                    },
+                ),
+                (
+                    r#","repetition_penalty":1.1"#,
+                    Sampling {
+                        repetition_penalty: 1.1,
+                        ..expected
+                    },
+                ),
+            ] {
+                assert_eq!(resolve(fields), sent, "{mode_fields} {fields}");
+            }
+            // The request's own temperature 0 is greedy: the default
+            // presence penalty is not something the request asked for.
+            assert_eq!(resolve(r#","temperature":0"#), Sampling::GREEDY);
+            // A sampling value the request itself sends beside it is still a 400.
+            for fields in [r#","top_p":0.8"#, r#","presence_penalty":1.5"#] {
+                let error = sampled_in_mode(
+                    &format!(r#"{mode_fields},"temperature":0{fields}"#),
+                    card,
+                    default_thinking,
+                )
+                .unwrap_err();
+                assert_eq!(error.status, 400, "{mode_fields} {fields}");
+            }
+        }
     }
 
     #[test]
