@@ -297,22 +297,19 @@ fn header_ids(tokenizer: &mut dyn sm80_runtime::serve::Tokenizer) -> Option<Head
 }
 
 /// `--thinking-budget N`: the rule with the `</think>` id as `tokenizer`
-/// has it, or None, and one line saying which.
+/// has it, and one line saying so. Without the id the server does not
+/// start: a run that asked for a cap must not serve uncapped.
 fn thinking_budget(
     tokens: Option<usize>,
     tokenizer: &mut dyn sm80_runtime::serve::Tokenizer,
-) -> Option<ThinkingBudget> {
-    let tokens = tokens?;
-    match close_id(tokenizer) {
-        Ok(close) => {
-            eprintln!("thinking budget: on; {tokens} reply tokens, </think> token id {close}");
-            Some(ThinkingBudget { tokens, close })
-        }
-        Err(reason) => {
-            eprintln!("--thinking-budget is off: {reason}");
-            None
-        }
-    }
+) -> Result<Option<ThinkingBudget>, String> {
+    let Some(tokens) = tokens else {
+        return Ok(None);
+    };
+    let close = close_id(tokenizer)
+        .map_err(|reason| format!("--thinking-budget cannot be applied: {reason}"))?;
+    eprintln!("thinking budget: on; {tokens} reply tokens, </think> token id {close}");
+    Ok(Some(ThinkingBudget { tokens, close }))
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -385,7 +382,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let budget = thinking_budget(
                 arguments.engine.thinking_budget,
                 &mut MockTokenizer::default(),
-            );
+            )?;
             (
                 spawn_worker_batched(move || {
                     Ok((
@@ -478,7 +475,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     .tool_call_header_newline
                     .then(|| header_ids(&mut tokenizer))
                     .flatten();
-                let budget = thinking_budget(config.thinking_budget, &mut tokenizer);
+                let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
                 let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
                 let engine = native_batched_engine(
                     loaded,

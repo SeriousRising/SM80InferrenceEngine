@@ -621,8 +621,9 @@ stands (`forced_rows`).
 
 **Token id.** The server reads the id of `</think>` at start from the
 helper's added vocabulary (`token_ids`, as for `<tool_call>`). If the
-tokenizer has no such token, the rule stays off and the server prints
-one line with the reason. With the rule on it prints `N` and the id.
+tokenizer has no such token the server does not start: a run that asked
+for a cap must not serve uncapped. With the rule on it prints `N` and
+the id.
 
 **Log.** Each forced close prints one line. `request` is the worker's
 request counter and `reply token` is the token's index in that
@@ -654,6 +655,13 @@ unchanged, and no field is added.
 - After a forced close the model can write `</think>` again by itself.
   Only the first closing token splits a reply, so a later one reaches
   the client as text in `content`.
+- If the model's own token at the budget is the end token, it is
+  replaced too and the reply goes on.
+- A tool-call block the model opened inside its reasoning is cut like
+  any other reasoning: the block's tail then reaches the client as text
+  in `content`. Without the flag that call is lost as well (the whole
+  block stays in the reasoning). In 1,367 logged agent replies no tool
+  call came before the close.
 - With `--draft-sampling`, the draw a token gets depends on the round
   it falls in. After a forced close, the rest of a sampled reply can
   differ from the tokens the flag-off server drew at the same

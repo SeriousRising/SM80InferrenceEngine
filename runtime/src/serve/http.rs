@@ -6410,6 +6410,14 @@ mod tests {
                     "content": "Done.", "calls": [], "reasoning_tokens": 11}),
             };
             assert_eq!(thinks, expected, "{label}");
+            // A start-group member's thinking decision reaches the scheduler too.
+            let group = json!({"reasoning_effort": "low",
+                "start_group": {"id": "g", "count": 1, "index": 0}});
+            assert_eq!(
+                answered(&harness, group, &label).await,
+                expected,
+                "{label}: group"
+            );
             let plain = answered(&harness, json!({"reasoning_effort": "none"}), &label).await;
             assert_eq!(plain["reasoning"], "", "{label}");
             assert_eq!(plain["reasoning_tokens"], Value::Null, "{label}");
