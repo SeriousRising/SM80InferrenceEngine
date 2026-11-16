@@ -1,6 +1,6 @@
 # Status — 2026-11-05
 
-## 2026-11-16: the logged gap between rounds was mostly a counting error (fixed, PR open)
+## 2026-11-16: the logged gap between rounds was mostly a counting error (fixed)
 
 With one live request and `--pp-pipeline-mtp`, the acceptance line's `gap to next` read about 4.5 ms. **About 4.3 ms of that was the rank-0 verify stage counted a second time, not idle time.** The server was not losing that time; only the log line and the round times derived from it were wrong.
 
@@ -9,6 +9,55 @@ With one live request and `--pp-pipeline-mtp`, the acceptance line's `gap to nex
 - **Check against throughput (Unit QQQQ series, greedy, one stream):** 135.1 tok/s at 2.645 tokens a round is 19.6 ms a round, and verify + draft was 17.44 + 2.45 = 19.9 ms. The 4.65 ms gap logged in that run does not fit.
 - **Corrects earlier sections:** the round times given for Unit QQQQ (24.5 ms at 1.4k tokens, 31.0 ms at 185k, 55.7 ms before the change) included this error. Verify + draft was 19.9 ms at 1.4k and 25.3 ms at 185k after Unit QQQQ. Every tok/s number stands.
 - **Not checked:** the corrected line on a GPU. With two or more live groups the accounting was already right and is unchanged.
+
+## 2026-11-16: what still slows decoding in long conversations (measured, no code change)
+
+Per-kernel timing on the serving code at 8,373 and 184,722 tokens of context. **Nearly all the remaining growth is the block-selection kernel `qsa_select` and its score pass.** Numbers: `baselines/2026-11-16-depth-kernels.json`.
+
+| GPU ms per verify step | 8k tokens | 185k tokens | growth |
+|---|---|---|---|
+| `qsa_select`, rank 0 / rank 1 | 0.295 / 0.298 | 1.596 / 1.596 | +1.30 each |
+| `qsa_index_scores`, rank 0 / rank 1 | 0.069 / 0.070 | 0.406 / 0.407 | +0.34 each |
+| every other kernel, largest change | | | +0.05 |
+| all kernels, rank 0 / rank 1 | 13.18 / 12.09 | 14.96 / 13.84 | +1.77 / +1.75 |
+| drafter, per round | 3.11 | 4.07 | +0.97 |
+
+- **Method:** `sm80-generate --kernel-timing --phase-timing` (eager steps, one slot, greedy, `--mtp 4`, 160 tokens), means over the speculative verify steps (52 and 65). Eager steps are slower than the server's graph replay: a round here is 31.3 ms at 8k and 35.9 ms at 185k, against 20.3 and 25.3 ms of verify plus draft on the server (Unit QQQQ series; the 24.5 and 31.0 ms quoted there included a counting error in the logged gap, PR #27).
+- **Reading:** selection costs 0.27 ms per QSA layer at 185k (six layers a rank), the same as Unit QQQQ's micro-benchmark. The two ranks and the drafter together account for 4.5 of the 4.6 ms a round grows in this mode.
+- **What a fix could give (estimate, not measured):** on the server a round grows from 19.9 ms at 1.4k tokens to 22.9 ms at 96k and 25.3 ms at 185k (verify plus draft, Unit QQQQ series), and this table says nearly all of that is selection. Removing all of it would be worth about 15% tok/s at 96k and 27% at 185k; a kernel that halves it, about half of that. Agent requests have a median prompt of 80k tokens.
+- **Tried and dropped the same day:** settling 2 or 4 key bits per pass in the radix search (`_kth_largest_key`) instead of 1. On GPU 0 beside the live server (`tools/bench_qsa_select.py`, ms per 5-row launch, random scores, prefilter path):
+
+| positions | current kernel | 1 bit, new code | 2 bits | 4 bits |
+|---|---|---|---|---|
+| 8,000 | 0.054 | 0.086 | 0.068 | 0.095 |
+| 96,000 | 0.140 | 0.172 | 0.180 | 0.196 |
+| 185,000 | 0.234 | 0.303 | 0.269 | 0.334 |
+
+  Fewer passes do not pay for the wider compare in each pass. The prototype is not kept. A real gain needs a different shape, for example several programs per row.
+- **Window:** port 18420 was down 14:22Z to 14:59Z. The first attempt failed after 8 minutes because the script lacked `--tokenizer-command`; `sm80-generate` now checks the helper at start (PR #25).
+
+## 2026-11-16: sampling defaults by reply mode (Unit VVVV, merged, not deployed)
+
+`sm80-serve --max-batch N --model-card-sampling` gives a request that omits a sampling field the model card's value for its reply mode. **An agent harness that sends no sampling fields gets temperature 1.0, top_p 0.95, top_k 20 on thinking replies and 0.7, 0.8, 20 with presence penalty 1.5 on non-thinking ones.** Default off; without the flag every request resolves as before. Details: `docs/sampling.md`, "Defaults by reply mode".
+
+- **Why:** the server had one set of defaults for both modes, and the card recommends different ones.
+- **How:** `SamplingPolicy::Sample` holds a thinking and a non-thinking `Sampling`. `request_sampling` picks one by the thinking decision the server already makes for the request. `--temperature`, `--top-p` and `--top-k` fill both with the same value.
+- **A field the request sends wins, field by field.** Its own `temperature: 0` is greedy and is not refused for the default presence penalty. The "never silently greedy" 400s still cover only values the request sends.
+- **Start-up:** the flag is refused with `--temperature`, `--top-p`, `--top-k` or `--allow-nongreedy-as-greedy`, and with `--max-batch 1`. It prints both sets.
+- **Checks, CPU only:** `cargo fmt --check`, `clippy -D warnings`, `cargo test` (563 passed in the library, 6 in `sm80-serve`), `python3 -m unittest discover -s tests` (192, 26 skipped). Mutation: swapping the two sets fails `model_card_defaults_follow_the_reply_mode_field_by_field`.
+- **The non-thinking set costs nothing measurable (live server, port 18420, values sent per request, which resolves to the same `Sampling` as the defaults would):**
+
+| 40 non-thinking replies, one at a time, about 31,300 tokens | today's defaults (1.0 / 0.95 / 20, presence 0) | card (0.7 / 0.80 / 20, presence 1.5) |
+|---|---|---|
+| Python replies that parse (`ast.parse`), of 24 | 24 | 24 |
+| Tool calls with the asked-for tool and required arguments, of 12 | 11 (one reply called a different tool twice) | 12 |
+| Non-Latin characters in four 900-word English answers | 18 of 25,535 | 27 of 25,481 |
+| End-to-end tok/s | 182.7 | 182.0 |
+| Accepted drafts of 4 (`--draft-sampling` on) | 2.79 | 2.76 |
+
+- **How it was run:** `.local/tf/nothink_card_check.py` on VM131, six code prompts and three tool prompts at four seeds, two prose prompts at two seeds, thinking off. A second pass with the same seeds reproduced every token count, so the columns differ by the sampling values, not by run-to-run noise in the server. The sample is small: it rules out a large cost, not a small one.
+- **Not checked:** the flag itself on a GPU (the build is not deployed; thinking replies resolve as they do today), the loop check, and non-thinking replies longer than about 2,000 tokens, where a presence penalty has more tokens to act on.
+- **Unchanged:** the sampler, the engine, the executor and the kernels.
 
 ## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, checked live on port 18420)
 
