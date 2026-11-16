@@ -1,6 +1,6 @@
 # Status — 2026-11-05
 
-## 2026-11-16: the newline after a tool call's function header (Unit WWWW, CPU checks only, not deployed)
+## 2026-11-16: the newline after a tool call's function header (Unit WWWW, running on port 18420, the rule has not fired yet)
 
 `sm80-serve --max-batch N --tool-call-header-newline` makes the token after a tool call's `<function=NAME>` the newline, whatever the model chose. **That newline is the one token the model leaves out in the tool calls that reach the harness as text.** Default off. Details: `docs/native-serve.md`, "Tool-call header newline".
 
@@ -13,7 +13,23 @@
 - **Checks (CPU):** `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (577 passed, 15 ignored, on the branch with `main` at a8e2e80 merged in), `python3 -m unittest discover -s tests` (193 tests). New tests: the pure function; the id lookup; `forced_accept`; a scripted mock model that writes `<` after the header, through the batched scheduler in every scheduling mode, greedy and sampled, with the header ending on each row of a verify step, with a draft that is the newline and one that is not, and with drawn drafts; the two-rank backend on the fake CUDA driver, serial and pipelined; one HTTP test in which the faulty block comes back as text without the flag and as a `tool_calls` reply with it.
 - **Mutations, each failed by a named test and then restored:** the rule never fires; the rule fires on any `>`; the rule accepts `<tool_call>` written as text; a forced row accepts a draft that is not the newline; six more on the scheduler and the real backends (a replaced token past the cap counted, the reply read one token short, forced rows dropped in the decode step, the verify step, the pipelined finish and the scheduler).
 - **Binary on the mock engine:** with the flag it prints `tool-call header newline: on; token ids: <tool_call> 262, newline 10, < 60, function 264, > 62` (the mock tokenizer's ids) and serves; without `--max-batch 2` it refuses to start.
-- **Not checked:** anything on a GPU; the five ids as the real tokenizer gives them through this code (the first start with the flag must print 248058, 198, 27, 1628, 29); speed; agent traffic with the flag on.
+- **On VM131, port 18420 from 16:21Z** (`sm80-serve-w4`, tree `SM80w4`, branch head 49ad6f2, flags `--model-card-sampling --draft-sampling --tool-call-header-newline`):
+
+| Check | Result |
+|---|---|
+| Start-up line | `token ids: <tool_call> 248058, newline 198, < 27, function 1628, > 29`, the ids counted in the logs |
+| 80 sampled replies with fixed seeds, thinking off, against the previous build (`sm80-serve-u4`) | 80 identical |
+| 40 greedy replies against the previous build | 39 identical; the other one differs on the old build's side (below) |
+| Tool round trip and quoted reply tags (`.local/tf/uuuu_live.py`) | same results as on the previous build |
+| End-to-end tok/s on those sets, previous build -> this one | greedy 193.9 -> 194.6, sampled 185.2 -> 180.9 and 182.0 -> 179.0 |
+| Five eval tasks through LiteLLM and the harness (note `wwww1`) | 1.000, 1.000, 1.000, 0.240, 0.940; every run ended normally, no tool call reached the harness as text |
+| Tool-call blocks in the server log, all with the header and its newline | 267 of 268 |
+| Times the rule fired | 0 |
+
+- **The rule has not fired on the real model.** At 6 in 4,712 blocks, 268 blocks give an expected 0.3 firings. Asking for a call "on one line" did not provoke the fault (21 requests). Whether the model writes a block that parses after a forced newline is therefore still unmeasured; the log line `tool-call header newline: request ...` will show the first case.
+- **The greedy reply that differs:** on the old build that request overlapped a 2,105-token request from another client and took 4.9 s; its three repeats on the old build equal the new build's reply, and three more repeats on the new build gave the same reply.
+- **A second kind of faulty block, not covered by this rule:** 1 of 268 blocks opened `<tool_call>\n<parameter=command>` with the `<function=NAME>` line left out (a request that asked for compact single-line XML). The saved logs have no such block in 4,712.
+- **Not checked:** the solo path (the flag is refused there), and speed beyond the table.
 - **Review:** none yet. Worker Fable 5.2 high, 1 build round.
 
 ## 2026-11-16: the logged gap between rounds was mostly a counting error (fixed)
