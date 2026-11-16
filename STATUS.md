@@ -1,5 +1,15 @@
 # Status — 2026-11-05
 
+## 2026-11-16: the logged gap between rounds was mostly a counting error (fixed)
+
+With one live request and `--pp-pipeline-mtp`, the acceptance line's `gap to next` read about 4.5 ms. **About 4.3 ms of that was the rank-0 verify stage counted a second time, not idle time.** The server was not losing that time; only the log line and the round times derived from it were wrong.
+
+- **Cause:** a single request's round is two calls, a fill that stages rank 0 and a finishing call. Both opened a gap from the same round end, so the second gap contained the fill (`mtp_round_pipelined`, `runtime/src/serve/engine.rs`). The log printed the mean of the two.
+- **Fix:** a fill that staged a group clears the remembered round end (`MtpRoundTiming::fill_staged`), so only the time before the fill is a gap. Test: `mtp_round_timing_excludes_idle_and_reports_per_interval`; making `fill_staged` do nothing fails it.
+- **Check against throughput (Unit QQQQ series, greedy, one stream):** 135.1 tok/s at 2.645 tokens a round is 19.6 ms a round, and verify + draft was 17.44 + 2.45 = 19.9 ms. The 4.65 ms gap logged in that run does not fit.
+- **Corrects earlier sections:** the round times given for Unit QQQQ (24.5 ms at 1.4k tokens, 31.0 ms at 185k, 55.7 ms before the change) included this error. Verify + draft was 19.9 ms at 1.4k and 25.3 ms at 185k after Unit QQQQ. Every tok/s number stands.
+- **Not checked:** the corrected line on a GPU. With two or more live groups the accounting was already right and is unchanged.
+
 ## 2026-11-16: what still slows decoding in long conversations (measured, no code change)
 
 Per-kernel timing on the serving code at 8,373 and 184,722 tokens of context. **Nearly all the remaining growth is the block-selection kernel `qsa_select` and its score pass.** Numbers: `baselines/2026-11-16-depth-kernels.json`.
