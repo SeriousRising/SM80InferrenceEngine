@@ -25,7 +25,8 @@ Per-kernel timing on the serving code at 8,373 and 184,722 tokens of context. **
 
   Fewer passes do not pay for the wider compare in each pass. The prototype is not kept. A real gain needs a different shape, for example several programs per row.
 - **Window:** port 18420 was down 14:22Z to 14:59Z. The first attempt failed after 8 minutes because the script lacked `--tokenizer-command`; `sm80-generate` now checks the helper at start (PR #25).
-## 2026-11-16: sampling defaults by reply mode (Unit VVVV, PR open, not deployed)
+
+## 2026-11-16: sampling defaults by reply mode (Unit VVVV, merged, not deployed)
 
 `sm80-serve --max-batch N --model-card-sampling` gives a request that omits a sampling field the model card's value for its reply mode. **An agent harness that sends no sampling fields gets temperature 1.0, top_p 0.95, top_k 20 on thinking replies and 0.7, 0.8, 20 with presence penalty 1.5 on non-thinking ones.** Default off; without the flag every request resolves as before. Details: `docs/sampling.md`, "Defaults by reply mode".
 
