@@ -557,7 +557,7 @@ sm80-serve: tool-call header newline: request 7, reply token 12: the model wrote
   `sm80-generate` are unchanged.
 - The rule supplies the newline after the header and nothing else. A
   block that is malformed in another place still does not parse.
-- A function name of more than 16 tokens is not matched.
+- A function name of more than 16 tokens is not matched. In the 4,712 logged blocks a name is 1 to 4 tokens.
 - With `--draft-sampling`, the draw a token gets depends on the round
   it falls in. After a replaced token, the rest of a sampled reply can
   differ from the tokens the flag-off server drew at the same

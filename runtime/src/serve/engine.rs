@@ -2628,7 +2628,8 @@ struct DecodingState {
     /// This request's drafts for its next MTP round (empty unless the
     /// backend drafts); owned per request from prefill to release.
     drafts: Vec<i32>,
-    /// The reply so far, `last_token` last. Prompt tokens are never in it.
+    /// The reply's last tokens, `last_token` last, as many as the header
+    /// rule reads (`HeaderIds::LONGEST`). Prompt tokens are never in it.
     reply: Vec<i32>,
 }
 
@@ -2636,6 +2637,9 @@ impl DecodingState {
     fn emit(&mut self, token: i32) {
         self.generated += 1;
         self.last_token = token;
+        if self.reply.len() == HeaderIds::LONGEST {
+            self.reply.remove(0);
+        }
         self.reply.push(token);
     }
 }
@@ -9158,6 +9162,23 @@ mod tests {
                 assert_ne!(off.reply[0], NEWLINE);
                 assert_eq!((on.fired, &on.reply), (0, &off.reply), "{how:?}: prompt");
             }
+        }
+        // A header that starts in the prompt and ends in the reply is not the reply's either.
+        let mut tail = Script::new();
+        spell(&mut tail, "=b>");
+        tail.push(vec![BAD]);
+        let reply: Vec<&[i32]> = tail.iter().map(Vec::as_slice).collect();
+        let mut straddling = FakeBatchBackend::scripted_prompt(&reply);
+        straddling.extend([262, 10, 60, 264]);
+        for how in header_modes(true) {
+            let off = header_run_prompt(how, Sampling::GREEDY, straddling.clone(), 64, false);
+            let on = header_run_prompt(how, Sampling::GREEDY, straddling.clone(), 64, true);
+            assert_eq!(off.reply[3], BAD, "{how:?}");
+            assert_eq!(
+                (on.fired, &on.reply),
+                (0, &off.reply),
+                "{how:?}: straddling"
+            );
         }
     }
 
