@@ -1,6 +1,6 @@
 # Status — 2026-11-05
 
-## 2026-11-16: sampling defaults by reply mode (Unit VVVV, PR open, CPU checks only)
+## 2026-11-16: sampling defaults by reply mode (Unit VVVV, PR open, not deployed)
 
 `sm80-serve --max-batch N --model-card-sampling` gives a request that omits a sampling field the model card's value for its reply mode. **An agent harness that sends no sampling fields gets temperature 1.0, top_p 0.95, top_k 20 on thinking replies and 0.7, 0.8, 20 with presence penalty 1.5 on non-thinking ones.** Default off; without the flag every request resolves as before. Details: `docs/sampling.md`, "Defaults by reply mode".
 
@@ -9,7 +9,18 @@
 - **A field the request sends wins, field by field.** Its own `temperature: 0` is greedy and is not refused for the default presence penalty. The "never silently greedy" 400s still cover only values the request sends.
 - **Start-up:** the flag is refused with `--temperature`, `--top-p`, `--top-k` or `--allow-nongreedy-as-greedy`, and with `--max-batch 1`. It prints both sets.
 - **Checks, CPU only:** `cargo fmt --check`, `clippy -D warnings`, `cargo test` (563 passed in the library, 6 in `sm80-serve`), `python3 -m unittest discover -s tests` (192, 26 skipped). Mutation: swapping the two sets fails `model_card_defaults_follow_the_reply_mode_field_by_field`.
-- **Not checked:** nothing was run on a GPU or deployed. How replies read under the non-thinking set, and the loop check, are open.
+- **The non-thinking set costs nothing measurable (live server, port 18420, values sent per request, which resolves to the same `Sampling` as the defaults would):**
+
+| 40 non-thinking replies, one at a time, about 31,300 tokens | today's defaults (1.0 / 0.95 / 20, presence 0) | card (0.7 / 0.80 / 20, presence 1.5) |
+|---|---|---|
+| Python replies that parse (`ast.parse`), of 24 | 24 | 24 |
+| Tool calls with the asked-for tool and required arguments, of 12 | 11 (one reply called a different tool twice) | 12 |
+| Non-Latin characters in four 900-word English answers | 18 of 25,535 | 27 of 25,481 |
+| End-to-end tok/s | 182.7 | 182.0 |
+| Accepted drafts of 4 (`--draft-sampling` on) | 2.79 | 2.76 |
+
+- **How it was run:** `.local/tf/nothink_card_check.py` on VM131, six code prompts and three tool prompts at four seeds, two prose prompts at two seeds, thinking off. A second pass with the same seeds reproduced every token count, so the columns differ by the sampling values, not by run-to-run noise in the server. The sample is small: it rules out a large cost, not a small one.
+- **Not checked:** the flag itself on a GPU (the build is not deployed; thinking replies resolve as they do today), the loop check, and non-thinking replies longer than about 2,000 tokens, where a presence penalty has more tokens to act on.
 - **Unchanged:** the sampler, the engine, the executor and the kernels.
 
 ## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, checked live on port 18420)
