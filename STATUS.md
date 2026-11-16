@@ -1,5 +1,24 @@
 # Status — 2026-11-05
 
+## 2026-11-16: an opt-in cap on reasoning tokens (Unit XXXX, PR open, CPU checks only, not deployed)
+
+`sm80-serve --max-batch N --thinking-budget N` closes a thinking reply's reasoning after `N` reply tokens. **It exists so that the cost of a cap in answer quality can be measured against the time it saves. Neither is measured yet.** Default off. Details: `docs/native-serve.md`, "Thinking budget".
+
+- **Why:** agents wait on the server for about 95% of a run's wall time. On 1,351 logged agent requests, 83% of generated tokens are reasoning. The median reply has about 400 reasoning tokens, 5% have more than 5,000 and the longest has 24,000 (counted before this unit, not counted again here).
+- **The rule:** a thinking reply with `N` reply tokens and no `</think>` token among them gets the `</think>` token as reply token `N`, whatever the model chose. After that nothing is constrained. A reply that closes within the budget and a reply that does not think are identical to the flag-off reply, sampled tokens included.
+- **How:** the rule adds one row to the forced rows of Unit WWWW (`budget_forced_row` and `forced_rows`, `runtime/src/serve/engine.rs`). No second mechanism. Each request keeps a reply-token count (it already had one) and the `</think>` id while its reasoning is open. The thinking decision reaches the scheduler as `GroupMember::thinking`, through the new `BatchedEngine::submit_request`. The scheduler does not read the prompt for it.
+- **Both rules on one row:** the `</think>` stands.
+- **Token id:** read at start with the helper's `token_ids` op (`thinking::close_id`). A tokenizer without the token leaves the rule off with one line.
+- **Log:** one line per forced close, with the request counter, the reply token index and the replaced id. A reply whose own token `N` is `</think>` prints nothing.
+- **`reasoning_tokens` of a cut reply is `N + 1`,** not `N`. The server has always counted through the closing token, and this unit does not change that count. `reasoning_content` holds exactly `N` tokens.
+- **Seen in the HTTP test:** when the model writes `</think>` again after a forced close, the second one reaches the client as text in `content`. Only the first closing token splits a reply.
+- **Unchanged:** the solo path, `sm80-generate`, the kernels and the backends. No API field and no summary-line field is added.
+- **Checks (CPU):** `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (586 passed, 15 ignored in the library; every other target passed), `python3 -m unittest discover -s tests` (193 tests, 26 skipped). Nine new tests, listed in `docs/native-serve.md`.
+- **Mutations, each failed by a named test and then restored (12):** the rule never fires; it fires at `N + 1`; at `N - 1`; on replies that do not think; again after the reply closed (three variants: the close arrives in a step, in the prefill's token, or in a draft of the same round); a forced row accepts a draft that is not `</think>`; the count includes prompt tokens; a `</think>` id in the prompt closes the reply; the header rule wins the shared row; a close past the cap is counted.
+- **Binary on the mock engine:** `--mock-engine --max-batch 2 --thinking-budget 2` prints `thinking budget: on; 2 reply tokens, </think> token id 261` (the mock tokenizer's id). A thinking request came back with 2 reasoning tokens, `reasoning_tokens` 3 and one log line. Without `--max-batch 2` the server refuses to start.
+- **Not checked:** any GPU or VM131 run, the real tokenizer's `</think>` id, speed, and answer quality. The two-rank backend on the fake CUDA driver was not rerun with a budget row. It receives the same forced rows as in Unit WWWW, whose tests cover it.
+- **Review:** none yet. Worker Fable 5.2 medium, 1 build round.
+
 ## 2026-11-16: the newline after a tool call's function header (Unit WWWW, running on port 18420, the rule has not fired yet)
 
 `sm80-serve --max-batch N --tool-call-header-newline` makes the token after a tool call's `<function=NAME>` the newline, whatever the model chose. **That newline is the one token the model leaves out in the tool calls that reach the harness as text.** Default off. Details: `docs/native-serve.md`, "Tool-call header newline".

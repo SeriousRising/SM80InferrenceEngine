@@ -67,6 +67,8 @@ pub struct EngineConfig {
     pub draft_sampling: bool,
     /// `sm80-serve --tool-call-header-newline` (docs/native-serve.md).
     pub tool_call_header_newline: bool,
+    /// `--thinking-budget N` (`sm80-serve` only); None is off.
+    pub thinking_budget: Option<usize>,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -98,6 +100,7 @@ impl Default for EngineConfig {
             lookup_shadow: false,
             draft_sampling: false,
             tool_call_header_newline: false,
+            thinking_budget: None,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -1082,12 +1085,16 @@ pub enum BatchEvent {
     },
 }
 
-/// One member of a start group handed to [`BatchedEngine::submit_group`].
+/// One request handed to [`BatchedEngine::submit_request`], or one member
+/// of a start group handed to [`BatchedEngine::submit_group`].
 pub struct GroupMember {
     pub id: u64,
     pub prompt_ids: Vec<i64>,
     pub max_tokens: usize,
     pub sampling: Sampling,
+    /// The reply starts inside its reasoning (the prompt ends with the
+    /// `<think>` tag), as the HTTP layer decided for the request.
+    pub thinking: bool,
 }
 
 /// The steppable multi-request engine the batched HTTP worker drives
@@ -1120,7 +1127,18 @@ pub trait BatchedEngine {
         prompt_ids: Vec<i64>,
         max_tokens: usize,
         sampling: Sampling,
-    ) -> Result<usize, ApiError>;
+    ) -> Result<usize, ApiError> {
+        self.submit_request(GroupMember {
+            id,
+            prompt_ids,
+            max_tokens,
+            sampling,
+            thinking: false,
+        })
+    }
+    /// `submit_sampled` for a request that also says whether its reply
+    /// thinks.
+    fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError>;
     /// Submits a whole start group, or nothing (docs/tensorfold-port.md):
     /// the members' common prompt prefix is prefilled once, cut by
     /// `shared_prefixes`, and no member decodes before every member has
@@ -2631,12 +2649,18 @@ struct DecodingState {
     /// The reply's last tokens, `last_token` last, as many as the header
     /// rule reads (`HeaderIds::LONGEST`). Prompt tokens are never in it.
     reply: Vec<i32>,
+    /// The real `</think>` id while `--thinking-budget` watches the reply:
+    /// the request thinks and none of its `generated` tokens is that id.
+    open_close: Option<i32>,
 }
 
 impl DecodingState {
     fn emit(&mut self, token: i32) {
         self.generated += 1;
         self.last_token = token;
+        if self.open_close == Some(token) {
+            self.open_close = None;
+        }
         if self.reply.len() == HeaderIds::LONGEST {
             self.reply.remove(0);
         }
@@ -2661,6 +2685,46 @@ fn header_forced_rows(ids: &HeaderIds, reply: &[i32], drafts: &[i32]) -> ForcedR
         if let Some(draft) = drafts.get(row) {
             tail.push(i64::from(*draft));
         }
+    }
+    forced
+}
+
+/// `--thinking-budget N`: N and the id of the real `</think>` token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThinkingBudget {
+    pub tokens: usize,
+    pub close: i32,
+}
+
+/// The row of a request's next step that `--thinking-budget` fixes: row
+/// `r` yields reply token `generated + r`, so the row of reply token
+/// `budget.tokens` is the `</think>` when the reasoning is still open
+/// there, which no draft before the row closes. A decode step has no
+/// drafts and row 0 only.
+fn budget_forced_row(
+    budget: ThinkingBudget,
+    decoding: &DecodingState,
+    drafts: &[i32],
+) -> Option<(usize, i32)> {
+    let close = decoding.open_close?;
+    let row = budget.tokens.checked_sub(decoding.generated)?;
+    (row <= drafts.len() && !drafts[..row].contains(&close)).then_some((row, close))
+}
+
+/// Every row the two rules fix in a request's next step. On a row both
+/// would fix, the budget's `</think>` stands.
+fn forced_rows(
+    header: Option<&HeaderIds>,
+    budget: Option<ThinkingBudget>,
+    decoding: &DecodingState,
+    drafts: &[i32],
+) -> ForcedRows {
+    let mut forced = header.map_or_else(Vec::new, |ids| {
+        header_forced_rows(ids, &decoding.reply, drafts)
+    });
+    if let Some(close) = budget.and_then(|budget| budget_forced_row(budget, decoding, drafts)) {
+        forced.retain(|(row, _)| *row != close.0);
+        forced.push(close);
     }
     forced
 }
@@ -2776,18 +2840,28 @@ struct SchedRequest<S: Copy> {
     slot: S,
     prompt: Vec<i64>,
     max_tokens: usize,
+    /// The real `</think>` id when the request thinks and
+    /// `--thinking-budget` is on.
+    think_close: Option<i32>,
     phase: SchedPhase,
     /// `--lookup-shadow`: built at the request's first MTP round.
     shadow: Option<LookupShadow>,
 }
 
 impl<S: Copy> SchedRequest<S> {
-    fn new(id: u64, slot: S, prompt: Vec<i64>, max_tokens: usize) -> Self {
+    fn new(
+        id: u64,
+        slot: S,
+        prompt: Vec<i64>,
+        max_tokens: usize,
+        think_close: Option<i32>,
+    ) -> Self {
         Self {
             id,
             slot,
             prompt,
             max_tokens,
+            think_close,
             phase: SchedPhase::Prefilling {
                 prefilled: 0,
                 retain_at: None,
@@ -2860,6 +2934,7 @@ impl<S: Copy> SchedRequest<S> {
                     last_token: next_token,
                     drafts,
                     reply: vec![next_token],
+                    open_close: self.think_close.filter(|close| *close != next_token),
                 };
                 self.phase = if held {
                     SchedPhase::Held(state)
@@ -2925,6 +3000,10 @@ pub struct BatchedScheduler<B: BatchBackend> {
     header: Option<HeaderIds>,
     /// Tokens that rule has replaced since startup.
     header_newlines: u64,
+    /// `--thinking-budget`: None is off.
+    budget: Option<ThinkingBudget>,
+    /// Tokens that rule has replaced since startup.
+    thinking_closes: u64,
 }
 
 impl<B: BatchBackend> BatchedScheduler<B> {
@@ -2954,6 +3033,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             lookup_shadow: None,
             header: None,
             header_newlines: 0,
+            budget: None,
+            thinking_closes: 0,
         }
     }
 
@@ -2979,6 +3060,39 @@ impl<B: BatchBackend> BatchedScheduler<B> {
              wrote token {replaced} after <function=NAME>, replaced by the newline ({} since start)",
             self.header_newlines
         );
+    }
+
+    /// A thinking reply with `tokens` reply tokens and no real `</think>`
+    /// among them gets that token next, whatever the model chose
+    /// (`--thinking-budget`, docs/native-serve.md). None, the default, is
+    /// off.
+    pub fn with_thinking_budget(mut self, budget: Option<ThinkingBudget>) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Tokens `--thinking-budget` has replaced since startup.
+    pub fn thinking_budget_closes(&self) -> u64 {
+        self.thinking_closes
+    }
+
+    /// The log line of a forced row where the model chose another token:
+    /// only the budget rule forces the `</think>` id.
+    fn note_replaced(&mut self, id: u64, at: usize, replaced: i32, by: i32) {
+        if self.budget.is_none_or(|budget| budget.close != by) {
+            return self.note_header_newline(id, at, replaced);
+        }
+        self.thinking_closes += 1;
+        eprintln!(
+            "sm80-serve: thinking budget: request {id}, reply token {at}: the model wrote token \
+             {replaced} with its reasoning still open, replaced by </think> ({} since start)",
+            self.thinking_closes
+        );
+    }
+
+    /// The `</think>` id the budget rule watches a request's reply for.
+    fn think_close(&self, thinking: bool) -> Option<i32> {
+        self.budget.filter(|_| thinking).map(|budget| budget.close)
     }
 
     /// Keeps up to `entries` prompt prefixes for later requests to fork
@@ -3237,6 +3351,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 while !self.groups[index].unforked.is_empty() {
                     let member = &self.groups[index].unforked[0];
                     let (sampling, prompt_tokens) = (member.sampling, member.prompt_ids.len());
+                    let think_close = self.think_close(member.thinking);
                     let forked = self.backend.fork(owner_slot).and_then(|slot| {
                         self.arm_sampling(slot, sampling, prompt_tokens)
                             .map(|()| slot)
@@ -3252,8 +3367,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     let group = &mut self.groups[index];
                     let member = group.unforked.remove(0);
                     group.members.push(member.id);
-                    let mut request =
-                        SchedRequest::new(member.id, slot, member.prompt_ids, member.max_tokens);
+                    let mut request = SchedRequest::new(
+                        member.id,
+                        slot,
+                        member.prompt_ids,
+                        member.max_tokens,
+                        think_close,
+                    );
                     request.phase = SchedPhase::Prefilling {
                         prefilled: cut,
                         retain_at: None,
@@ -3441,8 +3561,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 i64::from(decoding.last_token),
                 decoding.drafts.clone(),
             ));
-            if let Some(ids) = &self.header {
-                forced.push(header_forced_rows(ids, &decoding.reply, &decoding.drafts));
+            if self.header.is_some() || self.budget.is_some() {
+                forced.push(forced_rows(
+                    self.header.as_ref(),
+                    self.budget,
+                    decoding,
+                    &decoding.drafts,
+                ));
             }
         }
         // Pipelined rounds return outcomes for the completed group
@@ -3560,7 +3685,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     .replaced
                     .iter()
                     .filter(|(row, _)| *row < delivered)
-                    .map(|(row, token)| (id, before + row, *token)),
+                    .map(|(row, token)| (id, before + row, *token, outcome.emitted[*row])),
             );
             if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
@@ -3574,8 +3699,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             }
             request.shadow = shadow;
         }
-        for (id, at, token) in replaced {
-            self.note_header_newline(id, at, token);
+        for (id, at, token, by) in replaced {
+            self.note_replaced(id, at, token, by);
         }
         for (id, stop) in finished {
             self.finish(id, stop, events)?;
@@ -3668,14 +3793,14 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .filter(|request| request.is_decoding())
                 .map(|request| request.id)
                 .collect();
-            let forced: Vec<ForcedRows> = match &self.header {
-                Some(ids) => self
-                    .requests
+            let forced: Vec<ForcedRows> = if self.header.is_some() || self.budget.is_some() {
+                self.requests
                     .iter()
                     .filter_map(SchedRequest::decoding)
-                    .map(|decoding| header_forced_rows(ids, &decoding.reply, &[]))
-                    .collect(),
-                None => Vec::new(),
+                    .map(|decoding| forced_rows(self.header.as_ref(), self.budget, decoding, &[]))
+                    .collect()
+            } else {
+                Vec::new()
             };
             let next_tokens = self.backend.decode_step(&inputs, &forced)?;
             if next_tokens.len() != ids.len() {
@@ -3693,7 +3818,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     .expect("decoding ids collected from requests");
                 let max_tokens = request.max_tokens;
                 let decoding = request.decoding_mut().expect("decode ids are decoding");
-                replaced.extend(model.map(|token| (id, decoding.generated, token)));
+                replaced.extend(model.map(|token| (id, decoding.generated, token, next)));
                 decoding.emit(next);
                 events.push(BatchEvent::Token { id, token: next });
                 let stop = self.eos_ids.contains(&i64::from(next));
@@ -3701,8 +3826,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     finished.push((id, stop));
                 }
             }
-            for (id, at, token) in replaced {
-                self.note_header_newline(id, at, token);
+            for (id, at, token, by) in replaced {
+                self.note_replaced(id, at, token, by);
             }
             for (id, stop) in finished {
                 self.finish(id, stop, events)?;
@@ -3747,13 +3872,14 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         self.max_batch.min(slots).saturating_sub(self.occupied())
     }
 
-    fn submit_sampled(
-        &mut self,
-        id: u64,
-        prompt_ids: Vec<i64>,
-        max_tokens: usize,
-        sampling: Sampling,
-    ) -> Result<usize, ApiError> {
+    fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError> {
+        let GroupMember {
+            id,
+            prompt_ids,
+            max_tokens,
+            sampling,
+            thinking,
+        } = request;
         if prompt_ids.is_empty() || max_tokens == 0 {
             return Err(ApiError::bad_request(
                 "a batched request needs a nonempty prompt and max_tokens >= 1",
@@ -3771,7 +3897,8 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         // prompt token after it: the next turn's prompt can fork there.
         let at = prefix_cut(&[&prompt_ids], &[prompt_ids.len()], self.prefill_chunk);
         let retain_at = (self.prefix_cache.limit > 0 && cached < at).then_some(at);
-        let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens);
+        let think_close = self.think_close(thinking);
+        let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens, think_close);
         request.phase = SchedPhase::Prefilling {
             prefilled: cached,
             retain_at,
@@ -3835,6 +3962,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                 slot,
                 member.prompt_ids,
                 member.max_tokens,
+                self.think_close(member.thinking),
             ));
         }
         Ok(())
@@ -3923,6 +4051,7 @@ pub fn native_batched_engine(
     prefix_cache: usize,
     eos_ids: Vec<i64>,
     header: Option<HeaderIds>,
+    budget: Option<ThinkingBudget>,
 ) -> Result<Box<dyn BatchedEngine>, String> {
     let LoadedEngine {
         generator, drafter, ..
@@ -3950,7 +4079,8 @@ pub fn native_batched_engine(
                 .with_batched_prefill(batched_prefill)
                 .with_prefix_cache(prefix_cache)
                 .with_lookup_shadow(config.lookup_shadow)
-                .with_tool_call_header_newline(header),
+                .with_tool_call_header_newline(header)
+                .with_thinking_budget(budget),
             ))
         }
         None => {
@@ -3965,7 +4095,8 @@ pub fn native_batched_engine(
                 )
                 .with_batched_prefill(batched_prefill)
                 .with_prefix_cache(prefix_cache)
-                .with_tool_call_header_newline(header),
+                .with_tool_call_header_newline(header)
+                .with_thinking_budget(budget),
             ))
         }
     }
@@ -4844,7 +4975,7 @@ mod tests {
 
     #[test]
     fn sched_request_rejects_illegal_phase_transitions() {
-        let mut request = SchedRequest::new(1, (), vec![11, 12], 4);
+        let mut request = SchedRequest::new(1, (), vec![11, 12], 4, None);
         assert!(request.complete_prefill(99, Vec::new(), false).is_err());
         request.advance_prefill(1).unwrap();
         assert!(request.complete_prefill(99, Vec::new(), false).is_err());
@@ -4860,7 +4991,7 @@ mod tests {
         assert_eq!(decoding.drafts, [1, 2]);
         assert!(request.start_decode().is_err(), "only a held request");
 
-        let mut held = SchedRequest::new(2, (), vec![11], 4);
+        let mut held = SchedRequest::new(2, (), vec![11], 4, None);
         assert!(held.start_decode().is_err());
         held.advance_prefill(1).unwrap();
         held.complete_prefill(98, vec![3], true).unwrap();
@@ -5670,7 +5801,7 @@ mod tests {
     /// reply token, so a test can script its MTP rounds.
     fn push_decoding(engine: &mut MockBatchedEngine, id: u64, prompt: Vec<i64>, first: i32) {
         let slot = engine.backend_mut().admit().unwrap();
-        let mut request = SchedRequest::new(id, slot, prompt, 64);
+        let mut request = SchedRequest::new(id, slot, prompt, 64, None);
         request.advance_prefill(request.prompt.len()).unwrap();
         request.complete_prefill(first, vec![0; 4], false).unwrap();
         engine.requests.push(request);
@@ -6598,6 +6729,7 @@ mod tests {
                 prompt_ids: prompt.clone(),
                 max_tokens: *max_tokens,
                 sampling: Sampling::GREEDY,
+                thinking: false,
             })
             .collect()
     }
@@ -7187,6 +7319,7 @@ mod tests {
                         prompt_ids: prompt.clone(),
                         max_tokens,
                         sampling: Sampling::GREEDY,
+                        thinking: false,
                     })
                     .collect();
                 engine.submit_group(members, &[13]).unwrap();
@@ -8161,6 +8294,7 @@ mod tests {
                             prompt_ids: prompt.clone(),
                             max_tokens,
                             sampling: Sampling::GREEDY,
+                            thinking: false,
                         })
                         .collect();
                     engine.submit_group(members, &[13]).unwrap();
@@ -9222,5 +9356,439 @@ mod tests {
         assert_eq!(rows(&long, &[1]), [(0, NEWLINE)]);
         long.insert(504, 97);
         assert_eq!(rows(&long, &[1]), []);
+    }
+
+    // ---- `--thinking-budget` (Unit XXXX, docs/native-serve.md) ----
+
+    /// The real `</think>` token in the mock tokenizer's vocabulary.
+    const THINK_CLOSE: i32 = 261;
+
+    struct BudgetRun {
+        reply: Vec<i32>,
+        /// Tokens each rule replaced: (the budget's, the header's).
+        fired: (u64, u64),
+        /// The request's accepted drafts, round by round.
+        accepts: Vec<usize>,
+    }
+
+    /// One request with `prompt` beside a greedy neighbour that does not
+    /// think. `budget` is the flag's N, None for off.
+    fn budget_run_prompt(
+        (mode, overlap, draft_sampling): (Mode, bool, bool),
+        sampling: Sampling,
+        prompt: Vec<i64>,
+        max_tokens: usize,
+        thinking: bool,
+        budget: Option<usize>,
+        header: bool,
+    ) -> BudgetRun {
+        let mut engine = overlap_scheduler(2, mode, overlap)
+            .with_tool_call_header_newline(header.then_some(HEADER))
+            .with_thinking_budget(budget.map(|tokens| ThinkingBudget {
+                tokens,
+                close: THINK_CLOSE,
+            }));
+        engine.backend_mut().draft_sampling = draft_sampling;
+        engine
+            .submit_request(GroupMember {
+                id: 1,
+                prompt_ids: prompt.clone(),
+                max_tokens,
+                sampling,
+                thinking,
+            })
+            .unwrap();
+        engine.submit(2, vec![5, 6, 7], 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(outputs[&2], mode_solo(&[5, 6, 7], 64, mode).0, "neighbour");
+        let slot = engine
+            .backend()
+            .finished_slots
+            .iter()
+            .find(|slot| slot.prompt == prompt)
+            .expect("the request's slot");
+        BudgetRun {
+            reply: outputs.remove(&1).expect("the request's reply").0,
+            fired: (
+                engine.thinking_budget_closes(),
+                engine.tool_call_header_newlines(),
+            ),
+            accepts: slot.accepts.clone(),
+        }
+    }
+
+    fn budget_run(
+        how: (Mode, bool, bool),
+        sampling: Sampling,
+        script: &Script,
+        thinking: bool,
+        budget: Option<usize>,
+    ) -> BudgetRun {
+        let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply);
+        budget_run_prompt(how, sampling, prompt, 256, thinking, budget, false)
+    }
+
+    /// `len` reply tokens, each drawn from three letters. The scripted
+    /// drafter proposes the last one, which the greedy model does not write.
+    fn musing(len: usize) -> Script {
+        (0..len as i32)
+            .map(|at| vec![97 + at % 20, 65 + at % 20, 48 + at % 10])
+            .collect()
+    }
+
+    /// `len` reply tokens of one candidate each, so every draft is the
+    /// model's own token and a verify step accepts all four.
+    fn recital(len: usize) -> Script {
+        (0..len as i32).map(|at| vec![97 + at]).collect()
+    }
+
+    fn closes(reply: &[i32]) -> Vec<usize> {
+        (0..reply.len())
+            .filter(|at| reply[*at] == THINK_CLOSE)
+            .collect()
+    }
+
+    /// A thinking reply that never closes, with the budget off and at
+    /// `tokens`: the same reply up to token `tokens`, the `</think>` there
+    /// and nowhere else, and every token behind as without the flag (no
+    /// draw moved) unless drafts are drawn. Returns (off, on).
+    fn budget_pair(
+        how: (Mode, bool, bool),
+        sampling: Sampling,
+        script: &Script,
+        tokens: usize,
+    ) -> (BudgetRun, BudgetRun) {
+        let says = format!("{how:?} {sampling:?} budget {tokens}");
+        let off = budget_run(how, sampling, script, true, None);
+        let on = budget_run(how, sampling, script, true, Some(tokens));
+        assert_eq!(off.fired, (0, 0), "{says}");
+        assert_eq!(closes(&off.reply), [0usize; 0], "{says}");
+        assert_eq!(off.reply.len(), script.len() + 1, "{says}");
+        assert_eq!(on.reply[..tokens], off.reply[..tokens], "{says}");
+        assert_eq!(closes(&on.reply), [tokens], "{says}");
+        assert_eq!(on.fired, (1, 0), "{says}");
+        assert_eq!(on.reply.len(), off.reply.len(), "{says}");
+        if how.2 {
+            for (token, candidates) in on.reply[tokens + 1..].iter().zip(&script[tokens + 1..]) {
+                assert!(candidates.contains(token), "{says}: {token}");
+            }
+        } else {
+            assert_eq!(on.reply[tokens + 1..], off.reply[tokens + 1..], "{says}");
+        }
+        (off, on)
+    }
+
+    /// Budgets 1 to 11 put the close on every row of a verify step in two
+    /// rounds, and on the first decode step after the prefill's token.
+    #[test]
+    fn thinking_budget_closes_the_reasoning_at_its_reply_token_in_every_mode() {
+        let script = musing(14);
+        for tokens in 1..=11 {
+            for how in header_modes(false) {
+                budget_pair(how, Sampling::GREEDY, &script, tokens);
+                budget_pair(how, Sampling::GREEDY, &recital(14), tokens);
+            }
+            for how in header_modes(true) {
+                for seed in 0..4 {
+                    budget_pair(how, warm(seed), &script, tokens);
+                }
+            }
+        }
+    }
+
+    /// A reply that closes its reasoning before the budget, or at it, and
+    /// a reply that does not think are the replies of a server without
+    /// the flag, drawn tokens included.
+    #[test]
+    fn thinking_budget_leaves_an_earlier_close_and_a_non_thinking_reply_alone() {
+        const BUDGET: usize = 7;
+        let same = |script: &Script, thinking: bool, says: &str| {
+            for how in header_modes(true) {
+                for sampling in [Sampling::GREEDY, warm(3), warm(4)] {
+                    let off = budget_run(how, sampling, script, thinking, None);
+                    let on = budget_run(how, sampling, script, thinking, Some(BUDGET));
+                    assert_eq!(
+                        (on.fired, &on.reply),
+                        ((0, 0), &off.reply),
+                        "{says} {how:?}"
+                    );
+                    assert_eq!(on.accepts, off.accepts, "{says} {how:?}");
+                }
+            }
+        };
+        // The model's own close: as the prefill's token, mid-reply, as the
+        // last token inside the budget and as the budget's token itself.
+        for at in [0, 3, BUDGET - 1, BUDGET] {
+            let mut script = musing(14);
+            script[at] = vec![THINK_CLOSE];
+            same(&script, true, &format!("closed at {at}"));
+        }
+        same(&musing(14), false, "not thinking");
+        // The budget's token is drawn between the close and a letter: a
+        // seed that draws the close has the flagless reply.
+        let mut script = musing(14);
+        script[BUDGET] = vec![THINK_CLOSE, 97];
+        let (mut own, mut replaced) = (0, 0);
+        for how in header_modes(true) {
+            for seed in 0..10 {
+                let off = budget_run(how, warm(seed), &script, true, None);
+                let on = budget_run(how, warm(seed), &script, true, Some(BUDGET));
+                assert_eq!(closes(&on.reply), [BUDGET], "{how:?} seed {seed}");
+                if off.reply[BUDGET] == THINK_CLOSE {
+                    own += 1;
+                    assert_eq!((on.fired, &on.reply), ((0, 0), &off.reply), "{how:?}");
+                } else {
+                    replaced += 1;
+                    assert_eq!(on.fired, (1, 0), "{how:?} seed {seed}");
+                }
+            }
+        }
+        assert!(own > 20 && replaced > 20, "{own} own, {replaced} replaced");
+    }
+
+    /// The budget's token falls on each row of a verify step. The drafts
+    /// before it are accepted. A draft at the row is accepted only when it
+    /// is the close, with the rows behind it; any other ends the round.
+    #[test]
+    fn thinking_budget_accepts_only_a_close_draft_at_the_forced_row() {
+        let mut rows = Vec::new();
+        for pipeline in [false, true] {
+            let mode = Mode {
+                chunk: 4,
+                mtp: 4,
+                pipeline,
+                batched_prefill: false,
+            };
+            let how = (mode, false, false);
+            for tokens in 1..=10 {
+                // The prefill gives token 0 and a round whose drafts all hold gives five more.
+                let (round, row) = ((tokens - 1) / 5, (tokens - 1) % 5);
+                rows.push(row);
+                let script = recital(14);
+                let (off, on) = budget_pair(how, Sampling::GREEDY, &script, tokens);
+                assert_eq!(off.accepts[round], 4, "{tokens}: the model's token drafted");
+                assert_eq!(
+                    on.accepts[round],
+                    row.min(4),
+                    "{tokens}: that draft at the forced row"
+                );
+                // The model writes a letter there and the drafter the close.
+                let mut drafted = script.clone();
+                drafted[tokens] = vec![97, THINK_CLOSE];
+                let off = budget_run(how, Sampling::GREEDY, &drafted, true, None);
+                let on = budget_run(how, Sampling::GREEDY, &drafted, true, Some(tokens));
+                assert_eq!(closes(&off.reply), [0usize; 0], "{tokens}");
+                assert_eq!(
+                    off.accepts[round],
+                    row.min(4),
+                    "{tokens}: a close draft, off"
+                );
+                assert_eq!((closes(&on.reply), on.fired), (vec![tokens], (1, 0)));
+                assert_eq!(on.accepts[round], 4, "{tokens}: a close draft, forced row");
+                assert_eq!(on.reply[tokens + 1..], off.reply[tokens + 1..], "{tokens}");
+            }
+        }
+        rows.sort();
+        rows.dedup();
+        assert_eq!(rows, [0, 1, 2, 3, 4]);
+    }
+
+    /// The budget counts the reply's tokens: a prompt's length and a close
+    /// token inside the prompt do not move it. A close past the reply's
+    /// cap is not delivered and not counted: with a cap equal to the
+    /// budget, a verify step has the forced row and the cap cuts it off.
+    #[test]
+    fn thinking_budget_counts_reply_tokens_and_only_a_delivered_close() {
+        const BUDGET: usize = 4;
+        let script = recital(14);
+        let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply);
+        // Prompt tokens behind the script do not change the scripted reply.
+        let mut closed_prompt = prompt.clone();
+        closed_prompt.extend([i64::from(THINK_CLOSE); 3]);
+        for how in header_modes(false) {
+            let run = |prompt: &Vec<i64>, max_tokens: usize, budget: Option<usize>| {
+                budget_run_prompt(
+                    how,
+                    Sampling::GREEDY,
+                    prompt.clone(),
+                    max_tokens,
+                    true,
+                    budget,
+                    false,
+                )
+            };
+            let off = run(&prompt, 256, None);
+            for prompt in [&prompt, &closed_prompt] {
+                let on = run(prompt, 256, Some(BUDGET));
+                assert_eq!((closes(&on.reply), on.fired), (vec![BUDGET], (1, 0)));
+                assert_eq!(on.reply[..BUDGET], off.reply[..BUDGET], "{how:?}");
+            }
+            // A budget at or past the cap never shows.
+            for max_tokens in [1, BUDGET - 1, BUDGET] {
+                let cut = run(&prompt, max_tokens, Some(BUDGET));
+                assert_eq!(
+                    cut.reply,
+                    off.reply[..max_tokens],
+                    "{how:?} cap {max_tokens}"
+                );
+                assert_eq!(cut.fired, (0, 0), "{how:?} cap {max_tokens}");
+            }
+            let kept = run(&prompt, BUDGET + 1, Some(BUDGET));
+            assert_eq!((kept.reply.len(), kept.fired), (BUDGET + 1, (1, 0)));
+            assert_eq!(kept.reply.last(), Some(&THINK_CLOSE), "{how:?}");
+        }
+    }
+
+    /// Both rules on. Inside the reasoning a tool call's header ends at
+    /// the budget's token: the close stands there, not the newline. The
+    /// answer's own header then gets its newline.
+    #[test]
+    fn thinking_budget_wins_the_row_the_header_rule_would_also_fix() {
+        let (call, after) = real_call(false, "bash", &[BAD]);
+        let mut script = call[..=after].to_vec();
+        let budget = after;
+        script.extend(call.iter().cloned());
+        let answer = budget + 1 + after;
+        let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply);
+        for how in header_modes(true) {
+            for sampling in [Sampling::GREEDY, warm(5)] {
+                let says = format!("{how:?} {sampling:?}");
+                let run = |budget: Option<usize>, header: bool| {
+                    budget_run_prompt(how, sampling, prompt.clone(), 256, true, budget, header)
+                };
+                let header_only = run(None, true);
+                assert_eq!(header_only.fired, (0, 2), "{says}");
+                assert_eq!(header_only.reply[budget], NEWLINE, "{says}");
+                let budget_only = run(Some(budget), false);
+                assert_eq!(budget_only.fired, (1, 0), "{says}");
+                assert_eq!(budget_only.reply[answer], BAD, "{says}");
+                let both = run(Some(budget), true);
+                assert_eq!(both.fired, (1, 1), "{says}");
+                assert_eq!(closes(&both.reply), [budget], "{says}");
+                assert_eq!(both.reply[answer], NEWLINE, "{says}");
+                assert_eq!(both.reply[..answer], budget_only.reply[..answer], "{says}");
+                let call = parsed_call(&both.reply[budget + 1..]).expect("the answer's call");
+                assert_eq!(call.name, "bash", "{says}");
+            }
+        }
+    }
+
+    /// A start group: the members share a forked prompt prefix and each
+    /// is held with its first token until all have one. The members that
+    /// think and stay open close at the budget, each on its own count;
+    /// the one that closes itself and the one that does not think are
+    /// untouched.
+    #[test]
+    fn thinking_budget_follows_each_member_of_a_start_group() {
+        const BUDGET: usize = 10;
+        let mut prompts = Vec::new();
+        for eighth in [THINK_CLOSE, 100, 101, 102] {
+            let mut script = musing(14);
+            script[8] = vec![eighth];
+            let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+            prompts.push(FakeBatchBackend::scripted_prompt(&reply));
+        }
+        for (mode, overlap) in sampling_modes() {
+            let says = format!("{mode:?} overlap={overlap}");
+            let run = |budget: Option<usize>| {
+                let mut members = group_of(&prompts, &[64; 4]);
+                for member in &mut members[..3] {
+                    member.thinking = true;
+                }
+                let mut engine = overlap_scheduler(4, mode, overlap).with_thinking_budget(
+                    budget.map(|tokens| ThinkingBudget {
+                        tokens,
+                        close: THINK_CLOSE,
+                    }),
+                );
+                engine.submit_group(members, &[16]).unwrap();
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut engine, &mut outputs);
+                assert_eq!(engine.backend().fork_calls, 3, "{says}");
+                let replies: Vec<Vec<i32>> = (1..=4).map(|id| outputs[&id].0.clone()).collect();
+                (replies, engine.thinking_budget_closes())
+            };
+            let (off, none) = run(None);
+            let (on, fired) = run(Some(BUDGET));
+            assert_eq!((none, fired), (0, 2), "{says}");
+            assert_eq!(on[0], off[0], "{says}: the member that closes itself");
+            for member in [1, 2] {
+                assert_eq!(closes(&off[member]), [0usize; 0], "{says}");
+                assert_eq!(closes(&on[member]), [BUDGET], "{says}");
+                assert_eq!(on[member][..BUDGET], off[member][..BUDGET], "{says}");
+                assert_eq!(
+                    on[member][BUDGET + 1..],
+                    off[member][BUDGET + 1..],
+                    "{says}"
+                );
+            }
+            assert_eq!(on[3], off[3], "{says}: the member that does not think");
+        }
+    }
+
+    #[test]
+    fn budget_forced_row_is_the_budgets_reply_token_while_the_reasoning_is_open() {
+        let budget = ThinkingBudget {
+            tokens: 6,
+            close: THINK_CLOSE,
+        };
+        let state = |generated: usize, open: bool| DecodingState {
+            generated,
+            last_token: 1,
+            drafts: Vec::new(),
+            reply: vec![1],
+            open_close: open.then_some(THINK_CLOSE),
+        };
+        let row = |generated, open, drafts: &[i32]| {
+            budget_forced_row(budget, &state(generated, open), drafts)
+        };
+        let close = |row: usize| Some((row, THINK_CLOSE));
+        // A decode step has row 0 only: reply token `generated`.
+        assert_eq!(row(5, true, &[]), None);
+        assert_eq!(row(6, true, &[]), close(0));
+        assert_eq!(row(7, true, &[]), None);
+        // A verify step's row `r` yields reply token `generated + r`.
+        for generated in 1..=6 {
+            assert_eq!(
+                row(generated, true, &[1, 2, 3, 4]),
+                close(6 - generated).filter(|(row, _)| *row <= 4)
+            );
+            assert_eq!(
+                row(generated, false, &[1, 2, 3, 4]),
+                None,
+                "closed or not thinking"
+            );
+        }
+        // A close among the drafts before the row closes the reasoning if the
+        // round gets that far; the draft at the row itself does not count.
+        assert_eq!(row(3, true, &[1, THINK_CLOSE, 3, 4]), None);
+        assert_eq!(row(3, true, &[1, 2, 3, THINK_CLOSE]), close(3));
+        // Both rules on one row: the close alone.
+        let mut both = state(7, true);
+        both.reply = vec![262, 10, 60, 264, 61, 98, 62];
+        let seven = ThinkingBudget {
+            tokens: 7,
+            ..budget
+        };
+        assert_eq!(forced_rows(Some(&HEADER), None, &both, &[]), [(0, NEWLINE)]);
+        assert_eq!(
+            forced_rows(Some(&HEADER), Some(seven), &both, &[]),
+            [(0, THINK_CLOSE)]
+        );
+        assert_eq!(
+            forced_rows(None, Some(seven), &both, &[]),
+            [(0, THINK_CLOSE)]
+        );
+        both.open_close = None;
+        assert_eq!(
+            forced_rows(Some(&HEADER), Some(seven), &both, &[]),
+            [(0, NEWLINE)]
+        );
+        assert_eq!(forced_rows(None, None, &both, &[]), []);
     }
 }

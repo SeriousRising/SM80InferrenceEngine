@@ -568,6 +568,100 @@ sm80-serve: tool-call header newline: request 7, reply token 12: the model wrote
   start with the flag must print `<tool_call> 248058, newline 198,
   < 27, function 1628, > 29`.
 
+### Thinking budget (`--max-batch` > 1, `--thinking-budget N`, Unit XXXX)
+
+With `--thinking-budget N`, a thinking reply that has `N` reply tokens
+and no `</think>` token among them gets the `</think>` token as its
+next token, whatever the model chose. After that token nothing is
+constrained, and the model writes its answer. `N` is 1 or more. Default
+off. The server refuses the flag without `--max-batch` 2 or more.
+
+**Why.** Coding agents wait on this server for about 95% of a run's
+wall time. On 1,351 logged agent requests, 83% of all generated tokens
+are reasoning, the text before `</think>`. The tail is long: the median
+reply has about 400 reasoning tokens, 5% of replies have more than
+5,000, and the longest has 24,000. The flag exists so that the cost of
+a cap in answer quality can be measured against the time the cap saves.
+Neither has been measured yet.
+
+**The rule.** It applies to a request that thinks, as the HTTP layer
+decided (see "Thinking and `reasoning_content`"). That decision reaches
+the scheduler as a field of the submission (`GroupMember::thinking`).
+The scheduler does not read the prompt for it. The scheduler keeps two
+things per request: the count of reply tokens, and whether the
+reasoning is still open. The reasoning is open until a reply token is
+the `</think>` token. Prompt tokens are never counted and never close
+it. Reply tokens are numbered from 0, and token 0 comes from the
+prefill. When the reasoning is still open after `N` tokens, reply token
+`N` is `</think>` (`budget_forced_row` in
+`runtime/src/serve/engine.rs`). So a cut reply has exactly `N`
+reasoning tokens.
+
+A reply that closes its reasoning within the budget, including a reply
+whose own token `N` is `</think>`, is the same reply as with the flag
+off, sampled tokens included. So is every reply that does not think.
+
+**How a step applies it.** The rule uses the forced rows of
+`--tool-call-header-newline` above, with the same results in every mode
+(greedy, sampled, `--draft-sampling`, serial and pipelined MTP, plain
+decode steps):
+
+- Row `r` of a step yields reply token `count + r`. The row of token
+  `N` is forced when no draft before it is `</think>`.
+- The drafts before the forced row are verified as always. A draft at
+  the forced row is accepted only if it is `</think>`. Any other draft
+  there ends the round, and the rows behind it are unused.
+- A forced token past `max_tokens` is not delivered, not counted and
+  not logged. With `N` equal to `max_tokens` or more, the rule never
+  shows.
+- In a start group each member has its own count.
+
+Both rules can be on. If both would fix the same row, the `</think>`
+stands (`forced_rows`).
+
+**Token id.** The server reads the id of `</think>` at start from the
+helper's added vocabulary (`token_ids`, as for `<tool_call>`). If the
+tokenizer has no such token, the rule stays off and the server prints
+one line with the reason. With the rule on it prints `N` and the id.
+
+**Log.** Each forced close prints one line. `request` is the worker's
+request counter and `reply token` is the token's index in that
+request's `generated_ids`, which equals `N`:
+
+```text
+sm80-serve: thinking budget: request 7, reply token 512: the model wrote token 1234 with its reasoning still open, replaced by </think> (3 since start)
+```
+
+A reply whose own token `N` is `</think>` prints no line.
+
+**In the response.** A cut reply is split like any other. Its
+`reasoning_content` is the first `N` tokens and `content` is what
+follows the `</think>`. `reasoning_tokens` counts through the closing
+token, as it does for a reply that closes itself, so a cut reply
+reports `N + 1`. The finish reason and the request summary line are
+unchanged, and no field is added.
+
+**Limits.**
+
+- Batched path only. The solo path (`--max-batch 1`) and
+  `sm80-generate` are unchanged.
+- One budget for the whole server. There is no per-request budget and
+  none by `reasoning_effort`.
+- The cut is abrupt. The reasoning can stop in the middle of a
+  sentence, and the model is not told to wrap up.
+- The effect on answer quality is not measured. Neither is the time
+  saved.
+- After a forced close the model can write `</think>` again by itself.
+  Only the first closing token splits a reply, so a later one reaches
+  the client as text in `content`.
+- With `--draft-sampling`, the draw a token gets depends on the round
+  it falls in. After a forced close, the rest of a sampled reply can
+  differ from the tokens the flag-off server drew at the same
+  positions.
+- Checked on CPU only: the mock engine and the mock tokenizer. Not run
+  on a GPU. This code has not yet read the `</think>` id from the real
+  tokenizer.
+
 ## Design
 
 - **One worker thread owns everything.** The executors are not `Send`
@@ -665,8 +759,8 @@ sm80-serve: tool-call header newline: request 7, reply token 12: the model wrote
   `{"prompt_ids":[...]}`, `{"op":"decode","ids":[...]}` → `{"text":...}`
   (marked, see "Reply tags are tokens" above), and
   `{"op":"token_ids","added":"<tool_call>","plain":["\n","<"]}` →
-  `{"added":248058,"plain":[[198],[27]]}` (asked once at start, only
-  with `--tool-call-header-newline`).
+  `{"added":248058,"plain":[[198],[27]]}` (asked at start, only
+  with `--tool-call-header-newline` or `--thinking-budget`).
   It is spawned once at startup (before engine load, so a bad command
   fails fast); a dead helper is respawned once per failed call, while
   helper-level errors (bad template input) surface as 400s without a
@@ -792,6 +886,20 @@ sm80-serve: tool-call header newline: request 7, reply token 12: the model wrote
   (fake CUDA driver), serial and pipelined, the commit on both ranks,
   the drafter's absorb, and a sampled row.
   `tests/test_tokenize_prompt.py`: the helper's `token_ids` op.
+- Thinking budget (Unit XXXX). `serve::engine`, through the batched
+  scheduler with a scripted mock model that never closes its
+  reasoning: the `</think>` lands on reply token `N` and nowhere else,
+  for `N` from 1 to 11, in every scheduling mode, greedy and sampled,
+  with drawn drafts; the token falls on each row of a verify step, with
+  a draft that is `</think>` and one that is not; a reply that closes
+  earlier or at token `N` itself, and a reply that does not think, are
+  identical with the flag on and off; a `</think>` id in the prompt and
+  a cap at or below `N`; both rules on one row; a start group whose
+  members think, close themselves or do not think; `budget_forced_row`
+  and `forced_rows` row by row. `serve::thinking`: `close_id` against
+  the mock tokenizer and one that cannot answer. `serve::http`: a cut
+  reply's `reasoning_content`, `content`, `reasoning_tokens` and finish
+  reason, streamed and not, with and without MTP drafts.
 - `sm80-frontend`: upstream 400/429 pass through unchanged (status,
   body, `Retry-After`) while 5xx stays 502; the reservation reads
   `max_completion_tokens` with precedence over `max_tokens`.
