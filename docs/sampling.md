@@ -4,6 +4,27 @@
 
 **State: measured on VM131 on 2026-11-14 (`STATUS.md`, `baselines/2026-11-14-sampler.json`).** The GPU steps at the end are the gate that was run. Sampled drafts (`--draft-sampling`, Unit SSSS, further down) have CPU checks only.
 
+## Defaults by reply mode (`--model-card-sampling`, Unit VVVV)
+
+**State: CPU checks only. Not run on the GPUs.** Default off, and off resolves every request as before.
+
+A request that omits a sampling field takes the server's default for it. `--temperature`, `--top-p` and `--top-k` give one set for every reply. `--model-card-sampling` gives the model card's two sets, picked by whether the reply thinks:
+
+| reply | temperature | top_p | top_k | presence_penalty |
+|---|---:|---:|---:|---:|
+| thinking | 1.0 | 0.95 | 20 | 0 |
+| non-thinking | 0.7 | 0.80 | 20 | 1.5 |
+
+`repetition_penalty` is 1 and `min_p` 0 in both, as without the flag.
+
+- **The mode is the server's own thinking decision for that request:** `chat_template_kwargs.enable_thinking`, else `reasoning_effort`, else `--thinking` (`docs/native-serve.md`).
+- **A field the request sends wins, field by field.** A non-thinking request that sends only `temperature: 0.2` is drawn with top_p 0.8, top_k 20 and presence penalty 1.5.
+- **`temperature: 0` from the request is greedy.** The default presence penalty is not something the request asked for, so it is not a 400. A sampling value the request itself sends beside temperature 0 still is.
+- **Start-up.** The flag cannot be combined with `--temperature`, `--top-p`, `--top-k` or `--allow-nongreedy-as-greedy`, and needs `--max-batch` 2 or more. The server prints both sets on a `sampling defaults (--model-card-sampling):` line.
+- **Where it lives.** `SamplingPolicy::Sample` holds a thinking and a non-thinking `Sampling`; the card's values are `MODEL_CARD_THINKING` and `MODEL_CARD_NON_THINKING` (`runtime/src/serve/openai.rs`). `request_sampling` picks the set. The sampler, the engine and the kernels are unchanged.
+- **Checks (CPU).** `model_card_defaults_follow_the_reply_mode_field_by_field` (`serve/openai.rs`): both modes through each of the three ways a request's mode is decided, with no field, each single field, and `temperature: 0`. `model_card_sampling_replaces_the_default_flags_and_needs_the_batched_path` (`bin/sm80-serve.rs`): the four conflicts in both orders and the solo path. Swapping the two sets fails the first test.
+- **Not checked:** how replies read under the non-thinking set (a presence penalty of 1.5 inside 64 candidates, generated tokens only), the loop check of Unit NNNN, and `--draft-sampling` on non-thinking replies: drafts are drawn without penalties and verified against the penalised distribution, which stays exact but may accept fewer drafts.
+
 ## What runs where
 
 1. **Device.** After `lm_argmax`, a step with at least one sampled request also launches `lm_topk` (`kernels/layer0/hc.py`). For every head row it writes the 64 largest logits as f32 and their token ids, in descending order, lowest id first among equal logits. A step with no sampled request launches what it launched before; the choice is the `head_topk` field of the CUDA graph key, so the two kinds of step have separate graphs.

@@ -1713,6 +1713,13 @@ impl MtpRoundTiming {
         self.last_round_end = None;
     }
 
+    /// A pipeline fill staged a group on rank 0 and returned no outcome.
+    /// The time from here to the finishing call is that group's verify,
+    /// already in `verify_seconds`, so the finishing call opens no gap.
+    fn fill_staged(&mut self) {
+        self.last_round_end = None;
+    }
+
     /// Snapshot and reset the interval counters. `last_round_end`
     /// survives: a gap spanning the log line belongs to the next
     /// interval, where its round start lands.
@@ -2425,6 +2432,7 @@ impl BatchBackend for BatchedMtpBackend {
                             .collect(),
                         verify,
                     })?;
+                    self.timing.fill_staged();
                     Ok(Vec::new())
                 }
                 Err(error) => Err(internal(error)),
@@ -4946,6 +4954,18 @@ mod tests {
         let interval = timing.take_interval();
         assert_eq!(interval, MtpTimingInterval::default());
         assert_eq!(interval.gap_ms_per_gap(), 0.0);
+
+        // One request under the pipeline: every round is a fill call
+        // (rank-0 stage, 8 ms here) and a finishing call. Only the
+        // 1 ms before the fill is a gap; the stage is verify time.
+        timing.pipeline_round_ended(0.016, 0.003, at(hour + 100), &no_phases);
+        timing.round_started(at(hour + 101));
+        timing.fill_staged();
+        timing.round_started(at(hour + 109));
+        timing.pipeline_round_ended(0.016, 0.003, at(hour + 120), &no_phases);
+        let interval = timing.take_interval();
+        assert_eq!((interval.calls, interval.gaps), (2, 1));
+        assert!((interval.gap_ms_per_gap() - 1.0).abs() < 1e-9);
     }
 
     #[test]
