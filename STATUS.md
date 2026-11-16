@@ -1,5 +1,21 @@
 # Status — 2026-11-05
 
+## 2026-11-16: the newline after a tool call's function header (Unit WWWW, CPU checks only, not deployed)
+
+`sm80-serve --max-batch N --tool-call-header-newline` makes the token after a tool call's `<function=NAME>` the newline, whatever the model chose. **That newline is the one token the model leaves out in the tool calls that reach the harness as text.** Default off. Details: `docs/native-serve.md`, "Tool-call header newline".
+
+- **The fault, as counted on the saved production logs (2026-11-16, not counted again in this unit):** 4,712 tool-call blocks. Every block opens `<tool_call>` (248058), `\n` (198), `<` (27), `function` (1628), the name tokens, `>` (29). In 4,706 the next tokens are `\n<parameter` or `\n</function`. In 6 the model writes `<` directly after the `>`, and 4 of those went on to text such as `<function=bash><arg>`. Greedy and sampled runs both show it.
+- **How:** `forced_next` (`runtime/src/serve/tool_calls.rs`) is a pure function of the end of a reply and returns the newline only for the exact header. The batched scheduler keeps each reply and tells the backend which rows of a step are forced. The backend sets those rows before it accepts drafts (`forced_accept`, `runtime/src/executor/mtp.rs`), so a draft at a forced row is accepted only if it is the newline. Nothing is stored per request for the rule.
+- **Sampling:** a forced row's random numbers are drawn and discarded. Each number depends only on the seed, the position and the stream, so no other row's draw moves. A reply in which the model writes the newline itself is identical with the flag on and off.
+- **Token ids:** read at start through a new helper op, `token_ids`. A missing id, a text that is not one token, or two equal ids leaves the rule off with one line that says why. The helper is not asked without the flag.
+- **Log:** one line per replaced token, with the request counter, the token's index in the reply and the replaced id.
+- **Unchanged:** the solo path, `sm80-generate` and the kernels. `BatchBackend::decode_step`, `mtp_round` and `mtp_round_pipelined` take the forced rows as one more argument, empty when nothing is forced.
+- **Checks (CPU):** `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (576 passed, 15 ignored), `python3 -m unittest discover -s tests` (193 tests). New tests: the pure function; the id lookup; `forced_accept`; a scripted mock model that writes `<` after the header, through the batched scheduler in every scheduling mode, greedy and sampled, with the header ending on each row of a verify step, with a draft that is the newline and one that is not, and with drawn drafts; the two-rank backend on the fake CUDA driver, serial and pipelined; one HTTP test in which the faulty block comes back as text without the flag and as a `tool_calls` reply with it.
+- **Mutations, each failed by a named test and then restored:** the rule never fires; the rule fires on any `>`; the rule accepts `<tool_call>` written as text; a forced row accepts a draft that is not the newline; six more on the scheduler and the real backends (a replaced token past the cap counted, the reply read one token short, forced rows dropped in the decode step, the verify step, the pipelined finish and the scheduler).
+- **Binary on the mock engine:** with the flag it prints `tool-call header newline: on; token ids: <tool_call> 262, newline 10, < 60, function 264, > 62` (the mock tokenizer's ids) and serves; without `--max-batch 2` it refuses to start.
+- **Not checked:** anything on a GPU; the five ids as the real tokenizer gives them through this code (the first start with the flag must print 248058, 198, 27, 1628, 29); speed; agent traffic with the flag on.
+- **Review:** none yet. Worker Fable 5.2 high, 1 build round.
+
 ## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, checked live on port 18420)
 
 The thinking splitter and the tool-call parser now react to the `</think>`, `<tool_call>` and `</tool_call>` tokens, never to the same strings written as plain text. **A model that quotes `</think>` in its reasoning no longer has the rest of its reasoning delivered as `content`, and a quoted `<tool_call>` block makes no call.** Details: `docs/native-serve.md`, "Reply tags are tokens".

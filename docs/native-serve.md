@@ -480,6 +480,86 @@ launches are unchanged. Line format, the report tool
 (`tools/lookup_shadow_report.py`) and the bias of the numbers:
 `docs/lookup-shadow.md`. Not yet run on live traffic.
 
+### Tool-call header newline (`--max-batch` > 1, `--tool-call-header-newline`, Unit WWWW)
+
+With `--tool-call-header-newline`, the token after a tool call's
+`<function=NAME>` is the newline, whatever the model chose. Default off.
+The server refuses the flag without `--max-batch` 2 or more.
+
+**Why.** The saved production logs hold 4,712 tool-call blocks (counted
+2026-11-16). Every block opens with the same tokens: `<tool_call>` (id
+248058), `\n` (198), `<` (27), `function` (1628), the name tokens (the
+first starts with `=`), then `>` (29). In 4,706 blocks the next tokens
+are `\n<parameter` or `\n</function`. In the other 6 the model skips
+the newline and writes `<` directly after the `>`. Four of those 6 went
+on to text such as `<function=bash><arg>`, which does not parse, so the
+harness received text instead of a call. The fault occurs under greedy
+decoding and under sampling. It is one missing token, and the flag
+supplies it.
+
+**The rule.** `forced_next` in `runtime/src/serve/tool_calls.rs` is a
+pure function of the end of a reply. It returns the newline when the
+reply ends in exactly these tokens: `<tool_call>`, `\n`, `<`,
+`function`, 1 to 16 name tokens none of which is `\n`, `<` or `>`, and
+`>`. It returns nothing for every other ending, so nothing else in a
+reply is constrained. Two limits follow from the wording:
+
+- `<tool_call>` must be the token. The same text written in ordinary
+  tokens, as in a quoted block, does not match.
+- Only reply tokens count. A prompt that ends in a header forces
+  nothing.
+
+**How a step applies it.** The scheduler keeps each request's reply.
+Before a step it works out which rows of the step are forced: row `r`
+yields the token after the reply and the first `r` drafts. The backend
+sets a forced row's token before it accepts drafts (`forced_accept` in
+`runtime/src/executor/mtp.rs`), on the two-rank generator and in the
+mock alike. The result is the same in every mode (greedy, sampled,
+`--draft-sampling`, serial and pipelined MTP, plain decode steps):
+
+- The forced row emits the newline.
+- A draft at that row is accepted only if it is the newline.
+- The rows behind an accepted draft count as they always do.
+
+A sampled request still draws its random numbers for a forced row, and
+the draw is discarded. Each number is a function of the seed, the token
+position and the stream, so no other row's draw moves. A reply in which
+the model writes the newline itself is the same reply with the flag on
+and off, sampled tokens included.
+
+**Token ids.** The server reads the five ids at start through the
+helper's `token_ids` op: `<tool_call>` from the added vocabulary, and
+`\n`, `<`, `function` and `>` each encoded as plain text. Each text
+must encode to exactly one id and the five ids must differ. If not, the
+rule stays off and the server prints one line with the reason. With the
+rule on, the server prints the five ids. Without the flag the helper is
+not asked.
+
+**Log.** Each replaced token prints one line. `request` is the worker's
+request counter and `reply token` is the token's index in that
+request's `generated_ids`:
+
+```text
+sm80-serve: tool-call header newline: request 7, reply token 12: the model wrote token 27 after <function=NAME>, replaced by the newline (3 since start)
+```
+
+**Limits.**
+
+- Batched path only. The solo path (`--max-batch 1`) and
+  `sm80-generate` are unchanged.
+- The rule supplies the newline after the header and nothing else. A
+  block that is malformed in another place still does not parse.
+- A function name of more than 16 tokens is not matched.
+- With `--draft-sampling`, the draw a token gets depends on the round
+  it falls in. After a replaced token, the rest of a sampled reply can
+  differ from the tokens the flag-off server drew at the same
+  positions.
+- Checked on CPU only: the mock engine, the two-rank backend on the
+  fake CUDA driver, and fake tokenizers. Not run on a GPU. This code
+  has not yet read the five ids from the real tokenizer. The first
+  start with the flag must print `<tool_call> 248058, newline 198,
+  < 27, function 1628, > 29`.
+
 ## Design
 
 - **One worker thread owns everything.** The executors are not `Send`
@@ -575,7 +655,10 @@ launches are unchanged. Line format, the report tool
   which now passes `-i` to docker in this mode) speaks JSON lines:
   `{"op":"encode_chat","messages":[...],"tools":[...],"chat_template_kwargs":...}` →
   `{"prompt_ids":[...]}`, `{"op":"decode","ids":[...]}` → `{"text":...}`
-  (marked, see "Reply tags are tokens" above).
+  (marked, see "Reply tags are tokens" above), and
+  `{"op":"token_ids","added":"<tool_call>","plain":["\n","<"]}` →
+  `{"added":248058,"plain":[[198],[27]]}` (asked once at start, only
+  with `--tool-call-header-newline`).
   It is spawned once at startup (before engine load, so a bad command
   fails fast); a dead helper is respawned once per failed call, while
   helper-level errors (bad template input) surface as 400s without a
@@ -686,6 +769,21 @@ launches are unchanged. Line format, the report tool
   runs on as before; a prompt that fills the context gets the exact
   `context_length_exceeded` body, `/tokenize` still answers, one position
   of room still gets its one token, and another 400 keeps its shape.
+- Tool-call header newline (Unit WWWW). `serve::tool_calls`:
+  `forced_next` on the exact header, a quoted `<tool_call>`, a name of
+  17 tokens, every other `>` in a block, and the header cut at each
+  position; `HeaderIds::read` against tokenizers with a missing or
+  split token. `executor::mtp`: `forced_accept` row by row.
+  `serve::engine`, through the batched scheduler with a scripted mock
+  model that writes `<` after the header: the newline is delivered and
+  the block parses, in every scheduling mode, greedy and sampled, with
+  the header ending on each row of a verify step, with a draft that is
+  the newline and one that is not, and with drawn drafts; a reply that
+  has the newline is identical with the flag on and off.
+  `executor::tests::sampling`: forced rows on the two-rank backend
+  (fake CUDA driver), serial and pipelined, the commit on both ranks,
+  the drafter's absorb, and a sampled row.
+  `tests/test_tokenize_prompt.py`: the helper's `token_ids` op.
 - `sm80-frontend`: upstream 400/429 pass through unchanged (status,
   body, `Retry-After`) while 5xx stays 502; the reservation reads
   `max_completion_tokens` with precedence over `max_tokens`.
