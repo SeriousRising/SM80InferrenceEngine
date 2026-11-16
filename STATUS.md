@@ -1,5 +1,23 @@
 # Status — 2026-11-05
 
+## 2026-11-16: what still slows decoding in long conversations (measured, no code change)
+
+Per-kernel timing on the serving code at 8,373 and 184,722 tokens of context. **Nearly all the remaining growth is the block-selection kernel `qsa_select` and its score pass.** Numbers: `baselines/2026-11-16-depth-kernels.json`.
+
+| GPU ms per verify step | 8k tokens | 185k tokens | growth |
+|---|---|---|---|
+| `qsa_select`, rank 0 / rank 1 | 0.295 / 0.298 | 1.596 / 1.596 | +1.30 each |
+| `qsa_index_scores`, rank 0 / rank 1 | 0.069 / 0.070 | 0.406 / 0.407 | +0.34 each |
+| every other kernel, largest change | | | +0.05 |
+| all kernels, rank 0 / rank 1 | 13.18 / 12.09 | 14.96 / 13.84 | +1.77 / +1.75 |
+| drafter, per round | 3.11 | 4.07 | +0.97 |
+
+- **Method:** `sm80-generate --kernel-timing --phase-timing` (eager steps, one slot, greedy, `--mtp 4`, 160 tokens), means over the speculative verify steps (52 and 65). Eager steps are slower than the server's graph replay: a round here is 31.3 ms at 8k and 35.9 ms at 185k, against 24.5 and 31.0 ms on the server (Unit QQQQ).
+- **Reading:** selection costs 0.27 ms per QSA layer at 185k (six layers a rank), the same as Unit QQQQ's micro-benchmark. The two ranks and the drafter together account for 4.5 of the 4.6 ms a round grows in this mode.
+- **What a fix could give (estimate, not measured):** removing all of this growth would shorten a 31.0 ms server round at 185k by about 3.5 to 4.5 ms, 13 to 17% more tok/s there and less at shallower depth.
+- **Not explained by this run:** the server's gap between rounds, which grew 1.0 ms from 1.4k to 185k in the Unit QQQQ series. This mode has no such gap.
+- **Window:** port 18420 was down 14:22Z to 14:59Z. The first attempt failed after 8 minutes because the script lacked `--tokenizer-command`; `sm80-generate` now checks the helper at start (PR #25).
+
 ## 2026-11-15: reply splitters act on tag tokens only (Unit UUUU, checked live on port 18420)
 
 The thinking splitter and the tool-call parser now react to the `</think>`, `<tool_call>` and `</tool_call>` tokens, never to the same strings written as plain text. **A model that quotes `</think>` in its reasoning no longer has the rest of its reasoning delivered as `content`, and a quoted `<tool_call>` block makes no call.** Details: `docs/native-serve.md`, "Reply tags are tokens".
