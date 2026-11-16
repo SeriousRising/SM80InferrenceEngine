@@ -145,6 +145,8 @@ fn tokenizer_call(arguments: &Arguments, flag: &str, value: &str) -> Result<Valu
 
 fn prompt_ids(arguments: &Arguments) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(ids) = &arguments.prompt_ids {
+        // The helper is first needed for the reply text, after the whole run: fail now instead.
+        tokenizer_call(arguments, "--decode-ids", &ids[0].to_string())?;
         return Ok(ids.clone());
     }
     let value = tokenizer_call(
