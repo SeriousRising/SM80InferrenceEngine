@@ -564,18 +564,22 @@ impl DraftHead {
 const DRAFT_VOCAB_ROW_ALIGN: usize = 128;
 
 /// A pruned draft vocabulary (docs/mtp.md, Unit XX): the token ids the
-/// MTP drafter's W8A16 head keeps, most frequent first, as ranked by
-/// `tools/draft_vocab.py`. The drafter's argmax maps its winning row
-/// back through these ids, so every token the drafter emits, embeds for
-/// the next draft step, or hands to verification is a full-vocabulary
-/// id; only acceptance length can change, never an emitted token.
+/// MTP drafter's W8A16 head keeps, one per head row. The file's ids
+/// (`tools/draft_vocab.py`) take the first rows in order; the rows up to
+/// the next multiple of [`DRAFT_VOCAB_ROW_ALIGN`] hold the lowest token
+/// ids the file lacks, so every head row is a distinct token id. The
+/// drafter maps its winning row back through these ids, so every token it
+/// emits, embeds for the next draft step, or hands to verification is a
+/// full-vocabulary id; only drafts and acceptance can change, never an
+/// emitted token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftVocab {
     ids: Vec<i32>,
+    file_len: usize,
 }
 
 impl DraftVocab {
-    pub fn new(ids: Vec<i32>) -> Result<Self, ExecutorError> {
+    pub fn new(mut ids: Vec<i32>) -> Result<Self, ExecutorError> {
         if ids.is_empty() || ids.len() > VOCAB_SIZE {
             return Err(ExecutorError::InvalidPackage(format!(
                 "a draft vocabulary holds 1..={VOCAB_SIZE} token ids, got {}",
@@ -595,13 +599,24 @@ impl DraftVocab {
                 )));
             }
         }
-        Ok(Self { ids })
+        let file_len = ids.len();
+        // VOCAB_SIZE is a multiple of the alignment, so the fill always exists.
+        let rows = file_len.next_multiple_of(DRAFT_VOCAB_ROW_ALIGN);
+        ids.extend(
+            (0..VOCAB_SIZE as i32)
+                .filter(|id| !seen.contains(id))
+                .take(rows - file_len),
+        );
+        Ok(Self { ids, file_len })
     }
 
+    /// Every head row's token id: the file's ids, then the filled ones.
     pub fn ids(&self) -> &[i32] {
         &self.ids
     }
 
+    /// Head rows: a multiple of 128 (the GEMV's 32-row block and dense
+    /// Marlin's N tile), so either backend serves it.
     pub fn len(&self) -> usize {
         self.ids.len()
     }
@@ -610,27 +625,15 @@ impl DraftVocab {
         self.ids.is_empty()
     }
 
-    /// Rows the pruned head allocates: `len` rounded up to 128 rows (a multiple of the GEMV
-    /// row block and of dense Marlin's N tile, so either backend serves it). Pad rows repeat row 0 (weights, scale and mapped id), so
-    /// their logit is bit-identical to row 0's; the argmax keeps the
-    /// first maximum (strict `>` update, first NaN wins), hence a pad
-    /// row at a later index can never win.
-    pub fn padded_rows(&self) -> usize {
-        self.ids.len().next_multiple_of(DRAFT_VOCAB_ROW_ALIGN)
+    /// Ids that came from the file; the rest of [`Self::ids`] are fills.
+    pub fn file_len(&self) -> usize {
+        self.file_len
     }
 
-    /// The device id map: `ids` padded to [`Self::padded_rows`] by
-    /// repeating the first id.
-    pub fn padded_ids(&self) -> Vec<i32> {
-        let mut padded = self.ids.clone();
-        padded.resize(self.padded_rows(), self.ids[0]);
-        padded
-    }
-
-    /// Device bytes of the pruned W8A16 head: padded int8 rows, one FP32
-    /// scale and one i32 mapped id per padded row.
+    /// Device bytes of the pruned W8A16 head: int8 rows, one FP32 scale
+    /// and one i32 mapped id per row.
     pub fn device_bytes(&self) -> usize {
-        self.padded_rows() * (HIDDEN_SIZE + std::mem::size_of::<f32>() + std::mem::size_of::<i32>())
+        self.len() * (HIDDEN_SIZE + std::mem::size_of::<f32>() + std::mem::size_of::<i32>())
     }
 }
 
@@ -822,7 +825,7 @@ pub struct SharedLmHead<'ctx> {
 /// Draft-only W8A16 lm_head: row-major int8 weights and one FP32 scale per output row.
 /// A pruned head (Unit XX) additionally carries the device id map from
 /// pruned rows back to full-vocabulary token ids; `rows` is then the
-/// padded pruned row count the GEMV runs at.
+/// pruned row count the GEMV runs at.
 pub struct QuantizedLmHead<'ctx> {
     quantized: DeviceBuffer<'ctx, i8>,
     scales: DeviceBuffer<'ctx, f32>,
@@ -866,10 +869,9 @@ impl<'ctx> QuantizedLmHead<'ctx> {
         })
     }
 
-    /// The pruned draft head: gathers only `vocab`'s rows (padded by
-    /// repeating the first, see [`DraftVocab::padded_rows`]) from the
+    /// The pruned draft head: gathers only `vocab`'s rows from the
     /// BF16 head, quantizes them with the same per-row W8A16 quantizer
-    /// as the full head, and uploads the padded id map alongside. The
+    /// as the full head, and uploads the id map alongside. The
     /// BF16 source is downloaded whole once, like the full copy; only
     /// the gathered rows are quantized and uploaded.
     fn from_bf16_pruned(
@@ -884,8 +886,7 @@ impl<'ctx> QuantizedLmHead<'ctx> {
                 "BF16 lm_head does not fill whole rows".to_owned(),
             ));
         }
-        let rows = vocab.padded_rows();
-        let padded_ids = vocab.padded_ids();
+        let rows = vocab.len();
         let host = stream.allocate_pinned::<u16>(source.len())?;
         stream.copy_to_host_range(source, 0, &host)?;
         let mut quantized = stream.allocate_pinned::<i8>(rows * columns)?;
@@ -893,12 +894,12 @@ impl<'ctx> QuantizedLmHead<'ctx> {
         quantize_gathered_w8a16_rows(
             host.as_slice()?,
             columns,
-            &padded_ids,
+            vocab.ids(),
             quantized.as_mut_slice()?,
             scales.as_mut_slice()?,
         )?;
         let mut id_map = stream.allocate_pinned::<i32>(rows)?;
-        id_map.as_mut_slice()?.copy_from_slice(&padded_ids);
+        id_map.as_mut_slice()?.copy_from_slice(vocab.ids());
         let device_quantized = ctx.allocate::<i8>(rows * columns)?;
         let device_scales = ctx.allocate::<f32>(rows)?;
         let device_id_map = ctx.allocate::<i32>(rows)?;
@@ -914,7 +915,7 @@ impl<'ctx> QuantizedLmHead<'ctx> {
         })
     }
 
-    /// Output rows the head GEMV runs at (padded when pruned).
+    /// Output rows the head GEMV runs at.
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -2483,7 +2484,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let mut bytes = gdn_layers * marlin_dense::repacked_bytes(QKVZ_WIDTH, HIDDEN_SIZE);
             if options.mtp_head && options.draft_head == DraftHead::W8a16 {
                 let rows = match &options.draft_vocab {
-                    Some(vocab) => vocab.padded_rows(),
+                    Some(vocab) => vocab.len(),
                     None => VOCAB_SIZE,
                 };
                 if rows == marlin_dense::padded_n(rows) {
@@ -3230,7 +3231,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         QuantizedLmHead::from_bf16_pruned(self.context, &self.stream, buffer, columns, vocab)
     }
 
-    /// Logit rows this executor's head produces: the padded pruned row
+    /// Logit rows this executor's head produces: the pruned row
     /// count for a pruned W8A16 drafter, else the full vocabulary. The
     /// verify head (`final_head`) always takes the full width.
     fn head_vocab_rows(&self) -> usize {
@@ -3238,7 +3239,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             && self.draft_head == DraftHead::W8a16
             && let Some(vocab) = &self.draft_vocab
         {
-            return vocab.padded_rows();
+            return vocab.len();
         }
         VOCAB_SIZE
     }
@@ -3895,22 +3896,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// One drafter head row's `lm_topk` candidates as token ids. A pruned
-    /// head's padding rows are copies of row 0, not tokens: they are
-    /// dropped, and the other rows map through the draft vocabulary.
+    /// One drafter head row's `lm_topk` candidates as token ids: a pruned
+    /// head's rows map through the draft vocabulary.
     fn draft_candidates(&self, logits: &[f32], rows: &[i32]) -> (Vec<f32>, Vec<i32>) {
         let vocab = self
             .draft_vocab
             .as_ref()
             .filter(|_| self.draft_head == DraftHead::W8a16);
-        logits
+        let ids = rows
             .iter()
-            .zip(rows)
-            .filter_map(|(logit, row)| match vocab {
-                Some(vocab) => Some((*logit, *vocab.ids().get(*row as usize)?)),
-                None => Some((*logit, *row)),
-            })
-            .unzip()
+            .map(|row| vocab.map_or(*row, |vocab| vocab.ids()[*row as usize]))
+            .collect();
+        (logits.to_vec(), ids)
     }
 
     pub fn committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
@@ -5662,7 +5659,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
-        // Logit row width of this head: full vocabulary, or the padded
+        // Logit row width of this head: full vocabulary, or the
         // pruned rows for a pruned W8A16 drafter (Unit XX). The logits
         // scratch is full-vocabulary sized; pruned rows pack at the
         // pruned stride from its start.
@@ -5726,7 +5723,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 HIDDEN_SIZE as u32,
             )?;
         }
-        // A pruned drafter's argmax scans the padded pruned rows and
+        // A pruned drafter's argmax scans the pruned rows and
         // returns the mapped full-vocabulary id, so every downstream
         // consumer (next draft step's embedding, verification) sees
         // full ids. Unmapped heads pass the argmax buffer itself as a
@@ -5752,7 +5749,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ],
         )?;
         // The candidates of a sampled step: the target's over the full vocabulary, a
-        // drafter's (`--draft-sampling`) over its own head rows, padding included.
+        // drafter's (`--draft-sampling`) over its own head rows.
         if self.head_topk.get()
             && let Some(topk) = &self.topk
         {

@@ -1,5 +1,23 @@
 # Status — 2026-11-05
 
+## 2026-11-17: the pruned draft head's spare rows hold real tokens (Unit YYYY, measured, no gain to see)
+
+The 119 spare rows of the pruned draft head were copies of row 0 (token id 0, `!`) and pushed real candidates out of a sampled draft's top 64. They now hold the lowest token ids the file lacks. No kernel changed. **The fix is correct and too small to measure in tok/s: it can add at most about 0.2%.** PR open, not deployed; port 18420 runs `sm80-serve-w4` as before.
+
+| 40,960 sampled draft rows on the fix build (counter, VM131) | rows | share |
+|---|---|---|
+| row 0 among the 64 candidates | 1,891 | 4.6% |
+| proposal differs from the old padding's after temperature, top-k, top-p | 162 | 0.40% |
+| a filled token is in the new proposal | 139 | 0.34% |
+| mean total variation distance between the two proposals | 0.0012 | |
+
+- **The bound:** a draft row is accepted with probability `sum(min(p, q))`, which moves by at most the distance between the two proposals: 0.0012 on average, so at most about 0.006 tokens a round, 0.2% tok/s.
+- **The paired run cannot show it.** 8 sampled thinking-on requests of 2,000 tokens per depth, live build against the fix build with the counter on: 141.3 against 136.4 tok/s at 8,416 prompt tokens (3.09 against 3.00 tokens a round), 120.7 against 121.2 at 96,172 (2.95 against 2.96). The two builds draw different replies for the same seeds (1 of 16 identical), so the difference is the replies, not the fix. Round time 21.7 against 21.9 ms and 24.1 against 24.2 ms with the counter's host work included.
+- **From the logs, before building:** token id 0 is 2,773 of 6,564,757 logged reply tokens (0.042%).
+- **Checks:** 645 Rust tests and 193 Python tests pass; restoring the old padding fails three tests; the fix build loaded on VM131 (`119 filled to 65664 rows`) and served 16 requests. Review: one round, MERGE-READY (Opus 5.5 high), wording nits applied. Worker Opus 5.5 high, on Cody's word for this unit.
+- **Also sized, not built** (Opus 5.5 high, read-only, from logs and timing files): penalty-aware drafts are worth at most +0.22% on the logged traffic (1.44% of completion tokens carry a penalty). Reusing attention selections inside a draft round has an estimated ceiling of 0 to 0.9% at 8k prompt tokens, 1.5 to 2.7% at 96k and 2.9 to 4.1% at 185k before any loss of acceptance; the drafter's kernels are not timed separately yet.
+- **Downtime:** 17:01 to 17:09Z and 17:14 to 17:22Z. Numbers: `baselines/2026-11-17-draft-head-fill.json`. The counter is on branch `t3/draft-head-fill-rows-stats`, not for merge.
+
 ## 2026-11-16: three drafts against four on sampled long-context prompts (measured, no change)
 
 `--mtp 3` and `--mtp 4` tie on single-stream sampled traffic, as they did at c8 and c16 under greedy decoding. **`--mtp 4` stays.**
@@ -187,7 +205,7 @@ The thinking splitter and the tool-call parser now react to the `</think>`, `<to
 - **Why:** with sampling on, the drafts were still the drafter's argmax and a draft was accepted only when the target's sampled token equalled it: 1.69 accepted of 4 on agent traffic, and 2.15 to 2.18 on the bench prompts against 2.30 to 2.31 under greedy decoding. A fixed draft cannot be accepted more often than the target's probability of that token.
 - **The rule:** the draft `d` is drawn from the drafter's `q`; the verify row keeps it with probability `min(1, p(d) / q(d))` and otherwise emits a draw from the normalised `max(p - q, 0)`. The emitted token has the target's distribution `p` for any `q`, and the acceptance rate is `sum(min(p, q))`.
 - **Review:** one round, MERGE-READY (Fable 5.2 high); its test gap is closed. Worker Fable 5.2 high.
-- **Not done:** `--check-topk` covers the target's head only; penalties are not applied on the drafter's side; padding rows of the pruned draft head can shorten the proposal (exact, costs acceptance).
+- **Not done:** `--check-topk` covers the target's head only; penalties are not applied on the drafter's side; padding rows of the pruned draft head can shorten the proposal (exact, costs acceptance; fixed by Unit YYYY, 2026-11-17).
 
 ## 2026-11-15: stop on `<|im_start|>`, OpenAI's context error (Unit RRRR, PR open, CPU checks only)
 

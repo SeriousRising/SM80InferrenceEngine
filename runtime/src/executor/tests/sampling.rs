@@ -303,8 +303,8 @@ fn sampled_rows_follow_the_request_and_count_only_its_committed_reply() {
 }
 
 /// Queues one drafter step's `lm_topk` downloads: each head row's leading
-/// `(row, logit)` candidates; the rest of a row is row 127 at -inf, a
-/// padding row on the pruned head and never drawn on any.
+/// `(row, logit)` candidates; the rest of a row is row 127 at -inf, never
+/// drawn.
 fn queue_drafter_topk(drafter: &mtp::BatchedMtpDrafter<'_>, rows: &[&[(i32, f32)]]) {
     let topk = drafter.executor().topk.as_ref().unwrap();
     let (mut logits, mut ids) = (Vec::new(), Vec::new());
@@ -327,7 +327,7 @@ fn queue_drafter_ids(drafter: &mtp::BatchedMtpDrafter<'_>, argmax: &[i32]) {
 }
 
 /// A batched drafter whose W8A16 head keeps five tokens, most frequent
-/// first, in 128 rows: rows 5..128 are padding.
+/// first, in 128 rows: rows 5..128 are the filled tokens 2, 4, 6, 8, 9, ...
 const DRAFT_TOKENS: [i32; 5] = [5, 3, 7, 1, 0];
 
 fn pruned_test_drafter(ctx: &Context) -> mtp::BatchedMtpDrafter<'_> {
@@ -335,7 +335,7 @@ fn pruned_test_drafter(ctx: &Context) -> mtp::BatchedMtpDrafter<'_> {
     let package = mtp_package(&records);
     let (directory, qsa) = (kernels(), qsa_kernels());
     let vocab = std::sync::Arc::new(DraftVocab::new(DRAFT_TOKENS.to_vec()).unwrap());
-    assert_eq!(vocab.padded_rows(), 128);
+    assert_eq!(vocab.len(), 128);
     let options = ExecutorOptions {
         qsa_kernels: Some(qsa.0.clone()),
         mtp_head: true,
@@ -358,8 +358,7 @@ fn pruned_test_drafter(ctx: &Context) -> mtp::BatchedMtpDrafter<'_> {
 /// With `--draft-sampling` a drafter step that has a sampled slot launches
 /// `lm_topk` straight after `lm_argmax` over the pruned head's 128 rows
 /// and nothing else new. The sampled slot's drafts are drawn from its
-/// candidates with the padding rows dropped and the others mapped to
-/// token ids, each at the absolute index of the token it stands for; its
+/// candidates mapped to token ids, the filled rows included, each at the absolute index of the token it stands for; its
 /// greedy neighbour keeps the argmax ids, and a step without a sampled
 /// slot launches what it did before.
 #[test]
@@ -405,14 +404,13 @@ fn sampled_drafter_step_adds_lm_topk_over_its_head_rows_and_draws_mapped_candida
     drafter.set_sampling(a, sampling).unwrap();
     // The absorb step: a's rows 0 and 1, b's row 2. Only a's last row is a
     // draft. Its candidates name head rows: 1 and 0 are tokens 3 and 5, rows
-    // 5 and 127 are padding, row 4 is token 0. Then three chained steps, a's
-    // row first: one candidate each, the last behind a padding row with a
-    // larger logit.
+    // 5 and 6 tie row 0 and are the filled tokens 2 and 4, row 4 is token 0.
+    // Then three chained steps, a's row first: one candidate each.
     let queue_round = |drafter: &mtp::BatchedMtpDrafter<'_>| {
         queue_drafter_ids(drafter, &[2, 2, 4]);
-        let absorbed = [(1, 1.0_f32), (0, 0.5), (5, 0.5), (127, 0.5), (4, 0.0)];
+        let absorbed = [(1, 1.0_f32), (0, 0.5), (5, 0.5), (6, 0.5), (4, 0.0)];
         queue_drafter_topk(drafter, &[&[], &absorbed, &[]]);
-        let chained: [&[(i32, f32)]; 3] = [&[(2, 0.0)], &[(3, 0.0)], &[(64, 3.0), (0, 0.0)]];
+        let chained: [&[(i32, f32)]; 3] = [&[(2, 0.0)], &[(3, 0.0)], &[(0, 0.0)]];
         for (candidates, neighbour) in chained.iter().zip([5, 6, 7]) {
             queue_drafter_ids(drafter, &[2, neighbour]);
             queue_drafter_topk(drafter, &[candidates, &[]]);
@@ -423,8 +421,8 @@ fn sampled_drafter_step_adds_lm_topk_over_its_head_rows_and_draws_mapped_candida
     let drafts = round(&mut drafter, a);
     // a's base is 1 from the first round; the two absorbed rows sit at 2 and
     // 3, so the first draft is the token at 5 and the chain follows.
-    let first = sample::draft(&[1.0, 0.5, 0.0], &[3, 5, 0], &sampling, 5).unwrap();
-    assert_eq!(first.q.len(), 3, "padding rows are no candidates");
+    let first = sample::draft(&[1.0, 0.5, 0.5, 0.5, 0.0], &[3, 5, 2, 4, 0], &sampling, 5).unwrap();
+    assert_eq!(first.q.len(), 5, "the candidates after row 0 stay in q");
     let one = |position: u64, token: i32| sample::Proposal {
         position,
         token,

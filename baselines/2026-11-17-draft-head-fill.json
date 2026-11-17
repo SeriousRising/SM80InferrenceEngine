@@ -1,0 +1,101 @@
+{
+ "date": "2026-11-17",
+ "commit": "fix build 0d3e642 (t3/draft-head-fill-rows-stats: fix 22d0847 plus the counter, SM80_DRAFT_PAD_STATS=1); baseline is the live build sm80-serve-w4 (main a8e2e80 plus PR #28)",
+ "method": "VM131 port 18420, tools on VM131 .local/tf/mtp_ab.py: 8 sampled thinking-on requests of 2,000 tokens per depth, seeds 1..8, one at a time; server flags --model-card-sampling --draft-sampling --tool-call-header-newline --thinking on --mtp 4; baseline 16:55-17:01Z on the live build, fix build 17:09-17:14Z",
+ "caveat": "the two builds draw different replies for the same seed (identical replies: 1 of 8 and 0 of 8), so tok/s and tokens a round are not paired token for token; the fix build ran with the counter on, which adds host work per draft",
+ "baseline_w4": [
+  {
+   "prompt_tokens": 8416,
+   "requests": 8,
+   "decode_tok_s": 141.3,
+   "per_request_tok_s": [
+    132.95,
+    135.85,
+    138.68,
+    140.61,
+    140.93,
+    142.2,
+    149.93,
+    150.75
+   ],
+   "rounds": 5120,
+   "accepted_per_round": 2.088,
+   "emitted_per_round": 3.088,
+   "verify_ms": 18.428,
+   "draft_ms": 3.281
+  },
+  {
+   "prompt_tokens": 96172,
+   "requests": 8,
+   "decode_tok_s": 120.7,
+   "per_request_tok_s": [
+    110.5,
+    113.35,
+    117.06,
+    117.71,
+    120.87,
+    126.7,
+    130.02,
+    133.48
+   ],
+   "rounds": 5376,
+   "accepted_per_round": 1.947,
+   "emitted_per_round": 2.947,
+   "verify_ms": 20.329,
+   "draft_ms": 3.801
+  }
+ ],
+ "fix_y4s_counter_on": [
+  {
+   "prompt_tokens": 8416,
+   "requests": 8,
+   "decode_tok_s": 136.4,
+   "per_request_tok_s": [
+    127.39,
+    131.69,
+    134.04,
+    136.57,
+    139.67,
+    140.28,
+    140.73,
+    142.34
+   ],
+   "rounds": 5120,
+   "accepted_per_round": 1.997,
+   "emitted_per_round": 2.997,
+   "verify_ms": 18.599,
+   "draft_ms": 3.294
+  },
+  {
+   "prompt_tokens": 96172,
+   "requests": 8,
+   "decode_tok_s": 121.2,
+   "per_request_tok_s": [
+    108.08,
+    115.96,
+    119.49,
+    119.59,
+    120.21,
+    125.07,
+    130.48,
+    135.15
+   ],
+   "rounds": 5376,
+   "accepted_per_round": 1.958,
+   "emitted_per_round": 2.958,
+   "verify_ms": 20.429,
+   "draft_ms": 3.81
+  }
+ ],
+ "draft_pad_stats": {
+  "rows": 40960,
+  "row0_candidate": 1891,
+  "differ": 162,
+  "tv_sum": 49.072336,
+  "tv_mean": 0.001198,
+  "filled_in_new": 139,
+  "meaning": "per sampled draft row on the fix build: row 0 (token id 0) among the 64 candidates; the proposal after temperature, top-k and top-p differs from the one the old padding would have given; total variation distance between the two; a filled token is in the new proposal"
+ },
+ "bound": "a draft row's acceptance probability is sum(min(p, q)), which moves by at most the total variation distance between the two proposals: 0.0012 on average, so at most about 0.006 tokens a round and 0.2% tok/s at these acceptance rates",
+ "logs": "token id 0 is 2,773 of 6,564,757 reply tokens (0.042%) in the saved port 18420 logs, duplicate log files left out"
+}

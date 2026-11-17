@@ -70,7 +70,7 @@ per row. The GPU repack at load, per tensor:
 
 N is padded to a multiple of 128 (Marlin's largest thread_n tile;
 repack itself needs 64, K needs 16). qkvz (16384) and both draft
-heads (248320 full vocab; pruned heads are padded to a multiple of 128 rows) need no extra padding.
+heads (248320 full vocab; pruned heads are filled to a multiple of 128 rows) need no extra padding.
 
 **What stays resident:** the originals. The Triton W8A16 path still
 serves the tuner, so repacked copies live next to them
@@ -84,9 +84,9 @@ buffer (another 42 MB) exists only during each tensor's load-time
 repack. The executor footprint budgets all of the resident part.
 
 **Draft-head restriction:** the head is repacked only when its
-padded rows are already a multiple of 128. Padding inside the
+rows are already a multiple of 128. Padding inside the
 executor would change the logit stride the argmax scans and read
-past the pruned id map. Pruned draft heads now pad to a multiple of 128 rows, so the 65,545-id file (65,664 rows) is served by Marlin; the load log names the backend. The
+past the pruned id map. Pruned draft heads fill to a multiple of 128 rows with real tokens, so the 65,545-id file (65,664 rows) is served by Marlin; the load log names the backend. The
 device test still covers a padded shape at kernel level.
 
 **Numerics:** Marlin accumulates in FP32 in a different order and

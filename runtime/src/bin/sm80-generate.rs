@@ -834,8 +834,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "verify_head": "bf16",
                 "draft_vocab": draft_vocab.as_ref().map(|vocab| json!({
                     "file": arguments.engine.draft_vocab_file.as_ref().map(|path| path.display().to_string()),
-                    "ids": vocab.len(),
-                    "padded_rows": vocab.padded_rows(),
+                    "ids": vocab.file_len(),
+                    "rows": vocab.len(),
                     "device_bytes": vocab.device_bytes(),
                 })),
                 "draft_head_additional_device_bytes": draft_head_additional_device_bytes,

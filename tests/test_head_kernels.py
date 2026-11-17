@@ -211,13 +211,13 @@ def run_w8a16_checks(gpu=False):
     print(f"w8a16_gemm: {m}x{k} by {n}x{k} matches NumPy; per-row int8 rounding matches np.rint")
 
     # Gathered (pruned) rows, Unit XX: quantizing only the gathered rows
-    # (the last id repeats the first, the GEMV-block pad) and running the
+    # (the last id repeats the first) and running the
     # GEMM at the pruned N matches the NumPy reference over weights[ids].
     ids = np.array([18, 0, 5, 18])
     gathered = weights[ids]
     g_scales = np.maximum(np.abs(gathered).max(axis=1), np.float32(1e-8)) / np.float32(127.0)
     g_quantized = np.clip(np.rint(gathered / g_scales[:, None]), -127, 127).astype(np.int8)
-    np.testing.assert_array_equal(g_quantized[3], g_quantized[0], "pad repeats the first row")
+    np.testing.assert_array_equal(g_quantized[3], g_quantized[0], "a repeated row quantizes identically")
     g_expected = bf16_bits(
         (from_bf16(activation_bits) @ g_quantized.astype(np.float32).T) * g_scales[None, :]
     )
@@ -281,12 +281,12 @@ def run_checks(gpu=False):
 
     # Mapped (pruned draft vocabulary, Unit XX): the kernel scans only the
     # kept rows and returns the full-vocabulary id through the map. The
-    # last row is a pad repeating kept row 0 with the same mapped id; it
-    # has the same logit as row 0, so the first-maximum rule keeps row 0.
+    # last row repeats kept row 0's mapped id and ties its logit, so the
+    # first-maximum rule keeps row 0.
     kept = np.array([197, 5, 88, 123456 % vocab, 3, 42], dtype=np.int32)
     pruned_rows = np.full((3, 7), -4.0, dtype=np.float32)
     pruned_rows[0, 2] = 6.0  # kept row 2 -> id 88
-    pruned_rows[1, 0] = pruned_rows[1, 6] = 9.0  # pad row 6 ties row 0 -> id 197
+    pruned_rows[1, 0] = pruned_rows[1, 6] = 9.0  # row 6 ties row 0 -> id 197
     pruned_rows[2, 4] = np.nan  # first NaN -> kept row 4 -> id 3
     pruned_rows[2, 1] = 9.0
     id_map = np.append(kept, kept[0]).astype(np.int32)
