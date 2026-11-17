@@ -211,7 +211,7 @@ def run_w8a16_checks(gpu=False):
     print(f"w8a16_gemm: {m}x{k} by {n}x{k} matches NumPy; per-row int8 rounding matches np.rint")
 
     # Gathered (pruned) rows, Unit XX: quantizing only the gathered rows
-    # (the last id repeats the first, the GEMV-block pad) and running the
+    # (the last id repeats the first) and running the
     # GEMM at the pruned N matches the NumPy reference over weights[ids].
     ids = np.array([18, 0, 5, 18])
     gathered = weights[ids]
