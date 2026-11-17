@@ -217,7 +217,7 @@ def run_w8a16_checks(gpu=False):
     gathered = weights[ids]
     g_scales = np.maximum(np.abs(gathered).max(axis=1), np.float32(1e-8)) / np.float32(127.0)
     g_quantized = np.clip(np.rint(gathered / g_scales[:, None]), -127, 127).astype(np.int8)
-    np.testing.assert_array_equal(g_quantized[3], g_quantized[0], "pad repeats the first row")
+    np.testing.assert_array_equal(g_quantized[3], g_quantized[0], "a repeated row quantizes identically")
     g_expected = bf16_bits(
         (from_bf16(activation_bits) @ g_quantized.astype(np.float32).T) * g_scales[None, :]
     )

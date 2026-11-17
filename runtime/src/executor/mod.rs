@@ -567,7 +567,7 @@ const DRAFT_VOCAB_ROW_ALIGN: usize = 128;
 /// MTP drafter's W8A16 head keeps, one per head row. The file's ids
 /// (`tools/draft_vocab.py`) take the first rows in order; the rows up to
 /// the next multiple of [`DRAFT_VOCAB_ROW_ALIGN`] hold the lowest token
-/// ids the file lacks, so every head row is a distinct real token. The
+/// ids the file lacks, so every head row is a distinct token id. The
 /// drafter maps its winning row back through these ids, so every token it
 /// emits, embeds for the next draft step, or hands to verification is a
 /// full-vocabulary id; only drafts and acceptance can change, never an

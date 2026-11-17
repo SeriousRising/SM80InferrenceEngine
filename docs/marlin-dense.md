@@ -84,7 +84,7 @@ buffer (another 42 MB) exists only during each tensor's load-time
 repack. The executor footprint budgets all of the resident part.
 
 **Draft-head restriction:** the head is repacked only when its
-padded rows are already a multiple of 128. Padding inside the
+rows are already a multiple of 128. Padding inside the
 executor would change the logit stride the argmax scans and read
 past the pruned id map. Pruned draft heads fill to a multiple of 128 rows with real tokens, so the 65,545-id file (65,664 rows) is served by Marlin; the load log names the backend. The
 device test still covers a padded shape at kernel level.

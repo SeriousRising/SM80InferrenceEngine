@@ -896,14 +896,14 @@ Mechanics (`runtime/src/executor/mod.rs`, `kernels/layer0/hc.py`):
   unmasked in blocks of 32 and dense Marlin's N tile is 128, so the
   pruned row count is a multiple of 128. The rows past the file's ids
   hold the lowest token ids the file lacks (Unit YYYY; the fill rule
-  of `tools/draft_vocab.py rank`), so every row is a distinct real
-  token that can win the argmax or be drawn as a draft. 32768 and
+  of `tools/draft_vocab.py rank`), so every row is a distinct
+  token id that can win the argmax or be drawn as a draft. 32768 and
   65536 need no fill; the 65,545-id serving file gets 119 filled
   rows. (Before Unit YYYY these rows repeated row 0 and could never
   win the argmax, but took `lm_topk` candidate slots after row 0.)
 - `lm_argmax` now takes the row count and an optional id map at run
   time (`map_ptr`, `V`, `mapped` arguments; `V` was a 248320
-  constexpr). A pruned drafter scans its padded rows with
+  constexpr). A pruned drafter scans its rows with
   `mapped=1` and the kernel returns `map[argmax]` — the
   full-vocabulary id — so the next draft step's full-vocabulary
   embedding and the verify step only ever see full ids, exactly as
