@@ -8,6 +8,7 @@ mod grid;
 mod manifest;
 mod marlin;
 mod marlin_dense;
+mod pad_stats;
 pub use marlin_dense::MarlinDenseTiles;
 pub mod mtp;
 pub mod npz;
@@ -2177,6 +2178,7 @@ pub struct Layer0Executor<'ctx> {
     mtp_head: bool,
     draft_head: DraftHead,
     draft_vocab: Option<Arc<DraftVocab>>,
+    draft_pad_stats: Option<RefCell<pad_stats::DraftPadStats>>,
     head_multi: bool,
     pipeline_payload: bool,
     dump_worst: Option<PathBuf>,
@@ -3130,6 +3132,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 mtp_head: options.mtp_head,
                 draft_head: options.draft_head,
                 draft_vocab: options.draft_vocab.clone(),
+                draft_pad_stats: options
+                    .draft_vocab
+                    .as_ref()
+                    .filter(|_| options.mtp_head && options.draft_head == DraftHead::W8a16)
+                    .and_then(|vocab| pad_stats::DraftPadStats::from_env(vocab.file_len()))
+                    .map(RefCell::new),
                 head_multi: options.head_multi,
                 pipeline_payload: options.pipeline_payload,
                 dump_worst: options.dump_worst.clone(),
@@ -4271,13 +4279,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     // A drafter row at position p holds the target's hidden row of p and
                     // the token at p + 1, so it drafts the token at p + 2: the index the
                     // target's verify row draws that token at.
-                    let (logits, ids) = self.draft_candidates(logits, ids);
-                    proposal = sample::draft(
-                        &logits,
-                        &ids,
-                        sampler.sampling(),
-                        (self.slots[slot].position + token_count as i64 + 2) as u64,
-                    );
+                    let (mapped_logits, mapped) = self.draft_candidates(logits, ids);
+                    let position = (self.slots[slot].position + token_count as i64 + 2) as u64;
+                    proposal = sample::draft(&mapped_logits, &mapped, sampler.sampling(), position);
+                    if let Some(stats) = &self.draft_pad_stats {
+                        stats.borrow_mut().record(
+                            logits,
+                            ids,
+                            &mapped,
+                            sampler.sampling(),
+                            position,
+                            proposal.as_ref(),
+                        );
+                    }
                     vec![
                         proposal
                             .as_ref()
