@@ -892,15 +892,15 @@ Mechanics (`runtime/src/executor/mod.rs`, `kernels/layer0/hc.py`):
   `quantize_w8a16_rows`, and the int8 rows, FP32 scales and an i32
   id map (pruned row -> full token id) are uploaded. The full int8
   draft head is not built when pruned.
-- **Row padding.** The `gemv_n32_k128_w4` build loads weight rows
-  unmasked in blocks of 32, so its N must be a multiple of 32. The
-  pruned row count is padded up to a multiple of 32 by repeating the
-  first kept row — weights, scale and mapped id alike. A pad row's
-  logit is therefore bit-identical to row 0's, and `lm_argmax` keeps
-  the first maximum (strict `>` update; the first NaN wins), so a
-  pad row at a later index can never win. 32768 and 65536 need no
-  padding; a ranked file whose length is not a multiple of 32 gets
-  at most 31 pad rows.
+- **Row fill.** The `gemv_n32_k128_w4` build loads weight rows
+  unmasked in blocks of 32 and dense Marlin's N tile is 128, so the
+  pruned row count is a multiple of 128. The rows past the file's ids
+  hold the lowest token ids the file lacks (Unit YYYY; the fill rule
+  of `tools/draft_vocab.py rank`), so every row is a distinct real
+  token that can win the argmax or be drawn as a draft. 32768 and
+  65536 need no fill; the 65,545-id serving file gets 119 filled
+  rows. (Before Unit YYYY these rows repeated row 0 and could never
+  win the argmax, but took `lm_topk` candidate slots after row 0.)
 - `lm_argmax` now takes the row count and an optional id map at run
   time (`map_ptr`, `V`, `mapped` arguments; `V` was a 248320
   constexpr). A pruned drafter scans its padded rows with
@@ -927,8 +927,8 @@ Memory (device, replacing the 636,692,480-byte full int8 head; the
 | pruned 64k | 65536 | 168,296,448 | 0.157 |
 | pruned 32k | 32768 | 84,148,224 | 0.078 |
 
-(Pruned bytes are rows x (2560 int8 + 4 scale + 4 id map), padded
-rows when the file length is not a multiple of 32.) The drafter's
+(Pruned bytes are rows x (2560 int8 + 4 scale + 4 id map), rows
+filled up to a multiple of 128.) The drafter's
 `DeviceFootprint.weights` budgets exactly the pruned bytes.
 
 Expected effect, unmeasured: each draft launch reads the head once
@@ -948,15 +948,15 @@ verify head is untouched, and a pruned drafter only changes which
 drafts are proposed (round splits can still shift near-ties in the
 target's own batch-shape numerics, as with any draft change).
 
-CPU evidence: `DraftVocab` validation/padding and the
+CPU evidence: `DraftVocab` validation/fill and the
 gather+quantize helper against exact expected values
 (`runtime/src/executor/tests.rs`); mock-driver tests that a pruned
-drafter budgets `device_bytes`, launches the GEMV at the padded N
+drafter budgets `device_bytes`, launches the GEMV at the pruned N
 with the gathered buffers and the argmax with the id map on every
 draft step, rejects full/pruned head mismatches, and that the final
 head still launches BF16 at the full vocabulary with an unmapped
 argmax; Triton-interpreter checks of gathered-row W8A16 GEMM vs
-NumPy and of mapped `lm_argmax` (including the pad-row tie and the
+NumPy and of mapped `lm_argmax` (including a tie with row 0 and the
 NaN rule) in `tests/test_head_kernels.py`; CLI parsing tests for
 the vocab file. No GPU timing or acceptance result is claimed.
 
@@ -1042,8 +1042,8 @@ EOF
 
 Pass: step 2 is exact or `PASS_NEAR_TIE` with the known swapped-pair
 shape; every run reports `verify_head: "bf16"` and the pruned runs
-report `draft_vocab.ids`/`padded_rows` matching the files (padded
-rows a multiple of 32). Readout vs the full runs (two controls,
+report `draft_vocab.ids`/`rows` matching the files (`rows` a
+multiple of 128; the key was `padded_rows` before Unit YYYY). Readout vs the full runs (two controls,
 SS-era reference: round ~26.9 ms, drafter GPU ~4.2 ms at the WW
 merge): adopt a pruned size only if its tok/s beats both full
 controls — i.e. the drafter saving survives its acceptance change

@@ -584,11 +584,12 @@ pub fn load_engine(
         Some(path) => {
             let vocab = load_draft_vocab(path, config.draft_vocab_size)?;
             eprintln!(
-                "draft vocabulary: {} ids ({} padded rows, {} device bytes) from {}",
+                "draft vocabulary: {} ids from {}, {} filled to {} rows ({} device bytes)",
+                vocab.file_len(),
+                path.display(),
+                vocab.len() - vocab.file_len(),
                 vocab.len(),
-                vocab.padded_rows(),
-                vocab.device_bytes(),
-                path.display()
+                vocab.device_bytes()
             );
             Some(Arc::new(vocab))
         }
@@ -677,11 +678,7 @@ pub fn load_engine(
                 config.device1,
                 config.options.draft_head.as_str(),
                 draft_vocab.as_ref().map_or_else(String::new, |vocab| {
-                    format!(
-                        " pruned to {} ids ({} rows)",
-                        vocab.len(),
-                        vocab.padded_rows()
-                    )
+                    format!(" pruned to {} ids ({} rows)", vocab.file_len(), vocab.len())
                 })
             );
             Some(MtpDrafter::new(executor, host)?)
@@ -5268,13 +5265,12 @@ mod tests {
         let file = dir.join("ids.json");
         std::fs::write(&file, "[248046, 11, 7, 42, 1000]").unwrap();
         assert_eq!(
-            load_draft_vocab(&file, None).unwrap().ids(),
+            load_draft_vocab(&file, None).unwrap().ids()[..5],
             [248046, 11, 7, 42, 1000]
         );
-        assert_eq!(
-            load_draft_vocab(&file, Some(3)).unwrap().ids(),
-            [248046, 11, 7]
-        );
+        let truncated = load_draft_vocab(&file, Some(3)).unwrap();
+        assert_eq!(truncated.file_len(), 3);
+        assert_eq!(truncated.ids()[..4], [248046, 11, 7, 0]);
         assert!(load_draft_vocab(&file, Some(6)).is_err(), "size above file");
         std::fs::write(&file, "[3, 7, 11, 248046]").unwrap();
         assert!(

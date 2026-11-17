@@ -281,12 +281,12 @@ def run_checks(gpu=False):
 
     # Mapped (pruned draft vocabulary, Unit XX): the kernel scans only the
     # kept rows and returns the full-vocabulary id through the map. The
-    # last row is a pad repeating kept row 0 with the same mapped id; it
-    # has the same logit as row 0, so the first-maximum rule keeps row 0.
+    # last row repeats kept row 0's mapped id and ties its logit, so the
+    # first-maximum rule keeps row 0.
     kept = np.array([197, 5, 88, 123456 % vocab, 3, 42], dtype=np.int32)
     pruned_rows = np.full((3, 7), -4.0, dtype=np.float32)
     pruned_rows[0, 2] = 6.0  # kept row 2 -> id 88
-    pruned_rows[1, 0] = pruned_rows[1, 6] = 9.0  # pad row 6 ties row 0 -> id 197
+    pruned_rows[1, 0] = pruned_rows[1, 6] = 9.0  # row 6 ties row 0 -> id 197
     pruned_rows[2, 4] = np.nan  # first NaN -> kept row 4 -> id 3
     pruned_rows[2, 1] = 9.0
     id_map = np.append(kept, kept[0]).astype(np.int32)

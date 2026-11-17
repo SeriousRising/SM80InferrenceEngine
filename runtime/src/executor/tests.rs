@@ -6238,29 +6238,39 @@ fn final_head_launch_tail_and_outputs() {
 }
 
 #[test]
-fn draft_vocab_validates_ids_and_pads_to_the_gemv_block() {
+fn draft_vocab_validates_ids_and_fills_the_gemv_block_with_real_tokens() {
     assert!(DraftVocab::new(vec![]).is_err());
     assert!(DraftVocab::new(vec![-1]).is_err());
     assert!(DraftVocab::new(vec![VOCAB_SIZE as i32]).is_err());
     assert!(DraftVocab::new(vec![5, 9, 5]).is_err());
-    let ids: Vec<i32> = (0..40).map(|index| 1000 + index * 7).collect();
+    // The file's ids keep rows 0..40; rows 40..128 (GEMV block 32, Marlin N tile 128) are
+    // the lowest ids the file lacks, so no head row repeats a token.
+    let ids: Vec<i32> = vec![1, 3, 0, 248_000]
+        .into_iter()
+        .chain((0..36).map(|index| 1000 + index * 7))
+        .collect();
     let vocab = DraftVocab::new(ids.clone()).unwrap();
-    assert_eq!(vocab.len(), 40);
-    assert_eq!(vocab.ids(), ids.as_slice());
-    // The pruned head pads to a multiple of 128 rows (GEMV block 32, Marlin N tile 128);
-    // pads repeat row 0.
-    assert_eq!(vocab.padded_rows(), 128);
-    let padded = vocab.padded_ids();
-    assert_eq!(&padded[..40], ids.as_slice());
-    assert!(padded[40..].iter().all(|id| *id == ids[0]));
+    assert_eq!((vocab.file_len(), vocab.len()), (40, 128));
+    assert_eq!(&vocab.ids()[..40], ids.as_slice());
+    let fills: Vec<i32> = [2].into_iter().chain(4..91).collect();
+    assert_eq!(&vocab.ids()[40..], fills.as_slice());
     assert_eq!(
         vocab.device_bytes(),
         128 * HIDDEN_SIZE + 128 * 4 + 128 * 4,
-        "int8 rows + FP32 scales + i32 id map, all padded"
+        "int8 rows + FP32 scales + i32 id map, one per row"
     );
-    let exact = DraftVocab::new((0..128).collect()).unwrap();
-    assert_eq!(exact.padded_rows(), 128);
-    assert_eq!(exact.padded_ids().len(), 128);
+    let exact = DraftVocab::new((0..128).rev().collect()).unwrap();
+    assert_eq!(
+        exact.ids(),
+        (0..128).rev().collect::<Vec<_>>(),
+        "nothing filled"
+    );
+    assert_eq!(exact.file_len(), 128);
+    let top = (VOCAB_SIZE as i32 - 3..VOCAB_SIZE as i32).collect::<Vec<_>>();
+    assert_eq!(
+        DraftVocab::new(top).unwrap().ids()[3..],
+        (0..125).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -6280,8 +6290,7 @@ fn gather_quantize_matches_quantizing_the_gathered_rows() {
         .flatten()
         .map(|value| e1::f32_to_bf16(*value))
         .collect();
-    // Gather rows 3 and 0; the third entry is a pad repeating the first
-    // gathered row, exactly as DraftVocab::padded_ids produces.
+    // Gather rows 3, 0 and 3 again: a repeated row quantizes identically.
     let mut quantized = vec![1_i8; 3 * 4];
     let mut scales = vec![0.0_f32; 3];
     quantize_gathered_w8a16_rows(&source, 4, &[3, 0, 3], &mut quantized, &mut scales).unwrap();
@@ -6291,7 +6300,7 @@ fn gather_quantize_matches_quantizing_the_gathered_rows() {
         [
             127, -127, 2, -2, // 254/2, -254/2, rint(1.5)=2, rint(-1.5)=-2
             127, 0, -2, -127, // row 0 at scale 1
-            127, -127, 2, -2, // pad == first gathered row
+            127, -127, 2, -2, // the repeat == first gathered row
         ]
     );
     // Out-of-range and shape errors are rejected, never clamped.
@@ -6922,10 +6931,10 @@ fn mtp_pruned_w8a16_head_is_budgeted_and_maps_argmax_on_the_mock() {
     };
     let mut full = load_range(&ctx, &package, &directory, &full_options).unwrap();
 
-    // 40 kept ids pad to 128 rows; the footprint budgets exactly the
+    // 40 kept ids fill to 128 rows; the footprint budgets exactly the
     // pruned head (int8 rows + scales + id map), not the full copy.
     let vocab = Arc::new(DraftVocab::new((0..40).map(|index| 100 + index).collect()).unwrap());
-    assert_eq!(vocab.padded_rows(), 128);
+    assert_eq!(vocab.len(), 128);
     let options = ExecutorOptions {
         draft_head: DraftHead::W8a16,
         draft_vocab: Some(vocab.clone()),
@@ -6999,7 +7008,7 @@ fn mtp_pruned_w8a16_head_is_budgeted_and_maps_argmax_on_the_mock() {
     for gemv in &gemvs {
         assert_eq!(gemv.grid[0], 4);
         assert_eq!(gemv.arguments[1], quantized_address);
-        assert_eq!(gemv.arguments[5], 128, "GEMV N is the padded pruned rows");
+        assert_eq!(gemv.arguments[5], 128, "GEMV N is the pruned rows");
     }
     let argmaxes: Vec<_> = launches
         .iter()
