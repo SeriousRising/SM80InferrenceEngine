@@ -1051,6 +1051,7 @@ pub(crate) mod mock {
     struct State {
         calls: Vec<Operation>,
         failures: HashMap<Operation, DriverResult>,
+        fail_upload_at: Option<DevicePointer>,
         context_history: Vec<usize>,
         resource_contexts: HashMap<usize, usize>,
         next_handle: usize,
@@ -1376,6 +1377,10 @@ pub(crate) mod mock {
         STATE.with(|state| {
             state.borrow_mut().failures.insert(operation, code);
         });
+    }
+
+    pub(crate) fn fail_upload_once_at(destination: DevicePointer) {
+        STATE.with(|state| state.borrow_mut().fail_upload_at = Some(destination));
     }
 
     fn record(operation: Operation) -> DriverResult {
@@ -1747,8 +1752,12 @@ pub(crate) mod mock {
             if context_result != 0 {
                 return context_result;
             }
-            STATE.with(|state| {
+            return STATE.with(|state| {
                 let mut state = state.borrow_mut();
+                if state.fail_upload_at == Some(destination) {
+                    state.fail_upload_at = None;
+                    return 999;
+                }
                 state.uploads.push(Upload { destination, bytes });
                 if state.record_upload_contents {
                     // SAFETY: mock callers pass a live host allocation of at least `bytes` bytes.
@@ -1756,6 +1765,7 @@ pub(crate) mod mock {
                         unsafe { std::slice::from_raw_parts(source.cast::<u8>(), bytes) }.to_vec();
                     state.upload_contents.push(contents);
                 }
+                0
             });
         }
         result

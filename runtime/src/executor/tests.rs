@@ -4541,6 +4541,167 @@ fn hybrid_step_runs_layers_0_to_3_with_the_qsa_attention_section() {
     assert_eq!(layer3.requests[0].snapshots[2].position, 2);
 }
 
+#[test]
+fn qsa_page_table_retries_rows_after_upload_or_wait_failure() {
+    const CONTEXT: usize = 1024;
+    const ROW_BYTES: u64 = (CONTEXT / PAGE * size_of::<i32>()) as u64;
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        max_context: Some(CONTEXT),
+        slots: Some(3),
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let requests = [(); 3].map(|_| executor.acquire().unwrap());
+    let [a, b, c] = requests;
+    let batch = requests.map(|request| decode(request, 1));
+    let reorder = [c, b, a].map(|request| decode(request, 1));
+    let base = executor.qsa.as_ref().unwrap().page_table.address();
+    let dirty_uploads = || {
+        mock::uploads()
+            .into_iter()
+            .filter(|upload| {
+                upload.bytes == ROW_BYTES as usize
+                    && [base, base + ROW_BYTES, base + 2 * ROW_BYTES].contains(&upload.destination)
+            })
+            .map(|upload| upload.destination)
+            .collect::<Vec<_>>()
+    };
+    executor.step(&batch).unwrap();
+    for request in requests {
+        executor.commit(request, 0).unwrap();
+    }
+    for (operation, enqueued) in [
+        ("cuMemcpyHtoDAsync", &[base][..]),
+        ("cuEventSynchronize", &[base, base + 2 * ROW_BYTES][..]),
+    ] {
+        mock::clear_uploads();
+        if operation == "cuMemcpyHtoDAsync" {
+            mock::fail_upload_once_at(base + 2 * ROW_BYTES);
+        } else {
+            mock::fail_once(Operation::EventSynchronize);
+        }
+        assert!(matches!(
+            executor.bench_step_generation(&reorder),
+            Err(ExecutorError::Cuda(CudaError::Driver { operation: failed, code: 999, .. }))
+                if failed == operation
+        ));
+        assert_eq!(dirty_uploads(), enqueued);
+        assert!(matches!(
+            executor.qsa.as_ref().unwrap().staged_page_table.as_slice(),
+            Err(CudaError::HostInFlight)
+        ));
+        executor.stream.synchronize().unwrap();
+        mock::clear_uploads();
+        executor.step(&batch).unwrap();
+        assert_eq!(dirty_uploads(), [base, base + 2 * ROW_BYTES]);
+        for request in requests {
+            executor.commit(request, 0).unwrap();
+        }
+    }
+}
+
+#[test]
+fn qsa_page_table_uploads_only_changed_compact_rows() {
+    const CONTEXT: usize = 262_144;
+    const PAGES: usize = CONTEXT / PAGE;
+    const ROW_BYTES: usize = PAGES * size_of::<i32>();
+    let mut measurements = Vec::new();
+    for cuda_graph in [false, true] {
+        let ctx = context();
+        let package = hybrid_package();
+        let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+        let options = ExecutorOptions {
+            cuda_graph,
+            max_context: Some(CONTEXT),
+            slots: Some(5),
+            ..hybrid_options(&package, &table, &qsa)
+        };
+        let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+        let a = executor.acquire().unwrap();
+        let b = executor.acquire().unwrap();
+        let c = executor.acquire().unwrap();
+        let _fourth = executor.acquire().unwrap();
+        let fork = executor.fork(a).unwrap();
+        assert_eq!(fork.slot_index(), 4);
+        let page_table = executor.qsa.as_ref().unwrap().page_table.address();
+        let mut step = |executor: &mut Layer0Executor<'_>,
+                        name,
+                        requests: &[Request],
+                        expected: &'static [(usize, usize)]| {
+            let batch: Vec<_> = requests.iter().map(|&request| decode(request, 1)).collect();
+            mock::clear_uploads();
+            mock::enable_upload_contents();
+            let timing = executor.bench_step_generation(&batch).unwrap();
+            if name == "stable" {
+                assert_eq!(timing.graph.replay, cuda_graph);
+            }
+            let mut calls = Vec::new();
+            let mut bytes = 0;
+            for (upload, contents) in mock::uploads().into_iter().zip(mock::upload_contents()) {
+                let Some(offset) = upload.destination.checked_sub(page_table) else {
+                    continue;
+                };
+                let offset = offset as usize;
+                if offset >= MAX_REQUESTS * ROW_BYTES
+                    || !offset.is_multiple_of(ROW_BYTES)
+                    || !upload.bytes.is_multiple_of(ROW_BYTES)
+                {
+                    continue;
+                }
+                let start = offset / ROW_BYTES;
+                let end = start + upload.bytes / ROW_BYTES;
+                for (request, row) in requests[start..end]
+                    .iter()
+                    .zip(contents.as_chunks::<ROW_BYTES>().0)
+                {
+                    let first = request.slot_index() * PAGES;
+                    assert!(
+                        row.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .enumerate()
+                            .all(|(page, value)| {
+                                i32::from_ne_bytes(*value) == (first + page) as i32
+                            })
+                    );
+                }
+                calls.push((start, end));
+                bytes += upload.bytes;
+            }
+            println!(
+                "graph={cuda_graph} {name}: {} page-table calls, {bytes} bytes",
+                calls.len()
+            );
+            measurements.push((cuda_graph, name, calls, expected));
+            for &request in requests {
+                executor.commit(request, 0).unwrap();
+            }
+        };
+        step(&mut executor, "cold", &[a, b, fork], &[(0, 3)][..]);
+        step(&mut executor, "stable", &[a, b, fork], &[]);
+        step(&mut executor, "shrink", &[a], &[]);
+        step(&mut executor, "regrow", &[a, b, fork], &[]);
+        step(&mut executor, "reorder", &[fork, b, a], &[(0, 1), (2, 3)]);
+        executor.release(a).unwrap();
+        let recycled = executor.acquire().unwrap();
+        assert_eq!(recycled.slot_index(), a.slot_index());
+        assert_ne!(recycled, a);
+        step(&mut executor, "recycle", &[fork, b, recycled], &[]);
+        step(
+            &mut executor,
+            "replace middle",
+            &[fork, c, recycled],
+            &[(1, 2)],
+        );
+    }
+    for (cuda_graph, name, calls, expected) in measurements {
+        assert_eq!(calls, expected, "graph={cuda_graph} {name}");
+    }
+}
+
 fn fresh_state() -> InitialState {
     fresh_state_for(&[false, false, false, true])
 }
@@ -6122,10 +6283,9 @@ fn step_driver_calls_do_not_grow_with_batch_or_tokens() {
         assert_eq!(launches, 3 * 29 + 3 + 27);
         counts.push(calls.len());
     }
-    // 117 launches, 16 uploads, 42 device copies (2 strided splits per HC mix, 2 for GDN's BA,
-    // 5 snapshot arrays per layer), and 2 event records, 1 wait and 1 elapsed-time read
-    // (the staging metadata fence and its wait are gone, Unit PP).
-    assert_eq!(counts, [179, 179, 179]);
+    // 117 launches, 15 uploads with warm page rows, 42 device copies, 2 event records,
+    // 1 wait, and 1 elapsed-time read. The device copies cover HC mix, GDN BA, and snapshots.
+    assert_eq!(counts, [178, 178, 178]);
 }
 
 #[test]
@@ -14139,14 +14299,20 @@ type StepTrace = (
     Vec<mock::DeviceCopy>,
 );
 
-fn traced<T>(step: impl FnOnce() -> T) -> (T, StepTrace) {
+fn traced<T>(page_tables: &[u64], step: impl FnOnce() -> T) -> (T, StepTrace) {
     mock::clear_launches();
     mock::clear_uploads();
     mock::clear_peer_copies();
     let output = step();
     let trace = (
         mock::launches(),
-        mock::upload_contents(),
+        // The independently prefilling run can already have the single page row resident.
+        mock::uploads()
+            .into_iter()
+            .zip(mock::upload_contents())
+            .filter(|(upload, _)| !page_tables.contains(&upload.destination))
+            .map(|(_, contents)| contents)
+            .collect(),
         mock::downloads(),
         mock::peer_copies(),
     );
@@ -14318,11 +14484,16 @@ fn fork_or_solo_run(peer: bool, verify: bool, closed: bool, fork: bool) -> ForkR
         source_traces: Vec::new(),
         source_positions: Vec::new(),
     };
+    let page_tables: Vec<_> = [generator.rank0_executor(), generator.rank1_executor()]
+        .iter()
+        .filter_map(|executor| executor.qsa.as_ref())
+        .map(|qsa| qsa.page_table.address())
+        .collect();
     let step = |generator: &mut generate::BatchedGenerator<'_, '_>,
                 request: generate::BatchedRequest,
                 kind: usize|
      -> (Vec<i32>, StepTrace) {
-        traced(|| match kind {
+        traced(&page_tables, || match kind {
             0 => vec![
                 generator
                     .prefill_chunk_mtp(request, &[5, 6, 7])
@@ -14549,8 +14720,17 @@ fn batched_mtp_drafter_fork_copies_base_position_and_isolates_slots() {
             drafter.committed_position(target).unwrap(),
         )];
         let mut traces = Vec::new();
+        let page_table = [drafter
+            .executor()
+            .qsa
+            .as_ref()
+            .unwrap()
+            .page_table
+            .address()];
         for (request, ids) in [(target, [6, 7]), (source, [1, 2]), (target, [3, 4])] {
-            let (_, trace) = traced(|| drafter.absorb(request, &ids, &multi(2)).unwrap());
+            let (_, trace) = traced(&page_table, || {
+                drafter.absorb(request, &ids, &multi(2)).unwrap()
+            });
             traces.push(trace);
             for request in [target, source] {
                 observed.push((

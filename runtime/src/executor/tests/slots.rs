@@ -163,6 +163,7 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// GPUs): the scratch allocation's size and, on select launches, the shared memory and the
 /// `scratch_stride` argument are the only trace inputs that changed (the re-review reproduced
 /// both sets of digests from the two sets of constants).
+/// Updated for QSA page-row reuse. Disabling reuse reproduces all four previous digests.
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
@@ -183,10 +184,10 @@ fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     assert_eq!(
         digests,
         [
-            18041193562508612545,
-            14296198241571662810,
-            15069992994299339896,
-            7405524779453606727
+            10664014972620469361,
+            13816022575160523170,
+            10542248150288987598,
+            6780061225081570294
         ]
     );
 }

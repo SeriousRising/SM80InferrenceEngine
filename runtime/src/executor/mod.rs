@@ -3983,6 +3983,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             return Err(error);
         }
+        self.confirm_qsa_page_rows(batch);
         self.collect_outputs(batch)
     }
 
@@ -4658,6 +4659,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let wait_started = Instant::now();
             end.synchronize()?;
             let wait_seconds = wait_started.elapsed().as_secs_f64();
+            self.confirm_qsa_page_rows(batch);
             let timed_kernels = std::mem::take(&mut *self.timed_kernels.borrow_mut());
             let kernels = timed_kernels
                 .iter()
@@ -5163,9 +5165,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         let qsa_started = Instant::now();
         if let Some(qsa) = &mut self.qsa {
             let pages = qsa.max_context / PAGE;
+            let mut dirty_rows = [false; MAX_REQUESTS];
             let mut token = 0;
             qsa.max_position = 0;
-            for (request_index, decode) in batch.iter().enumerate() {
+            for (request_index, (decode, dirty)) in batch.iter().zip(&mut dirty_rows).enumerate() {
                 let slot_index = decode.request.slot_index();
                 let first = self.slots[slot_index].position + 1;
                 for offset in 0..decode.token_count() {
@@ -5175,12 +5178,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     token += 1;
                 }
                 qsa.staged_request_slot.as_mut_slice()?[request_index] = slot_index as i32;
-                for (page, target) in qsa.staged_page_table.as_mut_slice()?
-                    [request_index * pages..(request_index + 1) * pages]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    *target = (slot_index * pages + page) as i32;
+                *dirty = qsa.confirmed_page_slots[request_index] != Some(slot_index);
+                if *dirty {
+                    for (page, target) in qsa.staged_page_table.as_mut_slice()?
+                        [request_index * pages..(request_index + 1) * pages]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *target = (slot_index * pages + page) as i32;
+                    }
                 }
             }
             self.stream.copy_from_host_prefix_async(
@@ -5193,11 +5199,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &qsa.request_slot,
                 batch.len(),
             )?;
-            self.stream.copy_from_host_prefix_async(
-                &qsa.staged_page_table,
-                &qsa.page_table,
-                batch.len() * pages,
-            )?;
+            let mut end = 0;
+            for rows in dirty_rows[..batch.len()].chunk_by(|a, b| a == b) {
+                let start = end;
+                end += rows.len();
+                if rows[0] {
+                    qsa.confirmed_page_slots[start..end].fill(None);
+                    self.stream.copy_from_host_subrange_async(
+                        &qsa.staged_page_table,
+                        &qsa.page_table,
+                        start * pages..end * pages,
+                    )?;
+                }
+            }
         }
         stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
         if let Some(ple) = &mut self.ple {
@@ -5347,6 +5361,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             (stage_started.elapsed().as_secs_f64() - stage.named_seconds() - ple_seconds).max(0.0);
         self.stage_timing = stage;
         Ok(compact as u32)
+    }
+
+    fn confirm_qsa_page_rows(&mut self, batch: &[DecodeRequest]) {
+        if let Some(qsa) = &mut self.qsa {
+            for (slot, decode) in qsa.confirmed_page_slots.iter_mut().zip(batch) {
+                *slot = Some(decode.request.slot_index());
+            }
+        }
     }
 
     /// Uploads flattened injections into the scratch slots `launch_step` reads.
@@ -8491,6 +8513,9 @@ struct QsaScratch<'ctx> {
     positions: DeviceBuffer<'ctx, i32>,
     request_slot: DeviceBuffer<'ctx, i32>,
     page_table: DeviceBuffer<'ctx, i32>,
+    // Rows depend on the physical slot, even when it is recycled for a new request.
+    // Only the existing step fence confirms copies. Failed steps leave attempted rows unknown.
+    confirmed_page_slots: [Option<usize>; MAX_REQUESTS],
     staged_positions: PinnedBuffer<'ctx, i32>,
     staged_request_slot: PinnedBuffer<'ctx, i32>,
     staged_page_table: PinnedBuffer<'ctx, i32>,
@@ -8529,6 +8554,7 @@ impl<'ctx> QsaScratch<'ctx> {
             positions: ctx.allocate(flat)?,
             request_slot: ctx.allocate(MAX_REQUESTS)?,
             page_table: ctx.allocate(MAX_REQUESTS * max_context / PAGE)?,
+            confirmed_page_slots: [None; MAX_REQUESTS],
             staged_positions: ctx.allocate_pinned(flat)?,
             staged_request_slot: ctx.allocate_pinned(MAX_REQUESTS)?,
             staged_page_table: ctx.allocate_pinned(MAX_REQUESTS * max_context / PAGE)?,

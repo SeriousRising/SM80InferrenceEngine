@@ -1275,6 +1275,47 @@ impl<'ctx> Stream<'ctx> {
         Ok(())
     }
 
+    /// Copies the same element range in both buffers. Multiple reads of the pinned
+    /// source may be in flight, and it stays immutable until all reads complete.
+    pub(crate) fn copy_from_host_subrange_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, T>,
+        destination: &DeviceBuffer<'ctx, T>,
+        range: std::ops::Range<usize>,
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        let limit = source.len.min(destination.len);
+        if range.is_empty() || range.end > limit {
+            return Err(CudaError::InvalidLength {
+                what: "host copy subrange",
+                expected: limit,
+                actual: range.end,
+            });
+        }
+        let offset = range.start * size_of::<T>();
+        let source_pointer = (source.allocation.allocation.pointer.get() as usize)
+            .checked_add(offset)
+            .ok_or(CudaError::SizeOverflow("pinned source pointer"))?;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add(offset as u64)
+            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        self.inner.context.driver.copy_host_to_device(
+            destination_pointer,
+            source_pointer as *mut std::ffi::c_void,
+            range.len() * size_of::<T>(),
+            self.inner.handle.get(),
+        )?;
+        source.allocation.submit();
+        self.inner.submit([
+            Resource::Device(Rc::clone(&destination.allocation)),
+            Resource::Host(Rc::clone(&source.allocation)),
+        ]);
+        Ok(())
+    }
+
     /// Copies one typed device buffer from a byte range of shared pinned staging. The source may
     /// already have other reads in flight; mutable access stays blocked until they complete.
     pub fn copy_from_host_bytes_async<T: Element>(
