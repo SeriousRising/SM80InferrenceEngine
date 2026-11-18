@@ -35,9 +35,9 @@ use tokio::task::JoinHandle;
 
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::openai::{
-    ApiError, ChatRequest, PrefixDetokenizer, SamplingPolicy, Usage, chunk_json, completion_json,
-    models_json, parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json,
-    usage_chunk_json, with_reasoning,
+    ApiError, ChatRequest, SamplingPolicy, Usage, chunk_json, completion_json, models_json,
+    parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json, usage_chunk_json,
+    with_reasoning,
 };
 use super::thinking::{self, Part, ReplyStream};
 use super::tokenizer::{Tokenizer, TokenizerError, unmark};
@@ -305,17 +305,14 @@ fn tokenizer_api_error(what: &str, error: TokenizerError) -> ApiError {
     }
 }
 
-/// Bounded-window incremental detokenization: one decode per committed
-/// batch (MTP round / decode step) over at most the last
-/// `DETOK_WINDOW_MAX` ids, instead of one whole-prefix decode per token.
-/// Text for ids before the window (`head`) is committed only after a
-/// segment decode verifies as an exact prefix of the window decode, so
-/// a character split across the commit boundary just defers the commit.
+/// Incremental detokenization over a sliding token window. A segment is
+/// committed only after its decode verifies as an exact prefix of the
+/// window decode. The committed head is tracked by its byte length.
 /// `finish` does one authoritative whole-prefix decode.
 struct WindowDetokenizer {
-    head: String,
+    head_bytes: usize,
     start: usize,
-    prefix: PrefixDetokenizer,
+    emitted_len: usize,
     decode_time: Duration,
     decode_calls: usize,
 }
@@ -326,9 +323,9 @@ const DETOK_WINDOW_MAX: usize = 32;
 impl WindowDetokenizer {
     fn new() -> Self {
         Self {
-            head: String::new(),
+            head_bytes: 0,
             start: 0,
-            prefix: PrefixDetokenizer::default(),
+            emitted_len: 0,
             decode_time: Duration::ZERO,
             decode_calls: 0,
         }
@@ -351,7 +348,8 @@ impl WindowDetokenizer {
         tokenizer: &mut dyn Tokenizer,
         ids: &[i32],
     ) -> Result<String, TokenizerError> {
-        let mut window = self.decode_timed(tokenizer, &ids[self.start..])?;
+        let offset = self.head_bytes;
+        let window = self.decode_timed(tokenizer, &ids[self.start..])?;
         if ids.len() - self.start > DETOK_WINDOW_MAX {
             let mut commit = ids.len() - self.start - DETOK_WINDOW_KEEP;
             // A split multi-byte character at the commit point makes the
@@ -370,18 +368,27 @@ impl WindowDetokenizer {
                     commit -= 1;
                     continue;
                 }
-                if let Some(rest) = window.strip_prefix(&segment) {
-                    let rest = rest.to_owned();
-                    self.head.push_str(&segment);
+                if window.starts_with(&segment) {
+                    self.head_bytes += segment.len();
                     self.start += commit;
-                    window = rest;
                     break;
                 }
                 commit -= 1;
             }
         }
-        let full = format!("{}{window}", self.head);
-        Ok(self.prefix.push(&full, false))
+        Ok(self.emit_delta(window.trim_end_matches('\u{fffd}'), offset))
+    }
+
+    fn emit_delta(&mut self, ready: &str, offset: usize) -> String {
+        let end = offset + ready.len();
+        if end <= self.emitted_len {
+            return String::new();
+        }
+        // The committed head before this decode ends at or before the cursor.
+        // A rewrite can put the old cursor inside a character in the new decode.
+        let from = ready.ceil_char_boundary(self.emitted_len - offset);
+        self.emitted_len = end;
+        ready[from..].to_owned()
     }
 
     /// Final whole-prefix decode; returns (full text, unstreamed tail).
@@ -391,7 +398,7 @@ impl WindowDetokenizer {
         ids: &[i32],
     ) -> Result<(String, String), TokenizerError> {
         let text = self.decode_timed(tokenizer, ids)?;
-        let tail = self.prefix.push(&text, true);
+        let tail = self.emit_delta(&text, 0);
         Ok((text, tail))
     }
 }
@@ -2523,7 +2530,7 @@ mod tests {
         let mut ids: Vec<i32> = bytes.iter().map(|byte| i32::from(*byte)).collect();
         ids.push(crate::serve::tokenizer::MOCK_EOS);
         let expected = String::from_utf8_lossy(&bytes).into_owned();
-        for batch_size in [1, 3, 4, 5] {
+        for batch_size in [1, 3, 4, 5, 33, 64, 128] {
             let mut tokenizer = MockTokenizer::default();
             let mut detokenizer = WindowDetokenizer::new();
             let mut so_far: Vec<i32> = Vec::new();
