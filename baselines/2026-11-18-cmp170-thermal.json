@@ -1,6 +1,6 @@
 {
  "host": "VM131, stock release executable and service arguments on a private port",
- "method": "Same loaded process, same 96k prompt and output cap. Two distinct short requests evict the cached target before each trial. Cooling uses idle time. Heating uses ordinary unrelated native prefills. Three pairs alternate trial order. Temperatures and throttle reasons come from the driver. Timings are request-start through first content. Individual processes, hardware settings and clocks are otherwise left in place.",
+ "method": "Same loaded process, same 96k prompt and output cap. Two distinct short requests evict the cached target before each trial. Cooling uses idle time. A hot trial can add up to two unrelated 96k prefills when necessary. The three hot trials added one, zero and two, respectively. Three pairs alternate trial order. Temperatures and throttling counters come from the driver. Timings are request start through first text.",
  "program": {
   "unit": "reference-again-thermal",
   "code": 0,
@@ -32,6 +32,7 @@
     65,
     62
    ],
+   "additional_heating_prefills": 0,
    "whole_invocation_driver_event_durations": [
     {
      "gpu": 0,
@@ -198,6 +199,7 @@
     83,
     78
    ],
+   "additional_heating_prefills": 1,
    "whole_invocation_driver_event_durations": [
     {
      "gpu": 0,
@@ -364,6 +366,7 @@
     84,
     81
    ],
+   "additional_heating_prefills": 0,
    "whole_invocation_driver_event_durations": [
     {
      "gpu": 0,
@@ -530,6 +533,7 @@
     65,
     61
    ],
+   "additional_heating_prefills": 0,
    "whole_invocation_driver_event_durations": [
     {
      "gpu": 0,
@@ -696,6 +700,7 @@
     65,
     60
    ],
+   "additional_heating_prefills": 0,
    "whole_invocation_driver_event_durations": [
     {
      "gpu": 0,
@@ -862,6 +867,7 @@
     84,
     81
    ],
+   "additional_heating_prefills": 2,
    "whole_invocation_driver_event_durations": [
     {
      "gpu": 0,

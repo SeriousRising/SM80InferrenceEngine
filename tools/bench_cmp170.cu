@@ -1,5 +1,6 @@
 // CUDA-event measurements for the two GPU pipeline ranks. Build with
-// nvcc -O3 -arch=sm_80 tools/bench_cmp170.cu -lcublas -o bench-cmp170.
+// nvcc -O3 -arch=sm_80 tools/bench_cmp170.cu -lcublas -o bench-cmp170
+// Run ./bench-cmp170 --execute on the two idle cards to collect samples.
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>
@@ -98,7 +99,16 @@ static void gemm(int gpu, int m, int n, int k, cudaStream_t stream, cublasHandle
     CHECK(cudaFree(b));
     CHECK(cudaFree(c));
 }
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--help") == 0)) {
+        std::puts("Dry run. Use --execute to measure pinned host transfers, local and peer copies, "
+                  "and BF16 GEMMs on two GPUs.");
+        return 0;
+    }
+    if (argc != 2 || std::strcmp(argv[1], "--execute") != 0) {
+        std::fprintf(stderr, "Usage: %s [--execute]\n", argv[0]);
+        return 2;
+    }
     int devices;
     CHECK(cudaGetDeviceCount(&devices));
     if (devices != 2) {

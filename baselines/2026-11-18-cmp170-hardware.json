@@ -1506,5 +1506,27 @@
         "hardware_slowdown_temperature_c": 95.0
       }
     ]
+  },
+  "benchmark_library_resolution": {
+    "binaries": [
+      "bench-cmp170",
+      "bench-cmp170-receiver"
+    ],
+    "resolved_library_files": [
+      "/usr/lib/x86_64-linux-gnu/libcublas.so.12.0.2.224",
+      "/usr/lib/x86_64-linux-gnu/libcublasLt.so.12.0.2.224"
+    ],
+    "package": "libcublas12:amd64",
+    "package_version": "12.0.2.224~12.0.1-4build4"
+  },
+  "published_cli_verification": {
+    "command": "bench-cmp170 --execute",
+    "source_sha256": "aaa054c378e516fddf3ccc6aa010be6ea0b41395246c1c1e55b15371e3c190dd",
+    "executable_sha256": "067e36e775afb55e1854a3f6500ba5f9888782ecfe6e0a129a527a4749a439d4",
+    "device_count": 2,
+    "matched_event_sample_matrix": 266,
+    "verified_copy_and_gemm_outputs": true,
+    "exit_code": 0,
+    "dry_run_without_visible_devices": true
   }
 }

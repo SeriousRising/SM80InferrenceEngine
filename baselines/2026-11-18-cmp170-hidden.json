@@ -25,7 +25,7 @@
    ]
   }
  ],
- "method": "Two fresh native processes, matched prompts and caps at the same workload position. Rows give reference then candidate. Decode rates use (completion tokens - 1)/(end - first nonempty content). On a zero-hit first request, effective input tokens/s divides the prompt length by client request-start to first content, including admission, encoding and the first output. Five greedy pairs per depth, with a separate fixed-seed pair in the 128-token matrix. Cache hits, every generated token ID, prompt and text digests, and finish reasons must agree.",
+ "method": "Two fresh native processes received matched prompts and caps at the same workload positions. Rows give reference then candidate. First text is the first nonempty streamed reasoning_content or content, timed from the client request start including admission and encoding. The greedy gate runs with thinking disabled. For the sampled 128-token control the first text can be reasoning. Decode rates use (completion tokens - 1)/(end - first text). The zero-hit input rate divides prompt tokens by the time to first text. There are five greedy pairs per depth and a separate fixed-seed pair in the 128-token matrix. Cache hits, every generated token ID, prompt and text digests, and finish reasons must agree.",
  "ordered_cells": {
   "pairs": 24,
   "ids_per_arm": 3072,
@@ -2409,5 +2409,246 @@
     ]
    }
   }
- ]
+ ],
+ "serial_prefill": {
+  "method": "Both processes have pipeline prefill overlap disabled. A greedy 8k and seed-26 96k prompt each run cold and immediately repeat. The initial 8k warmup and two-member start group also match. This smaller control checks both execution routes.",
+  "executables": [
+   {
+    "epoch": 1795042874.5112753,
+    "action": "start-test",
+    "pid": 1757330,
+    "label": "hidden-serial-host",
+    "binary_sha256": "4d5b13dc203a8df0906d7d223030c1e0e84a1cb1ff4000ca0be7d06ab338034b",
+    "trial_overrides": [
+     "--bench-mtp-prefill-hidden",
+     "host",
+     "--bench-overlap-prefill",
+     "off"
+    ],
+    "qsa_manifest_sha256": "a6fed8e3c6ca48db910ea87a0d0acdebe7735ccc903968c123780652d4739b73"
+   },
+   {
+    "epoch": 1795043523.0663319,
+    "action": "start-test",
+    "pid": 1763081,
+    "label": "hidden-serial-device",
+    "binary_sha256": "4d5b13dc203a8df0906d7d223030c1e0e84a1cb1ff4000ca0be7d06ab338034b",
+    "trial_overrides": [
+     "--bench-mtp-prefill-hidden",
+     "device",
+     "--bench-overlap-prefill",
+     "off"
+    ],
+    "qsa_manifest_sha256": "a6fed8e3c6ca48db910ea87a0d0acdebe7735ccc903968c123780652d4739b73"
+   }
+  ],
+  "paths": {
+   "hidden-serial-host": {
+    "path": "host",
+    "first_flattened_absorb_rows": 80
+   },
+   "hidden-serial-device": {
+    "path": "device",
+    "first_flattened_absorb_rows": 80
+   }
+  },
+  "warmup_ids_per_arm": 256,
+  "group": {
+   "hidden-serial-host": [
+    {
+     "index": 0,
+     "prompt_tokens": 2523,
+     "output_tokens": 128,
+     "ids_sha256": "53db579760b72970b4935966a369b714ab3e2a0ef064d75f06d91e92e2dd5dd3",
+     "finish": "length",
+     "cached_tokens": 0,
+     "text_sha256": "cfda6168a9185e75c13898a8989f8cdd2f78ac75f2ac25683d490ca9a25f202a",
+     "first_s": 2.525859049987048
+    },
+    {
+     "index": 1,
+     "prompt_tokens": 2525,
+     "output_tokens": 128,
+     "ids_sha256": "f0ea834dbb1b7d05128e483acf7509e1f035d0bd9e56a6a87fed85948f18349d",
+     "finish": "length",
+     "cached_tokens": 0,
+     "text_sha256": "85b292c1ba1a775f5d01f5bfbfb8ad62dcf78ad83a71439921479b82407c8a8a",
+     "first_s": 2.52570762403775
+    }
+   ],
+   "hidden-serial-device": [
+    {
+     "index": 0,
+     "prompt_tokens": 2523,
+     "output_tokens": 128,
+     "ids_sha256": "53db579760b72970b4935966a369b714ab3e2a0ef064d75f06d91e92e2dd5dd3",
+     "finish": "length",
+     "cached_tokens": 0,
+     "text_sha256": "cfda6168a9185e75c13898a8989f8cdd2f78ac75f2ac25683d490ca9a25f202a",
+     "first_s": 2.4277493119006976
+    },
+    {
+     "index": 1,
+     "prompt_tokens": 2525,
+     "output_tokens": 128,
+     "ids_sha256": "f0ea834dbb1b7d05128e483acf7509e1f035d0bd9e56a6a87fed85948f18349d",
+     "finish": "length",
+     "cached_tokens": 0,
+     "text_sha256": "85b292c1ba1a775f5d01f5bfbfb8ad62dcf78ad83a71439921479b82407c8a8a",
+     "first_s": 2.4275689590722322
+    }
+   ]
+  },
+  "ordered_ids_per_arm": 512,
+  "rows": [
+   {
+    "case": "8k:0:greedy",
+    "stage": "first",
+    "ref": {
+     "prompt_tokens": 8380,
+     "prompt_ids_sha256": "e722ec285384b97083c563fab4fd968763c2e33ffc5955e25b9b6db4521da12a",
+     "output_ids_sha256": "926ee01d0fd6608f28993ca7fa35140dc64e048604e4193f09384a71a9c5cbc8",
+     "text_sha256": "70b247969584b3d466c6e9f2c44635743799cf479f63bffb7f566acd6d1cf6d2",
+     "completion_tokens": 128,
+     "cached_tokens": 0,
+     "finish_reason": "length",
+     "first_s": 8.703489616978914,
+     "headers_s": 0.023111110902391374,
+     "total_s": 9.669792682980187,
+     "decode_tok_s": 131.428745771808,
+     "rounds": [],
+     "epoch_start": 1795043390.3030229,
+     "epoch_end": 1795043399.9728181
+    },
+    "new": {
+     "prompt_tokens": 8380,
+     "prompt_ids_sha256": "e722ec285384b97083c563fab4fd968763c2e33ffc5955e25b9b6db4521da12a",
+     "output_ids_sha256": "926ee01d0fd6608f28993ca7fa35140dc64e048604e4193f09384a71a9c5cbc8",
+     "text_sha256": "70b247969584b3d466c6e9f2c44635743799cf479f63bffb7f566acd6d1cf6d2",
+     "completion_tokens": 128,
+     "cached_tokens": 0,
+     "finish_reason": "length",
+     "first_s": 8.380273571936414,
+     "headers_s": 0.02372942795045674,
+     "total_s": 9.339252210920677,
+     "decode_tok_s": 132.43256401885725,
+     "rounds": [],
+     "epoch_start": 1795044032.3444264,
+     "epoch_end": 1795044041.6836812
+    }
+   },
+   {
+    "case": "8k:0:greedy",
+    "stage": "repeat",
+    "ref": {
+     "prompt_tokens": 8380,
+     "prompt_ids_sha256": "e722ec285384b97083c563fab4fd968763c2e33ffc5955e25b9b6db4521da12a",
+     "output_ids_sha256": "926ee01d0fd6608f28993ca7fa35140dc64e048604e4193f09384a71a9c5cbc8",
+     "text_sha256": "70b247969584b3d466c6e9f2c44635743799cf479f63bffb7f566acd6d1cf6d2",
+     "completion_tokens": 128,
+     "cached_tokens": 8320,
+     "finish_reason": "length",
+     "first_s": 0.0933602110017091,
+     "headers_s": 0.024562239996157587,
+     "total_s": 1.022930430015549,
+     "decode_tok_s": 136.622277050497,
+     "rounds": [
+      "sm80-serve: batched MTP acceptance after 256 request-rounds (last 256): mean accepted 1.863/4, mean emitted 2.863 tokens/round; per round call (256 calls, 1.00 requests each): verify 18.49 ms, draft 2.67 ms, gap to next 0.01 ms; verify phases ms: r0 stage 1.04, ple gather 0.66, dequant 0.01, upload 0.01, enqueue 0.12, gpu 8.88, wait 8.79, payload 0.00; peer 0.03; r1 stage 0.05, enqueue 0.09, gpu 8.29, wait 8.30; argmax 0.01, multi 0.00, accept 0.00, commits 0.07/0.05; pipeline (75 concurrent steps): step 11.79 ms, device0 10.46 ms, device1 11.43 ms, overlap 10.10 ms; draft phases ms: glue 0.06, stage 0.16, enqueue 0.06, wait 2.32, download 0.05, commit 0.00"
+     ],
+     "epoch_start": 1795043399.9742944,
+     "epoch_end": 1795043400.997227
+    },
+    "new": {
+     "prompt_tokens": 8380,
+     "prompt_ids_sha256": "e722ec285384b97083c563fab4fd968763c2e33ffc5955e25b9b6db4521da12a",
+     "output_ids_sha256": "926ee01d0fd6608f28993ca7fa35140dc64e048604e4193f09384a71a9c5cbc8",
+     "text_sha256": "70b247969584b3d466c6e9f2c44635743799cf479f63bffb7f566acd6d1cf6d2",
+     "completion_tokens": 128,
+     "cached_tokens": 8320,
+     "finish_reason": "length",
+     "first_s": 0.09171488205902278,
+     "headers_s": 0.02518081502057612,
+     "total_s": 1.019003884983249,
+     "decode_tok_s": 136.9583803965136,
+     "rounds": [
+      "sm80-serve: batched MTP acceptance after 256 request-rounds (last 256): mean accepted 1.863/4, mean emitted 2.863 tokens/round; per round call (256 calls, 1.00 requests each): verify 18.40 ms, draft 2.65 ms, gap to next 0.01 ms; verify phases ms: r0 stage 0.98, ple gather 0.61, dequant 0.01, upload 0.01, enqueue 0.11, gpu 8.86, wait 8.78, payload 0.00; peer 0.03; r1 stage 0.05, enqueue 0.09, gpu 8.29, wait 8.29; argmax 0.02, multi 0.00, accept 0.00, commits 0.07/0.05; pipeline (75 concurrent steps): step 11.74 ms, device0 10.40 ms, device1 11.40 ms, overlap 10.07 ms; draft phases ms: glue 0.04, stage 0.16, enqueue 0.06, wait 2.32, download 0.05, commit 0.00"
+     ],
+     "epoch_start": 1795044041.6851332,
+     "epoch_end": 1795044042.7041392
+    }
+   },
+   {
+    "case": "96k:5:sample",
+    "stage": "first",
+    "ref": {
+     "prompt_tokens": 96176,
+     "prompt_ids_sha256": "f67bf86ba54957d0e4d5a3aadb93d38526ce9f9b8f737efb056186bf9d07b6ee",
+     "output_ids_sha256": "5b9468a124849b0b9cbe80f4c501a0e239051ae039fbbc64e675d313327a3e15",
+     "text_sha256": "9f8a68b126cb2b868eae70b3a45a2b0f60be5c190cf282f5ec066d56a9f95ed5",
+     "completion_tokens": 128,
+     "cached_tokens": 0,
+     "finish_reason": "length",
+     "first_s": 118.26626981399022,
+     "headers_s": 0.24965513008646667,
+     "total_s": 119.19784161204007,
+     "decode_tok_s": 136.32872985835573,
+     "rounds": [],
+     "epoch_start": 1795043401.275347,
+     "epoch_end": 1795043520.473191
+    },
+    "new": {
+     "prompt_tokens": 96176,
+     "prompt_ids_sha256": "f67bf86ba54957d0e4d5a3aadb93d38526ce9f9b8f737efb056186bf9d07b6ee",
+     "output_ids_sha256": "5b9468a124849b0b9cbe80f4c501a0e239051ae039fbbc64e675d313327a3e15",
+     "text_sha256": "9f8a68b126cb2b868eae70b3a45a2b0f60be5c190cf282f5ec066d56a9f95ed5",
+     "completion_tokens": 128,
+     "cached_tokens": 0,
+     "finish_reason": "length",
+     "first_s": 116.55418657092378,
+     "headers_s": 0.24572345695924014,
+     "total_s": 117.49263029696885,
+     "decode_tok_s": 135.33043748421775,
+     "rounds": [],
+     "epoch_start": 1795044042.9885063,
+     "epoch_end": 1795044160.4811387
+    }
+   },
+   {
+    "case": "96k:5:sample",
+    "stage": "repeat",
+    "ref": {
+     "prompt_tokens": 96176,
+     "prompt_ids_sha256": "f67bf86ba54957d0e4d5a3aadb93d38526ce9f9b8f737efb056186bf9d07b6ee",
+     "output_ids_sha256": "5b9468a124849b0b9cbe80f4c501a0e239051ae039fbbc64e675d313327a3e15",
+     "text_sha256": "9f8a68b126cb2b868eae70b3a45a2b0f60be5c190cf282f5ec066d56a9f95ed5",
+     "completion_tokens": 128,
+     "cached_tokens": 96160,
+     "finish_reason": "length",
+     "first_s": 0.2958665220066905,
+     "headers_s": 0.25731187604833394,
+     "total_s": 1.1916103389812633,
+     "decode_tok_s": 141.78160942148608,
+     "rounds": [],
+     "epoch_start": 1795043520.4799547,
+     "epoch_end": 1795043521.6715665
+    },
+    "new": {
+     "prompt_tokens": 96176,
+     "prompt_ids_sha256": "f67bf86ba54957d0e4d5a3aadb93d38526ce9f9b8f737efb056186bf9d07b6ee",
+     "output_ids_sha256": "5b9468a124849b0b9cbe80f4c501a0e239051ae039fbbc64e675d313327a3e15",
+     "text_sha256": "9f8a68b126cb2b868eae70b3a45a2b0f60be5c190cf282f5ec066d56a9f95ed5",
+     "completion_tokens": 128,
+     "cached_tokens": 96160,
+     "finish_reason": "length",
+     "first_s": 0.29621208796743304,
+     "headers_s": 0.2580236350186169,
+     "total_s": 1.1891218069940805,
+     "decode_tok_s": 142.2316246467129,
+     "rounds": [],
+     "epoch_start": 1795044160.488095,
+     "epoch_end": 1795044161.6772187
+    }
+   }
+  ]
+ }
 }
