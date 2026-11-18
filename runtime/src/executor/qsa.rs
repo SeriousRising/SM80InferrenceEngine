@@ -25,6 +25,12 @@ pub const MAX_SPLITS: u32 = 16;
 /// candidate capacity (checked against the manifest at load).
 pub const SELECT_GROUP: usize = 16;
 pub const SELECT_CANDIDATES: usize = 8192;
+pub(super) const SELECT_TILE: u32 = 2048;
+pub(super) const SELECT_MAX_CONTEXT: usize = 65_536 * COMPRESS_RATIO;
+pub(super) const SELECT_TILES: &str = "qsa_select_tiles";
+pub(super) const SELECT_JOIN: &str = "qsa_select_join";
+pub(super) const SELECT_PACK: &str = "qsa_select_pack";
+pub(super) const PARALLEL_KERNEL_NAMES: [&str; 3] = [SELECT_TILES, SELECT_JOIN, SELECT_PACK];
 const LOWRANK: usize = 320;
 const DOWN_INJECT_ROWS: usize = 336;
 const EXPERTS: usize = 512;
@@ -100,6 +106,28 @@ pub(crate) fn qsa_expected_arguments(
         ("scratch_ptr", "*fp32"),
         ("scratch_stride", "i32"),
     ];
+    const TILES: &[(&str, &str)] = &[
+        ("scores", "*fp32"),
+        ("score_stride", "i32"),
+        ("positions", "*i32"),
+        ("runs", "*i64"),
+        ("run_stride", "i32"),
+    ];
+    const JOIN: &[(&str, &str)] = &[
+        ("positions", "*i32"),
+        ("source", "*i64"),
+        ("source_stride", "i32"),
+        ("target", "*i64"),
+        ("target_stride", "i32"),
+        ("span", "i32"),
+    ];
+    const PACK: &[(&str, &str)] = &[
+        ("positions", "*i32"),
+        ("source", "*i64"),
+        ("source_stride", "i32"),
+        ("output", "*i32"),
+        ("span", "i32"),
+    ];
     const ATTENTION: &[(&str, &str)] = &[
         ("q_ptr", "*bf16"),
         ("qkv_ptr", "*bf16"),
@@ -128,6 +156,9 @@ pub(crate) fn qsa_expected_arguments(
         "qsa_index_ring_write" => Some(RING_WRITE),
         "qsa_index_scores" => Some(SCORES),
         "qsa_select" => Some(SELECT),
+        SELECT_TILES => Some(TILES),
+        SELECT_JOIN => Some(JOIN),
+        SELECT_PACK => Some(PACK),
         "qsa_attention" | "qsa_attention_split" => Some(ATTENTION),
         "qsa_attention_merge" => Some(MERGE),
         _ => None,
@@ -158,6 +189,7 @@ pub enum Buffer {
     Scores,
     Selection,
     SelectScratch,
+    SelectRuns(usize),
     PartialOut,
     PartialLse,
     Gated,
@@ -242,6 +274,44 @@ pub fn select_scratch_stride(max_context: usize) -> usize {
     SELECT_CANDIDATES + (max_context / COMPRESS_RATIO).div_ceil(SELECT_GROUP)
 }
 
+/// The exact selector launch shape. A tree bucket covers every staged row.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Selector {
+    Single,
+    Parallel { leaves: u32 },
+}
+
+pub(super) fn visible_blocks(position: u32) -> u32 {
+    (position + 1) / COMPRESS_RATIO as u32
+}
+
+impl Selector {
+    pub(super) fn for_visible(enabled: bool, visible: u32) -> Self {
+        if enabled
+            && visible > BLOCK_TOPK as u32
+            && visible <= (SELECT_MAX_CONTEXT / COMPRESS_RATIO) as u32
+        {
+            Self::Parallel {
+                leaves: visible.div_ceil(SELECT_TILE).next_power_of_two().max(2),
+            }
+        } else {
+            Self::Single
+        }
+    }
+
+    pub(super) fn scratch_elements(self, rows: usize) -> [usize; 2] {
+        let strides = match self {
+            Self::Single => [0, 0],
+            Self::Parallel { leaves } => parallel_strides(leaves),
+        };
+        strides.map(|stride| rows * stride as usize * BLOCK_TOPK)
+    }
+}
+
+fn parallel_strides(leaves: u32) -> [u32; 2] {
+    [leaves, if leaves > 2 { leaves / 2 } else { 0 }]
+}
+
 fn invalid(reason: &str) -> ExecutorError {
     ExecutorError::InvalidBatch(reason.to_owned())
 }
@@ -249,6 +319,13 @@ fn invalid(reason: &str) -> ExecutorError {
 /// The attention section of a step: the qkv/indexer GEMM through o_proj, reading `AttnInput`
 /// and writing `AttnOutput`.
 pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
+    attention_ops_with_selector(step, Selector::Single)
+}
+
+pub(super) fn attention_ops_with_selector(
+    step: &QsaStep,
+    selector: Selector,
+) -> Result<Vec<Op>, ExecutorError> {
     let (m, b) = (step.tokens, step.requests);
     if !(1..=MAX_REQUESTS as u32).contains(&b) || m < b || m > MAX_FLAT_ROWS as u32 {
         return Err(invalid(
@@ -350,7 +427,7 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
         ];
         launch(&mut ops, "qsa_index_ring_write", 1, args);
     }
-    let max_visible = (step.max_position + 1) / COMPRESS_RATIO as u32;
+    let max_visible = visible_blocks(step.max_position);
     // Rows within the budget select every block without reading scores.
     if max_visible as usize > BLOCK_TOPK {
         let mut args = vec![Buf(B::IndexQuery), Buf(B::Compressed)];
@@ -370,15 +447,70 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
         };
         launch(&mut ops, "qsa_index_scores", score_rows, args);
     }
-    let args = vec![
-        Buf(B::Scores),
-        scores_stride,
-        Buf(B::Positions),
-        Buf(B::Selection),
-        Buf(B::SelectScratch),
-        I32(select_scratch_stride(step.max_context as usize) as i32),
-    ];
-    launch(&mut ops, "qsa_select", 1, args);
+    match selector {
+        Selector::Single => launch(
+            &mut ops,
+            "qsa_select",
+            1,
+            vec![
+                Buf(B::Scores),
+                scores_stride,
+                Buf(B::Positions),
+                Buf(B::Selection),
+                Buf(B::SelectScratch),
+                I32(select_scratch_stride(step.max_context as usize) as i32),
+            ],
+        ),
+        Selector::Parallel { leaves } => {
+            let strides = parallel_strides(leaves).map(|stride| stride as i32);
+            let mut source = 0;
+            launch(
+                &mut ops,
+                SELECT_TILES,
+                leaves,
+                vec![
+                    Buf(B::Scores),
+                    scores_stride,
+                    Buf(B::Positions),
+                    Buf(B::SelectRuns(source)),
+                    I32(strides[source]),
+                ],
+            );
+            let mut span = SELECT_TILE as i32;
+            let mut tiles = leaves;
+            while tiles > 2 {
+                let target = 1 - source;
+                tiles /= 2;
+                launch(
+                    &mut ops,
+                    SELECT_JOIN,
+                    tiles,
+                    vec![
+                        Buf(B::Positions),
+                        Buf(B::SelectRuns(source)),
+                        I32(strides[source]),
+                        Buf(B::SelectRuns(target)),
+                        I32(strides[target]),
+                        I32(span),
+                    ],
+                );
+                source = target;
+                span *= 2;
+            }
+            launch(
+                &mut ops,
+                SELECT_PACK,
+                1,
+                vec![
+                    Buf(B::Positions),
+                    Buf(B::SelectRuns(source)),
+                    I32(strides[source]),
+                    Buf(B::Selection),
+                    I32(span),
+                ],
+            );
+        }
+    }
     let mut attention = vec![
         Buf(B::Query),
         Buf(B::Qkv),

@@ -35,6 +35,10 @@ pub(crate) struct KernelArgument {
 }
 
 impl KernelManifest {
+    pub(super) fn is_native_cuda(&self) -> bool {
+        self.native_cuda
+    }
+
     pub(crate) fn parse(text: &str) -> Result<Self, ExecutorError> {
         let manifest = Self::parse_any(text)?;
         // Layer-0 builds have 18 kernels, PLE, MoE alignment, the final-head argmax, two
@@ -147,6 +151,13 @@ fn compiled_kernel(
         .map(|argument| {
             let argument = object(argument, "hidden argument")?;
             let hidden_name = string(required(argument, "name")?, "hidden.name")?;
+            if let Some(kind) = argument.get("type")
+                && string(kind, "hidden.type")? != "*i8"
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "{name} has an invalid hidden argument type for {hidden_name}"
+                )));
+            }
             // Scratch-using kernels would need a per-launch buffer the executor does not allocate yet.
             if number(required(argument, "bytes")?, "hidden.bytes")? != 0 {
                 return Err(ExecutorError::Manifest(format!(
