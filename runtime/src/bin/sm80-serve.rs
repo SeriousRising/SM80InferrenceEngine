@@ -408,7 +408,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             .with_thinking_budget(budget),
                         ) as Box<dyn sm80_runtime::serve::BatchedEngine>,
                         Box::new(MockTokenizer::default())
-                            as Box<dyn sm80_runtime::serve::Tokenizer>,
+                            as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                         Box::new(MockTokenizer::default())
                             as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                     ))
@@ -465,9 +465,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let pipeline_decode = arguments.pipeline_decode;
         (
             spawn_worker_batched(move || {
-                // Two helper processes (Unit MMM): admission encoding
-                // keeps one on the engine thread; detokenization owns
-                // the other on its own thread.
+                // Load both helpers before the engine so bad commands fail fast.
+                // Each helper moves to its serving thread after startup.
                 let mut tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 let detok_tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 // Only the flag asks the helper for ids.
@@ -491,7 +490,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 )?;
                 Ok((
                     engine,
-                    Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
+                    Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                     Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                 ))
             })
@@ -504,12 +503,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let config = arguments.engine.clone();
         (
             spawn_worker(eos, move || {
-                // Two helper processes (Unit QQQ, as in batched mode
-                // since Unit MMM): admission encoding keeps one on the
-                // engine thread; detokenization owns the other on its
-                // own thread. Both spawn before the (slow) engine load
-                // so a bad --tokenizer-command fails in seconds, not
-                // after it.
+                // Load both helpers before the engine so bad commands fail fast.
+                // Serial prompt encoding remains on the engine thread.
                 let tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 let detok_tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
                 let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;

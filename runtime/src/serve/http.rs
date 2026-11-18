@@ -1,9 +1,10 @@
 //! HTTP front door for sm80-serve: a tokio/hyper server whose chat
 //! requests are handed to one dedicated worker thread that owns the
-//! engine and the admission tokenizer. By default the engine is
+//! engine. By default the engine is
 //! single-sequence and requests run one at a time; with
 //! `--max-batch > 1` the batched worker (`spawn_worker_batched`)
-//! decodes up to that many requests together. Either way a dedicated
+//! decodes up to that many requests together and uses a separate prompt
+//! encoder thread. Either way a dedicated
 //! detokenization thread owns decode and SSE event delivery, so the
 //! engine thread never waits on the tokenizer between rounds (Unit
 //! MMM batched, Unit QQQ serial), and up to `max_queued` more wait
@@ -35,9 +36,9 @@ use tokio::task::JoinHandle;
 
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::openai::{
-    ApiError, ChatRequest, PrefixDetokenizer, SamplingPolicy, Usage, chunk_json, completion_json,
-    models_json, parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json,
-    usage_chunk_json, with_reasoning,
+    ApiError, ChatRequest, Message, PrefixDetokenizer, SamplingPolicy, Usage, chunk_json,
+    completion_json, models_json, parse_chat_request, sse_done, sse_event, tokenize_json,
+    tool_call_json, usage_chunk_json, with_reasoning,
 };
 use super::thinking::{self, Part, ReplyStream};
 use super::tokenizer::{Tokenizer, TokenizerError, unmark};
@@ -154,9 +155,41 @@ struct Job {
     tokenize_only: bool,
 }
 
+/// One coalescing wake channel for job arrival, tokenizer replies and disconnects.
+#[derive(Clone)]
+struct WakeOnDrop(std_mpsc::SyncSender<()>);
+
+impl WakeOnDrop {
+    fn signal(&self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+struct WakingSender<T> {
+    // Fields drop in order: the scheduler must see disconnection when woken.
+    tx: std_mpsc::Sender<T>,
+    wake: Option<WakeOnDrop>,
+}
+
+impl<T> WakingSender<T> {
+    fn send(&self, item: T) -> Result<(), ()> {
+        self.tx.send(item).map_err(|_| ())?;
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
+        Ok(())
+    }
+}
+
 /// Handle to the worker thread; submit through the HTTP server.
 pub struct WorkerHandle {
-    jobs: std_mpsc::Sender<Job>,
+    jobs: Arc<WakingSender<Job>>,
     inflight: Arc<AtomicUsize>,
     /// Set once the engine has failed fatally (executor error or worker
     /// panic). A mid-step executor error can leave a slot with an
@@ -230,7 +263,7 @@ where
                     return;
                 }
             };
-            let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer);
+            let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer, None);
             let mut next_id: u64 = 1;
             let mut fatal = false;
             while let Ok(job) = rx.recv() {
@@ -281,7 +314,7 @@ where
     };
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(WorkerHandle {
-            jobs: tx,
+            jobs: Arc::new(WakingSender { tx, wake: None }),
             inflight,
             dead,
             thread: Some(thread),
@@ -782,7 +815,7 @@ impl DetokState {
 fn run_detok_loop(
     rx: std_mpsc::Receiver<DetokMsg>,
     tokenizer: &mut dyn Tokenizer,
-    notices: std_mpsc::Sender<DetokNotice>,
+    notices: WakingSender<DetokNotice>,
 ) {
     let mut states: HashMap<u64, DetokState> = HashMap::new();
     for message in rx {
@@ -928,6 +961,7 @@ fn run_detok_loop(
 /// Spawns the detokenization thread and its two channels.
 fn spawn_detok_thread(
     mut tokenizer: Box<dyn Tokenizer + Send>,
+    wake: Option<WakeOnDrop>,
 ) -> (
     std_mpsc::Sender<DetokMsg>,
     std_mpsc::Receiver<DetokNotice>,
@@ -936,7 +970,14 @@ fn spawn_detok_thread(
     let (msg_tx, msg_rx) = std_mpsc::channel::<DetokMsg>();
     let (notice_tx, notice_rx) = std_mpsc::channel::<DetokNotice>();
     let thread = std::thread::spawn(move || {
-        run_detok_loop(msg_rx, tokenizer.as_mut(), notice_tx);
+        run_detok_loop(
+            msg_rx,
+            tokenizer.as_mut(),
+            WakingSender {
+                tx: notice_tx,
+                wake,
+            },
+        );
     });
     (msg_tx, notice_rx, thread)
 }
@@ -949,16 +990,17 @@ enum AdmitOutcome {
     Fatal(ApiError),
 }
 
-/// The batched form of `run_job`'s prelude: cancelled/tokenizer/
-/// validation outcomes stay per-job HTTP errors (sent before `Started`
-/// would go out), then the job is submitted to the scheduler.
 fn admit_job(
-    job: Job,
+    encoded: EncodedJob,
     id: u64,
     engine: &mut dyn BatchedEngine,
-    tokenizer: &mut dyn Tokenizer,
     detok: &std_mpsc::Sender<DetokMsg>,
 ) -> AdmitOutcome {
+    let EncodedJob {
+        job,
+        prompt_ids,
+        started,
+    } = encoded;
     let Job {
         request,
         events,
@@ -971,20 +1013,7 @@ fn admit_job(
         let _ = send(Event::Aborted);
         return AdmitOutcome::Rejected;
     }
-    let started = Instant::now();
-    let (prompt_ids, max_tokens) = match encode_and_fit(tokenizer, &request, |prompt, cap| {
-        engine.validate(prompt, cap)
-    }) {
-        Ok(fitted) => fitted,
-        Err(error) => {
-            let _ = send(Event::Failed(error));
-            return AdmitOutcome::Rejected;
-        }
-    };
     let prompt_tokens = prompt_ids.len();
-    if !send(Event::Started { prompt_tokens }) {
-        return AdmitOutcome::Rejected;
-    }
     if request.sampling.temperature > 0.0 {
         // Carries the seed drawn for a request that sent none, so a reply can be reproduced.
         eprintln!(
@@ -995,7 +1024,7 @@ fn admit_job(
     match engine.submit_request(GroupMember {
         id,
         prompt_ids,
-        max_tokens,
+        max_tokens: request.max_tokens,
         sampling: request.sampling,
         thinking: request.thinking,
     }) {
@@ -1020,6 +1049,7 @@ fn admit_job(
                 let _ = send(Event::Failed(error.clone()));
                 return AdmitOutcome::Fatal(error);
             }
+            let _ = send(Event::Started { prompt_tokens });
             AdmitOutcome::Active(Box::new(ActiveJob { id, cancel }))
         }
         Err(error) if error.status == 400 => {
@@ -1033,196 +1063,368 @@ fn admit_job(
     }
 }
 
-/// A start-group member that has arrived: tokenized and validated,
-/// parked in the worker until its whole group is there.
-struct WaitingMember {
-    job: Job,
-    index: usize,
-    prompt_ids: Vec<i64>,
-    started: Instant,
-}
-
 const MEMBER_GONE: &str = "a start group member disconnected before the group started";
 
 /// Jobs taken off the channel between two scheduler steps, so a client
 /// looping on `/tokenize` cannot keep the engine from stepping.
 const JOBS_PER_STEP: usize = 16;
 
-fn fail_members(members: &[WaitingMember], error: &ApiError) {
-    for member in members {
-        let _ = member.job.events.send(Event::Failed(error.clone()));
+struct PromptInput {
+    messages: Vec<Message>,
+    tools: Vec<Value>,
+    kwargs: Option<Value>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct PromptOutput {
+    ids: Option<Result<Vec<i64>, TokenizerError>>,
+    tools: Vec<Value>,
+}
+
+/// The scheduler owns the backlog and sends one prompt at a time. Its
+/// HTTP reservation can be released on cancellation or group expiry while
+/// the single outstanding helper call runs to its own timeout.
+struct PromptEncoder {
+    inputs: std_mpsc::SyncSender<PromptInput>,
+    outputs: std_mpsc::Receiver<PromptOutput>,
+    pending: Option<u64>,
+}
+
+impl PromptEncoder {
+    fn spawn(mut tokenizer: Box<dyn Tokenizer + Send>, wake: WakeOnDrop) -> Self {
+        let (inputs, work) = std_mpsc::sync_channel::<PromptInput>(1);
+        let (results, outputs) = std_mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            // Drop the result sender before waking on exit, including on panic.
+            let wake = wake;
+            let results = results;
+            for input in work {
+                let ids = (!input.cancel.load(Ordering::Relaxed)).then(|| {
+                    tokenizer.encode_chat(&input.messages, &input.tools, input.kwargs.as_ref())
+                });
+                if results
+                    .try_send(PromptOutput {
+                        ids,
+                        tools: input.tools,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                wake.signal();
+            }
+        });
+        Self {
+            inputs,
+            outputs,
+            pending: None,
+        }
+    }
+
+    fn dispatch(&mut self, queue: &mut VecDeque<Queued>) -> Result<(), ApiError> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        let Some(waiting) = queue
+            .iter_mut()
+            .flat_map(Queued::jobs_mut)
+            .filter(|waiting| matches!(waiting.prompt, PromptState::Unencoded))
+            .min_by_key(|waiting| waiting.ticket)
+        else {
+            return Ok(());
+        };
+        let request = &mut waiting.job.request;
+        let input = PromptInput {
+            messages: std::mem::take(&mut request.messages),
+            tools: std::mem::take(&mut request.tools),
+            kwargs: request.chat_template_kwargs.take(),
+            cancel: waiting.job.cancel.clone(),
+        };
+        self.inputs.try_send(input).map_err(|_| encoder_gone())?;
+        self.pending = Some(waiting.ticket);
+        waiting.prompt = PromptState::Encoding;
+        Ok(())
+    }
+
+    fn take_result(&mut self) -> Result<Option<(u64, PromptOutput)>, ApiError> {
+        match self.outputs.try_recv() {
+            Ok(result) => Ok(Some((
+                self.pending.take().expect("one prompt dispatched"),
+                result,
+            ))),
+            Err(std_mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std_mpsc::TryRecvError::Disconnected) => Err(encoder_gone()),
+        }
     }
 }
 
-/// Fails every waiting group that can no longer start: a member's
-/// client is gone, or the group is still incomplete at its deadline.
-/// A complete group waits for its slots as long as it takes.
-fn fail_dead_groups(queue: &mut VecDeque<Queued>, group_wait: Duration) {
-    let now = Instant::now();
-    queue.retain(|entry| {
-        let Queued::Group {
-            key,
-            count,
-            deadline,
-            members,
-        } = entry
-        else {
-            return true;
-        };
-        let gone = |member: &WaitingMember| member.job.cancel.load(Ordering::Relaxed);
-        let error = if members.iter().any(gone) {
-            ApiError::bad_request(MEMBER_GONE)
-        } else if members.len() < *count && now >= *deadline {
-            ApiError::bad_request(format!(
-                "start group {key:?} timed out: {} of {count} members arrived within {group_wait:?}",
-                members.len()
-            ))
-        } else {
-            return true;
-        };
-        fail_members(members, &error);
-        false
-    });
+fn encoder_gone() -> ApiError {
+    ApiError::unavailable("prompt encoding thread is not running")
 }
 
-/// What waits between the job channel and the scheduler, in arrival
-/// order. A start group sits where its first member arrived and is
-/// admitted whole once it is complete and `count` slots are free.
+enum PromptState {
+    Unencoded,
+    Encoding,
+    Ready(Vec<i64>),
+}
+
+struct WaitingJob {
+    job: Job,
+    ticket: u64,
+    started: Instant,
+    prompt: PromptState,
+}
+
+struct EncodedJob {
+    job: Job,
+    prompt_ids: Vec<i64>,
+    started: Instant,
+}
+
+impl WaitingJob {
+    fn into_encoded(self) -> EncodedJob {
+        let PromptState::Ready(prompt_ids) = self.prompt else {
+            unreachable!("only validated prompts can be admitted");
+        };
+        EncodedJob {
+            job: self.job,
+            prompt_ids,
+            started: self.started,
+        }
+    }
+}
+
+/// An incomplete group is skipped for admission. Once all members
+/// arrive it holds its first member's place until encoding and slots
+/// are ready. Tokenize requests never enter engine admission.
 enum Queued {
-    Single(Job),
+    Single(WaitingJob),
+    Tokenize(WaitingJob),
     Group {
         key: String,
         count: usize,
         deadline: Instant,
-        members: Vec<WaitingMember>,
+        members: Vec<WaitingJob>,
     },
 }
 
 impl Queued {
-    fn ready(&self) -> bool {
+    fn jobs(&self) -> &[WaitingJob] {
         match self {
-            Self::Single(_) => true,
-            Self::Group { count, members, .. } => members.len() == *count,
+            Self::Single(job) | Self::Tokenize(job) => std::slice::from_ref(job),
+            Self::Group { members, .. } => members,
+        }
+    }
+
+    fn jobs_mut(&mut self) -> &mut [WaitingJob] {
+        match self {
+            Self::Single(job) | Self::Tokenize(job) => std::slice::from_mut(job),
+            Self::Group { members, .. } => members,
+        }
+    }
+
+    fn admission_slots(&self) -> Option<usize> {
+        match self {
+            Self::Single(_) => Some(1),
+            Self::Group { members, count, .. } if members.len() == *count => Some(*count),
+            _ => None,
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Group {
+                count,
+                members,
+                deadline,
+                ..
+            } if members.len() < *count => Some(*deadline),
+            _ => None,
         }
     }
 }
 
-/// Takes one job off the channel: answers a tokenize job, parks a
-/// start-group member with its group, queues anything else untouched.
-fn enqueue_job(
-    mut job: Job,
-    engine: &dyn BatchedEngine,
-    tokenizer: &mut dyn Tokenizer,
-    queue: &mut VecDeque<Queued>,
-    group_wait: Duration,
-) {
-    let Some(start) = job.request.start_group.clone() else {
-        if job.tokenize_only {
-            let request = &job.request;
-            let _ = job.events.send(
-                match tokenizer.encode_chat(
-                    &request.messages,
-                    &request.tools,
-                    request.chat_template_kwargs.as_ref(),
-                ) {
-                    Ok(ids) => Event::Tokenized(ids),
-                    Err(error) => Event::Failed(tokenizer_api_error("tokenization", error)),
-                },
-            );
+fn discard_dead_jobs(queue: &mut VecDeque<Queued>, group_wait: Duration) {
+    let now = Instant::now();
+    queue.retain(|entry| {
+        let gone = entry.jobs().iter().any(|waiting| waiting.job.cancel.load(Ordering::Relaxed));
+        let error = match entry {
+            Queued::Group { .. } if gone => ApiError::bad_request(MEMBER_GONE),
+            Queued::Group { key, count, members, .. }
+                if entry.deadline().is_some_and(|deadline| now >= deadline) =>
+            {
+                ApiError::bad_request(format!(
+                    "start group {key:?} timed out: {} of {count} members arrived within {group_wait:?}",
+                    members.len()
+                ))
+            }
+            _ if gone => {
+                let _ = entry.jobs()[0].job.events.send(Event::Aborted);
+                return false;
+            }
+            _ => return true,
+        };
+        fail_waiting(entry, &error);
+        false
+    });
+}
+
+fn fail_waiting(entry: &Queued, error: &ApiError) {
+    for waiting in entry.jobs() {
+        let _ = waiting.job.events.send(Event::Failed(error.clone()));
+    }
+}
+
+fn enqueue_job(job: Job, ticket: u64, queue: &mut VecDeque<Queued>, group_wait: Duration) {
+    let started = Instant::now();
+    let start = job.request.start_group.clone();
+    let waiting = WaitingJob {
+        job,
+        ticket,
+        started,
+        prompt: PromptState::Unencoded,
+    };
+    let Some(start) = start else {
+        queue.push_back(if waiting.job.tokenize_only {
+            Queued::Tokenize(waiting)
         } else {
-            queue.push_back(Queued::Single(job));
-        }
+            Queued::Single(waiting)
+        });
         return;
     };
-    let fail = |error: ApiError| {
-        let _ = job.events.send(Event::Failed(error));
-    };
-    // First, so a retry of a group whose clients left is not refused
-    // for an index its dead predecessor still holds.
-    fail_dead_groups(queue, group_wait);
-    let position = queue
-        .iter()
-        .position(|entry| matches!(entry, Queued::Group { key, .. } if *key == start.id));
-    if let Some(Queued::Group { count, members, .. }) = position.map(|at| &queue[at]) {
-        if *count != start.count {
-            return fail(ApiError::bad_request(format!(
-                "start_group.count {} disagrees with the group's first member ({count})",
-                start.count
-            )));
-        }
-        if members.iter().any(|member| member.index == start.index) {
-            return fail(ApiError::bad_request(format!(
-                "start_group.index {} is already taken in group {:?}",
-                start.index, start.id
-            )));
+    // A retry must not find an index its dead predecessor still holds.
+    discard_dead_jobs(queue, group_wait);
+    for entry in queue.iter_mut() {
+        if let Queued::Group {
+            key,
+            count,
+            members,
+            ..
+        } = entry
+            && *key == start.id
+        {
+            let error = if *count != start.count {
+                ApiError::bad_request(format!(
+                    "start_group.count {} disagrees with the group's first member ({count})",
+                    start.count
+                ))
+            } else if members
+                .iter()
+                .any(|member| group_index(&member.job) == start.index)
+            {
+                ApiError::bad_request(format!(
+                    "start_group.index {} is already taken in group {:?}",
+                    start.index, start.id
+                ))
+            } else {
+                members.push(waiting);
+                return;
+            };
+            let _ = waiting.job.events.send(Event::Failed(error));
+            return;
         }
     }
-    let started = Instant::now();
-    let fitted = encode_and_fit(tokenizer, &job.request, |prompt, cap| {
-        engine.validate(prompt, cap)
+    queue.push_back(Queued::Group {
+        key: start.id,
+        count: start.count,
+        deadline: started + group_wait,
+        members: vec![waiting],
     });
-    let (prompt_ids, max_tokens) = match fitted {
-        Ok(fitted) => fitted,
-        Err(error) => {
-            // The group cannot complete without this member.
-            if let Some(Queued::Group { members, .. }) = position.and_then(|at| queue.remove(at)) {
-                // The other members' own prompts fit, so they must not be
-                // told to shorten them: neither the code nor OpenAI's
-                // sentence, which gateways match on, reaches them.
-                let too_long = error.code == "context_length_exceeded";
-                let cause = ApiError {
-                    message: if too_long {
-                        format!(
-                            "start group {:?} failed: member {}'s prompt does not fit the context",
-                            start.id, start.index
-                        )
-                    } else {
-                        format!(
-                            "start group {:?} failed: member {} was rejected: {}",
-                            start.id, start.index, error.message
-                        )
-                    },
-                    code: if too_long {
-                        "invalid_request_error"
-                    } else {
-                        error.code
-                    },
-                    ..error.clone()
-                };
-                fail_members(&members, &cause);
-            }
-            return fail(error);
+}
+
+fn group_index(job: &Job) -> usize {
+    job.request
+        .start_group
+        .as_ref()
+        .expect("group member")
+        .index
+}
+
+fn finish_encoding(
+    queue: &mut VecDeque<Queued>,
+    ticket: u64,
+    output: PromptOutput,
+    engine: &dyn BatchedEngine,
+) {
+    let Some(ids) = output.ids else {
+        return;
+    };
+    let Some((position, member)) = queue.iter().enumerate().find_map(|(position, entry)| {
+        entry
+            .jobs()
+            .iter()
+            .position(|job| job.ticket == ticket)
+            .map(|member| (position, member))
+    }) else {
+        // The request or its group can leave while the helper is busy. A
+        // retry with the same group id owns a different ticket.
+        return;
+    };
+    let ids = ids.map_err(|error| tokenizer_api_error("tokenization", error));
+    if let Queued::Tokenize(_) = &queue[position] {
+        let entry = queue.remove(position).expect("position just found");
+        let _ = entry.jobs()[0].job.events.send(match ids {
+            Ok(ids) => Event::Tokenized(ids),
+            Err(error) => Event::Failed(error),
+        });
+        return;
+    }
+    let waiting = &mut queue[position].jobs_mut()[member];
+    match ids.and_then(|ids| {
+        let cap = fit_max_tokens(waiting.job.request.max_tokens, |cap| {
+            engine.validate(ids.len(), cap)
+        })?;
+        Ok((ids, cap))
+    }) {
+        Ok((ids, cap)) => {
+            waiting.job.request.tools = output.tools;
+            waiting.job.request.max_tokens = cap;
+            waiting.prompt = PromptState::Ready(ids);
         }
-    };
-    job.request.max_tokens = max_tokens;
-    let member = WaitingMember {
-        job,
-        index: start.index,
-        prompt_ids,
-        started,
-    };
-    match position.map(|at| &mut queue[at]) {
-        Some(Queued::Group { members, .. }) => members.push(member),
-        _ => queue.push_back(Queued::Group {
-            key: start.id,
-            count: start.count,
-            deadline: started + group_wait,
-            members: vec![member],
-        }),
+        Err(error) => {
+            let entry = queue.remove(position).expect("position just found");
+            let _ = entry.jobs()[member]
+                .job
+                .events
+                .send(Event::Failed(error.clone()));
+            if let Queued::Group { key, members, .. } = entry {
+                let index = group_index(&members[member].job);
+                // Only the rejected member should get a context-length
+                // error. Gateways use its code and wording to trim prompts.
+                let cause = if error.code == "context_length_exceeded" {
+                    ApiError::bad_request(format!(
+                        "start group {key:?} failed: member {index}'s prompt does not fit the context"
+                    ))
+                } else {
+                    ApiError {
+                        message: format!(
+                            "start group {key:?} failed: member {index} was rejected: {}",
+                            error.message
+                        ),
+                        ..error
+                    }
+                };
+                for (position, waiting) in members.iter().enumerate() {
+                    if position != member {
+                        let _ = waiting.job.events.send(Event::Failed(cause.clone()));
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Submits a complete start group as one unit. `Ok` lists the admitted
 /// jobs (none when the group was refused); `Err` is a dead engine.
 fn admit_group(
-    mut members: Vec<WaitingMember>,
+    mut members: Vec<EncodedJob>,
     next_id: &mut u64,
     engine: &mut dyn BatchedEngine,
     detok: &std_mpsc::Sender<DetokMsg>,
 ) -> Result<Vec<ActiveJob>, ApiError> {
     // Replies depend on a request's slot and batch row (near-tie rounding),
     // so index order, not arrival order, keeps a group reproducible.
-    members.sort_by_key(|member| member.index);
+    members.sort_by_key(|member| group_index(&member.job));
     let hints: Vec<usize> = members
         .iter()
         .flat_map(|member| member.job.request.shared_prefixes.iter().copied())
@@ -1250,7 +1452,9 @@ fn admit_group(
         })
         .collect();
     if let Err(error) = engine.submit_group(submitted, &hints) {
-        fail_members(&members, &error);
+        for member in &members {
+            let _ = member.job.events.send(Event::Failed(error.clone()));
+        }
         return if error.status == 400 {
             Ok(Vec::new())
         } else {
@@ -1301,23 +1505,14 @@ fn fail_all(actives: Vec<ActiveJob>, detok: &std_mpsc::Sender<DetokMsg>, error: 
     true
 }
 
-/// Batched worker loop: drain the job channel into a local queue
-/// (tokenize jobs are answered there, start-group members wait there
-/// for their group, at most `group_wait`), admit from the queue in
-/// arrival order up to engine capacity, then alternate
-/// scheduler steps with cancel sweeps and detok-notice sweeps. Token
-/// events are grouped per request per step and forwarded to the
-/// detokenization thread; this thread never calls `decode`, so the
-/// next scheduler step starts as soon as the forwards are queued
-/// (Unit MMM). Admission still tokenizes the prompt here, on its own
-/// tokenizer instance — one encode per request, not per token. Jobs
-/// past capacity stay in the queue (their `Started` — and HTTP
-/// response — waits, exactly like queueing behind the single running
-/// request today). Returns true when the engine died fatally.
+/// Only the scheduler mutates admission state; helper threads wake it
+/// with results. With no active steps, the next wake or group deadline
+/// drives the loop.
 fn run_batched_loop(
     rx: std_mpsc::Receiver<Job>,
+    wakes: std_mpsc::Receiver<()>,
     engine: &mut dyn BatchedEngine,
-    tokenizer: &mut dyn Tokenizer,
+    mut encoder: PromptEncoder,
     detok: &std_mpsc::Sender<DetokMsg>,
     notices: &std_mpsc::Receiver<DetokNotice>,
     group_wait: Duration,
@@ -1325,86 +1520,105 @@ fn run_batched_loop(
     let mut actives: Vec<ActiveJob> = Vec::new();
     let mut queue: VecDeque<Queued> = VecDeque::new();
     let mut next_id: u64 = 1;
+    let mut ticket = 0;
     let mut channel_closed = false;
     let mut events: Vec<BatchEvent> = Vec::new();
     loop {
-        // Release slots whose text can no longer be delivered: the
-        // detok thread noticed a decode failure or a failed send to
-        // a disconnected client and already sent the terminal event.
-        while let Ok(notice) = notices.try_recv() {
-            if let Some(position) = actives.iter().position(|active| active.id == notice.id) {
-                let active = actives.remove(position);
-                if let Err(error) = engine.cancel(active.id) {
-                    return fail_all(actives, detok, error);
+        // A failed decode or send already delivered its terminal event.
+        loop {
+            match notices.try_recv() {
+                Ok(notice) => {
+                    if let Some(position) = actives.iter().position(|active| active.id == notice.id)
+                    {
+                        let active = actives.remove(position);
+                        if let Err(error) = engine.cancel(active.id) {
+                            return fail_all(actives, detok, error);
+                        }
+                    }
+                }
+                Err(std_mpsc::TryRecvError::Empty) => break,
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    return fail_all(
+                        actives,
+                        detok,
+                        ApiError::internal("detokenization thread is not running"),
+                    );
                 }
             }
         }
         let mut taken = 0;
         while !channel_closed && taken < JOBS_PER_STEP {
-            // With nothing to step or admit, sleep on the channel: until
-            // the next job, or the earliest deadline of a waiting group.
-            let received = if actives.is_empty() && !queue.iter().any(Queued::ready) {
-                let deadline = queue.iter().filter_map(|entry| match entry {
-                    Queued::Group { deadline, .. } => Some(*deadline),
-                    Queued::Single(_) => None,
-                });
-                match deadline.min() {
-                    Some(deadline) => {
-                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    }
-                    None => rx
-                        .recv()
-                        .map_err(|_| std_mpsc::RecvTimeoutError::Disconnected),
-                }
-            } else {
-                rx.try_recv().map_err(|error| match error {
-                    std_mpsc::TryRecvError::Empty => std_mpsc::RecvTimeoutError::Timeout,
-                    std_mpsc::TryRecvError::Disconnected => {
-                        std_mpsc::RecvTimeoutError::Disconnected
-                    }
-                })
-            };
-            match received {
+            match rx.try_recv() {
                 Ok(job) => {
                     taken += 1;
-                    enqueue_job(job, engine, tokenizer, &mut queue, group_wait);
+                    ticket += 1;
+                    enqueue_job(job, ticket, &mut queue, group_wait);
                 }
-                Err(std_mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => channel_closed = true,
+                Err(std_mpsc::TryRecvError::Empty) => break,
+                Err(std_mpsc::TryRecvError::Disconnected) => channel_closed = true,
             }
         }
-        fail_dead_groups(&mut queue, group_wait);
-        // Arrival order: an incomplete group holds nobody up, a complete
-        // one makes everything behind it wait for its `count` slots.
-        while let Some(position) = queue.iter().position(Queued::ready) {
-            let need = match &queue[position] {
-                Queued::Single(_) => 1,
-                Queued::Group { count, .. } => *count,
-            };
-            if engine.capacity() < need {
+        discard_dead_jobs(&mut queue, group_wait);
+        let encode_progress = encoder.take_result().and_then(|result| {
+            if let Some((ticket, output)) = result {
+                finish_encoding(&mut queue, ticket, output, engine);
+            }
+            encoder.dispatch(&mut queue)
+        });
+        if let Err(error) = encode_progress {
+            for entry in &queue {
+                fail_waiting(entry, &error);
+            }
+            return fail_all(actives, detok, error);
+        }
+        while let Some((position, need)) = queue
+            .iter()
+            .enumerate()
+            .find_map(|(position, entry)| entry.admission_slots().map(|need| (position, need)))
+        {
+            if engine.capacity() < need
+                || queue[position]
+                    .jobs()
+                    .iter()
+                    .any(|waiting| !matches!(waiting.prompt, PromptState::Ready(_)))
+            {
                 break;
             }
             match queue.remove(position).expect("position just found") {
                 Queued::Single(job) => {
                     let id = next_id;
                     next_id += 1;
-                    match admit_job(job, id, engine, tokenizer, detok) {
+                    match admit_job(job.into_encoded(), id, engine, detok) {
                         AdmitOutcome::Active(active) => actives.push(*active),
                         AdmitOutcome::Rejected => {}
                         AdmitOutcome::Fatal(error) => return fail_all(actives, detok, error),
                     }
                 }
                 Queued::Group { members, .. } => {
-                    match admit_group(members, &mut next_id, engine, detok) {
+                    let encoded = members.into_iter().map(WaitingJob::into_encoded).collect();
+                    match admit_group(encoded, &mut next_id, engine, detok) {
                         Ok(admitted) => actives.extend(admitted),
                         Err(error) => return fail_all(actives, detok, error),
                     }
                 }
+                Queued::Tokenize(_) => unreachable!("tokenize requests use no engine slots"),
             }
         }
         if actives.is_empty() {
-            if channel_closed && !queue.iter().any(Queued::ready) {
+            if channel_closed {
                 return false;
+            }
+            // A coalesced wake may stand for more than one batch of jobs.
+            if taken < JOBS_PER_STEP {
+                match queue.iter().filter_map(Queued::deadline).min() {
+                    Some(deadline) => {
+                        let _ =
+                            wakes.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    None => {
+                        let _ = wakes.recv();
+                    }
+                }
             }
             continue;
         }
@@ -1490,20 +1704,15 @@ fn run_batched_loop(
     }
 }
 
-/// Batched counterpart of [`spawn_worker`] (Unit GGG): the worker
-/// thread owns a [`BatchedEngine`] and runs `run_batched_loop`. The
-/// factory returns **two** tokenizers (Unit MMM): one for prompt
-/// encoding at admission, which stays on the engine thread, and one
-/// moved to the detokenization thread, which owns decode and event
-/// delivery so the engine thread never waits on it between scheduler
-/// steps. Each is its own helper process. Same startup handshake and
-/// dead-engine contract as the single-request worker.
+/// Batched counterpart of [`spawn_worker`]. The factory still loads the
+/// engine and both helpers on the scheduler thread for the startup handshake.
+/// Each helper moves to its own thread before serving requests.
 pub fn spawn_worker_batched<F>(factory: F) -> Result<WorkerHandle, String>
 where
     F: FnOnce() -> Result<
             (
                 Box<dyn BatchedEngine>,
-                Box<dyn Tokenizer>,
+                Box<dyn Tokenizer + Send>,
                 Box<dyn Tokenizer + Send>,
             ),
             String,
@@ -1511,28 +1720,32 @@ where
         + 'static,
 {
     let (tx, rx) = std_mpsc::channel::<Job>();
+    let (wake, wakes) = std_mpsc::sync_channel(1);
+    let wake = WakeOnDrop(wake);
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
     let inflight = Arc::new(AtomicUsize::new(0));
     let dead = Arc::new(AtomicBool::new(false));
     let thread = {
         let dead = Arc::clone(&dead);
+        let wake = wake.clone();
         std::thread::spawn(move || {
-            let (mut engine, mut tokenizer, detok_tokenizer) = match factory() {
-                Ok(triple) => {
-                    let _ = ready_tx.send(Ok(()));
-                    triple
-                }
+            let (mut engine, tokenizer, detok_tokenizer) = match factory() {
+                Ok(triple) => triple,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
                     return;
                 }
             };
-            let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer);
+            let encoder = PromptEncoder::spawn(tokenizer, wake.clone());
+            let (detok_tx, notice_rx, detok_thread) =
+                spawn_detok_thread(detok_tokenizer, Some(wake));
+            let _ = ready_tx.send(Ok(()));
             let fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_batched_loop(
                     rx,
+                    wakes,
                     engine.as_mut(),
-                    tokenizer.as_mut(),
+                    encoder,
                     &detok_tx,
                     &notice_rx,
                     GROUP_WAIT,
@@ -1565,7 +1778,10 @@ where
     };
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(WorkerHandle {
-            jobs: tx,
+            jobs: Arc::new(WakingSender {
+                tx,
+                wake: Some(wake),
+            }),
             inflight,
             dead,
             thread: Some(thread),
@@ -1584,7 +1800,7 @@ fn now_seconds() -> u64 {
 #[derive(Clone)]
 struct AppState {
     config: Arc<ServeConfig>,
-    jobs: std_mpsc::Sender<Job>,
+    jobs: Arc<WakingSender<Job>>,
     inflight: Arc<AtomicUsize>,
     dead: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
@@ -1682,11 +1898,15 @@ async fn route(
 }
 
 /// Cancels the job when the client body is dropped mid-generation.
-struct CancelLease(Arc<AtomicBool>);
+struct CancelLease {
+    cancel: Arc<AtomicBool>,
+    // Drops after the flag is set, so an idle scheduler wakes to sweep it.
+    _wake: Option<WakeOnDrop>,
+}
 
 impl Drop for CancelLease {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1814,7 +2034,10 @@ async fn chat(
             "engine worker is not running; restart sm80-serve",
         ));
     }
-    let lease = CancelLease(cancel);
+    let lease = CancelLease {
+        cancel,
+        _wake: state.jobs.wake.clone(),
+    };
     let sequence = state.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("chatcmpl-{sequence}");
     let created = now_seconds();
@@ -1845,7 +2068,6 @@ async fn chat(
     };
 
     if !streaming {
-        let mut lease = lease;
         loop {
             match events_rx.recv().await {
                 Some(Event::Delta(_) | Event::Reasoning(_) | Event::ToolCall(_)) => {}
@@ -1859,12 +2081,6 @@ async fn chat(
                     tool_calls,
                     ..
                 }) => {
-                    // Dropping the lease after completion only trips a
-                    // cancel flag nobody reads any more.
-                    drop(std::mem::replace(
-                        &mut lease,
-                        CancelLease(Arc::new(AtomicBool::new(true))),
-                    ));
                     let completion = completion_json(
                         &id,
                         created,
@@ -2043,7 +2259,6 @@ mod tests {
 
     use super::*;
     use crate::serve::engine::{FakeBatchBackend, MockEngine};
-    use crate::serve::openai::Message;
     use crate::serve::tokenizer::{MOCK_EOS, MockTokenizer, mock_reply_ids};
 
     type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -2805,7 +3020,7 @@ mod tests {
     fn serial_detok_notice_aborts_never_finishing_engine() {
         let control = DetokControl::new(true);
         control.set_fail_token(Some(i32::from(b'X')));
-        let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(controlled(&control));
+        let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(controlled(&control), None);
         let emits = Arc::new(AtomicUsize::new(0));
         let (job, mut events) = direct_job(Arc::new(AtomicBool::new(false)));
         let (done_tx, done_rx) = std_mpsc::channel();
@@ -2898,7 +3113,7 @@ mod tests {
                     )
                     .with_batched_prefill(batched_prefill),
                 ) as Box<dyn BatchedEngine>,
-                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
                 detok_tokenizer,
             ))
         })
@@ -2930,7 +3145,7 @@ mod tests {
                     )
                     .with_prefix_cache(entries),
                 ) as Box<dyn BatchedEngine>,
-                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
                 Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
             ))
         })
@@ -3529,7 +3744,7 @@ mod tests {
     /// or a Finish-before-flush ordering bug fails here.
     #[test]
     fn detok_thread_routes_per_request_and_orders_finish_after_last_delta() {
-        let (tx, _notices, thread) = spawn_detok_thread(Box::new(MockTokenizer::default()));
+        let (tx, _notices, thread) = spawn_detok_thread(Box::new(MockTokenizer::default()), None);
         let (events_a, mut rx_a) = mpsc::unbounded_channel();
         let (events_b, mut rx_b) = mpsc::unbounded_channel();
         for (id, events, prompt_tokens) in [(11, events_a, 3usize), (22, events_b, 5usize)] {
@@ -3620,7 +3835,8 @@ mod tests {
         // (reasoning tokens, completion tokens, reasoning, text) of a
         // thinking request whose tokens arrive in these two steps.
         let run = |steps: [&str; 2]| {
-            let (tx, _notices, thread) = spawn_detok_thread(Box::new(MockTokenizer::default()));
+            let (tx, _notices, thread) =
+                spawn_detok_thread(Box::new(MockTokenizer::default()), None);
             let (events, mut rx) = mpsc::unbounded_channel();
             tx.send(DetokMsg::Register {
                 id: 7,
@@ -3689,7 +3905,7 @@ mod tests {
     /// thread joins (bounded wait, no hang).
     #[test]
     fn detok_thread_drains_and_joins_on_sender_drop() {
-        let (tx, _notices, thread) = spawn_detok_thread(Box::new(MockTokenizer::default()));
+        let (tx, _notices, thread) = spawn_detok_thread(Box::new(MockTokenizer::default()), None);
         let (events, mut rx) = mpsc::unbounded_channel();
         tx.send(DetokMsg::Register {
             id: 7,
@@ -3939,7 +4155,7 @@ mod tests {
         engine: NeverFinishEngine,
         detok_tokenizer: Box<dyn Tokenizer + Send>,
     ) -> (
-        std_mpsc::Sender<Job>,
+        Arc<WakingSender<Job>>,
         std::thread::JoinHandle<bool>,
         std::thread::JoinHandle<()>,
     ) {
@@ -3951,19 +4167,27 @@ mod tests {
         detok_tokenizer: Box<dyn Tokenizer + Send>,
         group_wait: Duration,
     ) -> (
-        std_mpsc::Sender<Job>,
+        Arc<WakingSender<Job>>,
         std::thread::JoinHandle<bool>,
         std::thread::JoinHandle<()>,
     ) {
-        let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer);
-        let (jobs_tx, jobs_rx) = std_mpsc::channel::<Job>();
+        let (wake, wakes) = std_mpsc::sync_channel(1);
+        let wake = WakeOnDrop(wake);
+        let (detok_tx, notice_rx, detok_thread) =
+            spawn_detok_thread(detok_tokenizer, Some(wake.clone()));
+        let encoder = PromptEncoder::spawn(Box::new(MockTokenizer::default()), wake.clone());
+        let (tx, jobs_rx) = std_mpsc::channel::<Job>();
+        let jobs = Arc::new(WakingSender {
+            tx,
+            wake: Some(wake),
+        });
         let loop_thread = std::thread::spawn(move || {
             let mut engine = engine;
-            let mut tokenizer = MockTokenizer::default();
             let fatal = run_batched_loop(
                 jobs_rx,
+                wakes,
                 &mut engine,
-                &mut tokenizer,
+                encoder,
                 &detok_tx,
                 &notice_rx,
                 group_wait,
@@ -3971,7 +4195,7 @@ mod tests {
             drop(detok_tx);
             fatal
         });
-        (jobs_tx, loop_thread, detok_thread)
+        (jobs, loop_thread, detok_thread)
     }
 
     fn direct_job(cancel: Arc<AtomicBool>) -> (Job, mpsc::UnboundedReceiver<Event>) {
@@ -4197,7 +4421,7 @@ mod tests {
         let worker = spawn_worker_batched(move || {
             Ok((
                 Box::new(engine) as Box<dyn BatchedEngine>,
-                Box::new(encoder) as Box<dyn Tokenizer>,
+                Box::new(encoder) as Box<dyn Tokenizer + Send>,
                 Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
             ))
         })
@@ -4700,9 +4924,8 @@ mod tests {
                     Arc::clone(&cancels[index]),
                     group_body("hi", "g", 3, index, ""),
                 );
-                WaitingMember {
+                EncodedJob {
                     job,
-                    index,
                     prompt_ids: vec![1, 2, 3],
                     started: Instant::now(),
                 }
@@ -4975,7 +5198,7 @@ mod tests {
                     max_context,
                     vec![i64::from(MOCK_EOS)],
                 )) as Box<dyn BatchedEngine>,
-                Box::new(tokenizer) as Box<dyn Tokenizer>,
+                Box::new(tokenizer) as Box<dyn Tokenizer + Send>,
                 Box::new(ScriptedDetok { parts }) as Box<dyn Tokenizer + Send>,
             ))
         })
@@ -5644,7 +5867,7 @@ mod tests {
                         DEFAULT_MAX_CONTEXT,
                         ends,
                     )) as Box<dyn BatchedEngine>,
-                    Box::new(MockTokenizer::default()) as Box<dyn Tokenizer>,
+                    Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
                     Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
                 ))
             })
@@ -6441,7 +6664,7 @@ mod tests {
                 };
                 Ok((
                     Box::new(scheduler) as Box<dyn BatchedEngine>,
-                    Box::new(tokenizer) as Box<dyn Tokenizer>,
+                    Box::new(tokenizer) as Box<dyn Tokenizer + Send>,
                     Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
                 ))
             })
@@ -6513,7 +6736,7 @@ mod tests {
                 };
                 Ok((
                     Box::new(scheduler) as Box<dyn BatchedEngine>,
-                    Box::new(tokenizer) as Box<dyn Tokenizer>,
+                    Box::new(tokenizer) as Box<dyn Tokenizer + Send>,
                     Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
                 ))
             })
