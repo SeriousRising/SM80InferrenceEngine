@@ -573,6 +573,167 @@
       "expected_models": [
         "*qwen3.8-flash-next*"
       ]
+    },
+    "gemini-4-neon-xhigh": {
+      "kind": "command",
+      "model": "gemini-4-neon-xhigh",
+      "effort": "xhigh",
+      "command": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--model",
+        "{model}",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json"
+      ],
+      "prompt_via": "arg",
+      "transcript_format": "jsonl",
+      "notes": "Antigravity CLI; the effort level is part of the model id. xhigh is the highest Neon level the CLI lists."
+    },
+    "mai-code-2-max": {
+      "kind": "command",
+      "model": "mai-code-2",
+      "effort": "max",
+      "command": [
+        "/home/charrison/.t3/tools/github-copilot-cli/1.0.112/npm/bin/copilot",
+        "-p",
+        "{prompt}",
+        "--model",
+        "{model}",
+        "--reasoning-effort",
+        "{effort}",
+        "--output-format",
+        "json",
+        "--yolo",
+        "--disable-builtin-mcps",
+        "--no-auto-update"
+      ],
+      "prompt_via": "arg",
+      "transcript_format": "jsonl",
+      "notes": "GitHub Copilot CLI 1.0.112 (T3's install). Built-in GitHub MCP servers off; no user MCP config or instructions. The result event reports no token counts."
+    },
+    "mai-code-2-flash-max": {
+      "kind": "command",
+      "model": "mai-code-2-flash",
+      "effort": "max",
+      "command": [
+        "/home/charrison/.t3/tools/github-copilot-cli/1.0.112/npm/bin/copilot",
+        "-p",
+        "{prompt}",
+        "--model",
+        "{model}",
+        "--reasoning-effort",
+        "{effort}",
+        "--output-format",
+        "json",
+        "--yolo",
+        "--disable-builtin-mcps",
+        "--no-auto-update"
+      ],
+      "prompt_via": "arg",
+      "transcript_format": "jsonl",
+      "notes": "GitHub Copilot CLI 1.0.112 (T3's install). Built-in GitHub MCP servers off; no user MCP config or instructions. The result event reports no token counts."
+    },
+    "qwen-4-max-xhigh": {
+      "kind": "command",
+      "model": "qwen4-max(openai)",
+      "effort": "xhigh",
+      "command": [
+        "python3",
+        "/home/charrison/Projects/SM80InferrenceEngine/.worktrees/kernel-agent-eval/evals/kernel-agent/acp_agent.py",
+        "--model",
+        "{model}",
+        "--set",
+        "reasoning_effort={effort}",
+        "--set",
+        "mode=yolo",
+        "--",
+        "/home/charrison/.local/bin/qwen-tokenplan-acp"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Qwen Code 0.27.2 (Token Plan) over ACP. Its effort levels are none, low, medium and xhigh; xhigh is the highest.",
+      "expected_models": [
+        "qwen4-max",
+        "qwen4-max(openai)"
+      ]
+    },
+    "gpt-6-2-sol-max": {
+      "kind": "command",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "command": [
+        "env",
+        "CODEX_HOME=/home/charrison/Projects/SM80InferrenceEngine/.local/kae/codex-home",
+        "codex",
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "-s",
+        "workspace-write",
+        "-m",
+        "{model}",
+        "-c",
+        "model_reasoning_effort={effort}",
+        "-"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Clean CODEX_HOME (login only): no MCP servers, no global AGENTS.md. Codex --json reports no model id, so the fallback column reads model-unreported. gpt-6.2 offers ultra above max; this row runs at max."
+    },
+    "gpt-6-2-astra-max": {
+      "kind": "command",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "command": [
+        "env",
+        "CODEX_HOME=/home/charrison/Projects/SM80InferrenceEngine/.local/kae/codex-home",
+        "codex",
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "-s",
+        "workspace-write",
+        "-m",
+        "{model}",
+        "-c",
+        "model_reasoning_effort={effort}",
+        "-"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Clean CODEX_HOME (login only): no MCP servers, no global AGENTS.md. Codex --json reports no model id, so the fallback column reads model-unreported. gpt-6.2 offers ultra above max; this row runs at max."
+    },
+    "claude-mythos-5-2-max": {
+      "kind": "command",
+      "model": "claude-mythos-5-2",
+      "effort": "max",
+      "command": [
+        "claude",
+        "-p",
+        "--model",
+        "{model}",
+        "--effort",
+        "{effort}",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-mode",
+        "bypassPermissions",
+        "--no-session-persistence",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "claude-stream-json",
+      "helper_models": [
+        "claude-haiku-*"
+      ]
     }
   }
 }
