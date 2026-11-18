@@ -14692,6 +14692,7 @@ mod overlap_prefill {
         device_copies: BTreeMap<u64, Vec<mock::DeviceCopy>>,
         downloads: Vec<usize>,
         graph_launches: usize,
+        elidable_rank1: Option<usize>,
     }
 
     fn drive<B: BatchBackend>(
@@ -14758,6 +14759,7 @@ mod overlap_prefill {
         Run {
             steps,
             device1,
+            elidable_rank1: None,
             traces: stream_traces(),
             uploads,
             device_copies,
@@ -14777,7 +14779,13 @@ mod overlap_prefill {
                 eos,
             )
             .with_batched_prefill(setup.batched_prefill);
-            drive(engine, script, |backend| {
+            let stream = engine
+                .backend()
+                .generator()
+                .rank1_executor()
+                .stream
+                .raw_handle();
+            let mut run = drive(engine, script, |backend| {
                 let drafter = backend.drafter();
                 (
                     positions(backend.generator().rank0_executor()),
@@ -14789,7 +14797,9 @@ mod overlap_prefill {
                             .collect(),
                     ),
                 )
-            })
+            });
+            run.elidable_rank1 = (overlap && setup.batched_prefill).then_some(stream);
+            run
         } else {
             let engine = BatchedScheduler::new(
                 graph_plain_backend(setup.peer, overlap, setup.cuda_graph),
@@ -14833,7 +14843,7 @@ mod overlap_prefill {
 
     /// Asserts the overlapped run equals the serial one wherever a request
     /// can observe it, and returns how many steps ended with a chunk staged.
-    fn assert_same(on: &Run, off: &Run, what: &str) -> usize {
+    fn assert_same(on: &Run, mut off: Run, what: &str) -> usize {
         assert_eq!(on.steps, off.steps, "events and rank-0 positions: {what}");
         let mut staged = 0;
         for (step, (on_device1, off_device1)) in on.device1.iter().zip(&off.device1).enumerate() {
@@ -14851,6 +14861,28 @@ mod overlap_prefill {
                         .all(|(rank1, rank0)| rank1 <= rank0),
                     "rank 1 only trails rank 0, step {step}: {what}"
                 );
+            }
+        }
+        // The only allowed trace difference is a target vocabulary GEMM and
+        // its argmax, together with exactly one matching host download.
+        if let Some(stream) = on.elidable_rank1 {
+            let actual = &on.traces[&stream];
+            let expected = off.traces.get_mut(&stream).unwrap();
+            let mut i = 0;
+            while i < expected.len() {
+                if actual.get(i) != Some(&expected[i])
+                    && let [TraceOp::Launch(gemm), TraceOp::Launch(argmax), ..] = &expected[i..]
+                    && gemm.name == "bf16_gemm_kernel"
+                    && gemm.arguments[4] == VOCAB_SIZE as u64
+                    && argmax.name == "lm_argmax_kernel"
+                {
+                    let bytes = argmax.grid[0] as usize * size_of::<i32>();
+                    off.downloads
+                        .remove(off.downloads.binary_search(&bytes).unwrap());
+                    expected.drain(i..i + 2);
+                } else {
+                    i += 1;
+                }
             }
         }
         assert_eq!(
@@ -14956,7 +14988,7 @@ mod overlap_prefill {
                     let what = format!("{name} {setup:?}");
                     let off = run(setup, false, script);
                     let on = run(setup, true, script);
-                    let staged = assert_same(&on, &off, &what);
+                    let staged = assert_same(&on, off, &what);
                     assert_eq!(on.graph_launches > 0, cuda_graph, "{what}");
                     assert!(staged > 0, "nothing was ever staged: {what}");
                     if *name == "long" {
@@ -15063,7 +15095,7 @@ mod overlap_prefill {
                 let on = run(setup, true, &script);
                 // The cancel arrives with the first step on rank 0 only.
                 assert_ne!(on.steps[0].1, on.device1[0].0, "{what}");
-                assert_same(&on, &off, &what);
+                assert_same(&on, off, &what);
                 let survivor = 3 - cancelled;
                 assert!(
                     on.steps.iter().flat_map(|(events, _)| events).any(|event| {
@@ -15117,7 +15149,7 @@ mod overlap_prefill {
                 // The cancel arrives with the prefix's first chunk staged.
                 assert_eq!(on.steps[0].1[0], 2, "{what}");
                 assert_ne!(on.steps[0].1[0], on.device1[0].0[0], "{what}");
-                assert_same(&on, &off, &what);
+                assert_same(&on, off, &what);
                 let events = || on.steps.iter().flat_map(|(events, _)| events);
                 assert!(
                     events().any(|event| matches!(event, BatchEvent::Finished { id: 9, .. })),
@@ -15322,8 +15354,19 @@ mod overlap_prefill {
 
     #[test]
     fn known_prefill_tokens_skip_only_the_middle_target_head() {
-        let mut backend = graph_mtp_backend(false, true, true);
+        let mut backend = graph_mtp_backend(true, true, true);
         let slots = [backend.admit().unwrap(), backend.admit().unwrap()];
+        backend
+            .set_sampling(
+                slots[0],
+                sample::Sampling {
+                    temperature: 0.75,
+                    seed: 9,
+                    ..sample::Sampling::GREEDY
+                },
+                6,
+            )
+            .unwrap();
         let prompts = [ids(6, 0), ids(8, 4)];
         let rank1 = backend.generator().rank1_executor().stream.raw_handle();
         for (start, expected_heads) in [(0, 0), (3, 1)] {
@@ -15333,7 +15376,15 @@ mod overlap_prefill {
             backend.prefill_overlapped(&inputs, true).unwrap();
             let outputs = backend.prefill_drain().unwrap();
             let traces = stream_traces();
-            let heads = traces[&rank1][before..]
+            let step = &traces[&rank1][before..];
+            let projections = step.iter().filter(|op| matches!(op, TraceOp::Launch(l) if l.name == "bf16_gemm_kernel" && l.arguments[4] == VOCAB_SIZE as u64)).count();
+            assert_eq!(projections, expected_heads);
+            let topk = step
+                .iter()
+                .filter(|op| matches!(op, TraceOp::Launch(l) if l.name == "lm_topk_kernel"))
+                .count();
+            assert_eq!(topk, expected_heads);
+            let heads = step
                 .iter()
                 .filter(|op| matches!(op, TraceOp::Launch(l) if l.name == "lm_argmax_kernel"))
                 .count();
