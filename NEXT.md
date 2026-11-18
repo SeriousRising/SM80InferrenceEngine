@@ -1,14 +1,17 @@
-# Next step — program until 2026-11-08 20:00Z (Sun 12 PM PST)
+# Next steps
 
 ## Native engine hill climb, 2026-11-18
 
-On a fixed cold prompt, count and time rank-1 vocabulary-head work on middle MTP prefill chunks. Preserve final-chunk output, hidden rows, committed state and sampled token behavior. VM131 needs the operator handoff and an exclusive window. CPU-side, the next correctness fix is to reclaim a disconnected single waiter before the next slot opens. [Audit, ranked findings and experiment](docs/native-engine-audit-2026-11-18.md)
+On a fixed cold prompt, count and time rank-1 vocabulary-head work on middle MTP prefill chunks. Preserve final-chunk output, hidden rows, committed state and sampled token behavior. Cody opened the VM131 window on November 18. The next host-side scheduling experiment is to move prompt encoding off the engine thread while preserving group deadlines and request order. [Audit, ranked findings and experiment](docs/native-engine-audit-2026-11-18.md)
 
 | Unit | State | Model, effort, rounds |
 | --- | --- | --- |
-| Native audit and loader validation | RustCrypto digest retained, range-owner index dropped after measurement | three GPT-6.2 Sol high audit passes in parallel, two Sol high implementation trials, GPT-6.2 Astra orchestrator, Fable 5.2 high review requested |
-| Incremental text delivery | 24 KiB CPU fixture improved on three cores, short-reply results varied | GPT-6.2 Sol high implementation, Fable 5.2 high review requested |
+| Native audit and loader validation | RustCrypto digest retained, range-owner index dropped after measurement | three GPT-6.2 Sol high audit passes in parallel, two Sol high implementation trials, GPT-6.2 Astra orchestrator, Fable 5.2 high review, round 1 requested timing corrections, round 2 checks the revised evidence |
+| Incremental text delivery | 24 KiB CPU fixture improved on three cores, short-reply results varied | GPT-6.2 Sol high implementation, Fable 5.2 high review, one round |
+| Disconnected single waiters | Reclaims a queue place with every engine slot occupied, verified over TCP | GPT-6.2 Astra implementation, Fable 5.2 high review, one round |
 | First-content benchmark timing | Both native clients include header wait, regression and loopback checks passed | GPT-6.2 Astra implementation, Fable 5.2 high independent review, one round |
+
+## November 5–8 program brief
 
 Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA compute) with Kimi K3.1 Pro (high) delegates; hourly updates. GPU windows on VM131 need Cody's explicit approval (Maya serves his agents); until then all work is CPU-side and GPU checks are prepared as ready-to-run steps.
 

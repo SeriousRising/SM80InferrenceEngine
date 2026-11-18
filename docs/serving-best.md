@@ -4,7 +4,7 @@ This is the stack measured at the end of the November 2026 program (main `a81c17
 
 Since Unit DDDD (drafter hidden norm on device, measured 2026-11-10 at PCIe Gen2) the recommended split is `--pp-split 26`, with a 36-kernel layer-0 directory. Against the commit-restore binary at split 26 it measured c8 +3.6% and c16 +3.0% (`NEXT.md`, Unit DDDD). Without DDDD keep `--pp-split 28`.
 
-GPU work on VM131 needs an approved window; read [execution.md](execution.md) first.
+The command below is the short-context throughput configuration. The November 17 deployment used a 262,144-token context and five slots. Match the workload and current operator’s restore settings before using the rig. [Deployment record](../NEXT.md) · [Execution handoff](execution.md)
 
 ## Artifacts
 
@@ -47,7 +47,7 @@ sm80-serve --listen 127.0.0.1:18431 --pp-peer on \
 
 For a dedicated single-user server, replace the last line with `--max-batch 1 --pp-overlap-prefill`; this is the serial path.
 
-`--pp-overlap-prefill` also applies with `--max-batch` above 1 (Unit IIII): it overlaps the two ranks across prefill steps for long prompts and shared-prefix start groups. It is opt-in and not part of the recommended line until its GPU gate has run ([pp-overlap-prefill.md](pp-overlap-prefill.md), "Batched path").
+`--pp-overlap-prefill` overlaps work on the two ranks during long batched prefills and shared-prefix starts. On November 13, median post-header first-text time for twelve roughly 9k-token prompts fell from 9.29 to 5.02 seconds. All twelve replies matched. [Paired measurements](../baselines/2026-11-13-batched-prefill-overlap.json)
 
 `sm80-serve` exits on SIGTERM with status 143. A script running under `set -e` must tolerate that (`wait "$pid" || [ $? -eq 143 ]`).
 

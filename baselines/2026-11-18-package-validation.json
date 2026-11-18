@@ -4,11 +4,11 @@
   "candidate": "90a0816962362700b883c22b63e0600e7ee36155",
   "harness_commit": "eedbcf852c7b3681397263c1fe5b5062e16d88a3",
   "host": "workstation, Ryzen 7 9800X3D, Linux x86_64, SHA-NI available",
-  "target_cpu_inspection": "VM131 exposes Xeon E5-2697 v4 and AVX2 without SHA-NI. Timings are all workstation CPU measurements.",
+  "target_cpu_inspection": "VM131 exposes Xeon E5-2697 v4 and AVX2 without SHA-NI. The workstation and guest measurements are identified separately.",
   "toolchain": "rustc 1.99.1, release profile, no target-cpu=native",
   "metric": "Native ExecutionPackage::parse plus validate on mapped QEP bytes. External device ranges are parsed here. They are hashed later by the uploader.",
   "acceptance": "At least 20% lower median time on layers0-23.ref.qep outside repeated-run noise, identical verification work, corrupted tensor rejected; test two mechanisms.",
-  "method": "One warm-up per binary and package, then nine measured iterations in rotating build order, cores 0,1,6,7. Each observation is a fresh process. File mapping precedes the timer; page faults inside parse or validate are included. No GPU.",
+  "method": "One warm-up per binary and package, then nine measured iterations in rotating build order, cores 0,1,6,7. Each observation is a fresh process. File mapping precedes the timer; page faults inside parse or validate are included. No GPU. CPU affinity restricted the program to those cores. The workstation was shared. Its CPU-7 stream measurement overlapped the latter portion of this run by file timestamps.",
   "build_order": [
     "baseline",
     "sha-auto",
@@ -392,7 +392,7 @@
   "rank1_mock_load": {
     "package": "layers24-47.ref.qep",
     "driver": "CPU mock without DMA, 16 logical slots, 4,096 context. Real checkpoint preads, staging, and range hashes.",
-    "order": "baseline, software, software, baseline; 4 physical cores (2,3,4,5); file cache uncontrolled. total_ms as printed starts after open_host_tensors and includes the loader call, not full process startup.",
+    "order": "baseline, software, software, baseline; 4 physical cores (2,3,4,5); file cache uncontrolled. total_ms as printed starts after open_host_tensors and includes the loader call, not full process startup. Other workstation builds or tests also ran during these trials.",
     "runs": [
       {
         "build": "baseline",
@@ -444,5 +444,187 @@
       }
     ]
   },
-  "corruption_control": "Each retained build accepted the original tiny.qep and returned HashMismatch(\"tiny.weight\") after flipping one byte of its first embedded tensor."
+  "corruption_control": "Each retained build accepted the original tiny.qep and returned HashMismatch(\"tiny.weight\") after flipping one byte of its first embedded tensor.",
+  "earlier_five_sample_series_ms": {
+    "baseline": [
+      554.643,
+      557.971,
+      554.377,
+      554.59,
+      596.737
+    ],
+    "sha-soft": [
+      378.568,
+      380.169,
+      402.319,
+      380.585,
+      383.752
+    ],
+    "sha-auto": [
+      141.899,
+      145.175,
+      146.476,
+      141.905,
+      141.203
+    ]
+  },
+  "index_pairs": "Within nine matched rank-0 iterations the index reduced software total time on eight pairs, median paired saving 5.9 ms. The small control had a median paired increase of 0.9 ms. The small and inconsistent cross-package benefit did not justify retaining the map.",
+  "guest_production_rank0": {
+    "package": "layers0-27.ref.qep",
+    "package_file_bytes": 908328896,
+    "logical_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "pairs": [
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 156.14388200000002,
+          "total_ms": 679.9388429999999,
+          "validate_ms": 523.7949610000001
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 159.633154,
+          "total_ms": 632.782482,
+          "validate_ms": 473.14932799999997
+        }
+      },
+      {
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 151.773113,
+          "total_ms": 629.093359,
+          "validate_ms": 477.320246
+        },
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 161.22651800000003,
+          "total_ms": 680.8930680000001,
+          "validate_ms": 519.6665499999999
+        }
+      },
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 161.964131,
+          "total_ms": 678.247508,
+          "validate_ms": 516.2833770000001
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 157.358306,
+          "total_ms": 648.807082,
+          "validate_ms": 491.44877599999995
+        }
+      },
+      {
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 172.041247,
+          "total_ms": 656.849463,
+          "validate_ms": 484.808216
+        },
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 159.082868,
+          "total_ms": 679.000141,
+          "validate_ms": 519.917273
+        }
+      },
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 164.814561,
+          "total_ms": 687.290587,
+          "validate_ms": 522.4760259999999
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 159.06146800000002,
+          "total_ms": 645.107631,
+          "validate_ms": 486.046163
+        }
+      },
+      {
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 158.06593999999998,
+          "total_ms": 636.630789,
+          "validate_ms": 478.56484900000004
+        },
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 173.084049,
+          "total_ms": 700.777718,
+          "validate_ms": 527.693669
+        }
+      },
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 160.697833,
+          "total_ms": 683.939847,
+          "validate_ms": 523.242014
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 158.918643,
+          "total_ms": 639.556567,
+          "validate_ms": 480.637924
+        }
+      }
+    ],
+    "executable_sha256": {
+      "baseline": "c24038708bdf4950fae205e8e2dfe92273c10585636bea1d93d099cf53f9f4bc",
+      "sha-auto": "7a886ca34306d314274d7b5f9c8d820b177044b1fe44d1fd83b9da79a73b8c34"
+    },
+    "cpu": "VM131, Xeon E5-2697 v4, 16 vCPUs, no SHA-NI",
+    "method": "Default guest CPU affinity, one warm-up per build then seven pairs. Each pair ran both binaries on the same live rank-0 QEP. Even iterations began with baseline and odd iterations began with candidate. Inference service was idle. No GPU work in this timer.",
+    "unit": "milliseconds",
+    "error_count": 0
+  }
 }
