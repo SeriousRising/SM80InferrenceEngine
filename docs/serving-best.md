@@ -4,7 +4,7 @@ This is the stack measured at the end of the November 2026 program (main `a81c17
 
 Since Unit DDDD (drafter hidden norm on device, measured 2026-11-10 at PCIe Gen2) the recommended split is `--pp-split 26`, with a 36-kernel layer-0 directory. Against the commit-restore binary at split 26 it measured c8 +3.6% and c16 +3.0% (`NEXT.md`, Unit DDDD). Without DDDD keep `--pp-split 28`.
 
-The command below is the short-context throughput configuration. The November 17 deployment used a 262,144-token context and five slots. Match the workload and current operator’s restore settings before using the rig. [Deployment record](../NEXT.md) · [Execution handoff](execution.md)
+The command below is the short-context throughput configuration. The service running at the November 18 handoff used a 262,144-token context and five slots. Match the workload and current operator’s restore settings before using the rig. [November 18 handoff](native-engine-audit-2026-11-18.md#next-device-experiment) · [Execution handoff](execution.md)
 
 ## Artifacts
 

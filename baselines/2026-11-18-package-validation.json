@@ -8,7 +8,7 @@
   "toolchain": "rustc 1.99.1, release profile, no target-cpu=native",
   "metric": "Native ExecutionPackage::parse plus validate on mapped QEP bytes. External device ranges are parsed here. They are hashed later by the uploader.",
   "acceptance": "At least 20% lower median time on layers0-23.ref.qep outside repeated-run noise, identical verification work, corrupted tensor rejected; test two mechanisms.",
-  "method": "One warm-up per binary and package, then nine measured iterations in rotating build order, cores 0,1,6,7. Each observation is a fresh process. File mapping precedes the timer; page faults inside parse or validate are included. No GPU. CPU affinity restricted the program to those cores. The workstation was shared. Its CPU-7 stream measurement overlapped the latter portion of this run by file timestamps.",
+  "method": "One warm-up per binary and package, then nine measured iterations in rotating build order, cores 0,1,6,7. Each observation is a fresh process. File mapping precedes the timer; page faults inside parse or validate are included. No GPU. CPU affinity restricted the program to those cores. The workstation was shared. Its CPU-7 stream measurement overlapped the later rank-0 iterations by file timestamps.",
   "build_order": [
     "baseline",
     "sha-auto",

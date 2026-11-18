@@ -6,7 +6,7 @@ On a fixed cold prompt, count and time rank-1 vocabulary-head work on middle MTP
 
 | Unit | State | Model, effort, rounds |
 | --- | --- | --- |
-| Native audit and loader validation | RustCrypto digest retained, range-owner index dropped after measurement | three GPT-6.2 Sol high audit passes in parallel, two Sol high implementation trials, GPT-6.2 Astra orchestrator, Fable 5.2 high review, round 1 requested timing corrections, round 2 checks the revised evidence |
+| Native audit and loader validation | RustCrypto digest retained, range-owner index dropped after measurement | three GPT-6.2 Sol high audit passes in parallel, two Sol high implementation trials, GPT-6.2 Astra orchestrator, Fable 5.2 high review, two rounds, corrected paired statistics accepted |
 | Incremental text delivery | 24 KiB CPU fixture improved on three cores, short-reply results varied | GPT-6.2 Sol high implementation, Fable 5.2 high review, one round |
 | Disconnected single waiters | Reclaims a queue place with every engine slot occupied, verified over TCP | GPT-6.2 Astra implementation, Fable 5.2 high review, one round |
 | First-content benchmark timing | Both native clients include header wait, regression and loopback checks passed | GPT-6.2 Astra implementation, Fable 5.2 high independent review, one round |
