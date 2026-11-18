@@ -56,6 +56,13 @@ impl KernelManifest {
 
     /// Any kernel set (the QSA build has its own); callers check the names they need.
     pub(crate) fn parse_any(text: &str) -> Result<Self, ExecutorError> {
+        Self::parse_with_strict_kernels(text, &[])
+    }
+
+    pub(super) fn parse_with_strict_kernels(
+        text: &str,
+        strict_kernels: &[&str],
+    ) -> Result<Self, ExecutorError> {
         let root = JsonParser::new(text).parse()?;
         let root = object(&root, "root")?;
         let format = string(required(root, "format")?, "format")?;
@@ -97,7 +104,9 @@ impl KernelManifest {
                     })
                 })
                 .collect::<Result<Vec<_>, ExecutorError>>()?;
-            let mut spec = compiled_kernel(native_cuda, entry, name.clone(), arguments.clone())?;
+            let strict = strict_kernels.contains(&name.as_str());
+            let mut spec =
+                compiled_kernel(native_cuda, strict, entry, name.clone(), arguments.clone())?;
             if let Some(variants) = entry.get("variants") {
                 let mut labels = HashSet::new();
                 for variant in array(variants, "kernel.variants")? {
@@ -114,6 +123,7 @@ impl KernelManifest {
                     }
                     spec.variants.push(compiled_kernel(
                         native_cuda,
+                        strict,
                         variant,
                         label,
                         arguments.clone(),
@@ -132,6 +142,7 @@ impl KernelManifest {
 /// Fields every compiled cubin carries, for a kernel's default build and each tile variant.
 fn compiled_kernel(
     native_cuda: bool,
+    strict: bool,
     entry: &BTreeMap<String, Json>,
     name: String,
     arguments: Vec<KernelArgument>,
@@ -151,9 +162,7 @@ fn compiled_kernel(
         .map(|argument| {
             let argument = object(argument, "hidden argument")?;
             let hidden_name = string(required(argument, "name")?, "hidden.name")?;
-            if let Some(kind) = argument.get("type")
-                && string(kind, "hidden.type")? != "*i8"
-            {
+            if strict && string(required(argument, "type")?, "hidden.type")? != "*i8" {
                 return Err(ExecutorError::Manifest(format!(
                     "{name} has an invalid hidden argument type for {hidden_name}"
                 )));
@@ -195,7 +204,7 @@ fn compiled_kernel(
     let mut constexprs = BTreeMap::new();
     if let Some(values) = entry.get("constexprs") {
         for (key, value) in object(values, "kernel.constexprs")? {
-            if let Json::Number(_) = value {
+            if strict || matches!(value, Json::Number(_)) {
                 constexprs.insert(key.clone(), number(value, "kernel.constexprs")?);
             }
         }

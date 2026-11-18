@@ -2935,7 +2935,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         if let Some((directory, manifest, parallel)) = qsa_manifest {
-            load_qsa_kernels(ctx, directory, manifest, &mut functions, &mut kernels)?;
+            load_qsa_kernels(ctx, directory, &manifest, &mut functions, &mut kernels)?;
             if parallel && std::env::var_os("SM80_QSA_PARALLEL_DIAGNOSTIC").is_some() {
                 let role = if options.mtp_head {
                     "drafter"
@@ -6432,7 +6432,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             cuda_graph: self.cuda_graph,
         };
         let selector = scratch.selector(self.step_kind.get());
-        for op in qsa::attention_ops_with_selector(&step, selector)? {
+        for op in qsa::attention_ops(&step)? {
             let qsa::Op::Launch {
                 kernel,
                 m,
@@ -6443,6 +6443,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
+            if kernel == "qsa_select"
+                && let qsa::Selector::Parallel { leaves } = selector
+            {
+                let caches = self.states[position].qsa().expect("a QSA layer");
+                self.launch_parallel_qsa_selector(scratch, caches, &step, leaves)?;
+                continue;
+            }
             if kernel == "bf16_gemm" {
                 let [
                     qsa::Operand::Buffer(input),
@@ -6502,12 +6509,74 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
+    fn launch_parallel_qsa_selector(
+        &self,
+        scratch: &QsaScratch<'ctx>,
+        caches: &QsaCaches<'ctx>,
+        step: &QsaStep,
+        leaves: u32,
+    ) -> Result<(), ExecutorError> {
+        let (m, b) = (step.tokens, step.requests);
+        let score_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
+        let strides = qsa::parallel_strides(leaves).map(|stride| stride as i32);
+        let runs = &scratch.select_runs;
+        self.launch(
+            qsa::SELECT_TILES,
+            m,
+            b,
+            leaves,
+            &[
+                caches.scores.as_arg(),
+                score_stride.into(),
+                scratch.positions.as_arg(),
+                runs[0].as_arg(),
+                strides[0].into(),
+            ],
+        )?;
+        let mut source = 0;
+        let mut span = qsa::SELECT_TILE as i32;
+        let mut tiles = leaves;
+        while tiles > 2 {
+            let target = 1 - source;
+            tiles /= 2;
+            self.launch(
+                qsa::SELECT_JOIN,
+                m,
+                b,
+                tiles,
+                &[
+                    scratch.positions.as_arg(),
+                    runs[source].as_arg(),
+                    strides[source].into(),
+                    runs[target].as_arg(),
+                    strides[target].into(),
+                    span.into(),
+                ],
+            )?;
+            source = target;
+            span *= 2;
+        }
+        self.launch(
+            qsa::SELECT_PACK,
+            m,
+            b,
+            1,
+            &[
+                scratch.positions.as_arg(),
+                runs[source].as_arg(),
+                strides[source].into(),
+                caches.selection.as_arg(),
+                span.into(),
+            ],
+        )
+    }
+
     fn qsa_operand(
         &self,
         position: usize,
         buffer: qsa::Buffer,
     ) -> Result<QsaOperand<'_, 'ctx>, ExecutorError> {
-        use QsaOperand::{Bf16, F32, I32, I64};
+        use QsaOperand::{Bf16, F32, I32};
         use qsa::Buffer as B;
         let scratch = self.qsa.as_ref().expect("QSA scratch");
         let caches = self.states[position].qsa().expect("a QSA layer");
@@ -6528,7 +6597,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             B::PartialLse => F32(&scratch.partial_lse),
             B::Selection => I32(&caches.selection),
             B::SelectScratch => F32(&scratch.select_scratch),
-            B::SelectRuns(index) => I64(&scratch.select_runs[index]),
             B::Positions => I32(&scratch.positions),
             B::RequestSlot => I32(&scratch.request_slot),
             B::PageTable => I32(&scratch.page_table),
@@ -8127,10 +8195,11 @@ fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), Executo
         path: path.clone(),
         source,
     })?;
-    let manifest = KernelManifest::parse_any(&text)?;
+    let manifest = KernelManifest::parse_with_strict_kernels(&text, &qsa::PARALLEL_KERNEL_NAMES)?;
     for spec in &manifest.kernels {
-        let expected = qsa_expected_arguments(&spec.name)
-            .ok_or_else(|| ExecutorError::Manifest(format!("unknown QSA kernel {}", spec.name)))?;
+        let Some(expected) = qsa_expected_arguments(&spec.name) else {
+            continue;
+        };
         let actual = spec
             .arguments
             .iter()
@@ -8210,11 +8279,15 @@ fn check_parallel_qsa_spec(
 fn load_qsa_kernels<'ctx>(
     ctx: &'ctx Context,
     directory: &Path,
-    manifest: KernelManifest,
+    manifest: &KernelManifest,
     functions: &mut HashMap<String, Function<'ctx>>,
     kernels: &mut HashMap<String, KernelSpec>,
 ) -> Result<(), ExecutorError> {
-    for mut spec in manifest.kernels {
+    let names = QSA_KERNEL_NAMES
+        .into_iter()
+        .chain(qsa::PARALLEL_KERNEL_NAMES);
+    let specs = names.filter_map(|name| manifest.kernels.iter().find(|spec| spec.name == name));
+    for mut spec in specs.cloned() {
         let name = spec.name.as_str();
         for build in std::iter::once(&spec).chain(&spec.variants) {
             check_constexprs(build)?;
@@ -8714,7 +8787,6 @@ enum QsaOperand<'a, 'ctx> {
     Bf16(&'a DeviceBuffer<'ctx, u16>),
     I32(&'a DeviceBuffer<'ctx, i32>),
     F32(&'a DeviceBuffer<'ctx, f32>),
-    I64(&'a DeviceBuffer<'ctx, i64>),
 }
 
 impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
@@ -8723,7 +8795,6 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
             Self::Bf16(buffer) => buffer.as_arg(),
             Self::I32(buffer) => buffer.as_arg(),
             Self::F32(buffer) => buffer.as_arg(),
-            Self::I64(buffer) => buffer.as_arg(),
         }
     }
 
@@ -8733,7 +8804,6 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
             Self::Bf16(_) => "*bf16",
             Self::I32(_) => "*i32",
             Self::F32(_) => "*fp32",
-            Self::I64(_) => "*i64",
         }
     }
 }

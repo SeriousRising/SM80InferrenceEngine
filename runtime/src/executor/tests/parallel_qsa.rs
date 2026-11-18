@@ -92,6 +92,44 @@ fn selector_launches(launches: Vec<LaunchRecord>) -> Vec<LaunchRecord> {
 }
 
 #[test]
+fn stock_qsa_manifest_ignores_unrelated_cubins_and_hidden_type_annotations() {
+    let ctx = context();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let package = hybrid_package();
+    let options = ExecutorOptions {
+        slots: Some(1),
+        max_context: Some(4096),
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let path = qsa.0.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    entries[0]["hidden_arguments"][0]["type"] = json!("*i64");
+    entries[1]["variants"][0]["hidden_arguments"][0]["type"] = json!({"note": "unused"});
+    let mut extra = entries[0].clone();
+    extra["name"] = json!("qsa_future_candidate");
+    extra["cubin"] = json!("not-installed.cubin");
+    extra["arguments"] = json!([]);
+    extra["constexprs"] = json!({"COMPRESS": 99});
+    entries.insert(0, extra);
+    std::fs::write(path, manifest.to_string()).unwrap();
+
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    executor.slots[request.slot_index()].position = 2050;
+    mock::clear_launches();
+    executor
+        .step_generation_timed(&[decode(request, 1)])
+        .unwrap();
+    let launches = selector_launches(mock::launches());
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].name, "qsa_index_scores_kernel");
+    assert_eq!(launches[1].name, "qsa_select_kernel");
+}
+
+#[test]
 fn parallel_qsa_manifest_rejects_partial_empty_and_wrong_abi() {
     let ctx = context();
     let (directory, table, qsa) = (kernels(), ple_directory(), opt_in_kernels());
@@ -104,11 +142,29 @@ fn parallel_qsa_manifest_rejects_partial_empty_and_wrong_abi() {
         ("entry_symbol", json!("")),
         ("arguments", json!([])),
         ("constexprs", json!({"K": 512, "COMPRESS": 4})),
+        (
+            "constexprs",
+            json!({"K": 512, "COMPRESS": 4, "TILE_SIZE": 2048, "EXTRA": false}),
+        ),
         ("grid", json!("(M, 1, 1)")),
         ("num_warps", json!(4)),
         ("shared_memory_bytes", json!(0)),
         ("cubin", json!(valid["kernels"][0]["cubin"])),
         ("hidden_arguments", json!([])),
+        (
+            "hidden_arguments",
+            json!([
+                {"name": "global_scratch", "type": "*i64", "bytes": 0},
+                {"name": "profile_scratch", "type": "*i8", "bytes": 0}
+            ]),
+        ),
+        (
+            "hidden_arguments",
+            json!([
+                {"name": "global_scratch", "bytes": 0},
+                {"name": "profile_scratch", "type": "*i8", "bytes": 0}
+            ]),
+        ),
     ] {
         let mut broken = valid.clone();
         broken["kernels"][8][field] = bad;
@@ -132,6 +188,14 @@ fn parallel_qsa_manifest_rejects_partial_empty_and_wrong_abi() {
         .err()
         .unwrap();
     assert!(matches!(error, ExecutorError::Manifest(msg) if msg.contains("all three")));
+
+    let mut broken = valid.clone();
+    broken["kernels"][8]["sha256"] = json!("0".repeat(64));
+    std::fs::write(&path, broken.to_string()).unwrap();
+    let error = load_range(&ctx, &package, &directory, &options)
+        .err()
+        .unwrap();
+    assert!(matches!(error, ExecutorError::KernelHashMismatch(name) if name == qsa::SELECT_TILES));
 
     let mut broken = valid;
     broken["kernels"][8]["sha256"] = json!(digest_hex(sha256(&[]).as_bytes()));

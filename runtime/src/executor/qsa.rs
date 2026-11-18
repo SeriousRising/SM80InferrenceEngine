@@ -189,7 +189,6 @@ pub enum Buffer {
     Scores,
     Selection,
     SelectScratch,
-    SelectRuns(usize),
     PartialOut,
     PartialLse,
     Gated,
@@ -308,7 +307,7 @@ impl Selector {
     }
 }
 
-fn parallel_strides(leaves: u32) -> [u32; 2] {
+pub(super) fn parallel_strides(leaves: u32) -> [u32; 2] {
     [leaves, if leaves > 2 { leaves / 2 } else { 0 }]
 }
 
@@ -319,13 +318,6 @@ fn invalid(reason: &str) -> ExecutorError {
 /// The attention section of a step: the qkv/indexer GEMM through o_proj, reading `AttnInput`
 /// and writing `AttnOutput`.
 pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
-    attention_ops_with_selector(step, Selector::Single)
-}
-
-pub(super) fn attention_ops_with_selector(
-    step: &QsaStep,
-    selector: Selector,
-) -> Result<Vec<Op>, ExecutorError> {
     let (m, b) = (step.tokens, step.requests);
     if !(1..=MAX_REQUESTS as u32).contains(&b) || m < b || m > MAX_FLAT_ROWS as u32 {
         return Err(invalid(
@@ -427,7 +419,7 @@ pub(super) fn attention_ops_with_selector(
         ];
         launch(&mut ops, "qsa_index_ring_write", 1, args);
     }
-    let max_visible = visible_blocks(step.max_position);
+    let max_visible = (step.max_position + 1) / COMPRESS_RATIO as u32;
     // Rows within the budget select every block without reading scores.
     if max_visible as usize > BLOCK_TOPK {
         let mut args = vec![Buf(B::IndexQuery), Buf(B::Compressed)];
@@ -447,70 +439,15 @@ pub(super) fn attention_ops_with_selector(
         };
         launch(&mut ops, "qsa_index_scores", score_rows, args);
     }
-    match selector {
-        Selector::Single => launch(
-            &mut ops,
-            "qsa_select",
-            1,
-            vec![
-                Buf(B::Scores),
-                scores_stride,
-                Buf(B::Positions),
-                Buf(B::Selection),
-                Buf(B::SelectScratch),
-                I32(select_scratch_stride(step.max_context as usize) as i32),
-            ],
-        ),
-        Selector::Parallel { leaves } => {
-            let strides = parallel_strides(leaves).map(|stride| stride as i32);
-            let mut source = 0;
-            launch(
-                &mut ops,
-                SELECT_TILES,
-                leaves,
-                vec![
-                    Buf(B::Scores),
-                    scores_stride,
-                    Buf(B::Positions),
-                    Buf(B::SelectRuns(source)),
-                    I32(strides[source]),
-                ],
-            );
-            let mut span = SELECT_TILE as i32;
-            let mut tiles = leaves;
-            while tiles > 2 {
-                let target = 1 - source;
-                tiles /= 2;
-                launch(
-                    &mut ops,
-                    SELECT_JOIN,
-                    tiles,
-                    vec![
-                        Buf(B::Positions),
-                        Buf(B::SelectRuns(source)),
-                        I32(strides[source]),
-                        Buf(B::SelectRuns(target)),
-                        I32(strides[target]),
-                        I32(span),
-                    ],
-                );
-                source = target;
-                span *= 2;
-            }
-            launch(
-                &mut ops,
-                SELECT_PACK,
-                1,
-                vec![
-                    Buf(B::Positions),
-                    Buf(B::SelectRuns(source)),
-                    I32(strides[source]),
-                    Buf(B::Selection),
-                    I32(span),
-                ],
-            );
-        }
-    }
+    let args = vec![
+        Buf(B::Scores),
+        scores_stride,
+        Buf(B::Positions),
+        Buf(B::Selection),
+        Buf(B::SelectScratch),
+        I32(select_scratch_stride(step.max_context as usize) as i32),
+    ];
+    launch(&mut ops, "qsa_select", 1, args);
     let mut attention = vec![
         Buf(B::Query),
         Buf(B::Qkv),
