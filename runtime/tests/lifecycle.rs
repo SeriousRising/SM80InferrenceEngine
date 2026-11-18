@@ -265,10 +265,10 @@ fn mid_request_failure_releases_exactly_once() {
 #[test]
 fn worker_death_releases_every_reservation_exactly_once() {
     let (mut runtime, io) = Runtime::new(capacities(), ModelFingerprint::from("fake-model-v1"));
-    let _worker = FakeWorker::spawn(io, FakeBehavior::Die);
     runtime.submit(request(1, 1)).unwrap();
     runtime.submit(request(2, 1)).unwrap();
     assert_eq!(runtime.usage().admitted, 2);
+    let _worker = FakeWorker::spawn(io, FakeBehavior::Die);
     wait_until(&mut runtime, |runtime| !runtime.worker_alive());
     assert_clean(&runtime);
     assert!(runtime.poll().is_empty());
