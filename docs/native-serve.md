@@ -677,20 +677,19 @@ unchanged, and no field is added.
   worker thread by a factory (`serve::http::spawn_worker`) and never
   moves. The tokio/hyper front door parses and validates requests,
   then hands jobs to that thread over a channel.
-- **One request at a time, bounded queue.** By default the engine is
-  single-sequence (`--max-batch 1`); `--max-batch N > 1` switches to
-  the continuous-batching worker of
-  [docs/batched-serving.md](batched-serving.md) (no MTP there). Up to
-  `--max-queued` (default 16) further requests
-  wait, beyond that the server returns 429 with `Retry-After: 1` — the
-  same shed contract `sm80-frontend` admission uses
-  (`docs/worker-contract.md`). In front of the frontend this queue is a
-  backstop: set the frontend's `--max-requests` to taste (1 = shed at
-  the frontend with its own 429; larger = queue here and serialize,
-  which is what the bench warmup needs — see below). Client disconnect
-  cancels at the next committed chunk/MTP round; the next request
-  starts from a full engine reset (both rank slots and the drafter
-  release + re-acquire + zeroed state).
+- **Request slots and waiting capacity.** The server runs a single
+  sequence by default. Set `--max-batch` above 1 for continuous
+  batching. Up to `--max-queued` additional requests can wait
+  (default 16). Once the limit is reached, the server returns 429 with
+  `Retry-After: 1`. The frontend can apply an earlier limit through
+  `--max-requests`. [Batched serving](batched-serving.md) · [Frontend admission](worker-contract.md)
+
+  A batched scheduler pass releases the waiting place of a disconnected
+  single request even when all engine slots are occupied. A disconnected
+  member of a waiting start group still fails the group. When a running
+  client disconnects, the batched worker cancels its slot before the next
+  scheduler step. The serial worker checks for disconnects on committed
+  batches and resets the engine for the next request.
 - **Fatal engine errors stop the worker (dead-engine policy).** An
   executor error mid-step can leave a slot with an uncommitted step
   (`pending_step`), after which `reset()` → `release()` fails with

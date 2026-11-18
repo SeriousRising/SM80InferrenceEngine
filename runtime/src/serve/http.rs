@@ -1054,34 +1054,38 @@ fn fail_members(members: &[WaitingMember], error: &ApiError) {
     }
 }
 
-/// Fails every waiting group that can no longer start: a member's
-/// client is gone, or the group is still incomplete at its deadline.
-/// A complete group waits for its slots as long as it takes.
-fn fail_dead_groups(queue: &mut VecDeque<Queued>, group_wait: Duration) {
+/// Release waiting places when clients disconnect, even with no free engine slots.
+/// An incomplete group also fails at its deadline.
+fn prune_wait_queue(queue: &mut VecDeque<Queued>, group_wait: Duration) {
     let now = Instant::now();
-    queue.retain(|entry| {
-        let Queued::Group {
+    queue.retain(|entry| match entry {
+        Queued::Single(job) => {
+            let cancelled = job.cancel.load(Ordering::Relaxed);
+            if cancelled {
+                let _ = job.events.send(Event::Aborted);
+            }
+            !cancelled
+        }
+        Queued::Group {
             key,
             count,
             deadline,
             members,
-        } = entry
-        else {
-            return true;
-        };
-        let gone = |member: &WaitingMember| member.job.cancel.load(Ordering::Relaxed);
-        let error = if members.iter().any(gone) {
-            ApiError::bad_request(MEMBER_GONE)
-        } else if members.len() < *count && now >= *deadline {
-            ApiError::bad_request(format!(
-                "start group {key:?} timed out: {} of {count} members arrived within {group_wait:?}",
-                members.len()
-            ))
-        } else {
-            return true;
-        };
-        fail_members(members, &error);
-        false
+        } => {
+            let gone = |member: &WaitingMember| member.job.cancel.load(Ordering::Relaxed);
+            let error = if members.iter().any(gone) {
+                ApiError::bad_request(MEMBER_GONE)
+            } else if members.len() < *count && now >= *deadline {
+                ApiError::bad_request(format!(
+                    "start group {key:?} timed out: {} of {count} members arrived within {group_wait:?}",
+                    members.len()
+                ))
+            } else {
+                return true;
+            };
+            fail_members(members, &error);
+            false
+        }
     });
 }
 
@@ -1139,7 +1143,7 @@ fn enqueue_job(
     };
     // First, so a retry of a group whose clients left is not refused
     // for an index its dead predecessor still holds.
-    fail_dead_groups(queue, group_wait);
+    prune_wait_queue(queue, group_wait);
     let position = queue
         .iter()
         .position(|entry| matches!(entry, Queued::Group { key, .. } if *key == start.id));
@@ -1373,7 +1377,7 @@ fn run_batched_loop(
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => channel_closed = true,
             }
         }
-        fail_dead_groups(&mut queue, group_wait);
+        prune_wait_queue(&mut queue, group_wait);
         // Arrival order: an incomplete group holds nobody up, a complete
         // one makes everything behind it wait for its `count` slots.
         while let Some(position) = queue.iter().position(Queued::ready) {
