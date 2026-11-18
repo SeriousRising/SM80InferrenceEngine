@@ -2372,6 +2372,146 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local release benchmark"]
+    fn bench_window_detokenizer_push_batch() {
+        const PIECES: [&str; 16] = [
+            "The", " stream", " has", " café", " and", " 😀", " in", " four", "-", "token",
+            " batches", ",", " as", " you", " go", ".\n",
+        ];
+
+        struct PieceTokenizer;
+        impl Tokenizer for PieceTokenizer {
+            fn encode_chat(
+                &mut self,
+                _: &[crate::serve::openai::Message],
+                _: &[Value],
+                _: Option<&Value>,
+            ) -> Result<Vec<i64>, TokenizerError> {
+                unreachable!("the benchmark only decodes")
+            }
+
+            fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+                Ok(ids.iter().map(|&id| PIECES[id as usize]).collect())
+            }
+        }
+
+        let line = "The stream has café and 😀 in four-token batches, as you go.\n";
+        assert_eq!(line.len(), 64);
+        for (kib, requests) in [(4, 2048), (24, 512)] {
+            let repeats = kib * 1024 / line.len();
+            let ids = (0..PIECES.len() as i32)
+                .cycle()
+                .take(repeats * PIECES.len())
+                .collect::<Vec<_>>();
+            let expected = line.repeat(repeats);
+            let pushes = ids.len() / 4;
+            let run = || {
+                let mut detokenizer = WindowDetokenizer::new();
+                let mut tokenizer = PieceTokenizer;
+                let mut streamed = String::with_capacity(expected.len());
+                let started = Instant::now();
+                for end in (4..=ids.len()).step_by(4) {
+                    streamed
+                        .push_str(&detokenizer.push_batch(&mut tokenizer, &ids[..end]).unwrap());
+                }
+                let elapsed = started.elapsed();
+                let (decode_calls, decode_time) =
+                    (detokenizer.decode_calls, detokenizer.decode_time);
+                let (text, tail) = detokenizer.finish(&mut tokenizer, &ids).unwrap();
+                streamed.push_str(&tail);
+                assert_eq!(text, expected);
+                assert_eq!(streamed, expected);
+                assert_eq!(decode_calls, pushes + (pushes - 4) / 5);
+                (elapsed, decode_time, decode_calls)
+            };
+            for _ in 0..16 {
+                run();
+            }
+            let (mut elapsed, mut decode_time, mut decode_calls) =
+                (Duration::ZERO, Duration::ZERO, 0);
+            for _ in 0..requests {
+                let (time, decode, calls) = run();
+                elapsed += time;
+                decode_time += decode;
+                decode_calls += calls;
+            }
+            println!(
+                "kib={kib} requests={requests} pushes={} decode_calls={decode_calls} output_bytes={} errors=0 elapsed_ns={} decode_ns={}",
+                pushes * requests,
+                expected.len() * requests,
+                elapsed.as_nanos(),
+                decode_time.as_nanos(),
+            );
+        }
+    }
+
+    #[test]
+    fn window_detokenizer_matches_whole_prefix_deltas_after_rewrites() {
+        struct RewritingTokenizer;
+        impl Tokenizer for RewritingTokenizer {
+            fn encode_chat(
+                &mut self,
+                _: &[crate::serve::openai::Message],
+                _: &[Value],
+                _: Option<&Value>,
+            ) -> Result<Vec<i64>, TokenizerError> {
+                unreachable!("this tokenizer only decodes")
+            }
+
+            fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+                let text = match (ids.first(), ids.len()) {
+                    (Some(0), 36) => "stable \u{fffd}abcde\u{fffd}",
+                    (Some(0), 20) => "stable \u{fffd}",
+                    (Some(0), 19) => "mismatch",
+                    (Some(0), 18) => "stable ",
+                    (Some(18), 19) => "é",
+                    (Some(18), 20) => "abcdefgéZ\u{fffd}",
+                    (Some(18), 21) => "123456789🙂",
+                    (Some(18), 22) => "abcdefghijklm!\u{fffd}\u{fffd}",
+                    (Some(18), 23) => "\u{fffd}\u{fffd}",
+                    (Some(18), 62) => "0123456789 abcdef tail\u{fffd}",
+                    (Some(18), 46) => "0123456789 abcdef ",
+                    (Some(0), 80) => "stable 0123456789 abcdef tXil\u{fffd}\u{fffd}",
+                    _ => panic!("unexpected decode of {ids:?}"),
+                };
+                Ok(text.to_owned())
+            }
+        }
+
+        let mut tokenizer = RewritingTokenizer;
+        let mut detokenizer = WindowDetokenizer::new();
+        let mut prefix = crate::serve::openai::PrefixDetokenizer::default();
+        let ids: Vec<i32> = (0..80).collect();
+        let (mut start, mut head) = (0, String::new());
+        for (end, commit, expected) in [
+            (36, Some((18, "stable ")), "stable \u{fffd}abcde"),
+            (37, None, ""),
+            (38, None, "Z"),
+            (39, None, ""),
+            (40, None, "!"),
+            (41, None, ""),
+            (80, Some((46, "0123456789 abcdef ")), "def tail"),
+        ] {
+            let window = tokenizer.decode(&ids[start..end]).unwrap();
+            let old_delta = prefix.push(&format!("{head}{window}"), false);
+            assert_eq!(old_delta, expected, "reference at {end} ids");
+            let delta = detokenizer.push_batch(&mut tokenizer, &ids[..end]).unwrap();
+            assert_eq!(delta, old_delta, "delta at {end} ids");
+            if let Some((count, segment)) = commit {
+                start += count;
+                head.push_str(segment);
+            }
+        }
+        let full = tokenizer.decode(&ids).unwrap();
+        let tail = prefix.push(&full, true);
+        assert_eq!(tail, "\u{fffd}\u{fffd}");
+        assert_eq!(
+            detokenizer.finish(&mut tokenizer, &ids).unwrap(),
+            (full, tail)
+        );
+    }
+
+    #[test]
     fn window_detokenizer_matches_the_final_decode_on_invalid_utf8() {
         // F0 9F 41: a truncated 4-byte lead followed by 'A'. Lossy decoding does not
         // concatenate across it, so a commit must never end on U+FFFD.
