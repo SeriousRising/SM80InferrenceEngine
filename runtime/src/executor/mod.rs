@@ -1966,6 +1966,7 @@ enum StepKind {
     Reference,
     GenerationDecode,
     GenerationPrefill,
+    KnownTokenPrefill,
 }
 
 impl StepKind {
@@ -1974,7 +1975,7 @@ impl StepKind {
     }
 
     fn is_prefill(self) -> bool {
-        self == Self::GenerationPrefill
+        matches!(self, Self::GenerationPrefill | Self::KnownTokenPrefill)
     }
 }
 
@@ -4001,7 +4002,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true, true, false)
+        self.step_generation_inner(batch, true, true, StepKind::GenerationDecode)
     }
 
     /// A generation step (final-state-only with `prefill`) that leaves the
@@ -4013,7 +4014,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         prefill: bool,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true, false, prefill)
+        self.step_generation_inner(
+            batch,
+            true,
+            false,
+            if prefill {
+                StepKind::GenerationPrefill
+            } else {
+                StepKind::GenerationDecode
+            },
+        )
     }
 
     /// `request`'s multi rows from this executor's latest generation step.
@@ -4046,7 +4056,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, false, true, false)
+        self.step_generation_inner(batch, false, true, StepKind::GenerationDecode)
     }
 
     /// Explicit final-state-only prefill, including a multi-request batch
@@ -4055,7 +4065,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true, true, true)
+        self.step_generation_inner(batch, true, true, StepKind::GenerationPrefill)
     }
 
     /// [`Self::step_generation_prefill_timed`] with the payload left on device.
@@ -4063,7 +4073,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, false, true, true)
+        self.step_generation_inner(batch, false, true, StepKind::GenerationPrefill)
     }
 
     fn step_generation_inner(
@@ -4071,17 +4081,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         download_payload: bool,
         download_multi: bool,
-        prefill: bool,
+        kind: StepKind,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
             return Err(ExecutorError::InvalidBatch(
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
         }
-        let kind = if prefill || batch.len() == 1 && batch[0].token_count() > MAX_TOKENS {
+        let kind = if kind == StepKind::GenerationDecode
+            && batch.len() == 1
+            && batch[0].token_count() > MAX_TOKENS
+        {
             StepKind::GenerationPrefill
         } else {
-            StepKind::GenerationDecode
+            kind
         };
         self.step_kind.set(kind);
         let timed = self.run_timed_inner(batch, None);
@@ -4089,6 +4102,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut timing = timed?;
         let started = Instant::now();
         let batched = batch.len() > 1;
+        let argmax_host = self
+            .generation_argmax
+            .as_ref()
+            .filter(|_| kind != StepKind::KnownTokenPrefill);
         let all_argmax_rows = self.generation_multi.is_some() || batched;
         let argmax_first = if all_argmax_rows {
             self.scratch.output_compact[batch[0].request.slot_index()][0]
@@ -4099,7 +4116,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let total_rows = batch.iter().map(DecodeRequest::token_count).sum::<usize>();
         let argmax_len = if all_argmax_rows { total_rows } else { 1 };
         let mut argmax_download_seconds = 0.0;
-        if let Some(host) = &self.generation_argmax {
+        if let Some(host) = argmax_host {
             let download_started = Instant::now();
             self.stream.copy_to_host_range_len(
                 &self.scratch.head_argmax,
@@ -4187,11 +4204,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             // pre-mixer multi rows in streams_a feed the drafter.
             let mut argmax = Vec::new();
             let mut multi_bf16 = Vec::new();
-            if let (Some(ids), Some(multi)) = (&self.generation_argmax, &self.generation_multi) {
+            if let Some(multi) = &self.generation_multi {
                 let first = self.scratch.output_compact[slot][0];
-                argmax.extend_from_slice(
-                    &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
-                );
+                if let Some(ids) = argmax_host {
+                    argmax.extend_from_slice(
+                        &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
+                    );
+                }
                 let len = token_count * HC_WIDTH;
                 if download_multi && !batched {
                     let download_started = Instant::now();
@@ -4212,7 +4231,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             // Near-tie margins (docs/mtp.md): full-logits download + host
             // top-2 scan, only with head_margins (diagnostic mode).
             let mut margins = Vec::new();
-            if let Some(logits) = &self.generation_logits {
+            if argmax_host.is_some()
+                && let Some(logits) = &self.generation_logits
+            {
                 // Prefill emits only its last row, so only that row's logits
                 // come down (80 full rows cost ~70 ms per chunk).
                 let rows = if self.slots[slot].pending_kind()?.is_prefill() {
@@ -4237,7 +4258,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             let mut next_token = if let Some(last) = argmax.last() {
                 Some(*last)
-            } else if let Some(host) = &self.generation_argmax {
+            } else if let Some(host) = argmax_host {
                 let compact = self.scratch.output_compact[slot][token_count - 1];
                 Some(host.as_slice()?[compact - argmax_first])
             } else {
@@ -4247,7 +4268,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // place every token source reads them from (docs/sampling.md).
             let mut proposal = None;
             if let (Some(sampler), Some(greedy), Some(topk)) =
-                (&self.samplers[slot], &self.generation_argmax, &self.topk)
+                (&self.samplers[slot], argmax_host, &self.topk)
             {
                 let prefill = self.slots[slot].pending_kind()?.is_prefill();
                 // Prefill emits only its last row; so does a step without multi rows,
@@ -5659,6 +5680,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
+        // The final mixer has already materialized the drafter's streams_a rows.
+        if self.step_kind.get() == StepKind::KnownTokenPrefill {
+            return Ok(());
+        }
         // Logit row width of this head: full vocabulary, or the
         // pruned rows for a pruned W8A16 drafter (Unit XX). The logits
         // scratch is full-vocabulary sized; pruned rows pack at the

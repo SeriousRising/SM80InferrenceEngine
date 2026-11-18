@@ -1090,7 +1090,19 @@ fn prefill_rank1_finish(
             device_inputs: peer,
         })
         .collect();
-    let stepped = if pending.flattened {
+    let known_tokens: Option<Vec<i32>> = pending
+        .absorbs
+        .as_ref()
+        .filter(|_| pending.flattened && drafter.is_some())
+        .and_then(|absorbs| {
+            absorbs
+                .iter()
+                .map(|a| i32::try_from(a.next_first?).ok())
+                .collect()
+        });
+    let stepped = if known_tokens.is_some() {
+        rank1.step_generation_inner(&batch1, true, true, super::StepKind::KnownTokenPrefill)
+    } else if pending.flattened {
         rank1.step_generation_prefill_timed(&batch1)
     } else {
         rank1.step_generation_timed(&batch1)
@@ -1098,11 +1110,15 @@ fn prefill_rank1_finish(
     let stepped = stepped.and_then(|(output1, _)| {
         copy.gpu_seconds()?;
         let mut chunks = Vec::with_capacity(pending.requests.len());
-        for output in output1.requests {
+        for (index, output) in output1.requests.into_iter().enumerate() {
             chunks.push(BatchedPrefillChunk {
-                next_token: output.next_token.ok_or_else(|| {
-                    ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
-                })?,
+                next_token: known_tokens
+                    .as_ref()
+                    .map(|ids| ids[index])
+                    .or(output.next_token)
+                    .ok_or_else(|| {
+                        ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
+                    })?,
                 multi_bf16: output.multi_bf16,
             });
         }
