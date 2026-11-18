@@ -97,6 +97,19 @@ class ReplayTests(unittest.TestCase):
             "--url", f"http://127.0.0.1:{self.server.server_port}/", *args,
         ], capture_output=True, text=True, timeout=10)
 
+    def test_overlap_benches_require_explicit_execution(self):
+        for name in ("bench_tokenize_overlap.py", "bench_chat_overlap.py"):
+            with self.subTest(name=name):
+                result = subprocess.run(
+                    [sys.executable, str(CLI.with_name(name)), "--url", f"http://127.0.0.1:{self.server.server_port}",
+                     "--doc", str(self.root / "missing"), "--log", str(self.log), "--out", str(self.out)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--execute", result.stdout)
+                self.assertEqual(self.server.requests, [])
+                self.assertFalse(self.out.exists())
+
     def test_help_and_dry_run_send_nothing(self):
         help_result = subprocess.run([sys.executable, str(CLI), "--help"], capture_output=True, text=True, check=True)
         self.assertIn("--execute", help_result.stdout)
