@@ -555,7 +555,7 @@ drafter's host weight. This includes serial flattened steps, the rank-1
 overlap worker and the final drain. Rank 1 completes its step before the
 drafter reads its scratch rows. A failed absorb tries to synchronize the
 drafter stream. If synchronization also fails, rank 1 retains the scratch
-allocation and requires a successful fence before its next step can write
+allocation and requires a successful fence before a new peer payload is queued or the next step can write
 to it. Stream teardown keeps the allocation alive if the read remains
 unfenced. Rank 0's PP transfer still follows
 `--pp-peer`. At 80 rows this removes 1,638,400 bytes in each direction on
@@ -582,7 +582,7 @@ candidate's target directory.
 ```sh
 repo=/home/charrison/Projects/SM80InferrenceEngine
 export CARGO_HOME="$repo/.local/cargo" RUSTUP_HOME="$repo/.local/rustup"
-export CARGO_TARGET_DIR="$repo/.local/cmp170-async-20261118/hidden-fix-target"
+export CARGO_TARGET_DIR="$repo/.local/cmp170-async-20261118/hidden-final-target"
 export PATH="$CARGO_HOME/bin:$PATH"
 unset SM80_MTP_PREFILL_HOST_HIDDEN
 cargo test --offline --manifest-path runtime/Cargo.toml --lib batched_mtp_prefill
@@ -604,7 +604,7 @@ cover the arithmetic.
 
 ### Exact device comparison
 
-In the operator's approved window, run `hidden-target/release/sm80-serve`
+In the operator's approved window, run `hidden-final-target/release/sm80-serve`
 twice from a fresh process on the same GPUs. Use the saved serving launch
 arguments with `--max-batch` greater than 1, `--mtp 4`, `--batched-prefill`,
 `--prefill-chunk 80` and `--pp-overlap-prefill`. Keep all model, kernel,
