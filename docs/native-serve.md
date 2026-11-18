@@ -1172,11 +1172,16 @@ Gates:
   on GPU. The split of a thinking reply into `reasoning_content` and
   `content` (Thinking above) is tested against mock replies only: what
   the model writes with thinking on is untested on GPU.
-- Prompt tokenization stays on the worker/engine thread (both
-  workers): long-prompt tokenization delays the next queued request's
-  headers, and nothing is sent to the client until tokenization +
-  context validation pass (deliberate: those stay HTTP errors, unlike
-  vLLM's headers-first streaming). Detokenization is one decode per
+- Batched serving has one ordered prompt encoder. A long prompt can
+  delay the headers of requests waiting for that encoder while active
+  streams continue to decode. The serial engine encodes on its own
+  worker. Both modes wait for tokenization and context validation before
+  sending streaming headers so validation failures reach the client as
+  HTTP errors. The batched request log starts `total_ms` when the
+  scheduler dequeues the HTTP job. It includes time waiting for encoding
+  and an engine slot. Earlier batched single-request logs started when
+  a slot opened. Use request-start client clocks for cross-version
+  comparisons under load. Detokenization is one decode per
   committed batch over a ≤32-id window (O(n · window) total; see
   Design), attributed per request in the server log as
   `detokenize_ms`; in both modes it runs on its own thread with its
