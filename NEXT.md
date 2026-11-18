@@ -1,5 +1,17 @@
 # Next step — program until 2026-11-08 20:00Z (Sun 12 PM PST)
 
+## November 18 native prompt encoding and CMP 170HX trials
+
+| Unit | Decision and coverage | Subagent model, effort and review rounds |
+|---|---|---|
+| Batched prompt encoding | Ready in [PR #38](https://github.com/SeriousRising/SM80InferrenceEngine/pull/38). Active streams progressed during standalone, chat and start-group encoding. | GPT-6.2 Sol high, two lifecycle reviews and one device-evidence review |
+| Prefix reuse for sibling prompts | Ready in [PR #40](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40). Three of five 185k siblings reused the document. Four exact repeats each paid one extra 80-token chunk. | GPT-6.2 Sol high, one scheduler review and one device-evidence review |
+| QSA page-table rows | Archived after paired cached decode gains below 1% at 8k and 96k. | GPT-6.2 Sol high, one implementation review |
+| GPU-resident MTP prefill rows | Archived after paired cold first-text gains below 1% despite lower PCIe traffic. | GPT-6.2 Sol high, three lifetime and fallback reviews |
+| Physical rank reversal | Keep the original assignment. Both stock processes put the cold gains below 1%. | Operator trial, GPT-6.2 Sol high device-evidence review |
+
+[Serving measurements, hardware and reproduction commands](docs/cmp170-native-2026-11-18.md)
+
 Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA compute) with Kimi K3.1 Pro (high) delegates; hourly updates. GPU windows on VM131 need Cody's explicit approval (Maya serves his agents); until then all work is CPU-side and GPU checks are prepared as ready-to-run steps.
 
 ## State (2026-11-05 14:30Z): consolidation (Cody chose option B)

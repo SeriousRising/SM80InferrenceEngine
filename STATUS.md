@@ -1,5 +1,24 @@
 # Status — 2026-11-05
 
+## November 18 native serving on the unlocked CMP 170HX pair
+
+The ordered prompt encoder reduced the median longest interruption to an
+active stream from 525.3 to 21.5 ms during a 184,695-token encode. The long
+encode itself took 551.4 to 561.5 ms. All 18,944 generated IDs matched in the
+56 ordered requests across 8k, 96k and 185k. [Prompt worker and evidence](https://github.com/SeriousRising/SM80InferrenceEngine/pull/38)
+
+Learning an earlier prefix-cache cut allowed the last three of five different
+questions about a 185k document to reach first content in 0.63–0.64 s. The
+first two still took about 137 s apiece. Across all five first submissions the
+sum of first-content waits fell from 683.46 to 275.72 s. Exact repeats rose
+from 0.54 to 0.63 s median. [Learned prefix and measured cost](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40)
+
+On the five-slot serving shape, eliminating stable page-table uploads,
+keeping drafter prefill hidden rows on GPU 1, and reversing the physical GPU
+order each fell below the 3% serving threshold. The device measurements also
+cover PCIe transfer direction, HBM bandwidth, BF16 GEMMs and exact QSA
+selection. [Native experiment report](docs/cmp170-native-2026-11-18.md)
+
 ## 2026-11-17: the pruned draft head's spare rows hold real tokens (Unit YYYY, measured, no gain to see)
 
 The 119 spare rows of the pruned draft head were copies of row 0 (token id 0, `!`) and pushed real candidates out of a sampled draft's top 64. They now hold the lowest token ids the file lacks. No kernel changed. **The fix is correct and too small to measure in tok/s: it can add at most about 0.2%.** PR open, not deployed; port 18420 runs `sm80-serve-w4` as before.
