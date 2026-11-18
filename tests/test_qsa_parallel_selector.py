@@ -6,9 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from types import ModuleType
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 
@@ -59,25 +57,23 @@ def run_checks(replay_tools=None):
     from kernels.qsa.parallel_selector import MAX_SCORES, SelectorPlan
 
     cases = list(edge_cases())
-    if replay_tools:
-        sys.path.insert(0, str(replay_tools))
-        # Only the shared fixtures and NumPy oracle run in the CPU interpreter.
-        with patch.dict(sys.modules, {"torch": ModuleType("torch")}):
-            import bench_qsa_replay as replay
-        synthetic = list(replay.synthetic())
-        for name, positions, scores, _ in cases + synthetic:
-            widths = (positions + 1) // 4
-            inherited = np.stack([
-                replay.packed_selection(replay.select_blocks(values[:width], 512), int(pos), replay.CONFIG)
-                for values, width, pos in zip(scores, widths, positions)
-            ])
-            np.testing.assert_array_equal(inherited, independent_packed(scores, positions),
-                                          err_msg=f"{name}: inherited oracle")
-        print("The 27 replay controls and 3 edge fixtures match both CPU oracles", flush=True)
-        # The full 27-case device matrix includes the same depths with five and fifteen rows.
-        cases += [case for case in synthetic if case[0] in {
-            "synthetic-equal-t8380-m1", "synthetic-cutoff_ties-t96136-m1", "synthetic-random-t184722-m1",
-        }]
+    sys.path.insert(0, str(replay_tools or ROOT / "tools"))
+    import qsa_replay_inputs as replay
+
+    synthetic = list(replay.synthetic())
+    for name, positions, scores, _ in cases + synthetic:
+        widths = (positions + 1) // 4
+        inherited = np.stack([
+            replay.packed_selection(replay.select_blocks(values[:width], 512), int(pos), replay.CONFIG)
+            for values, width, pos in zip(scores, widths, positions)
+        ])
+        np.testing.assert_array_equal(inherited, independent_packed(scores, positions),
+                                      err_msg=f"{name}: inherited oracle")
+    print("The 27 replay controls and 3 edge fixtures match both CPU oracles", flush=True)
+    # The full 27-case device matrix includes the same depths with five and fifteen rows.
+    cases += [case for case in synthetic if case[0] in {
+        "synthetic-equal-t8380-m1", "synthetic-cutoff_ties-t96136-m1", "synthetic-random-t184722-m1",
+    }]
 
     for name, positions, scores, _ in cases:
         widths = (positions + 1) // 4
@@ -110,5 +106,5 @@ def run_checks(replay_tools=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--replay-tools", type=Path, help="optional tools directory from 2a44ff8")
+    parser.add_argument("--replay-tools", type=Path, help="directory containing the shared capture reader and oracle")
     run_checks(parser.parse_args().replay_tools)

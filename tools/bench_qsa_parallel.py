@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare the native QSA baseline and the complete parallel selector on one SM80.
 
-Stage bench_qsa_replay.py and qsa_capture_layout.py from 2a44ff8 alongside this file.
+Run with --captures DIR --device 0 --out samples.ndjson on the serving host.
 --aot DIR compiles the experiment and baseline for SM80 without a GPU or replay files.
 """
 
@@ -202,7 +202,7 @@ def main():
         parser.error("--captures, --device and --out are required for the complete benchmark")
 
     import torch
-    import bench_qsa_replay as replay
+    import qsa_replay_inputs as replay
 
     case_sets = {"capture": replay.captured(args.captures),
                  "synthetic": replay.synthetic(), "edge": edge_cases()}
