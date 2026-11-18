@@ -36,9 +36,9 @@ use tokio::task::JoinHandle;
 
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::openai::{
-    ApiError, ChatRequest, Message, PrefixDetokenizer, SamplingPolicy, Usage, chunk_json,
-    completion_json, models_json, parse_chat_request, sse_done, sse_event, tokenize_json,
-    tool_call_json, usage_chunk_json, with_reasoning,
+    ApiError, ChatRequest, PrefixDetokenizer, SamplingPolicy, Usage, chunk_json, completion_json,
+    models_json, parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json,
+    usage_chunk_json, with_reasoning,
 };
 use super::thinking::{self, Part, ReplyStream};
 use super::tokenizer::{Tokenizer, TokenizerError, unmark};
@@ -1070,7 +1070,7 @@ const MEMBER_GONE: &str = "a start group member disconnected before the group st
 const JOBS_PER_STEP: usize = 16;
 
 struct PromptInput {
-    messages: Vec<Message>,
+    messages: Vec<super::openai::Message>,
     tools: Vec<Value>,
     kwargs: Option<Value>,
     cancel: Arc<AtomicBool>,
@@ -4417,7 +4417,7 @@ mod tests {
     impl Tokenizer for GatedEncoder {
         fn encode_chat(
             &mut self,
-            messages: &[Message],
+            messages: &[crate::serve::openai::Message],
             tools: &[Value],
             kwargs: Option<&Value>,
         ) -> Result<Vec<i64>, TokenizerError> {
