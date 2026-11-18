@@ -1606,6 +1606,8 @@
     "prompt_tokens": 2523,
     "output_tokens": 128,
     "ids_sha256": "53db579760b72970b4935966a369b714ab3e2a0ef064d75f06d91e92e2dd5dd3",
+    "finish": "length",
+    "cached_tokens": 0,
     "text_sha256": "cfda6168a9185e75c13898a8989f8cdd2f78ac75f2ac25683d490ca9a25f202a",
     "first_s": 1.45053
    },
@@ -1614,6 +1616,8 @@
     "prompt_tokens": 2525,
     "output_tokens": 128,
     "ids_sha256": "f0ea834dbb1b7d05128e483acf7509e1f035d0bd9e56a6a87fed85948f18349d",
+    "finish": "length",
+    "cached_tokens": 0,
     "text_sha256": "85b292c1ba1a775f5d01f5bfbfb8ad62dcf78ad83a71439921479b82407c8a8a",
     "first_s": 1.4503
    }
@@ -1624,6 +1628,8 @@
     "prompt_tokens": 2523,
     "output_tokens": 128,
     "ids_sha256": "53db579760b72970b4935966a369b714ab3e2a0ef064d75f06d91e92e2dd5dd3",
+    "finish": "length",
+    "cached_tokens": 0,
     "text_sha256": "cfda6168a9185e75c13898a8989f8cdd2f78ac75f2ac25683d490ca9a25f202a",
     "first_s": 1.46999
    },
@@ -1632,6 +1638,8 @@
     "prompt_tokens": 2525,
     "output_tokens": 128,
     "ids_sha256": "f0ea834dbb1b7d05128e483acf7509e1f035d0bd9e56a6a87fed85948f18349d",
+    "finish": "length",
+    "cached_tokens": 0,
     "text_sha256": "85b292c1ba1a775f5d01f5bfbfb8ad62dcf78ad83a71439921479b82407c8a8a",
     "first_s": 1.46981
    }
@@ -3053,5 +3061,88 @@
    }
   ]
  },
- "mismatches": 0
+ "mismatches": 0,
+ "idle_tokenize": {
+  "method": "After completing the scheduled workloads, each otherwise idle process performed one untimed warmup per prompt and seven timed short and long /tokenize calls. Call order alternated each pair. Elapsed time includes encoding, response serialization and loopback transport. The pages executable provides an additional control using the original scheduler/tokenizer design. Each executable ran in its own process block.",
+  "measurements": {
+   "short": {
+    "tokens": 39,
+    "ids_sha256": "d2001849af4bfb932a1a4dc0b8e190da0858f81b943fd56ef4fce61e8997477c",
+    "rtt_ms": {
+     "reference-again": [
+      3.05009,
+      3.08356,
+      1.99215,
+      2.87246,
+      1.93251,
+      3.00097,
+      2.31981
+     ],
+     "encoder": [
+      3.22043,
+      3.11986,
+      2.3347,
+      2.96536,
+      2.18182,
+      3.01935,
+      2.25255
+     ],
+     "pages": [
+      3.1998,
+      3.38036,
+      2.13959,
+      2.96067,
+      1.86644,
+      2.8149,
+      2.35769
+     ]
+    },
+    "medians_ms": {
+     "reference-again": 2.87246,
+     "encoder": 2.96536,
+     "pages": 2.8149
+    },
+    "median_paired_encoder_change_pct": 3.23434
+   },
+   "long": {
+    "tokens": 184695,
+    "ids_sha256": "933b8792bd70e3e6db5e7be163962cd25228a41758c93ef172cfc3491b0951f2",
+    "rtt_ms": {
+     "reference-again": [
+      520.11592,
+      485.19841,
+      506.25821,
+      483.71049,
+      519.34063,
+      520.15868,
+      520.76266
+     ],
+     "encoder": [
+      499.95276,
+      523.60836,
+      487.69775,
+      521.24912,
+      485.9304,
+      539.61475,
+      521.2628
+     ],
+     "pages": [
+      511.27176,
+      506.17515,
+      499.76726,
+      505.35016,
+      524.10239,
+      524.77346,
+      503.78079
+     ]
+    },
+    "medians_ms": {
+     "reference-again": 519.34063,
+     "encoder": 521.24912,
+     "pages": 506.17515
+    },
+    "median_paired_encoder_change_pct": 0.09604
+   }
+  }
+ }
 }
