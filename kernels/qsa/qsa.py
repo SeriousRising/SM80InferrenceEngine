@@ -257,7 +257,7 @@ def _ordered_key(score):
 
 
 @triton.jit
-def _kth_largest_key(source, total, K: tl.constexpr, BLOCK: tl.constexpr):
+def _radix_threshold(source, total, K: tl.constexpr, BLOCK: tl.constexpr):
     """The K-th largest ordered key of `total` float32 scores, or 0 when there are fewer than K:
     a radix search, one bit per pass from the top."""
     offsets = tl.arange(0, BLOCK)
@@ -271,6 +271,29 @@ def _kth_largest_key(source, total, K: tl.constexpr, BLOCK: tl.constexpr):
             key = _ordered_key(tl.load(source + columns, mask=live, other=0.0))
             above += tl.sum((live & (key >= candidate)).to(tl.int32), axis=0)
         threshold = tl.where(above >= K, candidate, threshold)
+    return threshold
+
+
+
+@triton.jit
+def _sorted_threshold(source, total, K: tl.constexpr, SIZE: tl.constexpr):
+    # The cutoff only needs a score key. Packing later assigns ties to lower indices.
+    lanes = tl.arange(0, SIZE)
+    key = _ordered_bits(tl.load(source + lanes, mask=lanes < total, other=0.0))
+    key = tl.where(lanes < total, key, -2147483648)
+    ordered = tl.sort(key, descending=True)
+    kth = tl.max(tl.where(lanes == K - 1, ordered, -2147483648), 0)
+    return kth.to(tl.int64) + 2147483648
+
+
+@triton.jit
+def _kth_largest_key(source, total, K: tl.constexpr, BLOCK: tl.constexpr):
+    if total <= 1024:
+        threshold = _sorted_threshold(source, total, K, 1024)
+    elif total <= 4096:
+        threshold = _sorted_threshold(source, total, K, 4096)
+    else:
+        threshold = _radix_threshold(source, total, K, BLOCK)
     return threshold
 
 
