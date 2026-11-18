@@ -15473,9 +15473,12 @@ mod overlap_prefill {
                 6,
             )
             .unwrap();
-        let prompts = [ids(6, 0), ids(8, 4)];
+        let prompts = [ids(9, 0), ids(11, 4)];
         let rank1 = backend.generator().rank1_executor().stream.raw_handle();
-        for (start, expected_heads) in [(0, 0), (3, 1)] {
+        // The next enqueue finishes these first middle chunks on the worker.
+        let first = [0, 1].map(|i| chunk_input(slots[i], &prompts[i], 0..3));
+        backend.prefill_overlapped(&first, true).unwrap();
+        for (start, expected_heads) in [(3, 0), (6, 1)] {
             let inputs = [0, 1].map(|i| chunk_input(slots[i], &prompts[i], start..start + 3));
             let before = stream_traces().get(&rank1).map_or(0, Vec::len);
             let downloads = mock::downloads().len();
@@ -15500,9 +15503,9 @@ mod overlap_prefill {
                 *backend.generator().rank1_executor().last_graph.borrow(),
                 GraphStepInfo::default()
             );
-            if start == 0 {
+            if start == 3 {
                 for (i, output) in outputs.iter().enumerate() {
-                    assert_eq!(i64::from(output.next_token), prompts[i][3]);
+                    assert_eq!(i64::from(output.next_token), prompts[i][start + 3]);
                 }
             }
         }
