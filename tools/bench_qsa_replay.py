@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 from build_kernels import qsa_kernel_specs
 from bench_qsa_select import CONFIG
-from reference_qsa import packed_selection, select_blocks
+from qsa_capture_layout import checked_layers
+from reference_qsa import packed_selection
 
 
 def load_reference(path):
@@ -31,7 +32,7 @@ def load_reference(path):
 
 
 def captured(root):
-    for folder in sorted(root.glob("depth-*/layer-*")):
+    for folder in checked_layers(root):
         positions = np.fromfile(folder / "positions.i32", dtype="<i4")
         raw = np.fromfile(folder / "scores.f32", dtype="<f4")
         expected = np.fromfile(folder / "selection.i32", dtype="<i4").reshape(len(positions), 2052)
@@ -60,7 +61,21 @@ def synthetic():
                 yield f"synthetic-{name}-t{depth}-m{rows}", positions, scores, None
 
 
+def ordered_keys(values):
+    bits = values.view(np.int32).copy()
+    bits[values == 0] = 0
+    return np.where(bits < 0, bits ^ np.int32(0x7fffffff), bits)
+
+
+def select_blocks(values, count):
+    keys = ordered_keys(values).astype(np.int64)
+    order = np.argsort(-keys, kind="stable")
+    return np.sort(order[:count]).astype(np.int32)
+
+
 def checked(case, functions, spec, repetitions, paired, device):
+    if repetitions <= 0 or paired <= 0:
+        raise ValueError("positive repetition and pair counts are required")
     name, positions, scores, native = case
     widths = (positions.astype(np.int64) + 1) // 4
     expected = np.stack([packed_selection(select_blocks(row[:n], 512), int(p), CONFIG)
@@ -72,9 +87,12 @@ def checked(case, functions, spec, repetitions, paired, device):
         if width < spec.constants["PREFILTER_MIN"]:
             kept.append(None)
             continue
-        groups = np.pad(row[:width], (0, -width % 16), constant_values=-np.inf).reshape(-1, 16)
+        keys = ordered_keys(row[:width])
+        group_size = spec.constants["SELECT_GROUP"]
+        groups = np.pad(keys, (0, -width % group_size),
+                        constant_values=np.iinfo(np.int32).min).reshape(-1, group_size)
         floor = np.partition(groups.max(axis=1), -512)[-512]
-        kept.append(int(np.count_nonzero(row[:width] >= floor)))
+        kept.append(int(np.count_nonzero(keys >= floor)))
     # Match the deployed stride and allocation without reading inactive entries.
     stride = 65536
     if scores.shape[1] > stride:
@@ -98,6 +116,9 @@ def checked(case, functions, spec, repetitions, paired, device):
         with torch.cuda.graph(graph):
             for _ in range(repetitions):
                 launch()
+        output.fill_(-2)
+        graph.replay()
+        np.testing.assert_array_equal(output.cpu().numpy(), expected, err_msg=f"{name}: graph replay")
         graphs.append(graph)
     samples = [[], []]
     for i in range(paired):
