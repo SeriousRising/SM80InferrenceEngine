@@ -1474,5 +1474,37 @@
       "LnkSta:\tSpeed 5GT/s, Width x4 (downgraded)",
       "LnkCtl2: Target Link Speed: 5GT/s, EnterCompliance- SpeedDis-"
     ]
+  },
+  "reported_operating_limits": {
+    "utc": "2026-11-18T21:42:19Z",
+    "source": "nvidia-smi -q -d POWER,CLOCK,PERFORMANCE,TEMPERATURE in VM131. These are reported limits from the unmodified serving configuration.",
+    "devices": [
+      {
+        "guest_pci_bus_id": "00000000:01:00.0",
+        "max_sm_mhz": 1695.0,
+        "max_hbm_mhz": 1728.0,
+        "ceiling_w": 175.0,
+        "requested_w": 175.0,
+        "default_w": 250.0,
+        "min_w": 100.0,
+        "max_w": 300.0,
+        "die_max_operating_c": 85.0,
+        "hbm_max_operating_c": 95.0,
+        "hardware_slowdown_temperature_c": 95.0
+      },
+      {
+        "guest_pci_bus_id": "00000000:02:00.0",
+        "max_sm_mhz": 1695.0,
+        "max_hbm_mhz": 1728.0,
+        "ceiling_w": 175.0,
+        "requested_w": 175.0,
+        "default_w": 250.0,
+        "min_w": 100.0,
+        "max_w": 300.0,
+        "die_max_operating_c": 85.0,
+        "hbm_max_operating_c": 95.0,
+        "hardware_slowdown_temperature_c": 95.0
+      }
+    ]
   }
 }
