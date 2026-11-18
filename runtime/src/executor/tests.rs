@@ -15320,6 +15320,37 @@ mod overlap_prefill {
         }
     }
 
+    #[test]
+    fn known_prefill_tokens_skip_only_the_middle_target_head() {
+        let mut backend = graph_mtp_backend(false, true, true);
+        let slots = [backend.admit().unwrap(), backend.admit().unwrap()];
+        let prompts = [ids(6, 0), ids(8, 4)];
+        let rank1 = backend.generator().rank1_executor().stream.raw_handle();
+        for (start, expected_heads) in [(0, 0), (3, 1)] {
+            let inputs = [0, 1].map(|i| chunk_input(slots[i], &prompts[i], start..start + 3));
+            let before = stream_traces().get(&rank1).map_or(0, Vec::len);
+            let downloads = mock::downloads().len();
+            backend.prefill_overlapped(&inputs, true).unwrap();
+            let outputs = backend.prefill_drain().unwrap();
+            let traces = stream_traces();
+            let heads = traces[&rank1][before..]
+                .iter()
+                .filter(|op| matches!(op, TraceOp::Launch(l) if l.name == "lm_argmax_kernel"))
+                .count();
+            assert_eq!(heads, expected_heads);
+            assert!(mock::downloads()[downloads..].contains(&(6 * HC_WIDTH * 2)));
+            assert_eq!(
+                *backend.generator().rank1_executor().last_graph.borrow(),
+                GraphStepInfo::default()
+            );
+            if start == 0 {
+                for (i, output) in outputs.iter().enumerate() {
+                    assert_eq!(i64::from(output.next_token), prompts[i][3]);
+                }
+            }
+        }
+    }
+
     /// Host staging hands rank 1 each step's own payload rows, per
     /// request, while rank 0 is already producing the next step's.
     #[test]
