@@ -2,7 +2,7 @@
 
 ## Native engine hill climb, 2026-11-18
 
-On a fixed cold prompt, count and time rank-1 vocabulary-head work on middle MTP prefill chunks. Preserve final-chunk output, hidden rows, committed state and sampled token behavior. Cody opened the VM131 window on November 18. The next host-side scheduling experiment is to move prompt encoding off the engine thread while preserving group deadlines and request order. [Audit, ranked findings and experiment](docs/native-engine-audit-2026-11-18.md)
+Move prompt encoding off the batched engine thread. In five live pairs a 184,695-token `/tokenize` request increased the longest gap in an active stream from 23.3 to 510.1 ms. Reuse this pair to verify the fix. Preserve exact prompt IDs, admission order, group deadlines, cancellation and pre-header errors. Skipping middle-chunk vocabulary projections missed its cold-prefill gate. For long-context decode, capture real QSA score rows and measure selector fallback frequency before changing the selection kernel. [Audit and paired VM131 trials](docs/native-engine-audit-2026-11-18.md)
 
 | Unit | State | Model, effort, rounds |
 | --- | --- | --- |
@@ -10,6 +10,8 @@ On a fixed cold prompt, count and time rank-1 vocabulary-head work on middle MTP
 | Incremental text delivery | 24 KiB CPU fixture improved on three cores, short-reply results varied | GPT-6.2 Sol high implementation, Fable 5.2 high review, one round |
 | Disconnected single waiters | Reclaims a queue place with every engine slot occupied, verified over TCP | GPT-6.2 Astra implementation, Fable 5.2 high review, one round |
 | First-content benchmark timing | Both native clients include header wait, regression and loopback checks passed | GPT-6.2 Astra implementation, Fable 5.2 high independent review, one round |
+| Discarded vocabulary work in batched MTP prefill | Exact GPU outputs, cold latency missed its 3% gate at both depths, experiment archived | GPT-6.2 Astra workers, medium, Fable 5.2 high code reviews, two rounds. GPT-6.2 Astra device trials and worker mutation check |
+| VM131 startup, prefill and tokenization measurements | Original service restored and window released, matched timing and cache evidence published | GPT-6.2 Astra device trials, Fable 5.2 high method review, three rounds. Orchestrator verified the final two-sided chart, late-call controls and restored service |
 
 ## November 5–8 program brief
 
