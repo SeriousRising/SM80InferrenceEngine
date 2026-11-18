@@ -105,18 +105,12 @@ def from_bf16(bits):
     return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
-def patch_interpreter_bf16_dot():
+def patch_moe_interpreter():
+    from test_head_kernels import patch_interpreter_bf16_dot
     from triton.runtime import interpreter
 
-    original = interpreter.InterpreterBuilder.create_dot
-
-    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
-        def widen(handle):
-            if handle.dtype.scalar == interpreter.tl.bfloat16:
-                return interpreter.TensorHandle(from_bf16(handle.data), interpreter.tl.float32)
-            return handle
-
-        return original(self, widen(a), widen(b), d, input_precision, max_num_imprecise_acc)
+    # The head fixture already emulates SM80's BF16 dot and nearest-even casts.
+    patch_interpreter_bf16_dot()
 
     def create_inline_asm(self, inline_asm, constraints, values, dtype, is_pure, pack):
         assert "prmt.b32 magnitude, 0x3e3c3800, 0x46444240" in inline_asm
@@ -134,13 +128,12 @@ def patch_interpreter_bf16_dot():
 
         return Result()
 
-    interpreter.InterpreterBuilder.create_dot = create_dot
     interpreter.InterpreterBuilder.create_inline_asm = create_inline_asm
 
 
 def run_checks(gpu=False, splitk_only=False):
     if not gpu:
-        patch_interpreter_bf16_dot()
+        patch_moe_interpreter()
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
     from build_kernels import kernel_specs, moe_variants
