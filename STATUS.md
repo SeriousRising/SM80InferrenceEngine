@@ -1,5 +1,13 @@
 # Status — 2026-11-05
 
+## 2026-11-18 native engine audit and first CPU trials
+
+On the workstation, changing the SHA-256 implementation cut median parse and validation of the archived rank-0 package from 616.1 to 411.9 ms with software hashing. The full rank-1 mock load took 92.2–99.0 s before and 66.0–75.6 s after, with the same 619 uploads. A separate range-owner index did not improve the full metric consistently and was dropped. VM131 exposes the software backend. Production startup and inference throughput remain unmeasured for this change. [Audit and experiment](docs/native-engine-audit-2026-11-18.md) · [Raw CPU timings](baselines/2026-11-18-package-validation.json)
+
+The streaming worker's 24 KiB delta loop took 47–51% less CPU-fixture elapsed time across three workstation cores, seven pairs each. All runs delivered byte-exact replies with the same decoder call counts. At 4 KiB the direction varied across cores. [Streaming measurements](https://github.com/SeriousRising/SM80InferrenceEngine/blob/5f6215a1bd6a61127b97067ad3226706fb109a8e/baselines/2026-11-18-stream-deltas.json)
+
+The branch and multi-turn benchmarks omitted admission time from first-content latency. The correction passed a delayed-header regression and both CLI loopback checks. Compare older first-content receipts using the old clock or rerun both sides. [Timing correction](https://github.com/SeriousRising/SM80InferrenceEngine/pull/33)
+
 ## 2026-11-17: the pruned draft head's spare rows hold real tokens (Unit YYYY, measured, no gain to see)
 
 The 119 spare rows of the pruned draft head were copies of row 0 (token id 0, `!`) and pushed real candidates out of a sampled draft's top 64. They now hold the lowest token ids the file lacks. No kernel changed. **The fix is correct and too small to measure in tok/s: it can add at most about 0.2%.** PR open, not deployed; port 18420 runs `sm80-serve-w4` as before.

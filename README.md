@@ -1,12 +1,10 @@
 # SM80 Inference Engine
 
-A hobby inference-engine project for **Qwen3.8-Flash-Next on two CMP 170HX cards** in VM131. The first milestone is a measured CUDA/vLLM baseline and a small verified Bend scheduling experiment. This repository does not yet implement a new model backend or demonstrate a speedup.
+A native inference engine for **Qwen3.8-Flash-Next on two CMP 170HX cards** in VM131. The Rust server `sm80-serve` owns batching, prompt reuse, speculative decoding and execution across both GPUs. For startup arguments and measured configurations, see the [serving guide](docs/serving-best.md). For request and streaming behavior, see the [native HTTP API](docs/native-serve.md).
 
 ## Direction
 
-Start from the retained, patched vLLM engine already used on this rig. Borrow the separation of model preparation, execution and conversation state from [NVIDIA Flare](https://github.com/NVIDIA/spark-local-inference). Flare targets SM120/121; its kernels are not a drop-in SM80 backend.
-
-The agreed language split is **Bend for verified policies, Rust for the main serving runtime, and CUDA/C++ for GPU computation**. Retain Python for model preparation and reference checks, and initially retain vLLM as the execution worker. Current Bend lacks an exposed tensor-core/BF16/FP16 backend; writing the whole engine in Bend would also become a compiler/runtime project. See [Bend feasibility and verified experiment](docs/bend-feasibility.md) and the [phased integration plan](docs/architecture.md). The CPU-only Rust frontend and lifecycle prototype are implemented; vLLM remains the execution backend.
+Rust loads execution packages and launches SM80 kernels through the CUDA driver. Python prepares weights and kernels, runs numerical references and provides the persistent chat tokenizer. The retained patched vLLM image supplies a comparison baseline. The separate `sm80-frontend` proxy exercises the Rust lifecycle and Bend admission policies. See the [original architecture decision](docs/architecture.md) and [verified policy experiments](docs/bend-feasibility.md).
 
 ## What runs today
 
@@ -20,13 +18,15 @@ python3 tools/launch_baseline.py
 
 The inventory is read-only. Exit 2 means it collected evidence but found launch blockers; exit 1 means inspection failed. The launch command **prints a plan by default**. The checked-in [profile](profiles/vm131-observed.json) captures the retained image ID, launch arguments, selected environment variables, mounts and model-config hash. It is a dated observation, not live state.
 
-For the CPU-only Rust lifecycle tests and vLLM frontend (default listen address `127.0.0.1:8080`):
+For Rust tests, native server options and the reference proxy (default proxy address `127.0.0.1:8080`):
 
 ```sh
 export RUSTUP_HOME="$PWD/.local/rustup"
 export CARGO_HOME="$PWD/.local/cargo"
 export PATH="$CARGO_HOME/bin:$PATH"
-cargo test --manifest-path runtime/Cargo.toml
+cargo fetch --locked --manifest-path runtime/Cargo.toml
+cargo test --locked --offline --manifest-path runtime/Cargo.toml
+cargo run --locked --offline --manifest-path runtime/Cargo.toml --bin sm80-serve -- --help
 cargo run --manifest-path runtime/Cargo.toml --bin sm80-frontend -- --upstream http://127.0.0.1:8000/v1
 ```
 
@@ -47,7 +47,7 @@ Live read-only inspection on 2026-10-29 confirmed two SM80 GPUs reporting 64 GiB
 
 The stopped `cmp-pp2` container retains a customized vLLM image, NVFP4 checkpoint, host FP8 PLE table path, pipeline parallelism across two cards, and MTP4 with a separate draft head. NVFP4 storage here does **not** mean native FP4 compute on Ampere; retain the existing compatibility path until measured replacements pass correctness checks.
 
-The GPUs were occupied by an actively changing Maya/DeepSeek workload during inspection. No model weights were downloaded, GPU inference run, or live service changed for this project. [Execution handoff](docs/execution.md) describes the required exclusive window.
+VM131 hosts live inference workloads. An exclusive window and operator handoff are required for GPU benchmarks and service changes. See the [execution handoff](docs/execution.md).
 
 ## Measuring an approved run
 
@@ -61,6 +61,6 @@ python3 tools/bench_chat.py --base-url http://127.0.0.1:18421/v1 \
 
 The harness records explicit sampling, reasoning settings, seed, prompt hash, git revision, individual timings and server-reported token counts. It excludes prompt/output text and credentials. Repeated identical prompts with prefix caching are a **warm-prefix smoke benchmark**, not a cold-prefill or sustained-throughput claim. Output tokens/second includes initial latency; first-text latency includes reasoning and is not token-level TTFT. Missing token usage stays null. A fixed seed does not guarantee identical GPU execution.
 
-Before performance claims, add fixed short/long prompt workloads, cold/warm cache separation, concurrency, correctness and tool-use checks. Preserve an unchanged baseline and compare one optimization at a time. No benchmark result exists yet.
+The [recorded baselines](baselines/) cover native serving, prompt reuse, sampling and decode at depth. Preserve the workload, cache state, active concurrency and output checks when comparing a change.
 
-See [architecture and milestones](docs/architecture.md), [STATUS.md](STATUS.md), and [NEXT.md](NEXT.md).
+See the [native engine design and performance audit](docs/native-engine-audit-2026-11-18.md), [STATUS.md](STATUS.md), and [NEXT.md](NEXT.md).

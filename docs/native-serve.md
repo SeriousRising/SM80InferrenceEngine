@@ -1,8 +1,8 @@
 # Native OpenAI-compatible serving (`sm80-serve`, Unit CCC)
 
-Status: implemented and CPU-tested; **not yet run on GPU**. The VM131
-commands below are the acceptance gates (Claude reviews and runs them in
-an approved window — see `docs/execution.md` for the lock/pause rules).
+The native server has been measured on both VM131 GPUs. The dated
+[results](../STATUS.md) identify the build, workload and features exercised.
+Use the [execution handoff](execution.md) before running the device gates below.
 
 `sm80-serve` loads the native two-rank engine once (the exact
 `sm80-generate` load path: ranks, MTP drafter, draft head/vocab, peer PP
@@ -1161,11 +1161,9 @@ Gates:
 ## Known limitations
 
 - No logprobs/stop strings/forced tool choice (all 400, above), no
-  `min_p`, and sampling only on the batched path (Sampling above). Tool calls are parsed from the reply text (Tools above); the
-  template rendering of tools and the model's use of them are untested
-  on GPU. The split of a thinking reply into `reasoning_content` and
-  `content` (Thinking above) is tested against mock replies only: what
-  the model writes with thinking on is untested on GPU.
+  `min_p`, and sampling only on the batched path (Sampling above). The
+  November 14 and 15 [serving results](../STATUS.md) cover tool round trips,
+  thinking replies and quoted tag handling.
 - Prompt tokenization stays on the worker/engine thread (both
   workers): long-prompt tokenization delays the next queued request's
   headers, and nothing is sent to the client until tokenization +
