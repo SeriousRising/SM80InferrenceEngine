@@ -1,8 +1,8 @@
 # Native OpenAI-compatible serving (`sm80-serve`, Unit CCC)
 
-Status: implemented and CPU-tested; **not yet run on GPU**. The VM131
-commands below are the acceptance gates (Claude reviews and runs them in
-an approved window — see `docs/execution.md` for the lock/pause rules).
+VM131 serves this engine on two CMP 170HX GPUs. The November 18 run
+verified greedy and fixed-seed generation, shared-prefix groups and
+streaming during concurrent prompt encoding. [Measurements](#prompt-encoding-during-native-generation) · [GPU window procedure](execution.md)
 
 `sm80-serve` loads the native two-rank engine once (the exact
 `sm80-generate` load path: ranks, MTP drafter, draft head/vocab, peer PP
