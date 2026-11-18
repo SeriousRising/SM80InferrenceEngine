@@ -15873,6 +15873,37 @@ mod overlap_prefill {
     }
 
     #[test]
+    fn hidden_prefill_sticky_reader_rejects_peer_staging_before_copy() {
+        for overlap in [false, true] {
+            let mut backend = mtp_backend(true, true);
+            let old = backend.admit().unwrap();
+            let next = backend.admit().unwrap();
+            let prompt = ids(12, 0);
+            let draft = backend.drafter().executor().stream.raw_handle();
+            backend
+                .prefill_overlapped(&[chunk_input(old, &prompt, 0..6)], true)
+                .unwrap();
+            mock::fail_event_sync_on(draft);
+            mock::fail_stream_syncs_on(draft, usize::MAX);
+            assert!(backend.prefill_drain().is_err());
+            backend.release(old).unwrap();
+
+            // A failed reader fence must reject this step before rank 1
+            // queues a read of rank 0's reusable payload.
+            let copies = mock::peer_copies().len();
+            let inputs = [chunk_input(next, &prompt, 0..6)];
+            if overlap {
+                backend.prefill_overlapped(&inputs, true).unwrap();
+                assert!(backend.prefill_drain().is_err());
+            } else {
+                assert!(backend.prefill_chunks(&inputs).is_err());
+            }
+            assert_eq!(mock::peer_copies().len(), copies, "overlap={overlap}");
+            backend.release(next).unwrap();
+        }
+    }
+
+    #[test]
     fn hidden_prefill_sticky_fence_keeps_rank1_scratch_alive_through_drop() {
         let mut backend = mtp_backend(true, true);
         let first = backend.admit().unwrap();
