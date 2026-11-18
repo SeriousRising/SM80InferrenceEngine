@@ -125,7 +125,13 @@ def main():
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pairs", type=int, default=5)
+    parser.add_argument("--execute", action="store_true", help="send requests and write the receipt")
     args = parser.parse_args()
+    if args.pairs < 1:
+        parser.error("--pairs must be positive")
+    if not args.execute:
+        print(f"Dry run for {args.pairs} short/long tokenization pairs at {args.url}. Use --execute to send requests.")
+        return
     assert not args.out.exists()
     doc = args.doc.read_text()
     def payload(text):

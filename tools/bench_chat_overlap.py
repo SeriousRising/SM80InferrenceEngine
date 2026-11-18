@@ -133,7 +133,13 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--chars", type=int, default=330000)
+    parser.add_argument("--execute", action="store_true", help="send requests and write the receipt")
     args = parser.parse_args()
+    if args.trials < 1 or args.chars < 1:
+        parser.error("--trials and --chars must be positive")
+    if not args.execute:
+        print(f"Dry run for {args.trials} concurrent chat pairs at {args.url}. Use --execute to send requests.")
+        return
     source = args.doc.read_text()
     primary = chat("Case 90 at 8k in greedy.\n" + source[:33000] +
                    "\n\nWrite a detailed summary of the document, with at least 300 words. Continue until you explain the main design tradeoffs.", 256)
