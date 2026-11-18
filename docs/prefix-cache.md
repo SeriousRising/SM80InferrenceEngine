@@ -55,11 +55,14 @@ On a miss, if an ordinary retained key at the same `P` shares the full
 `Q + 1` token prefix at `Q = P - chunk > 0`, the request owes its copy at
 `Q` instead. The two requests that establish this cut both prefill from
 zero. The second takes a fresh snapshot when it reaches `Q`, allowing later
-siblings to fork it. Detection checks one earlier chunk boundary per eligible entry. A hit
+siblings to fork it. After a failed lookup, detection compares up to
+`Q + 1` token IDs at one earlier boundary per eligible entry. A hit
 on this shared entry keeps that cut when its own `P` is just one chunk
 ahead. This costs one additional chunk on such a repeat and avoids copying
 or evicting the shared state on each sibling. A turn whose `P` is farther
-ahead takes the ordinary deeper copy.
+ahead takes the ordinary deeper copy. With two occupied entries, extending
+the original branch can evict the shared cut. A later sibling can learn
+that cut again when it prefills.
 
 The copy position is a prefill limit, the mechanism that stops a start-group
 owner at its cut. Under `--pp-overlap-prefill` the step that reaches the cut
@@ -74,17 +77,13 @@ The copy is skipped, and the request is not delayed, when:
 - an entry already holds the same `P + 1` tokens (two requests with one
   prompt in flight together leave one entry);
 - no executor slot can be spared (see the capacity rule);
-- any of the request's prefill steps carried another request. This happens
-  only under `--batched-prefill`, which steps the chunks of several requests
-  flattened together. The kernels round by the flattened row count
-  (`docs/batched-serving.md`, "Correctness argument"), and row
-  packing can also cut a chunk short of the grid. Either way the state is not
-  what the request computes when it prefills alone, and a later solo turn
-  forking it could differ from its cache-off reply at a near-tie. The request
-  owes no copy from its first shared step on, and its prefill is no longer
-  stopped at `P`. A request that started from an entry is judged the same
-  way, by the steps it takes itself. So under `--batched-prefill` only a
-  request that prefills while no other request does leaves a copy;
+- a step through the proposed snapshot position carried another request.
+  Under `--batched-prefill` the kernel rounds by the flattened row count
+  ([batched serving](batched-serving.md)). A shared step clears the pending
+  copy because that state can differ at a near-tie from a solo prefill.
+  The rule also applies after a request forks from an existing entry. If
+  the request has already saved a solo snapshot, subsequent batched suffix
+  steps leave that snapshot available.
 - the fork fails. The error is logged and the engine stays alive.
 
 At the limit `K` one entry is released first, then the copy is taken. The
