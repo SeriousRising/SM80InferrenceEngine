@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -9,8 +11,11 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Barrier, BrokenBarrierError, Lock, Thread
+from threading import Barrier, BrokenBarrierError, Event, Lock, Thread
 import unittest
+from unittest.mock import patch
+
+from tools import bench_cmp170_groups
 
 
 CLI = Path(__file__).resolve().parents[1] / "tools/bench_cmp170_groups.py"
@@ -21,6 +26,15 @@ QUESTIONS = (
 )
 PREFIX_COUNTS = {5000: 1330, 33000: 8343, 330000: 96099}
 ROUND = "sm80-serve: batched MTP acceptance after 20 request-rounds: mean emitted 3.250 tokens/round"
+SSE_BODY = (
+    b'data: {"choices":[{"index":0,"delta":{"content":"answer"}}]}\n\n'
+    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+    b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,'
+    b'"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
+    b'data: [DONE]\n\n'
+)
+HTTP_SSE = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+CHUNKED_SSE = HTTP_SSE + b"Transfer-Encoding: chunked\r\n\r\n"
 CLOCK = """
 import runpy, sys, threading, time
 stamps = [(10, 12, 20, 28), (11, 15, 22, 25), (13, 17, 19, 24)]
@@ -152,6 +166,89 @@ class NativeHandler(BaseHTTPRequestHandler):
         self.event(choices=[], usage=usage)
         if fault != "missing done":
             self.wfile.write(b"data: [DONE]\n\n")
+
+
+class RawResponseHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        for part in self.server.response_parts:
+            self.wfile.write(part)
+
+
+class StreamFramingTests(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), RawResponseHandler)
+        thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def read_stream(self):
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        return bench_cmp170_groups.read_stream(url, {}, 10)
+
+    def test_chunked_stream_waits_for_final_crlf_after_timestamping_done(self):
+        stamped, release_trailer, close_socket = Event(), Event(), Event()
+        stamps = iter((1, 2, 3))
+
+        def tick():
+            stamp = next(stamps)
+            if stamp == 3:
+                stamped.set()
+            return stamp
+
+        def response_parts():
+            split = SSE_BODY.index(b"[DONE]") + 3
+            yield CHUNKED_SSE + f"{split:X};test=split\r".encode()
+            yield b"\n" + SSE_BODY[:split] + b"\r\n"
+            yield f"{len(SSE_BODY) - split:X}\r\n".encode() + SSE_BODY[split:] + b"\r"
+            yield b"\n0;test=end\r\nX-Timing: finished\r\n\r"
+            release_trailer.wait(5)
+            yield b"\n"
+            close_socket.wait(5)
+
+        self.server.response_parts = response_parts()
+        with patch.object(bench_cmp170_groups, "time") as clock, ThreadPoolExecutor(1) as pool:
+            clock.monotonic.side_effect = tick
+            future = pool.submit(self.read_stream)
+            try:
+                self.assertTrue(stamped.wait(3), "[DONE] was not timestamped before the final CRLF")
+                with self.assertRaises(TimeoutError):
+                    future.result(timeout=0.1)
+                release_trailer.set()
+                completion = future.result(timeout=3)
+            finally:
+                release_trailer.set()
+                close_socket.set()
+        self.assertEqual((completion.begin, completion.first, completion.last, completion.end), (1, 2, 2, 3))
+        self.assertEqual(completion.text_hash, sha256(b"answer").hexdigest())
+
+    def test_rejects_truncated_or_malformed_chunk_framing_after_done(self):
+        for ending in (
+            b"\r\n",                               # Missing final chunk header.
+            b"\r\n0",                              # Final chunk header cut off at EOF.
+            b"\r\n0;test=end\r",                    # Final chunk extension cut off at EOF.
+            b"\r\n0\n\r\n",                        # Invalid final chunk header delimiter.
+            b"\r\n+0\r\n\r\n",                     # Chunk size must be hexadecimal digits.
+            b"\r\n0\r\n",                          # Missing trailer terminator.
+            b"\r\n0\r\nX-Timing: unfinished",       # Trailer field cut off at EOF.
+            b"\r\n0\r\nX-Timing: finished\r\n",     # Complete trailer field, no terminator.
+            b"\r\n0\r\n\n",                        # Invalid trailer terminator.
+            b"XX0\r\n\r\n",                        # Invalid chunk-data delimiter.
+            b"\r\n4\r\n ",                         # Chunk data cut off at EOF.
+        ):
+            with self.subTest(ending=ending):
+                self.server.response_parts = (CHUNKED_SSE, f"{len(SSE_BODY):X}\r\n".encode(), SSE_BODY, ending)
+                with self.assertRaises(HTTPException):
+                    self.read_stream()
+
+    def test_accepts_exact_length_and_connection_delimited_responses(self):
+        for framing in (f"Content-Length: {len(SSE_BODY)}", "Connection: close"):
+            with self.subTest(framing=framing):
+                self.server.response_parts = (HTTP_SSE, framing.encode() + b"\r\n\r\n", SSE_BODY)
+                completion = self.read_stream()
+                self.assertEqual((completion.tokens, completion.finish), (1, "stop"))
 
 
 class GroupReplayTests(unittest.TestCase):

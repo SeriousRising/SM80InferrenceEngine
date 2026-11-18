@@ -4,7 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from http.client import HTTPException
+from http import client
 import json
 from pathlib import Path
 import re
@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 import time
 from typing import NamedTuple
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, build_opener
 import uuid
 
 if __package__:
@@ -43,6 +43,53 @@ NATIVE_RECORD = re.compile(
     rb"completion_tokens=(\d+) generated_ids=(\[[0-9, ]*\]) "
     rb"detokenize_ms=\d+\.\d{3} decode_calls=\d+ total_ms=\d+\.\d{3} cached_tokens=(\d+)"
 )
+
+
+class StreamResponse(client.HTTPResponse):
+    def _read_chunk_line(self, name):
+        line = self.fp.readline(client._MAXLINE + 1)
+        if len(line) > client._MAXLINE:
+            raise client.LineTooLong(name)
+        if not line.endswith(b"\r\n") or b"\r" in line[:-2]:
+            raise client.HTTPException(f"Missing CRLF at end of HTTP {name}")
+        return line[:-2]
+
+    def _get_chunk_left(self):
+        # Keep http.client's chunk state and body reads, but validate each framing boundary.
+        if self.chunk_left:
+            return self.chunk_left
+        if self.chunk_left == 0 and self._safe_read(2) != b"\r\n":
+            raise client.HTTPException("Invalid HTTP chunk-data delimiter")
+
+        header = self._read_chunk_line("chunk header")
+        size = re.fullmatch(rb"([0-9a-fA-F]+)(?:[ \t]*;.*)?", header)
+        if size is None:
+            raise client.HTTPException("Invalid HTTP chunk size")
+        chunk_left = int(size.group(1), 16)
+        if chunk_left == 0:
+            while self._read_chunk_line("chunk trailer"):
+                pass
+            self._close_conn()
+            chunk_left = None
+        self.chunk_left = chunk_left
+        return chunk_left
+
+
+class StreamHTTPConnection(client.HTTPConnection):
+    response_class = StreamResponse
+
+
+class StreamHTTPSConnection(client.HTTPSConnection):
+    response_class = StreamResponse
+
+
+class StreamHandler(HTTPHandler, HTTPSHandler):
+    def do_open(self, http_class, req, **kwargs):
+        connection = StreamHTTPSConnection if http_class is client.HTTPSConnection else StreamHTTPConnection
+        return super().do_open(connection, req, **kwargs)
+
+
+STREAM_OPENER = build_opener(StreamHandler())
 
 
 class Completion(NamedTuple):
@@ -79,7 +126,7 @@ def read_stream(url, body, prompt_count):
     begin = time.monotonic()
     first, last, finish, usage = None, None, None, None
     text = sha256()
-    with urlopen(req, timeout=TIMEOUT) as response:
+    with STREAM_OPENER.open(req, timeout=TIMEOUT) as response:
         if response.status != 200:
             raise StreamError(f"Expected HTTP 200 for the completion, received {response.status}")
         media_type = response.headers.get_content_type()
@@ -192,7 +239,7 @@ def run_group(args, document, depth, trial):
             return read_stream(args.url, bodies[index], counts[index])
         except HTTPError as exc:
             raise StreamError(f"Branch {index} returned HTTP {exc.code}") from exc
-        except (ValueError, OSError, HTTPException) as exc:
+        except (ValueError, OSError, client.HTTPException) as exc:
             raise StreamError(f"Branch {index} failed ({exc})") from exc
 
     with args.log.open("rb") as log:
@@ -282,7 +329,7 @@ def main(argv=None):
                         row = run_group(args, document, depth, trial)
                     except HTTPError as exc:
                         raise StreamError(f"{depth} trial {trial} /tokenize returned HTTP {exc.code}") from exc
-                    except (ValueError, KeyError, TypeError, OSError, HTTPException) as exc:
+                    except (ValueError, KeyError, TypeError, OSError, client.HTTPException) as exc:
                         raise StreamError(f"{depth} trial {trial} failed ({exc})") from exc
                     print(json.dumps(row), file=receipt)
                     print(f"{depth} trial={trial} completion_tokens={sum(b['tokens'] for b in row['branches'])}",
