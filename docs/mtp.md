@@ -550,18 +550,22 @@ python3 tools/build_kernels.py --set layer0
 
 With `--max-batch` greater than 1, `--mtp 4` and `--batched-prefill`, the
 target and drafter use the decode path's device row handles when they share
-rank 1's CUDA context. This includes serial flattened steps, the rank-1
+rank 1's CUDA context and the uploaded hidden-norm weight matches the
+drafter's host weight. This includes serial flattened steps, the rank-1
 overlap worker and the final drain. Rank 1 completes its step before the
-drafter reads its scratch rows. The drafter completes the read before rank 1
-can reuse scratch. An absorb step that fails after enqueuing work drains the
-drafter stream during error cleanup. Rank 0's PP transfer still follows
+drafter reads its scratch rows. A failed absorb tries to synchronize the
+drafter stream. If synchronization also fails, rank 1 retains the scratch
+allocation and requires a successful fence before its next step can write
+to it. Stream teardown keeps the allocation alive if the read remains
+unfenced. Rank 0's PP transfer still follows
 `--pp-peer`. At 80 rows this removes 1,638,400 bytes in each direction on
 rank 1. The target still runs its prefill head and reads its greedy ids.
 
 Set `SM80_MTP_PREFILL_HOST_HIDDEN=1` **in the server process environment**
 to use the original download, CPU norm and upload on the same executable.
 Unset the variable for the candidate. A different CUDA context, including
-another context on the same device ordinal, takes the host path. The public
+another context on the same device ordinal, takes the host path. A missing
+or different uploaded hidden-norm weight also takes the host path. The public
 host-row prefill APIs and prefill without flattening still return or use host
 rows. The existing `mtp_hidden_norm` cubin and CPU norm use the same
 arithmetic for finite sums of squares. The exact device gate below checks the
@@ -575,7 +579,7 @@ candidate's target directory.
 ```sh
 repo=/home/charrison/Projects/SM80InferrenceEngine
 export CARGO_HOME="$repo/.local/cargo" RUSTUP_HOME="$repo/.local/rustup"
-export CARGO_TARGET_DIR="$repo/.local/cmp170-async-20261118/hidden-target"
+export CARGO_TARGET_DIR="$repo/.local/cmp170-async-20261118/hidden-fix-target"
 export PATH="$CARGO_HOME/bin:$PATH"
 unset SM80_MTP_PREFILL_HOST_HIDDEN
 cargo test --offline --manifest-path runtime/Cargo.toml --lib batched_mtp_prefill

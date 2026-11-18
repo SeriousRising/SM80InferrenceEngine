@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CudaError, DeviceBuffer, Event, Function, GraphExec, KernelArg,
-    LaunchConfig, PinnedBuffer, Stream,
+    Blas, CaptureMode, Context, CudaError, DeviceBuffer, Event, ExternalRead, Function, GraphExec,
+    KernelArg, LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError,
@@ -2135,6 +2135,7 @@ pub struct Layer0Executor<'ctx> {
     w8a16_backend: W8a16Backend,
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
+    mtp_hidden_norm_bytes: Option<Vec<u8>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
     functions: HashMap<String, Function<'ctx>>,
     kernels: HashMap<String, KernelSpec>,
@@ -2150,6 +2151,7 @@ pub struct Layer0Executor<'ctx> {
     layer_inputs: Option<LayerInputs<'ctx>>,
     footprint: DeviceFootprint,
     scratch: Scratch<'ctx>,
+    mtp_prefill_reader: RefCell<Option<ExternalRead>>,
     staging: Staging<'ctx>,
     generation_payload: Option<PinnedBuffer<'ctx, u16>>,
     generation_argmax: Option<PinnedBuffer<'ctx, i32>>,
@@ -2716,6 +2718,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )
         };
         let mut tensors = HashMap::new();
+        let mut mtp_hidden_norm_bytes = None;
         let mut staged_bytes = 0;
         let mut pending = Vec::new();
         for (name, dtype, byte_length) in selected_tensors {
@@ -2744,6 +2747,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let (_, _, _, bytes) = package
                 .tensor_with_host(&name, options.host_tensors.as_deref())
                 .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+            if name == MTP_NORM_HIDDEN && dtype == DType::Bf16 && bytes.len() == HC_WIDTH * 2 {
+                mtp_hidden_norm_bytes = Some(bytes.to_vec());
+            }
             let (staged, uploaded) =
                 upload_tensor(ctx, &stream, &name, dtype, &bytes, &mut tensors)?;
             timing.pinned_staging_seconds += staged.as_secs_f64();
@@ -3062,6 +3068,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 w8a16_backend: options.w8a16_backend,
                 marlin_dense,
                 tensors,
+                mtp_hidden_norm_bytes,
                 functions,
                 kernels,
                 scratch: Scratch::new(
@@ -3079,6 +3086,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         &options.gemm_triton_families,
                     ),
                 )?,
+                mtp_prefill_reader: RefCell::new(None),
                 layers,
                 states,
                 ple,
@@ -4036,6 +4044,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             first_row: self.scratch.output_compact[slot][0],
             rows,
         })
+    }
+
+    fn wait_for_mtp_prefill_reader(&self) -> Result<(), ExecutorError> {
+        let mut reader = self.mtp_prefill_reader.borrow_mut();
+        if let Some(read) = reader.as_mut() {
+            read.synchronize()?;
+            reader.take();
+        }
+        Ok(())
     }
 
     /// Like [`Self::step_generation_timed`] but leaves the PP payload on
@@ -5011,6 +5028,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn stage_inputs(&mut self, batch: &[DecodeRequest]) -> Result<u32, ExecutorError> {
+        self.wait_for_mtp_prefill_reader()?;
         // Only the compact prefix is ever read on device (grids are sized by
         // token/request counts), so zero and upload just that prefix; the
         // uploaded bytes for every read region are unchanged.

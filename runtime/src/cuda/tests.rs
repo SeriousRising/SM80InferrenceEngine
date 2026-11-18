@@ -9,6 +9,25 @@ fn context() -> Context {
 }
 
 #[test]
+fn external_read_observes_reader_teardown_before_releasing_allocation() {
+    for sticky in [false, true] {
+        let context = context();
+        let reader = context.stream().unwrap();
+        let source = context.allocate::<u16>(8).unwrap();
+        let address = source.address();
+        let mut read = reader.hold_external_read(&source);
+        if sticky {
+            mock::fail_stream_syncs_on(reader.raw_handle(), 1);
+        }
+        drop(reader);
+        assert_eq!(read.synchronize().is_err(), sticky);
+        drop(source);
+        drop(read);
+        assert_eq!(mock::freed_device_pointers().contains(&address), !sticky);
+    }
+}
+
+#[test]
 fn peer_access_probe_and_prefix_copy_go_through_the_driver() {
     let context = context();
     // The mock has two devices; a device cannot peer with itself.

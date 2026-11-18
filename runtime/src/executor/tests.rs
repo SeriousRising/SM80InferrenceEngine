@@ -15704,6 +15704,346 @@ mod overlap_prefill {
             }
         }
     }
+
+    #[test]
+    fn hidden_prefill_public_prefill_routes() {
+        let want_host = std::env::var("SM80_MTP_PREFILL_HOST_HIDDEN").as_deref() == Ok("1");
+        for peer in [false, true] {
+            for mode in 0..5 {
+                let mut backend = mtp_backend(peer, mode >= 2);
+                let slot = backend.admit().unwrap();
+                let prompt = ids(12, 0);
+                let rank1 = backend
+                    .generator()
+                    .rank1_executor()
+                    .scratch
+                    .streams_a
+                    .address();
+                mock::clear_launches();
+                match mode {
+                    0 => backend
+                        .prefill_chunks(&[chunk_input(slot, &prompt, 0..6)])
+                        .map(|_| ())
+                        .unwrap(),
+                    1 => backend
+                        .prefill_chunk_mtp(slot, &prompt[..6], Some(prompt[6]), false)
+                        .map(|_| ())
+                        .unwrap(),
+                    2..=4 => {
+                        let flattened = mode != 2;
+                        backend
+                            .prefill_overlapped(&[chunk_input(slot, &prompt, 0..6)], flattened)
+                            .unwrap();
+                        if mode == 4 {
+                            backend
+                                .prefill_overlapped(&[chunk_input(slot, &prompt, 6..12)], flattened)
+                                .unwrap();
+                        }
+                        backend.prefill_drain().unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let norm = hidden_norm_launches();
+                let count = norm
+                    .iter()
+                    .filter(|record| record.arguments[0] == rank1)
+                    .count();
+                assert_eq!(
+                    count,
+                    if want_host || mode == 1 || mode == 2 {
+                        0
+                    } else if mode == 4 {
+                        2
+                    } else {
+                        1
+                    },
+                    "{peer} {mode}"
+                );
+                assert_eq!(
+                    backend.drafter().base_position(slot.drafter),
+                    if mode == 4 { 11 } else { 5 }
+                );
+                backend.release(slot).unwrap();
+            }
+            let mut g = generator(peer, true, false);
+            let a = g.admit().unwrap();
+            let returned = g.prefill_chunks_mtp(&[(a, &[1, 2, 3])]).unwrap();
+            assert_eq!(returned[0].multi_bf16.len(), 3 * HC_WIDTH);
+            assert_eq!(
+                g.prefill_chunk_mtp(a, &[1]).unwrap().multi_bf16.len(),
+                HC_WIDTH
+            );
+            g.release(a).unwrap();
+        }
+    }
+
+    #[test]
+    fn hidden_prefill_single_fence_failure_release_and_reuse() {
+        for peer in [false, true] {
+            for mode in 0..3 {
+                let mut backend = mtp_backend(peer, mode != 0);
+                let first = backend.admit().unwrap();
+                let bystander = backend.admit().unwrap();
+                let prompt = ids(12, 0);
+                let draft = backend.drafter().executor().stream.raw_handle();
+                if mode != 0 {
+                    backend
+                        .prefill_overlapped(&[chunk_input(first, &prompt, 0..6)], true)
+                        .unwrap();
+                }
+                mock::clear_launches();
+                mock::fail_event_sync_on(draft);
+                let failure = match mode {
+                    0 => backend
+                        .prefill_chunks(&[chunk_input(first, &prompt, 0..6)])
+                        .map(|_| ()),
+                    1 => backend.prefill_drain().map(|_| ()),
+                    2 => backend.prefill_overlapped(&[chunk_input(first, &prompt, 6..12)], true),
+                    _ => unreachable!(),
+                };
+                assert!(failure.is_err());
+                assert_eq!(hidden_norm_launches().len(), 1, "{peer} {mode}");
+                let syncs: Vec<_> = mock::stream_fences()
+                    .into_iter()
+                    .filter(|(_, stream, _)| *stream == draft)
+                    .map(|(_, _, success)| success)
+                    .collect();
+                assert!(syncs.ends_with(&[false, true]), "{peer} {mode} {syncs:?}");
+                assert!(backend.prefill_drain().unwrap().is_empty());
+                backend.release(first).unwrap();
+                backend
+                    .prefill_chunks(&[chunk_input(bystander, &prompt, 0..6)])
+                    .unwrap();
+                backend.release(bystander).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_prefill_double_fence_failure_must_block_rank1_reuse() {
+        let mut backend = mtp_backend(true, true);
+        let first = backend.admit().unwrap();
+        let bystander = backend.admit().unwrap();
+        let prompt = ids(12, 0);
+        let draft = backend.drafter().executor().stream.raw_handle();
+        let rank1 = backend.generator().rank1_executor().stream.raw_handle();
+        backend
+            .prefill_overlapped(&[chunk_input(first, &prompt, 0..6)], true)
+            .unwrap();
+        mock::clear_launches();
+        mock::fail_event_sync_on(draft);
+        mock::fail_stream_syncs_on(draft, 1);
+        let first_fence = mock::stream_fences().len();
+        let error = backend.prefill_drain().err().unwrap();
+        assert_eq!(hidden_norm_launches().len(), 1);
+        assert!(
+            format!("{error:?}").contains("cuEventSynchronize"),
+            "{error:?}"
+        );
+        let attempted: Vec<_> = mock::stream_fences()[first_fence..]
+            .iter()
+            .filter(|(_, stream, _)| *stream == draft)
+            .map(|(_, _, success)| *success)
+            .collect();
+        assert_eq!(
+            attempted,
+            [false, false],
+            "both drafter fences must actually fail"
+        );
+        backend.release(first).unwrap();
+        let mark = mock::stream_log().len();
+        backend
+            .prefill_chunks(&[chunk_input(bystander, &prompt, 0..6)])
+            .unwrap();
+        let new_work = mock::stream_log();
+        let first_rank1_write = new_work[mark..]
+            .iter()
+            .position(|op| *op == StreamOp::Launch { stream: rank1 })
+            .map(|index| mark + index);
+        let completed_before_reuse = |before| {
+            mock::stream_fences()[first_fence..]
+                .iter()
+                .any(|&(index, stream, success)| stream == draft && success && index <= before)
+        };
+        assert!(
+            completed_before_reuse(first_rank1_write.expect("rank 1 resumed")),
+            "rank 1 started another batch while the drafter's previous hidden read still lacked a fence"
+        );
+        backend.release(bystander).unwrap();
+    }
+
+    #[test]
+    fn hidden_prefill_sticky_fence_keeps_rank1_scratch_alive_through_drop() {
+        let mut backend = mtp_backend(true, true);
+        let first = backend.admit().unwrap();
+        let bystander = backend.admit().unwrap();
+        let prompt = ids(12, 0);
+        let draft = backend.drafter().executor().stream.raw_handle();
+        let rank1 = backend.generator().rank1_executor();
+        let streams_a = rank1.scratch.streams_a.address();
+        let rank1_stream = rank1.stream.raw_handle();
+        backend
+            .prefill_overlapped(&[chunk_input(first, &prompt, 0..6)], true)
+            .unwrap();
+        mock::fail_event_sync_on(draft);
+        mock::fail_stream_syncs_on(draft, usize::MAX);
+        assert!(backend.prefill_drain().is_err());
+        assert_eq!(
+            hidden_norm_launches().last().unwrap().arguments[0],
+            streams_a
+        );
+        backend.release(first).unwrap();
+
+        let mark = mock::stream_log().len();
+        assert!(
+            backend
+                .prefill_chunks(&[chunk_input(bystander, &prompt, 0..6)])
+                .is_err()
+        );
+        assert!(!mock::stream_log()[mark..].contains(&StreamOp::Launch {
+            stream: rank1_stream
+        }));
+        backend.release(bystander).unwrap();
+        drop(backend);
+        assert!(!mock::freed_device_pointers().contains(&streams_a));
+    }
+
+    #[test]
+    fn hidden_prefill_early_rank0_error_joins_drafter_and_allows_reuse() {
+        for peer in [false, true] {
+            let mut backend = mtp_backend(peer, true);
+            let first = backend.admit().unwrap();
+            let bystander = backend.admit().unwrap();
+            let prompt = ids(12, 0);
+            let draft = backend.drafter().executor().stream.raw_handle();
+            backend
+                .prefill_overlapped(&[chunk_input(first, &prompt, 0..6)], true)
+                .unwrap();
+            mock::clear_launches();
+            let invalid_ids = [i64::MAX];
+            assert!(
+                backend
+                    .prefill_overlapped(&[chunk_input(first, &invalid_ids, 0..1)], true)
+                    .is_err()
+            );
+            assert_eq!(hidden_norm_launches().len(), 1);
+            assert!(
+                mock::stream_fences()
+                    .iter()
+                    .any(|&(_, stream, success)| stream == draft && success)
+            );
+            assert!(backend.prefill_drain().unwrap().is_empty());
+            backend.release(first).unwrap();
+            backend
+                .prefill_chunks(&[chunk_input(bystander, &prompt, 0..6)])
+                .unwrap();
+            backend.release(bystander).unwrap();
+        }
+    }
+
+    #[test]
+    fn hidden_prefill_preserves_host_norm_when_uploaded_weight_is_missing_or_different() {
+        use super::super::mtp::{BatchedMtpDrafter, MtpDrafter, MtpGlue};
+
+        for (overlap, uploaded_norm) in [
+            (false, None),
+            (false, Some(false)),
+            (true, Some(false)),
+            (true, Some(true)),
+        ] {
+            let mut generator = generator(true, true, false);
+            generator.set_overlap_prefill(overlap).unwrap();
+            let ctx1 = generator.rank1_executor().context;
+            let rank1_streams = generator.rank1_executor().scratch.streams_a.address();
+            let (host_dir, host_records) = mtp_glue_directory_with(true);
+            let host = ple_options(&mtp_package(&host_records), &host_dir)
+                .host_tensors
+                .unwrap();
+            let glue = MtpGlue::from_host(host.clone()).unwrap();
+            let (device_dir, device_records) =
+                mtp_glue_directory_with(uploaded_norm.unwrap_or(false));
+            let package = mtp_package(if uploaded_norm.is_some() {
+                &device_records
+            } else {
+                &[]
+            });
+            let (directory, qsa) = (kernels(), qsa_kernels());
+            let options = ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                mtp_head: true,
+                external_lm_head: true,
+                ..ple_options(&package, &device_dir)
+            };
+            let shared = donor_lm_head(ctx1, &directory);
+            let mut executor = load_range(ctx1, &package, &directory, &options).unwrap();
+            executor.install_shared_lm_head(shared).unwrap();
+            assert_eq!(
+                executor.tensor(MTP_NORM_HIDDEN).is_ok(),
+                uploaded_norm.is_some()
+            );
+            let normed = executor.scratch.normed.address();
+            let drafter = if uploaded_norm == Some(true) {
+                MtpDrafter::new(executor, host)
+                    .unwrap()
+                    .into_batched()
+                    .unwrap()
+            } else {
+                BatchedMtpDrafter::new(executor, host).unwrap()
+            };
+            let mut backend = BatchedMtpBackend::new(generator, drafter, DRAFTS).unwrap();
+            let slot = backend.admit().unwrap();
+            let prompt = ids(12, 0);
+            let input = chunk_input(slot, &prompt, 0..6);
+            let multi = distinct_multi(50, 6);
+            let (expected, _) = expected_glue_step(&glue, &[(&prompt[1..7], &multi)]);
+            mock::enable_upload_contents();
+            mock::clear_uploads();
+            mock::clear_launches();
+            mock::queue_download_contents(rank1_streams, bf16_bytes(&multi));
+            if overlap {
+                backend.prefill_overlapped(&[input], true).unwrap();
+                backend.prefill_drain().unwrap();
+            } else {
+                backend.prefill_chunks(&[input]).unwrap();
+            }
+            if uploaded_norm == Some(true) {
+                assert_eq!(hidden_norm_launches()[0].arguments[0], rank1_streams);
+                assert!(staged_uploads(normed).is_empty());
+            } else {
+                assert!(hidden_norm_launches().is_empty());
+                assert_eq!(staged_uploads(normed), [expected]);
+            }
+            assert_eq!(backend.drafter().base_position(slot.drafter), 5);
+            backend.release(slot).unwrap();
+        }
+    }
+
+    #[test]
+    fn hidden_prefill_early_drafter_validation_error_allows_reuse() {
+        for peer in [false, true] {
+            let mut backend = mtp_backend(peer, true);
+            let slot = backend.admit().unwrap();
+            let prompt = ids(12, 0);
+            let mut input = chunk_input(slot, &prompt, 0..6);
+            input.next_first = Some(i64::MAX);
+            backend.prefill_overlapped(&[input], true).unwrap();
+            mock::clear_launches();
+            assert!(backend.prefill_drain().is_err());
+            assert!(hidden_norm_launches().is_empty());
+            assert!(backend.prefill_drain().unwrap().is_empty());
+            backend.release(slot).unwrap();
+            let fresh = backend.admit().unwrap();
+            assert_eq!(
+                fresh.target.rank1.slot_index(),
+                slot.target.rank1.slot_index()
+            );
+            assert_eq!(fresh.drafter.slot_index(), slot.drafter.slot_index());
+            backend
+                .prefill_chunks(&[chunk_input(fresh, &prompt, 0..6)])
+                .unwrap();
+            backend.release(fresh).unwrap();
+        }
+    }
 }
 mod sampling;
 mod slots;

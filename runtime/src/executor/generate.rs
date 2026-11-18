@@ -795,7 +795,7 @@ fn absorb_prefill_rows(
     flattened: bool,
     absorbs: &[(PrefillAbsorb, &[i64])],
     chunks: &[BatchedPrefillChunk],
-    device_rows: Option<&[DeviceMultiRows]>,
+    device_source: Option<(&Layer0Executor<'_>, &[DeviceMultiRows])>,
     draft_count: usize,
 ) -> Result<Vec<Vec<i32>>, ExecutorError> {
     if absorbs.len() != chunks.len()
@@ -837,13 +837,16 @@ fn absorb_prefill_rows(
         .map(|(index, (((absorb, _), chunk), ids))| DraftBatchInput {
             request: absorb.drafter,
             next_token_ids: ids,
-            target_multi: match device_rows {
-                Some(rows) => TargetMulti::Device(rows[index]),
+            target_multi: match device_source {
+                Some((_, rows)) => TargetMulti::Device(rows[index]),
                 None => TargetMulti::Host(&chunk.multi_bf16),
             },
         })
         .collect();
-    let absorbed = drafter.absorb_prefill_batched(&inputs)?;
+    let absorbed = match device_source {
+        Some((source, _)) => drafter.absorb_prefill_from_device(source, &inputs)?,
+        None => drafter.absorb_prefill_batched(&inputs)?,
+    };
     let chaining: Vec<_> = absorbs
         .iter()
         .zip(absorbed)
@@ -870,7 +873,7 @@ fn absorb_prefill_rows(
 
 fn keeps_prefill_multi(rank1: &Layer0Executor<'_>, drafter: &BatchedMtpDrafter<'_>) -> bool {
     rank1.wants_multi()
-        && drafter.shares_context(rank1)
+        && drafter.can_read_prefill_multi(rank1)
         && std::env::var_os("SM80_MTP_PREFILL_HOST_HIDDEN").as_deref() != Some("1".as_ref())
 }
 
@@ -882,8 +885,6 @@ fn absorb_prefill_from_target(
     device_source: Option<(&Layer0Executor<'_>, impl Iterator<Item = Request>)>,
     draft_count: usize,
 ) -> Result<Vec<Vec<i32>>, ExecutorError> {
-    // The producer step synchronized, and rank 1 cannot step again until
-    // this absorb returns. Keep its scratch borrow within the finishing thread.
     let device_rows = if let Some((rank1, requests)) = device_source {
         let rows = requests
             .zip(absorbs)
@@ -894,7 +895,7 @@ fn absorb_prefill_from_target(
         if rows.len() != chunks.len() {
             return Err(no_verify_multi_rows());
         }
-        Some(rows)
+        Some((rank1, rows))
     } else {
         if chunks
             .iter()
@@ -910,7 +911,9 @@ fn absorb_prefill_from_target(
         flattened,
         absorbs,
         chunks,
-        device_rows.as_deref(),
+        device_rows
+            .as_ref()
+            .map(|(source, rows)| (*source, rows.as_slice())),
         draft_count,
     )
 }

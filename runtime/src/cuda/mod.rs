@@ -309,6 +309,7 @@ impl Context {
                 pending: RefCell::new(Vec::new()),
                 spare_events: RefCell::new(Vec::new()),
                 next_event: Cell::new(1),
+                close_error: Rc::new(RefCell::new(None)),
             }),
             brand: PhantomData,
         })
@@ -963,6 +964,7 @@ struct StreamInner {
     pending: RefCell<Vec<Resource>>,
     spare_events: RefCell<Vec<ffi::EventHandle>>,
     next_event: Cell<u64>,
+    close_error: Rc<RefCell<Option<CudaError>>>,
 }
 
 impl StreamInner {
@@ -1047,6 +1049,7 @@ impl StreamInner {
             return Ok(());
         }
         if let Err(error) = self.synchronize() {
+            self.close_error.replace(Some(error.clone()));
             self.handle.replace(std::ptr::null_mut());
             for work in self.in_flight.borrow_mut().drain(..) {
                 std::mem::forget(work);
@@ -1105,7 +1108,56 @@ pub struct Stream<'ctx> {
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
 
+/// Keeps an allocation alive while another stream may still read it.
+pub(crate) struct ExternalRead {
+    reader: Weak<StreamInner>,
+    close_error: Rc<RefCell<Option<CudaError>>>,
+    allocation: Option<Rc<Allocation>>,
+}
+
+impl ExternalRead {
+    pub(crate) fn synchronize(&mut self) -> Result<()> {
+        if let Some(reader) = self.reader.upgrade() {
+            reader.synchronize()?;
+        } else if let Some(error) = self.close_error.borrow().clone() {
+            return Err(error);
+        }
+        self.allocation = None;
+        Ok(())
+    }
+
+    /// The caller already waited for the consuming step's end event.
+    pub(crate) fn complete(mut self) {
+        self.allocation = None;
+    }
+}
+
+impl Drop for ExternalRead {
+    fn drop(&mut self) {
+        if let Some(allocation) = self.allocation.take() {
+            // Teardown can hand ownership to the reader, which keeps pending
+            // buffers alive even if its final synchronization fails.
+            if let Some(reader) = self.reader.upgrade() {
+                reader.submit([Resource::Device(allocation)]);
+            } else if self.close_error.borrow().is_some() {
+                std::mem::forget(allocation);
+            }
+        }
+    }
+}
+
 impl<'ctx> Stream<'ctx> {
+    pub(crate) fn hold_external_read<T: Element>(
+        &self,
+        source: &DeviceBuffer<'_, T>,
+    ) -> ExternalRead {
+        ExternalRead {
+            reader: Rc::downgrade(&self.inner),
+            close_error: Rc::clone(&self.inner.close_error),
+            allocation: Some(Rc::clone(&source.allocation)),
+        }
+    }
+
     pub fn allocate_pinned<T: Element>(&self, len: usize) -> Result<PinnedBuffer<'ctx, T>> {
         self.inner.context.make_current()?;
         let bytes = byte_len::<T>(len)?;

@@ -629,13 +629,7 @@ impl<'ctx> MtpDrafter<'ctx> {
     /// `TwoRankGenerator::into_batched`).
     pub fn into_batched(mut self) -> Result<BatchedMtpDrafter<'ctx>, ExecutorError> {
         self.executor.release(self.request)?;
-        Ok(BatchedMtpDrafter {
-            executor: self.executor,
-            glue: self.glue,
-            base_positions: [-1; MAX_REQUESTS],
-            round_phases: DraftPhaseTiming::default(),
-            proposals: std::array::from_fn(|_| Vec::new()),
-        })
+        Ok(BatchedMtpDrafter::from_glue(self.executor, self.glue))
     }
 }
 
@@ -694,6 +688,7 @@ pub struct DraftNextInput<'a> {
 pub struct BatchedMtpDrafter<'ctx> {
     executor: Layer0Executor<'ctx>,
     glue: MtpGlue,
+    matching_device_norm: bool,
     /// Per-slot `base_position`, indexed by `Request::slot_index`;
     /// `admit` resets the slot it hands out.
     base_positions: [i64; MAX_REQUESTS],
@@ -715,13 +710,32 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "the MTP drafter needs the layer-48 package with mtp_head".to_owned(),
             ));
         }
-        Ok(Self {
+        Ok(Self::from_glue(executor, MtpGlue::from_host(host)?))
+    }
+
+    fn from_glue(executor: Layer0Executor<'ctx>, glue: MtpGlue) -> Self {
+        let matching_device_norm =
+            executor
+                .mtp_hidden_norm_bytes
+                .as_deref()
+                .is_some_and(|uploaded| {
+                    uploaded
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(&glue.norm_hidden)
+                        .all(|(bytes, host)| {
+                            bf16_to_f32(u16::from_le_bytes(*bytes)).to_bits() == host.to_bits()
+                        })
+                });
+        Self {
             executor,
-            glue: MtpGlue::from_host(host)?,
+            glue,
+            matching_device_norm,
             base_positions: [-1; MAX_REQUESTS],
             round_phases: DraftPhaseTiming::default(),
             proposals: std::array::from_fn(|_| Vec::new()),
-        })
+        }
     }
 
     /// Phases of every [`Self::draft_next_round`] call since the last take.
@@ -734,8 +748,8 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.executor.slot_count()
     }
 
-    pub(super) fn shares_context(&self, source: &Layer0Executor<'_>) -> bool {
-        std::ptr::eq(self.executor.context, source.context)
+    pub(super) fn can_read_prefill_multi(&self, source: &Layer0Executor<'_>) -> bool {
+        self.matching_device_norm && std::ptr::eq(self.executor.context, source.context)
     }
 
     /// Acquires and zeroes one drafter slot. On failure nothing leaks.
@@ -861,10 +875,6 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         let (output, timing) = match self.executor.step_generation_keep_multi(&batch, prefill) {
             Ok(stepped) => stepped,
             Err(error) => {
-                if prefill && matches!(rows[0].2, TargetMulti::Device(_)) {
-                    // An enqueue error may leave the norm reading rank 1's scratch.
-                    let _ = self.executor.stream.synchronize();
-                }
                 for &(request, _, _) in rows {
                     let _ = self.executor.resolve_failed_generation_step(request);
                 }
@@ -934,7 +944,41 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.absorb_with_mode(inputs, true)
+        let result = self.absorb_with_mode(inputs, true);
+        if result.is_err()
+            && inputs
+                .first()
+                .is_some_and(|input| matches!(input.target_multi, TargetMulti::Device(_)))
+        {
+            self.executor.stream.synchronize()?;
+        }
+        result
+    }
+
+    pub(super) fn absorb_prefill_from_device(
+        &mut self,
+        source: &Layer0Executor<'_>,
+        inputs: &[DraftBatchInput<'_>],
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        source.wait_for_mtp_prefill_reader()?;
+        source.mtp_prefill_reader.replace(Some(
+            self.executor
+                .stream
+                .hold_external_read(&source.scratch.streams_a),
+        ));
+        let result = self.absorb_with_mode(inputs, true);
+        let mut reader = source.mtp_prefill_reader.borrow_mut();
+        // Failure of both fences leaves the lease with the producer.
+        if result.is_ok()
+            || reader
+                .as_mut()
+                .expect("prefill reader")
+                .synchronize()
+                .is_ok()
+        {
+            reader.take().expect("prefill reader").complete();
+        }
+        result
     }
 
     fn absorb_with_mode(

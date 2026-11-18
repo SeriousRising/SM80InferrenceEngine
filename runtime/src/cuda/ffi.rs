@@ -1062,6 +1062,10 @@ pub(crate) mod mock {
         stream_waits: Vec<(usize, usize)>,
         /// Stream-ordered operations in enqueue order, across threads.
         stream_log: Vec<StreamOp>,
+        failed_event_stream: Option<usize>,
+        failed_sync_stream: Option<(usize, usize)>,
+        stream_fences: Vec<(usize, usize, bool)>,
+        freed_device_pointers: Vec<DevicePointer>,
         allocated_bytes: usize,
         /// Every cuMemAlloc since the last reset, in order: (pointer, bytes).
         allocations: Vec<(DevicePointer, usize)>,
@@ -1368,6 +1372,44 @@ pub(crate) mod mock {
         }
     }
 
+    pub(crate) fn fail_event_sync_on(stream: usize) {
+        STATE.with(|state| state.borrow_mut().failed_event_stream = Some(stream));
+    }
+
+    pub(crate) fn fail_stream_syncs_on(stream: usize, count: usize) {
+        STATE.with(|state| state.borrow_mut().failed_sync_stream = Some((stream, count)));
+    }
+
+    pub(crate) fn stream_fences() -> Vec<(usize, usize, bool)> {
+        STATE.with(|state| state.borrow().stream_fences.clone())
+    }
+
+    pub(crate) fn freed_device_pointers() -> Vec<DevicePointer> {
+        STATE.with(|state| state.borrow().freed_device_pointers.clone())
+    }
+
+    fn record_stream_fence(stream: usize, event: bool, result: DriverResult) -> DriverResult {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let result = if event && state.failed_event_stream == Some(stream) {
+                state.failed_event_stream = None;
+                999
+            } else if !event
+                && let Some((target, remaining)) = &mut state.failed_sync_stream
+                && *target == stream
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                400
+            } else {
+                result
+            };
+            let index = state.stream_log.len();
+            state.stream_fences.push((index, stream, result == 0));
+            result
+        })
+    }
+
     pub(crate) fn fail_once(operation: Operation) {
         fail_once_with(operation, 999);
     }
@@ -1545,7 +1587,8 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn stream_synchronize(stream: StreamHandle) -> DriverResult {
         pass_synchronize_gate(stream as usize, None);
-        let result = record(Operation::StreamSynchronize);
+        let result =
+            record_stream_fence(stream as usize, false, record(Operation::StreamSynchronize));
         if result == 0 {
             check_resource(stream as usize)
         } else {
@@ -1622,7 +1665,22 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn event_synchronize(event: EventHandle) -> DriverResult {
         pass_synchronize_gate(0, Some(event as usize));
+        let stream = STATE.with(|state| {
+            state
+                .borrow()
+                .stream_log
+                .iter()
+                .rev()
+                .find_map(|op| match *op {
+                    StreamOp::Record {
+                        stream,
+                        event: record,
+                    } if record == event as usize => Some(stream),
+                    _ => None,
+                })
+        });
         let result = record(Operation::EventSynchronize);
+        let result = stream.map_or(result, |stream| record_stream_fence(stream, true, result));
         if result == 0 {
             check_resource(event as usize)
         } else {
@@ -1686,7 +1744,11 @@ pub(crate) mod mock {
     unsafe extern "C" fn memory_free(pointer: DevicePointer) -> DriverResult {
         let result = record(Operation::MemoryFree);
         if result == 0 {
-            check_resource(pointer as usize)
+            let result = check_resource(pointer as usize);
+            if result == 0 {
+                STATE.with(|state| state.borrow_mut().freed_device_pointers.push(pointer));
+            }
+            result
         } else {
             result
         }
