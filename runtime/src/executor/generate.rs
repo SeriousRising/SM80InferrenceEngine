@@ -847,6 +847,18 @@ fn absorb_prefill_rows(
         Some((source, _)) => drafter.absorb_prefill_from_device(source, &inputs)?,
         None => drafter.absorb_prefill_batched(&inputs)?,
     };
+    static FIRST_FLATTENED_ABSORB: std::sync::Once = std::sync::Once::new();
+    FIRST_FLATTENED_ABSORB.call_once(|| {
+        if std::env::var_os("SM80_TRACE_MTP_PREFILL_HIDDEN").as_deref() == Some("1".as_ref()) {
+            let path = if device_source.is_some() {
+                "device"
+            } else {
+                "host"
+            };
+            let rows: usize = next_ids.iter().map(Vec::len).sum();
+            eprintln!("sm80-serve: MTP prefill hidden path={path} rows={rows}");
+        }
+    });
     let chaining: Vec<_> = absorbs
         .iter()
         .zip(absorbed)

@@ -4375,6 +4375,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
+    fn begin_peer_payload_copy(&self, timed: bool) -> Result<Option<Event<'ctx>>, ExecutorError> {
+        // A failed drafter read can keep this rank from consuming the payload.
+        // Resolve it before queuing a peer read of the source rank's scratch.
+        self.wait_for_mtp_prefill_reader()?;
+        Ok(timed.then(|| self.stream.record_event()).transpose()?)
+    }
+
     /// Device-to-device PP payload staging (docs/perf-step.md): copies
     /// `source`'s materialized payload rows for `source_request` (left in
     /// its `scratch.streams_a` by `step_generation_timed_keep_payload`)
@@ -4401,7 +4408,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let slot = source_request.slot_index();
         let first = source.scratch.output_compact[slot][0];
-        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        let start = self.begin_peer_payload_copy(timed)?;
         self.stream.copy_peer_range(
             &source.scratch.streams_a,
             source.context,
@@ -4461,7 +4468,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
         }
-        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        let start = self.begin_peer_payload_copy(timed)?;
         let mut destination = 0usize;
         for (source_request, tokens) in rows {
             let first = source.scratch.output_compact[source_request.slot_index()][0];
@@ -4527,7 +4534,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         tokens: usize,
         timed: bool,
     ) -> Result<OverlapPeerCopy<'ctx>, ExecutorError> {
-        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        let start = self.begin_peer_payload_copy(timed)?;
         self.stream.copy_peer_raw(
             payload.source,
             payload.source_context,
@@ -4555,7 +4562,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "batched peer payload destination exceeds the inputs buffer".into(),
             ));
         }
-        let start = timed.then(|| self.stream.record_event()).transpose()?;
+        let start = self.begin_peer_payload_copy(timed)?;
         let mut destination = 0usize;
         for (payload, tokens) in rows {
             self.stream.copy_peer_raw(

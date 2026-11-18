@@ -561,6 +561,9 @@ unfenced. Rank 0's PP transfer still follows
 `--pp-peer`. At 80 rows this removes 1,638,400 bytes in each direction on
 rank 1. The target still runs its prefill head and reads its greedy ids.
 
+Set `SM80_TRACE_MTP_PREFILL_HIDDEN=1` to log the row source and count after the
+first successful flattened absorb. The trace runs once per process.
+
 Set `SM80_MTP_PREFILL_HOST_HIDDEN=1` **in the server process environment**
 to use the original download, CPU norm and upload on the same executable.
 Unset the variable for the candidate. A different CUDA context, including
