@@ -1,12 +1,12 @@
 {
   "date": "2026-11-18",
   "original_source": "2b11946a81a405d7c8de23b53856022d36b4b5c0",
-  "baseline_with_harness": "eb4864e7cd9e0590c2f3a162daa6712827f4ea21",
+  "baseline_with_harness": "Production source 2b11946 plus the benchmark function from eb4864e7cd9e0590c2f3a162daa6712827f4ea21. That commit also includes a differential unit test absent from the frozen executable.",
   "candidate": "0e8414f7ddb3577bac04bdcecaa84a0a3fe5e443",
   "environment": "Linux x86_64, Ryzen 7 9800X3D, Rust 1.99.1, release, default allocator. Each series pinned to one logical CPU.",
   "metric": "Elapsed time for the push_batch loop including its in-process fixture decode and appending each delta. finish and its exact-output assertions run outside the timer. Excludes tokenizer IPC, JSON/SSE, engine execution and request latency.",
   "workload": "16 token pieces (64 UTF-8 bytes) repeated to the given size. Four committed IDs per call. 16 warm-up streams per size and build, then measured streams.",
-  "method": "Seven pairs per CPU. The first build alternates between pairs. Each observation comes from a fresh process. CPU 7 began with baseline. CPUs 6 and 3 began with candidate.",
+  "method": "Seven pairs per CPU. Each observation comes from a fresh process pinned to one logical CPU. CPU 7 ran baseline first in every pair. CPUs 6 and 3 alternated order and began with candidate. Other work ran on the workstation.",
   "keep_criterion": "A reduction of at least 20% on 24 KiB with byte-exact output and identical decode-call counts.",
   "command": "taskset -c 7 cargo test --release --locked --offline --manifest-path runtime/Cargo.toml --lib serve::http::tests::bench_window_detokenizer_push_batch -- --exact --ignored --nocapture --test-threads=1",
   "counts_per_process": {
