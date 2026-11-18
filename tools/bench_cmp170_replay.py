@@ -60,9 +60,13 @@ def parse_case(tag):
     raise argparse.ArgumentTypeError("expected DEPTH:NUMBER:greedy or DEPTH:NUMBER:sample with a valid seed")
 
 
+def source_chars(workload, depth):
+    return 29904 if workload == "prefix-seed" and depth == "8k" else DEPTH_CHARS[depth]
+
+
 def chat_payload(workload, case, document, tokens):
     depth = case.depth
-    chars = 29904 if workload == "prefix-seed" and depth == "8k" else DEPTH_CHARS[depth]
+    chars = source_chars(workload, depth)
     if workload == "cold":
         heading = f"Case {case.number} at {depth} in {case.sampling}."
         question = ("Write a detailed summary of the document, with at least 300 words. "
@@ -224,6 +228,9 @@ def main(argv=None):
         if not args.out.parent.is_dir() or not args.log.is_file():
             raise StreamError("Execution requires an existing output directory and a live log file")
         document = args.doc.read_text(encoding="utf-8")
+        needed = max(source_chars(args.workload, case.depth) for case in args.cases)
+        if len(document) < needed:
+            raise StreamError(f"Selected workload needs at least {needed} source characters, got {len(document)}")
         results = []
         for case in args.cases:
             payload = chat_payload(args.workload, case, document, args.tokens)
