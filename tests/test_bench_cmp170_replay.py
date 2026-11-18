@@ -51,7 +51,9 @@ class NativeHandler(BaseHTTPRequestHandler):
             usage["completion_tokens"] += 1
         with self.server.log.open("a") as log:
             print(ROUND, file=log)
-            print(f"sm80-serve request: status=length generated_ids={ids}", file=log)
+            log_prompt = len(PROMPT_IDS) + (fault == "logged-prompt")
+            print(f"sm80-serve request: status=length prompt_tokens={log_prompt} "
+                  f"completion_tokens={len(ids)} generated_ids={ids}", file=log)
             if fault == "duplicate":
                 print(f"sm80-serve request: status=length generated_ids={ids}", file=log)
         events = [
@@ -166,7 +168,7 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(self.out.read_bytes(), receipt)
 
     def test_invalid_repeat_preserves_first_receipt(self):
-        for fault in ("done", "finish", "prompt", "count", "duplicate"):
+        for fault in ("done", "finish", "prompt", "count", "duplicate", "logged-prompt"):
             with self.subTest(fault=fault):
                 self.server.fault = fault
                 result = self.cli("cold", "--execute", "--warm", "smoke:1:greedy")

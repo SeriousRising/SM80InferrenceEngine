@@ -3,6 +3,7 @@
 
 import argparse
 from hashlib import sha256
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,12 @@ from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from bench_chat import StreamError, normalize_base_url, positive_int
-from bench_chat_overlap import digest, request
+if __package__:
+    from .bench_chat import StreamError, normalize_base_url, positive_int
+    from .bench_chat_overlap import digest, request
+else:
+    from bench_chat import StreamError, normalize_base_url, positive_int
+    from bench_chat_overlap import digest, request
 
 DEPTH_CHARS = {"smoke": 60, "8k": 33000, "96k": 330000, "185k": 625000}
 QUESTIONS = (
@@ -27,6 +32,7 @@ QUESTIONS = (
     "Explain what a new operator should measure before making a serving change.",
 )
 GENERATED_IDS = re.compile(rb"generated_ids=(\[[0-9, -]*\])")
+LOG_COUNTS = re.compile(rb"\bprompt_tokens=(\d+)\s+completion_tokens=(\d+)\s+generated_ids=")
 SUMMARY_FIELDS = (
     "prompt_tokens", "cached_tokens", "completion_tokens", "headers_s", "first_s",
     "total_s", "decode_tok_s", "output_ids_sha256",
@@ -102,8 +108,11 @@ def complete(url, payload, log_path, tag, stage, prompt_ids):
                     done = True
                     break
                 event = json.loads(line[6:])
-                if not isinstance(event, dict) or "error" in event:
+                if not isinstance(event, dict):
                     raise StreamError("Server returned an invalid completion event")
+                if "error" in event:
+                    detail = event["error"]
+                    raise StreamError(str(detail.get("message", detail) if isinstance(detail, dict) else detail))
                 usage = event.get("usage") or usage
                 choices = event.get("choices", [])
                 if not isinstance(choices, list) or len(choices) > 1:
@@ -149,6 +158,10 @@ def complete(url, payload, log_path, tag, stage, prompt_ids):
     logged = GENERATED_IDS.findall(logdata)
     if len(logged) != 1 or logdata.count(b"generated_ids=") != 1:
         raise StreamError("Expected exactly one generated_ids record in appended server log data")
+    # Older traces have only generated_ids. Current native traces carry both counts.
+    log_counts = LOG_COUNTS.search(logdata)
+    if log_counts and tuple(map(int, log_counts.groups())) != (prompt_count, count):
+        raise StreamError("Native log token counts do not match the streamed request")
     ids = validate_ids(json.loads(logged[0]))
     if len(ids) != count:
         raise StreamError("Logged token IDs do not match completion_tokens")
@@ -226,7 +239,7 @@ def main(argv=None):
                 print(case.tag, stage, {key: result[key] for key in SUMMARY_FIELDS}, flush=True)
     except HTTPError as exc:
         parser.exit(1, f"Server returned HTTP {exc.code}\n")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, HTTPException) as exc:
         parser.exit(1, f"Replay failed: {exc}\n")
     return 0
 
