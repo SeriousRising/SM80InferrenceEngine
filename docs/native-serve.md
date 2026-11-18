@@ -1164,6 +1164,22 @@ Gates:
    without `--mtp` still serve the steps 2–3 smokes; batched mode is
    unchanged (stage 5/7 gates); `sm80-generate` ids unchanged.
 
+### Prompt encoding during native generation
+
+On November 18, VM131 ran the same Qwen checkpoint and production settings on two CMP 170HX cards, with the reference at `2b11946` and the encoder at `4c94176`. One client streamed 256 tokens from a cached 8,381-token prompt. A second process started its request after the eighth content event. Each gap below is the longest interval between content events overlapping the second request, measured on the client.
+
+| Second request | Trials per build | Reference median gap | Encoder median gap |
+|---|---:|---:|---:|
+| Tokenize 184,695 tokens | 5 | 525.3 ms | 21.5 ms |
+| Tokenize 39 tokens | 5 | 23.0 ms | 21.1 ms |
+| Admit a valid 96k chat, through response headers | 3 | 346.7 ms | 89.7 ms |
+| Reject an oversized chat before headers | 3 | 821.1 ms | 22.3 ms |
+| Reject an oversized start-group member before headers | 3 | 821.8 ms | 22.3 ms |
+
+During the 184,695-token encode, the active stream finished in a median 2.211 s with the worker, down from 2.714 s. The tokenization round trip rose from 551.4 to 561.5 ms. The short encode rose from 42.1 to 49.5 ms under the same active load. For valid chats, the active stream delivered 16–17 events during admission, up from two. Median contender header time rose from 299.1 to 345.9 ms. The first contender required cold prefill and the next two reused 96,080 tokens.
+
+All 18,944 generated IDs in 56 ordered requests matched, including the fixed-seed controls. Repeated 512-token dialogues changed median matched decode throughput by −0.31%, −0.24% and −0.28% at 8k, 96k and 185k respectively. The two-member start group and both participants in each concurrent chat also matched on generated IDs and text. [Paired observations](../baselines/2026-11-18-async-encoder.json)
+
 ## Known limitations
 
 - No logprobs/stop strings/forced tool choice (all 400, above), no
