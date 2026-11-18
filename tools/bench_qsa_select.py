@@ -16,7 +16,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -31,6 +30,8 @@ NEVER = 1 << 30  # PREFILTER_MIN no row reaches: the direct search
 
 
 def main():
+    import torch
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=200)
