@@ -1,0 +1,266 @@
+{
+ "source": "2b11946a81a405d7c8de23b53856022d36b4b5c0",
+ "method": "The same synthetic FP32 and BF16 fixtures ran in the retained serving image with one physical GPU visible per invocation. The cast fixture includes positive and negative nearest-even ties and exponent carries. The activation and reduction fixtures exercise the existing production Triton source for row counts one through five. Numerical discrepancies compare decoded BF16 outputs with a CPU FP32 calculation rounded to nearest even.",
+ "cards": [
+  {
+   "ordinal": 0,
+   "program": {
+    "unit": "moe-rounding-0",
+    "code": 0,
+    "seconds": 6.1267006397247314,
+    "command": [
+     "ordinal-test.py",
+     "0",
+     "moe-rounding.py",
+     "--gpu",
+     "--repo",
+     "/work/base-src"
+    ]
+   },
+   "device_and_torch": "NVIDIA Graphics Device, torch 2.13.0+cu130",
+   "triton_and_numpy": "3.7.1, NumPy 2.3.5",
+   "actual_cast_bits": [
+    "3f80",
+    "3f82",
+    "3f81",
+    "4000",
+    "bf80",
+    "bf82",
+    "bf81",
+    "c000"
+   ],
+   "expected_nearest_even": [
+    "3f80",
+    "3f82",
+    "3f81",
+    "4000",
+    "bf80",
+    "bf82",
+    "bf81",
+    "c000"
+   ],
+   "expected_toward_zero": [
+    "3f80",
+    "3f81",
+    "3f80",
+    "3fff",
+    "bf80",
+    "bf81",
+    "bf80",
+    "bfff"
+   ],
+   "fixtures": [
+    {
+     "operation": "silu",
+     "rows": 1,
+     "elements": 640,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 323,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 2,
+     "elements": 1280,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 625,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 3,
+     "elements": 1920,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 962,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 4,
+     "elements": 2560,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 1289,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 5,
+     "elements": 3200,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 1629,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 1,
+     "elements": 2560,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 1236,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 2,
+     "elements": 5120,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 2553,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 3,
+     "elements": 7680,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 3877,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 4,
+     "elements": 10240,
+     "different_from_nearest_even": 1,
+     "different_from_toward_zero": 5129,
+     "max_ulp": 1
+    },
+    {
+     "operation": "reduce",
+     "rows": 5,
+     "elements": 12800,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 6435,
+     "max_ulp": 0
+    }
+   ]
+  },
+  {
+   "ordinal": 1,
+   "program": {
+    "unit": "moe-rounding-1",
+    "code": 0,
+    "seconds": 5.872699499130249,
+    "command": [
+     "ordinal-test.py",
+     "1",
+     "moe-rounding.py",
+     "--gpu",
+     "--repo",
+     "/work/base-src"
+    ]
+   },
+   "device_and_torch": "NVIDIA Graphics Device, torch 2.13.0+cu130",
+   "triton_and_numpy": "3.7.1, NumPy 2.3.5",
+   "actual_cast_bits": [
+    "3f80",
+    "3f82",
+    "3f81",
+    "4000",
+    "bf80",
+    "bf82",
+    "bf81",
+    "c000"
+   ],
+   "expected_nearest_even": [
+    "3f80",
+    "3f82",
+    "3f81",
+    "4000",
+    "bf80",
+    "bf82",
+    "bf81",
+    "c000"
+   ],
+   "expected_toward_zero": [
+    "3f80",
+    "3f81",
+    "3f80",
+    "3fff",
+    "bf80",
+    "bf81",
+    "bf80",
+    "bfff"
+   ],
+   "fixtures": [
+    {
+     "operation": "silu",
+     "rows": 1,
+     "elements": 640,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 323,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 2,
+     "elements": 1280,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 625,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 3,
+     "elements": 1920,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 962,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 4,
+     "elements": 2560,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 1289,
+     "max_ulp": 0
+    },
+    {
+     "operation": "silu",
+     "rows": 5,
+     "elements": 3200,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 1629,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 1,
+     "elements": 2560,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 1236,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 2,
+     "elements": 5120,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 2553,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 3,
+     "elements": 7680,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 3877,
+     "max_ulp": 0
+    },
+    {
+     "operation": "reduce",
+     "rows": 4,
+     "elements": 10240,
+     "different_from_nearest_even": 1,
+     "different_from_toward_zero": 5129,
+     "max_ulp": 1
+    },
+    {
+     "operation": "reduce",
+     "rows": 5,
+     "elements": 12800,
+     "different_from_nearest_even": 0,
+     "different_from_toward_zero": 6435,
+     "max_ulp": 0
+    }
+   ]
+  }
+ ]
+}
