@@ -5099,6 +5099,7 @@ fn ranges_hold_several_qsa_layers_each_with_its_own_caches_and_outputs() {
         QsaOperand::Bf16(buffer) => buffer.address(),
         QsaOperand::I32(buffer) => buffer.address(),
         QsaOperand::F32(buffer) => buffer.address(),
+        QsaOperand::I64(buffer) => buffer.address(),
     };
     for buffer in [
         qsa::Buffer::Gated,
@@ -15605,5 +15606,6 @@ mod overlap_prefill {
         }
     }
 }
+mod parallel_qsa;
 mod sampling;
 mod slots;

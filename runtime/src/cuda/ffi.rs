@@ -1272,6 +1272,10 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow().graph_launches.len())
     }
 
+    pub(crate) fn graph_launches() -> Vec<usize> {
+        STATE.with(|state| state.borrow().graph_launches.clone())
+    }
+
     pub(crate) fn clear_graph_launches() {
         STATE.with(|state| state.borrow_mut().graph_launches.clear());
     }
@@ -2037,6 +2041,9 @@ pub(crate) mod mock {
                     "lm_topk_kernel" => (4, &[3]),
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
+                    "_tile_topk" => (5, &[1, 4]),
+                    "_join_runs" => (6, &[2, 4, 5]),
+                    "_pack_selection" => (5, &[2, 4]),
                     "silu_and_mul_kernel" => (2, &[]),
                     "moe_reduce_shared_gate_kernel" => (4, &[]),
                     _ => (0, &[]),
