@@ -11304,106 +11304,174 @@ fn batched_generator_prefill_error_resolves_every_request() {
 }
 
 #[test]
-fn batched_mtp_backend_prefill_chunks_route_absorb_and_drafts() {
+fn batched_mtp_prefill_keeps_hidden_rows_on_device_or_falls_back() {
     use crate::serve::engine::{BatchBackend, BatchPrefillInput, BatchedMtpBackend};
-    mock::reset();
-    let ctx0: &'static Context =
-        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
-    let ctx1: &'static Context =
-        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
-    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
-    let (drafter, glue, staging) = batched_distinct_drafter(ctx1);
-    let mut backend = BatchedMtpBackend::new(generator, drafter, 2).unwrap();
-    let a = backend.admit().unwrap();
-    let b = backend.admit().unwrap();
-    let target_multi = [distinct_multi(50, 2), distinct_multi(51, 3)];
-    let rank1_argmax = backend
-        .generator()
-        .rank1_executor()
-        .scratch
-        .head_argmax
-        .address();
-    let rank1_streams = backend
-        .generator()
-        .rank1_executor()
-        .scratch
-        .streams_a
-        .address();
-    mock::enable_upload_contents();
-    mock::clear_uploads();
-    mock::clear_launches();
-    mock::queue_download_contents(
-        rank1_argmax,
-        [0i32, 6, 0, 0, 7]
-            .iter()
-            .flat_map(|id| id.to_le_bytes())
-            .collect(),
-    );
-    mock::queue_download_contents(rank1_streams, bf16_bytes(&target_multi.concat()));
-    queue_drafter_argmax(&staging, &[1, 2, 3, 4, 5]);
-    queue_drafter_argmax(&staging, &[9]);
-    let outcomes = backend
-        .prefill_chunks(&[
-            BatchPrefillInput {
-                slot: a,
-                token_ids: &[1, 2],
-                next_first: Some(3),
-                want_drafts: false,
-            },
-            BatchPrefillInput {
-                slot: b,
-                token_ids: &[4, 5, 6],
-                next_first: None,
-                want_drafts: true,
-            },
-        ])
-        .unwrap();
-    assert_eq!(outcomes[0].next_token, 6);
-    assert_eq!(outcomes[1].next_token, 7);
-    assert!(outcomes[0].drafts.is_empty());
-    assert_eq!(outcomes[1].drafts, [5, 9]);
-    assert_eq!(
-        backend.generator().committed_positions(a.target).unwrap(),
-        (1, 1)
-    );
-    assert_eq!(
-        backend.generator().committed_positions(b.target).unwrap(),
-        (2, 2)
-    );
-    assert_eq!(backend.drafter().base_position(a.drafter), 1);
-    assert_eq!(backend.drafter().committed_position(a.drafter).unwrap(), 1);
-    assert_eq!(backend.drafter().base_position(b.drafter), 2);
-    assert_eq!(backend.drafter().committed_position(b.drafter).unwrap(), 3);
-    let (hidden, embed) = expected_glue_step(
-        &glue,
-        &[(&[2, 3], &target_multi[0]), (&[5, 6, 7], &target_multi[1])],
-    );
-    assert_eq!(
-        staged_uploads(staging.normed),
-        [hidden],
-        "one flattened absorb uses next_first for A and greedy next for B"
-    );
-    assert_eq!(staged_uploads(staging.attn_input)[0], embed);
-    // B alone chains: its hidden row is the last row of its absorb block
-    // (compact rows 2..=4), read from the drafter's own device rows.
-    assert_eq!(
-        staged_uploads(staging.attn_input)[1],
-        expected_embed_step(&glue, &[&[5]])
-    );
-    let norms = hidden_norm_launches();
-    assert_eq!(norms.len(), 1);
-    assert_hidden_norm_launch(&norms[0], &staging, staging.streams_a, &[4], 1);
-    let launches = mock::launches();
-    assert_eq!(
-        launches
-            .iter()
-            .filter(|launch| launch.name == "lm_argmax_kernel" && launch.grid == [5, 1, 1])
-            .count(),
-        2,
-        "target prefill and drafter absorb are each one flattened five-row step"
-    );
-    backend.release(a).unwrap();
-    backend.release(b).unwrap();
+
+    for overlap in [false, true] {
+        for drafter_ordinal in [None, Some(1), Some(0)] {
+            mock::reset();
+            let ctx0 = Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+            let ctx1 = Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+            let draft_ctx = drafter_ordinal.map_or(&*ctx1, |ordinal| {
+                Box::leak(Box::new(
+                    Context::with_driver(mock::driver(), ordinal).unwrap(),
+                ))
+            });
+            let mut generator = batched_test_generator_opts(ctx0, ctx1, true, false, true);
+            generator.set_overlap_prefill(overlap).unwrap();
+            let (drafter, glue, staging) = batched_distinct_drafter(draft_ctx);
+            let mut backend = BatchedMtpBackend::new(generator, drafter, 2).unwrap();
+            let b = backend.admit().unwrap();
+            let a = backend.admit().unwrap();
+
+            let len_a = 17;
+            let len_b = MAX_STEP_TOKENS - len_a;
+            let ids_a = vec![2; len_a];
+            let ids_b = vec![5; len_b];
+            let chunks = [
+                BatchPrefillInput {
+                    slot: a,
+                    token_ids: &ids_a,
+                    next_first: Some(3),
+                    want_drafts: false,
+                },
+                BatchPrefillInput {
+                    slot: b,
+                    token_ids: &ids_b,
+                    next_first: None,
+                    want_drafts: true,
+                },
+            ];
+            let target_multi = [distinct_multi(50, len_a), distinct_multi(51, len_b)];
+            let rank1 = backend.generator().rank1_executor();
+            let rank1_argmax = rank1.scratch.head_argmax.address();
+            let rank1_streams = rank1.scratch.streams_a.address();
+            let queue_outputs = || {
+                let mut argmax = vec![0i32; MAX_STEP_TOKENS];
+                argmax[len_a - 1] = 6;
+                argmax[MAX_STEP_TOKENS - 1] = 7;
+                mock::queue_download_contents(
+                    rank1_argmax,
+                    argmax.iter().flat_map(|id| id.to_le_bytes()).collect(),
+                );
+                if drafter_ordinal.is_some() {
+                    mock::queue_download_contents(
+                        rank1_streams,
+                        bf16_bytes(&target_multi.concat()),
+                    );
+                }
+                argmax[MAX_STEP_TOKENS - 1] = 5;
+                queue_drafter_argmax(&staging, &argmax);
+                queue_drafter_argmax(&staging, &[9]);
+            };
+            if overlap {
+                backend.prefill_overlapped(&chunks, true).unwrap();
+            }
+            mock::enable_upload_contents();
+            mock::clear_uploads();
+            mock::clear_launches();
+            queue_outputs();
+            let outcomes = if overlap {
+                backend.prefill_overlapped(&chunks, true).unwrap();
+                None
+            } else {
+                Some(backend.prefill_chunks(&chunks).unwrap())
+            };
+
+            for (slot, rows, speculative) in [(a, len_a, 0), (b, len_b, 1)] {
+                let base = rows as i64 - 1;
+                assert_eq!(
+                    backend
+                        .generator()
+                        .committed_positions(slot.target)
+                        .unwrap(),
+                    (base + if overlap { rows as i64 } else { 0 }, base)
+                );
+                assert_eq!(backend.drafter().base_position(slot.drafter), base);
+                assert_eq!(
+                    backend.drafter().committed_position(slot.drafter).unwrap(),
+                    base + speculative
+                );
+            }
+
+            let mut next_a = ids_a[1..].to_vec();
+            next_a.push(3);
+            let mut next_b = ids_b[1..].to_vec();
+            next_b.push(7);
+            let (hidden, embed) = expected_glue_step(
+                &glue,
+                &[(&next_a, &target_multi[0]), (&next_b, &target_multi[1])],
+            );
+            assert_eq!(
+                staged_uploads(staging.attn_input),
+                [embed, expected_embed_step(&glue, &[&[5]])],
+            );
+            let norms = hidden_norm_launches();
+            let hidden_bytes = MAX_STEP_TOKENS * HC_WIDTH * 2;
+            if drafter_ordinal.is_none() {
+                assert!(!mock::downloads().contains(&hidden_bytes));
+                assert!(staged_uploads(staging.normed).is_empty());
+                assert_eq!(norms.len(), 2);
+                assert_hidden_norm_launch(
+                    &norms[0],
+                    &staging,
+                    rank1_streams,
+                    &[0, len_a as u64],
+                    MAX_STEP_TOKENS as u32,
+                );
+                let map_upload = |address| {
+                    staged_uploads(address)[0]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(i32::from_le_bytes)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    map_upload(staging.query_starts),
+                    [0, len_a as i32, MAX_STEP_TOKENS as i32]
+                );
+                assert_eq!(
+                    map_upload(staging.token_request),
+                    [vec![0; len_a], vec![1; len_b]].concat()
+                );
+            } else {
+                assert!(mock::downloads().contains(&hidden_bytes));
+                assert_eq!(staged_uploads(staging.normed), [hidden]);
+                assert_eq!(norms.len(), 1);
+            }
+            assert_hidden_norm_launch(
+                norms.last().unwrap(),
+                &staging,
+                staging.streams_a,
+                &[(MAX_STEP_TOKENS - 1) as u64],
+                1,
+            );
+            assert_eq!(
+                mock::launches()
+                    .iter()
+                    .filter(|launch| {
+                        launch.name == "lm_argmax_kernel"
+                            && launch.grid == [MAX_STEP_TOKENS as u32, 1, 1]
+                    })
+                    .count(),
+                2,
+                "the target and the drafter each run one flattened prefill",
+            );
+
+            let outcomes = outcomes.unwrap_or_else(|| {
+                queue_outputs();
+                backend.prefill_drain().unwrap()
+            });
+            assert_eq!(outcomes[0].next_token, 6);
+            assert_eq!(outcomes[1].next_token, 7);
+            assert!(outcomes[0].drafts.is_empty());
+            assert_eq!(outcomes[1].drafts, [5, 9]);
+            backend.release(a).unwrap();
+            backend.release(b).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -11443,6 +11511,38 @@ fn batched_mtp_drafter_prefill_error_resolves_every_slot() {
         }])
         .unwrap();
     drafter.release(c).unwrap();
+}
+
+#[test]
+fn batched_mtp_prefill_waits_for_the_device_hidden_read_after_a_failed_step() {
+    use super::mtp::{DraftBatchInput, TargetMulti};
+    let ctx = context();
+    let (mut drafter, _, staging) = batched_distinct_drafter(&ctx);
+    let request = drafter.admit().unwrap();
+    let source = ctx.allocate::<u16>(2 * HC_WIDTH).unwrap();
+    let inputs = [DraftBatchInput {
+        request,
+        next_token_ids: &[1, 2],
+        target_multi: TargetMulti::Device(verify_rows(&ctx, &source, 0, 2)),
+    }];
+    mock::clear_launches();
+    let mark = mock::calls().len();
+    mock::fail_once_with(Operation::EventSynchronize, 999);
+    assert!(drafter.absorb_prefill_batched(&inputs).is_err());
+    assert_hidden_norm_launch(
+        &hidden_norm_launches()[0],
+        &staging,
+        source.address(),
+        &[0],
+        2,
+    );
+    let calls = mock::calls();
+    assert_eq!(calls[mark..].last(), Some(&Operation::StreamSynchronize));
+    assert_eq!(drafter.base_position(request), -1);
+    assert_eq!(drafter.committed_position(request).unwrap(), -1);
+    drafter.absorb_prefill_batched(&inputs).unwrap();
+    assert_eq!(drafter.base_position(request), 1);
+    drafter.release(request).unwrap();
 }
 
 #[test]

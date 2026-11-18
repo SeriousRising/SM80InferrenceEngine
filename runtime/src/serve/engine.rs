@@ -2248,20 +2248,18 @@ impl BatchBackend for BatchedMtpBackend {
             .iter()
             .map(|input| (input.slot.target, input.token_ids))
             .collect();
-        let chunks = self
-            .generator
-            .prefill_chunks_mtp(&target_chunks)
-            .map_err(internal)?;
         let absorbs: Vec<_> = inputs.iter().map(mtp_absorb).collect();
-        let drafts = absorb_prefill(&mut self.drafter, true, &absorbs, &chunks, self.draft_count)
-            .map_err(internal)?;
-        Ok(chunks
+        Ok(self
+            .generator
+            .prefill_chunks_mtp_absorb(
+                &mut self.drafter,
+                &target_chunks,
+                &absorbs,
+                self.draft_count,
+            )
+            .map_err(internal)?
             .into_iter()
-            .zip(drafts)
-            .map(|(chunk, drafts)| BatchPrefillOutcome {
-                next_token: chunk.next_token,
-                drafts,
-            })
+            .map(|(next_token, drafts)| BatchPrefillOutcome { next_token, drafts })
             .collect())
     }
 

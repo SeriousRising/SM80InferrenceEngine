@@ -643,9 +643,9 @@ impl<'ctx> MtpDrafter<'ctx> {
 /// token.
 #[derive(Clone, Copy, Debug)]
 pub enum TargetMulti<'a> {
-    /// Rows on the host (prefill chunks), `[tokens, 10240]`.
+    /// Rows on the host, `[tokens, 10240]`.
     Host(&'a [u16]),
-    /// Rows a step left on device (decode rounds and chained drafts).
+    /// Rows a step left on device (flattened prefill, decode and chained drafts).
     Device(DeviceMultiRows),
 }
 
@@ -683,11 +683,10 @@ pub struct DraftNextInput<'a> {
 /// bucket). Opt-in batched prompt absorb uses the same flattened,
 /// final-state-only prefill path as the target, capped at 80 rows total.
 ///
-/// Hidden rows stay on device on the decode path: a decode absorb reads
-/// rank 1's verify rows and a chained step reads this executor's previous
-/// rows, both normed by `mtp_hidden_norm`, and no step downloads multi
-/// rows. Only a prefill absorb, whose rows the target already downloaded,
-/// norms on the host. The host keeps the argmax ids and the embedding norm.
+/// Hidden rows from rank 1 can stay on device for a flattened prefill or
+/// decode absorb. A chained step reads this executor's previous rows.
+/// Device rows use `mtp_hidden_norm`. Host rows use the matching CPU norm.
+/// The host keeps the argmax ids and the embedding norm.
 ///
 /// Error contract: a failed step resolves every involved pending step
 /// before the error returns (as [`MtpDrafter::step_rows`] does for one
@@ -733,6 +732,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
 
     pub fn slot_count(&self) -> usize {
         self.executor.slot_count()
+    }
+
+    pub(super) fn shares_context(&self, source: &Layer0Executor<'_>) -> bool {
+        std::ptr::eq(self.executor.context, source.context)
     }
 
     /// Acquires and zeroes one drafter slot. On failure nothing leaks.
@@ -858,6 +861,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         let (output, timing) = match self.executor.step_generation_keep_multi(&batch, prefill) {
             Ok(stepped) => stepped,
             Err(error) => {
+                if prefill && matches!(rows[0].2, TargetMulti::Device(_)) {
+                    // An enqueue error may leave the norm reading rank 1's scratch.
+                    let _ = self.executor.stream.synchronize();
+                }
                 for &(request, _, _) in rows {
                     let _ = self.executor.resolve_failed_generation_step(request);
                 }

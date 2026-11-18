@@ -546,6 +546,116 @@ python3 tests/test_hc_elementwise_kernels.py --gpu
 python3 tools/build_kernels.py --set layer0
 ```
 
+## Flattened prefill hidden rows (candidate on `2b11946`)
+
+With `--max-batch` greater than 1, `--mtp 4` and `--batched-prefill`, the
+target and drafter use the decode path's device row handles when they share
+rank 1's CUDA context. This includes serial flattened steps, the rank-1
+overlap worker and the final drain. Rank 1 completes its step before the
+drafter reads its scratch rows. The drafter completes the read before rank 1
+can reuse scratch. An absorb step that fails after enqueuing work drains the
+drafter stream during error cleanup. Rank 0's PP transfer still follows
+`--pp-peer`. At 80 rows this removes 1,638,400 bytes in each direction on
+rank 1. The target still runs its prefill head and reads its greedy ids.
+
+Set `SM80_MTP_PREFILL_HOST_HIDDEN=1` **in the server process environment**
+to use the original download, CPU norm and upload on the same executable.
+Unset the variable for the candidate. A different CUDA context, including
+another context on the same device ordinal, takes the host path. The public
+host-row prefill APIs and prefill without flattening still return or use host
+rows. The existing `mtp_hidden_norm` cubin and CPU norm use the same
+arithmetic for finite sums of squares. The exact device gate below checks the
+new use of that kernel in prefill.
+
+### Local checks
+
+From the candidate worktree root, use the shared toolchain and this
+candidate's target directory.
+
+```sh
+repo=/home/charrison/Projects/SM80InferrenceEngine
+export CARGO_HOME="$repo/.local/cargo" RUSTUP_HOME="$repo/.local/rustup"
+export CARGO_TARGET_DIR="$repo/.local/cmp170-async-20261118/hidden-target"
+export PATH="$CARGO_HOME/bin:$PATH"
+unset SM80_MTP_PREFILL_HOST_HIDDEN
+cargo test --offline --manifest-path runtime/Cargo.toml --lib batched_mtp_prefill
+cargo test --offline --manifest-path runtime/Cargo.toml --lib overlap_prefill
+cargo test --offline --manifest-path runtime/Cargo.toml
+cargo fmt --manifest-path runtime/Cargo.toml --check
+cargo clippy --offline --manifest-path runtime/Cargo.toml --all-targets -- -D warnings
+cargo build --offline --release --manifest-path runtime/Cargo.toml --bin sm80-serve
+```
+
+The focused mock drives 17 and 63 rows in reverse slot order through both
+serial and overlapped flattened serving. It checks transfers, the norm's
+source and row maps, shifted embedding inputs, commits and first-round drafts
+with a shared context, a second context on the same ordinal and a context
+on the other ordinal. It also injects an end-event error after the norm was
+queued and checks the stream drain and retry. The mock records CUDA calls
+and transfers. The existing Triton interpreter and Rust golden-row tests
+cover the arithmetic.
+
+### Exact device comparison
+
+In the operator's approved window, run `hidden-target/release/sm80-serve`
+twice from a fresh process on the same GPUs. Use the saved serving launch
+arguments with `--max-batch` greater than 1, `--mtp 4`, `--batched-prefill`,
+`--prefill-chunk 80` and `--pp-overlap-prefill`. Keep all model, kernel,
+sampling, prefix-cache and launch options fixed, and use separate logs.
+For the host reference set `SM80_MTP_PREFILL_HOST_HIDDEN=1`; for the device
+run unset it. A binary built at `2b11946` can also serve as the host reference
+when the launcher cannot pass a per-process environment variable. Repeat the
+exact checks with `--pp-overlap-prefill` omitted to cover serial flattened
+steps. Keep `--pp-peer` the same within each pair.
+
+From the comparison directory, run the same cases against each fresh
+server in order. The first long input is `96k:1:greedy`. Keep it visible in
+the timings. `--warm` repeats each prompt immediately at the same output cap.
+
+```sh
+python3 bench.py --port 18431 --log "$log" --out "$receipt" --tokens 256 --warm \
+  8k:{1,2,3,4,5}:greedy 96k:{1,2,3,4,5}:greedy 8k:6:sample 96k:6:sample
+```
+
+Compare receipts with the device and host JSON paths as arguments.
+
+```sh
+python3 - "$host_receipt" "$device_receipt" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as f:
+    host = json.load(f)
+with open(sys.argv[2]) as f:
+    device = json.load(f)
+fields = ("case", "stage", "prompt_tokens", "prompt_ids_sha256", "cached_tokens",
+          "completion_tokens", "finish_reason", "token_ids", "text_sha256")
+for a, b in zip(host, device, strict=True):
+    for field in fields:
+        assert a[field] == b[field], (a["case"], a["stage"], field)
+print(f"Exact match for {len(host)} requests")
+PY
+```
+
+For group coverage, run these commands in order on each process. Keep the
+two group requests' ranges in each server log so the completion lines can
+be matched to their group.
+
+```sh
+python3 bench_branches.py --group --no-share --branches 2 --max-tokens 256 \
+  --prefix-file ../tf/long-prefix.txt --prefix-chars 33000 --output "$group_no_share"
+python3 bench_branches.py --group --branches 2 --max-tokens 256 \
+  --prefix-file ../tf/long-prefix.txt --prefix-chars 33000 --output "$group_shared"
+```
+
+The two branches must have different prompt token counts so the server's
+request completion lines can be matched by
+`prompt_tokens` regardless of finish order. Compare each branch's text and
+completion count in its receipt and the matching request log's status,
+`generated_ids` and `cached_tokens`. Keep the MTP request-round and emitted
+token counters from both logs. Compare cold first-content times by matched
+case and depth only after the exact checks pass. A numerical difference at
+any output position fails this candidate's gate, including a near-tie.
+
 ## Unit NN GPU gate (approved window, from `runtime/` on VM131)
 
 Bit-identity first, speed second. The host path of this branch is the

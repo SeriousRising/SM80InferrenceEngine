@@ -6,8 +6,8 @@ use super::mtp::{
     MtpDrafter, TargetMulti, forced_accept, forced_rows_of, greedy_accept,
 };
 use super::{
-    DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
-    StepTiming, validate_pp_layers,
+    DecodeRequest, DeviceMultiRows, ExecutorError, Layer0Executor, OverlapPeerCopy,
+    PeerPayloadHandle, Request, StepTiming, validate_pp_layers,
 };
 
 /// `cuDeviceCanAccessPeer` result for the two PP devices, both directions.
@@ -787,6 +787,17 @@ pub fn absorb_prefill(
     chunks: &[BatchedPrefillChunk],
     draft_count: usize,
 ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    absorb_prefill_rows(drafter, flattened, absorbs, chunks, None, draft_count)
+}
+
+fn absorb_prefill_rows(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    flattened: bool,
+    absorbs: &[(PrefillAbsorb, &[i64])],
+    chunks: &[BatchedPrefillChunk],
+    device_rows: Option<&[DeviceMultiRows]>,
+    draft_count: usize,
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
     if absorbs.len() != chunks.len()
         || if flattened {
             absorbs.is_empty()
@@ -822,10 +833,14 @@ pub fn absorb_prefill(
         .iter()
         .zip(chunks)
         .zip(&next_ids)
-        .map(|(((absorb, _), chunk), ids)| DraftBatchInput {
+        .enumerate()
+        .map(|(index, (((absorb, _), chunk), ids))| DraftBatchInput {
             request: absorb.drafter,
             next_token_ids: ids,
-            target_multi: TargetMulti::Host(&chunk.multi_bf16),
+            target_multi: match device_rows {
+                Some(rows) => TargetMulti::Device(rows[index]),
+                None => TargetMulti::Host(&chunk.multi_bf16),
+            },
         })
         .collect();
     let absorbed = drafter.absorb_prefill_batched(&inputs)?;
@@ -851,6 +866,53 @@ pub fn absorb_prefill(
             }
         })
         .collect())
+}
+
+fn keeps_prefill_multi(rank1: &Layer0Executor<'_>, drafter: &BatchedMtpDrafter<'_>) -> bool {
+    rank1.wants_multi()
+        && drafter.shares_context(rank1)
+        && std::env::var_os("SM80_MTP_PREFILL_HOST_HIDDEN").as_deref() != Some("1".as_ref())
+}
+
+fn absorb_prefill_from_target(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    flattened: bool,
+    absorbs: &[(PrefillAbsorb, &[i64])],
+    chunks: &[BatchedPrefillChunk],
+    device_source: Option<(&Layer0Executor<'_>, impl Iterator<Item = Request>)>,
+    draft_count: usize,
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    // The producer step synchronized, and rank 1 cannot step again until
+    // this absorb returns. Keep its scratch borrow within the finishing thread.
+    let device_rows = if let Some((rank1, requests)) = device_source {
+        let rows = requests
+            .zip(absorbs)
+            .map(|(request, (_, ids))| {
+                verify_multi_rows(rank1, request, ids.len()).ok_or_else(no_verify_multi_rows)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.len() != chunks.len() {
+            return Err(no_verify_multi_rows());
+        }
+        Some(rows)
+    } else {
+        if chunks
+            .iter()
+            .zip(absorbs)
+            .any(|(chunk, (_, ids))| chunk.multi_bf16.len() != ids.len() * super::HC_WIDTH)
+        {
+            return Err(no_verify_multi_rows());
+        }
+        None
+    };
+    absorb_prefill_rows(
+        drafter,
+        flattened,
+        absorbs,
+        chunks,
+        device_rows.as_deref(),
+        draft_count,
+    )
 }
 
 /// One request's chunk of an overlapped prefill step
@@ -1090,7 +1152,14 @@ fn prefill_rank1_finish(
             device_inputs: peer,
         })
         .collect();
-    let stepped = if pending.flattened {
+    let keep_multi = pending.flattened
+        && pending.absorbs.is_some()
+        && drafter
+            .as_deref()
+            .is_some_and(|draft| keeps_prefill_multi(rank1, draft));
+    let stepped = if keep_multi {
+        rank1.step_generation_keep_multi(&batch1, true)
+    } else if pending.flattened {
         rank1.step_generation_prefill_timed(&batch1)
     } else {
         rank1.step_generation_timed(&batch1)
@@ -1138,23 +1207,22 @@ fn prefill_rank1_finish(
             ));
         }
     };
-    if chunks
-        .iter()
-        .zip(&pending.token_ids)
-        .any(|(chunk, ids)| chunk.multi_bf16.len() != ids.len() * super::HC_WIDTH)
-    {
-        return Err(no_verify_multi_rows());
-    }
     let absorbs: Vec<(PrefillAbsorb, &[i64])> = absorbs
         .iter()
         .zip(&pending.token_ids)
         .map(|(absorb, ids)| (*absorb, ids.as_slice()))
         .collect();
-    let drafts = absorb_prefill(
+    let drafts = absorb_prefill_from_target(
         drafter,
         pending.flattened,
         &absorbs,
         &chunks,
+        keep_multi.then(|| {
+            (
+                &*rank1,
+                pending.requests.iter().map(|request| request.rank1),
+            )
+        }),
         job.draft_count,
     )?;
     Ok(chunks
@@ -2119,13 +2187,50 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         chunks: &[(BatchedRequest, &[i64])],
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
-        self.prefill_chunks_checked(chunks, true)
+        let outputs = self.prefill_chunks_checked(chunks, false)?;
+        if outputs
+            .iter()
+            .zip(chunks)
+            .any(|(output, (_, ids))| output.multi_bf16.len() != ids.len() * super::HC_WIDTH)
+        {
+            return Err(no_verify_multi_rows());
+        }
+        Ok(outputs)
+    }
+
+    pub(crate) fn prefill_chunks_mtp_absorb(
+        &mut self,
+        drafter: &mut BatchedMtpDrafter<'_>,
+        target_chunks: &[(BatchedRequest, &[i64])],
+        absorbs: &[(PrefillAbsorb, &[i64])],
+        draft_count: usize,
+    ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+        let keep_multi = keeps_prefill_multi(&self.rank1, drafter);
+        let chunks = self.prefill_chunks_checked(target_chunks, keep_multi)?;
+        let drafts = absorb_prefill_from_target(
+            drafter,
+            true,
+            absorbs,
+            &chunks,
+            keep_multi.then(|| {
+                (
+                    &self.rank1,
+                    target_chunks.iter().map(|(request, _)| request.rank1),
+                )
+            }),
+            draft_count,
+        )?;
+        Ok(chunks
+            .into_iter()
+            .map(|chunk| chunk.next_token)
+            .zip(drafts)
+            .collect())
     }
 
     fn prefill_chunks_checked(
         &mut self,
         chunks: &[(BatchedRequest, &[i64])],
-        require_multi: bool,
+        keep_multi: bool,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
         self.no_staged_prefill("a prefill step")?;
         let total: usize = chunks.iter().map(|(_, ids)| ids.len()).sum();
@@ -2142,31 +2247,16 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             )));
         }
         let requests: Vec<_> = chunks.iter().map(|(request, _)| *request).collect();
-        let outputs = match self.prefill_chunks_inner(chunks) {
-            Ok(outputs) => outputs,
-            Err(error) => {
+        self.prefill_chunks_inner(chunks, keep_multi)
+            .inspect_err(|_| {
                 self.resolve_pending(&requests);
-                return Err(error);
-            }
-        };
-        if require_multi
-            && outputs
-                .iter()
-                .zip(chunks)
-                .any(|(output, (_, ids))| output.multi_bf16.len() != ids.len() * super::HC_WIDTH)
-        {
-            return Err(ExecutorError::InvalidBatch(
-                "rank 1 returned no per-token multi rows for the drafter absorb \
-                 (a head_multi rank 1 is required)"
-                    .to_owned(),
-            ));
-        }
-        Ok(outputs)
+            })
     }
 
     fn prefill_chunks_inner(
         &mut self,
         chunks: &[(BatchedRequest, &[i64])],
+        keep_multi: bool,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
         let peer = self.payload_mode == PpPayloadMode::Peer;
         let batch0: Vec<DecodeRequest> = chunks
@@ -2231,7 +2321,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             }
             (batch, None)
         };
-        let (output1, _) = self.rank1.step_generation_prefill_timed(&batch1)?;
+        let (output1, _) = if keep_multi {
+            self.rank1.step_generation_keep_multi(&batch1, true)?
+        } else {
+            self.rank1.step_generation_prefill_timed(&batch1)?
+        };
         let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
         let mut outputs = Vec::with_capacity(chunks.len());
         let mut commits0 = Vec::with_capacity(chunks.len());
