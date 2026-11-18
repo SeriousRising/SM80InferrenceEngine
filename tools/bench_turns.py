@@ -7,10 +7,9 @@ first text and the reply, so a prompt-prefix cache can be compared on and off.
 
 import argparse
 import json
-import time
 import urllib.request
 
-from bench_branches import parse_sse
+from bench_branches import measure_stream
 
 QUESTIONS = [
     "Summarize the document above in five bullet points.",
@@ -50,9 +49,7 @@ def main():
             request = urllib.request.Request(
                 args.base_url + "/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"}
             )
-            start = time.monotonic()
-            with urllib.request.urlopen(request, timeout=1800) as response:
-                text, usage, first = parse_sse(response)
+            text, usage, first, total = measure_stream(request, timeout=1800)
             turns.append(
                 {
                     "conversation": conversation,
@@ -61,7 +58,7 @@ def main():
                     "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
                     "completion_tokens": usage["completion_tokens"],
                     "first_text_s": first,
-                    "total_s": time.monotonic() - start,
+                    "total_s": total,
                     "text": text,
                 }
             )
