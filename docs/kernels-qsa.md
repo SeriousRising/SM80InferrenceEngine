@@ -113,6 +113,33 @@ At 185,000 positions (46,250 blocks, 12 iterations a pass) the direct search run
 
 The layer-0 kernels are reused unchanged. `default_splits` sizes split-K so a small batch still issues about 128 programs; this is an untuned heuristic. `plan` stays pure for tests; `attention_ops` is its attention section (qkv/indexer GEMM through o_proj). The range executor (`runtime/src/executor/mod.rs`, Unit T) runs its own HC/MoE launches for a QSA layer and interprets `attention_ops`, resolving each buffer to its scratch, step metadata and per-slot caches, and routing both GEMMs through `--gemm`. It hash- and ABI-checks the QSA kernels from their own directory (`--qsa-kernels`), uploads the BF16 cos/sin table from the Rust reference's `rope_cos_sin`, and stages positions, request slots and an identity page table per step (slot `s` owns pages `s*P..(s+1)*P`). Mock tests cover the plan's golden launch lists, the executor's 0-3 launch list (`hybrid_step_runs_layers_0_to_3_with_the_qsa_attention_section`), operand/ABI/dtype agreement for every launch, shape rejection, cubin tamper detection, and commit without cache copies. See docs/execution.md "Unit T" for the window commands.
 
+### Grid-stride score experiment
+
+At a 262,144-position capacity, the decode graph launches 1,024 score CTAs per row as soon as any row needs top-k. Around 8k, 96k and 185k positions, only about 32, 375 and 723 of those CTAs score a tile. The [November 16 eager profile](../baselines/2026-11-16-depth-kernels.json) measures score growth from 0.069 to 0.406 ms per rank per verify step on rank 0. It uses the visible grid, so measuring that grid inside a graph provides a control for the additional cost of the fixed launch.
+
+Each tile goes to the CTA whose index is the tile number modulo the grid width. A working CTA reads the query once and visits its tiles in increasing order. The candidate uses the same 64-block BF16 MMA tile, FP32 ReLU and head sum, page addressing, and live-lane stores as the reference. The selector consumes the same FP32 scratch layout and packs ties in lower-block order. A smaller grid reduces empty CTAs at short depth. At depth, it trades tile parallelism for query reuse and loop overhead. In the offline SM80 build, the reference uses 80 registers per thread and the candidate uses 110. Both use 20 KiB of shared memory per CTA and have zero local memory. Measure device score-bit parity and speed on each card.
+
+Run each card separately with the serving image. If the container exposes only one card, pass `--device 0` inside it.
+
+```sh
+docker run --rm --gpus '"device=0"' --entrypoint /opt/v/bin/python -v "$REPO:/repo" -w /repo "$IMAGE" \
+  tools/bench_qsa_score_grid.py --device 0 --depths 8000 96000 185000 \
+  --shapes 1x1 1x5 3x5 --caps 64 128 256
+```
+
+The JSONL reports microseconds per score launch, score plus select pair, and standalone select. `fixed` uses 1,024 tiles per row. `visible` uses the eager grid for that depth under the same CUDA graph timing. `capN` uses the candidate with N CTAs per row. `1x5` is single-request MTP4 verification and `3x5` fills the production three-request MTP4 bucket. All arms share the BF16 query, compressed cache, positions and page table. The harness uses Triton JIT and checks score bits, packed indices, and untouched masked locations before timing. Each sample uses CUDA events around one graph replay, with 50 phase repetitions in the graph by default. Arm order reverses over eight rounds. The results represent repeated access to one layer's inputs in isolation. Use native graph timing to measure the whole decode step.
+
+The default fixtures are synthetic. To replay a captured single-request decode step, pass `--capture-dir DIR --checkpoint CHECKPOINT --capture-step decode_000007`. The loader replays recorded compressed-key writes by logical block and reconstructs index Q from the captured projection and checkpoint norm. It requires complete visible compressed history. The CPU interpreter matched the packed output at positions 62–66 for layer 3 in `layers0-3-20261101` and layer 27 in `rank1-20261102/rank24` (`--capture-layer 27`). Both captures are below the serving score threshold and produce correctness reports only. The local longer capture lacks 200 of the first long decode step's 605 visible compressed blocks. For a complete over-budget capture the harness times the score and select arms and reports captured token-set agreement separately, since vLLM's score arithmetic and cutoff ties can differ.
+
+To attach a chosen cap to a native experiment, build a separate QSA directory in the same image.
+
+```sh
+docker run --rm --entrypoint /opt/v/bin/python -v "$REPO:/repo" -w /repo "$IMAGE" \
+  tools/build_kernels.py --set qsa --qsa-score-cap 128 --out .local/qsa-cap128
+```
+
+In the native benchmark command, replace `--qsa-kernels build/kernels/qsa` with `--qsa-kernels .local/qsa-cap128`. Keep the other serving flags, including `--cuda-graph` and `--max-context 262144`. The manifest keeps the eight runtime arguments and supplies the new grid and cubin under `qsa_index_scores`. This directory uses the fixed cap for every score launch, including eager decode and prefill. Measure prefill separately from graph replay. To roll back, launch the original command with `--qsa-kernels build/kernels/qsa` or the exact prior QSA directory.
+
 ## GPU window steps (not run)
 
 ```sh
