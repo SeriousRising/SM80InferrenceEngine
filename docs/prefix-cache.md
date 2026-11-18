@@ -14,11 +14,12 @@ gate at the end has run.
 
 ## Data shape
 
-- **A retained prefix** is `RetainedPrefix { tokens, slot }`
+- **A retained prefix** is `RetainedPrefix { tokens, slot, shared }`
   (`runtime/src/serve/engine.rs`). `slot` is a backend slot holding the
   committed state after `P = tokens.len() - 1` prompt tokens on rank 0, rank 1
   and the drafter. `tokens` are the first `P + 1` prompt tokens of the request
-  the copy came from.
+  the copy came from. A flag identifies copies taken at a shared sibling
+  cut.
 - **A retained slot is not a request.** It is not in the scheduler's request
   list, is never stepped, and has no pending step at any time. On the MTP
   backend it joins no pipeline group and is not counted as a live request
@@ -43,20 +44,30 @@ tokens would be enough; one rule keeps the two modes alike.
 
 ## Taking a copy
 
-At admission an ungrouped request computes `P`, the deepest multiple of
+At admission an ungrouped request normally uses `P`, the deepest multiple of
 `--prefill-chunk` that leaves at least one prompt token after it:
 `floor((len - 1) / chunk) * chunk`. It owes a copy at `P` unless `P` is 0 or
 it was itself forked from the entry at `P`. A deeper entry of the same
 conversation does not stand in for it: a prompt that branches below that
 entry leaves its own copy, so the branch's next turn has one to fork.
 
-`P` is a prefill limit, the mechanism that stops a start-group owner at its
-cut. The step that reaches `P` ends there, and under `--pp-overlap-prefill`
-it is a boundary step, drained in its own turn. The MTP pipeline is drained
+On a miss, if an ordinary retained key at the same `P` shares the full
+`Q + 1` token prefix at `Q = P - chunk > 0`, the request owes its copy at
+`Q` instead. The two requests that establish this cut both prefill from
+zero. The second takes a fresh snapshot when it reaches `Q`, allowing later
+siblings to fork it. Detection checks one earlier chunk boundary per eligible entry. A hit
+on this shared entry keeps that cut when its own `P` is just one chunk
+ahead. This costs one additional chunk on such a repeat and avoids copying
+or evicting the shared state on each sibling. A turn whose `P` is farther
+ahead takes the ordinary deeper copy.
+
+The copy position is a prefill limit, the mechanism that stops a start-group
+owner at its cut. Under `--pp-overlap-prefill` the step that reaches the cut
+is a boundary step, drained in its own turn. The MTP pipeline is drained
 before every prefill step. So when the step returns, the request's state at
-`P` is committed on all three executors and nothing is pending. In that same
-scheduler step the scheduler forks the request's slot into a retained slot,
-and the request goes on to its last chunk.
+the copy position is committed on all three executors and nothing is
+pending. In that same scheduler step the scheduler forks the request's slot
+into a retained slot, and the request goes on with the rest of its prompt.
 
 The copy is skipped, and the request is not delayed, when:
 
@@ -152,7 +163,7 @@ dropped, which is how both shutdown and a dead worker end.
   turn's prompt when the history carries each reply's `reasoning_content`,
   and all but its last token when it does not (docs/native-serve.md,
   Thinking).
-- **A prompt that shares exactly `P` tokens** with the entry, or fewer.
+- **A prompt that shares at most `P` tokens** with an entry misses that entry.
 - **The first request of a conversation**, and any request after a server
   restart.
 - **A prompt shorter than one chunk plus one token.** `P` is 0, so it leaves

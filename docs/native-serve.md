@@ -454,7 +454,7 @@ offending request; the group keeps waiting.
 
 A harness that resends its whole conversation every turn needs no client
 change. With `--prefix-cache K` the server keeps the state of up to `K`
-prompt prefixes, each taken from an ungrouped request at the last multiple
+prompt prefixes, normally taken from an ungrouped request at the last multiple
 of `--prefill-chunk` that leaves a prompt token after it. A later ungrouped
 request whose prompt starts with an entry's tokens, one token past its
 position included, is forked from it and prefills only the rest.
@@ -465,6 +465,8 @@ position included, is forked from it and prefills only the rest.
   Default 0 is off and changes nothing.
 - The least recently used entry goes first, except that a conversation's
   deeper copy replaces its own shallower entry when the cache is full.
+- If a miss confirms that two same-depth prompts share the previous chunk
+  boundary, the fresh prefill saves that shared cut for subsequent siblings.
 - Replies are meant to equal the cache-off server's. Start-group members
   neither use nor feed the cache.
 - Thinking does not stop the cache from hitting, as long as a
