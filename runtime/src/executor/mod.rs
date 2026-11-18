@@ -4707,7 +4707,13 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn capture_qsa_rows(&self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
         use std::io::Write;
         use std::sync::{Mutex, OnceLock};
+        static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
         static SAVED: OnceLock<Mutex<HashMap<(u32, i64), usize>>> = OnceLock::new();
+        let Some(directory) =
+            DIRECTORY.get_or_init(|| std::env::var_os("SM80_QSA_CAPTURE_DIR").map(PathBuf::from))
+        else {
+            return Ok(());
+        };
         if batch.len() != 1 || self.step_kind.get().is_prefill() {
             return Ok(());
         }
@@ -4737,10 +4743,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             *index += 1;
             *index
         };
-        let folder = PathBuf::from(
-            "/home/charrison/SM80InferrenceEngine/.local/cmp170-async-20261118/captures",
-        )
-        .join(format!(
+        let folder = directory.join(format!(
             "depth-{depth}-rank{}-sample{sample}",
             self.layers[0]
         ));
