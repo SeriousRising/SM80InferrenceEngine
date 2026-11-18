@@ -2319,15 +2319,23 @@ mod tests {
     }
 
     async fn post(harness: &Harness, body: Bytes) -> Response<hyper::body::Incoming> {
+        http_request(harness, Method::POST, "/v1/chat/completions", body).await
+    }
+
+    async fn http_request(
+        harness: &Harness,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Response<hyper::body::Incoming> {
         client()
             .request(
-                HttpRequest::post(format!(
-                    "http://{}/v1/chat/completions",
-                    harness.server.address
-                ))
-                .header(hyper::header::CONTENT_TYPE, "application/json")
-                .body(Full::new(body))
-                .unwrap(),
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(format!("http://{}{path}", harness.server.address))
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(body))
+                    .unwrap(),
             )
             .await
             .unwrap()
@@ -4171,11 +4179,29 @@ mod tests {
         std::thread::JoinHandle<bool>,
         std::thread::JoinHandle<()>,
     ) {
+        spawn_batched_loop_with_encoder(
+            engine,
+            Box::new(MockTokenizer::default()),
+            detok_tokenizer,
+            group_wait,
+        )
+    }
+
+    fn spawn_batched_loop_with_encoder(
+        engine: impl BatchedEngine + Send + 'static,
+        tokenizer: Box<dyn Tokenizer + Send>,
+        detok_tokenizer: Box<dyn Tokenizer + Send>,
+        group_wait: Duration,
+    ) -> (
+        Arc<WakingSender<Job>>,
+        std::thread::JoinHandle<bool>,
+        std::thread::JoinHandle<()>,
+    ) {
         let (wake, wakes) = std_mpsc::sync_channel(1);
         let wake = WakeOnDrop(wake);
         let (detok_tx, notice_rx, detok_thread) =
             spawn_detok_thread(detok_tokenizer, Some(wake.clone()));
-        let encoder = PromptEncoder::spawn(Box::new(MockTokenizer::default()), wake.clone());
+        let encoder = PromptEncoder::spawn(tokenizer, wake.clone());
         let (tx, jobs_rx) = std_mpsc::channel::<Job>();
         let jobs = Arc::new(WakingSender {
             tx,
@@ -4345,17 +4371,7 @@ mod tests {
         path: &str,
         body: Bytes,
     ) -> (StatusCode, serde_json::Value) {
-        let response = client()
-            .request(
-                HttpRequest::builder()
-                    .method(method)
-                    .uri(format!("http://{}{path}", harness.server.address))
-                    .header(hyper::header::CONTENT_TYPE, "application/json")
-                    .body(Full::new(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = http_request(harness, method, path, body).await;
         let status = response.status();
         (status, serde_json::from_str(&text(response).await).unwrap())
     }
@@ -4388,6 +4404,16 @@ mod tests {
         release: std_mpsc::Receiver<()>,
     }
 
+    fn gated_encoder() -> (GatedEncoder, Arc<tokio::sync::Notify>, std_mpsc::Sender<()>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = std_mpsc::channel();
+        let encoder = GatedEncoder {
+            entered: entered.clone(),
+            release: gate,
+        };
+        (encoder, entered, release)
+    }
+
     impl Tokenizer for GatedEncoder {
         fn encode_chat(
             &mut self,
@@ -4400,6 +4426,7 @@ mod tests {
                 let _ = self.release.recv();
                 return Err(TokenizerError::helper("prompt rejected after the gate"));
             }
+            assert_ne!(messages[0].content, "panic", "test encoder panic");
             MockTokenizer::default().encode_chat(messages, tools, kwargs)
         }
 
@@ -4408,16 +4435,11 @@ mod tests {
         }
     }
 
-    async fn active_stream_during_prompt_encode(path: &str, body: Bytes) {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (release, gate) = std_mpsc::channel();
-        let encoder = GatedEncoder {
-            entered: entered.clone(),
-            release: gate,
-        };
-        let (mut engine, _) = never_finish_engine();
-        let emit = Arc::new(AtomicBool::new(false));
-        engine.emit = Some(emit.clone());
+    fn make_encoder_harness(
+        engine: impl BatchedEngine + Send + 'static,
+        encoder: GatedEncoder,
+        config: ServeConfig,
+    ) -> Harness {
         let worker = spawn_worker_batched(move || {
             Ok((
                 Box::new(engine) as Box<dyn BatchedEngine>,
@@ -4426,20 +4448,31 @@ mod tests {
             ))
         })
         .unwrap();
-        let server =
-            Server::start("127.0.0.1:0".parse().unwrap(), batched_config(4), &worker).unwrap();
-        let harness = Harness {
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+        Harness {
             server,
             _worker: worker,
-        };
+        }
+    }
+
+    async fn wait_for_encode(entered: &tokio::sync::Notify) {
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("competing prompt did not reach the encoder");
+    }
+
+    async fn active_stream_during_prompt_encode(path: &str, body: Bytes) {
+        let (encoder, entered, release) = gated_encoder();
+        let (mut engine, _) = never_finish_engine();
+        let emit = Arc::new(AtomicBool::new(false));
+        engine.emit = Some(emit.clone());
+        let harness = make_encoder_harness(engine, encoder, batched_config(4));
         let active = post(&harness, chat_body_for("running", r#","stream":true"#)).await;
         assert_eq!(active.status(), StatusCode::OK);
         let mut active = active.into_body();
         let competing = send(&harness, Method::POST, path, body);
         let next_delta = async {
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .expect("competing prompt did not reach the encoder");
+            wait_for_encode(&entered).await;
             // There can be no buffered token delta from before the gate closed.
             emit.store(true, Ordering::Relaxed);
             let delta = tokio::time::timeout(Duration::from_millis(500), async {
@@ -4492,6 +4525,147 @@ mod tests {
             group_body("blocked", "overlap", 1, 0, r#","stream":true"#),
         )
         .await;
+    }
+
+    async fn open_post(harness: &Harness, path: &str, body: Bytes) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(harness.server.address)
+            .await
+            .unwrap();
+        let headers = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn blocked_tokenize_bounds_admission_and_disconnect_releases_capacity() {
+        let (encoder, entered, release) = gated_encoder();
+        let config = ServeConfig {
+            max_queued: 1,
+            ..batched_config(2)
+        };
+        let harness =
+            make_encoder_harness(mock_scheduler(FakeBatchBackend::default()), encoder, config);
+        let running = open_post(&harness, "/tokenize", chat_body_for("blocked", "")).await;
+        wait_for_encode(&entered).await;
+        let queued = open_post(&harness, "/tokenize", chat_body_for("abandoned", "")).await;
+        wait_inflight(&harness, 2).await;
+        let surviving = send(
+            &harness,
+            Method::POST,
+            "/tokenize",
+            chat_body_for("next", ""),
+        );
+        let check = async {
+            wait_inflight(&harness, 3).await;
+            let retry = http_request(
+                &harness,
+                Method::POST,
+                "/tokenize",
+                chat_body_for("overflow", ""),
+            )
+            .await;
+            assert_eq!(retry.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(retry.headers()[hyper::header::RETRY_AFTER], "1");
+            drop(queued);
+            wait_inflight(&harness, 2).await;
+            drop(running);
+            wait_inflight(&harness, 1).await;
+            // Both reservations came back while the helper still held
+            // the first prompt. The result must go to the surviving job.
+            drop(release);
+        };
+        let ((status, payload), ()) = tokio::join!(surviving, check);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["tokens"], json!([257, 110, 101, 120, 116]));
+        wait_inflight(&harness, 0).await;
+    }
+
+    #[tokio::test]
+    async fn blocked_group_member_disconnect_wakes_idle_scheduler() {
+        let (encoder, entered, release) = gated_encoder();
+        let harness = make_encoder_harness(
+            mock_scheduler(FakeBatchBackend::default()),
+            encoder,
+            batched_config(2),
+        );
+        let member = open_post(
+            &harness,
+            "/v1/chat/completions",
+            group_body("blocked", "disconnect", 2, 0, ""),
+        )
+        .await;
+        wait_for_encode(&entered).await;
+        let peer = post(
+            &harness,
+            group_body("peer", "disconnect", 2, 1, r#","stream":true"#),
+        );
+        let disconnect = async {
+            wait_inflight(&harness, 2).await;
+            // A duplicate must be rejected even while its original is encoding.
+            let (status, value) =
+                chat_json(&harness, group_body("duplicate", "disconnect", 2, 1, "")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+            assert!(
+                value["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already taken")
+            );
+            drop(member);
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(peer, disconnect)
+        })
+        .await
+        .expect("group peer did not get a response while encoding was blocked");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(text(response).await.contains(MEMBER_GONE));
+        wait_inflight(&harness, 0).await;
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn encoder_exit_wakes_idle_scheduler_and_marks_service_unavailable() {
+        let (encoder, _, _release) = gated_encoder();
+        let harness = make_encoder_harness(
+            mock_scheduler(FakeBatchBackend::default()),
+            encoder,
+            batched_config(2),
+        );
+        let (status, value) = tokio::time::timeout(
+            Duration::from_secs(2),
+            send(
+                &harness,
+                Method::POST,
+                "/tokenize",
+                chat_body_for("panic", ""),
+            ),
+        )
+        .await
+        .expect("encoder exit left the request hanging");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (status, health) = send(&harness, Method::GET, "/health", Bytes::new()).await;
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    assert_eq!(
+                        health,
+                        json!({"status": "engine_dead", "busy": false, "inflight": 0})
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("service still reports healthy after its encoder exited");
+        let (status, _) = chat_json(&harness, chat_body_for("retry", "")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -4753,6 +4927,56 @@ mod tests {
         )
     }
 
+    struct PauseAfterGroup<E> {
+        engine: E,
+        group_submitted: bool,
+        gate: Option<std_mpsc::Receiver<()>>,
+    }
+
+    impl<E: BatchedEngine> BatchedEngine for PauseAfterGroup<E> {
+        fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
+            self.engine.validate(prompt_tokens, max_tokens)
+        }
+
+        fn capacity(&self) -> usize {
+            self.engine.capacity()
+        }
+
+        fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError> {
+            self.engine.submit_request(request)
+        }
+
+        fn submit_group(
+            &mut self,
+            members: Vec<GroupMember>,
+            shared_prefixes: &[usize],
+        ) -> Result<(), ApiError> {
+            self.engine.submit_group(members, shared_prefixes)?;
+            self.group_submitted = true;
+            Ok(())
+        }
+
+        fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
+            self.engine.cancel(id)
+        }
+
+        fn is_idle(&self) -> bool {
+            self.engine.is_idle()
+        }
+
+        fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+            if self.group_submitted
+                && let Some(gate) = self.gate.take()
+            {
+                let _ = gate.recv();
+                // Give the HTTP scheduler another cancellation sweep
+                // before allowing the engine to advance the group.
+                return Ok(());
+            }
+            self.engine.step(events)
+        }
+    }
+
     /// The next event, or `None` once the worker has dropped the job.
     /// Panics after 5 s, so a request that is never answered fails its
     /// test instead of hanging the suite.
@@ -4787,6 +5011,58 @@ mod tests {
             emit: None,
         };
         (engine, cancelled)
+    }
+
+    #[tokio::test]
+    async fn group_deadline_expires_during_encode_and_stale_result_ignores_retry() {
+        let (encoder, entered, release) = gated_encoder();
+        let wait = Duration::from_millis(150);
+        let (jobs, loop_thread, detok_thread) = spawn_batched_loop_with_encoder(
+            mock_scheduler(FakeBatchBackend::default()),
+            Box::new(encoder),
+            Box::new(MockTokenizer::default()),
+            wait,
+        );
+        let (job, mut expired) = direct_job_with(live(), group_body("blocked", "retry", 2, 0, ""));
+        jobs.send(job).unwrap();
+        wait_for_encode(&entered).await;
+        let event = tokio::time::timeout(Duration::from_secs(2), expired.recv())
+            .await
+            .expect("group deadline waited on the encoder");
+        match event {
+            Some(Event::Failed(error)) => assert!(error.message.contains("timed out: 1 of 2")),
+            _ => panic!("expected the incomplete group to expire"),
+        }
+        let retries: Vec<_> = [0, 1]
+            .map(|index| {
+                let (job, events) =
+                    direct_job_with(live(), group_body("retry prompt", "retry", 2, index, ""));
+                jobs.send(job).unwrap();
+                events
+            })
+            .into();
+        let (duplicate, mut duplicate_events) =
+            direct_job_with(live(), group_body("duplicate", "retry", 2, 1, ""));
+        jobs.send(duplicate).unwrap();
+        assert!(matches!(
+            next_event(&mut duplicate_events),
+            Some(Event::Failed(error)) if error.message.contains("already taken")
+        ));
+        // All members arrived before the deadline. The retry stays
+        // queued even when the helper takes longer than that deadline.
+        tokio::time::sleep(2 * wait).await;
+        drop(release);
+        for events in retries {
+            let events = drain(events);
+            assert!(matches!(
+                events.first(),
+                Some(Event::Started { prompt_tokens: 13 })
+            ));
+            assert!(matches!(events.last(), Some(Event::Finished { .. })));
+        }
+        drop(jobs);
+        assert!(!loop_thread.join().unwrap());
+        detok_thread.join().unwrap();
     }
 
     /// A group still incomplete after the wait fails every member that
@@ -4870,6 +5146,9 @@ mod tests {
                 (cancel, events)
             })
             .collect();
+        let single = live();
+        let (job, mut single_events) = direct_job(Arc::clone(&single));
+        jobs.send(job).unwrap();
         // The channel is FIFO, so the probe's reply means all four are
         // parked as one complete group before any client leaves.
         let (mut probe, mut probe_events) = direct_job(live());
@@ -4879,6 +5158,10 @@ mod tests {
             next_event(&mut probe_events),
             Some(Event::Tokenized(_))
         ));
+        assert!(
+            single_events.try_recv().is_err(),
+            "the later chat bypassed a complete group"
+        );
         clients[3].0.store(true, Ordering::Relaxed);
         for (_, events) in clients {
             match drain(events).as_slice() {
@@ -4888,9 +5171,6 @@ mod tests {
                 _ => panic!("expected one failure per member"),
             }
         }
-        let single = live();
-        let (job, mut single_events) = direct_job(Arc::clone(&single));
-        jobs.send(job).unwrap();
         assert!(matches!(
             next_event(&mut single_events),
             Some(Event::Started { .. })
@@ -4988,18 +5268,14 @@ mod tests {
     /// the others are told so with the same 400 as before admission.
     #[test]
     fn start_group_peer_disconnect_after_admission_is_a_400() {
-        // The running request's slow decode steps alternate with the
-        // group's prefill steps: the group is admitted and far from
-        // its first decode round when the member leaves.
-        let backend = FakeBatchBackend {
-            decode_delay: Duration::from_millis(50),
-            ..FakeBatchBackend::default()
+        let (release, gate) = std_mpsc::channel();
+        let engine = PauseAfterGroup {
+            engine: mock_scheduler(FakeBatchBackend::default()),
+            group_submitted: false,
+            gate: Some(gate),
         };
-        let (jobs, loop_thread, detok_thread) = spawn_batched_loop_over(
-            mock_scheduler(backend),
-            Box::new(MockTokenizer::default()),
-            GROUP_WAIT,
-        );
+        let (jobs, loop_thread, detok_thread) =
+            spawn_batched_loop_over(engine, Box::new(MockTokenizer::default()), GROUP_WAIT);
         let (job, mut running) = direct_job(live());
         jobs.send(job).unwrap();
         assert!(matches!(
@@ -5020,6 +5296,7 @@ mod tests {
             Some(Event::Started { .. })
         ));
         leaving.store(true, Ordering::Relaxed);
+        drop(release);
         match drain(stayed).as_slice() {
             [Event::Failed(error)] => {
                 assert_eq!((error.status, error.message.as_str()), (400, MEMBER_GONE))
