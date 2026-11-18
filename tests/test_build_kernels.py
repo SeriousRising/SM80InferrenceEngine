@@ -289,13 +289,19 @@ class QsaKernelManifestTest(unittest.TestCase):
                 ],
             )
             for kernel in manifest["kernels"]:
-                self.assertEqual([hidden["bytes"] for hidden in kernel["hidden_arguments"]], [0, 0])
-                self.assertLessEqual(kernel["shared_memory_bytes"], 48 * 1024)
-                cubin = (Path(directory) / kernel["cubin"]).read_bytes()
-                self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+                for image in (kernel, *kernel.get("variants", [])):
+                    self.assertEqual([hidden["bytes"] for hidden in image["hidden_arguments"]], [0, 0])
+                    self.assertLessEqual(image["shared_memory_bytes"], 48 * 1024)
+                    cubin = (Path(directory) / image["cubin"]).read_bytes()
+                    self.assertEqual(hashlib.sha256(cubin).hexdigest(), image["sha256"])
             committed = json.loads((Path(__file__).resolve().parents[1] / "docs/kernels-qsa.manifest.json").read_text())
-            strip = lambda m: [{k: v for k, v in kernel.items() if k != "sha256"} for kernel in m["kernels"]]  # noqa: E731
-            self.assertEqual(strip(committed), strip(manifest))
+            # Cubin bytes vary with the build environment. Every image must
+            # still match its own manifest, and every ABI field must agree.
+            for schema in (committed, manifest):
+                for kernel in schema["kernels"]:
+                    for image in (kernel, *kernel.get("variants", [])):
+                        del image["sha256"]
+            self.assertEqual(committed, manifest)
 
 
 class MarlinKernelBuildTest(unittest.TestCase):

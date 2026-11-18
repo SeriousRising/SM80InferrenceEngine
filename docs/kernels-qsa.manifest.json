@@ -382,8 +382,8 @@
       "num_stages": 2,
       "num_warps": 32,
       "ptx": "qsa_select.ptx",
-      "sha256": "1ae787ce173d3307d04c95632e535f0a2a8d88ca02d49971482241765432b6ca",
-      "shared_memory_bytes": 1024
+      "sha256": "db2b091e3c3a7cc29568fd9cec72a7736e436ba4226bf9205e036052c10dacba",
+      "shared_memory_bytes": 16384
     },
     {
       "arguments": [
