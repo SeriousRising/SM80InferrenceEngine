@@ -1,8 +1,8 @@
 # Native OpenAI-compatible serving (`sm80-serve`, Unit CCC)
 
-VM131 serves this engine on two CMP 170HX GPUs. The November 18 run
-verified greedy and fixed-seed generation, shared-prefix groups and
-streaming during concurrent prompt encoding. [Measurements](#prompt-encoding-during-native-generation) · [GPU window procedure](execution.md)
+The native server has been measured on both VM131 GPUs. The dated
+[results](../STATUS.md) identify the build, workload and features exercised.
+Use the [execution handoff](execution.md) before running the device gates below.
 
 `sm80-serve` loads the native two-rank engine once (the exact
 `sm80-generate` load path: ranks, MTP drafter, draft head/vocab, peer PP
@@ -1185,11 +1185,9 @@ All 18,944 generated IDs in 56 ordered requests matched, including the fixed-see
 ## Known limitations
 
 - No logprobs/stop strings/forced tool choice (all 400, above), no
-  `min_p`, and sampling only on the batched path (Sampling above). Tool calls are parsed from the reply text (Tools above); the
-  template rendering of tools and the model's use of them are untested
-  on GPU. The split of a thinking reply into `reasoning_content` and
-  `content` (Thinking above) is tested against mock replies only: what
-  the model writes with thinking on is untested on GPU.
+  `min_p`, and sampling only on the batched path (Sampling above). The
+  November 14 and 15 [serving results](../STATUS.md) cover tool round trips,
+  thinking replies and quoted tag handling.
 - Batched serving has one ordered prompt encoder. A long prompt can
   delay the headers of requests waiting for that encoder while active
   streams continue to decode. The serial engine encodes on its own
