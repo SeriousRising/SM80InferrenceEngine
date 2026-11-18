@@ -2043,6 +2043,7 @@ mod tests {
 
     use super::*;
     use crate::serve::engine::{FakeBatchBackend, MockEngine};
+    use crate::serve::openai::Message;
     use crate::serve::tokenizer::{MOCK_EOS, MockTokenizer, mock_reply_ids};
 
     type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -3872,6 +3873,7 @@ mod tests {
         active: Vec<u64>,
         cancelled: Arc<std::sync::Mutex<Vec<u64>>>,
         fail_cancel: bool,
+        emit: Option<Arc<AtomicBool>>,
     }
 
     impl BatchedEngine for NeverFinishEngine {
@@ -3912,6 +3914,13 @@ mod tests {
 
         fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
             std::thread::sleep(Duration::from_millis(2));
+            if self
+                .emit
+                .as_ref()
+                .is_some_and(|emit| !emit.load(Ordering::Relaxed))
+            {
+                return Ok(());
+            }
             for id in &self.active {
                 events.push(BatchEvent::Token {
                     id: *id,
@@ -4010,6 +4019,7 @@ mod tests {
             active: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             fail_cancel: false,
+            emit: None,
         };
         let (jobs, loop_thread, detok_thread) =
             spawn_batched_loop_direct(engine, controlled(&control));
@@ -4064,6 +4074,7 @@ mod tests {
             active: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             fail_cancel: true,
+            emit: None,
         };
         let (jobs, loop_thread, detok_thread) =
             spawn_batched_loop_direct(engine, Box::new(MockTokenizer::default()));
@@ -4146,6 +4157,117 @@ mod tests {
             max_batch,
             ..ServeConfig::default()
         }
+    }
+
+    struct GatedEncoder {
+        entered: Arc<tokio::sync::Notify>,
+        release: std_mpsc::Receiver<()>,
+    }
+
+    impl Tokenizer for GatedEncoder {
+        fn encode_chat(
+            &mut self,
+            messages: &[Message],
+            tools: &[Value],
+            kwargs: Option<&Value>,
+        ) -> Result<Vec<i64>, TokenizerError> {
+            if messages[0].content == "blocked" {
+                self.entered.notify_one();
+                let _ = self.release.recv();
+                return Err(TokenizerError::helper("prompt rejected after the gate"));
+            }
+            MockTokenizer::default().encode_chat(messages, tools, kwargs)
+        }
+
+        fn decode(&mut self, _ids: &[i32]) -> Result<String, TokenizerError> {
+            panic!("the prompt encoder never decodes")
+        }
+    }
+
+    async fn active_stream_during_prompt_encode(path: &str, body: Bytes) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = std_mpsc::channel();
+        let encoder = GatedEncoder {
+            entered: entered.clone(),
+            release: gate,
+        };
+        let (mut engine, _) = never_finish_engine();
+        let emit = Arc::new(AtomicBool::new(false));
+        engine.emit = Some(emit.clone());
+        let worker = spawn_worker_batched(move || {
+            Ok((
+                Box::new(engine) as Box<dyn BatchedEngine>,
+                Box::new(encoder) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let server =
+            Server::start("127.0.0.1:0".parse().unwrap(), batched_config(4), &worker).unwrap();
+        let harness = Harness {
+            server,
+            _worker: worker,
+        };
+        let active = post(&harness, chat_body_for("running", r#","stream":true"#)).await;
+        assert_eq!(active.status(), StatusCode::OK);
+        let mut active = active.into_body();
+        let competing = send(&harness, Method::POST, path, body);
+        let next_delta = async {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("competing prompt did not reach the encoder");
+            // There can be no buffered token delta from before the gate closed.
+            emit.store(true, Ordering::Relaxed);
+            let delta = tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(frame) = active.frame().await {
+                    if frame.unwrap().data_ref().is_some_and(|bytes| {
+                        String::from_utf8_lossy(bytes).contains(r#""content":"X""#)
+                    }) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+            drop(release);
+            delta
+        };
+        let ((status, error), delta) = tokio::join!(competing, next_delta);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("prompt rejected")
+        );
+        assert_eq!(
+            delta,
+            Ok(true),
+            "{path} must leave active SSE output running"
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_tokenize_keeps_active_stream_running_while_encode_is_blocked() {
+        active_stream_during_prompt_encode("/tokenize", chat_body_for("blocked", "")).await;
+    }
+
+    #[tokio::test]
+    async fn batched_chat_keeps_active_stream_running_while_encode_is_blocked() {
+        active_stream_during_prompt_encode(
+            "/v1/chat/completions",
+            chat_body_for("blocked", r#","stream":true"#),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn batched_group_keeps_active_stream_running_while_encode_is_blocked() {
+        active_stream_during_prompt_encode(
+            "/v1/chat/completions",
+            group_body("blocked", "overlap", 1, 0, r#","stream":true"#),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -4438,6 +4560,7 @@ mod tests {
             active: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             fail_cancel: false,
+            emit: None,
         };
         (engine, cancelled)
     }
