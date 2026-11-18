@@ -128,7 +128,9 @@ def patch_interpreter_bf16_dot():
 
 
 def run_checks(gpu=False):
-    if not gpu:
+    if gpu:
+        import torch
+    else:
         patch_interpreter_bf16_dot()
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
@@ -141,6 +143,11 @@ def run_checks(gpu=False):
         constants={**specs["qsa_index_prep"].constants, "WRITE_RING": False},
     )
 
+    def device(array):
+        if array.dtype == np.uint16:
+            return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
+        return torch.from_numpy(array).cuda()
+
     def launch(name, m, b, n, prefill=False, **arguments):
         spec = prefill_index_spec if prefill else specs[name]
         if list(arguments) != list(spec.types):
@@ -149,13 +156,6 @@ def run_checks(gpu=False):
             wrapped = [Buffer(value) if isinstance(value, np.ndarray) else value for value in arguments.values()]
             spec.function[grid(spec.grid, m, b, n)](*wrapped, **spec.constants)
             return
-        import torch
-
-        def device(array):
-            if array.dtype == np.uint16:
-                return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
-            return torch.from_numpy(array).cuda()
-
         tensors = {k: device(v) if isinstance(v, np.ndarray) else v for k, v in arguments.items()}
         spec.function[grid(spec.grid, m, b, n)](
             *tensors.values(), **spec.constants, num_warps=spec.num_warps, num_stages=spec.num_stages
@@ -492,6 +492,36 @@ def run_checks(gpu=False):
     np.testing.assert_array_equal(selection, expected[::-1])
     print(f"PASS qsa_select {rows} rows in one launch and relaunched on a used scratch: {regimes}", flush=True)
     print("worst abs errors:", {name: round(value, 5) for name, value in worst.items()})
+
+    from bench_qsa_score_grid import Launches, MAX_CONTEXT, bf16_bits, synthetic
+
+    inputs = synthetic(MAX_CONTEXT, 2, 5, 20261118, shuffle=True)
+    # Different visibility per request and within each request, with a tied long row at the bound.
+    inputs.positions[:5] = [0, 2047, 2051, 8191, 8196]
+    inputs.queries[-1] = 0
+    if gpu:
+        convert, reset, read = device, lambda x, value: x.fill_(value), lambda x: x.cpu().numpy()
+    else:
+        convert = Buffer
+        reset, read = lambda x, value: x.array.fill(value), lambda x: x.array
+    launches = Launches(inputs, [3, 128, 256], convert)
+    launches.verify(reset, read)
+
+    # Independent score oracle with exactly representable products and sums across all 128 lanes.
+    rng = np.random.default_rng(23)
+    keys = rng.integers(-2, 3, size=inputs.keys.shape).astype(np.float32)
+    queries = rng.integers(-2, 3, size=inputs.queries.shape).astype(np.float32)
+    inputs.keys[:] = bf16_bits(keys)
+    inputs.queries[:] = bf16_bits(queries)
+    launches = Launches(inputs, [3], convert)
+    launches.score("cap3")
+    actual = read(launches.scores)
+    for row, (request, visible) in enumerate(zip(inputs.requests, inputs.visible)):
+        blocks = np.arange(visible)
+        physical = inputs.page_table[request, blocks // 16] * 16 + blocks % 16
+        expected = np.maximum(keys[physical] @ queries[row].T, 0).sum(axis=1)
+        np.testing.assert_array_equal(actual[row, :visible], expected)
+    print("PASS capped score grid: paged scores, selective writes, and packed selection", flush=True)
 
 
 if __name__ == "__main__":

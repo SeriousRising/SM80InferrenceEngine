@@ -619,7 +619,17 @@ def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict
     }
 
 
-def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
+def qsa_score_strided_spec(spec: KernelSpec, tiles: int) -> KernelSpec:
+    from kernels.qsa.qsa import qsa_index_scores_strided_kernel
+
+    if not 1 <= tiles <= 1024:
+        raise ValueError("QSA score grid must have 1..1024 tiles per row")
+    return replace(spec, function=qsa_index_scores_strided_kernel, grid=f"(M, {tiles}, 1)")
+
+
+def build(out: Path, kernel_set: str = "layer0", *, qsa_score_cap: int | None = None) -> dict[str, Any]:
+    if qsa_score_cap is not None and kernel_set != "qsa":
+        raise ValueError("QSA score grid requires --set qsa")
     if kernel_set == "marlin_moe":
         from tools.marlin_moe import build_marlin
 
@@ -632,6 +642,8 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     kernels = []
     for spec in KERNEL_SETS[kernel_set]():
+        if spec.name == "qsa_index_scores" and qsa_score_cap is not None:
+            spec = qsa_score_strided_spec(spec, qsa_score_cap)
         entry = compile_kernel(spec, out)
         variants = []
         if spec.name == "w8a16_gemm":
@@ -704,9 +716,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="default: build/kernels/SET")
     parser.add_argument("--set", choices=sorted(KERNEL_SETS), default="layer0")
+    parser.add_argument("--qsa-score-cap", type=int, metavar="TILES",
+                        help="experimental grid-stride QSA score build with 1..1024 CTAs per row")
     args = parser.parse_args()
+    if args.qsa_score_cap is not None and (args.set != "qsa" or args.out is None):
+        parser.error("--qsa-score-cap requires --set qsa and an explicit --out directory")
+    if args.qsa_score_cap is not None and not 1 <= args.qsa_score_cap <= 1024:
+        parser.error("--qsa-score-cap requires 1..1024 tiles per row")
     args.out = args.out or Path("build/kernels") / args.set
-    manifest = build(args.out, args.set)
+    manifest = build(args.out, args.set, qsa_score_cap=args.qsa_score_cap)
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out}")
 
 

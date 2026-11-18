@@ -244,6 +244,54 @@ def qsa_index_scores_kernel(
 
 
 @triton.jit
+def qsa_index_scores_strided_kernel(
+    index_q_ptr,
+    compressed_ptr,
+    page_table_ptr,
+    page_table_stride,
+    positions_ptr,
+    token_request_ptr,
+    scores_ptr,
+    scores_stride,
+    INDEX_HEADS: tl.constexpr,
+    HEADS_PAD: tl.constexpr,
+    D: tl.constexpr,
+    RATIO: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Score the same tiles as qsa_index_scores_kernel using a smaller graph grid."""
+    row = tl.program_id(0)
+    start = tl.program_id(1) * BLOCK_N
+    CPAGE: tl.constexpr = PAGE // RATIO
+    visible = (tl.load(positions_ptr + row) + 1) // RATIO
+    if start >= visible:
+        return
+
+    request = tl.load(token_request_ptr + row)
+    dims = tl.arange(0, D)
+    heads = tl.arange(0, HEADS_PAD)
+    query = tl.load(
+        index_q_ptr + (row * INDEX_HEADS + heads)[None, :] * D + dims[:, None],
+        mask=(heads < INDEX_HEADS)[None, :],
+        other=0.0,
+    )
+    for base in range(start, visible, tl.num_programs(1) * BLOCK_N):
+        blocks = base + tl.arange(0, BLOCK_N)
+        live = blocks < visible
+        page = tl.load(
+            page_table_ptr + request * page_table_stride + blocks // CPAGE, mask=live, other=0,
+        ).to(tl.int64)
+        keys = tl.load(
+            compressed_ptr + (page * CPAGE + blocks % CPAGE)[:, None] * D + dims[None, :],
+            mask=live[:, None],
+            other=0.0,
+        )
+        scores = tl.sum(tl.maximum(tl.dot(keys, query), 0.0), axis=1)
+        tl.store(scores_ptr + row * scores_stride + blocks, scores, mask=live)
+
+
+@triton.jit
 def _ordered_bits(score):
     """Map float32 to int32 with the same order; -0.0 counts as 0.0. The map is its own inverse."""
     bits = tl.where(score == 0.0, 0.0, score).to(tl.int32, bitcast=True)
