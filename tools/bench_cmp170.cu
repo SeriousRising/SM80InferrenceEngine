@@ -154,7 +154,14 @@ int main() {
                 CHECK(cudaMemcpyPeerAsync(data[1-gpu].output, 1-gpu, d.input, gpu, size, d.stream));
             });
             CHECK(cudaSetDevice(1-gpu));
-            same_byte(data[1-gpu].output, size, 0xa0 + gpu);
+            auto& receiver = data[1-gpu];
+            same_byte(receiver.output, size, 0xa0 + gpu);
+            CHECK(cudaMemsetAsync(receiver.output, 0, size, receiver.stream));
+            // The native PP path submits the peer copy on the receiving rank's stream.
+            measure("peer_copy_on_receiver", gpu, 1-gpu, size, 0, 0, 0, reps, receiver.stream, [&] {
+                CHECK(cudaMemcpyPeerAsync(receiver.output, 1-gpu, d.input, gpu, size, receiver.stream));
+            });
+            same_byte(receiver.output, size, 0xa0 + gpu);
             CHECK(cudaSetDevice(gpu));
         }
         cublasHandle_t handle;

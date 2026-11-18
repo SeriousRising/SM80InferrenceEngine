@@ -644,5 +644,789 @@
       "median_tflop_s": 94.429
     }
   ],
-  "error_count": 0
+  "error_count": 0,
+  "environment_initial_run": {
+    "start_utc": "2026-11-18T19:14:21Z",
+    "finish_utc": "2026-11-18T19:14:49Z",
+    "two_second_driver_samples": [
+      {
+        "device": 0,
+        "n": 14,
+        "sm_clock_mhz": [
+          1140,
+          1485
+        ],
+        "temperature_c": [
+          41,
+          43
+        ],
+        "power_w": [
+          44.4,
+          70.16
+        ]
+      },
+      {
+        "device": 1,
+        "n": 14,
+        "sm_clock_mhz": [
+          1140,
+          1470
+        ],
+        "temperature_c": [
+          38,
+          40
+        ],
+        "power_w": [
+          40.1,
+          63.78
+        ]
+      }
+    ]
+  },
+  "repeat_with_receiver_stream": {
+    "environment": {
+      "start_utc": "2026-11-18T20:25:43Z",
+      "finish_utc": "2026-11-18T20:26:23Z",
+      "two_second_driver_samples": [
+        {
+          "device": 0,
+          "n": 20,
+          "sm_clock_mhz": [
+            1140,
+            1440
+          ],
+          "temperature_c": [
+            74,
+            81
+          ],
+          "power_w": [
+            63.62,
+            108.09
+          ]
+        },
+        {
+          "device": 1,
+          "n": 20,
+          "sm_clock_mhz": [
+            1140,
+            1455
+          ],
+          "temperature_c": [
+            72,
+            79
+          ],
+          "power_w": [
+            57.27,
+            95.35
+          ]
+        }
+      ]
+    },
+    "method": "Separate run on the same devices after the first two serving processes. Clocks and temperature may differ. The peer_copy_on_receiver event and copy use the receiving device stream, matching the native pipeline. Each destination is reset and checked after the warm-up and event-timed batches.",
+    "samples": [
+      {
+        "op": "pinned_h2d",
+        "src": -1,
+        "dst": 0,
+        "samples_ms": [
+          0.0052653332,
+          0.0055086669,
+          0.0057519996,
+          0.0058393334,
+          0.0052840002,
+          0.0052833334,
+          0.0052913334
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.005291,
+        "bytes": 20480,
+        "median_payload_gb_s": 3.87
+      },
+      {
+        "op": "pinned_d2h",
+        "src": 0,
+        "dst": -1,
+        "samples_ms": [
+          0.0041006668,
+          0.0040913331,
+          0.0040853336,
+          0.004096,
+          0.0040899999,
+          0.0040879999,
+          0.0040879999
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.00409,
+        "bytes": 20480,
+        "median_payload_gb_s": 5.007
+      },
+      {
+        "op": "d2d_copy",
+        "src": 0,
+        "dst": 0,
+        "samples_ms": [
+          0.002816,
+          0.0027946664,
+          0.0027946664,
+          0.0027733333,
+          0.0027733333,
+          0.0030079999,
+          0.0028373331
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.002795,
+        "bytes": 20480,
+        "median_payload_gb_s": 7.328
+      },
+      {
+        "op": "peer_copy",
+        "src": 0,
+        "dst": 1,
+        "samples_ms": [
+          0.014877333,
+          0.014897333,
+          0.01501,
+          0.014880667,
+          0.014876001,
+          0.014871333,
+          0.014848
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.014877,
+        "bytes": 20480,
+        "median_payload_gb_s": 1.377
+      },
+      {
+        "op": "peer_copy_on_receiver",
+        "src": 0,
+        "dst": 1,
+        "samples_ms": [
+          0.024127999,
+          0.024170667,
+          0.024469333,
+          0.024256,
+          0.024448,
+          0.024127999,
+          0.024383999
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.024256,
+        "bytes": 20480,
+        "median_payload_gb_s": 0.844
+      },
+      {
+        "op": "pinned_h2d",
+        "src": -1,
+        "dst": 0,
+        "samples_ms": [
+          0.53878337,
+          0.53959531,
+          0.53723532,
+          0.54098803,
+          0.53557736,
+          0.53857267,
+          0.53861803
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.538618,
+        "bytes": 1638400,
+        "median_payload_gb_s": 3.042
+      },
+      {
+        "op": "pinned_d2h",
+        "src": 0,
+        "dst": -1,
+        "samples_ms": [
+          0.24688466,
+          0.24911267,
+          0.24707599,
+          0.24934267,
+          0.247308,
+          0.24643733,
+          0.246512
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.247076,
+        "bytes": 1638400,
+        "median_payload_gb_s": 6.631
+      },
+      {
+        "op": "d2d_copy",
+        "src": 0,
+        "dst": 0,
+        "samples_ms": [
+          0.004096,
+          0.0040746666,
+          0.0040533333,
+          0.0042666667,
+          0.00416,
+          0.0043306667,
+          0.0040533333
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.004096,
+        "bytes": 1638400,
+        "median_payload_gb_s": 400.0
+      },
+      {
+        "op": "peer_copy",
+        "src": 0,
+        "dst": 1,
+        "samples_ms": [
+          1.1347247,
+          1.135036,
+          1.13455,
+          1.1342927,
+          1.1346693,
+          1.1341666,
+          1.134254
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 1.13455,
+        "bytes": 1638400,
+        "median_payload_gb_s": 1.444
+      },
+      {
+        "op": "peer_copy_on_receiver",
+        "src": 0,
+        "dst": 1,
+        "samples_ms": [
+          1.153088,
+          1.1529599,
+          1.1532373,
+          1.1530241,
+          1.1530453,
+          1.1531947,
+          1.1531093
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 1.153088,
+        "bytes": 1638400,
+        "median_payload_gb_s": 1.421
+      },
+      {
+        "op": "pinned_h2d",
+        "src": -1,
+        "dst": 0,
+        "samples_ms": [
+          43.475281,
+          43.448994,
+          43.461193,
+          43.444817,
+          43.458488,
+          43.482426,
+          43.471481
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 43.461193,
+        "bytes": 268435456,
+        "median_payload_gb_s": 6.176
+      },
+      {
+        "op": "pinned_d2h",
+        "src": 0,
+        "dst": -1,
+        "samples_ms": [
+          41.369873,
+          41.365097,
+          41.133087,
+          40.414368,
+          40.443623,
+          40.452625,
+          40.39724
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 40.452625,
+        "bytes": 268435456,
+        "median_payload_gb_s": 6.636
+      },
+      {
+        "op": "d2d_copy",
+        "src": 0,
+        "dst": 0,
+        "samples_ms": [
+          0.340736,
+          0.34048,
+          0.34048,
+          0.34048,
+          0.339968,
+          0.339968,
+          0.34048
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 0.34048,
+        "bytes": 268435456,
+        "median_payload_gb_s": 788.403,
+        "read_plus_write_gb_s": 1576.806
+      },
+      {
+        "op": "peer_copy",
+        "src": 0,
+        "dst": 1,
+        "samples_ms": [
+          185.70398,
+          185.70612,
+          185.69693,
+          185.70934,
+          185.70532,
+          185.70352,
+          185.69583
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 185.70398,
+        "bytes": 268435456,
+        "median_payload_gb_s": 1.446
+      },
+      {
+        "op": "peer_copy_on_receiver",
+        "src": 0,
+        "dst": 1,
+        "samples_ms": [
+          186.99571,
+          186.99059,
+          186.99469,
+          186.98573,
+          186.96806,
+          186.97702,
+          186.9783
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 186.98573,
+        "bytes": 268435456,
+        "median_payload_gb_s": 1.436
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 0,
+        "dst": 0,
+        "samples_ms": [
+          0.70771199,
+          0.70745599,
+          0.70758402,
+          0.70694399,
+          0.71807998,
+          0.78809601,
+          0.78796798
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 0.707712,
+        "m": 4096,
+        "n": 4096,
+        "k": 4096,
+        "median_tflop_s": 194.202
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 0,
+        "dst": 0,
+        "samples_ms": [
+          0.77631998,
+          0.77631998,
+          0.77644801,
+          0.78412801,
+          0.79564798,
+          0.79577601,
+          0.80332798
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 0.784128,
+        "m": 1,
+        "n": 248320,
+        "k": 2560,
+        "median_tflop_s": 1.621
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 0,
+        "dst": 0,
+        "samples_ms": [
+          0.84147203,
+          0.84275198,
+          0.85119998,
+          0.85145599,
+          0.84671998,
+          0.83558398,
+          0.83916801
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 0.842752,
+        "m": 5,
+        "n": 248320,
+        "k": 2560,
+        "median_tflop_s": 7.543
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 0,
+        "dst": 0,
+        "samples_ms": [
+          1.207808,
+          1.199744,
+          1.1776,
+          1.177856,
+          1.175168,
+          1.174656,
+          1.1633919
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 1.1776,
+        "m": 80,
+        "n": 248320,
+        "k": 2560,
+        "median_tflop_s": 86.372
+      },
+      {
+        "op": "pinned_h2d",
+        "src": -1,
+        "dst": 1,
+        "samples_ms": [
+          0.016481334,
+          0.016728001,
+          0.015699333,
+          0.015656,
+          0.015338,
+          0.015942667,
+          0.015454666
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.015699,
+        "bytes": 20480,
+        "median_payload_gb_s": 1.305
+      },
+      {
+        "op": "pinned_d2h",
+        "src": 1,
+        "dst": -1,
+        "samples_ms": [
+          0.013410666,
+          0.014316667,
+          0.013985333,
+          0.013627333,
+          0.013423334,
+          0.01354,
+          0.013414666
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.01354,
+        "bytes": 20480,
+        "median_payload_gb_s": 1.513
+      },
+      {
+        "op": "d2d_copy",
+        "src": 1,
+        "dst": 1,
+        "samples_ms": [
+          0.0034773333,
+          0.0043733334,
+          0.0034346667,
+          0.003392,
+          0.0034133333,
+          0.0036693334,
+          0.0034346667
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.003435,
+        "bytes": 20480,
+        "median_payload_gb_s": 5.963
+      },
+      {
+        "op": "peer_copy",
+        "src": 1,
+        "dst": 0,
+        "samples_ms": [
+          0.013676667,
+          0.013590666,
+          0.013933334,
+          0.013556667,
+          0.013748,
+          0.013556,
+          0.013586
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.013591,
+        "bytes": 20480,
+        "median_payload_gb_s": 1.507
+      },
+      {
+        "op": "peer_copy_on_receiver",
+        "src": 1,
+        "dst": 0,
+        "samples_ms": [
+          0.023552001,
+          0.023253335,
+          0.022997333,
+          0.023210667,
+          0.023274668,
+          0.022976002,
+          0.023722665
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.023253,
+        "bytes": 20480,
+        "median_payload_gb_s": 0.881
+      },
+      {
+        "op": "pinned_h2d",
+        "src": -1,
+        "dst": 1,
+        "samples_ms": [
+          1.0475773,
+          1.0184526,
+          1.0345694,
+          1.0223907,
+          1.0272553,
+          1.016924,
+          1.0127686
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 1.022391,
+        "bytes": 1638400,
+        "median_payload_gb_s": 1.603
+      },
+      {
+        "op": "pinned_d2h",
+        "src": 1,
+        "dst": -1,
+        "samples_ms": [
+          0.98317462,
+          0.98504466,
+          0.98173136,
+          0.98215061,
+          0.98040062,
+          0.98369336,
+          0.98094267
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.982151,
+        "bytes": 1638400,
+        "median_payload_gb_s": 1.668
+      },
+      {
+        "op": "d2d_copy",
+        "src": 1,
+        "dst": 1,
+        "samples_ms": [
+          0.0039893333,
+          0.0039679999,
+          0.0039893333,
+          0.0039893333,
+          0.0039679999,
+          0.0040106666,
+          0.0040106666
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.003989,
+        "bytes": 1638400,
+        "median_payload_gb_s": 410.695
+      },
+      {
+        "op": "peer_copy",
+        "src": 1,
+        "dst": 0,
+        "samples_ms": [
+          0.97766799,
+          0.97771198,
+          0.97752804,
+          0.97763997,
+          0.97753471,
+          0.97768134,
+          0.97787398
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.977668,
+        "bytes": 1638400,
+        "median_payload_gb_s": 1.676
+      },
+      {
+        "op": "peer_copy_on_receiver",
+        "src": 1,
+        "dst": 0,
+        "samples_ms": [
+          0.98848003,
+          0.98822403,
+          0.98790401,
+          0.98813868,
+          0.98798937,
+          0.98830932,
+          0.98807472
+        ],
+        "repetitions_per_sample": 48,
+        "median_ms": 0.988139,
+        "bytes": 1638400,
+        "median_payload_gb_s": 1.658
+      },
+      {
+        "op": "pinned_h2d",
+        "src": -1,
+        "dst": 1,
+        "samples_ms": [
+          164.49921,
+          164.48193,
+          164.50487,
+          164.49684,
+          164.52051,
+          164.51646,
+          164.53198
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 164.50487,
+        "bytes": 268435456,
+        "median_payload_gb_s": 1.632
+      },
+      {
+        "op": "pinned_d2h",
+        "src": 1,
+        "dst": -1,
+        "samples_ms": [
+          161.3992,
+          162.04865,
+          162.64499,
+          161.29045,
+          162.12596,
+          161.07341,
+          160.65231
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 161.3992,
+        "bytes": 268435456,
+        "median_payload_gb_s": 1.663
+      },
+      {
+        "op": "d2d_copy",
+        "src": 1,
+        "dst": 1,
+        "samples_ms": [
+          0.34150401,
+          0.340224,
+          0.340736,
+          0.34048,
+          0.33945599,
+          0.34150401,
+          0.340224
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 0.34048,
+        "bytes": 268435456,
+        "median_payload_gb_s": 788.403,
+        "read_plus_write_gb_s": 1576.806
+      },
+      {
+        "op": "peer_copy",
+        "src": 1,
+        "dst": 0,
+        "samples_ms": [
+          159.96274,
+          159.97415,
+          159.96553,
+          159.97408,
+          159.96486,
+          159.97966,
+          159.97133
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 159.97133,
+        "bytes": 268435456,
+        "median_payload_gb_s": 1.678
+      },
+      {
+        "op": "peer_copy_on_receiver",
+        "src": 1,
+        "dst": 0,
+        "samples_ms": [
+          159.98311,
+          159.97415,
+          159.98233,
+          159.98822,
+          159.97337,
+          159.98463,
+          159.97159
+        ],
+        "repetitions_per_sample": 4,
+        "median_ms": 159.98233,
+        "bytes": 268435456,
+        "median_payload_gb_s": 1.678
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 1,
+        "dst": 1,
+        "samples_ms": [
+          0.69503999,
+          0.69465601,
+          0.69555199,
+          0.69503999,
+          0.69440001,
+          0.72294402,
+          0.76518399
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 0.69504,
+        "m": 4096,
+        "n": 4096,
+        "k": 4096,
+        "median_tflop_s": 197.743
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 1,
+        "dst": 1,
+        "samples_ms": [
+          0.77260798,
+          0.774656,
+          0.77568001,
+          0.77529597,
+          0.78336,
+          0.78873599,
+          0.78835201
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 0.77568,
+        "m": 1,
+        "n": 248320,
+        "k": 2560,
+        "median_tflop_s": 1.639
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 1,
+        "dst": 1,
+        "samples_ms": [
+          0.83494401,
+          0.83545601,
+          0.83622402,
+          0.83980799,
+          0.838144,
+          0.82380801,
+          0.81792003
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 0.835456,
+        "m": 5,
+        "n": 248320,
+        "k": 2560,
+        "median_tflop_s": 7.609
+      },
+      {
+        "op": "bf16_gemm",
+        "src": 1,
+        "dst": 1,
+        "samples_ms": [
+          1.14688,
+          1.142144,
+          1.124992,
+          1.108224,
+          1.105536,
+          1.105024,
+          1.105408
+        ],
+        "repetitions_per_sample": 8,
+        "median_ms": 1.108224,
+        "m": 80,
+        "n": 248320,
+        "k": 2560,
+        "median_tflop_s": 91.779
+      }
+    ],
+    "error_count": 0
+  }
 }
