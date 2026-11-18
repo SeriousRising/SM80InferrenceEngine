@@ -5013,6 +5013,74 @@ mod tests {
         (engine, cancelled)
     }
 
+    #[test]
+    fn group_cancelled_at_submission_fails_every_member_before_headers() {
+        let mut engine = mock_scheduler(FakeBatchBackend::default());
+        let (detok, _detok_rx) = std_mpsc::channel();
+        let cancel = live();
+        let mut members = Vec::new();
+        let mut replies = Vec::new();
+        for index in 0..2 {
+            let (job, reply) = direct_job_with(
+                if index == 1 { cancel.clone() } else { live() },
+                group_body("prompt", "cancel-before-submit", 2, index, ""),
+            );
+            members.push(EncodedJob {
+                job,
+                prompt_ids: vec![1, 2, 3],
+                started: Instant::now(),
+            });
+            replies.push(reply);
+        }
+        let initial_capacity = engine.capacity();
+        cancel.store(true, Ordering::Relaxed);
+        let result = admit_group(members, &mut 1, &mut engine, &detok).unwrap();
+        assert!(result.is_empty());
+        assert_eq!(engine.capacity(), initial_capacity);
+        for mut reply in replies {
+            assert!(
+                matches!(next_event(&mut reply), Some(Event::Failed(e)) if e.status == 400 && e.message == MEMBER_GONE)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_encoder_reports_unavailable_to_every_accepted_job() {
+        let mut engine = mock_scheduler(FakeBatchBackend::default());
+        let (sender, inbox) = std_mpsc::channel::<Job>();
+        let (_wake, wakes) = std_mpsc::sync_channel(1);
+        let (detok, _detok_rx) = std_mpsc::channel();
+        let (_notice_tx, notices) = std_mpsc::channel();
+        let (inputs, _worker) = std_mpsc::sync_channel(1);
+        let (completed, outputs) = std_mpsc::sync_channel(1);
+        drop(completed);
+        let encoder = PromptEncoder {
+            inputs,
+            outputs,
+            pending: None,
+        };
+        let mut replies = Vec::new();
+        for _ in 0..=JOBS_PER_STEP {
+            let (job, reply) = direct_job(live());
+            sender.send(job).unwrap();
+            replies.push(reply);
+        }
+        assert!(run_batched_loop(
+            inbox,
+            wakes,
+            &mut engine,
+            encoder,
+            &detok,
+            &notices,
+            GROUP_WAIT
+        ));
+        for mut reply in replies {
+            assert!(
+                matches!(next_event(&mut reply), Some(Event::Failed(e)) if e.status == 503 && e.message == encoder_gone().message)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn disconnected_waiter_frees_queue_place_while_all_slots_are_busy() {
         use tokio::io::AsyncWriteExt;
