@@ -4658,6 +4658,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let wait_started = Instant::now();
             end.synchronize()?;
             let wait_seconds = wait_started.elapsed().as_secs_f64();
+            self.capture_qsa_rows(batch)?;
             let timed_kernels = std::mem::take(&mut *self.timed_kernels.borrow_mut());
             let kernels = timed_kernels
                 .iter()
@@ -4700,6 +4701,107 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(error);
         }
         result
+    }
+
+    // Private instrumented binary, used only to save real decoded rows for exact offline replay.
+    fn capture_qsa_rows(&self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
+        use std::io::Write;
+        use std::sync::{Mutex, OnceLock};
+        static SAVED: OnceLock<Mutex<HashMap<(u32, i64), usize>>> = OnceLock::new();
+        if batch.len() != 1 || self.step_kind.get().is_prefill() {
+            return Ok(());
+        }
+        let Some(scratch) = self.qsa.as_ref() else {
+            return Ok(());
+        };
+        let slot = batch[0].request.slot_index();
+        let first = self.slots[slot].position + 1;
+        let Some(depth) = [8300_i64, 96000, 184500]
+            .into_iter()
+            .find(|&value| (value..value + 650).contains(&first))
+        else {
+            return Ok(());
+        };
+        let max = scratch.max_context / COMPRESS_RATIO;
+        let rows = batch[0].token_count();
+        // Target verification produces five rows. The drafter uses single-row steps.
+        if (self.layers[0] < 48 && rows != 5) || (self.layers[0] == 48 && rows != 1) {
+            return Ok(());
+        }
+        let sample = {
+            let mut saved = SAVED.get_or_init(Default::default).lock().unwrap();
+            let index = saved.entry((self.layers[0], depth)).or_default();
+            if *index >= 3 {
+                return Ok(());
+            }
+            *index += 1;
+            *index
+        };
+        let folder = PathBuf::from(
+            "/home/charrison/SM80InferrenceEngine/.local/cmp170-async-20261118/captures",
+        )
+        .join(format!(
+            "depth-{depth}-rank{}-sample{sample}",
+            self.layers[0]
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let positions: Vec<i32> = (first..first + rows as i64).map(|v| v as i32).collect();
+        let visible = ((first as usize) + rows) / COMPRESS_RATIO;
+        let qsa_layers: Vec<_> = self
+            .layers
+            .iter()
+            .zip(&self.states)
+            .filter_map(|(layer, state)| state.qsa().map(|c| (layer, c)))
+            .collect();
+        for (i, (layer, cache)) in qsa_layers.iter().enumerate() {
+            let path = folder.join(format!("layer-{layer}"));
+            std::fs::create_dir(&path).unwrap();
+            let write = |name: &str, bytes: Vec<u8>| {
+                let mut f = std::fs::File::create_new(path.join(name)).unwrap();
+                f.write_all(&bytes).unwrap();
+            };
+            write(
+                "positions.i32",
+                positions.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            );
+            let mut scores = Vec::new();
+            for (row, p) in positions.iter().enumerate() {
+                let width = (*p as usize + 1) / COMPRESS_RATIO;
+                let data = read_range(&self.stream, &cache.scores, row * max, width)?;
+                scores.extend(data.into_iter().flat_map(f32::to_le_bytes));
+            }
+            write("scores.f32", scores);
+            let indices = read_range(&self.stream, &cache.selection, 0, rows * SELECTION_STRIDE)?;
+            write(
+                "selection.i32",
+                indices.into_iter().flat_map(i32::to_le_bytes).collect(),
+            );
+            // index_query is shared between QSA layers, so only its final producer is replayable.
+            if i + 1 == qsa_layers.len() {
+                let queries = read_range(
+                    &self.stream,
+                    &scratch.index_query,
+                    0,
+                    rows * qsa::INDEX_HEADS * INDEX_DIM,
+                )?;
+                write(
+                    "query.bf16",
+                    queries.into_iter().flat_map(u16::to_le_bytes).collect(),
+                );
+                let keys = read_range(
+                    &self.stream,
+                    &cache.compressed,
+                    slot * max * INDEX_DIM,
+                    visible * INDEX_DIM,
+                )?;
+                write(
+                    "keys.bf16",
+                    keys.into_iter().flat_map(u16::to_le_bytes).collect(),
+                );
+            }
+        }
+        eprintln!("qsa-capture {:?} first={} rows={}", folder, first, rows);
+        Ok(())
     }
 
     fn validate_batch(&self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
