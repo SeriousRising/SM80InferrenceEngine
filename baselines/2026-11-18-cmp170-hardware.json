@@ -1428,5 +1428,51 @@
       }
     ],
     "error_count": 0
+  },
+  "physical_host": {
+    "board": "ASUSTeK X99-WS/IPMI",
+    "cpu": "Xeon E5-2697 v4, one socket and one NUMA node",
+    "guest": "16 host-type vCPUs, q35, 108544 MiB guest RAM",
+    "inspection": "Read-only lspci -vv on the Proxmox host, lspci -Dnn and nvidia-smi topo -m in the guest. Both GPUs are GA100 CMP 170HX, PCI device 10de:20c2 rev a1. Each endpoint advertises 5 GT/s x16. Both host root ports report a target link speed of 5 GT/s.",
+    "hypervisor_endpoints": [
+      {
+        "guest_gpu": 0,
+        "host_bdf": "03:00.0",
+        "guest_bdf": "01:00.0",
+        "root_port": "00:02.0",
+        "root_port_capability": "8 GT/s x16",
+        "negotiated": "5 GT/s x16",
+        "numa": 0
+      },
+      {
+        "guest_gpu": 1,
+        "host_bdf": "04:00.0",
+        "guest_bdf": "02:00.0",
+        "root_port": "00:01.0",
+        "root_port_capability": "8 GT/s x8",
+        "negotiated": "5 GT/s x4",
+        "numa": 0
+      }
+    ],
+    "lspci_link_registers": [
+      "00:02.0 PCI bridge: Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3 v4/Xeon D PCI Express Root Port 2 (rev 01) (prog-if 00 [Normal decode])",
+      "LnkCap:\tPort #3, Speed 8GT/s, Width x16, ASPM not supported",
+      "LnkSta:\tSpeed 5GT/s, Width x16",
+      "LnkCtl2: Target Link Speed: 5GT/s, EnterCompliance- SpeedDis-",
+      "03:00.0 3D controller: NVIDIA Corporation GA100 [CMP 170HX] (rev a1)",
+      "Physical Slot: 6",
+      "LnkCap:\tPort #0, Speed 5GT/s, Width x16, ASPM not supported",
+      "LnkSta:\tSpeed 5GT/s, Width x16",
+      "LnkCtl2: Target Link Speed: 5GT/s, EnterCompliance- SpeedDis-",
+      "00:01.0 PCI bridge: Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3 v4/Xeon D PCI Express Root Port 1 (rev 01) (prog-if 00 [Normal decode])",
+      "LnkCap:\tPort #1, Speed 8GT/s, Width x8, ASPM not supported",
+      "LnkSta:\tSpeed 5GT/s, Width x4",
+      "LnkCtl2: Target Link Speed: 5GT/s, EnterCompliance- SpeedDis-",
+      "04:00.0 3D controller: NVIDIA Corporation GA100 [CMP 170HX] (rev a1)",
+      "Physical Slot: 2",
+      "LnkCap:\tPort #0, Speed 5GT/s, Width x16, ASPM not supported",
+      "LnkSta:\tSpeed 5GT/s, Width x4 (downgraded)",
+      "LnkCtl2: Target Link Speed: 5GT/s, EnterCompliance- SpeedDis-"
+    ]
   }
 }
