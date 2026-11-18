@@ -173,7 +173,7 @@ impl Drop for WakeOnDrop {
 
 struct WakingSender<T> {
     // Fields drop in order: the scheduler must see disconnection when woken.
-    tx: std_mpsc::Sender<T>,
+    tx: mpsc::UnboundedSender<T>,
     wake: Option<WakeOnDrop>,
 }
 
@@ -246,7 +246,7 @@ where
         > + Send
         + 'static,
 {
-    let (tx, rx) = std_mpsc::channel::<Job>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
     let inflight = Arc::new(AtomicUsize::new(0));
     let dead = Arc::new(AtomicBool::new(false));
@@ -263,10 +263,10 @@ where
                     return;
                 }
             };
-            let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer, None);
+            let (detok_tx, mut notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer, None);
             let mut next_id: u64 = 1;
             let mut fatal = false;
-            while let Ok(job) = rx.recv() {
+            while let Some(job) = rx.blocking_recv() {
                 let id = next_id;
                 next_id += 1;
                 // A panic (e.g. capacity overflow) or a fatal engine
@@ -281,7 +281,7 @@ where
                         tokenizer.as_mut(),
                         &eos_ids,
                         &detok_tx,
-                        &notice_rx,
+                        &mut notice_rx,
                     )
                 })) {
                     Ok(fatal) => fatal,
@@ -501,7 +501,7 @@ fn run_job(
     tokenizer: &mut dyn Tokenizer,
     eos_ids: &[i64],
     detok: &std_mpsc::Sender<DetokMsg>,
-    notices: &std_mpsc::Receiver<DetokNotice>,
+    notices: &mut mpsc::UnboundedReceiver<DetokNotice>,
 ) -> bool {
     let Job {
         request,
@@ -964,11 +964,11 @@ fn spawn_detok_thread(
     wake: Option<WakeOnDrop>,
 ) -> (
     std_mpsc::Sender<DetokMsg>,
-    std_mpsc::Receiver<DetokNotice>,
+    mpsc::UnboundedReceiver<DetokNotice>,
     std::thread::JoinHandle<()>,
 ) {
     let (msg_tx, msg_rx) = std_mpsc::channel::<DetokMsg>();
-    let (notice_tx, notice_rx) = std_mpsc::channel::<DetokNotice>();
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel::<DetokNotice>();
     let thread = std::thread::spawn(move || {
         run_detok_loop(
             msg_rx,
@@ -1451,6 +1451,18 @@ fn admit_group(
             thinking: member.job.request.thinking,
         })
         .collect();
+    // A client can leave while the group is encoding or preparing the submission.
+    // This check is the admission boundary. Later departures cancel running slots.
+    if members
+        .iter()
+        .any(|member| member.job.cancel.load(Ordering::Relaxed))
+    {
+        let error = ApiError::bad_request(MEMBER_GONE);
+        for member in &members {
+            let _ = member.job.events.send(Event::Failed(error.clone()));
+        }
+        return Ok(Vec::new());
+    }
     if let Err(error) = engine.submit_group(submitted, &hints) {
         for member in &members {
             let _ = member.job.events.send(Event::Failed(error.clone()));
@@ -1509,12 +1521,12 @@ fn fail_all(actives: Vec<ActiveJob>, detok: &std_mpsc::Sender<DetokMsg>, error: 
 /// with results. With no active steps, the next wake or group deadline
 /// drives the loop.
 fn run_batched_loop(
-    rx: std_mpsc::Receiver<Job>,
+    mut rx: mpsc::UnboundedReceiver<Job>,
     wakes: std_mpsc::Receiver<()>,
     engine: &mut dyn BatchedEngine,
     mut encoder: PromptEncoder,
     detok: &std_mpsc::Sender<DetokMsg>,
-    notices: &std_mpsc::Receiver<DetokNotice>,
+    notices: &mut mpsc::UnboundedReceiver<DetokNotice>,
     group_wait: Duration,
 ) -> bool {
     let mut actives: Vec<ActiveJob> = Vec::new();
@@ -1536,8 +1548,8 @@ fn run_batched_loop(
                         }
                     }
                 }
-                Err(std_mpsc::TryRecvError::Empty) => break,
-                Err(std_mpsc::TryRecvError::Disconnected) => {
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
                     return fail_all(
                         actives,
                         detok,
@@ -1554,8 +1566,8 @@ fn run_batched_loop(
                     ticket += 1;
                     enqueue_job(job, ticket, &mut queue, group_wait);
                 }
-                Err(std_mpsc::TryRecvError::Empty) => break,
-                Err(std_mpsc::TryRecvError::Disconnected) => channel_closed = true,
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => channel_closed = true,
             }
         }
         discard_dead_jobs(&mut queue, group_wait);
@@ -1566,6 +1578,12 @@ fn run_batched_loop(
             encoder.dispatch(&mut queue)
         });
         if let Err(error) = encode_progress {
+            // Close admission first so a racing submit either gets this error
+            // from the worker or observes that its send failed.
+            rx.close();
+            while let Some(job) = rx.blocking_recv() {
+                let _ = job.events.send(Event::Failed(error.clone()));
+            }
             for entry in &queue {
                 fail_waiting(entry, &error);
             }
@@ -1719,7 +1737,7 @@ where
         > + Send
         + 'static,
 {
-    let (tx, rx) = std_mpsc::channel::<Job>();
+    let (tx, rx) = mpsc::unbounded_channel::<Job>();
     let (wake, wakes) = std_mpsc::sync_channel(1);
     let wake = WakeOnDrop(wake);
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
@@ -1737,7 +1755,7 @@ where
                 }
             };
             let encoder = PromptEncoder::spawn(tokenizer, wake.clone());
-            let (detok_tx, notice_rx, detok_thread) =
+            let (detok_tx, mut notice_rx, detok_thread) =
                 spawn_detok_thread(detok_tokenizer, Some(wake));
             let _ = ready_tx.send(Ok(()));
             let fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1747,7 +1765,7 @@ where
                     engine.as_mut(),
                     encoder,
                     &detok_tx,
-                    &notice_rx,
+                    &mut notice_rx,
                     GROUP_WAIT,
                 )
             })) {
@@ -3028,7 +3046,8 @@ mod tests {
     fn serial_detok_notice_aborts_never_finishing_engine() {
         let control = DetokControl::new(true);
         control.set_fail_token(Some(i32::from(b'X')));
-        let (detok_tx, notice_rx, detok_thread) = spawn_detok_thread(controlled(&control), None);
+        let (detok_tx, mut notice_rx, detok_thread) =
+            spawn_detok_thread(controlled(&control), None);
         let emits = Arc::new(AtomicUsize::new(0));
         let (job, mut events) = direct_job(Arc::new(AtomicBool::new(false)));
         let (done_tx, done_rx) = std_mpsc::channel();
@@ -3046,7 +3065,7 @@ mod tests {
                 &mut tokenizer,
                 &eos,
                 &detok_tx,
-                &notice_rx,
+                &mut notice_rx,
             );
             drop(detok_tx);
             let _ = done_tx.send(fatal);
@@ -4199,10 +4218,10 @@ mod tests {
     ) {
         let (wake, wakes) = std_mpsc::sync_channel(1);
         let wake = WakeOnDrop(wake);
-        let (detok_tx, notice_rx, detok_thread) =
+        let (detok_tx, mut notice_rx, detok_thread) =
             spawn_detok_thread(detok_tokenizer, Some(wake.clone()));
         let encoder = PromptEncoder::spawn(tokenizer, wake.clone());
-        let (tx, jobs_rx) = std_mpsc::channel::<Job>();
+        let (tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
         let jobs = Arc::new(WakingSender {
             tx,
             wake: Some(wake),
@@ -4215,7 +4234,7 @@ mod tests {
                 &mut engine,
                 encoder,
                 &detok_tx,
-                &notice_rx,
+                &mut notice_rx,
                 group_wait,
             );
             drop(detok_tx);
@@ -5047,10 +5066,10 @@ mod tests {
     #[test]
     fn failed_encoder_reports_unavailable_to_every_accepted_job() {
         let mut engine = mock_scheduler(FakeBatchBackend::default());
-        let (sender, inbox) = std_mpsc::channel::<Job>();
+        let (sender, inbox) = mpsc::unbounded_channel::<Job>();
         let (_wake, wakes) = std_mpsc::sync_channel(1);
         let (detok, _detok_rx) = std_mpsc::channel();
-        let (_notice_tx, notices) = std_mpsc::channel();
+        let (_notice_tx, mut notices) = mpsc::unbounded_channel();
         let (inputs, _worker) = std_mpsc::sync_channel(1);
         let (completed, outputs) = std_mpsc::sync_channel(1);
         drop(completed);
@@ -5071,7 +5090,7 @@ mod tests {
             &mut engine,
             encoder,
             &detok,
-            &notices,
+            &mut notices,
             GROUP_WAIT
         ));
         for mut reply in replies {
