@@ -30,7 +30,7 @@ else:
 MODEL = "qwen3.8-flash-next"
 CAP = 512
 TIMEOUT = 360
-DEPTH_CHARS = {"8k": 33000, "96k": 330000}
+DEPTH_CHARS = {"8k": 33000, "96k": 330000, "185k": 625000}
 MIXED_DEPTHS = ("short", "96k", "8k")
 MIXED_COUNTS = ((1, 1800), (80000, 110000), (6500, 11000))
 QUESTIONS = (
@@ -300,7 +300,7 @@ def main(argv=None):
     if args.execute and (args.doc is None or args.log is None or args.out is None):
         parser.error("--execute requires --doc, --log, and --out")
 
-    depths = ("mixed",) if args.mixed else tuple(args.depths or DEPTH_CHARS)
+    depths = ("mixed",) if args.mixed else tuple(args.depths or ("8k", "96k"))
     rounds = 1 if args.mixed else args.rounds or 3
     try:
         args.url = normalize_base_url(args.url).removesuffix("/v1")
@@ -317,7 +317,7 @@ def main(argv=None):
         if not args.log.is_file():
             raise StreamError(f"Live native log is not a regular file at {args.log}")
         document = args.doc.read_text(encoding="utf-8")
-        required_chars = max(DEPTH_CHARS.values()) if args.mixed else max(DEPTH_CHARS[d] for d in depths)
+        required_chars = DEPTH_CHARS["96k"] if args.mixed else max(DEPTH_CHARS[d] for d in depths)
         if len(document) < required_chars:
             raise StreamError(f"The selected workload requires at least {required_chars} characters, got {len(document)}")
         args.base_url = args.url + "/v1"

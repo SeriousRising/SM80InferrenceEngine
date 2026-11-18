@@ -24,7 +24,7 @@ QUESTIONS = (
     "Report the exact numbers and explain which tests support each result in detail.",
     "Compare the two graphics cards and the model serving experiments and explain how the timing data was collected.",
 )
-PREFIX_COUNTS = {5000: 1330, 33000: 8343, 330000: 96099}
+PREFIX_COUNTS = {5000: 1330, 33000: 8343, 330000: 96099, 625000: 184690}
 ROUND = "sm80-serve: batched MTP acceptance after 20 request-rounds: mean emitted 3.250 tokens/round"
 SSE_BODY = (
     b'data: {"choices":[{"index":0,"delta":{"content":"answer"}}]}\n\n'
@@ -402,6 +402,21 @@ class GroupReplayTests(unittest.TestCase):
                 self.assertIn("330000 characters", result.stderr)
                 self.assertEqual(self.server.requests, [])
                 self.assertFalse(self.out.exists())
+
+    def test_185k_group_requires_the_full_slice_and_sends_three_requests(self):
+        flags = ("--depths", "185k", "--rounds", "1", "--execute")
+        short = self.cli(*flags)
+        self.assertEqual(short.returncode, 1, short.stderr)
+        self.assertIn("625000 characters", short.stderr)
+        self.assertEqual(self.server.requests, [])
+
+        self.doc.write_text(self.document * 2)
+        result = self.cli(*flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(self.out.read_text())
+        self.assertEqual((row["depth"], row["trial"], row["shared"]), ("185k", 0, 184690))
+        self.assertEqual([b["ids_hash"] for b in row["branches"]],
+                         [digest(output_ids(i, 512)) for i in range(3)])
 
     def test_rejects_invalid_stream_or_log_without_a_receipt(self):
         for fault, error in (
