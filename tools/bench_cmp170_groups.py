@@ -41,7 +41,7 @@ QUESTIONS = (
 NATIVE_RECORD = re.compile(
     rb"sm80-serve request: status=(stop|length) prompt_tokens=(\d+) "
     rb"completion_tokens=(\d+) generated_ids=(\[[0-9, ]*\]) "
-    rb"detokenize_ms=[\d.]+ decode_calls=\d+ total_ms=[\d.]+ cached_tokens=(\d+)"
+    rb"detokenize_ms=\d+\.\d{3} decode_calls=\d+ total_ms=\d+\.\d{3} cached_tokens=(\d+)"
 )
 
 
@@ -80,8 +80,16 @@ def read_stream(url, body, prompt_count):
     first, last, finish, usage = None, None, None, None
     text = sha256()
     with urlopen(req, timeout=TIMEOUT) as response:
+        if response.status != 200:
+            raise StreamError(f"Expected HTTP 200 for the completion, received {response.status}")
+        media_type = response.headers.get_content_type()
+        if media_type != "text/event-stream":
+            raise StreamError(f"Expected text/event-stream for the completion, received {media_type}")
         for payload in sse_events(response):
             if payload == "[DONE]":
+                end = time.monotonic()
+                if response.read().strip():
+                    raise StreamError("Unexpected response data after [DONE]")
                 break
             event = json.loads(payload)
             if not isinstance(event, dict) or "error" in event:
@@ -113,7 +121,6 @@ def read_stream(url, body, prompt_count):
                     raise StreamError("Expected finish_reason stop or length")
         else:
             raise StreamError("Stream ended before [DONE]")
-    end = time.monotonic()
     if first is None or finish is None or usage is None:
         raise StreamError("Expected text, finish_reason, and usage before [DONE]")
 
@@ -133,10 +140,12 @@ def read_stream(url, body, prompt_count):
 
 def native_ids(data, streams):
     by_prompt_count = {}
-    for line in data.splitlines():
+    for line in data.splitlines(keepends=True):
         if not line.startswith(b"sm80-serve request:") and b"generated_ids=" not in line:
             continue
-        matched = NATIVE_RECORD.fullmatch(line)
+        if not line.endswith(b"\n"):
+            raise StreamError("Unterminated native generated_ids record in appended log")
+        matched = NATIVE_RECORD.fullmatch(line.removesuffix(b"\n").removesuffix(b"\r"))
         if matched is None:
             raise StreamError("Malformed native generated_ids record in appended log")
         finish, prompt, tokens, encoded, cached = matched.groups()
@@ -261,8 +270,9 @@ def main(argv=None):
         if not args.log.is_file():
             raise StreamError(f"Live native log is not a regular file at {args.log}")
         document = args.doc.read_text(encoding="utf-8")
-        if not document:
-            raise StreamError(f"Workload document is empty at {args.doc}")
+        required_chars = max(DEPTH_CHARS.values()) if args.mixed else max(DEPTH_CHARS[d] for d in depths)
+        if len(document) < required_chars:
+            raise StreamError(f"The selected workload requires at least {required_chars} characters, got {len(document)}")
         args.base_url = args.url + "/v1"
         args.timeout = TIMEOUT
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.out.parent) as receipt:

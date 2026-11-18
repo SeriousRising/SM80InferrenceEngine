@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Barrier, Lock, Thread
+from threading import Barrier, BrokenBarrierError, Lock, Thread
 import unittest
 
 
@@ -85,12 +85,17 @@ class NativeHandler(BaseHTTPRequestHandler):
         admitted.wait(4)
         try:
             self.stream(body, index, first_text, logged, logs)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenBarrierError, BrokenPipeError, ConnectionResetError):
             pass
 
     def reply(self, content_type):
-        self.send_response(200)
+        fault = self.server.fault if self.path == "/v1/chat/completions" else None
+        self.send_response(206 if fault == "partial HTTP status" else 200)
+        if fault == "wrong media type":
+            content_type = "text/plain"
         self.send_header("Content-Type", content_type)
+        if fault == "truncated transport":
+            self.send_header("Content-Length", "1000000")
         self.end_headers()
 
     def event(self, **event):
@@ -129,6 +134,8 @@ class NativeHandler(BaseHTTPRequestHandler):
             f"completion_tokens={count + (fault == 'log count')} generated_ids={encoded} "
             f"detokenize_ms=0.123 decode_calls=9 total_ms=1.234 cached_tokens={cached + (fault == 'log cached')}"
         )
+        if fault == "malformed duration":
+            log_line = log_line.replace("0.123", "0.1.2")
         with self.server.lock:
             logs[index] = [] if fault == "missing log" else [log_line] * (2 if fault == "duplicate log" else 1)
         logged.wait(4)
@@ -139,7 +146,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 print(ROUND, file=log)
                 for branch in reversed(range(3)):
                     for line in logs[branch]:
-                        print(line, file=log)
+                        print(line, file=log, end="" if branch == 0 and fault == "partial log line" else "\n")
         self.event(choices=[{"index": 2 if fault == "choice index" else 0, "delta": {},
                              "finish_reason": None if fault == "missing finish" else finish}])
         self.event(choices=[], usage=usage)
@@ -289,6 +296,16 @@ class GroupReplayTests(unittest.TestCase):
                 self.assertEqual([path for path, _ in self.server.requests], ["/tokenize"] * 3)
                 self.assertFalse(self.out.exists())
 
+    def test_short_document_is_rejected_before_tokenization(self):
+        self.doc.write_text(self.document[:300000])
+        for mode in (["--mixed"], []):
+            with self.subTest(mode=mode):
+                result = self.cli("--execute", *mode)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("330000 characters", result.stderr)
+                self.assertEqual(self.server.requests, [])
+                self.assertFalse(self.out.exists())
+
     def test_rejects_invalid_stream_or_log_without_a_receipt(self):
         for fault, error in (
             ("malformed", "Malformed native generated_ids"),
@@ -309,6 +326,11 @@ class GroupReplayTests(unittest.TestCase):
             ("choice index", "choice index 0"),
             ("missing finish", "usage object after finish"),
             ("missing done", "Stream ended before [DONE]"),
+            ("partial HTTP status", "Expected HTTP 200"),
+            ("wrong media type", "Expected text/event-stream"),
+            ("truncated transport", "IncompleteRead"),
+            ("malformed duration", "Malformed native generated_ids"),
+            ("partial log line", "Unterminated native generated_ids"),
         ):
             with self.subTest(fault=fault):
                 self.server.fault = fault
