@@ -8230,6 +8230,27 @@ fn batched_test_generator_sized<'ctx>(
     slots: Option<usize>,
     max_context: Option<usize>,
 ) -> generate::BatchedGenerator<'ctx, 'ctx> {
+    batched_test_generator_with_options(
+        ctx0,
+        ctx1,
+        peer,
+        ExecutorOptions {
+            final_head: true,
+            head_multi,
+            cuda_graph,
+            slots,
+            max_context,
+            ..ExecutorOptions::default()
+        },
+    )
+}
+
+fn batched_test_generator_with_options<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+    options: ExecutorOptions,
+) -> generate::BatchedGenerator<'ctx, 'ctx> {
     let package0 = hybrid_package_through(23, true);
     let package1 = rank1_package();
     let directory = kernels();
@@ -8242,9 +8263,9 @@ fn batched_test_generator_sized<'ctx>(
         &ExecutorOptions {
             pipeline_payload: true,
             qsa_kernels: Some(qsa.0.clone()),
-            cuda_graph,
-            slots,
-            max_context,
+            cuda_graph: options.cuda_graph,
+            slots: options.slots,
+            max_context: options.max_context,
             ..ple_options(&package0, &ple_dir)
         },
     )
@@ -8255,12 +8276,7 @@ fn batched_test_generator_sized<'ctx>(
         &directory,
         &ExecutorOptions {
             qsa_kernels: Some(qsa.0.clone()),
-            final_head: true,
-            head_multi,
-            cuda_graph,
-            slots,
-            max_context,
-            ..ExecutorOptions::default()
+            ..options
         },
     )
     .unwrap();
@@ -14927,8 +14943,8 @@ mod overlap_prefill {
         }
     }
 
-    /// Per request, each executor sees the same launches, peer copies,
-    /// uploads and device copies with and without the flag, the scheduler
+    /// Per-request traces match serial execution after accounting for
+    /// discarded middle predictions on rank 1. The scheduler
     /// emits the same events in the same steps, and all three executors
     /// hold the same committed positions whenever nothing is staged: one
     /// long request, a mix of requests that decode between prefill steps
@@ -15353,6 +15369,96 @@ mod overlap_prefill {
     }
 
     #[test]
+    fn public_prefill_drain_returns_middle_prediction() {
+        let mut generator = generator(true, true, false);
+        generator.set_overlap_prefill(true).unwrap();
+        let mut drafter =
+            batched_distinct_drafter_with(generator.rank1_executor().context, false).0;
+        let input = generate::PrefillStepInput {
+            request: generator.admit().unwrap(),
+            token_ids: &[2, 3],
+            absorb: Some(generate::PrefillAbsorb {
+                drafter: drafter.admit().unwrap(),
+                next_first: Some(4),
+                want_drafts: false,
+            }),
+        };
+        generator
+            .prefill_overlapped(Some(&mut drafter), &[input], true, DRAFTS)
+            .unwrap();
+        assert_eq!(
+            generator.prefill_drain(Some(&mut drafter), DRAFTS).unwrap(),
+            vec![(0, vec![])]
+        );
+    }
+
+    #[test]
+    fn discarded_middle_predictions_still_run_head_diagnostics() {
+        for check_topk in [false, true] {
+            mock::reset();
+            let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+            let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+            let mut generator = batched_test_generator_with_options(
+                &ctx0,
+                &ctx1,
+                true,
+                ExecutorOptions {
+                    final_head: true,
+                    head_multi: true,
+                    head_topk_check: check_topk,
+                    head_margins: !check_topk,
+                    ..ExecutorOptions::default()
+                },
+            );
+            generator.set_overlap_prefill(true).unwrap();
+            let mut drafter = batched_distinct_drafter_with(&ctx1, false).0;
+            let request = generator.admit().unwrap();
+            generator
+                .set_sampling(
+                    request,
+                    sample::Sampling {
+                        temperature: 0.75,
+                        ..sample::Sampling::GREEDY
+                    },
+                    8,
+                )
+                .unwrap();
+            let input = generate::PrefillStepInput {
+                request,
+                token_ids: &[2, 3],
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: drafter.admit().unwrap(),
+                    next_first: Some(4),
+                    want_drafts: false,
+                }),
+            };
+            generator
+                .prefill_overlapped(Some(&mut drafter), &[input], true, DRAFTS)
+                .unwrap();
+            let before = mock::downloads().len();
+            let result = generator.prefill_drain_inner(Some(&mut drafter), DRAFTS, true);
+            assert_eq!(
+                mock::downloads()[before..]
+                    .iter()
+                    .filter(|bytes| **bytes == VOCAB_SIZE * 2)
+                    .count(),
+                1
+            );
+            if check_topk {
+                // The mock emits duplicate zero IDs for tied logits.
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("lm_topk disagrees")
+                );
+            } else {
+                assert_eq!(result.unwrap(), vec![(0, vec![])]);
+            }
+        }
+    }
+
+    #[test]
     fn known_prefill_tokens_skip_only_the_middle_target_head() {
         let mut backend = graph_mtp_backend(true, true, true);
         let slots = [backend.admit().unwrap(), backend.admit().unwrap()];
@@ -15599,8 +15705,8 @@ mod overlap_prefill {
             Overlap,
             Drain,
         }
-        // Peer mode: only the worker copies peer-to-peer and downloads
-        // (rank 1's argmax), only the calling thread waits on an event.
+        // During peer overlap the worker copies the payload and downloads
+        // rank 1's multi rows. The calling thread waits on the copy event.
         // Host mode: either thread may hit the failing download or launch.
         let cases = [
             (false, Call::Stage, Operation::CopyDeviceToHost),

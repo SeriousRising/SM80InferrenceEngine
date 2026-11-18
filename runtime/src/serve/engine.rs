@@ -2296,7 +2296,7 @@ impl BatchBackend for BatchedMtpBackend {
 
     fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
         self.generator
-            .prefill_drain(Some(&mut self.drafter), self.draft_count)
+            .prefill_drain_inner(Some(&mut self.drafter), self.draft_count, true)
             .map(prefill_outcomes)
             .map_err(|e| ApiError::internal(e.to_string()))
     }

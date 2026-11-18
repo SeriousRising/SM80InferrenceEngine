@@ -949,6 +949,7 @@ impl PrefillOverlap {
 }
 
 struct PrefillRank1Job {
+    discard_middle_predictions: bool,
     pending: PendingPrefill,
     draft_count: usize,
     phase_timing: bool,
@@ -1022,7 +1023,8 @@ fn prefill_rank0_stage_on(
 /// (publishing its completion event through `copy_done` when given, so
 /// rank 0 can wait before reusing the payload rows), the rank-1 step and
 /// commit, and the drafter absorb: the serial path's device-1 sequence
-/// for these chunks. Returns each chunk's greedy next token and drafts.
+/// for these chunks. Returns each prediction and its drafts, substituting
+/// the known next input only when middle predictions may be discarded.
 /// On error every rank-1 pending step of the job is resolved before
 /// returning; the drafter resolves its own.
 fn prefill_rank1_finish(
@@ -1093,7 +1095,13 @@ fn prefill_rank1_finish(
     let known_tokens: Option<Vec<i32>> = pending
         .absorbs
         .as_ref()
-        .filter(|_| pending.flattened && drafter.is_some())
+        .filter(|_| {
+            job.discard_middle_predictions
+                && pending.flattened
+                && drafter.is_some()
+                && rank1.generation_logits.is_none()
+                && rank1.topk_check_logits.is_none()
+        })
         .and_then(|absorbs| {
             absorbs
                 .iter()
@@ -2279,11 +2287,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// completion event before its first launch, so it cannot overwrite
     /// the `streams_a` rows the copy is reading.
     ///
-    /// Per request, rank 0, rank 1 and the drafter each see exactly the
-    /// unflagged step and commit sequence; only the interleaving across
-    /// devices changes. The finished step's outcome is dropped: a step
-    /// whose token or drafts are needed is drained instead. Invalid
-    /// `inputs` are rejected with the staged step left in place. Until [`Self::prefill_drain`] or the next call finishes the staged
+    /// Each executor preserves per-request step and commit order. The worker
+    /// discards the previous outcome and may skip its head when all successor
+    /// tokens are known. Drain a step to read its prediction and drafts.
+    /// Invalid `inputs` leave the staged step in place. Until
+    /// [`Self::prefill_drain`] or the next call finishes the staged
     /// step, every other step, a fork, and a release of a staged request
     /// are rejected. On error nothing stays staged or pending.
     pub fn prefill_overlapped(
@@ -2329,6 +2337,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             return self.prefill_overlap.stage(staged);
         };
         let job = PrefillRank1Job {
+            discard_middle_predictions: true,
             pending: finish,
             draft_count,
             phase_timing: self.phase_timing,
@@ -2379,18 +2388,31 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     }
 
     /// Finishes the staged prefill step on this thread: its device-1 half
-    /// in serial order, with no rank-0 partner. Returns its next tokens
-    /// and drafts (empty when nothing is staged). On error nothing stays
-    /// staged or pending.
+    /// in serial order, with no rank-0 partner. Returns model predictions
+    /// and drafts even for unfinished prompts, or an empty vector when
+    /// nothing is staged. On error nothing stays staged or pending.
     pub fn prefill_drain(
         &mut self,
         drafter: Option<&mut BatchedMtpDrafter<'_>>,
         draft_count: usize,
     ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+        self.prefill_drain_inner(drafter, draft_count, false)
+    }
+
+    /// Serving discards predictions for unfinished prompts. When every
+    /// chunk has a known successor, the returned token may be that input.
+    /// Final and mixed batches return predictions. Drafts are unchanged.
+    pub(crate) fn prefill_drain_inner(
+        &mut self,
+        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        draft_count: usize,
+        discard_middle_predictions: bool,
+    ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
         let Some(pending) = self.prefill_overlap.take() else {
             return Ok(Vec::new());
         };
         let job = PrefillRank1Job {
+            discard_middle_predictions,
             pending,
             draft_count,
             phase_timing: self.phase_timing,
