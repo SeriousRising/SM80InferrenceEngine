@@ -2,6 +2,7 @@
 """Offline Qwen chat-template tokenization and detokenization for sm80-generate."""
 
 import argparse
+from array import array
 import json
 import os
 import re
@@ -72,7 +73,7 @@ class Markers:
     def message(self, message):
         return {k: v if k == "role" else self.value(v) for k, v in message.items()}
 
-    def encode(self, text):
+    def encode(self, text, prefix_cache=None):
         """Ids of rendered text: the template's markers as their ids, the rest as plain text."""
         ids = []
         for k, piece in enumerate(self.atoms.split(text) if self.atoms else [text]):
@@ -80,7 +81,8 @@ class Markers:
                 ids.append(self.ids[piece])
             elif piece:
                 piece = re.sub(SENT + "(.)", lambda m: self.back.get(m.group(1), m.group(0)), piece, flags=re.S)
-                ids += plain_encode(self.tokenizer, piece)
+                ids += (plain_encode(self.tokenizer, piece) if prefix_cache is None
+                        else prefix_cache.encode(piece, plain=True))
         return ids
 
 
@@ -102,6 +104,93 @@ def plain_encode(tokenizer, text):
         data["added_tokens"] = []
         plain = _PLAIN[id(tokenizer)] = Tokenizer.from_str(json.dumps(data))
     return plain.encode(text, add_special_tokens=False).ids
+
+
+# Both Qwen2 tokenizer implementations used with this checkpoint isolate the LF
+# before an ASCII letter. Some transformers versions reconstruct the Split from
+# the class, so check the running backend instead of the on-disk tokenizer.json.
+QWEN_SPLITS = {
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+}
+
+
+def supported_prefix_splits(config):
+    model = config["model"]
+    pre = config.get("pre_tokenizer") or {}
+    steps = pre.get("pretokenizers", [])
+    if pre.get("type") != "Sequence" or len(steps) != 2:
+        return False
+    split, byte_level = steps
+    return (
+        model.get("type") == "BPE" and model.get("dropout") is None
+        and config.get("normalizer") == {"type": "NFC"}
+        and config.get("padding") is None and config.get("truncation") is None
+        and split.get("type") == "Split" and split.get("behavior") == "Isolated" and split.get("invert") is False
+        and split.get("pattern", {}).get("Regex") in QWEN_SPLITS
+        and byte_level.get("type") == "ByteLevel" and byte_level.get("use_regex") is False
+        and byte_level.get("add_prefix_space") is False
+        and (config.get("post_processor") or {}).get("type") == "ByteLevel"
+        and all("\n" not in item["content"] and not any(item.get(key) for key in
+                ("lstrip", "rstrip", "single_word", "normalized")) for item in config["added_tokens"])
+    )
+
+
+def ascii_letter(char):
+    return "A" <= char <= "Z" or "a" <= char <= "z"
+
+
+class PromptEncodingCache:
+    """Two exact prefixes, local to one helper and one tokenizer."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.entries = []
+
+    @classmethod
+    def for_tokenizer(cls, tokenizer):
+        kind = type(tokenizer)
+        if kind.__name__ not in ("Qwen2Tokenizer", "Qwen2TokenizerFast") or not kind.__module__.startswith("transformers.models.qwen2."):
+            return None
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None or not supported_prefix_splits(json.loads(backend.to_str())):
+            return None
+        return cls(tokenizer)
+
+    def _ids(self, text, plain):
+        if plain:
+            return plain_encode(self.tokenizer, text)
+        return self.tokenizer(text, add_special_tokens=False, return_attention_mask=False)["input_ids"]
+
+    def encode(self, text, *, plain=False):
+        if not 10_240 < len(text) <= 1_048_576:
+            return self._ids(text, plain)
+        for i, (kind, prefix, ids) in enumerate(self.entries):
+            end = len(prefix)
+            if kind == plain and end < len(text) and ascii_letter(text[end]) and text.startswith(prefix):
+                self.entries.insert(0, self.entries.pop(i))
+                return ids.tolist() + self._ids(text[end:], plain)
+
+        # Leave room for the next question. In the supported Split, an LF
+        # belongs to the preceding punctuation/whitespace match; a letter
+        # after it starts a fresh match. NFC cannot span this boundary and
+        # none of the supported added tokens can contain or absorb the LF.
+        end = len(text) - 2048
+        minimum = max(8191, end - 16_384)
+        while end > minimum:
+            pos = text.rfind("\n", minimum, end)
+            if pos < 0:
+                break
+            if ascii_letter(text[pos + 1]):
+                prefix = text[:pos + 1]
+                ids = self._ids(prefix, plain)
+                suffix = self._ids(text[pos + 1:], plain)
+                if len(ids) <= 262_144:
+                    self.entries.insert(0, (plain, prefix, array("I", ids)))
+                    del self.entries[2:]
+                return ids + suffix
+            end = pos
+        return self._ids(text, plain)
 
 
 _TAG_IDS = {}
@@ -162,7 +251,7 @@ def parse_ids(text):
     return ids
 
 
-def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None):
+def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None, prefix_cache=None):
     kwargs = {"enable_thinking": False}
     if chat_template_kwargs is not None:
         if not isinstance(chat_template_kwargs, dict):
@@ -178,7 +267,7 @@ def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None):
         kwargs["tools"] = protected_tools if guard.changed else tools
     # Nothing replaced and no edge sentinel set: the call is exactly what it was before this guard.
     # A string that merely starts with ">" or ends with "<" takes the piecewise path; its ids are the same.
-    if not guard.changed:
+    if not guard.changed and prefix_cache is None:
         ids = tokenizer.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True, **kwargs
         )
@@ -187,7 +276,9 @@ def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None):
     text = tokenizer.apply_chat_template(
         protected, tokenize=False, add_generation_prompt=True, **kwargs
     )
-    return [int(item) for item in guard.encode(text)]
+    if not guard.changed:
+        return prefix_cache.encode(text)
+    return [int(item) for item in guard.encode(text, prefix_cache)]
 
 
 def valid_ids(value, allow_empty=False):
@@ -219,7 +310,7 @@ def valid_tools(value):
     return value
 
 
-def serve_one(tokenizer, line):
+def serve_one(tokenizer, line, prefix_cache=None):
     """One request line -> one response object (never raises)."""
     try:
         request = json.loads(line)
@@ -232,6 +323,7 @@ def serve_one(tokenizer, line):
                 valid_messages(request.get("messages")),
                 request.get("chat_template_kwargs"),
                 valid_tools(request.get("tools")),
+                prefix_cache,
             )
             if not ids:
                 raise ValueError("the templated prompt is empty")
@@ -253,11 +345,11 @@ def serve_one(tokenizer, line):
         return {"error": str(error)}
 
 
-def serve(tokenizer, stdin, stdout):
+def serve(tokenizer, stdin, stdout, prefix_cache=None):
     for line in stdin:
         if not line.strip():
             continue
-        print(json.dumps(serve_one(tokenizer, line), ensure_ascii=False), file=stdout, flush=True)
+        print(json.dumps(serve_one(tokenizer, line, prefix_cache), ensure_ascii=False), file=stdout, flush=True)
 
 
 def main():
@@ -272,7 +364,12 @@ def main():
 
         plain_encode(tokenizer, "")  # build the plain copy before the first request needs it
 
-        serve(tokenizer, sys.stdin, sys.stdout)
+        prefix_cache = None
+        if os.environ.get("SM80_TOKENIZER_PREFIX_CACHE") == "1":
+            prefix_cache = PromptEncodingCache.for_tokenizer(tokenizer)
+            print("tokenizer prompt encoding cache " + ("enabled" if prefix_cache else "unsupported by this tokenizer"),
+                  file=sys.stderr, flush=True)
+        serve(tokenizer, sys.stdin, sys.stdout, prefix_cache)
     elif args.prompt is not None:
         ids = encode_chat(tokenizer, [{"role": "user", "content": args.prompt}], None)
         print(json.dumps({"prompt_ids": ids}))
