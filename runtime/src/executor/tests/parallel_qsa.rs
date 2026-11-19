@@ -1088,6 +1088,8 @@ fn native_qsa_full80_flat_attention_falls_back_without_a_staged_proof() {
     let unproven = StagedStep {
         tokens: 80,
         qsa_contiguous_full80: false,
+        qsa_contiguous_pages: false,
+        qsa_uniform_five: false,
     };
     mock::clear_launches();
     executor.launch_qsa(3, 3, unproven, 1).unwrap();
@@ -1225,4 +1227,287 @@ fn native_qsa_full80_flat_attention_loader_rejects_wrong_abi_and_artifacts() {
     );
     std::fs::remove_file(&cubin).unwrap();
     assert!(matches!(load(), Err(ExecutorError::Io { path, .. }) if path == cubin));
+}
+
+fn decode_fast_pack(qsa: &Directory) -> Value {
+    let mut manifest = flat_attention_pack(qsa);
+    let path = qsa.0.join("manifest.json");
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let score_base = entries
+        .iter()
+        .find(|entry| entry["name"] == "qsa_index_scores")
+        .unwrap()
+        .clone();
+    let split_base = entries
+        .iter()
+        .find(|entry| entry["name"] == "qsa_attention_split")
+        .unwrap()
+        .clone();
+
+    let mut scores5 = score_base.clone();
+    let img5 = b"mock cubin for qsa_decode_scores5_direct";
+    std::fs::write(qsa.0.join("qsa_decode_scores5_direct.cubin"), img5).unwrap();
+    scores5["name"] = json!("qsa_decode_scores5_direct");
+    scores5["entry_symbol"] = json!("qsa_decode_scores5_direct_kernel");
+    scores5["cubin"] = json!("qsa_decode_scores5_direct.cubin");
+    scores5["sha256"] = json!(digest_hex(sha256(img5).as_bytes()));
+    scores5["grid"] = json!("(B, cdiv(N, 64), 1)");
+    scores5["shared_memory_bytes"] = json!(24576);
+    scores5["constexprs"]["HEADS_PAD"] = json!(32);
+    entries.push(scores5);
+
+    let mut scores1 = score_base;
+    let img1 = b"mock cubin for qsa_index_scores_direct";
+    std::fs::write(qsa.0.join("qsa_index_scores_direct.cubin"), img1).unwrap();
+    scores1["name"] = json!("qsa_index_scores_direct");
+    scores1["entry_symbol"] = json!("qsa_index_scores_direct_kernel");
+    scores1["cubin"] = json!("qsa_index_scores_direct.cubin");
+    scores1["sha256"] = json!(digest_hex(sha256(img1).as_bytes()));
+    scores1["grid"] = json!("(M, cdiv(N, 64), 1)");
+    scores1["shared_memory_bytes"] = json!(20480);
+    entries.push(scores1);
+
+    let mut split_direct = split_base;
+    let img_split = b"mock cubin for qsa_attention_split_direct";
+    std::fs::write(qsa.0.join("qsa_attention_split_direct.cubin"), img_split).unwrap();
+    split_direct["name"] = json!("qsa_attention_split_direct");
+    split_direct["entry_symbol"] = json!("qsa_attention_split_direct_kernel");
+    split_direct["cubin"] = json!("qsa_attention_split_direct.cubin");
+    split_direct["sha256"] = json!(digest_hex(sha256(img_split).as_bytes()));
+    split_direct["shared_memory_bytes"] = json!(40960);
+    split_direct["constexprs"]["DIRECT"] = json!(false);
+    entries.push(split_direct);
+
+    std::fs::write(path, manifest.to_string()).unwrap();
+    manifest
+}
+
+#[test]
+fn qsa_decode_fast_dispatches_direct_pages_packed5_and_bucketed_scores() {
+    assert_eq!(qsa::default_splits(5, 8192), 13);
+    assert_eq!(qsa::default_splits(20, 8192), 4);
+    assert_eq!(qsa::default_splits(40, 8192), 2);
+    assert_eq!(qsa::default_splits(80, 8192), 1);
+    assert_eq!(qsa::score_rows_fast(2048, 262_144, true, false), 4096);
+    assert_eq!(qsa::score_rows_fast(24_000, 262_144, true, false), 24_576);
+    assert_eq!(qsa::score_rows_fast(46_250, 262_144, true, false), 49_152);
+
+    let ctx = context();
+    let (directory, table, qsa_stock) = (kernels(), ple_directory(), qsa_kernels());
+    let package = hybrid_package();
+    // Missing decode-fast kernels must fail load cleanly when opted in.
+    let missing_err = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qsa_decode_fast: true,
+            ..hybrid_options(&package, &table, &qsa_stock)
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        missing_err.to_string().contains("--qsa-decode-fast"),
+        "{missing_err}"
+    );
+
+    let qsa_fast = qsa_kernels();
+    decode_fast_pack(&qsa_fast);
+    let options = ExecutorOptions {
+        slots: Some(8),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        cuda_graph: true,
+        qsa_decode_fast: true,
+        ..hybrid_options(&package, &table, &qsa_fast)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let reqs: Vec<Request> = (0..8).map(|_| executor.acquire().unwrap()).collect();
+    for &req in &reqs {
+        executor.initialize_fresh(req).unwrap();
+        executor.slots[req.slot_index()].position = 4095;
+    }
+
+    // c1 (1x5): packed-5 direct scorer with bucketed grid (1, 64, 1) instead of (5, 256, 1)
+    // and split-13 direct attention (matching baseline splits for bit-exactness),
+    // captured and replayed in a CUDA graph!
+    mock::clear_launches();
+    executor.step(&[decode(reqs[0], 5)]).unwrap();
+    let c1_launches = mock::launches();
+    assert!(
+        c1_launches
+            .iter()
+            .any(|l| { l.name == "qsa_decode_scores5_direct_kernel" && l.grid == [1, 64, 1] })
+    );
+    assert!(
+        c1_launches
+            .iter()
+            .any(|l| { l.name == "qsa_attention_split_direct_kernel" && l.grid == [5, 2, 13] })
+    );
+    executor.commit(reqs[0], 4).unwrap();
+    mock::clear_calls();
+    executor.step(&[decode(reqs[0], 5)]).unwrap();
+    assert!(mock::calls().contains(&Operation::GraphLaunch));
+    executor.commit(reqs[0], 4).unwrap();
+
+    // c8 (8x5): packed-5 direct scorer with grid (8, 64, 1) and direct 2-split attention.
+    let batch8: Vec<_> = reqs.iter().map(|&r| decode(r, 5)).collect();
+    mock::clear_launches();
+    executor.step(&batch8).unwrap();
+    let c8_launches = mock::launches();
+    assert!(
+        c8_launches
+            .iter()
+            .any(|l| { l.name == "qsa_decode_scores5_direct_kernel" && l.grid == [8, 64, 1] })
+    );
+    assert!(
+        c8_launches
+            .iter()
+            .any(|l| { l.name == "qsa_attention_split_direct_kernel" && l.grid == [40, 2, 2] })
+    );
+    for &r in &reqs {
+        executor.commit(r, 4).unwrap();
+    }
+
+    // 1x1 decode: single-row direct scorer.
+    mock::clear_launches();
+    executor.step(&[decode(reqs[0], 1)]).unwrap();
+    let c1_single = mock::launches();
+    assert!(
+        c1_single
+            .iter()
+            .any(|l| { l.name == "qsa_index_scores_direct_kernel" && l.grid == [1, 64, 1] })
+    );
+    executor.commit(reqs[0], 0).unwrap();
+
+    // Crossing a 4096-block visible boundary advances GraphKey.qsa_scores_tokens (4096 -> 8192)
+    // and captures a new graph bucket instead of replaying the smaller score grid.
+    executor.slots[reqs[0].slot_index()].position = 4096 * 4 + 100;
+    mock::clear_launches();
+    mock::clear_calls();
+    executor.step(&[decode(reqs[0], 5)]).unwrap();
+    let crossed_launches = mock::launches();
+    assert!(
+        crossed_launches
+            .iter()
+            .any(|l| { l.name == "qsa_decode_scores5_direct_kernel" && l.grid == [1, 128, 1] })
+    );
+    assert!(!mock::calls().contains(&Operation::GraphLaunch));
+    executor.commit(reqs[0], 4).unwrap();
+
+    // An unproven StagedStep (qsa_contiguous_pages: false) must NOT replay a captured
+    // direct-page graph and must fall back to the stock paged kernels.
+    let batch1 = [decode(reqs[0], 5)];
+    let mut staged = executor.stage_inputs(&batch1).unwrap();
+    staged.qsa_contiguous_pages = false;
+    staged.qsa_uniform_five = false;
+    mock::clear_launches();
+    mock::clear_calls();
+    executor.launch_step_graphed(&batch1, staged).unwrap();
+    let fallback_launches = mock::launches();
+    assert!(!mock::calls().contains(&Operation::GraphLaunch));
+    assert!(
+        fallback_launches
+            .iter()
+            .any(|l| l.name == "qsa_index_scores_kernel")
+    );
+    assert!(
+        fallback_launches
+            .iter()
+            .any(|l| l.name == "qsa_attention_kernel" && l.grid == [5, 2, 13])
+    );
+    assert!(
+        !fallback_launches
+            .iter()
+            .any(|l| l.name == "qsa_decode_scores5_direct_kernel"
+                || l.name == "qsa_attention_split_direct_kernel")
+    );
+}
+
+#[test]
+fn qsa_decode_fast_loader_rejects_wrong_abi_stage_and_corrupt_cubins() {
+    let ctx = context();
+    let (directory, table) = (kernels(), ple_directory());
+    let package = hybrid_package();
+    let load_with = |qsa_dir: &Directory| {
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                qsa_decode_fast: true,
+                ..hybrid_options(&package, &table, qsa_dir)
+            },
+        )
+    };
+
+    // Wrong num_stages on qsa_decode_scores5_direct must be rejected by strict manifest check.
+    {
+        let qsa_dir = qsa_kernels();
+        let mut manifest = decode_fast_pack(&qsa_dir);
+        let entry = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "qsa_decode_scores5_direct")
+            .unwrap();
+        entry["num_stages"] = json!(3);
+        std::fs::write(qsa_dir.0.join("manifest.json"), manifest.to_string()).unwrap();
+        assert!(load_with(&qsa_dir).is_err());
+    }
+
+    // Wrong HEADS_PAD constexpr on qsa_decode_scores5_direct must be rejected.
+    {
+        let qsa_dir = qsa_kernels();
+        let mut manifest = decode_fast_pack(&qsa_dir);
+        let entry = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "qsa_decode_scores5_direct")
+            .unwrap();
+        entry["constexprs"]["HEADS_PAD"] = json!(16);
+        std::fs::write(qsa_dir.0.join("manifest.json"), manifest.to_string()).unwrap();
+        assert!(load_with(&qsa_dir).is_err());
+    }
+
+    // Wrong DIRECT flag on qsa_attention_split_direct must be rejected.
+    {
+        let qsa_dir = qsa_kernels();
+        let mut manifest = decode_fast_pack(&qsa_dir);
+        let entry = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "qsa_attention_split_direct")
+            .unwrap();
+        entry["constexprs"]["DIRECT"] = json!(true);
+        std::fs::write(qsa_dir.0.join("manifest.json"), manifest.to_string()).unwrap();
+        assert!(load_with(&qsa_dir).is_err());
+    }
+
+    // Corrupted cubin hash on qsa_index_scores_direct must be rejected.
+    {
+        let qsa_dir = qsa_kernels();
+        decode_fast_pack(&qsa_dir);
+        std::fs::write(qsa_dir.0.join("qsa_index_scores_direct.cubin"), b"corrupt").unwrap();
+        assert!(load_with(&qsa_dir).is_err());
+    }
+
+    // Empty cubin on qsa_attention_split_direct must be rejected even with matching hash.
+    {
+        let qsa_dir = qsa_kernels();
+        let mut manifest = decode_fast_pack(&qsa_dir);
+        std::fs::write(qsa_dir.0.join("qsa_attention_split_direct.cubin"), b"").unwrap();
+        let entry = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "qsa_attention_split_direct")
+            .unwrap();
+        entry["sha256"] = json!(digest_hex(sha256(b"").as_bytes()));
+        std::fs::write(qsa_dir.0.join("manifest.json"), manifest.to_string()).unwrap();
+        assert!(load_with(&qsa_dir).is_err());
+    }
 }

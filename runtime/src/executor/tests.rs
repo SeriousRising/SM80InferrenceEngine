@@ -13626,7 +13626,17 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
         };
         let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
         let request = executor.acquire().unwrap();
-        executor.graph_key(&[decode(request, 5)], 5).unwrap()
+        executor
+            .graph_key(
+                &[decode(request, 5)],
+                StagedStep {
+                    tokens: 5,
+                    qsa_contiguous_full80: false,
+                    qsa_contiguous_pages: false,
+                    qsa_uniform_five: false,
+                },
+            )
+            .unwrap()
     };
     let cublas = key_for(SmallGemm::Cublas);
     assert_eq!(cublas.small_gemm, SmallGemm::Cublas);

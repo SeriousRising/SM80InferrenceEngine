@@ -137,6 +137,7 @@ pub const ENGINE_USAGE: &str = "\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
  --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
+ --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
 
 impl EngineConfig {
@@ -153,6 +154,7 @@ impl EngineConfig {
             "--kernel-timing" => self.options.kernel_timing = true,
             "--phase-timing" => self.phase_timing = true,
             "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
+            "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--rank0-package"
             | "--rank1-package"

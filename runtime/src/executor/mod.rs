@@ -757,6 +757,10 @@ pub struct ExecutorOptions {
     /// Worst elements kept per (mode, layer, output) in the dump; 0 means
     /// [`dump::DEFAULT_TOP`].
     pub dump_worst_top: usize,
+    /// Unit P4a opt-in QSA decode fast path (`--qsa-decode-fast`): contiguous
+    /// direct-page split/direct attention, packed-5 compressed-key scorer,
+    /// and bucketed decode score grid (preserves `default_splits` for bit-exactness).
+    pub qsa_decode_fast: bool,
 }
 
 /// One head row's top-2 margin: the largest and second-largest logits
@@ -1942,6 +1946,10 @@ struct GraphKey {
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
     qsa_selector: qsa::Selector,
+    /// Proof-carrying `--qsa-decode-fast` flags: an unproven `StagedStep` can never
+    /// replay a graph captured with direct-page or packed-5 kernels.
+    qsa_contiguous_pages: bool,
+    qsa_uniform_five: bool,
 }
 
 /// `lm_topk`'s outputs, `[MAX_FLAT_ROWS, TOP_K_MAX]` each, and the pinned
@@ -1987,6 +1995,8 @@ impl StepKind {
 struct StagedStep {
     tokens: u32,
     qsa_contiguous_full80: bool,
+    qsa_contiguous_pages: bool,
+    qsa_uniform_five: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2130,6 +2140,7 @@ pub struct Layer0Executor<'ctx> {
     cuda_graph: bool,
     hc_kernels: HcKernels,
     gdn_kernels: GdnKernels,
+    qsa_decode_fast: bool,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
@@ -2944,6 +2955,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if let Some((directory, manifest, parallel)) = qsa_manifest {
             load_qsa_kernels(ctx, directory, &manifest, &mut functions, &mut kernels)?;
+            if options.qsa_decode_fast {
+                for required in qsa::DECODE_FAST_KERNEL_NAMES
+                    .into_iter()
+                    .chain([qsa::FULL80_ATTENTION])
+                {
+                    if !kernels.contains_key(required) {
+                        return Err(ExecutorError::Manifest(format!(
+                            "--qsa-decode-fast requires {required} in --qsa-kernels \
+                             (build with tools/build_kernels.py --qsa-base ... --decode-fast)"
+                        )));
+                    }
+                }
+            }
             if std::env::var_os("SM80_QSA_FULL80_DIAGNOSTIC").is_some() {
                 let scratch = qsa.as_ref().expect("QSA scratch");
                 scratch
@@ -3099,6 +3123,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 cuda_graph: options.cuda_graph,
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
+                qsa_decode_fast: options.qsa_decode_fast,
                 qkvz_bf16: options
                     .qkvz_bf16
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
@@ -4943,10 +4968,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// The bucket `batch` launches under, or None when graphs are off or the requests do
     /// not all carry the same token count (those steps stay eager). `stage_inputs` has
     /// already run, so the QSA host scalars match what `launch_step` recomputes.
-    fn graph_key(&self, batch: &[DecodeRequest], tokens: u32) -> Option<GraphKey> {
+    fn graph_key(&self, batch: &[DecodeRequest], staged: StagedStep) -> Option<GraphKey> {
         if !self.cuda_graph || self.step_kind.get().is_prefill() {
             return None;
         }
+        let tokens = staged.tokens;
         let tokens_per_request = batch[0].token_count();
         if batch
             .iter()
@@ -4957,15 +4983,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         let (qsa_splits, qsa_scores_tokens, qsa_selector) = match &self.qsa {
             Some(qsa) => {
                 let max_visible = qsa::visible_blocks(qsa.max_position);
-                (
-                    qsa::default_splits(tokens, qsa.max_position),
-                    if max_visible as usize > BLOCK_TOPK {
-                        qsa.max_context as u32 / COMPRESS_RATIO as u32
+                let splits = qsa::default_splits(tokens, qsa.max_position);
+                let scores_tokens = if max_visible as usize > BLOCK_TOPK {
+                    if self.qsa_decode_fast {
+                        qsa::score_rows_fast(max_visible, qsa.max_context as u32, true, false)
                     } else {
-                        0
-                    },
-                    qsa.selector(self.step_kind.get()),
-                )
+                        qsa.max_context as u32 / COMPRESS_RATIO as u32
+                    }
+                } else {
+                    0
+                };
+                (splits, scores_tokens, qsa.selector(self.step_kind.get()))
             }
             None => (0, 0, qsa::Selector::Single),
         };
@@ -4982,6 +5010,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_splits,
             qsa_scores_tokens,
             qsa_selector,
+            qsa_contiguous_pages: self.qsa_decode_fast && staged.qsa_contiguous_pages,
+            qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
         })
     }
 
@@ -5007,7 +5037,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         staged: StagedStep,
     ) -> Result<(), ExecutorError> {
         let result = self.launch_step_graphed_inner(batch, staged);
-        if result.is_ok() && self.graph_key(batch, staged.tokens).is_some() {
+        if result.is_ok() && self.graph_key(batch, staged).is_some() {
             let counts = self.graph_steps.entry(batch.len() as u32).or_default();
             if self.last_graph.borrow().replay {
                 counts.replayed += 1;
@@ -5024,11 +5054,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         staged: StagedStep,
     ) -> Result<(), ExecutorError> {
         *self.last_graph.borrow_mut() = GraphStepInfo::default();
-        let Some(key) = self.graph_key(batch, staged.tokens) else {
+        let Some(key) = self.graph_key(batch, staged) else {
             return self.launch_step(staged, batch.len() as u32, false);
         };
         let staged = StagedStep {
             qsa_contiguous_full80: false,
+            qsa_contiguous_pages: self.qsa_decode_fast && staged.qsa_contiguous_pages,
+            qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
             ..staged
         };
         if let Some(exec) = self.graphs.get(&key) {
@@ -5243,6 +5275,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.staging.ones.as_mut_slice()?[..lengths.ones].fill(1);
         let qsa_started = Instant::now();
         let mut qsa_contiguous_full80 = false;
+        let mut qsa_contiguous_pages = false;
+        let mut qsa_uniform_five = false;
         if let Some(qsa) = &mut self.qsa {
             let pages = qsa.max_context / PAGE;
             let mut token = 0;
@@ -5280,8 +5314,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &qsa.page_table,
                 batch.len() * pages,
             )?;
-            // The single compact request row maps logical page i to slot * pages + i.
-            // Carry the proof only after enqueueing that row on the launch stream.
+            // Every compact request row maps logical page i to slot * pages + i.
+            // Carry the proof only after enqueueing those rows on the launch stream.
+            qsa_contiguous_pages = true;
+            qsa_uniform_five = batch.iter().all(|decode| decode.token_count() == 5);
             qsa_contiguous_full80 = self.step_kind.get().is_prefill()
                 && batch.len() == 1
                 && token == qsa::FULL80_ROWS as usize;
@@ -5436,6 +5472,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(StagedStep {
             tokens: compact as u32,
             qsa_contiguous_full80,
+            qsa_contiguous_pages,
+            qsa_uniform_five,
         })
     }
 
@@ -6469,7 +6507,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             cuda_graph: self.cuda_graph,
         };
         let selector = scratch.selector(self.step_kind.get());
-        for op in qsa::attention_ops(&step)? {
+        for op in qsa::attention_ops_with_fast(&step, self.qsa_decode_fast)? {
             let qsa::Op::Launch {
                 kernel,
                 m,
@@ -6530,9 +6568,29 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "qsa_index_scores" if step.prefill && m == qsa::FULL80_ROWS && b == 1 => {
                     Some((qsa::FULL80_SCORES, &scratch.report_full80_score))
                 }
+                "qsa_index_scores"
+                    if self.qsa_decode_fast
+                        && !step.prefill
+                        && staged.qsa_contiguous_pages
+                        && staged.qsa_uniform_five =>
+                {
+                    Some((qsa::DECODE_FAST_SCORES5, &scratch.report_full80_score))
+                }
+                "qsa_index_scores" if self.qsa_decode_fast && staged.qsa_contiguous_pages => {
+                    Some((qsa::DECODE_FAST_SCORES, &scratch.report_full80_score))
+                }
                 // The planner emits qsa_attention only for the direct, one-split layout.
-                "qsa_attention" if staged.qsa_contiguous_full80 => {
+                "qsa_attention"
+                    if staged.qsa_contiguous_full80
+                        || (self.qsa_decode_fast && staged.qsa_contiguous_pages) =>
+                {
                     Some((qsa::FULL80_ATTENTION, &scratch.report_full80_attention))
+                }
+                "qsa_attention_split" if self.qsa_decode_fast && staged.qsa_contiguous_pages => {
+                    Some((
+                        qsa::DECODE_FAST_ATTENTION_SPLIT,
+                        &scratch.report_full80_attention,
+                    ))
                 }
                 _ => None,
             };
@@ -8283,6 +8341,9 @@ fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), Executo
         qsa::SELECT_PACK,
         qsa::FULL80_SCORES,
         qsa::FULL80_ATTENTION,
+        qsa::DECODE_FAST_SCORES5,
+        qsa::DECODE_FAST_SCORES,
+        qsa::DECODE_FAST_ATTENTION_SPLIT,
     ];
     let manifest = KernelManifest::parse_with_strict_kernels(&text, &strict)?;
     for spec in &manifest.kernels {
@@ -8324,6 +8385,8 @@ fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), Executo
             check_full80_qsa_spec(spec, &manifest)?;
         } else if spec.name == qsa::FULL80_ATTENTION {
             check_flat_qsa_spec(spec, &manifest)?;
+        } else if qsa::DECODE_FAST_KERNEL_NAMES.contains(&spec.name.as_str()) {
+            check_decode_fast_qsa_spec(spec, &manifest)?;
         }
         if qsa_expected_arguments(&spec.name).is_some() {
             for build in std::iter::once(spec).chain(&spec.variants) {
@@ -8435,6 +8498,73 @@ fn check_flat_qsa_spec(spec: &KernelSpec, manifest: &KernelManifest) -> Result<(
     Ok(())
 }
 
+fn check_decode_fast_qsa_spec(
+    spec: &KernelSpec,
+    manifest: &KernelManifest,
+) -> Result<(), ExecutorError> {
+    let (cubin, symbol, grid, constants) = match spec.name.as_str() {
+        qsa::DECODE_FAST_SCORES5 => (
+            "qsa_decode_scores5_direct.cubin",
+            "qsa_decode_scores5_direct_kernel",
+            "(B, cdiv(N, 64), 1)",
+            BTreeMap::from([
+                ("INDEX_HEADS".to_owned(), qsa::INDEX_HEADS as u32),
+                ("HEADS_PAD".to_owned(), 32),
+                ("D".to_owned(), INDEX_DIM as u32),
+                ("RATIO".to_owned(), COMPRESS_RATIO as u32),
+                ("PAGE".to_owned(), PAGE as u32),
+                ("BLOCK_N".to_owned(), 64),
+            ]),
+        ),
+        qsa::DECODE_FAST_SCORES => (
+            "qsa_index_scores_direct.cubin",
+            "qsa_index_scores_direct_kernel",
+            "(M, cdiv(N, 64), 1)",
+            BTreeMap::from([
+                ("INDEX_HEADS".to_owned(), qsa::INDEX_HEADS as u32),
+                ("HEADS_PAD".to_owned(), 16),
+                ("D".to_owned(), INDEX_DIM as u32),
+                ("RATIO".to_owned(), COMPRESS_RATIO as u32),
+                ("PAGE".to_owned(), PAGE as u32),
+                ("BLOCK_N".to_owned(), 64),
+            ]),
+        ),
+        qsa::DECODE_FAST_ATTENTION_SPLIT => (
+            "qsa_attention_split_direct.cubin",
+            "qsa_attention_split_direct_kernel",
+            "(M, 2, N)",
+            BTreeMap::from([
+                ("BLOCK_M".to_owned(), 16),
+                ("BLOCK_N".to_owned(), 32),
+                ("D".to_owned(), qsa::HEAD_DIM as u32),
+                ("DIRECT".to_owned(), 0),
+                ("HEADS".to_owned(), qsa::NUM_HEADS as u32),
+                ("KV_HEADS".to_owned(), qsa::KV_HEADS as u32),
+                ("PAGE".to_owned(), PAGE as u32),
+                ("QKV_STRIDE".to_owned(), qsa::QKV_INDEX_ROWS as u32),
+                ("SEL_STRIDE".to_owned(), SELECTION_STRIDE as u32),
+            ]),
+        ),
+        _ => unreachable!(),
+    };
+    if spec.cubin != cubin
+        || spec.entry_symbol != symbol
+        || spec.grid != Grid::parse(grid)?
+        || spec.num_warps != 4
+        || spec.shared_memory_bytes == 0
+        || spec.shared_memory_bytes > 48 * 1024
+        || spec.constexprs != constants
+        || !spec.variants.is_empty()
+        || !unique_qsa_cubin(spec, manifest)
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid decode-fast QSA launch ABI for {}",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
 fn unique_qsa_cubin(spec: &KernelSpec, manifest: &KernelManifest) -> bool {
     manifest
         .kernels
@@ -8456,7 +8586,8 @@ fn load_qsa_kernels<'ctx>(
     let names = QSA_KERNEL_NAMES
         .into_iter()
         .chain(qsa::PARALLEL_KERNEL_NAMES)
-        .chain([qsa::FULL80_SCORES, qsa::FULL80_ATTENTION]);
+        .chain([qsa::FULL80_SCORES, qsa::FULL80_ATTENTION])
+        .chain(qsa::DECODE_FAST_KERNEL_NAMES);
     let specs = names.filter_map(|name| manifest.kernels.iter().find(|spec| spec.name == name));
     for mut spec in specs.cloned() {
         let name = spec.name.as_str();
@@ -8468,7 +8599,8 @@ fn load_qsa_kernels<'ctx>(
             })?;
             if image.is_empty()
                 && (qsa::PARALLEL_KERNEL_NAMES.contains(&name)
-                    || matches!(name, qsa::FULL80_SCORES | qsa::FULL80_ATTENTION))
+                    || matches!(name, qsa::FULL80_SCORES | qsa::FULL80_ATTENTION)
+                    || qsa::DECODE_FAST_KERNEL_NAMES.contains(&name))
             {
                 return Err(ExecutorError::Manifest(format!("empty cubin for {name}")));
             }
