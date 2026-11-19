@@ -155,7 +155,7 @@ direct launch and proof that the staged pages are contiguous. Set
 `SM80_QSA_FULL80_DIAGNOSTIC=1` to log the first enqueue of each selected
 kernel per executor. To roll back, drain and stop the trial process, then
 restart the retained native launch with its original binary, flags, and
-`--qsa-kernels` directory. Serving qualification is pending.
+`--qsa-kernels` directory. With both entries enabled, five matched cold groups per depth improved against both stock processes on the CMP pair. Median paired first-text reductions were 6.91–7.13% at 96k and 8.43–8.57% at 185k. [Five-process serving trial](cold-shared-prefill-2026-11-19.md#cold-serving-with-the-two-qsa-kernels)
 
 ## GPU window steps (not run)
 
