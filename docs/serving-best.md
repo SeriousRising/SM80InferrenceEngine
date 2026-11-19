@@ -82,3 +82,8 @@ copies, MTP4 and two retained prefixes. With the parallel QSA pack, a single
 cached client reached 120.6 output tokens/s at 96k and 126.7 at 185k. The
 report also measures stream continuity during prompt encoding and the cost
 of reusing a long document across questions. [Measured configuration and results](cmp170-native-2026-11-18.md) · [Opt-in kernel build and rollback](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41)
+
+For synchronized groups that revisit the same document, pass
+`--group-prefix-cache` alongside `--prefix-cache 2`. With three clients
+at 96k, first streamed text on later visits moved from 68.48 to 1.02 s.
+[Group results and cold controls](shared-prefill-2026-11-19.md)

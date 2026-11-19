@@ -65,6 +65,8 @@ pub struct EngineConfig {
     pub lookup_shadow: bool,
     /// `sm80-serve --draft-sampling` (docs/sampling.md).
     pub draft_sampling: bool,
+    /// `sm80-serve --group-prefix-cache` (docs/prefix-cache.md).
+    pub group_prefix_cache: bool,
     /// `sm80-serve --tool-call-header-newline` (docs/native-serve.md).
     pub tool_call_header_newline: bool,
     /// `--thinking-budget N` (`sm80-serve` only); None is off.
@@ -99,6 +101,7 @@ impl Default for EngineConfig {
             check_topk: false,
             lookup_shadow: false,
             draft_sampling: false,
+            group_prefix_cache: false,
             tool_call_header_newline: false,
             thinking_budget: None,
             gemm: "triton".to_owned(),
@@ -1147,6 +1150,16 @@ pub trait BatchedEngine {
         members: Vec<GroupMember>,
         shared_prefixes: &[usize],
     ) -> Result<(), ApiError>;
+    /// Like `submit_group`, returning the number of previously cached prompt
+    /// tokens supplied to each member.
+    fn submit_group_cached(
+        &mut self,
+        members: Vec<GroupMember>,
+        shared_prefixes: &[usize],
+    ) -> Result<usize, ApiError> {
+        self.submit_group(members, shared_prefixes)?;
+        Ok(0)
+    }
     /// Releases the request's slots; unknown ids are a no-op.
     fn cancel(&mut self, id: u64) -> Result<(), ApiError>;
     fn is_idle(&self) -> bool;
@@ -2773,6 +2786,7 @@ const PREFIX_CACHE_LOG_INTERVAL: u64 = 16;
 /// At most `limit` retained prefixes, least recently used first.
 struct PrefixCache<S> {
     limit: usize,
+    groups: bool,
     entries: Vec<RetainedPrefix<S>>,
     stats: PrefixCacheStats,
 }
@@ -3041,6 +3055,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             groups: Vec::new(),
             prefix_cache: PrefixCache {
                 limit: 0,
+                groups: false,
                 entries: Vec::new(),
                 stats: PrefixCacheStats::default(),
             },
@@ -3118,6 +3133,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self
     }
 
+    /// Lets start groups use and populate the same retained prefixes.
+    pub fn with_group_prefix_cache(mut self, enabled: bool) -> Self {
+        self.prefix_cache.groups = enabled;
+        self
+    }
+
     pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
         self.prefix_cache.stats
     }
@@ -3177,8 +3198,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
     /// Where the request's prefill stops for now: the shared-prefix cut
     /// while its slot still has to be forked, the position of a copy it
-    /// owes the prefix cache, else the prompt's end. Only ungrouped
-    /// requests owe copies.
+    /// owes the prefix cache, else the prompt's end.
     fn prefill_limit(&self, request: &SchedRequest<B::Slot>) -> usize {
         if let SchedPhase::Prefilling {
             retain_at: Some(at),
@@ -3199,6 +3219,24 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self.requests.len() + unforked
     }
 
+    fn fork_cached(&mut self, index: usize) -> Result<Option<(B::Slot, usize, bool)>, ApiError> {
+        // A fork cannot run behind a staged prefill step. The staged
+        // chunks are mid-prompt, so the drain emits nothing.
+        self.backend.prefill_drain()?;
+        let entry = self.prefix_cache.entries.remove(index);
+        let forked = self.backend.fork(entry.slot);
+        let position = entry.tokens.len() - 1;
+        let shared = entry.shared;
+        self.prefix_cache.entries.push(entry);
+        match forked {
+            Ok(slot) => Ok(Some((slot, position, shared))),
+            Err(error) => {
+                eprintln!("sm80-serve: prefix cache fork failed: {error}");
+                Ok(None)
+            }
+        }
+    }
+
     /// An ungrouped request's slot, cached row count and cut for a new copy.
     fn admit_cached(
         &mut self,
@@ -3209,22 +3247,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
         let at = prefix_cut(&[prompt], &[prompt.len()], self.prefill_chunk);
         let cut = if let Some(index) = self.prefix_cache.deepest(prompt) {
-            // A fork cannot run behind a staged prefill step. The staged
-            // chunks are mid-prompt, so the drain emits nothing.
-            self.backend.prefill_drain()?;
-            let entry = self.prefix_cache.entries.remove(index);
-            let forked = self.backend.fork(entry.slot);
-            let position = entry.tokens.len() - 1;
-            // Preserve the shared cut for siblings one chunk farther on.
-            // Farther extensions still leave their own deeper copy.
-            let shared = entry.shared && position + self.prefill_chunk == at;
-            self.prefix_cache.entries.push(entry);
-            match forked {
-                Ok(slot) => {
-                    self.prefix_cache.count_lookup(true);
-                    return Ok((slot, position, (position < at && !shared).then_some(at)));
-                }
-                Err(error) => eprintln!("sm80-serve: prefix cache fork failed: {error}"),
+            if let Some((slot, position, shared)) = self.fork_cached(index)? {
+                // Preserve the shared cut for siblings one chunk farther on.
+                let keep_shared = shared && position + self.prefill_chunk == at;
+                self.prefix_cache.count_lookup(true);
+                return Ok((
+                    slot,
+                    position,
+                    (position < at && !keep_shared).then_some(at),
+                ));
             }
             at
         } else {
@@ -3253,9 +3284,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     prefilled,
                     retain_at: None,
                 };
-                let (source, tokens) = (request.slot, request.prompt[..=at].to_vec());
                 // The ordinary cut always leaves at most one chunk.
-                let shared = request.prompt.len() - at > self.prefill_chunk;
+                let longer_tail = request.prompt.len() - at > self.prefill_chunk;
+                let (id, source, tokens) =
+                    (request.id, request.slot, request.prompt[..=at].to_vec());
+                let shared = longer_tail || self.in_group(id);
                 self.retain(source, tokens, shared)?;
             }
         }
@@ -3743,6 +3776,22 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             // pipelined group must finish first (see
             // `drain_mtp_pipeline` for the admission-burst cost).
             self.drain_mtp_pipeline(None, events)?;
+            // An exact hit is at its fork boundary before its first
+            // prefill and must fork before any suffix rows are packed.
+            if self.prefix_cache.groups
+                && self.groups.iter().any(|group| {
+                    !group.unforked.is_empty()
+                        && self.requests.iter().any(|request| {
+                            request.id == group.members[0] && request.prefilled() == Some(group.cut)
+                        })
+                })
+            {
+                self.backend.prefill_drain()?;
+                self.advance_groups(events)?;
+                if !self.requests.iter().any(SchedRequest::is_prefilling) {
+                    return Ok(());
+                }
+            }
             if self.batched_prefill || self.backend.prefill_overlap_enabled() {
                 self.step_prefill_batch(events)?;
                 self.retain_prefixes()?;
@@ -3933,6 +3982,15 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         members: Vec<GroupMember>,
         shared_prefixes: &[usize],
     ) -> Result<(), ApiError> {
+        self.submit_group_cached(members, shared_prefixes)
+            .map(|_| ())
+    }
+
+    fn submit_group_cached(
+        &mut self,
+        members: Vec<GroupMember>,
+        shared_prefixes: &[usize],
+    ) -> Result<usize, ApiError> {
         if members.is_empty()
             || members
                 .iter()
@@ -3955,6 +4013,19 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             .map(|member| member.prompt_ids.as_slice())
             .collect();
         let cut = prefix_cut(&prompts, shared_prefixes, self.prefill_chunk);
+        let cache_group =
+            self.prefix_cache.groups && self.prefix_cache.limit > 0 && members.len() > 1 && cut > 0;
+        let (mut cached_slot, cached) = if cache_group {
+            // Every member agrees through the cut's lookahead token.
+            let hit = match self.prefix_cache.deepest(&prompts[0][..=cut]) {
+                Some(index) => self.fork_cached(index)?,
+                None => None,
+            };
+            self.prefix_cache.count_lookup(hit.is_some());
+            hit.map_or((None, 0), |(slot, position, _)| (Some(slot), position))
+        } else {
+            (None, 0)
+        };
         let mut unforked = members;
         let fresh: Vec<_> = unforked
             .drain(..if cut > 0 { 1 } else { unforked.len() })
@@ -3966,7 +4037,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         });
         let index = self.groups.len() - 1;
         for member in fresh {
-            let slot = match self.backend.admit() {
+            let slot = match cached_slot.take().map_or_else(|| self.backend.admit(), Ok) {
                 Ok(slot) => slot,
                 Err(error) => {
                     let _ = self.fail_group(index, None, &mut Vec::new());
@@ -3978,15 +4049,20 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                 return Err(error);
             }
             self.groups[index].members.push(member.id);
-            self.requests.push(SchedRequest::new(
+            let mut request = SchedRequest::new(
                 member.id,
                 slot,
                 member.prompt_ids,
                 member.max_tokens,
                 self.think_close(member.thinking),
-            ));
+            );
+            request.phase = SchedPhase::Prefilling {
+                prefilled: cached,
+                retain_at: (cache_group && cached < cut).then_some(cut),
+            };
+            self.requests.push(request);
         }
-        Ok(())
+        Ok(cached)
     }
 
     fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
@@ -4099,6 +4175,7 @@ pub fn native_batched_engine(
                 )
                 .with_batched_prefill(batched_prefill)
                 .with_prefix_cache(prefix_cache)
+                .with_group_prefix_cache(config.group_prefix_cache)
                 .with_lookup_shadow(config.lookup_shadow)
                 .with_tool_call_header_newline(header)
                 .with_thinking_budget(budget),
@@ -4116,6 +4193,7 @@ pub fn native_batched_engine(
                 )
                 .with_batched_prefill(batched_prefill)
                 .with_prefix_cache(prefix_cache)
+                .with_group_prefix_cache(config.group_prefix_cache)
                 .with_tool_call_header_newline(header)
                 .with_thinking_budget(budget),
             ))
@@ -8504,6 +8582,259 @@ mod tests {
             assert_eq!(with_cache.3, 0);
             assert_eq!(with_cache.4, PrefixCacheStats::default());
         }
+    }
+
+    #[test]
+    fn group_prefix_cache_reuses_full_cut_for_greedy_and_seeded_groups() {
+        for (mode, overlap) in cache_modes() {
+            for samplings in [[Sampling::GREEDY; 3], [warm(1), warm(2), warm(3)]] {
+                let mut cached = cache_scheduler(3, mode, overlap, 2).with_group_prefix_cache(true);
+                let mut control = cache_scheduler(3, mode, overlap, 2);
+                let mut prompts = branch_prompts(23, 3);
+                for expected_cached in [0, 20] {
+                    let members = || {
+                        let mut members = group_of(&prompts, &[64, 1, 17]);
+                        for (member, sampling) in members.iter_mut().zip(samplings) {
+                            member.sampling = sampling;
+                        }
+                        members
+                    };
+                    let rows_before = cached.backend().prefill_log.len();
+                    let control_rows_before = control.backend().prefill_log.len();
+                    let rounds_before = cached.backend().round_accepts.len();
+                    let control_rounds_before = control.backend().round_accepts.len();
+                    assert_eq!(control.submit_group_cached(members(), &[23]).unwrap(), 0);
+                    assert_eq!(
+                        cached.submit_group_cached(members(), &[23]).unwrap(),
+                        expected_cached
+                    );
+                    let actual = overlap_run(&mut cached, 0, &|_, _| {});
+                    let expected = overlap_run(&mut control, 0, &|_, _| {});
+                    assert_eq!(
+                        actual.iter().find(|step| !step.is_empty()),
+                        expected.iter().find(|step| !step.is_empty())
+                    );
+                    let events_by_member = |steps: Vec<Vec<BatchEvent>>| {
+                        let mut events: Vec<_> = steps.into_iter().flatten().collect();
+                        // The mock partitions MTP by slot parity, which a retained slot can shift.
+                        events.sort_by_key(|event| match event {
+                            BatchEvent::Token { id, .. }
+                            | BatchEvent::Finished { id, .. }
+                            | BatchEvent::Failed { id, .. } => *id,
+                        });
+                        events
+                    };
+                    assert_eq!(events_by_member(actual), events_by_member(expected));
+                    let rows = |engine: &MockBatchedEngine, before| -> usize {
+                        engine.backend().prefill_log[before..]
+                            .iter()
+                            .map(|log| {
+                                assert!(log.1 > 0);
+                                log.1
+                            })
+                            .sum()
+                    };
+                    assert_eq!(
+                        rows(&cached, rows_before) + expected_cached,
+                        rows(&control, control_rows_before)
+                    );
+                    let request_rounds = |engine: &MockBatchedEngine, before| -> usize {
+                        engine.backend().round_accepts[before..]
+                            .iter()
+                            .map(Vec::len)
+                            .sum()
+                    };
+                    assert_eq!(
+                        request_rounds(&cached, rounds_before),
+                        request_rounds(&control, control_rounds_before)
+                    );
+                    assert_eq!(cached.backend().retain_calls, 1);
+                    assert_eq!(cached.backend().live_slots(), 1);
+                    for prompt in &mut prompts {
+                        prompt[23] += 100;
+                    }
+                }
+            }
+        }
+    }
+
+    fn group_turn(engine: &mut MockBatchedEngine, prompts: &[Vec<i64>], hint: usize) -> usize {
+        let capacity = engine.capacity();
+        let cached = engine
+            .submit_group_cached(group_of(prompts, &[64; 3]), &[hint])
+            .unwrap();
+        assert_eq!(engine.capacity(), capacity - prompts.len());
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(engine, &mut outputs);
+        assert_eq!(outputs.len(), 3);
+        cached
+    }
+
+    #[test]
+    fn group_prefix_cache_uses_deepest_ordinary_copy_at_or_before_the_cut() {
+        let mut engine = cache_scheduler(3, MTP, true, 2).with_group_prefix_cache(true);
+        engine.backend_mut().slot_limit = 5;
+        let prompts = branch_prompts(35, 3);
+        assert_eq!(cached_turn(&mut engine, 9, &prompts[0][..17], 1).0, 0);
+        assert_eq!(cached_turn(&mut engine, 9, &prompts[0][..33], 1).0, 16);
+
+        let mark = engine.backend().prefill_log.len();
+        assert_eq!(group_turn(&mut engine, &prompts, 24), 16);
+        let rows: usize = engine.backend().prefill_log[mark..]
+            .iter()
+            .map(|log| log.1)
+            .sum();
+        assert_eq!(rows, (24 - 16) + 12 + 13 + 14);
+        assert_eq!(engine.prefix_cache_stats().evictions, 1);
+        assert_eq!(group_turn(&mut engine, &prompts, 32), 32);
+        assert_eq!(group_turn(&mut engine, &prompts, 24), 24);
+        assert_eq!(engine.capacity(), 3);
+    }
+
+    #[test]
+    fn group_prefix_cache_requires_the_lookahead_token_in_every_member() {
+        let mut engine = cache_scheduler(3, MTP, true, 2).with_group_prefix_cache(true);
+        let prompts = branch_prompts(23, 3);
+        assert_eq!(group_turn(&mut engine, &prompts, 23), 0);
+        let mut changed = prompts.clone();
+        for prompt in &mut changed {
+            prompt[20] += 1;
+        }
+        assert_eq!(group_turn(&mut engine, &changed, 23), 0);
+        let mut fork_earlier = prompts.clone();
+        fork_earlier[2][20] += 2;
+        assert_eq!(group_turn(&mut engine, &fork_earlier, 23), 0);
+        assert_eq!(engine.backend().forks.last().unwrap().2, 16);
+        assert_eq!(group_turn(&mut engine, &fork_earlier, 23), 16);
+        let stats = engine.prefix_cache_stats();
+        assert_eq!(group_turn(&mut engine, &prompts, 0), 0);
+        assert_eq!(engine.prefix_cache_stats(), stats);
+    }
+
+    #[test]
+    fn group_prefix_cache_reserves_every_member_slot_and_evicts_by_lru() {
+        let mut engine = cache_scheduler(3, MTP, true, 2).with_group_prefix_cache(true);
+        engine.backend_mut().slot_limit = 5;
+        for (family, expected_cached, retained) in [
+            (0, 0, 1),
+            (1, 0, 2),
+            (0, 20, 2),
+            (2, 0, 2),
+            (0, 20, 2),
+            (1, 0, 2),
+        ] {
+            let mut prompts = branch_prompts(23, 3);
+            for prompt in &mut prompts {
+                prompt[0] += family;
+            }
+            assert_eq!(group_turn(&mut engine, &prompts, 23), expected_cached);
+            assert_eq!(engine.backend().live_slots(), retained);
+            assert_eq!(engine.capacity(), 3);
+        }
+        assert_eq!(engine.prefix_cache_stats().evictions, 2);
+
+        let mut tight = cache_scheduler(3, MTP, true, 2).with_group_prefix_cache(true);
+        tight.backend_mut().slot_limit = 3;
+        assert_eq!(group_turn(&mut tight, &branch_prompts(23, 3), 23), 0);
+        assert_eq!(tight.backend().retain_calls, 0);
+        assert_eq!(tight.backend().live_slots(), 0);
+        assert_eq!(tight.capacity(), 3);
+    }
+
+    #[test]
+    fn group_prefix_cache_skips_packed_leader_and_drains_an_unrelated_staged_chunk_on_hit() {
+        let mode = Mode {
+            chunk: 50,
+            batched_prefill: true,
+            ..MTP
+        };
+        let mut engine = cache_scheduler(4, mode, true, 1).with_group_prefix_cache(true);
+        engine.backend_mut().slot_limit = 5;
+        let prompts = branch_prompts(54, 3);
+        let other = long_prompt(6, 180);
+
+        engine.submit(99, other.clone(), 1).unwrap();
+        assert_eq!(
+            engine
+                .submit_group_cached(group_of(&prompts, &[64; 3]), &[54])
+                .unwrap(),
+            0
+        );
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs.len(), 4);
+        assert_eq!(engine.backend().prefill_batch_rows[0], [50, 30]);
+        assert_eq!(engine.backend().retain_calls, 0);
+        assert_eq!(group_turn(&mut engine, &prompts, 54), 0);
+        assert_eq!(engine.backend().retain_calls, 1);
+
+        engine.submit(99, other, 1).unwrap();
+        assert!(step_events(&mut engine).is_empty());
+        assert!(engine.backend().prefill_staged.is_some());
+        assert_eq!(
+            engine
+                .submit_group_cached(group_of(&prompts, &[64; 3]), &[54])
+                .unwrap(),
+            50
+        );
+        assert!(engine.backend().prefill_staged.is_none());
+        outputs.clear();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs.len(), 4);
+        for (id, prompt) in (1..).zip(&prompts) {
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0);
+        }
+    }
+
+    #[test]
+    fn group_prefix_cache_recovers_from_cancellation_and_failed_copies() {
+        let mut engine = cache_scheduler(3, MTP, true, 2).with_group_prefix_cache(true);
+        engine.backend_mut().slot_limit = 5;
+        let prompts = branch_prompts(23, 3);
+        let members = || group_of(&prompts, &[64; 3]);
+
+        assert_eq!(engine.submit_group_cached(members(), &[23]).unwrap(), 0);
+        assert!(step_events(&mut engine).is_empty());
+        engine.cancel(2).unwrap();
+        assert_eq!(failed_ids(&step_events(&mut engine)), [1, 3]);
+        assert_eq!(engine.backend().live_slots(), 0);
+
+        engine.backend_mut().fail_fork_on_call = Some(1);
+        assert_eq!(group_turn(&mut engine, &prompts, 23), 0);
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert_eq!(engine.submit_group_cached(members(), &[23]).unwrap(), 0);
+        for _ in 0..5 {
+            assert!(step_events(&mut engine).is_empty());
+        }
+        assert_eq!(engine.backend().live_slots(), 4);
+        engine.cancel(1).unwrap();
+        assert_eq!(failed_ids(&step_events(&mut engine)), [2, 3]);
+        assert_eq!(engine.backend().live_slots(), 1);
+
+        assert_eq!(engine.submit_group_cached(members(), &[23]).unwrap(), 20);
+        engine.cancel(3).unwrap();
+        assert_eq!(failed_ids(&step_events(&mut engine)), [1, 2]);
+        assert_eq!(engine.backend().live_slots(), 1);
+
+        engine.backend_mut().fail_fork_on_call = Some(engine.backend().fork_calls + 1);
+        assert_eq!(group_turn(&mut engine, &prompts, 23), 0);
+        assert_eq!(engine.backend().retain_calls, 2);
+        assert_eq!(engine.backend().live_slots(), 1);
+
+        engine.backend_mut().fail_fork_on_call = Some(engine.backend().fork_calls + 3);
+        assert_eq!(engine.submit_group_cached(members(), &[23]).unwrap(), 20);
+        assert_eq!(
+            step_events(&mut engine),
+            (1..=3)
+                .map(|id| BatchEvent::Failed {
+                    id,
+                    cancelled: false
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(engine.backend().live_slots(), 1);
+        assert_eq!(engine.capacity(), 3);
+        assert_eq!(group_turn(&mut engine, &prompts, 23), 20);
     }
 
     /// With the cache off, the mixed-load scenario gives the trace it gave

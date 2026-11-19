@@ -49,6 +49,8 @@ time.monotonic = tick
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
+REPEATED_CLOCK = CLOCK.replace("[(10, 12, 20, 28), (11, 15, 22, 25), (13, 17, 19, 24)]",
+                               "[(10, 17, 20, 28), (11, 15, 22, 31), (13, 16, 19, 24)]")
 
 
 def digest(ids):
@@ -56,21 +58,35 @@ def digest(ids):
 
 
 def output_ids(index, count):
+    if count == 1:
+        return [320 + index]
     return [320 + index, *range(count - 2), 910 + index]
 
 
 def prompt_ids(body, fault=None):
     content = body["messages"][0]["content"]
-    _, _, rest = content.partition("\n")
+    heading, _, rest = content.partition("\n")
     document, _, question = rest.rpartition("\n\n")
-    index = QUESTIONS.index(question.removesuffix(" Write at least 900 words."))
+    question = question.removesuffix(" Write at least 900 words.")
+    family = re.fullmatch(r"Shared-prefill document (8k|96k|185k)/(-?\d+)\.", heading)
+    trial = 0
+    if family:
+        question, _, tail = question.partition(" Review pass ")
+        trial = int(tail.removesuffix("."))
+    index = QUESTIONS.index(question)
     shared = PREFIX_COUNTS[len(document)]
     if fault == "mixed depth" and len(document) == 5000:
         shared = 1900
     suffix = (26, 32, 37)[index]
     if fault == "duplicate tokenize" and index == 1:
         suffix = 26
-    return list(range(shared)) + [500000 + index] * suffix
+    prefix = list(range(shared))
+    if family:
+        prefix[:2] = len(document), int(family[2]) + 10000
+        if fault == "changed prefix" and trial > 1:
+            prefix[2] = 42
+        return prefix + [500000 + index] * (suffix - 1) + [600000 + trial]
+    return prefix + [500000 + index] * suffix
 
 
 class NativeHandler(BaseHTTPRequestHandler):
@@ -125,6 +141,8 @@ class NativeHandler(BaseHTTPRequestHandler):
         mixed = content.startswith("Group trial 0 at mixed.")
         finish = "stop" if mixed and index == 0 else "length"
         count = 21 if finish == "stop" else body["max_tokens"]
+        if fault == "early stop":
+            finish, count = "stop", body["max_tokens"] - 1
         ids = output_ids(index, count)
         cached = 7 * index
         usage = {
@@ -135,6 +153,7 @@ class NativeHandler(BaseHTTPRequestHandler):
         }
         self.reply("text/event-stream")
         self.event(choices=[{"index": 0, "delta": {"role": "assistant"}}])
+        self.event(choices=[{"index": 0, "delta": {"content": ""}}])
         self.event(choices=[{"index": 0, "delta": {"content": f"branch {index}"}}])
         first_text.wait(4)
         self.event(choices=[{"index": 0, "delta": {"content": " answer"}}])
@@ -158,6 +177,12 @@ class NativeHandler(BaseHTTPRequestHandler):
                 self.server.out.write_text("other writer")
             with self.server.log.open("a", encoding="utf-8") as log:
                 print(ROUND, file=log)
+                prefill = "sm80-serve: start group shared_tokens=8343 cut_tokens="
+                if fault in ("reported cut", "duplicate cut", "bad cut", "malformed cut"):
+                    print(prefill + ("8360" if fault == "bad cut" else "invalid" if fault == "malformed cut" else "8320"),
+                          file=log)
+                    if fault == "duplicate cut":
+                        print(prefill + "8320", file=log)
                 for branch in reversed(range(3)):
                     for line in logs[branch]:
                         print(line, file=log, end="" if branch == 0 and fault == "partial log line" else "\n")
@@ -275,7 +300,7 @@ class GroupReplayTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def cli(self, *flags, clock=False):
-        runner = ["-c", CLOCK] if clock else []
+        runner = ["-c", clock if isinstance(clock, str) else CLOCK] if clock else []
         env = {**os.environ, "PYTHONPATH": str(CLI.parent)}
         return subprocess.run(
             [sys.executable, *runner, str(CLI), "--url", f"http://127.0.0.1:{self.server.server_port}/v1/",
@@ -378,6 +403,108 @@ class GroupReplayTests(unittest.TestCase):
                              ["qwen3.8-flash-next", 93, 512, 0])
             self.assertEqual(arm["ids"], output_ids(index, arm["tokens"]))
             self.assertEqual(arm["ids_hash"], digest(arm["ids"]))
+
+    def test_repeated_family_receipt_uses_the_common_group_clock_and_keeps_ordered_ids(self):
+        result = self.cli("--family", "201", "--depths", "8k", "--rounds", "1", "--execute", clock=REPEATED_CLOCK)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(self.out.read_text())
+        self.assertEqual(tuple(row[k] for k in ("family", "trial", "requests_finished", "first_s", "total_s")),
+                         (201, 0, 3, 5, 21))
+        self.assertEqual(row["max_tokens"], 128)
+        self.assertIsNone(row["reported_shared"])
+        self.assertIsNone(row["reported_cut"])
+        bodies = dict((body["start_group"]["index"], body) for path, body in self.server.requests
+                      if path == "/v1/chat/completions")
+        self.assertEqual({body["start_group"]["id"] for body in bodies.values()}, {row["group_id"]})
+        self.assertEqual(row["prompt_prefix_hash"], digest(prompt_ids(bodies[0])[:row["shared"]]))
+        self.assertEqual(sorted((arm["begin_offset_s"], arm["first_text_offset_s"], arm["last_text_offset_s"],
+                                 arm["done_offset_s"], arm["first_s"], arm["total_s"]) for arm in row["branches"]),
+                         [(0, 7, 10, 18, 7, 18), (1, 5, 12, 21, 4, 20), (3, 6, 9, 14, 3, 11)])
+        for index, arm in enumerate(row["branches"]):
+            self.assertEqual((arm["index"], arm["cached"], arm["tokens"], arm["finish"]),
+                             (index, 7 * index, 128, "length"))
+            self.assertEqual(arm["ids"], output_ids(index, 128))
+            self.assertEqual(arm["ids_hash"], digest(arm["ids"]))
+            self.assertEqual(arm["prompt_hash"], digest(prompt_ids(bodies[index])))
+            self.assertEqual(arm["text_hash"], sha256(f"branch {index} answer".encode()).hexdigest())
+            self.assertNotIn("prompt_ids", arm)
+
+    def test_repeated_families_change_at_the_start_and_rounds_change_after_the_question(self):
+        flags = ("--family", "201:202", "--depths", "8k", "96k", "--rounds", "2",
+                 "--sampling", "sample", "--seed", "71", "--max-tokens", "16")
+        preview = self.cli(*flags)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(self.server.requests, [])
+        result = self.cli(*flags, "--execute")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(line) for line in self.out.read_text().splitlines()]
+        self.assertEqual([(r["depth"], r["family"], r["trial"], r["seed"]) for r in rows],
+                         [(d, f, t, 71 + t) for d in ("8k", "96k") for f in (201, 202) for t in range(2)])
+        groups = []
+        for i, row in enumerate(rows):
+            bodies = [body for _, body in self.server.requests[6 * i:6 * i + 3]]
+            groups.append([prompt_ids(body) for body in bodies])
+            for index, body in enumerate(bodies):
+                chars = {"8k": 33000, "96k": 330000}[row["depth"]]
+                self.assertEqual(body["messages"][0]["content"],
+                                 f"Shared-prefill document {row['depth']}/{row['family']}.\n"
+                                 + self.document[:chars] + "\n\n" + QUESTIONS[index]
+                                 + f" Review pass {row['trial'] + 1}. Write at least 900 words.")
+                self.assertEqual((body["temperature"], body["top_p"], body["seed"], body["max_tokens"]),
+                                 (0.7, 0.9, row["seed"], 16))
+        for i in (0, 2, 4, 6):
+            shared = rows[i]["shared"]
+            self.assertEqual(bench_cmp170_groups.common_prefix(groups[i] + groups[i + 1]), shared)
+            self.assertEqual(rows[i]["prompt_prefix_hash"], rows[i + 1]["prompt_prefix_hash"])
+            self.assertTrue(all(a != b for a, b in zip(groups[i], groups[i + 1])))
+        for i, j in ((0, 2), (0, 4), (4, 6), (2, 6)):
+            self.assertLess(bench_cmp170_groups.common_prefix(groups[i] + groups[j]), 10)
+
+    def test_repeated_round_rejects_a_changed_common_prefix_before_chat(self):
+        self.server.fault = "changed prefix"
+        result = self.cli("--family", "201", "--depths", "8k", "--rounds", "2", "--execute")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Common token prefix changed across rounds", result.stderr)
+        self.assertEqual([path for path, _ in self.server.requests].count("/v1/chat/completions"), 3)
+        self.assertFalse(self.out.exists())
+
+    def test_repeated_receipt_reads_only_the_current_groups_reported_cut(self):
+        self.log.write_text("sm80-serve: start group shared_tokens=1 cut_tokens=1\n")
+        self.server.fault = "reported cut"
+        result = self.cli("--family", "201", "--depths", "8k", "--rounds", "1", "--execute")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(self.out.read_text())
+        self.assertEqual((row["shared"], row["reported_shared"], row["reported_cut"]), (8343, 8343, 8320))
+
+    def test_repeated_group_rejects_incorrect_diagnostics_and_request_counts(self):
+        for fault, error in (
+            ("duplicate cut", "Duplicate native start group prefill"),
+            ("bad cut", "Native start group prefill counts"),
+            ("malformed cut", "Malformed native start group prefill"),
+            ("missing log", "Missing native generated_ids"),
+            ("under cap", "Usage completion_tokens does not agree with length and cap 128"),
+            ("early stop", "Branch 0 ended with stop after 127 of 128 tokens"),
+        ):
+            with self.subTest(fault=fault):
+                self.server.fault = fault
+                result = self.cli("--family", "201", "--depths", "8k", "--rounds", "1", "--execute")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(self.out.exists())
+
+    def test_repeated_cli_rejects_invalid_family_schedule(self):
+        for options, error in (
+            (("--family", "4:3"), "ascending inclusive START:END"),
+            (("--family", "4:5:6"), "ascending inclusive START:END"),
+            (("--family", "4", "--depths", "8k", "8k"), "distinct depths"),
+            (("--family", "4", "--seed", str(2**64 - 1), "--rounds", "2"), "unsigned 64-bit"),
+            (("--family", "4", "--mixed"), "cannot be combined with --mixed"),
+        ):
+            with self.subTest(options=options):
+                result = self.cli(*options)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(error, result.stderr)
+        self.assertEqual(self.server.requests, [])
 
     def test_rejects_bad_tokenization_before_chat(self):
         for fault, mode, error in (

@@ -17,8 +17,8 @@ cache policies with two retained entries and the deployed 80-token chunk.
   (`runtime/src/serve/engine.rs`). `slot` is a backend slot holding the
   committed state after `P = tokens.len() - 1` prompt tokens on rank 0, rank 1
   and the drafter. `tokens` are the first `P + 1` prompt tokens of the request
-  the copy came from. A flag identifies copies taken at a shared sibling
-  cut.
+  the copy came from. A flag identifies copies taken at a learned sibling
+  cut or a start-group fork.
 - **A retained slot is not a request.** It is not in the scheduler's request
   list, is never stepped, and has no pending step at any time. On the MTP
   backend it joins no pipeline group and is not counted as a live request
@@ -100,10 +100,6 @@ own, deeper `P`, and:
   recently used eviction would drop another conversation's entry on every
   turn, because the entry just forked is the most recently used.
 
-Start-group members neither take nor use copies. A group already shares its
-prefix among its members, and leaving groups out keeps a group's slots,
-prefill steps and forks exactly those of the cache-off run.
-
 ## Using a copy
 
 At admission of an ungrouped request the scheduler picks the entry with the
@@ -119,6 +115,36 @@ mid-prompt and the drain emits nothing.
 
 `P` is on the chunk grid counted from token 0, and the request prefills the
 rest on that grid. It runs the same chunks as a fresh request from `P` on.
+
+## Reusing a start-group prefix
+
+Use `--slots 5 --max-batch 3 --prefix-cache 2 --group-prefix-cache` to let
+start groups reuse earlier prefill. The group option is off by default and
+requires a batched server with at least one cache entry. A group needs at
+least two members and a nonzero fork cut to participate.
+
+The scheduler computes the group's usual fork cut from its hints, the
+longest common prefix of all members, and the chunk grid. It looks for the
+deepest cached position at or before that cut whose key matches every
+member through the lookahead token. Both ordinary and group entries can
+match. On a hit the scheduler forks the retained state into the leader's
+slot. The leader prefills any rows between the cached position and the
+group's cut, then forks into the siblings' slots in group order. An exact
+hit goes directly to the sibling forks and suffix prefill. Every member
+still waits at the start barrier until all members have their first token.
+
+At the cut, the leader can save one copy for later requests. The usual
+rules apply for shared prefill steps, duplicate entries, available slots,
+and eviction. All group members reserve their slots before the leader
+prefills. A failed cache restore falls back to fresh prefill. A failed
+sibling fork still fails the group.
+
+A group's cold prefill is shared within the group and reports zero cached
+tokens. On a hit, every member reports the number of rows restored from the
+retained entry. Any rows computed by the leader during this submission
+are excluded from the cached count.
+
+On the two CMP 170HX cards, later three-client groups restored 96,080 tokens per member on the 96k test. The first visit still processed the full shared document. [Timing by context and reproduction commands](shared-prefill-2026-11-19.md)
 
 ## Capacity rule
 
@@ -168,7 +194,7 @@ dropped, which is how both shutdown and a dead worker end.
   no entry either.
 - **A prompt whose entry was evicted.** `K` conversations or fewer taking
   turns each keep an entry.
-- **A start-group member.**
+- **A start-group member on a server without `--group-prefix-cache`.**
 - **A turn whose previous turn shared a prefill step before saving its
   copy.** That step cancels the pending copy under `--batched-prefill`.
 - **Any request on a `--max-batch 1` server.** The serial path is unchanged.
@@ -182,8 +208,9 @@ reply, and the new turn.
   an entry and 0 otherwise, in the completion body and in the streamed usage
   chunk. The field is always present, on the serial server too.
 - The per-request log line ends with `cached_tokens=P`.
-- Every 16 ungrouped admissions the scheduler logs
+- Every 16 lookups the scheduler logs
   `sm80-serve: prefix cache: H hits, M misses, E evictions, n of K entries held`.
+  Each participating start group counts as one lookup.
 - The startup line reports `prefix cache K`.
 
 ## Cost of taking a snapshot
@@ -251,6 +278,12 @@ modes: MTP off and on, pipelined MTP, batched prefill, overlapped prefill.
 - Seven requests and a start group under load answer as they do alone.
 - A start group with the cache on has the steps, chunks and forks of the
   cache-off group.
+- With `--group-prefix-cache`, three-member groups with different suffixes
+  match the cache-off token IDs, finish reasons, first-token order, and
+  per-request decode round counts in the fake backend. The tests cover
+  greedy and seeded requests, partial and exact hits from ordinary entries,
+  the lookahead token, packed prefill, the five-slot limit, LRU eviction,
+  cancellation, and copy and fork failures.
 - With the cache off, the mixed-load scenario of the overlap tests gives the
   trace digests recorded on `52bd546`, the commit before this unit.
 
@@ -259,8 +292,9 @@ joins no group and no live count, is forked while a pipelined group is
 staged, and is released once.
 
 HTTP (`serve::http` tests): `cached_tokens` in the completion and in the
-streamed usage chunk, text equal to the cache-off server's, and a fatal
-engine error releasing the retained slots.
+streamed usage chunk for ordinary requests and cold and warm start groups,
+text equal across paired runs, and a fatal engine error releasing the
+retained slots.
 
 ## Learned prefix measurements on VM131
 
