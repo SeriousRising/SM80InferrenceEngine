@@ -115,9 +115,9 @@ The layer-0 kernels are reused unchanged. `default_splits` sizes split-K so a sm
 
 ## Build the full-80 prefill opt-ins
 
-From the repository root, use Python with Triton 3.7.1 and its SM80
-`ptxas` 12.8.93. Supply an existing stock QSA or parallel QSA pack and
-a new output directory.
+From the repository root on Linux, use Python with Triton 3.7.1 and its
+SM80 `ptxas` 12.8.93. Supply an existing stock QSA or parallel QSA pack
+and a new output directory outside the input pack.
 
 ```sh
 CUDA_VISIBLE_DEVICES= python3 tools/build_kernels.py \
@@ -125,12 +125,19 @@ CUDA_VISIBLE_DEVICES= python3 tools/build_kernels.py \
   --out /path/to/new/qsa-full80
 ```
 
-Use `score-only` or `attention-only` to add a single kernel. The builder
-checks the input manifest and each stock cubin hash, copies the stock
-files byte for byte, and appends the selected entries to the output
-manifest. Ordinary `--set qsa` and `--set qsa-parallel` builds remain
-stock prefill packs. The opt-in build uses the checked-in sources and a
-fresh local compiler cache. It runs on the CPU without model data.
+Use `score-only` or `attention-only` to add a single kernel. You can
+also add the other kernel to a pack that already contains one opt-in.
+The builder checks the known QSA launch ABIs and cubin hashes, preserves
+legacy manifest metadata, and copies files byte for byte. For symlinks to
+regular files, it copies the file contents into the new pack.
+
+The builder uses a fresh compiler cache beside the output directory.
+It publishes the complete pack in one step and refuses to replace any
+existing destination. If compilation stops before publication, retry with
+the same `--out`. An abrupt stop can leave a sibling `.qsa-build-*`
+temporary directory. Ordinary `--set qsa` and `--set qsa-parallel` builds
+remain stock prefill packs. The opt-in build runs on the CPU without
+model data.
 
 The packed-adjacent scorer uses four query rows per tile, adjacent head
 pair sums, and disabled FP fusion. The direct attention kernel uses the

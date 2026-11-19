@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
-import shutil
+import os
 import struct
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -684,22 +687,60 @@ def kernel_abi(
     }
 
 
-def checked_qsa_base(base: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
+def matches_qsa_abi(actual: dict, expected: dict) -> bool:
+    def matches_build(build: dict, reference: dict) -> bool:
+        for key, value in reference.items():
+            if key in ("sha256", "variants"):
+                continue
+            field = build.get(key)
+            if key in ("arguments", "hidden_arguments") and isinstance(field, list):
+                if len(field) != len(value):
+                    return False
+                field = [
+                    {k: arg.get(k) for k in expected_arg} if isinstance(arg, dict) else arg
+                    for arg, expected_arg in zip(field, value, strict=True)
+                ]
+            if json.dumps(field, sort_keys=True) != json.dumps(value, sort_keys=True):
+                return False
+        return True
+
+    variants = actual.get("variants", [])
+    expected_variants = expected.get("variants", [])
+    return matches_build(actual, expected) and len(variants) == len(expected_variants) and all(
+        matches_build(variant, expected_variant)
+        for variant, expected_variant in zip(variants, expected_variants, strict=True)
+    )
+
+
+def check_qsa_cubin(path: Path, data: bytes, sha256: str | None) -> None:
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f"{path}: SHA-256 mismatch")
+    if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xbe\0"
+            or data[48] != 80):
+        raise ValueError(f"{path}: expected an SM80 cubin")
+
+
+def checked_qsa_base(
+    base: Path, reference: dict, optional: dict, selected: dict,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    output_files = {entry[key] for entry in selected.values() for key in ("cubin", "ptx")}
     files = {}
     for path in base.iterdir():
-        if path.is_symlink() or not path.is_file():
+        if path.name in output_files:
+            raise ValueError(f"{base}: already contains {path.name}")
+        if not path.is_file():
             raise ValueError(f"{path}: expected a regular pack file")
         files[path.name] = path.read_bytes()
     if "manifest.json" not in files:
         raise ValueError(f"{base}: missing manifest.json")
     manifest = json.loads(files.pop("manifest.json"))
-    reference = json.loads((ROOT / "docs/kernels-qsa.manifest.json").read_bytes())
     if not isinstance(manifest, dict) or not isinstance(manifest.get("kernels"), list):
         raise ValueError(f"{base}: expected a QSA kernel manifest")
-    header = {k: v for k, v in manifest.items() if k != "kernels"}
-    if json.dumps(header, sort_keys=True) != json.dumps(
-        {k: v for k, v in reference.items() if k != "kernels"}, sort_keys=True,
-    ):
+    target = manifest.get("target")
+    if (not isinstance(target, dict)
+            or any(type(target.get(k)) is not type(v) or target[k] != v
+                   for k, v in reference["target"].items())
+            or any(manifest.get(k) != reference[k] for k in ("format", "triton_version"))):
         raise ValueError(f"{base}: expected an SM80 Triton 3.7.1 QSA pack")
     stock = reference["kernels"]
     hidden = stock[0]["hidden_arguments"]
@@ -709,39 +750,51 @@ def checked_qsa_base(base: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
         for spec, shared in zip(selectors, (16_384, 4_096, 2_048), strict=True)
     ]
 
-    def abi(entries: list) -> str:
-        entries_by_name = {}
-        for entry in entries:
-            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
-                raise ValueError(f"{base}: invalid kernel entry")
-            name = entry["name"]
-            if name in entries_by_name:
-                raise ValueError(f"{base}: duplicate kernel {name}")
-            fields = {k: v for k, v in entry.items() if k != "sha256"}
-            if "variants" in fields:
-                if not isinstance(fields["variants"], list) or not all(
-                    isinstance(variant, dict) for variant in fields["variants"]
-                ):
-                    raise ValueError(f"{base}: invalid variants for {name}")
-                fields["variants"] = [
-                    {k: v for k, v in variant.items() if k != "sha256"} for variant in fields["variants"]
-                ]
-            entries_by_name[name] = fields
-        return json.dumps(entries_by_name, sort_keys=True)
-
-    if abi(manifest["kernels"]) not in (abi(stock), abi(stock + parallel)):
-        raise ValueError(f"{base}: expected stock QSA or stock QSA with all three parallel selector stages")
+    entries = {}
+    cubin_references = Counter()
     for entry in manifest["kernels"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise ValueError(f"{base}: invalid kernel entry")
+        name = entry["name"]
+        if name in entries:
+            raise ValueError(f"{base}: duplicate kernel {name}")
+        if name in selected:
+            raise ValueError(f"{base}: already contains kernel {name}")
+        entries[name] = entry
+        variants = entry.get("variants", [])
+        if not isinstance(variants, list) or not all(isinstance(variant, dict) for variant in variants):
+            raise ValueError(f"{base}: invalid variants for {name}")
+        for image in (entry, *variants):
+            for key in ("cubin", "ptx"):
+                filename = image.get(key)
+                if isinstance(filename, str) and filename in output_files:
+                    raise ValueError(f"{base}: kernel {name} already references {filename}")
+            if isinstance(image.get("cubin"), str):
+                cubin_references[image["cubin"]] += 1
+
+    parallel_names = entries.keys() & {entry["name"] for entry in parallel}
+    required = stock + (parallel if parallel_names else [])
+    if any(entry["name"] not in entries or not matches_qsa_abi(entries[entry["name"]], entry)
+           for entry in required):
+        raise ValueError(f"{base}: expected stock QSA or stock QSA with all three parallel selector stages")
+    optional_names = entries.keys() & optional.keys()
+    for name in optional_names:
+        entry = entries[name]
+        if not any(matches_qsa_abi(entry, abi) for abi in optional[name]):
+            raise ValueError(f"{base}: invalid full-80 QSA ABI for {name}")
+
+    known = {entry["name"] for entry in required} | optional_names
+    unique = parallel_names | optional_names
+    for name, entry in entries.items():
+        if name not in known:
+            continue
+        if name in unique and cubin_references[entry["cubin"]] != 1:
+            raise ValueError(f"{base}: {name} requires a unique cubin")
         for image in (entry, *entry.get("variants", [])):
-            name = image["cubin"]
-            data = files.get(name)
-            if data is None:
-                raise ValueError(f"{base}: missing {name}")
-            if hashlib.sha256(data).hexdigest() != image.get("sha256"):
-                raise ValueError(f"{base / name}: SHA-256 mismatch")
-            if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xbe\0"
-                    or data[48] != 80):
-                raise ValueError(f"{base / name}: expected an SM80 cubin")
+            filename = image["cubin"]
+            if filename not in files:
+                raise ValueError(f"{base}: missing {filename}")
+            check_qsa_cubin(base / filename, files[filename], image.get("sha256"))
     return manifest, files
 
 
@@ -766,10 +819,28 @@ def score_cubin_digest(cubin: bytes) -> str:
     return digest.hexdigest()
 
 
+def publish_pack(stage: Path, out: Path) -> None:
+    # Linux renameat2 keeps an empty destination or a dangling symlink intact too.
+    at_fdcwd = -100
+    rename_noreplace = 1
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise OSError("publishing a full-80 QSA pack requires Linux renameat2")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    if renameat2(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(out), rename_noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), out)
+
+
 def extend_qsa(out: Path, base: Path, mode: str) -> dict[str, Any]:
-    wanted = FULL80_MODES[mode]
-    if out.resolve().is_relative_to(base.resolve()):
+    parent = out.parent.resolve()
+    out = parent.parent if out.name == ".." else parent / out.name
+    base = base.resolve()
+    if out.is_relative_to(base):
         raise ValueError("--out must be outside the input pack")
+    if os.path.lexists(out):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), out)
     triton, _, _ = triton_compiler()
     if triton.__version__ != "3.7.1":
         raise ValueError("full-80 QSA requires Triton 3.7.1")
@@ -777,47 +848,57 @@ def extend_qsa(out: Path, base: Path, mode: str) -> dict[str, Any]:
 
     if "V12.8.93" not in get_ptxas_version(80).split():
         raise ValueError("full-80 QSA requires ptxas 12.8.93")
-    manifest, files = checked_qsa_base(base)
+    score, attention = qsa_full80_kernel_specs()
     kernels = (
-        ("packed-adjacent", False, score_cubin_digest,
+        (score, "packed-adjacent", 20_480, False, score_cubin_digest,
          "408c6b4d54f1e1ed1a11b09162122aecad80a005face12414e31b105657a388d"),
-        ("qsa_attention_direct_pages", True, lambda data: hashlib.sha256(data).hexdigest(),
+        (attention, "qsa_attention_direct_pages", 40_960, True, lambda data: hashlib.sha256(data).hexdigest(),
          "3228925a01b71137a36d7fca0a999df319d5ed5bc2ac093b0ba03b3d00ee1ac8"),
     )
-    for stem, *_ in kernels:
-        for suffix in ("cubin", "ptx"):
-            if f"{stem}.{suffix}" in files:
-                raise ValueError(f"{base}: already contains {stem}.{suffix}")
+    reference = json.loads((ROOT / "docs/kernels-qsa.manifest.json").read_bytes())
+    hidden = reference["kernels"][0]["hidden_arguments"]
+    abis = {
+        spec.name: kernel_abi(spec, stem, spec.function.__name__, shared, hidden)
+        for spec, stem, shared, *_ in kernels
+    }
+    stock_columns = replace(score, constants={**score.constants, "STOCK_COLUMNS": True})
+    optional = {
+        score.name: (abis[score.name], kernel_abi(
+            stock_columns, "shared-keys-stock-columns", score.function.__name__, 20_480, hidden,
+        )),
+        attention.name: (abis[attention.name],),
+    }
+    selected = {name: abis[name] for name in FULL80_MODES[mode]}
+    manifest, files = checked_qsa_base(base, reference, optional, selected)
 
-    out.mkdir(parents=True)
-    try:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".qsa-build-") as scratch:
+        scratch = Path(scratch)
+        stage = scratch / "pack"
+        stage.mkdir()
         knobs = triton.knobs
-        with tempfile.TemporaryDirectory(dir=out) as scratch:
-            scratch = Path(scratch)
-            with (
-                knobs.cache.scope(), knobs.compilation.scope(), knobs.language.scope(),
-            ):
-                knobs.cache.dir = str(scratch / "cache")
-                knobs.cache.manager_class = None
-                knobs.compilation.override = False
-                knobs.language.default_fp_fusion = True
-                for spec, (stem, disable_line_info, digest, expected) in zip(
-                    qsa_full80_kernel_specs(), kernels, strict=True,
-                ):
-                    if spec.name not in wanted:
-                        continue
-                    knobs.compilation.disable_line_info = disable_line_info
-                    entry = compile_kernel(spec, out, stem)
-                    if digest((out / entry["cubin"]).read_bytes()) != expected:
-                        raise ValueError(f"{spec.name}: rebuilt cubin differs from the measured kernel")
-                    manifest["kernels"].append(entry)
-            for name, data in files.items():
-                (out / name).write_bytes(data)
-            write_manifest(scratch, manifest)
-            (scratch / "manifest.json").replace(out / "manifest.json")
-    except BaseException:
-        shutil.rmtree(out)
-        raise
+        with knobs.cache.scope(), knobs.compilation.scope(), knobs.language.scope():
+            knobs.cache.dir = str(scratch / "cache")
+            knobs.cache.manager_class = None
+            knobs.compilation.override = False
+            knobs.language.default_fp_fusion = True
+            for spec, stem, _, disable_line_info, digest, expected in kernels:
+                if spec.name not in selected:
+                    continue
+                knobs.compilation.disable_line_info = disable_line_info
+                entry = compile_kernel(spec, stage, stem)
+                if not matches_qsa_abi(entry, selected[spec.name]):
+                    raise ValueError(f"{spec.name}: invalid rebuilt full-80 QSA ABI")
+                path = stage / entry["cubin"]
+                cubin = path.read_bytes()
+                check_qsa_cubin(path, cubin, entry.get("sha256"))
+                if digest(cubin) != expected:
+                    raise ValueError(f"{spec.name}: rebuilt cubin differs from the measured kernel")
+                manifest["kernels"].append(entry)
+        for name, data in files.items():
+            (stage / name).write_bytes(data)
+        write_manifest(stage, manifest)
+        publish_pack(stage, out)
     return manifest
 
 

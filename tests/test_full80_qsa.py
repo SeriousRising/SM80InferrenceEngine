@@ -3,11 +3,14 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -16,6 +19,13 @@ from test_qsa_kernels import Buffer, grid, patch_interpreter_bf16_dot, to_bf16
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TRITON = importlib.util.find_spec("triton") is not None
+
+
+def pack_files(directory):
+    return {
+        path.name: (os.readlink(path) if path.is_symlink() else None, path.read_bytes())
+        for path in directory.iterdir()
+    }
 
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
@@ -153,6 +163,194 @@ class Full80PackTest(unittest.TestCase):
                 path.write_text(json.dumps(manifest))
                 self.run_builder("--qsa-base", base, "--full80", "both", "--out", out, error=error)
                 self.assertFalse(out.exists())
+
+    def test_normalizes_output_and_preserves_symlinks(self):
+        base = shutil.copytree(self.stock, self.root / "normalized-input")
+        original = pack_files(base)
+        alias = self.root / "input-alias"
+        alias.symlink_to(base, target_is_directory=True)
+        self.run_builder("--qsa-base", base, "--full80", "both", "--out", alias / "nested",
+                         error="outside the input pack")
+
+        out = self.root / "normalized-output"
+        for label, target in (("existing", self.parallel), ("dangling", out)):
+            with self.subTest(link=label):
+                dest = self.root / f"{label}-output-link"
+                dest.symlink_to(target, target_is_directory=True)
+                self.run_builder("--qsa-base", base, "--full80", "both", "--out", dest,
+                                 error="File exists")
+                self.assertEqual(dest.readlink(), target)
+                self.assertFalse(out.exists())
+
+        self.run_builder("--qsa-base", alias, "--full80", "both",
+                         "--out", alias / "missing-parent" / ".." / ".." / out.name)
+        self.assertTrue((out / "manifest.json").is_file())
+        self.assertEqual(pack_files(base), original)
+
+    def test_preserves_legacy_metadata_and_unselected_files(self):
+        for mode, unselected_stem in (
+            ("score-only", "qsa_attention_direct_pages"),
+            ("attention-only", "packed-adjacent"),
+        ):
+            with self.subTest(mode=mode):
+                base = shutil.copytree(self.stock, self.root / f"legacy-{mode}")
+                manifest_path = base / "manifest.json"
+                manifest = json.loads(manifest_path.read_bytes())
+                manifest["legacy_annotation"] = {"source": "legacy"}
+                manifest["target"]["legacy"] = True
+                control = manifest["kernels"][0]
+                control["legacy"] = "keep"
+                control["arguments"][0]["legacy"] = True
+                manifest["kernels"].append(dict(control, name="legacy_unused"))
+                manifest_path.write_text(json.dumps(manifest))
+                (base / f"{unselected_stem}.ptx").write_bytes(b"unselected legacy PTX")
+                (base / "qsa_attention.ptx").unlink()
+                (base / "legacy.README").symlink_to(control["ptx"])
+                cubin = base / "qsa_attention.cubin"
+                cubin.unlink()
+                cubin.symlink_to(Path("..") / self.stock.relative_to(self.root) / cubin.name)
+                original = pack_files(base)
+                out = self.root / f"legacy-out-{mode}"
+                self.run_builder("--qsa-base", base, "--full80", mode, "--out", out)
+                rebuilt = json.loads((out / "manifest.json").read_bytes())
+                self.assertEqual(dict(rebuilt, kernels=rebuilt["kernels"][:-1]), manifest)
+                self.assertEqual(pack_files(base), original)
+                for name, (_, data) in original.items():
+                    if name != "manifest.json":
+                        self.assertEqual((out / name).read_bytes(), data, name)
+                self.assertFalse((out / "qsa_attention.ptx").exists())
+
+    def test_adds_second_opt_in_and_rejects_selected_collisions(self):
+        first = self.root / "first-opt-in"
+        both = self.root / "second-opt-in"
+        self.run_builder("--qsa-base", self.parallel, "--full80", "attention-only", "--out", first)
+        original = pack_files(first)
+        self.run_builder("--qsa-base", first, "--full80", "score-only", "--out", both)
+        manifest = json.loads((both / "manifest.json").read_bytes())
+        self.assertEqual([entry["name"] for entry in manifest["kernels"][-2:]],
+                         ["qsa_attention_direct_pages", "qsa_index_scores_full80"])
+        self.assertEqual(pack_files(first), original)
+        out = self.root / "duplicate-opt-in"
+        self.run_builder("--qsa-base", first, "--full80", "attention-only", "--out", out,
+                         error="already contains qsa_attention_direct_pages")
+        self.assertFalse(out.exists())
+
+        base = shutil.copytree(self.stock, self.root / "referenced-output")
+        path = base / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["kernels"].append(dict(manifest["kernels"][0], name="legacy_unused",
+                                        cubin="packed-adjacent.cubin"))
+        path.write_text(json.dumps(manifest))
+        self.run_builder("--qsa-base", base, "--full80", "score-only", "--out", out,
+                         error="already references packed-adjacent.cubin")
+        self.assertFalse(out.exists())
+
+    def test_compile_failure_leaves_destination_retryable(self):
+        from tools import build_kernels as builder
+
+        out = self.root / "compile-failure"
+        original = pack_files(self.stock)
+        original_paths = set(self.root.iterdir())
+        compile_kernel = builder.compile_kernel
+
+        def fail_second(spec, stage, stem):
+            if spec.name == "qsa_attention_direct_pages":
+                self.assertFalse(out.exists())
+                raise OSError("injected second compile failure")
+            return compile_kernel(spec, stage, stem)
+
+        with patch.object(builder, "compile_kernel", side_effect=fail_second):
+            with self.assertRaisesRegex(OSError, "injected second compile failure"):
+                builder.extend_qsa(out, self.stock, "both")
+        self.assertEqual(set(self.root.iterdir()), original_paths)
+        self.assertEqual(pack_files(self.stock), original)
+        self.run_builder("--qsa-base", self.stock, "--full80", "both", "--out", out)
+
+    def pause_builder(self, base, out, label):
+        ready = self.root / f"{label}.ready"
+        release = self.root / f"{label}.release"
+        driver = """
+from pathlib import Path
+import sys
+import time
+sys.path.insert(0, sys.argv[1])
+from tools import build_kernels as builder
+out, base, ready, release = map(Path, sys.argv[2:])
+compile_kernel = builder.compile_kernel
+def pause(spec, stage, stem):
+    entry = compile_kernel(spec, stage, stem)
+    if stem == "qsa_attention_direct_pages":
+        ready.touch()
+        while not release.exists():
+            time.sleep(0.02)
+    return entry
+builder.compile_kernel = pause
+sys.argv[1:] = ["--qsa-base", str(base), "--full80", "both", "--out", str(out)]
+builder.main()
+"""
+        process = subprocess.Popen(
+            [sys.executable, "-c", driver, ROOT, out, base, ready, release],
+            cwd=self.root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+
+        def stop():
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 30
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not ready.exists():
+            stop()
+            output, _ = process.communicate(timeout=10)
+            self.fail(f"builder stopped before the end of compilation ({process.returncode})\n{output}")
+        return process, release
+
+    def test_sigterm_leaves_destination_retryable(self):
+        out = self.root / "terminated-output"
+        original = pack_files(self.stock)
+        process, _ = self.pause_builder(self.stock, out, "terminated")
+        self.assertFalse(out.exists())
+        process.terminate()
+        process.communicate(timeout=10)
+        self.assertEqual(process.returncode, -signal.SIGTERM)
+        self.assertFalse(out.exists())
+        self.assertEqual(pack_files(self.stock), original)
+        self.run_builder("--qsa-base", self.stock, "--full80", "both", "--out", out)
+
+    def test_competing_builders_publish_one_complete_pack(self):
+        out = self.root / "contended-output"
+        first, publish_first = self.pause_builder(self.stock, out, "first")
+        second, publish_second = self.pause_builder(self.parallel, out, "second")
+        self.assertFalse(out.exists())
+        publish_first.touch()
+        first_output, _ = first.communicate(timeout=10)
+        self.assertEqual(first.returncode, 0, first_output)
+        winner = pack_files(out)
+        self.assertEqual(len(json.loads(winner["manifest.json"][1])["kernels"]), 10)
+        self.assertIn("qsa_attention_direct_pages.cubin", winner)
+        self.assertIn("packed-adjacent.cubin", winner)
+        publish_second.touch()
+        second_output, _ = second.communicate(timeout=10)
+        self.assertEqual(second.returncode, 2, second_output)
+        self.assertIn("File exists", second_output)
+        self.assertEqual(pack_files(out), winner)
+
+    def test_concurrent_empty_destination_survives(self):
+        out = self.root / "empty-concurrent-output"
+        process, publish = self.pause_builder(self.stock, out, "empty-concurrent")
+        out.mkdir()
+        inode = out.stat().st_ino
+        publish.touch()
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 2, output)
+        self.assertIn("File exists", output)
+        self.assertEqual(out.stat().st_ino, inode)
+        self.assertEqual(list(out.iterdir()), [])
 
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
