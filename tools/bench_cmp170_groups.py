@@ -29,6 +29,7 @@ else:
 
 MODEL = "qwen3.8-flash-next"
 CAP = 512
+REPEATED_CAP = 128
 TIMEOUT = 360
 DEPTH_CHARS = {"8k": 33000, "96k": 330000, "185k": 625000}
 MIXED_DEPTHS = ("short", "96k", "8k")
@@ -43,6 +44,7 @@ NATIVE_RECORD = re.compile(
     rb"completion_tokens=(\d+) generated_ids=(\[[0-9, ]*\]) "
     rb"detokenize_ms=\d+\.\d{3} decode_calls=\d+ total_ms=\d+\.\d{3} cached_tokens=(\d+)"
 )
+GROUP_PREFILL_RECORD = b"sm80-serve: start group shared_tokens="
 
 
 class StreamResponse(client.HTTPResponse):
@@ -103,25 +105,35 @@ class Completion(NamedTuple):
     finish: str
 
 
-def chat_body(depth, trial, index, document):
+def chat_body(depth, trial, index, document, *, family=None, cap=CAP, sampling="greedy", seed=None):
     if depth == "mixed":
         chars = (5000, DEPTH_CHARS["96k"], DEPTH_CHARS["8k"])[index]
     else:
         chars = DEPTH_CHARS[depth]
-    prompt = f"Group trial {trial} at {depth}.\n{document[:chars]}\n\n{QUESTIONS[index]} Write at least 900 words."
-    return {
+    if family is None:
+        heading = f"Group trial {trial} at {depth}."
+        tail = ""
+    else:
+        heading = f"Shared-prefill document {depth}/{family}."
+        tail = f" Review pass {trial + 1}."
+    prompt = f"{heading}\n{document[:chars]}\n\n{QUESTIONS[index]}{tail} Write at least 900 words."
+    body = {
         "model": MODEL,
         "temperature": 0,
-        "seed": 93 + trial,
-        "max_tokens": CAP,
+        "seed": 93 + trial if seed is None else seed,
+        "max_tokens": cap,
         "chat_template_kwargs": {"enable_thinking": False},
         "stream": True,
         "stream_options": {"include_usage": True},
         "messages": [{"role": "user", "content": prompt}],
     }
+    if sampling == "sample":
+        body.update(temperature=0.7, top_p=0.9)
+    return body
 
 
 def read_stream(url, body, prompt_count):
+    cap = body.get("max_tokens", CAP)
     req = request(url + "/v1/chat/completions", json.dumps(body).encode())
     begin = time.monotonic()
     first, last, finish, usage = None, None, None, None
@@ -176,8 +188,8 @@ def read_stream(url, body, prompt_count):
     tokens = usage.get("completion_tokens")
     details = usage.get("prompt_tokens_details")
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    if type(tokens) is not int or not 1 <= tokens <= CAP or (finish == "length" and tokens != CAP):
-        raise StreamError(f"Usage completion_tokens does not agree with {finish} and cap {CAP}")
+    if type(tokens) is not int or not 1 <= tokens <= cap or (finish == "length" and tokens != cap):
+        raise StreamError(f"Usage completion_tokens does not agree with {finish} and cap {cap}")
     if type(usage.get("total_tokens")) is not int or usage["total_tokens"] != prompt_count + tokens:
         raise StreamError("Usage total_tokens differs from prompt_tokens plus completion_tokens")
     if type(cached) is not int or not 0 <= cached <= prompt_count:
@@ -218,8 +230,30 @@ def native_ids(data, streams):
     return by_prompt_count
 
 
-def run_group(args, document, depth, trial):
-    bodies = [chat_body(depth, trial, index, document) for index in range(len(QUESTIONS))]
+def native_group_prefill(data, common):
+    line = None
+    for record in data.splitlines(keepends=True):
+        if not record.startswith(GROUP_PREFILL_RECORD):
+            continue
+        if line is not None:
+            raise StreamError("Duplicate native start group prefill record in appended log")
+        line = record
+    if line is None:
+        return None, None
+    match = re.fullmatch(GROUP_PREFILL_RECORD + rb"(\d+) cut_tokens=(\d+)\r?\n", line)
+    if match is None:
+        raise StreamError("Malformed native start group prefill record in appended log")
+    shared, cut = map(int, match.groups())
+    if not 0 <= cut <= shared <= common or cut >= common:
+        raise StreamError("Native start group prefill counts disagree with the common prefix or lookahead")
+    return shared, cut
+
+
+def run_group(args, document, depth, trial, *, family=None, expected_prefix=None):
+    repeated = family is not None
+    options = dict(family=family, cap=args.max_tokens, sampling=args.sampling,
+                   seed=args.seed + trial) if repeated else {}
+    bodies = [chat_body(depth, trial, index, document, **options) for index in range(len(QUESTIONS))]
     prompt_ids = [validate_ids(tokenize(args, body)) for body in bodies]
     counts = list(map(len, prompt_ids))
     if len(set(counts)) != len(counts):
@@ -230,6 +264,10 @@ def run_group(args, document, depth, trial):
     shared = common_prefix(prompt_ids)
     if not 0 < shared < min(counts):
         raise StreamError("Expected a shared token prefix that forks before the end of every prompt")
+    if repeated:
+        prefix_hash = digest(prompt_ids[0][:shared])
+        if expected_prefix is not None and (shared, prefix_hash) != expected_prefix:
+            raise StreamError(f"Common token prefix changed across rounds for {depth} family {family}")
     group = uuid.uuid4().hex
     for index, body in enumerate(bodies):
         body.update(start_group={"id": group, "count": len(bodies), "index": index}, shared_prefixes=[shared])
@@ -263,6 +301,8 @@ def run_group(args, document, depth, trial):
                       last_text_offset_s=arm.last - origin, done_offset_s=arm.end - origin)
         if mixed:
             branch.update(index=index, depth=MIXED_DEPTHS[index], ids=ids)
+        elif repeated:
+            branch.update(index=index, ids=ids)
         branches.append(branch)
 
     end = max(arm.end for arm in arms)
@@ -276,13 +316,32 @@ def run_group(args, document, depth, trial):
                rounds=[line for line in data.decode(errors="replace").splitlines() if "mean emitted" in line])
     if mixed:
         row["overlap_s"] = max(0, min(arm.last for arm in arms) - max(arm.first for arm in arms))
+    elif repeated:
+        reported_shared, reported_cut = native_group_prefill(data, shared)
+        row.update(family=family, group_id=group, prompt_prefix_hash=prefix_hash,
+                   sampling=args.sampling, seed=bodies[0]["seed"], max_tokens=args.max_tokens,
+                   requests_finished=len(generated), first_s=first - origin, total_s=total,
+                   reported_shared=reported_shared, reported_cut=reported_cut)
     return row
+
+
+def family_range(value):
+    try:
+        first, separator, last = value.partition(":")
+        start = int(first)
+        end = int(last) if separator else start
+        if start <= end:
+            return range(start, end + 1)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected an integer or an ascending inclusive START:END range")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
         epilog="Run against an idle native server with --max-batch of at least three and its live log. "
+               "Use fresh family IDs when reusing a server process. "
                "Mixed timings are descriptive. Overlap is the intersection of the three first-to-last "
                "text intervals. Keep the receipt private.",
     )
@@ -293,23 +352,46 @@ def main(argv=None):
     parser.add_argument("--rounds", type=positive_int, help="homogeneous rounds (default 3)")
     parser.add_argument("--depths", choices=tuple(DEPTH_CHARS), nargs="+", help="homogeneous depths (default 8k 96k)")
     parser.add_argument("--mixed", action="store_true", help="run one short, 96k, 8k parity group")
+    parser.add_argument("--family", type=family_range,
+                        help="repeat each depth/family consecutively (integer or inclusive START:END)")
+    parser.add_argument("--max-tokens", type=positive_int, help="completion cap with --family (default 128)")
+    parser.add_argument("--sampling", choices=("greedy", "sample"), help="decoding mode with --family (default greedy)")
+    parser.add_argument("--seed", type=int, help="first round's seed with --family (default 93, increments each round)")
     parser.add_argument("--execute", action="store_true", help="send requests and write the receipt (default dry run)")
     args = parser.parse_args(argv)
     if args.mixed and (args.rounds is not None or args.depths is not None):
         parser.error("--mixed runs one group and cannot be combined with --rounds or --depths")
+    if args.family is not None and args.mixed:
+        parser.error("--family cannot be combined with --mixed")
+    if args.family is None and any(x is not None for x in (args.max_tokens, args.sampling, args.seed)):
+        parser.error("--max-tokens, --sampling, and --seed require --family")
     if args.execute and (args.doc is None or args.log is None or args.out is None):
         parser.error("--execute requires --doc, --log, and --out")
 
     depths = ("mixed",) if args.mixed else tuple(args.depths or ("8k", "96k"))
     rounds = 1 if args.mixed else args.rounds or 3
+    if args.family is not None:
+        if len(set(depths)) != len(depths):
+            parser.error("--family requires distinct depths")
+        args.max_tokens = args.max_tokens or REPEATED_CAP
+        args.sampling = args.sampling or "greedy"
+        args.seed = 93 if args.seed is None else args.seed
+        if not 0 <= args.seed <= 2**64 - rounds:
+            parser.error("each round's seed must be an unsigned 64-bit integer")
+        groups = ((depth, trial, family) for depth in depths for family in args.family for trial in range(rounds))
+    else:
+        groups = ((depth, trial, None) for trial in range(rounds) for depth in depths)
     try:
         args.url = normalize_base_url(args.url).removesuffix("/v1")
         if not args.execute:
             print(f"Dry run. Use --execute to send requests to {args.url}. No warmup.")
-            for trial in range(rounds):
-                for depth in depths:
-                    label = "mixed (short, 96k, 8k)" if depth == "mixed" else depth
+            for depth, trial, family in groups:
+                label = "mixed (short, 96k, 8k)" if depth == "mixed" else depth
+                if family is None:
                     print(f"{label} trial={trial} seed={93 + trial} max_tokens={CAP} clients={len(QUESTIONS)}")
+                else:
+                    print(f"{label} family={family} trial={trial} seed={args.seed + trial} "
+                          f"max_tokens={args.max_tokens} clients={len(QUESTIONS)} sampling={args.sampling}")
             return 0
 
         if args.out.exists() or args.out.is_symlink():
@@ -322,18 +404,22 @@ def main(argv=None):
             raise StreamError(f"The selected workload requires at least {required_chars} characters, got {len(document)}")
         args.base_url = args.url + "/v1"
         args.timeout = TIMEOUT
+        prefix_by_family = {}
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.out.parent) as receipt:
-            for trial in range(rounds):
-                for depth in depths:
-                    try:
-                        row = run_group(args, document, depth, trial)
-                    except HTTPError as exc:
-                        raise StreamError(f"{depth} trial {trial} /tokenize returned HTTP {exc.code}") from exc
-                    except (ValueError, KeyError, TypeError, OSError, client.HTTPException) as exc:
-                        raise StreamError(f"{depth} trial {trial} failed ({exc})") from exc
-                    print(json.dumps(row), file=receipt)
-                    print(f"{depth} trial={trial} completion_tokens={sum(b['tokens'] for b in row['branches'])}",
-                          flush=True)
+            for depth, trial, family in groups:
+                label = depth if family is None else f"{depth} family={family}"
+                try:
+                    row = run_group(args, document, depth, trial, family=family,
+                                    expected_prefix=prefix_by_family.get((depth, family)))
+                except HTTPError as exc:
+                    raise StreamError(f"{label} trial {trial} /tokenize returned HTTP {exc.code}") from exc
+                except (ValueError, KeyError, TypeError, OSError, client.HTTPException) as exc:
+                    raise StreamError(f"{label} trial {trial} failed ({exc})") from exc
+                if family is not None:
+                    prefix_by_family[(depth, family)] = row["shared"], row["prompt_prefix_hash"]
+                print(json.dumps(row), file=receipt)
+                print(f"{label} trial={trial} completion_tokens={sum(b['tokens'] for b in row['branches'])}",
+                      flush=True)
             receipt.flush()
             try:
                 args.out.hardlink_to(receipt.name)
