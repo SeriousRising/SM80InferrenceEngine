@@ -1470,16 +1470,19 @@ fn admit_group(
         }
         return Ok(Vec::new());
     }
-    if let Err(error) = engine.submit_group(submitted, &hints) {
-        for member in &members {
-            let _ = member.job.events.send(Event::Failed(error.clone()));
+    let cached_tokens = match engine.submit_group_cached(submitted, &hints) {
+        Ok(cached_tokens) => cached_tokens,
+        Err(error) => {
+            for member in &members {
+                let _ = member.job.events.send(Event::Failed(error.clone()));
+            }
+            return if error.status == 400 {
+                Ok(Vec::new())
+            } else {
+                Err(error)
+            };
         }
-        return if error.status == 400 {
-            Ok(Vec::new())
-        } else {
-            Err(error)
-        };
-    }
+    };
     let mut actives = Vec::with_capacity(members.len());
     for (member, id) in members.into_iter().zip(first_id..) {
         let Job {
@@ -1500,7 +1503,7 @@ fn admit_group(
                 thinking: request.thinking,
                 tools: request.tools,
                 prompt_tokens,
-                cached_tokens: 0,
+                cached_tokens,
                 started: member.started,
                 inflight: _inflight,
             })
@@ -3301,10 +3304,15 @@ mod tests {
 
     /// A batched harness on a prefill chunk of 4 with `entries` retained
     /// prefixes (`--prefix-cache`).
-    fn make_cached_harness(backend: FakeBatchBackend, entries: usize) -> Harness {
+    fn make_cached_harness(
+        backend: FakeBatchBackend,
+        entries: usize,
+        group_cache: bool,
+    ) -> Harness {
         use crate::serve::engine::BatchedScheduler;
+        let max_batch = if group_cache { 3 } else { 2 };
         let config = ServeConfig {
-            max_batch: 2,
+            max_batch,
             ..ServeConfig::default()
         };
         let worker = spawn_worker_batched(move || {
@@ -3312,12 +3320,13 @@ mod tests {
                 Box::new(
                     BatchedScheduler::new(
                         backend,
-                        2,
+                        max_batch,
                         4,
                         crate::executor::DEFAULT_MAX_CONTEXT,
                         vec![i64::from(MOCK_EOS)],
                     )
-                    .with_prefix_cache(entries),
+                    .with_prefix_cache(entries)
+                    .with_group_prefix_cache(group_cache),
                 ) as Box<dyn BatchedEngine>,
                 Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
                 Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
@@ -3340,8 +3349,8 @@ mod tests {
     /// chunk. With the cache off it is 0.
     #[tokio::test]
     async fn batched_prefix_cache_reports_cached_tokens_and_keeps_the_text() {
-        let cached = make_cached_harness(FakeBatchBackend::default(), 2);
-        let plain = make_cached_harness(FakeBatchBackend::default(), 0);
+        let cached = make_cached_harness(FakeBatchBackend::default(), 2, false);
+        let plain = make_cached_harness(FakeBatchBackend::default(), 0, false);
         // One marker token plus the content bytes: prompts of 22, 37 and
         // 51 tokens, each a prefix of the next.
         for (len, expect) in [(21, 0), (36, 20), (50, 36)] {
@@ -3390,6 +3399,7 @@ mod tests {
                 ..FakeBatchBackend::default()
             },
             2,
+            false,
         );
         let first = post(
             &harness,
@@ -5059,6 +5069,68 @@ mod tests {
             assert_eq!(usage["usage"], sequential[2]["usage"]);
             // 27 common tokens: cut at 26, on the grid of 4 that is 24.
             assert_eq!(fork_rows.load(Ordering::Relaxed), 2 * 24, "mtp={mtp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn group_prefix_cache_usage_reports_only_rows_reused_from_an_earlier_group() {
+        let harness = make_cached_harness(
+            FakeBatchBackend {
+                mtp: 4,
+                prefill_overlap: true,
+                slot_limit: 5,
+                ..FakeBatchBackend::default()
+            },
+            2,
+            true,
+        );
+        let mut choices = None;
+        for (id, expect) in [("cold", 0), ("warm", 20)] {
+            let extra = r#","shared_prefixes":[21]"#;
+            let (a, b, c) = tokio::join!(
+                chat_json(
+                    &harness,
+                    group_body("abcdefghijklmnopqrsta", id, 3, 0, extra)
+                ),
+                chat_json(
+                    &harness,
+                    group_body("abcdefghijklmnopqrstbb", id, 3, 1, extra)
+                ),
+                post(
+                    &harness,
+                    group_body(
+                        "abcdefghijklmnopqrstccc",
+                        id,
+                        3,
+                        2,
+                        &format!(
+                            r#"{extra},"stream":true,"stream_options":{{"include_usage":true}}"#
+                        ),
+                    ),
+                ),
+            );
+            assert_eq!(a.0, StatusCode::OK);
+            assert_eq!(b.0, StatusCode::OK);
+            assert_eq!(c.status(), StatusCode::OK);
+            let body = text(c).await;
+            let payloads = sse_payloads(&body);
+            let stream_usage: serde_json::Value =
+                serde_json::from_str(&payloads[payloads.len() - 2]).unwrap();
+            let usage = [&a.1["usage"], &b.1["usage"], &stream_usage["usage"]];
+            for (usage, prompt_tokens) in usage.into_iter().zip([22, 23, 24]) {
+                assert_eq!(usage["prompt_tokens"], prompt_tokens);
+                assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], expect);
+            }
+            let replies = (
+                a.1["choices"].clone(),
+                b.1["choices"].clone(),
+                sse_text(&body),
+            );
+            if let Some(cold_replies) = &choices {
+                assert_eq!(&replies, cold_replies);
+            } else {
+                choices = Some(replies);
+            }
         }
     }
 
