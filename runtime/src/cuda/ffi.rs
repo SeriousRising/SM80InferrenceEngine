@@ -1325,25 +1325,14 @@ pub(crate) mod mock {
         }
     }
 
-    fn pass_launch_gate(stream: usize) {
-        let mut state = GlobalStateRef.lock();
-        let Some(gate) = state.launch_gate.as_mut() else {
-            return;
-        };
-        if gate.awaited == stream {
-            gate.open = true;
-            LAUNCH_GATE.notify_all();
-            return;
-        }
-        if !gate.open {
-            wait_at_launch_gate(state, |gate| gate.open);
-            state = GlobalStateRef.lock();
-        }
-        if let Some(gate) = state.launch_gate.as_mut()
-            && gate.partner == stream
+    fn wait_for_awaited_launch(stream: usize) {
+        let state = GlobalStateRef.lock();
+        if state
+            .launch_gate
+            .as_ref()
+            .is_some_and(|gate| stream != gate.awaited && !gate.open)
         {
-            gate.partner_launched = true;
-            LAUNCH_GATE.notify_all();
+            wait_at_launch_gate(state, |gate| gate.open);
         }
     }
 
@@ -1977,7 +1966,7 @@ pub(crate) mod mock {
         argument_values: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> DriverResult {
-        pass_launch_gate(stream as usize);
+        wait_for_awaited_launch(stream as usize);
         let result = record(Operation::LaunchKernel);
         if result == 0 {
             let function_result = check_resource(function as usize);
@@ -2070,6 +2059,16 @@ pub(crate) mod mock {
                 state.stream_log.push(StreamOp::Launch {
                     stream: stream as usize,
                 });
+                // Release the other stream only once this successful launch is in the trace.
+                if let Some(gate) = state.launch_gate.as_mut() {
+                    if stream as usize == gate.awaited && !gate.open {
+                        gate.open = true;
+                        LAUNCH_GATE.notify_all();
+                    } else if stream as usize == gate.partner && !gate.partner_launched {
+                        gate.partner_launched = true;
+                        LAUNCH_GATE.notify_all();
+                    }
+                }
                 state.capture_node(CapturedNode::Kernel {
                     function: function as usize,
                     record,
