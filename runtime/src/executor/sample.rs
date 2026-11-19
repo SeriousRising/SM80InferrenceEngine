@@ -36,6 +36,15 @@ impl Sampling {
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0
     }
+
+    fn uses_history(&self) -> bool {
+        // Two negative-zero penalties can turn a seen -0.0 logit into +0.0.
+        self.repetition_penalty != 1.0
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || (self.presence_penalty.is_sign_negative()
+                && self.frequency_penalty.is_sign_negative())
+    }
 }
 
 fn mix(mut z: u64) -> u64 {
@@ -289,8 +298,8 @@ pub fn candidates_match(values: &[f32], logits: &[f32], ids: &[i32]) -> bool {
         .all(|(index, (logit, id))| *index as i32 == *id && values[*index] == *logit)
 }
 
-/// A sampled request's state between steps: its parameters and how often
-/// each token occurs in the reply so far. Prompt tokens are not counted.
+/// A sampled request's state between steps. Track reply tokens only when
+/// the penalties can change a score. Prompt tokens are not counted.
 #[derive(Clone, Debug)]
 pub struct SlotSampler {
     sampling: Sampling,
@@ -298,7 +307,7 @@ pub struct SlotSampler {
     /// short last prefill chunk runs as a decode step, so the step kind
     /// cannot tell prompt tokens from reply tokens; the index can.
     reply_start: u64,
-    counts: HashMap<i32, u32>,
+    counts: Option<HashMap<i32, u32>>,
     /// The proposals behind the drafts of the slot's next verify step
     /// (`--draft-sampling`); empty otherwise.
     proposals: Vec<Proposal>,
@@ -309,7 +318,7 @@ impl SlotSampler {
         Self {
             sampling,
             reply_start,
-            counts: HashMap::new(),
+            counts: sampling.uses_history().then(HashMap::new),
             proposals: Vec::new(),
         }
     }
@@ -325,8 +334,8 @@ impl SlotSampler {
     }
 
     /// The reply tokens among `inputs`, whose first sits at absolute index `at`.
-    fn reply<'a>(&self, inputs: &'a [i64], at: u64) -> &'a [i64] {
-        let prompt = self.reply_start.saturating_sub(at).min(inputs.len() as u64);
+    fn reply(inputs: &[i64], at: u64, reply_start: u64) -> &[i64] {
+        let prompt = reply_start.saturating_sub(at).min(inputs.len() as u64);
         &inputs[prompt as usize..]
     }
 
@@ -360,19 +369,39 @@ impl SlotSampler {
             .enumerate()
             .map(|(row, &argmax)| {
                 let step_row = first + row;
-                let fed = self.reply(&inputs[..inputs.len().min(step_row + 1)], at);
-                verify(
-                    &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX],
-                    &ids[row * TOP_K_MAX..(row + 1) * TOP_K_MAX],
-                    argmax,
-                    &self.sampling,
-                    at + step_row as u64 + 1,
-                    |id| {
-                        self.counts.get(&id).copied().unwrap_or(0)
-                            + fed.iter().filter(|fed| **fed == i64::from(id)).count() as u32
-                    },
-                    self.proposals.get(step_row).filter(|_| proposed),
-                )
+                let logits = &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX];
+                let ids = &ids[row * TOP_K_MAX..(row + 1) * TOP_K_MAX];
+                let position = at + step_row as u64 + 1;
+                let proposal = self.proposals.get(step_row).filter(|_| proposed);
+                if let Some(counts) = &self.counts {
+                    let fed = Self::reply(
+                        &inputs[..inputs.len().min(step_row + 1)],
+                        at,
+                        self.reply_start,
+                    );
+                    verify(
+                        logits,
+                        ids,
+                        argmax,
+                        &self.sampling,
+                        position,
+                        |id| {
+                            counts.get(&id).copied().unwrap_or(0)
+                                + fed.iter().filter(|fed| **fed == i64::from(id)).count() as u32
+                        },
+                        proposal,
+                    )
+                } else {
+                    verify(
+                        logits,
+                        ids,
+                        argmax,
+                        &self.sampling,
+                        position,
+                        |_| 0,
+                        proposal,
+                    )
+                }
             })
             .collect()
     }
@@ -381,8 +410,10 @@ impl SlotSampler {
     /// of which sits at absolute index `at`, and drops the step's proposals.
     pub fn commit(&mut self, tokens: &[i64], at: u64) {
         self.proposals.clear();
-        for token in self.reply(tokens, at) {
-            *self.counts.entry(*token as i32).or_insert(0) += 1;
+        if let Some(counts) = &mut self.counts {
+            for token in Self::reply(tokens, at, self.reply_start) {
+                *counts.entry(*token as i32).or_insert(0) += 1;
+            }
         }
     }
 }
@@ -998,6 +1029,72 @@ mod tests {
         assert!(candidates_match(&with_nan, &[f32::NAN, 5.0], &[1, 2]));
         assert!(!candidates_match(&with_nan, &[f32::NAN, 5.0], &[3, 2]));
         assert!(!candidates_match(&with_nan, &[5.0, 1.0], &[2, 0]));
+    }
+
+    #[test]
+    fn neutral_slot_skips_history_and_preserves_signed_zero_order() {
+        let mut logits = [f32::NEG_INFINITY; TOP_K_MAX];
+        logits[..2].copy_from_slice(&[-0.0, 0.0]);
+        let mut ids = [0; TOP_K_MAX];
+        ids[..2].copy_from_slice(&[8, 9]);
+
+        for (presence_penalty, frequency_penalty) in [(0.0, 0.0), (-0.0, 0.0), (0.0, -0.0)] {
+            let sampling = Sampling {
+                top_k: 1,
+                presence_penalty,
+                frequency_penalty,
+                ..warm(1.0)
+            };
+            let mut sampler = SlotSampler::new(sampling, 1);
+            sampler.commit(&[10, 8], 0);
+            assert_eq!(sampler.rows(&logits, &ids, &[8], &[8], 2, 0), [9]);
+            assert_eq!(sampler.counts, Default::default());
+        }
+    }
+
+    #[test]
+    fn two_negative_zero_penalties_can_promote_a_seen_negative_zero() {
+        let mut logits = [f32::NEG_INFINITY; TOP_K_MAX];
+        logits[..2].copy_from_slice(&[-0.0, 0.0]);
+        let mut ids = [0; TOP_K_MAX];
+        ids[..2].copy_from_slice(&[8, 9]);
+        let sampling = Sampling {
+            top_k: 1,
+            presence_penalty: -0.0,
+            frequency_penalty: -0.0,
+            ..warm(1.0)
+        };
+        let mut sampler = SlotSampler::new(sampling, 1);
+        assert_eq!(sampler.rows(&logits, &ids, &[8], &[8], 0, 0), [9]);
+        assert_eq!(sampler.rows(&logits, &ids, &[8], &[8], 1, 0), [8]);
+        sampler.commit(&[10, 8], 0);
+        assert_eq!(sampler.rows(&logits, &ids, &[8], &[10], 2, 0), [8]);
+    }
+
+    #[test]
+    fn neutral_slot_matches_the_public_callback_on_nonfinite_rows() {
+        let sampling = warm(1.0);
+        let mut logits = [f32::NEG_INFINITY; TOP_K_MAX];
+        let ids = std::array::from_fn::<_, TOP_K_MAX, _>(|i| i as i32);
+        let history = [0, 1, 2, 3, 4];
+        let mut sampler = SlotSampler::new(sampling, 0);
+        sampler.commit(&history, 0);
+
+        for top in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0] {
+            logits[..5].copy_from_slice(&[top, -f32::NAN, f32::NAN, f32::INFINITY, 0.0]);
+            let calls = std::cell::Cell::new(0);
+            let expected = sample(&logits, &ids, 99, &sampling, 6, |id| {
+                calls.set(calls.get() + 1);
+                u32::from(history.contains(&i64::from(id)))
+            });
+            if top.is_finite() {
+                assert_eq!(calls.get(), TOP_K_MAX);
+            } else {
+                assert_eq!(calls.get(), 0);
+                assert_eq!(expected, 99);
+            }
+            assert_eq!(sampler.rows(&logits, &ids, &[99], &[7], 5, 0), [expected]);
+        }
     }
 
     #[test]
