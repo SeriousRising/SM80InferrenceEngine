@@ -1,10 +1,9 @@
 # Next steps
 
-## November 19 whole-project performance plan (Phase 3 handoff, entering Phase 4)
+## November 19 whole-project performance plan (Phase 4 execution)
 
 Baseline measured on VM131 (`main` `2a42e36` + 13-kernel `qsa-full80` pack, `--pp-split 26`, PCIe Gen2 x16 / Gen2 x4, 175 W enforced cap): [`baselines/2026-11-19-perf-baseline.json`](baselines/2026-11-19-perf-baseline.json). Full hardware-floor analysis and ranked plan: [`docs/perf-plan-2026-11-19.md`](docs/perf-plan-2026-11-19.md).
 
-- **Single next step:** Execute **Unit P1** (raw CUDA warp-private-row GDN recurrence for 80-row prefill + decode) and **Unit P2** (Rank-0 host staging overhaul, persistent pipeline worker & parallel Rank-0 commit) on separate worktrees using Gemini 4 Neon (High) workers, then measure each in alternating fresh-process paired runs on VM131.
 - **Blockers:** None for Units P1–P8.
 - **Decisions for Cody (non-blocking):**
   1. Deploying a newer build (`main` `2a42e36` + `qsa-full80` + `--group-prefix-cache`, or upcoming P1–P8 wins) to production port `18420` (currently running Nov 16 `sm80-serve-w4`).
@@ -13,7 +12,7 @@ Baseline measured on VM131 (`main` `2a42e36` + 13-kernel `qsa-full80` pack, `--p
 
 | Unit | Scope & Acceptance Criteria | State | Subagent model, effort and review rounds |
 |---|---|---|---|
-| **P1** | **Raw CUDA warp-private-row GDN recurrence (`--gdn-kernels cuda-warp`)** for 80-row prefill (now 11.09+8.65 = 19.74 ms/chunk) and decode (now 4.47+3.56 ms at c16/2). Gate: exact FP32 device parity (`max_abs <= 1e-5` / exact rollback), identical or near-tie-clean generated IDs, ≥3% paired median gain on cold prefill and/or c8/c16 decode. | starting | Gemini 4 Neon high (per user instruction), 0 reviews yet |
+| **P1** | **Raw CUDA warp-private-row GDN recurrence (`--gdn-kernels cuda-warp`)** for 80-row prefill and decode. VM131 paired A/B: Config A cold TTFT **-15.34% / -16.25% / -16.57%** (`8k/96k/185k`), cached decode **+8.24% to +14.46%** on 4/5 cases (`8k:0` -5.67% from late greedy token-21 MTP variance; 100% deterministic across repeats); Config B `greedy` **+3.27% / +4.88% / +8.46%** (`c1/c8/c16`), `card` **+2.80% / +8.05% / +9.32%**. | PR #51 open | Gemini 4 Neon high, 1 independent review round (PASS) |
 | **P2** | **Rank-0 staging overhaul, persistent pipeline worker & parallel Rank-0 commit (`--fast-pipeline-stage`)** attacking measured `r0_stage` 3.5 ms at c8 / 2.5 ms at c16 / 0.8 ms at c1. Gate: 100% bit-identical generated IDs, mock & GPU parity, ≥3% paired median gain on c8/c16 (and c1). | starting | Gemini 4 Neon high, 0 reviews yet |
 | **P3** | **Raw CUDA BF16 Tensor-Core fused HC (`--hc-kernels cuda-mma`)**: `hc_up + hc_gated_mix` (1 launch, 0 `gates` traffic) + `hc_down(324) + epilogue` (drop 12 dead cols). Now 2.51+2.19 = 4.70 ms at c1 (5.5× HBM floor). Gate: device parity + capture 8/8 PASS + near-tie clean + ≥3% paired median c1 gain. | queued | — |
 | **P4a** | **QSA decode direct-pages + pack-5 bucketed scorer (`--qsa-decode-fast`)** + 74-SM `default_splits`. Gate: bit-exact FP32 scores/selections, identical generated IDs, ≥3% paired median gain at 96k/185k decode. | queued | — |
