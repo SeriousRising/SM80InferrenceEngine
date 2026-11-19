@@ -120,13 +120,16 @@ class PrefillReplayTest(unittest.TestCase):
             for rank, layer in ((0, 3), (0, 23), (26, 27), (26, 47), (48, 48)):
                 folder = captures / f"depth-{depth}-rank{rank}-sample1" / f"layer-{layer}"
                 folder.mkdir(parents=True)
-                positions = np.arange(depth, depth + 80, dtype="<i4")
+                first = 8240 if depth == 8192 else depth
+                positions = np.arange(first, first + 80, dtype="<i4")
                 _, scores, native = fixture_rows(positions, layer)
                 positions.tofile(folder / "positions.i32")
                 scores.tofile(folder / "scores.f32")
                 native.tofile(folder / "selection.i32")
-                meta = {"depth": depth, "rank": rank, "layer": layer, "rows": 80,
-                        "score_stride": scores.shape[1], "first_position": depth, "last_position": depth + 79}
+                meta = {"depth": depth, "rank": rank, "layer": layer, "row_count": 80,
+                        "score_stride": scores.shape[1], "first_position": first, "last_position": first + 79,
+                        "max_context": 262144, "native_score_stride": 65536, "selection_stride": 2052,
+                        "slot": 1, "generation": 1}
                 (folder / "meta.json").write_text(json.dumps(meta))
         output = self.scratch / "plan.ndjson"
         with patch.object(sys, "argv", ["bench", "--mode", "actual", "--captures", str(captures),
@@ -138,7 +141,14 @@ class PrefillReplayTest(unittest.TestCase):
         self.assertEqual(len(cases), 15)
         for case in cases:
             self.assertEqual(case["kind"], "native_prefill")
-            self.assertEqual(case["positions"], list(range(case["depth"], case["depth"] + 80)))
+            first = 8240 if case["depth"] == 8192 else case["depth"]
+            self.assertEqual(case["positions"], list(range(first, first + 80)))
+            self.assertEqual((case["source_max_context"], case["source_native_score_stride"]), (262144, 65536))
+            source_dir = captures / case["source_case"]
+            for filename, key in (("scores.f32", "scores_sha256"),
+                                  ("selection.i32", "source_selection_sha256")):
+                self.assertEqual(case[key], hashlib.sha256((source_dir / filename).read_bytes()).hexdigest())
+            self.assertEqual(case["index_sha256"], case["source_selection_sha256"])
             self.assertEqual((case["rows"], case["repeats"], case["trials"]), (80, 20, 7))
             self.assertEqual((case["baseline_launches"], case["baseline_scratch_bytes"]), (1, 3932160))
             leaves, other, launches = {8192: (2, 0, 2), 96000: (12, 6, 5),
@@ -153,13 +163,25 @@ class PrefillReplayTest(unittest.TestCase):
 
         metadata = folder / "meta.json"
         metadata.write_text(json.dumps(dict(meta, score_stride=meta["score_stride"] + 1)))
-        with self.assertRaisesRegex(ValueError, "incorrect metadata"):
+        with self.assertRaisesRegex(ValueError, "incorrect capture metadata"):
             list(bench.actual_cases(captures))
         metadata.write_text(json.dumps(meta))
         positions[1], positions[2] = positions[2], positions[1]
         positions.tofile(folder / "positions.i32")
-        with self.assertRaisesRegex(ValueError, "expected contiguous positions"):
+        with self.assertRaisesRegex(ValueError, "incorrect positions"):
             list(bench.actual_cases(captures))
+        positions[1], positions[2] = positions[2], positions[1]
+        positions.tofile(folder / "positions.i32")
+
+        # A valid writer capture at a lower pitch still cannot be timed as a serving-pitch replay.
+        metadata.write_text(json.dumps(dict(meta, max_context=196608, native_score_stride=49152)))
+        output = self.scratch / "invalid.ndjson"
+        with (patch.object(sys, "argv", ["bench", "--mode", "actual", "--captures", str(captures),
+                                       "--out", str(output), "--execute", "--device", "0"]),
+              patch.dict(sys.modules, {"torch": None}),
+              self.assertRaisesRegex(ValueError, "requires max_context=262144 and native_score_stride=65536")):
+            bench.main()
+        self.assertFalse(output.exists())
 
     def test_paired_graphs_capture_all_stages_and_catch_a_stale_output(self):
         module = self.replay
