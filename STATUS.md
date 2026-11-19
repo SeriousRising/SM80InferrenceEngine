@@ -1,5 +1,19 @@
 # Project status
 
+## November 19 Unit P1: warp-parallel CUDA GDN recurrence (`--gdn-kernels cuda-warp`)
+
+Added opt-in SM80 raw CUDA warp-parallel GDN kernels (`kernels/gdn_cuda/gdn_warp.cu`, `--gdn-kernels cuda-warp --gdn-cuda-kernels DIR`) replacing Triton's fused GDN recurrence on both prefill (`T=80`) and graphed MTP decode (`T=1..5`), with `GdnKernels::Legacy` unchanged by default.
+
+- **Isolated GPU exactness (`tools/test_gdn_cuda.py --execute`, VM131 GPU 0):** 10/10 cases pass against Triton (`max_abs_err <= 2.38e-7` prefill, `<= 1.22e-4` BF16 output). Prefill `N=1,T=80` **3.51×** faster (`486 → 139 µs`); decode `N=1,T=5` **2.86×**, `N=8,T=5` **2.39×**, `N=16,T=5` **2.49×**.
+- **Full-rank `layer0-run --perf-step` (VM131, 8 shapes):** every shape beat the 3% gate (`r0-r1t80` **-14.79%**, `r1-r1t80` **-15.05%**, `r0-r8t5` **-7.31%**, `r1-r8t5` **-7.10%**, `r0-r4t5` **-6.19%**, `r0-r1t5` **-3.80%**, `r1-r1t5` **-3.38%**).
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - Cold TTFT: `8k:0` **5.75 → 4.87 s (-15.34%)**, `96k:0` **59.13 → 49.52 s (-16.25%)**, `185k:0` **115.16 → 96.07 s (-16.57%)**.
+  - Cached decode: `8k:1` **140.6 → 152.8 tok/s (+8.67%)**, `96k:0` **115.4 → 128.6 (+11.43%)**, `96k:1` **115.9 → 132.5 (+14.46%)**, `185k:0` **117.7 → 127.4 (+8.24%)**, `8k:0` **145.8 → 137.5 (-5.67%)** (greedy argmax drift at token 21 from BF16/FP32 rounding changed the reply's MTP acceptance length; `p1-1 == p1-2` and cold == cached bit-for-bit across all 10 cases).
+- **Live `sm80-serve` Config B (`4k / 16-slot`, 2 fresh alternating pairs, VM131):**
+  - `greedy-nothink`: `c1` **168.7 → 174.2 (+3.27%)**, `c8` **557.8 → 585.1 (+4.88%)**, `c16` **716.9 → 777.5 (+8.46%)**.
+  - `card` (sampled): `c1` **152.0 → 156.2 (+2.80%)**, `c8` **525.9 → 568.3 (+8.05%)**, `c16` **705.6 → 771.4 (+9.32%)**.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors; non-CUDA minor checks applied). CPU tests pass (`cargo test --offline`, `python3 -m unittest discover -s tests -v`).
+
 ## November 19 shared prompt reuse on VM131
 
 With `--group-prefix-cache`, a later group of three clients revisiting a 96k document with changed prompt suffixes reached first text in **1.02 s**, down from **68.48 s** across six matched groups. The first visit still took about 68 s. Across three first visits and six later visits, all three responses finished in a cumulative 226.05 s, down from 631.63 s. The two configurations produced identical output IDs across 144 requests. The option uses the existing cache slots and defaults off. [Cold and recurring group measurements](docs/shared-prefill-2026-11-19.md)

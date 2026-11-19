@@ -82,6 +82,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_conv_prefill"
         | "gdn_conv_final_state"
         | "gdn_chunk_prefill"
+        | "gdn_prefill_prepare"
+        | "gdn_prefill_warp"
+        | "gdn_recurrent_warp"
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm" => "gdn_projection",
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",

@@ -1,5 +1,11 @@
 # Next steps
 
+## November 19 whole-project performance optimization
+
+| Unit | Decision and coverage | Subagent model, effort and review rounds |
+|---|---|---|
+| Unit P1: Warp-parallel CUDA GDN (`--gdn-kernels cuda-warp`) | Keep opt-in (`GdnKernels::Legacy` default). VM131 paired A/B: Config A cold TTFT **-15.34% / -16.25% / -16.57%** (`8k/96k/185k`), cached decode **+8.24% to +14.46%** on 4/5 cases (`8k:0` -5.67% from late greedy token-21 MTP variance; 100% deterministic across repeats); Config B `greedy` **+3.27% / +4.88% / +8.46%** (`c1/c8/c16`), `card` **+2.80% / +8.05% / +9.32%**. | Gemini 4 Neon high, 1 independent review round (PASS) |
+
 ## November 19 shared prefill
 
 | Unit | Decision and coverage | Subagent model, effort and review rounds |
