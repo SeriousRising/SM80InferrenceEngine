@@ -4,6 +4,28 @@
 
 **State: measured on VM131 on 2026-11-14 (`STATUS.md`, `baselines/2026-11-14-sampler.json`).** The GPU steps at the end are the gate that was run. Sampled drafts (`--draft-sampling`, Unit SSSS, further down) have CPU checks only.
 
+## Host cost of neutral penalties
+
+When repetition is 1 and both additive penalties are zero, the batched sampler can usually draw the next token without consulting earlier reply tokens. It then keeps no count map for that request. The exception is a request that supplies negative zero for both additive penalties. A seen score of negative zero can become positive zero under that arithmetic and change which tied candidate wins.
+
+A sampled MTP4 verification round typically has five rows of 64 candidates. On one Ryzen 7 9800X3D core, skipping history saved 2.39–5.15 µs per round across the four neutral cases below. With 24,000 prior reply tokens, the sample's retained count-map allocation fell from 147,472 bytes to zero. All 1,048,576 paired rounds produced identical target draws, acceptance lengths, emitted tokens and committed tokens. [Samples, work counts and trace hashes](../baselines/2026-11-19-neutral-sampling.json)
+
+| Previous reply | Draft proposals | Median time per round, before / after | Median paired change |
+|---|---|---:|---:|
+| 32 tokens | Absent | 3.28 / 0.87 µs | −73.6% |
+| 32 tokens | Present | 3.87 / 1.37 µs | −64.7% |
+| 24,000 tokens | Absent | 5.73 / 0.87 µs | −84.9% |
+| 24,000 tokens | Present | 6.53 / 1.40 µs | −78.6% |
+
+The four controls used repetition 1.1, presence 0.5 and frequency −0.25. Their largest paired median increase was 0.12 µs. Timing covered the CPU draw, MTP acceptance and commit. Preparing the request's history and writing the output trace happened outside the timer. GPU execution and HTTP delivery have their own costs.
+
+The release example writes a fixed-size record per round to a new directory. To repeat the comparison, build the same example against both runtime revisions, run eight pairs pinned to one logical CPU, and alternate which executable runs first. Compare matching output files with `cmp`. One measured cell uses 256 batches of 64 rounds after warmup.
+
+```sh
+cargo build --release --locked --offline --manifest-path runtime/Cargo.toml --example bench-slot-sampler
+taskset -c 14 runtime/target/release/examples/bench-slot-sampler --execute .local/sampler-run-01 256
+```
+
 ## Defaults by reply mode (`--model-card-sampling`, Unit VVVV)
 
 **State: CPU checks only. Not run on the GPUs.** Default off, and off resolves every request as before.

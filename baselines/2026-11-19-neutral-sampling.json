@@ -1,0 +1,566 @@
+{
+  "baseline": "b4449f12718bad9e662298d5415b0f6e92e35f10",
+  "candidate": "338863462312934f18752f357a0c338bc6fcdc77",
+  "scope": "Host SlotSampler verification and commit for one five-row MTP4 round with 64 candidates per row.",
+  "method": "Eight adjacent process pairs alternate which build starts first. Each cell warms 2,048 rounds, then measures 16,384 rounds. The timer excludes preparing and dropping the slot, installing proposals, and serializing output. Each cell reuses 64 deterministic fixtures. The output trace covers target draws, accepted draft length, emitted IDs and committed IDs.",
+  "cpu": "AMD Ryzen 7 9800X3D, logical CPU 14",
+  "case_keys": "h is the previous reply length in tokens. pen1 enables repetition 1.1, presence 0.5 and frequency -0.25. prop1 supplies the four sampled proposals. pen0 uses the model-card thinking defaults.",
+  "decision_rule": "Require at least 12% and 0.75 microseconds lower matched median per neutral cell and seven faster pairs. A penalized cell fails the control if it increases by both more than 3% and 0.30 microseconds.",
+  "paired_rounds": 1048576,
+  "draws_per_arm": 5242880,
+  "per_round_microseconds": {
+    "h32-pen0-prop0": {
+      "reference_us": [
+        3.190113,
+        3.63445,
+        3.736405,
+        3.210628,
+        3.290924,
+        3.264082,
+        4.580376,
+        3.226789
+      ],
+      "candidate_us": [
+        0.878288,
+        0.844903,
+        0.868568,
+        0.836245,
+        0.905396,
+        0.870902,
+        0.897457,
+        0.872321
+      ],
+      "trace_sha256": "1b93bb44c9b23a19c901c9cacdf7bce09a5964eefec5038d11c744a51601fd05",
+      "accepted_draft_histogram": [
+        13056,
+        768,
+        512,
+        0,
+        2048
+      ],
+      "median_paired_us": -2.389354,
+      "median_paired_pct": -73.63623663140663,
+      "faster_pairs": 8
+    },
+    "h32-pen0-prop1": {
+      "reference_us": [
+        3.758763,
+        4.446687,
+        4.608492,
+        3.815838,
+        3.91677,
+        3.880752,
+        3.864909,
+        3.865543
+      ],
+      "candidate_us": [
+        1.45907,
+        1.317166,
+        1.378178,
+        1.348558,
+        1.373844,
+        1.452418,
+        1.37459,
+        1.363501
+      ],
+      "trace_sha256": "825cf63e811d0fde11939f0dbb7381fedd7f1c6c490d8cda011ab100fd0b6186",
+      "accepted_draft_histogram": [
+        6400,
+        7936,
+        0,
+        0,
+        2048
+      ],
+      "median_paired_us": -2.4961805000000004,
+      "median_paired_pct": -64.69286101433372,
+      "faster_pairs": 8
+    },
+    "h32-pen1-prop0": {
+      "reference_us": [
+        3.292362,
+        3.526069,
+        3.450152,
+        3.422554,
+        3.443992,
+        3.554142,
+        3.459807,
+        3.565926
+      ],
+      "candidate_us": [
+        3.426926,
+        3.331714,
+        3.400369,
+        3.352477,
+        3.62409,
+        3.491966,
+        3.649255,
+        3.456709
+      ],
+      "trace_sha256": "36c80caabeb635146a98eb877b76365d37cec148049d96201ae5bed7d3299be8",
+      "accepted_draft_histogram": [
+        13056,
+        768,
+        512,
+        0,
+        2048
+      ],
+      "median_paired_us": -0.05597950000000007,
+      "median_paired_pct": -1.596158714539847,
+      "faster_pairs": 5
+    },
+    "h32-pen1-prop1": {
+      "reference_us": [
+        3.826526,
+        4.11758,
+        4.111981,
+        3.928517,
+        4.079484,
+        4.124921,
+        4.07427,
+        4.124185
+      ],
+      "candidate_us": [
+        4.443795,
+        4.224132,
+        4.033503,
+        4.436141,
+        3.897237,
+        4.061034,
+        3.872851,
+        3.88027
+      ],
+      "trace_sha256": "f1f547b3a2b701d3eebfdb81c5c4da86d15ee1d41cfe05e404e6283a5360a152",
+      "accepted_draft_histogram": [
+        6400,
+        7936,
+        0,
+        0,
+        2048
+      ],
+      "median_paired_us": -0.07118249999999993,
+      "median_paired_pct": -1.7286629556254152,
+      "faster_pairs": 5
+    },
+    "h24000-pen0-prop0": {
+      "reference_us": [
+        5.406559,
+        6.108379,
+        5.765325,
+        5.643502,
+        5.628152,
+        5.79207,
+        5.864068,
+        5.693882
+      ],
+      "candidate_us": [
+        0.885557,
+        0.874474,
+        0.87685,
+        0.861706,
+        0.848672,
+        0.962052,
+        0.849729,
+        0.857535
+      ],
+      "trace_sha256": "60fcad4791ed49814e85c4b5f0aa37a12040065491ee18bb4c1695cb34d7726c",
+      "accepted_draft_histogram": [
+        14336,
+        0,
+        0,
+        0,
+        2048
+      ],
+      "median_paired_us": -4.8331824999999995,
+      "median_paired_pct": -84.8559587810652,
+      "faster_pairs": 8
+    },
+    "h24000-pen0-prop1": {
+      "reference_us": [
+        6.897755,
+        7.956337,
+        6.617756,
+        6.294381,
+        6.341857,
+        6.365592,
+        6.609626,
+        6.454101
+      ],
+      "candidate_us": [
+        1.483797,
+        1.431858,
+        1.414645,
+        1.361865,
+        1.377646,
+        1.466887,
+        1.385478,
+        1.362367
+      ],
+      "trace_sha256": "c5a9b5a40ab27f7e2abbda3f6499297e2453e7df6e40c34e3eb027e3f286b98d",
+      "accepted_draft_histogram": [
+        8960,
+        0,
+        5376,
+        0,
+        2048
+      ],
+      "median_paired_us": -5.147422499999999,
+      "median_paired_pct": -78.5560954058291,
+      "faster_pairs": 8
+    },
+    "h24000-pen1-prop0": {
+      "reference_us": [
+        6.682493,
+        7.064719,
+        7.114528,
+        6.940017,
+        6.863567,
+        8.018177,
+        6.902942,
+        6.947503
+      ],
+      "candidate_us": [
+        7.030111,
+        10.951554,
+        7.862398,
+        6.899815,
+        7.029429,
+        7.229629,
+        6.966233,
+        6.94717
+      ],
+      "trace_sha256": "dc9b44bcddc7242e1f21f0422feac7892b7e496af031ba133283af13937ac880",
+      "accepted_draft_histogram": [
+        14336,
+        0,
+        0,
+        0,
+        2048
+      ],
+      "median_paired_us": 0.11457650000000008,
+      "median_paired_pct": 1.6667134047217314,
+      "faster_pairs": 3
+    },
+    "h24000-pen1-prop1": {
+      "reference_us": [
+        7.59086,
+        7.957167,
+        9.685465,
+        7.637111,
+        7.57452,
+        10.485243,
+        7.551684,
+        7.610601
+      ],
+      "candidate_us": [
+        7.35751,
+        7.940849,
+        7.56113,
+        7.513595,
+        7.818748,
+        7.773708,
+        7.543905,
+        7.493976
+      ],
+      "trace_sha256": "9e9d34b26888f1adabc63781e9d8b26d92fe2e16b88084614ae7bb4d671edc1a",
+      "accepted_draft_histogram": [
+        8704,
+        0,
+        5632,
+        0,
+        2048
+      ],
+      "median_paired_us": -0.12007050000000019,
+      "median_paired_pct": -1.5748575591179481,
+      "faster_pairs": 7
+    }
+  },
+  "untimed_counts": {
+    "sampled_rounds_per_cell": 64,
+    "fixed_sampler_bytes": [
+      112,
+      112
+    ],
+    "order": [
+      "baseline",
+      "candidate"
+    ],
+    "cells": {
+      "h32-pen0-prop0": {
+        "history_lookups": [
+          20480,
+          0
+        ],
+        "row_prefixes": [
+          320,
+          0
+        ],
+        "prefix_comparisons": [
+          61440,
+          0
+        ],
+        "count_updates": [
+          103,
+          0
+        ],
+        "tokens_in_history": [
+          32,
+          0
+        ],
+        "retained_history_heap_bytes": [
+          592,
+          0
+        ],
+        "round_allocations": [
+          1101,
+          1101
+        ],
+        "round_requested_bytes": [
+          443964,
+          443964
+        ]
+      },
+      "h32-pen0-prop1": {
+        "history_lookups": [
+          20480,
+          0
+        ],
+        "row_prefixes": [
+          320,
+          0
+        ],
+        "prefix_comparisons": [
+          61440,
+          0
+        ],
+        "count_updates": [
+          127,
+          0
+        ],
+        "tokens_in_history": [
+          32,
+          0
+        ],
+        "retained_history_heap_bytes": [
+          592,
+          0
+        ],
+        "round_allocations": [
+          2113,
+          2113
+        ],
+        "round_requested_bytes": [
+          582492,
+          582492
+        ]
+      },
+      "h32-pen1-prop0": {
+        "history_lookups": [
+          20480,
+          20480
+        ],
+        "row_prefixes": [
+          320,
+          320
+        ],
+        "prefix_comparisons": [
+          61440,
+          61440
+        ],
+        "count_updates": [
+          103,
+          103
+        ],
+        "tokens_in_history": [
+          32,
+          32
+        ],
+        "retained_history_heap_bytes": [
+          592,
+          592
+        ],
+        "round_allocations": [
+          1101,
+          1101
+        ],
+        "round_requested_bytes": [
+          443948,
+          443948
+        ]
+      },
+      "h32-pen1-prop1": {
+        "history_lookups": [
+          20480,
+          20480
+        ],
+        "row_prefixes": [
+          320,
+          320
+        ],
+        "prefix_comparisons": [
+          61440,
+          61440
+        ],
+        "count_updates": [
+          127,
+          127
+        ],
+        "tokens_in_history": [
+          32,
+          32
+        ],
+        "retained_history_heap_bytes": [
+          592,
+          592
+        ],
+        "round_allocations": [
+          2112,
+          2112
+        ],
+        "round_requested_bytes": [
+          582412,
+          582412
+        ]
+      },
+      "h24000-pen0-prop0": {
+        "history_lookups": [
+          20480,
+          0
+        ],
+        "row_prefixes": [
+          320,
+          0
+        ],
+        "prefix_comparisons": [
+          61440,
+          0
+        ],
+        "count_updates": [
+          96,
+          0
+        ],
+        "tokens_in_history": [
+          24000,
+          0
+        ],
+        "retained_history_heap_bytes": [
+          147472,
+          0
+        ],
+        "round_allocations": [
+          1096,
+          1096
+        ],
+        "round_requested_bytes": [
+          443936,
+          443936
+        ]
+      },
+      "h24000-pen0-prop1": {
+        "history_lookups": [
+          20480,
+          0
+        ],
+        "row_prefixes": [
+          320,
+          0
+        ],
+        "prefix_comparisons": [
+          61440,
+          0
+        ],
+        "count_updates": [
+          138,
+          0
+        ],
+        "tokens_in_history": [
+          24000,
+          0
+        ],
+        "retained_history_heap_bytes": [
+          147472,
+          0
+        ],
+        "round_allocations": [
+          2074,
+          2074
+        ],
+        "round_requested_bytes": [
+          579912,
+          579912
+        ]
+      },
+      "h24000-pen1-prop0": {
+        "history_lookups": [
+          20480,
+          20480
+        ],
+        "row_prefixes": [
+          320,
+          320
+        ],
+        "prefix_comparisons": [
+          61440,
+          61440
+        ],
+        "count_updates": [
+          96,
+          96
+        ],
+        "tokens_in_history": [
+          24000,
+          24000
+        ],
+        "retained_history_heap_bytes": [
+          147472,
+          147472
+        ],
+        "round_allocations": [
+          1096,
+          1096
+        ],
+        "round_requested_bytes": [
+          447296,
+          447296
+        ]
+      },
+      "h24000-pen1-prop1": {
+        "history_lookups": [
+          20480,
+          20480
+        ],
+        "row_prefixes": [
+          320,
+          320
+        ],
+        "prefix_comparisons": [
+          61440,
+          61440
+        ],
+        "count_updates": [
+          140,
+          140
+        ],
+        "tokens_in_history": [
+          24000,
+          24000
+        ],
+        "retained_history_heap_bytes": [
+          147472,
+          147472
+        ],
+        "round_allocations": [
+          2065,
+          2065
+        ],
+        "round_requested_bytes": [
+          584176,
+          584176
+        ]
+      }
+    }
+  },
+  "frozen_probe_sha256": {
+    "baseline": "2180ba73181ad4d398ca00ca5ba3b97174f9887bfc2af8a8c4f1e921f92cd90c",
+    "head": "9bcea7ae6432b3b3a3879c86674fc4b600026a55c539d1b9c926d4c58ea779e2"
+  }
+}
