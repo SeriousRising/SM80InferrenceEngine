@@ -72,6 +72,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
                      --batched-prefill            prefill waiting requests together, up to 80 flattened rows (only with --max-batch > 1; default off)\n\
                      --prefix-cache K             keep the state of up to K prompt prefixes so a request whose prompt starts with one prefills only the rest (only with --max-batch > 1; each takes an executor slot, so K + --max-batch <= --slots; default 0 = off; docs/prefix-cache.md)\n\
+                     --group-prefix-cache         let start groups save and reuse shared prompt prefixes (requires --prefix-cache K > 0 and --max-batch > 1; default off)\n\
                      --thinking on|off            whether a request thinks when it sends neither chat_template_kwargs.enable_thinking nor reasoning_effort (default off); a thinking reply returns its reasoning as reasoning_content, apart from content\n\
                      --temperature T              temperature of a request that sends none (default 0 = greedy; above 0 needs --max-batch > 1; docs/sampling.md)\n\
                      --top-p P                    top_p of a request that sends none, above 0 and at most 1 (default 1)\n\
@@ -98,6 +99,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--pp-pipeline-decode" => pipeline_decode = true,
             "--pp-pipeline-mtp" => pipeline_mtp = true,
             "--batched-prefill" => batched_prefill = true,
+            "--group-prefix-cache" => engine.group_prefix_cache = true,
             "--listen"
             | "--model"
             | "--default-max-tokens"
@@ -221,6 +223,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
              prefix holds one of the {slots} executor slots (--slots), so --prefix-cache can be at most {}",
             slots - max_batch
         ));
+    }
+    if engine.group_prefix_cache && (max_batch == 1 || prefix_cache == 0) {
+        return Err(
+            "--group-prefix-cache needs --max-batch 2 or more and --prefix-cache 1 or more"
+                .to_owned(),
+        );
     }
     if max_batch == 1 && !serve.sampling.is_greedy() {
         return Err(
@@ -359,8 +367,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     let prefix_cache = if batched { arguments.prefix_cache } else { 0 };
+    let group_prefix_cache = arguments.engine.group_prefix_cache;
     if arguments.prefix_cache > 0 && !batched {
         eprintln!("--prefix-cache ignored without --max-batch > 1");
+    }
+    if group_prefix_cache {
+        eprintln!("group prefix cache: on (docs/prefix-cache.md)");
     }
     let (worker, mode) = if arguments.mock_engine {
         eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode)");
@@ -403,6 +415,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             )
                             .with_batched_prefill(batched_prefill)
                             .with_prefix_cache(prefix_cache)
+                            .with_group_prefix_cache(group_prefix_cache)
                             .with_lookup_shadow(lookup_shadow)
                             .with_tool_call_header_newline(header)
                             .with_thinking_budget(budget),
@@ -804,6 +817,40 @@ mod tests {
         assert!(error.contains(&format!("at most {most}")), "{error}");
         for invalid in ["-1", "some"] {
             assert!(cached("4", invalid).is_err(), "--prefix-cache {invalid}");
+        }
+    }
+
+    #[test]
+    fn group_prefix_cache_is_opt_in_and_requires_a_batched_prefix_cache() {
+        let args = parse(&["--mock-engine", "--max-batch", "3", "--prefix-cache", "2"])
+            .unwrap()
+            .unwrap();
+        assert!(!args.engine.group_prefix_cache);
+        let args = parse(&[
+            "--mock-engine",
+            "--group-prefix-cache",
+            "--max-batch",
+            "3",
+            "--prefix-cache",
+            "2",
+            "--slots",
+            "5",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(args.engine.group_prefix_cache);
+        for (batch, entries) in [("1", "2"), ("3", "0")] {
+            let err = parse(&[
+                "--mock-engine",
+                "--group-prefix-cache",
+                "--max-batch",
+                batch,
+                "--prefix-cache",
+                entries,
+            ])
+            .err()
+            .expect("group caching requires batching and retained slots");
+            assert!(err.contains("--group-prefix-cache"), "{err}");
         }
     }
 
