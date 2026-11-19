@@ -20,6 +20,36 @@ All **41,472 generated token IDs per arm** matched across 144 requests. This inc
 
 The 37 periodic MTP verification blocks published across the cold, recurring, deep and seeded group workloads matched on block boundaries, draft acceptance, emitted counts and calls. The server reports these blocks periodically.
 
+## New questions on three document excerpts
+
+Each group sent three different questions about one 320,000-character excerpt. At the next visit, all three clients asked new questions about that excerpt. The three excerpts occupy disjoint ranges of the archived corpus. Each process used five slots, three active clients, two retained entries and 80-token chunks. The cache-enabled process ran first. The second process used the same binary and arguments with group reuse disabled. Each group ran once per policy.
+
+| Group in submission order | Cached rows per client with reuse | Latest client’s first text, reuse off | Latest client’s first text, reuse on |
+|---|---:|---:|---:|
+| A, first three questions | 0 | 64.673 s | 64.685 s |
+| A, changed early marker | 0 | 58.492 s | 58.606 s |
+| A, three new questions | 93,040 | 59.492 s | 1.044 s |
+| B, first three questions | 0 | 68.456 s | 66.616 s |
+| B, three new questions | 95,520 | 63.925 s | 1.196 s |
+| C, first three questions | 0 | 77.624 s | 72.274 s |
+| C, three new questions | 102,720 | 73.531 s | 1.159 s |
+| A, same three new questions after eviction | 0 | 66.076 s | 62.935 s |
+
+For the three visits with new questions, the latest client received its first text 98.13–98.42% sooner. Changing the early marker prevented a match even with the same excerpt. After B and C filled the two cache entries, replaying A’s exact prompts required a cold prefill. All eight control groups reported zero cached rows. The first-text clock starts at the earliest completion POST. Both processes validated all prompts against the offline tokenizer manifest before that clock began. The 128-token replies finished with `length`, and all 3,072 native output IDs and text hashes per process matched. The five zero-hit groups show the run-to-run variation on these cards. [Per-group clocks, token hashes and cache counts](../baselines/2026-11-19-cmp170-heldout-group-cache.json)
+
+To reproduce, generate the same corpus using the [archive recipe](cmp170-native-2026-11-18.md#how-the-serving-comparisons-were-made). Run these commands on the native server host with its local model tokenizer snapshot. For each policy, start a fresh idle benchmark server. Its controller state JSON supplies `pid` and `cmd`, and the log must be that process’s stderr. Use the 11-entry parallel decode selector pack with the original scorer. One process adds `--group-prefix-cache`. Supply each process’s own state file and log.
+
+```bash
+python3 tools/bench_cmp170_cache_questions.py
+python3 tools/bench_cmp170_cache_questions.py --offline-tokenizer "$tokenizer_snapshot" \
+  --doc "$doc" > "$out/prompts.json"
+
+python3 tools/bench_cmp170_cache_questions.py --execute --policy "$policy" \
+  --doc "$doc" --manifest "$out/prompts.json" --server-state "$state" \
+  --log "$server_log" --out "$out/$policy.json"
+python3 tools/bench_cmp170_cache_questions.py --compare "$out/off.json" "$out/on.json"
+```
+
 ## Reproduce the group workloads
 
 Use the [corpus recipe](cmp170-native-2026-11-18.md#how-the-serving-comparisons-were-made) to build the 994,437-byte document at `.local/tf/long-prefix.txt`. The tested file has SHA-256 `7adeafe169dc4f3c1dadfe25ab1f91474be5920a6e5bc77e8c597e72a5074470`. Start with five slots, three active clients, two prefix-cache entries, MTP4, overlapped batched prefill and 80-token chunks. The selected QSA pack uses its parallel selector for decode and the original score kernel. Add `--group-prefix-cache` to test persistence across groups. Each arm starts from a fresh process with its own log and new receipt filenames.
