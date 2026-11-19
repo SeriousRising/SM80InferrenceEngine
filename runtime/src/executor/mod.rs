@@ -12,6 +12,7 @@ pub use marlin_dense::MarlinDenseTiles;
 pub mod mtp;
 pub mod npz;
 pub mod perf;
+mod prefill_score_capture;
 pub mod qsa;
 pub mod replay;
 pub mod sample;
@@ -2146,6 +2147,7 @@ pub struct Layer0Executor<'ctx> {
     ple: Option<PleState<'ctx>>,
     /// Present when the range has a QSA layer.
     qsa: Option<QsaScratch<'ctx>>,
+    prefill_score_captures: u8,
     /// Present when the range starts at layer 0 and the package has `embed_tokens.weight`.
     embedding: Option<Arc<HostTensors>>,
     /// Present with [`ExecutorOptions::layer_inputs`].
@@ -3178,6 +3180,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
                 stage_timing: StageTiming::default(),
+                prefill_score_captures: 0,
             },
             timing,
         ))
@@ -4715,6 +4718,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let wait_started = Instant::now();
             end.synchronize()?;
             let wait_seconds = wait_started.elapsed().as_secs_f64();
+            if injections.is_none() {
+                self.capture_prefill_scores(batch)?;
+            }
             let timed_kernels = std::mem::take(&mut *self.timed_kernels.borrow_mut());
             let kernels = timed_kernels
                 .iter()

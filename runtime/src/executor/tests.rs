@@ -8,10 +8,10 @@ use crate::execution_package::sha256;
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 const REAL_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.json");
 
-struct Directory(PathBuf);
+pub(super) struct Directory(pub(super) PathBuf);
 
 impl Directory {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "sm80-layer0-executor-{}-{sequence}",
@@ -10320,6 +10320,19 @@ fn batched_distinct_drafter_with(
     super::mtp::MtpGlue,
     DrafterStaging,
 ) {
+    batched_distinct_drafter_sized(ctx, cuda_graph, None, None)
+}
+
+fn batched_distinct_drafter_sized(
+    ctx: &Context,
+    cuda_graph: bool,
+    slots: Option<usize>,
+    max_context: Option<usize>,
+) -> (
+    super::mtp::BatchedMtpDrafter<'_>,
+    super::mtp::MtpGlue,
+    DrafterStaging,
+) {
     let (glue_dir, records) = mtp_glue_directory_with(true);
     let package = mtp_package(&records);
     let (directory, qsa) = (kernels(), qsa_kernels());
@@ -10328,6 +10341,8 @@ fn batched_distinct_drafter_with(
         mtp_head: true,
         external_lm_head: true,
         cuda_graph,
+        slots,
+        max_context,
         ..ple_options(&package, &glue_dir)
     };
     let host = options.host_tensors.clone().expect("glue hosts");
@@ -14932,6 +14947,158 @@ mod overlap_prefill {
             token_ids: &prompt[range.clone()],
             next_first: prompt.get(range.end).copied(),
             want_drafts: range.end == prompt.len(),
+        }
+    }
+
+    #[test]
+    fn private_prefill_score_capture_writes_native_ranks_and_drafter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "SM80_PREFILL_SCORE_CAPTURE_TEST_CHILD";
+        const CAPTURE: &str = "SM80_PREFILL_SCORE_CAPTURE";
+        const PROFILE: &str = "SM80_PRIVATE_PREFILL_PROFILE";
+        const FIRST: usize = 8240;
+        const CONTEXT: usize = 8704;
+        const RANKS: [(u32, &[u32]); 3] = [(0, &[3, 23]), (24, &[27, 47]), (48, &[48])];
+        let score = |layer: u32, row: usize, col: usize| {
+            (layer as usize * 100_000 + row * 4096 + col) as f32
+        };
+        if std::env::var_os(CHILD).is_some() {
+            mock::reset();
+            let ctx0 = Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+            let ctx1 = Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+            let mut target =
+                batched_test_generator_sized(ctx0, ctx1, true, false, true, Some(2), Some(CONTEXT));
+            target.set_overlap_prefill(true).unwrap();
+            let (draft, _, _) = batched_distinct_drafter_sized(ctx1, false, Some(2), Some(CONTEXT));
+            for (executor, (_, layers)) in [
+                target.rank0_executor(),
+                target.rank1_executor(),
+                draft.executor(),
+            ]
+            .into_iter()
+            .zip(RANKS)
+            {
+                for &layer in layers {
+                    let index = executor.layers.iter().position(|&id| id == layer).unwrap();
+                    let qsa = executor.states[index].qsa().unwrap();
+                    let mut packed = Vec::new();
+                    for row in 0..80 {
+                        let pos = FIRST + row;
+                        let visible = (pos + 1) / 4;
+                        let offset = (row * (CONTEXT / 4) * 4) as u64;
+                        mock::queue_download_contents(
+                            qsa.scores.address() + offset,
+                            (0..visible)
+                                .flat_map(|col| score(layer, row, col).to_le_bytes())
+                                .collect(),
+                        );
+                        let start = (visible - 512) * 4;
+                        let count = pos + 1 - start;
+                        packed.extend((start..=pos).flat_map(|id| (id as i32).to_le_bytes()));
+                        packed.extend((count..2051).flat_map(|_| (-1_i32).to_le_bytes()));
+                        packed.extend((count as i32).to_le_bytes());
+                    }
+                    mock::queue_download_contents(qsa.selection.address(), packed);
+                }
+            }
+            let mut backend = BatchedMtpBackend::new(target, draft, DRAFTS).unwrap();
+            let held = backend.admit().unwrap();
+            let prompt = ids(FIRST + 3 * 80 + 1, 0);
+            for _ in 0..2 {
+                let leader = backend.admit().unwrap();
+                for start in (0..prompt.len()).step_by(80) {
+                    let end = (start + 80).min(prompt.len());
+                    backend
+                        .prefill_overlapped(&[chunk_input(leader, &prompt, start..end)], true)
+                        .unwrap();
+                }
+                assert_eq!(backend.prefill_drain().unwrap().len(), 1);
+                backend.release(leader).unwrap();
+            }
+            backend.release(held).unwrap();
+            return;
+        }
+
+        let directory = Directory::new();
+        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--nocapture", "--exact", "executor::tests::overlap_prefill::private_prefill_score_capture_writes_native_ranks_and_drafter"])
+            .env(CHILD, "1")
+            .env(CAPTURE, &directory.0)
+            .env(PROFILE, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{}\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            stderr
+                .matches("sm80_private_prefill_score_capture ")
+                .count(),
+            3
+        );
+        let starts: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("sm80_private_prefill_profile "))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|record| {
+                (
+                    record["rank0_generation"].as_u64().unwrap(),
+                    record["rank0_pos"].as_u64().unwrap() as usize,
+                )
+            })
+            .collect();
+        let first_generation = starts[0].0;
+        for pos in [FIRST - 80, FIRST + 160] {
+            assert!(starts.contains(&(first_generation, pos)));
+        }
+        for pos in [FIRST, FIRST + 80] {
+            assert!(!starts.contains(&(first_generation, pos)));
+            assert!(starts.contains(&(first_generation + 1, pos)));
+        }
+        for (rank, layers) in RANKS {
+            let case = directory.0.join(format!("depth-8192-rank{rank}-sample1"));
+            assert_eq!(std::fs::read_dir(&case).unwrap().count(), layers.len());
+            for &layer in layers {
+                let path = case.join(format!("layer-{layer}"));
+                let meta: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path.join("meta.json")).unwrap())
+                        .unwrap();
+                assert_eq!(meta["slot"], 1);
+                assert_eq!(meta["rank"], rank);
+                assert_eq!(meta["native_score_stride"], CONTEXT / 4);
+                let positions = std::fs::read(path.join("positions.i32")).unwrap();
+                let scores = std::fs::read(path.join("scores.f32")).unwrap();
+                let packed = std::fs::read(path.join("selection.i32")).unwrap();
+                let stride = (FIRST + 80) / 4;
+                assert_eq!(positions.len(), 80 * 4);
+                assert_eq!(scores.len(), 80 * stride * 4);
+                assert_eq!(packed.len(), 80 * 2052 * 4);
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 4);
+                for row in 0..80 {
+                    let pos = FIRST + row;
+                    let visible = (pos + 1) / 4;
+                    let i32_at = |bytes: &[u8], index: usize| {
+                        i32::from_le_bytes(bytes[index * 4..(index + 1) * 4].try_into().unwrap())
+                    };
+                    assert_eq!(i32_at(&positions, row), pos as i32);
+                    let out = |column| i32_at(&scores, row * stride + column) as u32;
+                    assert_eq!(out(visible - 1), score(layer, row, visible - 1).to_bits());
+                    if visible < stride {
+                        assert_eq!(out(visible), 0);
+                    }
+                    let first_selected = (visible - 512) * 4;
+                    assert_eq!(i32_at(&packed, row * 2052), first_selected as i32);
+                    assert_eq!(
+                        i32_at(&packed, row * 2052 + 2051),
+                        (pos + 1 - first_selected) as i32
+                    );
+                }
+            }
         }
     }
 

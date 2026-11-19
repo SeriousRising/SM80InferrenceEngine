@@ -961,6 +961,7 @@ struct PrefillRank1Job {
 #[derive(Default)]
 struct PrefillRank1Profile {
     origin: Option<Instant>,
+    captured_scores: bool,
     target_start_ns: Option<u128>,
     target_end_ns: Option<u128>,
     absorb_start_ns: Option<u128>,
@@ -1207,16 +1208,31 @@ const _: () = {
 };
 
 impl PrefillRank1Worker<'_, '_, '_> {
-    fn run(self, profile: &mut PrefillRank1Profile) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+    fn run(
+        mut self,
+        profile: &mut PrefillRank1Profile,
+    ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
         self.rank1.context.make_current()?;
-        prefill_rank1_finish(
+        let rank1_before = self.rank1.prefill_score_captures;
+        let draft_before = self
+            .drafter
+            .as_ref()
+            .map(|drafter| drafter.prefill_score_captures());
+        let result = prefill_rank1_finish(
             self.rank1,
-            self.drafter,
+            self.drafter.as_deref_mut(),
             self.job,
             Some(&self.copy_done),
             Some(&self.copy_ack),
             profile,
-        )
+        );
+        profile.captured_scores = rank1_before != self.rank1.prefill_score_captures
+            || draft_before
+                != self
+                    .drafter
+                    .as_ref()
+                    .map(|drafter| drafter.prefill_score_captures());
+        result
     }
 }
 
@@ -2397,6 +2413,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let rank1 = &mut self.rank1;
         let origin = profile.map(|_| Instant::now());
+        let rank0_before = rank0.prefill_score_captures;
         let offset_ns = || origin.map(|origin| origin.elapsed().as_nanos());
         let (mut peer_handoff_ns, mut rank0_start_ns, mut rank0_end_ns) = (None, None, None);
         let (staged, rank1_profile, rank1_end_ns) = std::thread::scope(|scope| {
@@ -2452,7 +2469,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             }
         })?;
         self.prefill_overlap.stage(staged)?;
-        if let Some((request, rank0_pos, rank1_pos, rank1_rows, rank0_last, absorb)) = profile {
+        if let Some((request, rank0_pos, rank1_pos, rank1_rows, rank0_last, absorb)) = profile
+            && rank0_before == rank0.prefill_score_captures
+            && !rank1_profile.captured_scores
+        {
             let record = serde_json::json!({
                 "seq": PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
                 "rank0_slot": request.rank0.slot_index(),

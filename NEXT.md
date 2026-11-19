@@ -11,6 +11,7 @@
 | QSA page-table rows | Archived after paired cached decode gains below 1% at 8k and 96k. | GPT-6.2 Sol high, one implementation review |
 | GPU-resident MTP prefill rows | Archived after paired cold first-text gains below 1% despite lower PCIe traffic. | GPT-6.2 Sol high, three lifetime and fallback reviews |
 | Shared prefill lane timing | Private diagnostic on `shared-prefill-profile`. The CPU mock verified full single-leader trace records in host and peer modes. | GPT-6.2 Sol high, self-reviewed |
+| Shared prefill QSA score capture | Private diagnostic on `shared-prefill-score-capture`. The native run can collect one 80-row cell per depth for both target ranks and the MTP drafter. | GPT-6.2 Sol high, self-reviewed |
 | Physical rank reversal | Keep the original assignment. Both stock processes put the cold gains below 1%. | Operator trial, GPT-6.2 Sol high device-evidence review |
 | Thermal state and SM80 arithmetic | Hot starts took 9.28% longer in the median of three matched 96k prefills. Corrected the GPU reference for one fused MoE result and verified all 90 checks on each card. | Operator device trials, GPT-6.2 Sol high independent hardware and numerical review |
 

@@ -822,6 +822,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.base_positions[request.slot_index()]
     }
 
+    pub(super) fn prefill_score_captures(&self) -> u8 {
+        self.executor.prefill_score_captures
+    }
+
     pub fn committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
         self.executor.committed_position(request)
     }
