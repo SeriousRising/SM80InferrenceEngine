@@ -132,9 +132,11 @@ def chat_body(depth, trial, index, document, *, family=None, cap=CAP, sampling="
     return body
 
 
-def read_stream(url, body, prompt_count):
+def read_stream(url, body, prompt_count, *, ready=None, check_event=None):
     cap = body.get("max_tokens", CAP)
     req = request(url + "/v1/chat/completions", json.dumps(body).encode())
+    if ready is not None:
+        ready()
     begin = time.monotonic()
     first, last, finish, usage = None, None, None, None
     text = sha256()
@@ -178,6 +180,8 @@ def read_stream(url, body, prompt_count):
                 finish = choice.get("finish_reason")
                 if finish is not None and finish not in ("stop", "length"):
                     raise StreamError("Expected finish_reason stop or length")
+            if check_event is not None:
+                check_event(event)
         else:
             raise StreamError("Stream ended before [DONE]")
     if first is None or finish is None or usage is None:
