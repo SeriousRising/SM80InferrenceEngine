@@ -1,4 +1,4 @@
-# Status — 2026-11-05
+# Project status
 
 ## November 18 native serving on the unlocked CMP 170HX pair
 

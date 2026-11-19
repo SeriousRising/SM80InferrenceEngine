@@ -1,0 +1,376 @@
+{
+ "method": "After scheduled performance trials, the native server admitted one start group with 1,078, 96,128 and 8,378 prompt tokens in that index order. The participants shared 1,051 prompt tokens and had the same 512-token maximum and greedy settings. The comparison checks every output ID for every branch. Overlap is the intersection of the three first-to-last content intervals. A single group per executable supplies a correctness check. The elapsed times include prefill.",
+ "arms": {
+  "stack-stock": {
+   "launch": {
+    "epoch": 1795044253.6352396,
+    "action": "start-test",
+    "pid": 1770527,
+    "label": "stack-stock",
+    "binary_sha256": "b283add3b3d40677980fa1786f4b4240821bf1706956e1f8f0785893c40adb13",
+    "trial_overrides": [
+     "--qsa-kernels",
+     "/home/charrison/SM80w4/build/kernels/qsa",
+     "--bench-parallel-diagnostic",
+     "on"
+    ],
+    "qsa_manifest_sha256": "a6fed8e3c6ca48db910ea87a0d0acdebe7735ccc903968c123780652d4739b73"
+   },
+   "shared_tokens": 1051,
+   "branches": [
+    {
+     "prompt_tokens": 1078,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "c4f1b9af7ebdfb7da80fcebe3054babc548a3c942d1db436bc0e9d9e5063a9e2",
+     "ids_hash": "c47d1e9ef49f7b1b62c031bee1d9194b718f457aed76dd903679236327af2d8a",
+     "text_hash": "53f5ef8fbfedb27bc8af1d9d69061a622ae5fc3f1bc1409e45503d040b1a78ac",
+     "first_s": 72.97649675095454,
+     "total_s": 79.07276094693225,
+     "begin_offset_s": 0.0,
+     "first_text_offset_s": 72.97649675095454,
+     "last_text_offset_s": 79.07017878396437,
+     "done_offset_s": 79.07276094693225,
+     "index": 0,
+     "depth": "short"
+    },
+    {
+     "prompt_tokens": 96128,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "230cf4c5ebbb3b16df5b25c101c9755b39eac349b0d579c20ab7021ac1693ec7",
+     "ids_hash": "a56b6e6ad4eb68afe7f320f3981435bad18de6fc330f9a546de2c5ef74b6d6e9",
+     "text_hash": "dd46911f4eaec232b66662b2f22d3bf6b416a1468bb7573ae74c7000cd4e9dfe",
+     "first_s": 72.97246885404456,
+     "total_s": 78.48206434305757,
+     "begin_offset_s": 0.004138830932788551,
+     "first_text_offset_s": 72.97660768497735,
+     "last_text_offset_s": 78.48368168994784,
+     "done_offset_s": 78.48620317399036,
+     "index": 1,
+     "depth": "96k"
+    },
+    {
+     "prompt_tokens": 8378,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "5865cf9ecee1bd7b11dce21651f8e13cff1b5b9649219c10b8cfaccb3071085c",
+     "ids_hash": "55d95b1c60fb78e6092019c13143bc71f2d95e50037a63e9ea4d1a9d5b6279cd",
+     "text_hash": "f8ad3682f6077004dd04e4fa584490d815e507f43c1755e86b7e8beb35117094",
+     "first_s": 72.97224708099384,
+     "total_s": 78.7421021850314,
+     "begin_offset_s": 0.004776012967340648,
+     "first_text_offset_s": 72.97702309396118,
+     "last_text_offset_s": 78.74457793298643,
+     "done_offset_s": 78.74687819799874,
+     "index": 2,
+     "depth": "8k"
+    }
+   ],
+   "overlap_s": 5.506658595986664,
+   "periodic_rounds": [
+    "sm80-serve: batched MTP acceptance after 15873 request-rounds (last 257): mean accepted 1.518/4, mean emitted 2.518 tokens/round; per round call (175 calls, 1.47 requests each): verify 23.65 ms, draft 3.23 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.85, ple gather 0.45, dequant 0.01, upload 0.01, enqueue 0.02, gpu 12.00, wait 12.02, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.02, gpu 10.43, wait 10.50; argmax 0.02, multi 0.00, accept 0.00, commits 0.09/0.06; pipeline (164 concurrent steps): step 14.75 ms, device0 13.18 ms, device1 14.12 ms, overlap 12.55 ms; draft phases ms: glue 0.05, stage 0.17, enqueue 0.16, wait 2.78, download 0.06, commit 0.00",
+    "sm80-serve: batched MTP acceptance after 16128 request-rounds (last 255): mean accepted 1.769/4, mean emitted 2.769 tokens/round; per round call (170 calls, 1.50 requests each): verify 24.38 ms, draft 3.29 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.95, ple gather 0.53, dequant 0.01, upload 0.01, enqueue 0.02, gpu 12.41, wait 12.44, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.03, gpu 10.64, wait 10.71; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (170 concurrent steps): step 14.97 ms, device0 13.50 ms, device1 14.25 ms, overlap 12.78 ms; draft phases ms: glue 0.05, stage 0.18, enqueue 0.17, wait 2.81, download 0.06, commit 0.00"
+   ]
+  },
+  "reference-again": {
+   "launch": {
+    "epoch": 1795040716.1906245,
+    "action": "start-test",
+    "pid": 1712223,
+    "label": "reference-again",
+    "binary_sha256": "c46bf070db5c9bfc75a96f463cc4da9424f63f07b4f2f619314d52e55d946613",
+    "trial_overrides": [],
+    "qsa_manifest_sha256": "a6fed8e3c6ca48db910ea87a0d0acdebe7735ccc903968c123780652d4739b73"
+   },
+   "shared_tokens": 1051,
+   "branches": [
+    {
+     "prompt_tokens": 1078,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "c4f1b9af7ebdfb7da80fcebe3054babc548a3c942d1db436bc0e9d9e5063a9e2",
+     "ids_hash": "c47d1e9ef49f7b1b62c031bee1d9194b718f457aed76dd903679236327af2d8a",
+     "text_hash": "53f5ef8fbfedb27bc8af1d9d69061a622ae5fc3f1bc1409e45503d040b1a78ac",
+     "first_s": 71.67629443807527,
+     "total_s": 77.74704599904362,
+     "begin_offset_s": 0.0,
+     "first_text_offset_s": 71.67629443807527,
+     "last_text_offset_s": 77.74472805205733,
+     "done_offset_s": 77.74704599904362,
+     "index": 0,
+     "depth": "short"
+    },
+    {
+     "prompt_tokens": 96128,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "230cf4c5ebbb3b16df5b25c101c9755b39eac349b0d579c20ab7021ac1693ec7",
+     "ids_hash": "a56b6e6ad4eb68afe7f320f3981435bad18de6fc330f9a546de2c5ef74b6d6e9",
+     "text_hash": "dd46911f4eaec232b66662b2f22d3bf6b416a1468bb7573ae74c7000cd4e9dfe",
+     "first_s": 71.67237157304771,
+     "total_s": 77.1353016430512,
+     "begin_offset_s": 0.004098679986782372,
+     "first_text_offset_s": 71.6764702530345,
+     "last_text_offset_s": 77.13648574205581,
+     "done_offset_s": 77.13940032303799,
+     "index": 1,
+     "depth": "96k"
+    },
+    {
+     "prompt_tokens": 8378,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "5865cf9ecee1bd7b11dce21651f8e13cff1b5b9649219c10b8cfaccb3071085c",
+     "ids_hash": "55d95b1c60fb78e6092019c13143bc71f2d95e50037a63e9ea4d1a9d5b6279cd",
+     "text_hash": "f8ad3682f6077004dd04e4fa584490d815e507f43c1755e86b7e8beb35117094",
+     "first_s": 71.67211451509502,
+     "total_s": 77.39416781405453,
+     "begin_offset_s": 0.004799499991349876,
+     "first_text_offset_s": 71.67691401508637,
+     "last_text_offset_s": 77.39583737007342,
+     "done_offset_s": 77.39896731404588,
+     "index": 2,
+     "depth": "8k"
+    }
+   ],
+   "overlap_s": 5.459571726969443,
+   "periodic_rounds": [
+    "sm80-serve: batched MTP acceptance after 6656 request-rounds (last 256): mean accepted 2.027/4, mean emitted 3.027 tokens/round; per round call (248 calls, 1.03 requests each): verify 19.82 ms, draft 3.02 ms, gap to next 0.01 ms; verify phases ms: r0 stage 0.49, ple gather 0.21, dequant 0.01, upload 0.01, enqueue 0.23, gpu 9.92, wait 9.73, payload 0.00; peer 0.02; r1 stage 0.04, enqueue 0.20, gpu 9.13, wait 9.04; argmax 0.01, multi 0.00, accept 0.00, commits 0.06/0.05; pipeline (17 concurrent steps): step 14.36 ms, device0 12.40 ms, device1 13.95 ms, overlap 11.99 ms; draft phases ms: glue 0.03, stage 0.15, enqueue 0.08, wait 2.69, download 0.05, commit 0.00",
+    "sm80-serve: batched MTP acceptance after 6913 request-rounds (last 257): mean accepted 1.420/4, mean emitted 2.420 tokens/round; per round call (171 calls, 1.50 requests each): verify 23.77 ms, draft 3.26 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.99, ple gather 0.55, dequant 0.01, upload 0.01, enqueue 0.02, gpu 11.91, wait 11.93, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.02, gpu 10.50, wait 10.57; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (171 concurrent steps): step 14.64 ms, device0 13.03 ms, device1 14.08 ms, overlap 12.46 ms; draft phases ms: glue 0.05, stage 0.17, enqueue 0.15, wait 2.80, download 0.06, commit 0.00",
+    "sm80-serve: batched MTP acceptance after 7168 request-rounds (last 255): mean accepted 1.784/4, mean emitted 2.784 tokens/round; per round call (170 calls, 1.50 requests each): verify 24.22 ms, draft 3.28 ms, gap to next 0.02 ms; verify phases ms: r0 stage 1.11, ple gather 0.64, dequant 0.01, upload 0.01, enqueue 0.02, gpu 12.12, wait 12.14, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.02, gpu 10.62, wait 10.69; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (170 concurrent steps): step 14.89 ms, device0 13.36 ms, device1 14.23 ms, overlap 12.70 ms; draft phases ms: glue 0.05, stage 0.18, enqueue 0.17, wait 2.80, download 0.06, commit 0.00"
+   ]
+  },
+  "stack-tree": {
+   "launch": {
+    "epoch": 1795046645.312798,
+    "action": "start-test",
+    "pid": 1815420,
+    "label": "stack-tree",
+    "binary_sha256": "b283add3b3d40677980fa1786f4b4240821bf1706956e1f8f0785893c40adb13",
+    "trial_overrides": [
+     "--qsa-kernels",
+     "/home/charrison/SM80InferrenceEngine/.local/cmp170-async-20261118/qsa-parallel-stockscore",
+     "--bench-parallel-diagnostic",
+     "on"
+    ],
+    "qsa_manifest_sha256": "408de6b5136b7b7abf182c6ebded02260bfec4b4c8699015a75e16e76af51b20"
+   },
+   "shared_tokens": 1051,
+   "branches": [
+    {
+     "prompt_tokens": 1078,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "c4f1b9af7ebdfb7da80fcebe3054babc548a3c942d1db436bc0e9d9e5063a9e2",
+     "ids_hash": "c47d1e9ef49f7b1b62c031bee1d9194b718f457aed76dd903679236327af2d8a",
+     "text_hash": "53f5ef8fbfedb27bc8af1d9d69061a622ae5fc3f1bc1409e45503d040b1a78ac",
+     "first_s": 73.02671212295536,
+     "total_s": 79.10153507895302,
+     "begin_offset_s": 0.0,
+     "first_text_offset_s": 73.02671212295536,
+     "last_text_offset_s": 79.09912213403732,
+     "done_offset_s": 79.10153507895302,
+     "index": 0,
+     "depth": "short"
+    },
+    {
+     "prompt_tokens": 96128,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "230cf4c5ebbb3b16df5b25c101c9755b39eac349b0d579c20ab7021ac1693ec7",
+     "ids_hash": "a56b6e6ad4eb68afe7f320f3981435bad18de6fc330f9a546de2c5ef74b6d6e9",
+     "text_hash": "dd46911f4eaec232b66662b2f22d3bf6b416a1468bb7573ae74c7000cd4e9dfe",
+     "first_s": 73.02194857597351,
+     "total_s": 78.5086992860306,
+     "begin_offset_s": 0.004900294006802142,
+     "first_text_offset_s": 73.02684886998031,
+     "last_text_offset_s": 78.51054551196285,
+     "done_offset_s": 78.51359958003741,
+     "index": 1,
+     "depth": "96k"
+    },
+    {
+     "prompt_tokens": 8378,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "5865cf9ecee1bd7b11dce21651f8e13cff1b5b9649219c10b8cfaccb3071085c",
+     "ids_hash": "55d95b1c60fb78e6092019c13143bc71f2d95e50037a63e9ea4d1a9d5b6279cd",
+     "text_hash": "f8ad3682f6077004dd04e4fa584490d815e507f43c1755e86b7e8beb35117094",
+     "first_s": 73.02153993409593,
+     "total_s": 78.76705202308949,
+     "begin_offset_s": 0.005637496942654252,
+     "first_text_offset_s": 73.02717743103858,
+     "last_text_offset_s": 78.77029728202615,
+     "done_offset_s": 78.77268952003215,
+     "index": 2,
+     "depth": "8k"
+    }
+   ],
+   "overlap_s": 5.483368080924265,
+   "periodic_rounds": [
+    "sm80-serve: batched MTP acceptance after 14081 request-rounds (last 257): mean accepted 1.420/4, mean emitted 2.420 tokens/round; per round call (203 calls, 1.27 requests each): verify 21.48 ms, draft 2.94 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.74, ple gather 0.38, dequant 0.01, upload 0.01, enqueue 0.02, gpu 10.76, wait 10.77, payload 0.00; peer 0.03; r1 stage 0.07, enqueue 0.02, gpu 9.66, wait 9.74; argmax 0.02, multi 0.00, accept 0.00, commits 0.07/0.06; pipeline (108 concurrent steps): step 14.62 ms, device0 12.67 ms, device1 13.62 ms, overlap 11.67 ms; draft phases ms: glue 0.04, stage 0.17, enqueue 0.11, wait 2.55, download 0.05, commit 0.00",
+    "sm80-serve: batched MTP acceptance after 14336 request-rounds (last 255): mean accepted 1.722/4, mean emitted 2.722 tokens/round; per round call (170 calls, 1.50 requests each): verify 23.40 ms, draft 3.07 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.88, ple gather 0.46, dequant 0.01, upload 0.01, enqueue 0.02, gpu 11.85, wait 11.87, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.02, gpu 10.30, wait 10.37; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (170 concurrent steps): step 14.80 ms, device0 12.87 ms, device1 13.69 ms, overlap 11.76 ms; draft phases ms: glue 0.05, stage 0.19, enqueue 0.17, wait 2.58, download 0.06, commit 0.00"
+   ]
+  },
+  "stack-stock-bracket": {
+   "launch": {
+    "epoch": 1795049004.003931,
+    "action": "start-test",
+    "pid": 1859843,
+    "label": "stack-stock-bracket",
+    "binary_sha256": "b283add3b3d40677980fa1786f4b4240821bf1706956e1f8f0785893c40adb13",
+    "trial_overrides": [
+     "--qsa-kernels",
+     "/home/charrison/SM80w4/build/kernels/qsa",
+     "--bench-parallel-diagnostic",
+     "on"
+    ],
+    "qsa_manifest_sha256": "a6fed8e3c6ca48db910ea87a0d0acdebe7735ccc903968c123780652d4739b73"
+   },
+   "shared_tokens": 1051,
+   "branches": [
+    {
+     "prompt_tokens": 1078,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "c4f1b9af7ebdfb7da80fcebe3054babc548a3c942d1db436bc0e9d9e5063a9e2",
+     "ids_hash": "c47d1e9ef49f7b1b62c031bee1d9194b718f457aed76dd903679236327af2d8a",
+     "text_hash": "53f5ef8fbfedb27bc8af1d9d69061a622ae5fc3f1bc1409e45503d040b1a78ac",
+     "first_s": 72.3554611550644,
+     "total_s": 78.54269525001291,
+     "begin_offset_s": 0.0,
+     "first_text_offset_s": 72.3554611550644,
+     "last_text_offset_s": 78.5394470540341,
+     "done_offset_s": 78.54269525001291,
+     "index": 0,
+     "depth": "short"
+    },
+    {
+     "prompt_tokens": 96128,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "230cf4c5ebbb3b16df5b25c101c9755b39eac349b0d579c20ab7021ac1693ec7",
+     "ids_hash": "a56b6e6ad4eb68afe7f320f3981435bad18de6fc330f9a546de2c5ef74b6d6e9",
+     "text_hash": "dd46911f4eaec232b66662b2f22d3bf6b416a1468bb7573ae74c7000cd4e9dfe",
+     "first_s": 72.35145094897598,
+     "total_s": 77.92229504801799,
+     "begin_offset_s": 0.004146859981119633,
+     "first_text_offset_s": 72.3555978089571,
+     "last_text_offset_s": 77.9239280190086,
+     "done_offset_s": 77.9264419079991,
+     "index": 1,
+     "depth": "96k"
+    },
+    {
+     "prompt_tokens": 8378,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "5865cf9ecee1bd7b11dce21651f8e13cff1b5b9649219c10b8cfaccb3071085c",
+     "ids_hash": "55d95b1c60fb78e6092019c13143bc71f2d95e50037a63e9ea4d1a9d5b6279cd",
+     "text_hash": "f8ad3682f6077004dd04e4fa584490d815e507f43c1755e86b7e8beb35117094",
+     "first_s": 72.35131043405272,
+     "total_s": 78.18417702801526,
+     "begin_offset_s": 0.004743481986224651,
+     "first_text_offset_s": 72.35605391603895,
+     "last_text_offset_s": 78.18667099601589,
+     "done_offset_s": 78.18892051000148,
+     "index": 2,
+     "depth": "8k"
+    }
+   ],
+   "overlap_s": 5.567874102969654,
+   "periodic_rounds": [
+    "sm80-serve: batched MTP acceptance after 13568 request-rounds (last 255): mean accepted 1.796/4, mean emitted 2.796 tokens/round; per round call (191 calls, 1.34 requests each): verify 22.76 ms, draft 3.13 ms, gap to next 0.02 ms; verify phases ms: r0 stage 1.09, ple gather 0.66, dequant 0.01, upload 0.01, enqueue 0.30, gpu 11.34, wait 11.08, payload 0.00; peer 0.03; r1 stage 0.06, enqueue 0.27, gpu 10.00, wait 9.83; argmax 0.02, multi 0.00, accept 0.00, commits 0.07/0.05; pipeline (107 concurrent steps): step 15.27 ms, device0 13.55 ms, device1 14.30 ms, overlap 12.58 ms; draft phases ms: glue 0.04, stage 0.17, enqueue 0.17, wait 2.67, download 0.05, commit 0.00",
+    "sm80-serve: batched MTP acceptance after 13824 request-rounds (last 256): mean accepted 1.590/4, mean emitted 2.590 tokens/round; per round call (171 calls, 1.50 requests each): verify 24.34 ms, draft 3.27 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.99, ple gather 0.60, dequant 0.01, upload 0.01, enqueue 0.02, gpu 12.45, wait 12.47, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.03, gpu 10.53, wait 10.60; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (171 concurrent steps): step 15.01 ms, device0 13.60 ms, device1 14.12 ms, overlap 12.70 ms; draft phases ms: glue 0.05, stage 0.18, enqueue 0.15, wait 2.81, download 0.06, commit 0.00"
+   ]
+  },
+  "stack-tree-grid": {
+   "launch": {
+    "epoch": 1795051463.0023775,
+    "action": "start-test",
+    "pid": 1907977,
+    "label": "stack-tree-grid",
+    "binary_sha256": "b283add3b3d40677980fa1786f4b4240821bf1706956e1f8f0785893c40adb13",
+    "trial_overrides": [
+     "--qsa-kernels",
+     "/home/charrison/SM80InferrenceEngine/.local/cmp170-async-20261118/qsa-parallel-grid256",
+     "--bench-parallel-diagnostic",
+     "on"
+    ],
+    "qsa_manifest_sha256": "f1a3ccd7c4a468b2e3816aab71fd7e0ad919d08b75c0472ec999bc428094b483"
+   },
+   "shared_tokens": 1051,
+   "branches": [
+    {
+     "prompt_tokens": 1078,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "c4f1b9af7ebdfb7da80fcebe3054babc548a3c942d1db436bc0e9d9e5063a9e2",
+     "ids_hash": "c47d1e9ef49f7b1b62c031bee1d9194b718f457aed76dd903679236327af2d8a",
+     "text_hash": "53f5ef8fbfedb27bc8af1d9d69061a622ae5fc3f1bc1409e45503d040b1a78ac",
+     "first_s": 72.53714569506701,
+     "total_s": 78.63317878602538,
+     "begin_offset_s": 0.0,
+     "first_text_offset_s": 72.53714569506701,
+     "last_text_offset_s": 78.6308178990148,
+     "done_offset_s": 78.63317878602538,
+     "index": 0,
+     "depth": "short"
+    },
+    {
+     "prompt_tokens": 96128,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "230cf4c5ebbb3b16df5b25c101c9755b39eac349b0d579c20ab7021ac1693ec7",
+     "ids_hash": "a56b6e6ad4eb68afe7f320f3981435bad18de6fc330f9a546de2c5ef74b6d6e9",
+     "text_hash": "dd46911f4eaec232b66662b2f22d3bf6b416a1468bb7573ae74c7000cd4e9dfe",
+     "first_s": 72.53307185298763,
+     "total_s": 78.03994162206072,
+     "begin_offset_s": 0.004214345011860132,
+     "first_text_offset_s": 72.53728619799949,
+     "last_text_offset_s": 78.04076007509138,
+     "done_offset_s": 78.04415596707258,
+     "index": 1,
+     "depth": "96k"
+    },
+    {
+     "prompt_tokens": 8378,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "5865cf9ecee1bd7b11dce21651f8e13cff1b5b9649219c10b8cfaccb3071085c",
+     "ids_hash": "55d95b1c60fb78e6092019c13143bc71f2d95e50037a63e9ea4d1a9d5b6279cd",
+     "text_hash": "f8ad3682f6077004dd04e4fa584490d815e507f43c1755e86b7e8beb35117094",
+     "first_s": 72.53281662706286,
+     "total_s": 78.30018363101408,
+     "begin_offset_s": 0.004933051997795701,
+     "first_text_offset_s": 72.53774967906065,
+     "last_text_offset_s": 78.30242597905453,
+     "done_offset_s": 78.30511668301187,
+     "index": 2,
+     "depth": "8k"
+    }
+   ],
+   "overlap_s": 5.5030103960307315,
+   "periodic_rounds": [
+    "sm80-serve: batched MTP acceptance after 14081 request-rounds (last 257): mean accepted 1.420/4, mean emitted 2.420 tokens/round; per round call (203 calls, 1.27 requests each): verify 21.58 ms, draft 2.94 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.80, ple gather 0.44, dequant 0.01, upload 0.01, enqueue 0.02, gpu 10.79, wait 10.81, payload 0.00; peer 0.03; r1 stage 0.06, enqueue 0.02, gpu 9.67, wait 9.75; argmax 0.02, multi 0.00, accept 0.00, commits 0.07/0.05; pipeline (108 concurrent steps): step 14.72 ms, device0 12.85 ms, device1 13.58 ms, overlap 11.72 ms; draft phases ms: glue 0.04, stage 0.16, enqueue 0.11, wait 2.55, download 0.06, commit 0.00",
+    "sm80-serve: batched MTP acceptance after 14336 request-rounds (last 255): mean accepted 1.722/4, mean emitted 2.722 tokens/round; per round call (170 calls, 1.50 requests each): verify 23.49 ms, draft 3.06 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.96, ple gather 0.57, dequant 0.01, upload 0.01, enqueue 0.02, gpu 11.88, wait 11.91, payload 0.00; peer 0.04; r1 stage 0.07, enqueue 0.02, gpu 10.28, wait 10.36; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (170 concurrent steps): step 14.84 ms, device0 12.98 ms, device1 13.66 ms, overlap 11.79 ms; draft phases ms: glue 0.05, stage 0.17, enqueue 0.17, wait 2.59, download 0.06, commit 0.00"
+   ]
+  }
+ }
+}
