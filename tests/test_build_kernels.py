@@ -431,6 +431,78 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
                     self.assertNotIn("#include <torch", source.read_text())
 
+    def test_gdn_cuda_set_has_raw_cuda_abi_and_hashed_cubin(self):
+        from tools.gdn_cuda import (
+            GDN_DECODE_LANES_PER_ROW,
+            GDN_DECODE_R_V,
+            GDN_DECODE_WARPS_PER_BLOCK,
+            GDN_PREFILL_LANES_PER_ROW,
+            GDN_PREFILL_R_V,
+            GDN_PREFILL_WARPS_PER_BLOCK,
+            PREFILL_PREPARE_ARGUMENTS,
+            RECURRENT_ARGUMENTS,
+            build_gdn_cuda,
+            v_tiles_for,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = root / "nvcc"
+            compiler.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                "source = pathlib.Path(sys.argv[-1])\n"
+                "out.write_bytes(b'mock cubin: ' + source.name.encode())\n"
+            )
+            compiler.chmod(0o755)
+            manifest = build_gdn_cuda(root / "out", str(compiler))
+            self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
+            by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
+            self.assertEqual(
+                set(by_name),
+                {"gdn_prefill_prepare", "gdn_prefill_warp", "gdn_recurrent_warp"},
+            )
+            for kernel in by_name.values():
+                self.assertEqual(kernel["entry_symbol"], kernel["name"])
+                self.assertEqual(kernel["hidden_arguments"], [])
+                self.assertEqual(kernel["shared_memory_bytes"], 0)
+                cubin = (root / "out" / kernel["cubin"]).read_bytes()
+                self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+                self.assertTrue(all("torch" not in arg["type"] for arg in kernel["arguments"]))
+            self.assertEqual(
+                len(by_name["gdn_prefill_prepare"]["arguments"]),
+                len(PREFILL_PREPARE_ARGUMENTS),
+            )
+            self.assertEqual(by_name["gdn_prefill_prepare"]["num_warps"], 1)
+            for name, lanes, r_v, warps in (
+                (
+                    "gdn_prefill_warp",
+                    GDN_PREFILL_LANES_PER_ROW,
+                    GDN_PREFILL_R_V,
+                    GDN_PREFILL_WARPS_PER_BLOCK,
+                ),
+                (
+                    "gdn_recurrent_warp",
+                    GDN_DECODE_LANES_PER_ROW,
+                    GDN_DECODE_R_V,
+                    GDN_DECODE_WARPS_PER_BLOCK,
+                ),
+            ):
+                entry = by_name[name]
+                self.assertEqual(len(entry["arguments"]), len(RECURRENT_ARGUMENTS))
+                self.assertEqual(entry["num_warps"], warps)
+                self.assertEqual(entry["constexprs"]["LANES_PER_ROW"], lanes)
+                self.assertEqual(entry["constexprs"]["R_V"], r_v)
+                self.assertEqual(entry["constexprs"]["WARPS_PER_BLOCK"], warps)
+                self.assertEqual(
+                    entry["constexprs"]["V_TILES"],
+                    v_tiles_for(lanes, r_v, warps),
+                )
+            for source in (Path(__file__).resolve().parents[1] / "kernels" / "gdn_cuda").glob("*"):
+                if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
+                    self.assertNotIn("#include <torch", source.read_text())
+
 
 class QsaDecodeFastPackValidationTest(unittest.TestCase):
     def _write_fake_base(self, base: Path, *, fmt="sm80-triton-kernels/v1", target=None, names=None, cubin_override=None):

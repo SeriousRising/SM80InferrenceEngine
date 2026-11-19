@@ -3,6 +3,7 @@ pub mod capture;
 pub mod compare;
 pub mod dump;
 pub mod e1;
+mod gdn_cuda;
 pub mod generate;
 mod grid;
 mod manifest;
@@ -13,6 +14,7 @@ pub mod mtp;
 pub mod npz;
 pub mod perf;
 pub mod qsa;
+mod qsa_cuda;
 pub mod replay;
 pub mod sample;
 mod tuning;
@@ -38,8 +40,9 @@ use crate::host_tensors::{DeviceRangeSource, HostTensors};
 use crate::ple::PleHost;
 
 use abi::{
-    CHUNK_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES, FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES,
-    KERNEL_NAMES, PLE_KERNEL_NAMES, SMALL_GEMM_KERNEL_NAMES, expected_arguments,
+    CHUNK_GDN_KERNEL_NAMES, CUDA_WARP_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES,
+    FUSED_HC_KERNEL_NAMES, HEAD_KERNEL_NAMES, KERNEL_NAMES, PLE_KERNEL_NAMES,
+    SMALL_GEMM_KERNEL_NAMES, expected_arguments,
 };
 use grid::{Grid, GridVariables};
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
@@ -439,6 +442,11 @@ pub enum GdnKernels {
     /// delta-rule recurrence (final state only, tolerance-level
     /// numerics vs the sequential kernel).
     ChunkPrefill,
+    /// Raw SM80 CUDA sub-warp-private-row recurrence (Unit P1): decode/MTP
+    /// uses `gdn_conv_prepare` + `gdn_recurrent_warp`; prefill uses
+    /// `gdn_conv_prefill` + `gdn_conv_final_state` + `gdn_prefill_prepare`
+    /// + `gdn_prefill_warp` (zero smem, zero barriers, exact sequential recurrence).
+    CudaWarp,
 }
 
 impl GdnKernels {
@@ -448,8 +456,9 @@ impl GdnKernels {
             "fused-exact" => Ok(Self::FusedExact),
             "fused-batch" => Ok(Self::FusedBatch),
             "chunk-prefill" => Ok(Self::ChunkPrefill),
+            "cuda-warp" => Ok(Self::CudaWarp),
             _ => Err(
-                "--gdn-kernels must be legacy, fused-exact, fused-batch, or chunk-prefill"
+                "--gdn-kernels must be legacy, fused-exact, fused-batch, chunk-prefill, or cuda-warp"
                     .to_owned(),
             ),
         }
@@ -661,6 +670,8 @@ pub struct ExecutorOptions {
     /// WY recurrence for long prefill chunks (`ChunkPrefill`, decode
     /// unchanged). The default preserves all five legacy launches.
     pub gdn_kernels: GdnKernels,
+    /// `tools/build_kernels.py --set gdn_cuda` output. Defaults to the sibling of `--kernels`.
+    pub gdn_cuda_kernels: Option<PathBuf>,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
     /// Stable warp-histogram alignment for Marlin only. Default keeps Unit RR.
@@ -761,6 +772,13 @@ pub struct ExecutorOptions {
     /// direct-page split/direct attention, packed-5 compressed-key scorer,
     /// and bucketed decode score grid (preserves `default_splits` for bit-exactness).
     pub qsa_decode_fast: bool,
+    /// Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector
+    /// (`--qsa-cuda-select`), replacing both prefill `qsa_select` and decode
+    /// `parallel_selector` with a single bit-exact kernel launch.
+    pub qsa_cuda_select: bool,
+    /// `tools/build_kernels.py --set qsa_cuda` output. Defaults to the sibling
+    /// `qsa_cuda` directory next to `--kernels`.
+    pub qsa_cuda_kernels: Option<PathBuf>,
 }
 
 /// One head row's top-2 margin: the largest and second-largest logits
@@ -2141,6 +2159,7 @@ pub struct Layer0Executor<'ctx> {
     hc_kernels: HcKernels,
     gdn_kernels: GdnKernels,
     qsa_decode_fast: bool,
+    gdn_cuda: Option<gdn_cuda::GdnCudaBackend<'ctx>>,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
@@ -2166,6 +2185,8 @@ pub struct Layer0Executor<'ctx> {
     ple: Option<PleState<'ctx>>,
     /// Present when the range has a QSA layer.
     qsa: Option<QsaScratch<'ctx>>,
+    /// Present when `--qsa-cuda-select` is enabled and the range has a QSA layer.
+    qsa_cuda: Option<qsa_cuda::QsaCudaBackend<'ctx>>,
     /// Present when the range starts at layer 0 and the package has `embed_tokens.weight`.
     embedding: Option<Arc<HostTensors>>,
     /// Present with [`ExecutorOptions::layer_inputs`].
@@ -2610,7 +2631,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.dump_worst.is_some(),
                 matches!(
                     options.gdn_kernels,
-                    GdnKernels::FusedExact | GdnKernels::FusedBatch
+                    GdnKernels::FusedExact | GdnKernels::FusedBatch | GdnKernels::CudaWarp
                 ),
                 fused_mlp_enabled(
                     options.small_gemm,
@@ -2887,6 +2908,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let fused_gdn_kernels: &[&str] = match options.gdn_kernels {
             GdnKernels::FusedExact | GdnKernels::FusedBatch => &FUSED_GDN_KERNEL_NAMES,
             GdnKernels::ChunkPrefill => &CHUNK_GDN_KERNEL_NAMES,
+            GdnKernels::CudaWarp => &CUDA_WARP_GDN_KERNEL_NAMES,
             GdnKernels::Legacy => &[],
         };
         let small_gemm_kernels: &[&str] = if options.small_gemm == SmallGemm::Triton {
@@ -2995,6 +3017,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 scratch.report_parallel.set(enabled);
             }
         }
+        let qsa_cuda = if options.qsa_cuda_select && qsa.is_some() {
+            let directory = options.qsa_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("qsa_cuda")
+            });
+            Some(qsa_cuda::QsaCudaBackend::load(ctx, &directory)?)
+        } else {
+            None
+        };
         let w8a16_tuning = options
             .w8a16_tuning
             .as_deref()
@@ -3022,6 +3055,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--moe-align warp requires a Marlin MoE backend".to_owned(),
             ));
         }
+        if options.gdn_kernels != GdnKernels::CudaWarp && options.gdn_cuda_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--gdn-cuda-kernels requires --gdn-kernels cuda-warp".to_owned(),
+            ));
+        }
+        let gdn_cuda = if options.gdn_kernels == GdnKernels::CudaWarp {
+            let directory = options.gdn_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("gdn_cuda")
+            });
+            Some(gdn_cuda::GdnCudaBackend::load(ctx, &directory)?)
+        } else {
+            None
+        };
         let marlin = if options.moe_backend.uses_marlin() {
             if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
                 return Err(ExecutorError::Tuning(
@@ -3124,6 +3173,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
                 qsa_decode_fast: options.qsa_decode_fast,
+                gdn_cuda,
                 qkvz_bf16: options
                     .qkvz_bf16
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
@@ -3151,7 +3201,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     options.dump_worst.is_some(),
                     matches!(
                         options.gdn_kernels,
-                        GdnKernels::FusedExact | GdnKernels::FusedBatch
+                        GdnKernels::FusedExact | GdnKernels::FusedBatch | GdnKernels::CudaWarp
                     ),
                     fused_mlp_enabled(
                         options.small_gemm,
@@ -3163,6 +3213,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 states,
                 ple,
                 qsa,
+                qsa_cuda,
                 embedding,
                 layer_inputs: if options.layer_inputs {
                     Some(LayerInputs::new(ctx, layers_len)?)
@@ -4993,7 +5044,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     0
                 };
-                (splits, scores_tokens, qsa.selector(self.step_kind.get()))
+                let selector = if self.qsa_cuda.is_some() {
+                    qsa::Selector::Single
+                } else {
+                    qsa.selector(self.step_kind.get())
+                };
+                (splits, scores_tokens, selector)
             }
             None => (0, 0, qsa::Selector::Single),
         };
@@ -6274,7 +6330,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // prefill steps (any size since batched prefill) need the final-state-only builds.
         if matches!(
             self.gdn_kernels,
-            GdnKernels::FusedExact | GdnKernels::FusedBatch
+            GdnKernels::FusedExact | GdnKernels::FusedBatch | GdnKernels::CudaWarp
         ) && !self.step_kind.get().is_prefill()
         {
             self.launch(
@@ -6309,38 +6365,48 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (CONV_DIM as i64).into(),
                 ],
             )?;
-            let recurrent = &self.kernels["gdn_recurrent_prepared"];
-            let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
-                recurrent
-                    .variants
-                    .iter()
-                    .find(|build| build.name == "batch")
-                    .expect("validated batch build")
+            let prepared_args = [
+                self.scratch.decay.as_arg(),
+                self.scratch.beta.as_arg(),
+                self.scratch.prepared_q.as_arg(),
+                self.scratch.prepared_k.as_arg(),
+                self.scratch.v.as_arg(),
+                self.scratch.core.as_arg(),
+                states.recurrent.as_arg(),
+                states.recurrent.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                self.scratch.recurrent_indices.as_arg(),
+                self.scratch.recurrent_accepted.as_arg(),
+                (batch as i64).into(),
+                (tokens as i64).into(),
+            ];
+            if let Some(gdn_cuda) = &self.gdn_cuda {
+                let config = gdn_cuda.recurrent_config(batch);
+                let function = gdn_cuda.recurrent_function();
+                self.timed(
+                    || gdn_cuda::RECURRENT_KERNEL.to_owned(),
+                    || Ok(self.stream.launch(function, config, &prepared_args)?),
+                )?;
             } else {
-                recurrent
-            };
-            self.launch_spec(
-                "gdn_recurrent_prepared",
-                recurrent,
-                tokens,
-                batch,
-                1,
-                &[
-                    self.scratch.decay.as_arg(),
-                    self.scratch.beta.as_arg(),
-                    self.scratch.prepared_q.as_arg(),
-                    self.scratch.prepared_k.as_arg(),
-                    self.scratch.v.as_arg(),
-                    self.scratch.core.as_arg(),
-                    states.recurrent.as_arg(),
-                    states.recurrent.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    self.scratch.recurrent_indices.as_arg(),
-                    self.scratch.recurrent_accepted.as_arg(),
-                    (batch as i64).into(),
-                    (tokens as i64).into(),
-                ],
-            )?;
+                let recurrent = &self.kernels["gdn_recurrent_prepared"];
+                let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
+                    recurrent
+                        .variants
+                        .iter()
+                        .find(|build| build.name == "batch")
+                        .expect("validated batch build")
+                } else {
+                    recurrent
+                };
+                self.launch_spec(
+                    "gdn_recurrent_prepared",
+                    recurrent,
+                    tokens,
+                    batch,
+                    1,
+                    &prepared_args,
+                )?;
+            }
         } else {
             let prefill = self.step_kind.get().is_prefill();
             if !prefill {
@@ -6360,6 +6426,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
             }
             let chunk_prefill = prefill && self.gdn_kernels == GdnKernels::ChunkPrefill;
+            let cuda_prefill = prefill && self.gdn_kernels == GdnKernels::CudaWarp;
             let conv_args = [
                 self.scratch.qkvz.as_arg(),
                 self.tensor(&name("conv1d.weight"))?.as_arg(),
@@ -6376,7 +6443,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (QKVZ_WIDTH as i64).into(),
                 (CONV_DIM as i64).into(),
             ];
-            if chunk_prefill {
+            if chunk_prefill || cuda_prefill {
                 // Token-parallel conv (same ABI) + final-window
                 // gather; the sequential conv's in-kernel state store
                 // would race the early tokens' state reads here.
@@ -6410,54 +6477,100 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &conv_args,
                 )?;
             }
-            self.launch(
-                "gdn_unpack_qkv",
-                tokens,
-                batch,
-                1,
-                &[
+            if cuda_prefill {
+                let gdn_cuda = self.gdn_cuda.as_ref().expect("validated gdn_cuda backend");
+                let prepare_args = [
                     self.scratch.conv_output.as_arg(),
-                    self.scratch.q.as_arg(),
-                    self.scratch.k.as_arg(),
+                    self.scratch.a.as_arg(),
+                    self.scratch.b.as_arg(),
+                    self.tensor(&name("A_log"))?.as_arg(),
+                    self.tensor(&name("dt_bias"))?.as_arg(),
+                    self.scratch.prepared_q.as_arg(),
+                    self.scratch.prepared_k.as_arg(),
                     self.scratch.v.as_arg(),
-                ],
-            )?;
-            let recurrent_args = [
-                self.tensor(&name("A_log"))?.as_arg(),
-                self.scratch.a.as_arg(),
-                self.scratch.b.as_arg(),
-                self.tensor(&name("dt_bias"))?.as_arg(),
-                1.0_f32.into(),
-                20.0_f32.into(),
-                self.scratch.q.as_arg(),
-                self.scratch.k.as_arg(),
-                self.scratch.v.as_arg(),
-                self.scratch.core.as_arg(),
-                states.recurrent.as_arg(),
-                states.recurrent.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                self.scratch.recurrent_indices.as_arg(),
-                self.scratch.recurrent_accepted.as_arg(),
-                Q_SCALE.into(),
-                (batch as i64).into(),
-                (tokens as i64).into(),
-            ];
-            if chunk_prefill {
-                self.launch("gdn_chunk_prefill", tokens, batch, 1, &recurrent_args)?;
+                    self.scratch.decay.as_arg(),
+                    self.scratch.beta.as_arg(),
+                    Q_SCALE.into(),
+                    1.0_f32.into(),
+                    20.0_f32.into(),
+                ];
+                let prep_config = gdn_cuda.prefill_prepare_config(tokens);
+                let prep_fn = gdn_cuda.prefill_prepare_function();
+                self.timed(
+                    || gdn_cuda::PREFILL_PREPARE_KERNEL.to_owned(),
+                    || Ok(self.stream.launch(prep_fn, prep_config, &prepare_args)?),
+                )?;
+                let prefill_args = [
+                    self.scratch.decay.as_arg(),
+                    self.scratch.beta.as_arg(),
+                    self.scratch.prepared_q.as_arg(),
+                    self.scratch.prepared_k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.scratch.core.as_arg(),
+                    states.recurrent.as_arg(),
+                    states.recurrent.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.recurrent_indices.as_arg(),
+                    self.scratch.recurrent_accepted.as_arg(),
+                    (batch as i64).into(),
+                    (tokens as i64).into(),
+                ];
+                let rec_config = gdn_cuda.prefill_config(batch);
+                let rec_fn = gdn_cuda.prefill_function();
+                self.timed(
+                    || gdn_cuda::PREFILL_KERNEL.to_owned(),
+                    || Ok(self.stream.launch(rec_fn, rec_config, &prefill_args)?),
+                )?;
             } else {
-                let recurrent_build = if prefill {
-                    self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
-                } else {
-                    &self.kernels["fused_sigmoid_gating_delta_rule_update"]
-                };
-                self.launch_spec(
-                    "fused_sigmoid_gating_delta_rule_update",
-                    recurrent_build,
+                self.launch(
+                    "gdn_unpack_qkv",
                     tokens,
                     batch,
                     1,
-                    &recurrent_args,
+                    &[
+                        self.scratch.conv_output.as_arg(),
+                        self.scratch.q.as_arg(),
+                        self.scratch.k.as_arg(),
+                        self.scratch.v.as_arg(),
+                    ],
                 )?;
+                let recurrent_args = [
+                    self.tensor(&name("A_log"))?.as_arg(),
+                    self.scratch.a.as_arg(),
+                    self.scratch.b.as_arg(),
+                    self.tensor(&name("dt_bias"))?.as_arg(),
+                    1.0_f32.into(),
+                    20.0_f32.into(),
+                    self.scratch.q.as_arg(),
+                    self.scratch.k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.scratch.core.as_arg(),
+                    states.recurrent.as_arg(),
+                    states.recurrent.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.recurrent_indices.as_arg(),
+                    self.scratch.recurrent_accepted.as_arg(),
+                    Q_SCALE.into(),
+                    (batch as i64).into(),
+                    (tokens as i64).into(),
+                ];
+                if chunk_prefill {
+                    self.launch("gdn_chunk_prefill", tokens, batch, 1, &recurrent_args)?;
+                } else {
+                    let recurrent_build = if prefill {
+                        self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
+                    } else {
+                        &self.kernels["fused_sigmoid_gating_delta_rule_update"]
+                    };
+                    self.launch_spec(
+                        "fused_sigmoid_gating_delta_rule_update",
+                        recurrent_build,
+                        tokens,
+                        batch,
+                        1,
+                        &recurrent_args,
+                    )?;
+                }
             }
         }
         self.launch(
@@ -6506,7 +6619,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             prefill: self.step_kind.get().is_prefill(),
             cuda_graph: self.cuda_graph,
         };
-        let selector = scratch.selector(self.step_kind.get());
+        let selector = if self.qsa_cuda.is_some() {
+            qsa::Selector::Single
+        } else {
+            scratch.selector(self.step_kind.get())
+        };
         for op in qsa::attention_ops_with_fast(&step, self.qsa_decode_fast)? {
             let qsa::Op::Launch {
                 kernel,
@@ -6518,6 +6635,27 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
+            if kernel == "qsa_select"
+                && let Some(qsa_cuda) = &self.qsa_cuda
+            {
+                let caches = self.states[position].qsa().expect("a QSA layer");
+                let score_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
+                let cuda_args = [
+                    caches.scores.as_arg(),
+                    score_stride.into(),
+                    scratch.positions.as_arg(),
+                    caches.selection.as_arg(),
+                ];
+                self.timed(
+                    || qsa_cuda::SELECT_KERNEL.to_owned(),
+                    || {
+                        self.stream
+                            .launch(qsa_cuda.function(), qsa_cuda.config(m), &cuda_args)
+                            .map_err(ExecutorError::from)
+                    },
+                )?;
+                continue;
+            }
             if kernel == "qsa_select"
                 && let qsa::Selector::Parallel { leaves } = selector
             {

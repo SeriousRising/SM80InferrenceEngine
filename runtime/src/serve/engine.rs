@@ -118,7 +118,7 @@ pub const ENGINE_USAGE: &str = "\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
- --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill  GDN kernels: exact fusion or smaller value tiles for decode, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
+ --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp [--gdn-cuda-kernels DIR]  GDN kernels: exact fusion or smaller value tiles for decode, chunked WY for prefill >5, or raw-CUDA warp-private-row recurrence for both prefill and decode (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
@@ -138,6 +138,7 @@ pub const ENGINE_USAGE: &str = "\
  --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
+ --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
 
 impl EngineConfig {
@@ -155,6 +156,7 @@ impl EngineConfig {
             "--phase-timing" => self.phase_timing = true,
             "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
+            "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--rank0-package"
             | "--rank1-package"
@@ -177,6 +179,7 @@ impl EngineConfig {
             | "--gemm"
             | "--hc-kernels"
             | "--gdn-kernels"
+            | "--gdn-cuda-kernels"
             | "--gemm-triton-ops"
             | "--small-gemm"
             | "--cublaslt"
@@ -191,6 +194,7 @@ impl EngineConfig {
             | "--checkpoint-dir"
             | "--ple-dir"
             | "--qsa-kernels"
+            | "--qsa-cuda-kernels"
             | "--max-context"
             | "--slots" => {
                 let value = args
@@ -291,6 +295,7 @@ impl EngineConfig {
             "--gemm" => self.gemm = value,
             "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value)?,
             "--gdn-kernels" => self.options.gdn_kernels = GdnKernels::parse(&value)?,
+            "--gdn-cuda-kernels" => self.options.gdn_cuda_kernels = Some(PathBuf::from(value)),
             "--gemm-triton-ops" => {
                 self.options.gemm_triton_families = GemmFamily::parse_list(&value)?
             }
@@ -321,6 +326,7 @@ impl EngineConfig {
             }
             "--checkpoint-dir" | "--ple-dir" => self.options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => self.options.qsa_kernels = Some(PathBuf::from(value)),
+            "--qsa-cuda-kernels" => self.options.qsa_cuda_kernels = Some(PathBuf::from(value)),
             "--max-context" => {
                 self.options.max_context = Some(
                     value
@@ -357,6 +363,11 @@ impl EngineConfig {
             return Err(
                 "--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
+        }
+        if self.options.gdn_kernels != GdnKernels::CudaWarp
+            && self.options.gdn_cuda_kernels.is_some()
+        {
+            return Err("--gdn-cuda-kernels requires --gdn-kernels cuda-warp".to_owned());
         }
         if self.mtp > 0 && self.mtp_package.is_none() {
             return Err(

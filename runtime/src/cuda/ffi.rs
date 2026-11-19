@@ -2018,6 +2018,8 @@ pub(crate) mod mock {
                     // The conv ABI's batch and num_cache_lines scalars.
                     "causal_conv1d_update_kernel" | "gdn_conv_prefill_kernel" => (12, &[10, 11]),
                     "gdn_recurrent_prepared_kernel" => (13, &[]),
+                    "gdn_prefill_prepare" => (13, &[10, 11, 12]),
+                    "gdn_prefill_warp" | "gdn_recurrent_warp" => (13, &[]),
                     "gdn_restore_conv_kernel" => (4, &[]),
                     "mtp_hidden_norm_kernel" => (8, &[7]),
                     // W8A16 builds and the MoE tail, for the shared-expert
@@ -2030,6 +2032,7 @@ pub(crate) mod mock {
                     "lm_topk_kernel" => (4, &[3]),
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
+                    "qsa_select_hist_cuda" => (4, &[1]),
                     "qsa_prefill_scores4_round2_kernel"
                     | "qsa_decode_scores5_direct_kernel"
                     | "qsa_index_scores_direct_kernel" => (10, &[3, 7]),

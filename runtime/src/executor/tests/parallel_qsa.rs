@@ -1511,3 +1511,92 @@ fn qsa_decode_fast_loader_rejects_wrong_abi_stage_and_corrupt_cubins() {
         assert!(load_with(&qsa_dir).is_err());
     }
 }
+
+fn qsa_cuda_kernels() -> Directory {
+    let dir = Directory::new();
+    let cubin = b"fake-qsa-cuda-select-cubin";
+    let hash = digest_hex(sha256(cubin).as_bytes());
+    std::fs::write(dir.0.join("qsa_select_hist.cubin"), cubin).unwrap();
+    let manifest = json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": { "backend": "cuda", "architecture": 80, "warp_size": 32 },
+        "kernels": [{
+            "name": "qsa_select_hist_cuda",
+            "entry_symbol": "qsa_select_hist_cuda",
+            "cubin": "qsa_select_hist.cubin",
+            "sha256": hash,
+            "num_warps": 16,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(M, 1, 1)",
+            "constexprs": { "BLOCK_TOPK": 512, "RATIO": 4, "SEL_STRIDE": 2052 },
+            "arguments": [
+                { "name": "scores_ptr", "type": "*fp32" },
+                { "name": "scores_stride", "type": "i32" },
+                { "name": "positions_ptr", "type": "*i32" },
+                { "name": "selection_ptr", "type": "*i32" }
+            ]
+        }]
+    });
+    std::fs::write(dir.0.join("manifest.json"), manifest.to_string()).unwrap();
+    dir
+}
+
+#[test]
+fn qsa_cuda_select_replaces_stock_and_parallel_selectors_with_single_launch() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    let package = hybrid_package();
+    let qsa_cuda_dir = qsa_cuda_kernels();
+
+    // Tampered cubin hash must be rejected on load.
+    let bad_dir = qsa_cuda_kernels();
+    std::fs::write(bad_dir.0.join("qsa_select_hist.cubin"), b"tampered").unwrap();
+    assert!(matches!(
+        super::qsa_cuda::QsaCudaBackend::load(&ctx, &bad_dir.0),
+        Err(ExecutorError::KernelHashMismatch(_))
+    ));
+
+    let options = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        cuda_graph: true,
+        qsa_cuda_select: true,
+        qsa_cuda_kernels: Some(qsa_cuda_dir.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let req = executor.acquire().unwrap();
+    executor.initialize_fresh(req).unwrap();
+    executor.slots[req.slot_index()].position = 20_000;
+
+    // Decode step: launches single qsa_select_hist_cuda instead of 6-launch parallel tree.
+    mock::clear_launches();
+    executor.step(&[decode(req, 5)]).unwrap();
+    let decode_launches = mock::launches();
+    assert!(decode_launches.iter().any(|l| {
+        l.name == "qsa_select_hist_cuda" && l.grid == [5, 1, 1] && l.block == [512, 1, 1]
+    }));
+    assert!(decode_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_select_kernel" | "_tile_topk" | "_join_runs" | "_pack_selection"
+    )));
+    executor.commit(req, 4).unwrap();
+
+    // Prefill step (M=80): launches single qsa_select_hist_cuda with grid [80, 1, 1].
+    mock::clear_launches();
+    executor
+        .step_generation_prefill_timed(&[decode(req, 80)])
+        .unwrap();
+    let prefill_launches = mock::launches();
+    assert!(prefill_launches.iter().any(|l| {
+        l.name == "qsa_select_hist_cuda" && l.grid == [80, 1, 1] && l.block == [512, 1, 1]
+    }));
+    assert!(
+        prefill_launches
+            .iter()
+            .all(|l| l.name != "qsa_select_kernel")
+    );
+}
