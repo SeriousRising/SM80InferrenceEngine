@@ -371,6 +371,81 @@
     "sm80-serve: batched MTP acceptance after 14081 request-rounds (last 257): mean accepted 1.420/4, mean emitted 2.420 tokens/round; per round call (203 calls, 1.27 requests each): verify 21.58 ms, draft 2.94 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.80, ple gather 0.44, dequant 0.01, upload 0.01, enqueue 0.02, gpu 10.79, wait 10.81, payload 0.00; peer 0.03; r1 stage 0.06, enqueue 0.02, gpu 9.67, wait 9.75; argmax 0.02, multi 0.00, accept 0.00, commits 0.07/0.05; pipeline (108 concurrent steps): step 14.72 ms, device0 12.85 ms, device1 13.58 ms, overlap 11.72 ms; draft phases ms: glue 0.04, stage 0.16, enqueue 0.11, wait 2.55, download 0.06, commit 0.00",
     "sm80-serve: batched MTP acceptance after 14336 request-rounds (last 255): mean accepted 1.722/4, mean emitted 2.722 tokens/round; per round call (170 calls, 1.50 requests each): verify 23.49 ms, draft 3.06 ms, gap to next 0.02 ms; verify phases ms: r0 stage 0.96, ple gather 0.57, dequant 0.01, upload 0.01, enqueue 0.02, gpu 11.88, wait 11.91, payload 0.00; peer 0.04; r1 stage 0.07, enqueue 0.02, gpu 10.28, wait 10.36; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (170 concurrent steps): step 14.84 ms, device0 12.98 ms, device1 13.66 ms, overlap 11.79 ms; draft phases ms: glue 0.05, stage 0.17, enqueue 0.17, wait 2.59, download 0.06, commit 0.00"
    ]
+  },
+  "reviewed-stack-final": {
+   "launch": {
+    "epoch": 1795054174.8226998,
+    "action": "start-test",
+    "pid": 1958735,
+    "label": "reviewed-stack-final",
+    "binary_sha256": "e34e2a36aa6efc392dae6d22d4dd03760c7b3489fb296f6ab25f000f791268c5",
+    "trial_overrides": [
+     "--qsa-kernels",
+     "/home/charrison/SM80InferrenceEngine/.local/cmp170-async-20261118/qsa-parallel-stockscore",
+     "--bench-parallel-diagnostic",
+     "on"
+    ],
+    "qsa_manifest_sha256": "408de6b5136b7b7abf182c6ebded02260bfec4b4c8699015a75e16e76af51b20"
+   },
+   "shared_tokens": 1051,
+   "branches": [
+    {
+     "prompt_tokens": 1078,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "c4f1b9af7ebdfb7da80fcebe3054babc548a3c942d1db436bc0e9d9e5063a9e2",
+     "ids_hash": "c47d1e9ef49f7b1b62c031bee1d9194b718f457aed76dd903679236327af2d8a",
+     "text_hash": "53f5ef8fbfedb27bc8af1d9d69061a622ae5fc3f1bc1409e45503d040b1a78ac",
+     "first_s": 73.01719284604769,
+     "total_s": 79.18515920906793,
+     "begin_offset_s": 0.0,
+     "first_text_offset_s": 73.01719284604769,
+     "last_text_offset_s": 79.1828522310825,
+     "done_offset_s": 79.18515920906793,
+     "index": 0,
+     "depth": "short"
+    },
+    {
+     "prompt_tokens": 96128,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "230cf4c5ebbb3b16df5b25c101c9755b39eac349b0d579c20ab7021ac1693ec7",
+     "ids_hash": "a56b6e6ad4eb68afe7f320f3981435bad18de6fc330f9a546de2c5ef74b6d6e9",
+     "text_hash": "dd46911f4eaec232b66662b2f22d3bf6b416a1468bb7573ae74c7000cd4e9dfe",
+     "first_s": 73.01312150096055,
+     "total_s": 78.5831597270444,
+     "begin_offset_s": 0.004199860035441816,
+     "first_text_offset_s": 73.017321360996,
+     "last_text_offset_s": 78.58484096999746,
+     "done_offset_s": 78.58735958707985,
+     "index": 1,
+     "depth": "96k"
+    },
+    {
+     "prompt_tokens": 8378,
+     "cached": 0,
+     "tokens": 512,
+     "finish": "length",
+     "prompt_hash": "5865cf9ecee1bd7b11dce21651f8e13cff1b5b9649219c10b8cfaccb3071085c",
+     "ids_hash": "55d95b1c60fb78e6092019c13143bc71f2d95e50037a63e9ea4d1a9d5b6279cd",
+     "text_hash": "f8ad3682f6077004dd04e4fa584490d815e507f43c1755e86b7e8beb35117094",
+     "first_s": 73.01256070693489,
+     "total_s": 78.84594330692198,
+     "begin_offset_s": 0.004932937095873058,
+     "first_text_offset_s": 73.01749364403076,
+     "last_text_offset_s": 78.84855648700614,
+     "done_offset_s": 78.85087624401785,
+     "index": 2,
+     "depth": "8k"
+    }
+   ],
+   "overlap_s": 5.5673473259666935,
+   "periodic_rounds": [
+    "sm80-serve: batched MTP acceptance after 4865 request-rounds (last 257): mean accepted 1.669/4, mean emitted 2.669 tokens/round; per round call (182 calls, 1.41 requests each): verify 22.81 ms, draft 2.99 ms, gap to next 0.02 ms; verify phases ms: r0 stage 1.06, ple gather 0.61, dequant 0.01, upload 0.01, enqueue 0.26, gpu 11.45, wait 11.23, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.23, gpu 9.94, wait 9.81; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (150 concurrent steps): step 14.87 ms, device0 13.06 ms, device1 13.57 ms, overlap 11.76 ms; draft phases ms: glue 0.04, stage 0.17, enqueue 0.21, wait 2.48, download 0.06, commit 0.00",
+    "sm80-serve: batched MTP acceptance after 5120 request-rounds (last 255): mean accepted 1.816/4, mean emitted 2.816 tokens/round; per round call (170 calls, 1.50 requests each): verify 23.86 ms, draft 3.05 ms, gap to next 0.02 ms; verify phases ms: r0 stage 1.37, ple gather 0.90, dequant 0.01, upload 0.01, enqueue 0.02, gpu 11.89, wait 11.91, payload 0.00; peer 0.04; r1 stage 0.08, enqueue 0.02, gpu 10.23, wait 10.32; argmax 0.02, multi 0.00, accept 0.00, commits 0.08/0.06; pipeline (170 concurrent steps): step 15.10 ms, device0 13.38 ms, device1 13.60 ms, overlap 11.89 ms; draft phases ms: glue 0.05, stage 0.18, enqueue 0.17, wait 2.57, download 0.06, commit 0.00"
+   ]
   }
  }
 }

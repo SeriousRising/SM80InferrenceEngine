@@ -30,6 +30,7 @@
     103,
     103
    ],
+   "device_memory_source": "window telemetry",
    "replies": [
     {
      "stage": "first",
@@ -66,9 +67,10 @@
     58898
    ],
    "samples_per_gpu": [
-    94,
-    94
+    103,
+    103
    ],
+   "device_memory_source": "window telemetry",
    "replies": [
     {
      "stage": "first",
@@ -93,6 +95,46 @@
      "text_sha256": "3ae2bde9d2ba054b556213182509656cd195ba8df5bd3dfef3469919a6023071",
      "first_s": 0.7528589249122888,
      "total_s": 1.6059032639022917
+    }
+   ]
+  },
+  "reviewed-stack-final": {
+   "pid": 1958735,
+   "binary_sha256": "e34e2a36aa6efc392dae6d22d4dd03760c7b3489fb296f6ab25f000f791268c5",
+   "qsa_manifest_sha256": "408de6b5136b7b7abf182c6ebded02260bfec4b4c8699015a75e16e76af51b20",
+   "observed_peak_mib_per_gpu": [
+    59756,
+    58926
+   ],
+   "samples_per_gpu": [
+    101,
+    101
+   ],
+   "device_memory_source": "two-second nvidia-smi memory queries during the final combined process",
+   "replies": [
+    {
+     "stage": "first",
+     "requested_max_tokens": 128,
+     "prompt_tokens": 262010,
+     "cached_tokens": 0,
+     "completion_tokens": 128,
+     "finish_reason": "length",
+     "output_ids_sha256": "bd35a4a77cea9b9134a79a5a6ef0f06a064df90f665c9a18a8153c56054c3b0b",
+     "text_sha256": "3ae2bde9d2ba054b556213182509656cd195ba8df5bd3dfef3469919a6023071",
+     "first_s": 203.0699909509858,
+     "total_s": 203.93711912899744
+    },
+    {
+     "stage": "repeat",
+     "requested_max_tokens": 129,
+     "prompt_tokens": 262010,
+     "cached_tokens": 262000,
+     "completion_tokens": 128,
+     "finish_reason": "length",
+     "output_ids_sha256": "bd35a4a77cea9b9134a79a5a6ef0f06a064df90f665c9a18a8153c56054c3b0b",
+     "text_sha256": "3ae2bde9d2ba054b556213182509656cd195ba8df5bd3dfef3469919a6023071",
+     "first_s": 0.6935112429782748,
+     "total_s": 1.5378770179813728
     }
    ]
   }
