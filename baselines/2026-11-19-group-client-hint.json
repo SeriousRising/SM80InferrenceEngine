@@ -2751,15 +2751,15 @@
       "telemetry": [
         {
           "gpu": 0,
-          "samples": 54,
-          "median_clock_mhz": 1155.0,
+          "samples": 72,
+          "median_clock_mhz": 1192.5,
           "first_c": 85.0,
-          "last_c": 83.0,
+          "last_c": 82.0,
           "temp_range": [
-            83.0,
+            82.0,
             85.0
           ],
-          "median_w": 154.625,
+          "median_w": 154.34,
           "memory_mib": [
             59630.0,
             59646.0
@@ -2767,15 +2767,15 @@
         },
         {
           "gpu": 1,
-          "samples": 53,
-          "median_clock_mhz": 1305.0,
+          "samples": 72,
+          "median_clock_mhz": 1320.0,
           "first_c": 81.0,
-          "last_c": 82.0,
+          "last_c": 77.0,
           "temp_range": [
-            80.0,
+            77.0,
             83.0
           ],
-          "median_w": 174.38,
+          "median_w": 167.68,
           "memory_mib": [
             58798.0,
             58816.0
