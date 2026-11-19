@@ -1,5 +1,29 @@
 # Next steps
 
+## November 19 whole-project performance plan (Phase 3 handoff, entering Phase 4)
+
+Baseline measured on VM131 (`main` `2a42e36` + 13-kernel `qsa-full80` pack, `--pp-split 26`, PCIe Gen2 x16 / Gen2 x4, 175 W enforced cap): [`baselines/2026-11-19-perf-baseline.json`](baselines/2026-11-19-perf-baseline.json). Full hardware-floor analysis and ranked plan: [`docs/perf-plan-2026-11-19.md`](docs/perf-plan-2026-11-19.md).
+
+- **Single next step:** Execute **Unit P1** (raw CUDA warp-private-row GDN recurrence for 80-row prefill + decode) and **Unit P2** (Rank-0 host staging overhaul, persistent pipeline worker & parallel Rank-0 commit) on separate worktrees using Gemini 4 Neon (High) workers, then measure each in alternating fresh-process paired runs on VM131.
+- **Blockers:** None for Units P1–P8.
+- **Decisions for Cody (non-blocking):**
+  1. Deploying a newer build (`main` `2a42e36` + `qsa-full80` + `--group-prefix-cache`, or upcoming P1–P8 wins) to production port `18420` (currently running Nov 16 `sm80-serve-w4`).
+  2. Host/rig settings (untouched): 175 W enforced power limit vs 250 W firmware default (sustained load currently throttles SM clocks to 1,140–1,350 MHz at 82–85°C), and GPU 1 PCIe Gen2 x4 slot width.
+  3. Workload policy: mixed prefill+decode priority (`1:1` overlapped in P8 has no ITL trade-off; `N:1` prefill-heavy would trade ITL for TTFT) and `--thinking-budget` policy.
+
+| Unit | Scope & Acceptance Criteria | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| **P1** | **Raw CUDA warp-private-row GDN recurrence (`--gdn-kernels cuda-warp`)** for 80-row prefill (now 11.09+8.65 = 19.74 ms/chunk) and decode (now 4.47+3.56 ms at c16/2). Gate: exact FP32 device parity (`max_abs <= 1e-5` / exact rollback), identical or near-tie-clean generated IDs, ≥3% paired median gain on cold prefill and/or c8/c16 decode. | starting | Gemini 4 Neon high (per user instruction), 0 reviews yet |
+| **P2** | **Rank-0 staging overhaul, persistent pipeline worker & parallel Rank-0 commit (`--fast-pipeline-stage`)** attacking measured `r0_stage` 3.5 ms at c8 / 2.5 ms at c16 / 0.8 ms at c1. Gate: 100% bit-identical generated IDs, mock & GPU parity, ≥3% paired median gain on c8/c16 (and c1). | starting | Gemini 4 Neon high, 0 reviews yet |
+| **P3** | **Raw CUDA BF16 Tensor-Core fused HC (`--hc-kernels cuda-mma`)**: `hc_up + hc_gated_mix` (1 launch, 0 `gates` traffic) + `hc_down(324) + epilogue` (drop 12 dead cols). Now 2.51+2.19 = 4.70 ms at c1 (5.5× HBM floor). Gate: device parity + capture 8/8 PASS + near-tie clean + ≥3% paired median c1 gain. | queued | — |
+| **P4a** | **QSA decode direct-pages + pack-5 bucketed scorer (`--qsa-decode-fast`)** + 74-SM `default_splits`. Gate: bit-exact FP32 scores/selections, identical generated IDs, ≥3% paired median gain at 96k/185k decode. | queued | — |
+| **P4b** | **CUDA 12-bit smem-histogram QSA selector + wide-tile prefill scorer (`--qsa-cuda-select`)**. Attacks 3.34+1.56 ms/rank @ 180k prefill and 6-launch decode tree. Gate: bit-exact selections on all captured native rows, identical IDs, ≥3% paired median cold 185k prefill gain. | queued | — |
+| **P5** | **GPU-1 async D2H coalescing, graphed batched drafter absorb & Split-V `lm_topk` (`--fast-draft-sampling`)**. Cuts 20→5 GPU 1 blocking syncs/round, fixes 0.48 ms eager absorb enqueue, cuts +0.71 ms sampled draft penalty. Gate: bit-exact top-64 & fixed-seed sampled IDs, ≥3% paired median sampled gain. | queued | — |
+| **P6a** | **NVFP4 Marlin L1 reclaim (`cache` smem vs 55 KB), W13 interleaved `silu_and_mul` fusion, Marlin dense `m80` & short-K Stream-K fix**. Gate: device parity, identical/near-tie IDs, ≥3% paired median gain. | queued | — |
+| **P6b** | **0-copy strided consumers (kill 216 D2D split copies), fused/overlapped `shared_down + moe_reduce`, 1-warp `router_top10` & `in_proj_ba` MMA**. Gate: device parity, identical/near-tie IDs, ≥3% paired median c1 gain. | queued | — |
+| **P7** | **Serving host/tokenizer path (`--fast-tokenizer-ipc`)**: cache `Markers(tokenizer)`, advance prefix cache on multi-turn hits (cap 8), skip redundant whole-reply `finish()` / non-stream per-step detok, decouple encoder queue, `TCP_NODELAY`. Gate: byte-exact IDs/SSE/JSON, ≥3% (expect -60–80%) warm 96k/185k TTFT gain. | queued | — |
+| **P8** | **Overlapped mixed prefill+decode scheduling & A/B group rebalancing (`--overlap-mixed-turns`, `--rebalance-groups`)**, terminal draft skip, shared-prefix eviction fix. Gate: exact solo IDs, ≥3% paired gain on mixed prefill+decode and c8/c16 tails. | queued | — |
+
 ## November 19 shared prefill
 
 | Unit | Decision and coverage | Subagent model, effort and review rounds |
