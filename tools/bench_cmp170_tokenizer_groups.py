@@ -8,12 +8,17 @@ from http.client import HTTPException
 import json
 from pathlib import Path
 import re
+import sys
 from threading import Barrier
 import time
 from types import SimpleNamespace
 from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
+
+# Running the benchmark directly must leave a fresh checkout untouched on dry run.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
 
 if __package__:
     from . import bench_cmp170_groups as bench
