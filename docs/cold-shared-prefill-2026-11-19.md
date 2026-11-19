@@ -85,7 +85,7 @@ Keeping stock page addressing and reducing the direct attention kernel from four
 
 ### Cold serving with the two QSA kernels
 
-With both kernels enabled, the last of three clients received first text in 59.14 seconds at 96k and 125.34 seconds at 185k. All five matched groups at each depth improved against both stock launches. At 185k the combination also beat each kernel alone by more than 4% across the five matched cases. [Five-process serving receipt](../baselines/2026-11-19-full80-serving.json)
+With both kernels enabled, the last of three clients received first text in 59.14 seconds at 96k and 125.34 seconds at 185k. All five matched groups at each depth improved against both stock launches. At 185k all five groups also improved against each kernel alone. The paired median reductions were 4.36% against packed scoring and 4.40% against contiguous attention. Only 185k cleared the 3% incremental threshold against both single-kernel configurations. [Five-process serving receipt](../baselines/2026-11-19-full80-serving.json)
 
 | Median seconds to last client’s first text / last completion | Stock before | Packed score | Both | Contiguous attention | Stock after |
 |---|---:|---:|---:|---:|---:|
@@ -116,15 +116,17 @@ python3 tools/check_cmp170_full80_results.py baselines/2026-11-19-full80-serving
 
 ### Reproduce the five serving processes
 
-Use a fresh native process for each pack in the order stock, score-only, both, attention-only, stock. Build the three overlays from the same parallel-selector pack with the original scorer. Use split 26 with rank 0 on GPU 0, rank 1 and the drafter on GPU 1, peer transfers, 80-row chunks, five slots, a maximum batch of three, two prefix-cache entries and MTP4. Enable batched and overlapped prefill and the existing decode graphs. Omit the group prefix cache. Set `SM80_QSA_FULL80_DIAGNOSTIC=1` to record the first successful enqueue of each optional kernel on each executor. [Pack build instructions](kernels-qsa.md) · [Native serving configuration](qsa-parallel-runbook.md)
+Use a fresh native process for each pack in the order stock, score-only, both, attention-only, stock. Build the three overlays from the same parallel-selector pack with the original scorer. Use split 26 with rank 0 on GPU 0, rank 1 and the drafter on GPU 1, peer transfers, 80-row chunks, five slots, a maximum batch of three, two prefix-cache entries and MTP4. Set `--max-context 262144` and enable `--cuda-graph --batched-prefill --pp-overlap-prefill --pp-pipeline-mtp --model-card-sampling --draft-sampling`. The last two flags supply sampling defaults for the seeded groups and enable draft sampling. Omit the group prefix cache. Set `SM80_QSA_FULL80_DIAGNOSTIC=1` to record the first successful enqueue of each optional kernel on each executor. [Pack build instructions](kernels-qsa.md) · [Native serving configuration](qsa-parallel-runbook.md)
 
-Prepare the recorded 994,437-byte corpus and export `DOC` as its absolute path. The fixed-cut runner below comes from the retained experiment branch. Its two cut positions are divisible by 80 and 64. This experiment uses 80 throughout. Run from the repository root. [Corpus recipe](cmp170-native-2026-11-18.md) · [Fixed-cut workload at the recorded revision](https://github.com/SeriousRising/SM80InferrenceEngine/tree/aca7aedb1a6d44a2b8baf520fcf3ac7db7f6db3a/experiments/shared-prefill)
+Prepare the recorded 994,437-byte corpus and export `DOC` as its absolute path. The fixed-cut runner below comes from the retained experiment branch. The prime, family and warm drivers use the checked public revision `08483cb891d7041bc8548abec427ee5cbd02276f`. Its two cut positions are divisible by 80 and 64. This experiment uses 80 throughout. Run from the repository root. [Corpus recipe](cmp170-native-2026-11-18.md) · [Fixed-cut workload at the recorded revision](https://github.com/SeriousRising/SM80InferrenceEngine/tree/aca7aedb1a6d44a2b8baf520fcf3ac7db7f6db3a/experiments/shared-prefill)
 
 ```bash
 mkdir -p .local
 replay=$(mktemp -d "$PWD/.local/full80-replay.XXXXXX")
 git archive aca7aedb1a6d44a2b8baf520fcf3ac7db7f6db3a \
   experiments/shared-prefill tools | tar -x -C "$replay"
+drivers=$(mktemp -d "$PWD/.local/full80-drivers.XXXXXX")
+git archive 08483cb891d7041bc8548abec427ee5cbd02276f tools | tar -x -C "$drivers"
 ```
 
 For each process, set `LOG` to its native stderr log and `OUT` to a fresh results directory. These commands use the loopback server on port 18431. They prime the process with eight output tokens before the timed cold groups. The final command sends an immediate repeat of each singleton request.
@@ -133,16 +135,16 @@ For each process, set `LOG` to its native stderr log and `OUT` to a fresh result
 mkdir "$OUT"
 url=http://127.0.0.1:18431
 common=(--url "$url" --log "$LOG" --doc "$DOC" --execute)
-python3 tools/bench_cmp170_replay.py "${common[@]}" --workload cold \
+python3 "$drivers/tools/bench_cmp170_replay.py" "${common[@]}" --workload cold \
   --tokens 8 --out "$OUT/prime.json" 96k:739:greedy
 python3 "$replay/experiments/shared-prefill/width_study.py" --execute \
   --port 18431 --log "$LOG" --doc "$DOC" --out "$OUT/cold.ndjson"
-python3 tools/bench_cmp170_groups.py "${common[@]}" --family 211:215 \
+python3 "$drivers/tools/bench_cmp170_groups.py" "${common[@]}" --family 211:215 \
   --rounds 1 --depths 185k --max-tokens 128 --out "$OUT/deep.ndjson"
-python3 tools/bench_cmp170_groups.py "${common[@]}" --family 207 \
+python3 "$drivers/tools/bench_cmp170_groups.py" "${common[@]}" --family 207 \
   --rounds 1 --depths 8k 96k --sampling sample --seed 26 \
   --max-tokens 128 --out "$OUT/seeded.ndjson"
-python3 tools/bench_cmp170_replay.py "${common[@]}" --workload warm --warm \
+python3 "$drivers/tools/bench_cmp170_replay.py" "${common[@]}" --workload warm --warm \
   --tokens 512 --out "$OUT/decode.json" \
   8k:{0..4}:greedy 96k:{0..4}:greedy
 ```
