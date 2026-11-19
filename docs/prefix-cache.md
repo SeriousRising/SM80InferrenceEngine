@@ -8,17 +8,17 @@ copy of a request's state near the end of its prompt. A later request whose
 prompt starts with the same tokens forks the copy and prefills only the rest.
 The client does nothing.
 
-Default `--prefix-cache 0` is off and changes nothing. CPU complete. No GPU
-result yet: every time and every GPU claim below is a hypothesis until the
-gate at the end has run.
+The default is `--prefix-cache 0`. The VM131 measurements below compare two
+cache policies with two retained entries and the deployed 80-token chunk.
 
 ## Data shape
 
-- **A retained prefix** is `RetainedPrefix { tokens, slot }`
+- **A retained prefix** is `RetainedPrefix { tokens, slot, shared }`
   (`runtime/src/serve/engine.rs`). `slot` is a backend slot holding the
   committed state after `P = tokens.len() - 1` prompt tokens on rank 0, rank 1
   and the drafter. `tokens` are the first `P + 1` prompt tokens of the request
-  the copy came from.
+  the copy came from. A flag identifies copies taken at a shared sibling
+  cut.
 - **A retained slot is not a request.** It is not in the scheduler's request
   list, is never stepped, and has no pending step at any time. On the MTP
   backend it joins no pipeline group and is not counted as a live request
@@ -43,37 +43,46 @@ tokens would be enough; one rule keeps the two modes alike.
 
 ## Taking a copy
 
-At admission an ungrouped request computes `P`, the deepest multiple of
+At admission an ungrouped request normally uses `P`, the deepest multiple of
 `--prefill-chunk` that leaves at least one prompt token after it:
 `floor((len - 1) / chunk) * chunk`. It owes a copy at `P` unless `P` is 0 or
 it was itself forked from the entry at `P`. A deeper entry of the same
 conversation does not stand in for it: a prompt that branches below that
 entry leaves its own copy, so the branch's next turn has one to fork.
 
-`P` is a prefill limit, the mechanism that stops a start-group owner at its
-cut. The step that reaches `P` ends there, and under `--pp-overlap-prefill`
-it is a boundary step, drained in its own turn. The MTP pipeline is drained
+On a miss, if an ordinary retained key at the same `P` shares the full
+`Q + 1` token prefix at `Q = P - chunk > 0`, the request owes its copy at
+`Q` instead. The two requests that establish this cut both prefill from
+zero. The second takes a fresh snapshot when it reaches `Q`, allowing later
+siblings to fork it. After a failed lookup, detection compares up to
+`Q + 1` token IDs at one earlier boundary per eligible entry. A hit
+on this shared entry keeps that cut when its own `P` is just one chunk
+ahead. This costs one additional chunk on such a repeat and avoids copying
+or evicting the shared state on each sibling. A turn whose `P` is farther
+ahead takes the ordinary deeper copy. With two occupied entries, extending
+the original branch can evict the shared cut. A later sibling can learn
+that cut again when it prefills.
+
+The copy position is a prefill limit, the mechanism that stops a start-group
+owner at its cut. Under `--pp-overlap-prefill` the step that reaches the cut
+is a boundary step, drained in its own turn. The MTP pipeline is drained
 before every prefill step. So when the step returns, the request's state at
-`P` is committed on all three executors and nothing is pending. In that same
-scheduler step the scheduler forks the request's slot into a retained slot,
-and the request goes on to its last chunk.
+the copy position is committed on all three executors and nothing is
+pending. In that same scheduler step the scheduler forks the request's slot
+into a retained slot, and the request goes on with the rest of its prompt.
 
 The copy is skipped, and the request is not delayed, when:
 
 - an entry already holds the same `P + 1` tokens (two requests with one
   prompt in flight together leave one entry);
 - no executor slot can be spared (see the capacity rule);
-- any of the request's prefill steps carried another request. This happens
-  only under `--batched-prefill`, which steps the chunks of several requests
-  flattened together. The kernels round by the flattened row count
-  (`docs/batched-serving.md`, "Correctness argument"), and row
-  packing can also cut a chunk short of the grid. Either way the state is not
-  what the request computes when it prefills alone, and a later solo turn
-  forking it could differ from its cache-off reply at a near-tie. The request
-  owes no copy from its first shared step on, and its prefill is no longer
-  stopped at `P`. A request that started from an entry is judged the same
-  way, by the steps it takes itself. So under `--batched-prefill` only a
-  request that prefills while no other request does leaves a copy;
+- a step through the proposed snapshot position carried another request.
+  Under `--batched-prefill` the kernel rounds by the flattened row count
+  ([batched serving](batched-serving.md)). A shared step clears the pending
+  copy because that state can differ at a near-tie from a solo prefill.
+  The rule also applies after a request forks from an existing entry. If
+  the request has already saved a solo snapshot, subsequent batched suffix
+  steps leave that snapshot available.
 - the fork fails. The error is logged and the engine stays alive.
 
 At the limit `K` one entry is released first, then the copy is taken. The
@@ -152,7 +161,7 @@ dropped, which is how both shutdown and a dead worker end.
   turn's prompt when the history carries each reply's `reasoning_content`,
   and all but its last token when it does not (docs/native-serve.md,
   Thinking).
-- **A prompt that shares exactly `P` tokens** with the entry, or fewer.
+- **A prompt that shares at most `P` tokens** with an entry misses that entry.
 - **The first request of a conversation**, and any request after a server
   restart.
 - **A prompt shorter than one chunk plus one token.** `P` is 0, so it leaves
@@ -160,8 +169,8 @@ dropped, which is how both shutdown and a dead worker end.
 - **A prompt whose entry was evicted.** `K` conversations or fewer taking
   turns each keep an entry.
 - **A start-group member.**
-- **A turn whose previous turn shared a prefill step** with another request
-  under `--batched-prefill`: that turn left no copy.
+- **A turn whose previous turn shared a prefill step before saving its
+  copy.** That step cancels the pending copy under `--batched-prefill`.
 - **Any request on a `--max-batch 1` server.** The serial path is unchanged.
 
 A hit prefills `len - P` tokens: the previous turn's last partial chunk, its
@@ -177,7 +186,7 @@ reply, and the new turn.
   `sm80-serve: prefix cache: H hits, M misses, E evictions, n of K entries held`.
 - The startup line reports `prefix cache K`.
 
-## Cost of a miss (not measured)
+## Cost of taking a snapshot
 
 A request that leaves a copy pays for the fork: the QSA key and value rows up
 to `P`, the compressed rows, the ring, the GDN and PLE state, on rank 0, rank
@@ -253,7 +262,38 @@ HTTP (`serve::http` tests): `cached_tokens` in the completion and in the
 streamed usage chunk, text equal to the cache-off server's, and a fatal
 engine error releasing the retained slots.
 
-## GPU gate (not run)
+## Learned prefix measurements on VM131
+
+Five questions about the same 185k-token document shared their first 184,694
+tokens. The existing snapshot at 184,720 included part of the question and
+missed on all five first submissions. With the learned cut, the first two
+questions still needed full prefill. The next three each reused 184,640
+tokens and reached first content in 0.63–0.64 seconds.
+
+| Five 185k questions, in submission order | Previous policy | Learned cut |
+|---|---:|---:|
+| Median time to first content on first submission | 136.65 s | 0.64 s |
+| Sum of time to first content across all five first submissions | 683.46 s | 275.72 s |
+| Prompt rows processed on first submissions | 923,647 | 369,727 |
+| Median time to first content on immediate exact repeat | 0.54 s | 0.63 s |
+| Prompt rows processed across five exact repeats | 47 | 367 |
+
+The sum captures the cost of learning the boundary on the second request.
+Four immediate repeats each processed 80 additional prompt rows. The 8k and
+96k controls retained the same cache hit counts. Both executables returned
+the same 15,360 generated IDs across the three depths, five questions per
+depth, and their immediate repeats. Each response was capped at 512 tokens.
+These times measure the start of the HTTP request through its first nonempty
+text event on the two CMP 170HX cards. They come from one process per policy.
+
+A separate five-question fixture used sampled responses with seeds 21–25
+and 7,521–7,524 prompt tokens. The last three questions reused 7,440 tokens.
+Median first content fell from 4.84 s to 0.135 s on first submission, while
+exact repeats rose from 0.050 s to 0.137 s. All 1,280 generated IDs matched.
+The ordinary 128-token workload also matched all 3,072 IDs, with equal cache
+counts and finish reasons. [Paired native measurements](../baselines/2026-11-18-learned-prefix.json)
+
+## Original cache-on versus cache-off test plan
 
 Use an approved VM131 window, the best batched flags and `--pp-split 26
 --max-context 16384`. The cache needs `--max-batch 12 --prefix-cache 4` (or
