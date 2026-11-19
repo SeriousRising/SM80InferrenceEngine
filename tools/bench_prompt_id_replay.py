@@ -90,19 +90,21 @@ def serve(fixture):
         if request == {"op": "decode_marked", "ids": []}:
             sys.stdout.buffer.write(b'{"text": ""}\n')
         else:
-            if request != expected:
+            # JSON false and numeric zero compare equal in Python. The chat
+            # template distinguishes them. This is the fixture's only flag.
+            if request != expected or request["chat_template_kwargs"]["enable_thinking"] is not False:
                 raise ValueError("full encode_chat request differs from fixture")
             sys.stdout.buffer.write(reply)
         sys.stdout.buffer.flush()
 
 
-def run_pairs(args, directory):
+def run_pairs(args, directory, output):
     os.sched_setaffinity(0, {args.cpu})
     binaries = {"stock": args.stock.resolve(), "candidate": args.candidate.resolve()}
     print(json.dumps(dict(cpu=args.cpu, python=sys.version.split()[0],
                           binary_sha256={arm: sha256(path.read_bytes()).hexdigest()
                                          for arm, path in binaries.items()},
-                          fixture_ids={depth: case.ids for depth, case in CASES.items()})), flush=True)
+                          fixture_ids={depth: case.ids for depth, case in CASES.items()})), file=output, flush=True)
     depths = list(CASES)
     for pair in range(8):
         order = list(binaries) if pair % 2 == 0 else list(reversed(binaries))
@@ -111,16 +113,26 @@ def run_pairs(args, directory):
             case = CASES[depth]
             timings = {}
             for arm in order:
-                output = subprocess.check_output([
+                response = subprocess.check_output([
                     binaries[arm], sys.executable, HELPER, directory / depth, str(case.samples),
                 ])
-                result = json.loads(output)
+                result = json.loads(response)
                 if result["ids"] != case.ids or len(result["wall_ns"]) != case.samples:
                     raise ValueError(f"{arm} {depth} pair {pair + 1} returned an incomplete replay")
                 timings[arm] = result["wall_ns"]
             saving_ms = (median(timings["stock"]) - median(timings["candidate"])) / 1e6
             print(json.dumps(dict(depth=depth, pair=pair + 1, order=order, wall_ns=timings,
-                                  saving_ms=saving_ms)), flush=True)
+                                  saving_ms=saving_ms)), file=output, flush=True)
+
+
+def publish_pairs(args, directory):
+    if args.out is None:
+        run_pairs(args, directory, sys.stdout)
+        return
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.out.parent) as pending:
+        run_pairs(args, directory, pending)
+        pending.flush()
+        os.link(pending.name, args.out)
 
 
 def main():
@@ -131,6 +143,7 @@ def main():
     parser.add_argument("--stock", type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--cpu", type=int)
+    parser.add_argument("--out", type=Path, help="publish the complete NDJSON receipt to a new file")
     parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
@@ -143,12 +156,14 @@ def main():
         parser.error("--execute requires --corpus, --checkpoint-dir, --stock, --candidate, and --cpu")
     if not args.checkpoint_dir.is_dir():
         parser.error("--checkpoint-dir must be a local tokenizer directory")
+    if args.out is not None and os.path.lexists(args.out):
+        parser.error("--out must be a new file")
     scratch = HELPER.parents[1] / ".local"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="prompt-id-fixtures.", dir=scratch) as temp:
         directory = Path(temp)
         make_fixtures(directory, args.corpus, args.checkpoint_dir)
-        run_pairs(args, directory)
+        publish_pairs(args, directory)
 
 
 if __name__ == "__main__":

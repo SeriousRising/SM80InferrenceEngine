@@ -40,11 +40,11 @@ python3 -B tools/bench_prompt_id_replay.py  # dry run
     --corpus "$CORPUS" --checkpoint-dir "$TOKENIZER_DIR" --cpu "$CPU" \
     --stock "$run/stock-target/release/examples/bench-prompt-id-replay" \
     --candidate "$run/candidate-target/release/examples/bench-prompt-id-replay" \
-    > "$run/samples.ndjson"
+    --out "$run/samples.ndjson"
   printf '%s\n' "$run/samples.ndjson"
 )
 ```
 
-Each depth runs eight matched pairs in alternating stock-first and candidate-first order. Each trial starts a fresh helper, makes eight warmup calls, then records 61 calls at 8k or 41 calls at either larger depth. The first output line identifies the binaries, Python version, CPU, and ID counts. Each remaining line records both arms' samples in nanoseconds and the stock median minus the candidate median in milliseconds. A mismatch aborts the run.
+Each depth runs eight matched pairs in alternating stock-first and candidate-first order. Each trial starts a fresh helper, makes eight warmup calls, then records 61 calls at 8k or 41 calls at either larger depth. The first output line identifies the binaries, Python version, CPU, and ID counts. Each remaining line records both arms' samples in nanoseconds and the stock median minus the candidate median in milliseconds. The command publishes the receipt after all 24 pairs pass.
 
 The timer includes request construction, serialization, the pipe round trip, the Python request check, and Rust response parsing. Fixture tokenization, helper startup, the Rust ID comparison, HTTP handling, and inference are outside the measurement. The recipe runs offline without CUDA.
