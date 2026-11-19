@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
@@ -955,6 +958,21 @@ struct PrefillRank1Job {
     phase_timing: bool,
 }
 
+#[derive(Default)]
+struct PrefillRank1Profile {
+    origin: Option<Instant>,
+    target_start_ns: Option<u128>,
+    target_end_ns: Option<u128>,
+    absorb_start_ns: Option<u128>,
+    absorb_end_ns: Option<u128>,
+}
+
+impl PrefillRank1Profile {
+    fn offset_ns(&self) -> Option<u128> {
+        self.origin.map(|origin| origin.elapsed().as_nanos())
+    }
+}
+
 /// Rank 0's half of an overlapped prefill step: the rank-0 step and
 /// commit of the serial path for these chunks, with the payload kept
 /// for rank 1. The caller resolves pending steps on error.
@@ -1031,6 +1049,7 @@ fn prefill_rank1_finish(
     job: PrefillRank1Job,
     copy_done: Option<&Sender<usize>>,
     copy_ack: Option<&Receiver<()>>,
+    profile: &mut PrefillRank1Profile,
 ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
     let pending = job.pending;
     let resolve_rank1 = |rank1: &mut Layer0Executor<'_>| {
@@ -1071,6 +1090,7 @@ fn prefill_rank1_finish(
             (Vec::new(), copy)
         }
     };
+    profile.target_start_ns = profile.offset_ns();
     let batch1: Vec<DecodeRequest> = pending
         .requests
         .iter()
@@ -1122,6 +1142,7 @@ fn prefill_rank1_finish(
             return Err(error);
         }
     };
+    profile.target_end_ns = profile.offset_ns();
     let (drafter, absorbs) = match (drafter, &pending.absorbs) {
         (Some(drafter), Some(absorbs)) => (drafter, absorbs),
         (None, None) => {
@@ -1150,6 +1171,7 @@ fn prefill_rank1_finish(
         .zip(&pending.token_ids)
         .map(|(absorb, ids)| (*absorb, ids.as_slice()))
         .collect();
+    profile.absorb_start_ns = profile.offset_ns();
     let drafts = absorb_prefill(
         drafter,
         pending.flattened,
@@ -1157,6 +1179,7 @@ fn prefill_rank1_finish(
         &chunks,
         job.draft_count,
     )?;
+    profile.absorb_end_ns = profile.offset_ns();
     Ok(chunks
         .into_iter()
         .map(|chunk| chunk.next_token)
@@ -1184,7 +1207,7 @@ const _: () = {
 };
 
 impl PrefillRank1Worker<'_, '_, '_> {
-    fn run(self) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+    fn run(self, profile: &mut PrefillRank1Profile) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
         self.rank1.context.make_current()?;
         prefill_rank1_finish(
             self.rank1,
@@ -1192,6 +1215,7 @@ impl PrefillRank1Worker<'_, '_, '_> {
             self.job,
             Some(&self.copy_done),
             Some(&self.copy_ack),
+            profile,
         )
     }
 }
@@ -2336,6 +2360,34 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             let staged = stage(rank0)?;
             return self.prefill_overlap.stage(staged);
         };
+        static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
+        static PROFILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let profile = if flattened
+            && total == super::MAX_STEP_TOKENS
+            && inputs.len() == 1
+            && finish.flattened
+            && finish.requests.as_slice() == [inputs[0].request]
+            && *PROFILE_ENABLED.get_or_init(|| {
+                std::env::var_os("SM80_PRIVATE_PREFILL_PROFILE").is_some_and(|value| value == "1")
+            }) {
+            let request = inputs[0].request;
+            Some((
+                request,
+                rank0
+                    .committed_position(request.rank0)
+                    .ok()
+                    .map(|pos| pos + 1),
+                self.rank1
+                    .committed_position(request.rank1)
+                    .ok()
+                    .map(|pos| pos + 1),
+                finish.token_ids[0].len(),
+                inputs[0].absorb.map(|absorb| absorb.next_first.is_none()),
+                finish.absorbs.as_ref().map(|absorbs| absorbs[0]),
+            ))
+        } else {
+            None
+        };
         let job = PrefillRank1Job {
             pending: finish,
             draft_count,
@@ -2344,7 +2396,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let rank1 = &mut self.rank1;
-        let staged = std::thread::scope(|scope| {
+        let origin = profile.map(|_| Instant::now());
+        let offset_ns = || origin.map(|origin| origin.elapsed().as_nanos());
+        let (mut peer_handoff_ns, mut rank0_start_ns, mut rank0_end_ns) = (None, None, None);
+        let (staged, rank1_profile, rank1_end_ns) = std::thread::scope(|scope| {
             let worker = PrefillRank1Worker {
                 rank1,
                 drafter,
@@ -2352,7 +2407,15 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
             };
-            let handle = scope.spawn(move || worker.run());
+            let handle = scope.spawn(move || {
+                let mut profile = PrefillRank1Profile {
+                    origin,
+                    ..Default::default()
+                };
+                let result = worker.run(&mut profile);
+                let end_ns = profile.offset_ns();
+                (result, profile, end_ns)
+            });
             // `ack_tx` lives only in this block, which ends before the
             // join below: sending after the wait releases the worker's
             // copy event, and dropping it on this thread's error path
@@ -2361,6 +2424,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 let ack_tx = ack_tx;
                 (|| {
                     if peer {
+                        let handoff = origin.map(|_| Instant::now());
                         let event = copy_rx.recv().map_err(|_| {
                             ExecutorError::InvalidBatch(
                                 "rank-1 worker exited before publishing its prefill payload copy"
@@ -2369,21 +2433,54 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         })?;
                         rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
+                        peer_handoff_ns = handoff.map(|start| start.elapsed().as_nanos());
                     }
-                    stage(rank0)
+                    rank0_start_ns = offset_ns();
+                    let result = stage(rank0);
+                    rank0_end_ns = offset_ns();
+                    result
                 })()
             };
-            let worker_result = handle.join().map_err(|_| {
+            let (worker_result, rank1_profile, rank1_end_ns) = handle.join().map_err(|_| {
                 ExecutorError::InvalidBatch("rank-1 prefill overlap worker panicked".to_owned())
             })?;
             match (produced, worker_result) {
                 (Err(_), Err(worker_error)) => Err(worker_error),
                 (Err(error), Ok(_)) => Err(error),
                 (Ok(_), Err(error)) => Err(error),
-                (Ok(staged), Ok(_)) => Ok(staged),
+                (Ok(staged), Ok(_)) => Ok((staged, rank1_profile, rank1_end_ns)),
             }
         })?;
-        self.prefill_overlap.stage(staged)
+        self.prefill_overlap.stage(staged)?;
+        if let Some((request, rank0_pos, rank1_pos, rank1_rows, rank0_last, absorb)) = profile {
+            let record = serde_json::json!({
+                "seq": PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                "rank0_slot": request.rank0.slot_index(),
+                "rank0_generation": request.rank0.generation,
+                "rank1_slot": request.rank1.slot_index(),
+                "rank0_pos": rank0_pos,
+                "rank1_pos": rank1_pos,
+                "rank0_rows": total,
+                "rank1_rows": rank1_rows,
+                "rank0_last": rank0_last,
+                "rank1_last": absorb.map(|input| input.next_first.is_none()),
+                "rank1_want_drafts": absorb.map(|input| input.want_drafts),
+                "peer": peer,
+                "rank0_peer_handoff_ns": peer_handoff_ns,
+                "rank0_stage_start_ns": rank0_start_ns,
+                "rank0_end_ns": rank0_end_ns,
+                "rank1_target_start_ns": rank1_profile.target_start_ns,
+                "rank1_target_end_ns": rank1_profile.target_end_ns,
+                "rank1_absorb_start_ns": rank1_profile.absorb_start_ns,
+                "rank1_absorb_end_ns": rank1_profile.absorb_end_ns,
+                "rank1_end_ns": rank1_end_ns,
+            });
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "sm80_private_prefill_profile {record}"
+            );
+        }
+        Ok(())
     }
 
     /// Finishes the staged prefill step on this thread: its device-1 half
@@ -2403,7 +2500,14 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             draft_count,
             phase_timing: self.phase_timing,
         };
-        prefill_rank1_finish(&mut self.rank1, drafter, job, None, None)
+        prefill_rank1_finish(
+            &mut self.rank1,
+            drafter,
+            job,
+            None,
+            None,
+            &mut PrefillRank1Profile::default(),
+        )
     }
 
     /// One batched decode step: every `(request, token)` pair contributes

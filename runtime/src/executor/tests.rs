@@ -14935,6 +14935,95 @@ mod overlap_prefill {
         }
     }
 
+    #[test]
+    fn private_prefill_profile_emits_only_when_enabled() {
+        const CHILD: &str = "SM80_PRIVATE_PREFILL_PROFILE_TEST_CHILD";
+        const OPT_IN: &str = "SM80_PRIVATE_PREFILL_PROFILE";
+        const PREFIX: &str = "sm80_private_prefill_profile ";
+        if std::env::var_os(CHILD).is_some() {
+            let rows = MAX_STEP_TOKENS;
+            let prompt = ids(3 * rows + 1, 0);
+            for peer in [false, true] {
+                let mut backend = mtp_backend(peer, true);
+                let slot = backend.admit().unwrap();
+                for start in (0..prompt.len()).step_by(rows) {
+                    let end = (start + rows).min(prompt.len());
+                    backend
+                        .prefill_overlapped(&[chunk_input(slot, &prompt, start..end)], true)
+                        .unwrap();
+                }
+                assert_eq!(backend.prefill_drain().unwrap().len(), 1);
+                backend.release(slot).unwrap();
+                if peer {
+                    let slot = backend.admit().unwrap();
+                    backend
+                        .prefill_overlapped(&[chunk_input(slot, &prompt, 0..rows)], true)
+                        .unwrap();
+                    mock::fail_once(Operation::CopyPeer);
+                    assert!(
+                        backend
+                            .prefill_overlapped(&[chunk_input(slot, &prompt, rows..2 * rows)], true)
+                            .is_err()
+                    );
+                    assert!(backend.prefill_drain().unwrap().is_empty());
+                    backend.release(slot).unwrap();
+                }
+            }
+            return;
+        }
+        for enabled in [false, true] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "executor::tests::overlap_prefill::private_prefill_profile_emits_only_when_enabled",
+                ])
+                .env(CHILD, "1")
+                .env_remove(OPT_IN);
+            if enabled {
+                command.env(OPT_IN, "1");
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{stderr}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let records: Vec<serde_json::Value> = stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix(PREFIX))
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), if enabled { 4 } else { 0 }, "{stderr}");
+            for (seq, record) in records.iter().enumerate() {
+                let number = |field: &str| record[field].as_u64().unwrap();
+                let peer = seq >= 2;
+                let pos = 80 * (seq as u64 % 2);
+                assert_eq!(number("seq"), seq as u64);
+                assert_eq!(number("rank0_slot"), 0);
+                assert_eq!(number("rank1_slot"), 0);
+                assert_eq!(number("rank0_rows"), 80);
+                assert_eq!(number("rank1_rows"), 80);
+                assert_eq!(number("rank0_pos"), pos + 80);
+                assert_eq!(number("rank1_pos"), pos);
+                assert_eq!(record["rank0_last"], false);
+                assert_eq!(record["rank1_last"], false);
+                assert_eq!(record["peer"], peer);
+                assert_eq!(record["rank0_peer_handoff_ns"].is_number(), peer);
+                assert!(number("rank0_stage_start_ns") <= number("rank0_end_ns"));
+                let rank1_phases = [
+                    "rank1_target_start_ns",
+                    "rank1_target_end_ns",
+                    "rank1_absorb_start_ns",
+                    "rank1_absorb_end_ns",
+                    "rank1_end_ns",
+                ];
+                assert!(rank1_phases.map(number).is_sorted());
+            }
+        }
+    }
+
     /// Per request, each executor sees the same launches, peer copies,
     /// uploads and device copies with and without the flag, the scheduler
     /// emits the same events in the same steps, and all three executors
