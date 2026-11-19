@@ -2030,6 +2030,8 @@ pub(crate) mod mock {
                     "lm_topk_kernel" => (4, &[3]),
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
+                    "qsa_prefill_scores4_round2_kernel" => (10, &[3, 7]),
+                    "qsa_attention_direct_pages_kernel" => (15, &[6, 11, 12]),
                     "_tile_topk" => (5, &[1, 4]),
                     "_join_runs" => (6, &[2, 4, 5]),
                     "_pack_selection" => (5, &[2, 4]),
