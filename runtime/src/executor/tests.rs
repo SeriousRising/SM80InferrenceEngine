@@ -14979,6 +14979,24 @@ mod overlap_prefill {
             .into_iter()
             .zip(RANKS)
             {
+                let &last = layers.last().unwrap();
+                let final_index = executor.layers.iter().position(|&id| id == last).unwrap();
+                let cache = executor.states[final_index].qsa().unwrap();
+                let scratch = executor.qsa.as_ref().unwrap();
+                let input_words = |count: usize, salt: u32| -> Vec<u8> {
+                    (0..count)
+                        .flat_map(|i| ((i as u32 * 17 + last * 31 + salt) as u16).to_le_bytes())
+                        .collect()
+                };
+                mock::queue_download_contents(
+                    scratch.index_query.address(),
+                    input_words(80 * qsa::INDEX_HEADS * INDEX_DIM, 5),
+                );
+                let key_start = (CONTEXT / COMPRESS_RATIO * INDEX_DIM * size_of::<u16>()) as u64;
+                mock::queue_download_contents(
+                    cache.compressed.address() + key_start,
+                    input_words((FIRST + 80) / COMPRESS_RATIO * INDEX_DIM, 29),
+                );
                 for &layer in layers {
                     let index = executor.layers.iter().position(|&id| id == layer).unwrap();
                     let qsa = executor.states[index].qsa().unwrap();
@@ -15022,10 +15040,13 @@ mod overlap_prefill {
 
         let directory = Directory::new();
         std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let inputs = Directory::new();
+        std::fs::set_permissions(&inputs.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--nocapture", "--exact", "executor::tests::overlap_prefill::private_prefill_score_capture_writes_native_ranks_and_drafter"])
             .env(CHILD, "1")
             .env(CAPTURE, &directory.0)
+            .env("SM80_PREFILL_SCORE_INPUTS", &inputs.0)
             .env(PROFILE, "1")
             .output()
             .unwrap();
@@ -15063,6 +15084,27 @@ mod overlap_prefill {
         for (rank, layers) in RANKS {
             let case = directory.0.join(format!("depth-8192-rank{rank}-sample1"));
             assert_eq!(std::fs::read_dir(&case).unwrap().count(), layers.len());
+            let last = *layers.last().unwrap();
+            let folder = inputs.0.join(format!("depth-8192-rank{rank}-sample1"));
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+            let source = folder.join(format!("layer-{last}"));
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(source.join("meta.json")).unwrap()).unwrap();
+            assert_eq!(metadata["layer"], last);
+            assert_eq!(metadata["slot"], 1);
+            for (file, words, salt) in [
+                ("query.bf16", 80 * qsa::INDEX_HEADS * INDEX_DIM, 5),
+                ("keys.bf16", (FIRST + 80) / COMPRESS_RATIO * INDEX_DIM, 29),
+            ] {
+                let raw = std::fs::read(source.join(file)).unwrap();
+                assert_eq!(raw.len(), 2 * words);
+                for (i, pair) in raw.as_chunks::<2>().0.iter().enumerate() {
+                    assert_eq!(
+                        u16::from_le_bytes(*pair),
+                        (i as u32 * 17 + last * 31 + salt) as u16
+                    );
+                }
+            }
             for &layer in layers {
                 let path = case.join(format!("layer-{layer}"));
                 let meta: serde_json::Value =

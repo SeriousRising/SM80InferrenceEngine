@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::{
-    BLOCK_TOPK, COMPRESS_RATIO, DecodeRequest, ExecutorError, LAST_LAYER, Layer0Executor,
-    MAX_FLAT_ROWS, MAX_STEP_TOKENS, MIN_PP_SPLIT, MTP_LAYER, PAGE, SELECTION_STRIDE, StepKind,
-    qsa::visible_blocks, read_range,
+    BLOCK_TOPK, COMPRESS_RATIO, DecodeRequest, ExecutorError, INDEX_DIM, LAST_LAYER,
+    Layer0Executor, MAX_FLAT_ROWS, MAX_STEP_TOKENS, MIN_PP_SPLIT, MTP_LAYER, PAGE,
+    SELECTION_STRIDE, StepKind,
+    qsa::{INDEX_HEADS, visible_blocks},
+    read_range,
 };
 
 const DEPTHS: [usize; 3] = [8192, 96000, 184000];
@@ -78,6 +80,15 @@ fn write_file(
         output.flush()
     })();
     result.map_err(|error| io_error(&path, error))
+}
+
+fn write_bf16(dir: &Path, name: &str, words: Vec<u16>) -> Result<(), ExecutorError> {
+    write_file(dir, name, |output| {
+        for word in words {
+            output.write_all(&word.to_le_bytes())?;
+        }
+        Ok(())
+    })
 }
 
 fn invalid(message: &str) -> ExecutorError {
@@ -224,6 +235,14 @@ impl Layer0Executor<'_> {
             .path
             .join(format!("depth-{depth}-rank{rank}-sample1"));
         new_directory(&folder)?;
+        let query_producer = last.unwrap_or(first).0;
+        static INPUTS: OnceLock<Option<Destination>> = OnceLock::new();
+        let inputs = INPUTS.get_or_init(|| {
+            std::env::var_os("SM80_PREFILL_SCORE_INPUTS").map(|path| Destination {
+                path: PathBuf::from(path),
+                claimed: OnceLock::new(),
+            })
+        });
         for (layer, cache) in [Some(first), last].into_iter().flatten() {
             if cache.scores.len() != MAX_FLAT_ROWS * cell.native_score_stride
                 || cache.selection.len() != MAX_FLAT_ROWS * SELECTION_STRIDE
@@ -260,6 +279,59 @@ impl Layer0Executor<'_> {
                 }
                 Ok(())
             })?;
+            // The query scratch is shared across QSA layers. Its surviving rows
+            // belong to the final producing layer on this rank.
+            if layer == query_producer
+                && let Some(inputs) = inputs
+            {
+                inputs.claim()?;
+                let input_case = inputs
+                    .path
+                    .join(format!("depth-{depth}-rank{rank}-sample1"));
+                new_directory(&input_case)?;
+                let input_layer = input_case.join(format!("layer-{layer}"));
+                new_directory(&input_layer)?;
+                let pages_per_slot = scratch.max_context / PAGE;
+                let pages_used = (positions[ROWS - 1] as usize + 1).div_ceil(PAGE);
+                let page_table = scratch.staged_page_table.as_slice()?;
+                if !page_table[..pages_used]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &page)| usize::try_from(page) == Ok(slot * pages_per_slot + i))
+                {
+                    return Err(invalid(
+                        "slot-local input export requires contiguous physical pages",
+                    ));
+                }
+                let queries = read_range(
+                    &self.stream,
+                    &scratch.index_query,
+                    0,
+                    ROWS * INDEX_HEADS * INDEX_DIM,
+                )?;
+                write_bf16(&input_layer, "query.bf16", queries)?;
+                let keys = read_range(
+                    &self.stream,
+                    &cache.compressed,
+                    slot * cell.native_score_stride * INDEX_DIM,
+                    cell.score_stride * INDEX_DIM,
+                )?;
+                write_bf16(&input_layer, "keys.bf16", keys)?;
+                write_file(&input_layer, "meta.json", |output| {
+                    serde_json::to_writer_pretty(
+                        &mut *output,
+                        &serde_json::json!({
+                            "rank": rank, "layer": layer, "depth": depth, "slot": slot,
+                            "generation": decode.request.generation, "row_count": ROWS,
+                            "first_position": positions[0], "last_position": positions[ROWS-1],
+                            "native_score_stride": cell.native_score_stride, "score_stride": cell.score_stride,
+                            "max_context": scratch.max_context, "index_heads": INDEX_HEADS, "index_dim": INDEX_DIM,
+                            "page_size": PAGE, "physical_page_base": slot * pages_per_slot,
+                        }),
+                    )?;
+                    writeln!(output)
+                })?;
+            }
             write_file(&path, "meta.json", |output| {
                 serde_json::to_writer_pretty(
                     &mut *output,
