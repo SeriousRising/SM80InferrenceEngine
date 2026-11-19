@@ -1216,6 +1216,52 @@ prefix. Entries expire on eviction or helper restart. GPU prefix-cache credits
 continue to report prompt rows that the engine restored from GPU state. Both
 options can be used together.
 
+#### Reproduce the three-client tokenizer comparison
+
+Use one fresh `serve-reuse-7ace253` process per arm with the same checkpoint,
+model packages and kernels. Start from `server.argv_after_listen` in the
+[retained native launch](../baselines/2026-11-18-native-serving.json). Listen on
+`127.0.0.1:18431`, use `qsa-parallel-stockscore` for `--qsa-kernels`, and add
+`--group-prefix-cache`. This keeps split 26, 80-token prefill chunks,
+262,144 context tokens, MTP4, five slots, three active clients, and two GPU
+prefix entries. Point `--tokenizer-command` at this checkout's absolute
+`tools/tokenize_image.sh` path. Use the same retained tokenizer image for both
+processes. Set `SM80_TOKENIZER_PREFIX_CACHE=0` for stock and `=1` for reuse in
+the server environment. The reuse helper prints `tokenizer prompt encoding
+cache enabled` on startup.
+
+Keep the original UTF-8 corpus, retained `group-plan.json`, and logs under
+`.local/`. From this checkout, use the local tokenizer Python and snapshot to
+freeze a fresh plan and compare it before running either arm.
+
+```sh
+umask 077
+python3 tools/bench_cmp170_tokenizer_groups.py
+"$tokenizer_python" tools/bench_cmp170_tokenizer_groups.py \
+  --freeze "$snapshot" --doc "$doc" --plan "$fresh_plan"
+cmp "$fresh_plan" "$retained_plan"
+```
+
+Prime each ready server with the same eight-token request. Then run the
+groups once per server with its own log and fresh receipt paths.
+
+```sh
+python3 tools/bench_cmp170_replay.py --execute --workload cold --tokens 8 \
+  --url http://127.0.0.1:18431 --doc "$doc" --log "$server_log" \
+  --out "$prime_receipt" 96k:1727:greedy
+python3 tools/bench_cmp170_tokenizer_groups.py --execute \
+  --doc "$doc" --plan "$fresh_plan" --log "$server_log" --out "$receipt"
+```
+
+At each of 8k and 96k, five excerpts each get a cold three-client group and
+an immediate revisit with three changed questions. Every request sends the
+262,144-token upper-bound hint and requests 128 output tokens with thinking
+off. The fifth excerpt at each depth uses fixed-seed sampling. The receipt
+reports first nonempty text for the earliest and latest client, and makespan
+through the last client's `[DONE]`. Both clocks start at the earliest
+completion POST. The runner checks all 60 live prompt hashes after the timed
+groups and checks cache counts and native output IDs as each group finishes.
+
 ## Known limitations
 
 - No logprobs/stop strings/forced tool choice (all 400, above), no
