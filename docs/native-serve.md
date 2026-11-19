@@ -1176,6 +1176,10 @@ On November 18, VM131 ran the same Qwen checkpoint and production settings on tw
 
 During the 184,695-token encode, the active stream finished in a median 2.211 s with the worker, down from 2.714 s. The tokenization round trip rose from 551.4 to 561.5 ms. The short encode rose from 42.1 to 49.5 ms under the same active load. For valid chats, the active stream delivered 16–17 events during admission, up from two. Median contender header time rose from 299.1 to 345.9 ms. The first contender required cold prefill and the next two reused 96,080 tokens. All oversized requests received HTTP 400. Median time to receive that error rose by 91 ms for the ordinary chat and 101 ms for the group member.
 
+With an idle server, seven alternating short/long pairs took median round trips of
+2.87 and 519.34 ms on the later stock process, and 2.97 and 521.25 ms on the
+encoder process. The returned token IDs matched on all calls.
+
 All 18,944 generated IDs in 56 ordered requests matched, including the fixed-seed controls. Repeated 512-token dialogues changed median matched decode throughput by −0.31%, −0.24% and −0.28% at 8k, 96k and 185k respectively. The two-member start group and both participants in each concurrent chat also matched on generated IDs and text. [Paired observations](../baselines/2026-11-18-async-encoder.json)
 
 ## Known limitations
