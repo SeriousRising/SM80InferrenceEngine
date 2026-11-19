@@ -42,3 +42,16 @@ run=(python3 tools/bench_cmp170_groups.py --url "$url" --doc "$doc" --log "$log"
 The five cold groups at each depth use a different prefix for every case and generate 512 tokens per client. The three recurring families use the same source corpus with distinct markers near the start, so the cache keys differ. The three clients ask different questions. Each later visit uses those same three question templates with a different trailing `Review pass N` marker. Each client generates 128 tokens. Thinking is off. The client first obtains the token IDs to calculate the shared-prefix hint, then times the three completion requests on a common clock from the earliest POST. This includes request admission, model work and streamed delivery through the first nonempty text. The last completion is timed at `[DONE]`. The server tokenizes the chat request as usual. The preparatory `/tokenize` calls finish before the common clock starts.
 
 For a group with prompt lengths `A, B, C`, a fork cut `P` and a previously restored prefix of `H` rows, each model logically processes `A + B + C − 2P − H` prompt rows. The owner processes the common part once and each member processes its own suffix. On a hit, the usage response credits `H` cached tokens to each member. One later group therefore saves `H` rows of shared prefill on each target rank and the drafter. The scheduler cut and the checked usage supply this row calculation.
+
+## Preparing the group on the client
+
+A client that already knows the server's context limit can send it as an upper bound in `shared_prefixes`. For example, `tools/bench_branches.py --group --shared-prefix-limit 262144` skips the three preliminary `/tokenize` requests for a three-client group. The native scheduler checks the actual token IDs across all group members, allows one common lookahead token for the drafter, and rounds the fork down to the 80-token boundary. Clients requesting explicit token alignment still tokenize for that operation.
+
+On one group-cache-enabled VM131 process we alternated the exact hint and the upper bound over six matched visits per depth. Each visit changed a trailing prompt marker. All six warm pairs at each depth reached first text sooner with the upper bound when measured from the start of client preparation. The 8k groups restored 8,320 tokens per client. The 96k groups restored 96,080.
+
+| Warm group | Median preparation, exact / upper bound | Median preparation through first text, exact / upper bound | Median paired reduction | Median earliest POST through first text, exact / upper bound |
+|---|---:|---:|---:|---:|
+| 8k | 89 ms / <0.1 ms | 0.432 / 0.346 s | 20.1% | 0.342 / 0.345 s |
+| 96k | 876 ms / <0.1 ms | 1.979 / 1.074 s | 45.8% | 1.090 / 1.072 s |
+
+At 96k, median time from the start of preparation through all three clients' completion fell from 3.365 to 2.473 seconds. The original group-cache timings above start at the earliest POST. The separate cold process ran one exact-first comparison per depth, which provides an output and cache-miss check with limited timing evidence. The timed pairs matched prompt hashes, cache credits, decoded text, finish reason and all 5,376 generated IDs per hint mode. Every client reached its 128-token cap. [Per-branch clocks, paired changes and native output digests](../baselines/2026-11-19-group-client-hint.json)
