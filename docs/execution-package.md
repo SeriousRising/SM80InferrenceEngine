@@ -1,6 +1,6 @@
 # Prepared execution package v2
 
-Status: deterministic Python exporter, Rust validator, and a std-only Rust/CUDA layer-0 executor verified against the mock driver; real-SM80 numerical execution remains unverified. The package boundary follows Flare's separation of Python preparation from Rust execution; it does not reuse Flare's SM120 kernels or package format. Version 2 replaces v1's Marlin-repacked expert tensors with the original ModelOpt NVFP4 layout and adds mandatory per-tensor provenance. This is a format revision rather than new v1 tags because the expert tensor shapes, dtypes, and scale semantics are incompatible with v1.
+The native server and generator load these packages for rank 0, rank 1 and the MTP drafter. The [serving guide](serving-best.md) lists the package ranges and kernel sets. The package boundary follows Flare's separation of Python preparation from Rust execution; it does not reuse Flare's SM120 kernels or package format. Version 2 replaces v1's Marlin-repacked expert tensors with the original ModelOpt NVFP4 layout and adds mandatory per-tensor provenance. This is a format revision rather than new v1 tags because the expert tensor shapes, dtypes, and scale semantics are incompatible with v1.
 
 Revision 2026-11-01-HC1: the executor is token-parallel within a step, HC pending block/injection are same-token cross-layer outputs rather than persistent request state, and native numerical acceptance uses the measured `vllm-envelope` below. The `sm80-exec/v2` manifest grammar and package version are unchanged. Existing `hc_pending_*` state records remain accepted for package compatibility but are not required or allocated as persistent executor state.
 
@@ -141,7 +141,7 @@ Choose the flat file. The first package is small enough to validate as a unit, a
 
 ## File and manifest format
 
-A `.qep` file is UTF-8/ASCII manifest lines, zero-byte padding, and binary tensor bytes. There is no JSON parser in the runtime library: the library is std-only, while `serde_json` is currently a crate-wide dependency used by the binary. Moving validation into that binary would make every other library consumer repeat the safety checks. The deliberately small line grammar below is sufficient and keeps validation next to the execution types.
+A `.qep` file is UTF-8/ASCII manifest lines, zero-byte padding, and binary tensor bytes. The Rust runtime validates the line grammar and tensor bounds, then checks each embedded tensor with SHA-256. Host tensors and referenced device ranges have separate checks when they are opened and staged for upload.
 
 The first line is exactly `sm80-exec/v2`. The last manifest line is exactly `end`; every line ends in `\n`. No comments, quoting, blank fields, or unknown record types are allowed. Fields are separated by one or more ASCII spaces. Names, transforms, and revisions are nonempty ASCII strings without whitespace. Dimensions are comma-separated positive decimal `u64` values. Offsets and byte counts are decimal `u64` values. SHA-256 values are 64 lowercase hexadecimal digits. All numeric tensor data is little-endian and densely packed in physical row-major order unless its layout tag says otherwise.
 

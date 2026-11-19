@@ -36,12 +36,12 @@ TASKS = [
 ]
 
 
-def parse_sse(lines):
-    """Returns (text, usage, seconds to first text) from an iterable of SSE byte lines.
+def parse_sse(lines, started):
+    """Returns (text, usage, seconds from request start to first content) from SSE byte lines.
 
     A server error event (a start group that failed after admission) raises with its text.
     """
-    start, first, text, usage = time.monotonic(), None, [], None
+    first, text, usage = None, [], None
     for line in lines:
         if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
             continue
@@ -52,7 +52,8 @@ def parse_sse(lines):
         for choice in event.get("choices", []):
             delta = choice.get("delta", {}).get("content")
             if delta:
-                first = first if first is not None else time.monotonic() - start
+                if first is None:
+                    first = time.monotonic() - started
                 text.append(delta)
     return "".join(text), usage, first
 
@@ -69,6 +70,13 @@ def common_prefix(lists):
 
 def request_for(url, body):
     return urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
+
+
+def measure_stream(request, timeout):
+    started = time.monotonic()
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        text, usage, first = parse_sse(response, started)
+    return text, usage, first, time.monotonic() - started
 
 
 def body_for(args, prefix, index):
@@ -93,10 +101,8 @@ def tokenize(args, body):
 
 def ask(args, prefix, index, extra):
     request = request_for(args.base_url + "/chat/completions", {**body_for(args, prefix, index), **extra})
-    start = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=args.timeout) as response:
-            text, usage, first = parse_sse(response)
+        text, usage, first, total = measure_stream(request, args.timeout)
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"branch {index}: HTTP {error.code}: {error.read().decode(errors='replace')}") from error
     return {
@@ -105,7 +111,7 @@ def ask(args, prefix, index, extra):
         "prompt_tokens": usage["prompt_tokens"],
         "completion_tokens": usage["completion_tokens"],
         "first_text_s": first,
-        "total_s": time.monotonic() - start,
+        "total_s": total,
     }
 
 
@@ -165,10 +171,10 @@ def main():
 
 if __name__ == "__main__":
     sample = [b'data: {"choices":[{"delta":{"content":"a"}}]}\n', b"\n", b'data: {"choices":[],"usage":{"x":1}}\n', b"data: [DONE]\n"]
-    assert parse_sse(sample)[:2] == ("a", {"x": 1})
+    assert parse_sse(sample, time.monotonic())[:2] == ("a", {"x": 1})
     assert common_prefix([[1, 2, 3], [1, 2, 4], [1, 2]]) == 2 and common_prefix([[1], [2]]) == 0
     try:
-        parse_sse([b'data: {"error":{"message":"the start group failed"}}\n'])
+        parse_sse([b'data: {"error":{"message":"the start group failed"}}\n'], time.monotonic())
         raise AssertionError("an SSE error event must raise")
     except RuntimeError as error:
         assert "the start group failed" in str(error)

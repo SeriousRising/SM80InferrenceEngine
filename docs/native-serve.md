@@ -784,23 +784,19 @@ unchanged, and no field is added.
   unrecoverable helper (respawn/second failure) is 503.
   Detokenization in `sm80-generate` was this helper's one-shot
   `--decode-ids` at the end of the run; serve needs it incrementally.
-- **Incremental detokenization.** The engine emits committed batches
-  (one decode step or one MTP verify round), and the worker decodes
-  **once per batch** over a bounded window of at most 32 trailing ids
-  (`WindowDetokenizer`), not once per token over the whole prefix.
-  Text before the window is committed only when a segment decode
-  verifies as an exact prefix of the window decode (a character split
-  at the commit boundary defers the commit a few ids); deltas still go
-  through `PrefixDetokenizer`, so split multi-byte UTF-8 never leaks a
-  half-character into SSE (the frontend UTF-8-decodes every frame). In
-  both modes the same `WindowDetokenizer` calls run on the
-  detokenization thread (above), one `push_batch` per forwarded batch —
-  the exact grouping the old serial inline calls used per engine batch.
-  One authoritative whole-prefix decode at finish produces the final
-  text. Total decode work is O(n · window); the per-request server log
-  (`sm80-serve request: ... detokenize_ms= decode_calls=
-  generated_ids=[...]`) attributes detokenize wall time and records
-  the exact generated ids for the runbook's reset check.
+- **Incremental detokenization.** Both serving modes forward committed
+  batches to a detokenization thread. `WindowDetokenizer` decodes the
+  trailing IDs on each batch. Once the window grows beyond 32 IDs, it
+  tries to commit a segment and retain 16 trailing IDs. The segment
+  must match the start of the window decode and end at a clean boundary.
+  A failed prefix check keeps the IDs for the next batch.
+  The worker tracks byte counts for the committed text and the text
+  already sent. It emits the new suffix from the current window and
+  holds back trailing replacement characters until more IDs arrive.
+  At finish a full decode supplies the authoritative text and final
+  delta. The per-request `detokenize_ms` measures tokenizer calls.
+  A CPU fixture also measures the Rust work to deliver each delta.
+  [Workstation measurements and repeat command](../baselines/2026-11-18-stream-deltas.json)
 - **`--mock-engine`** swaps in a byte-level mock tokenizer (token id =
   byte, EOS 256) and a scripted engine, no GPU or checkpoint. It exists
   for CPU smoke tests of the wire shape (curl, bench harness, frontend);

@@ -1,4 +1,18 @@
-# Status — 2026-11-05
+# Project status
+
+## 2026-11-18 native engine audit and VM131 trials
+
+On the workstation, changing the SHA-256 implementation cut median parse and validation of the archived rank-0 package from 616.1 to 411.9 ms with software hashing. The full rank-1 mock load took 92.2–99.0 s before and 66.0–75.6 s after, with the same 619 uploads. A separate range-owner index saved a median 5.9 ms per paired rank-0 run with software hashing and gave no gain on the small package. It was dropped. On the VM131 serving package, which uses software hashing, seven pairs gave 680.9 to 639.6 ms, a 6.1% reduction in the median. On both GPUs, the complete native service reached readiness in 480 and 471 s with the reference and 447 and 459 s with the digest change. Checks ran every 3 s. Each build served an identical 64-token smoke test. [Audit and experiment](docs/native-engine-audit-2026-11-18.md) · [Raw CPU timings](baselines/2026-11-18-package-validation.json)
+
+On the deployed build, an independent `/tokenize` call for 184,695 tokens increased the largest gap in an active stream from a median 23.3 ms (39-token control) to 510.1 ms. Five paired trials produced the same 256 IDs. The original service was restored and verified on both GPUs, and the window closed at 18:58 UTC. [Timing and recovery evidence](docs/native-engine-audit-2026-11-18.md#tokenization-during-active-decode)
+
+The rank-1 prefill trial stayed experimental. On VM131, 8,380-token cold prompts took 4.908 s on the original and 4.918 s with the discarded vocabulary work skipped. At 96,136 tokens the medians were 61.141 and 61.163 s. Three of five short pairs and two of five long pairs were faster. All 24 paired single-stream outputs and both shared-prefix branches matched on generated IDs. [Paired GPU results](baselines/2026-11-18-native-serving.json)
+
+The streaming worker's 24 KiB delta loop took 47–51% less CPU-fixture elapsed time across three workstation cores, seven pairs each. All runs delivered byte-exact replies with the same decoder call counts. At 4 KiB the direction varied across cores. [Streaming measurements](https://github.com/SeriousRising/SM80InferrenceEngine/blob/b40666f191f1a28f34678d102b4c1c7d53caf7ad/baselines/2026-11-18-stream-deltas.json)
+
+A real loopback disconnect reproduced a false 429 while every batch slot was busy. The worker now releases the queued request on its next sweep. The regression passed 20 consecutive runs. [Queue correction](https://github.com/SeriousRising/SM80InferrenceEngine/pull/35)
+
+The branch and multi-turn benchmarks omitted admission time from first-content latency. The correction passed a delayed-header regression and both CLI loopback checks. Compare older first-content receipts using the old clock or rerun both sides. [Timing correction](https://github.com/SeriousRising/SM80InferrenceEngine/pull/33)
 
 ## 2026-11-17: the pruned draft head's spare rows hold real tokens (Unit YYYY, measured, no gain to see)
 
