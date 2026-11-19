@@ -6,6 +6,7 @@
 |---|---|---|
 | Shared snapshots across synchronized groups | Keep the opt-in flag. At 96k, each later group restored 96,080 rows and all six reached first text faster. [Workload, parity and timing](docs/shared-prefill-2026-11-19.md) | GPT-6.2 Sol high, one scheduler review, two benchmark reviews and one native evidence review |
 | Neutral sampling penalties | Skip the reply-history map for eligible sampled slots. The four workstation cases saved 2.39–5.15 µs per five-row MTP4 round. All 1,048,576 paired rounds produced the same output. [CPU measurements and reproduction](docs/sampling.md#host-cost-of-neutral-penalties) | GPT-6.2 Sol high, one implementation and one independent code and measurement review |
+| Cold three-client shared prefill | Keep split 26, 80-row chunks, the stock QSA prefill selector and the 32-wide GDN tile. The group GPU trace measures both target ranks and the drafter through 180k. [Paired timings, exactness and kernel measurements](docs/cold-shared-prefill-2026-11-19.md) | GPT-6.2 Sol high, independent reviews of the lane profiler, full-row capture and replay, GDN state writes and four-query scorer |
 
 ## November 18 native prompt encoding and CMP 170HX trials
 
