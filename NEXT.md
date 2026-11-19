@@ -4,16 +4,16 @@
 
 | Unit | Decision and coverage | Subagent model, effort and review rounds |
 |---|---|---|
-| Batched prompt encoding | Ready in [PR #38](https://github.com/SeriousRising/SM80InferrenceEngine/pull/38). Active streams progressed during standalone, chat and start-group encoding. | GPT-6.2 Sol high, two lifecycle reviews and one device-evidence review |
-| Prefix reuse for sibling prompts | Ready in [PR #40](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40). Three of five 185k siblings reused the document. Four exact repeats each paid one extra 80-token chunk. | GPT-6.2 Sol high, one scheduler review and one device-evidence review |
-| Parallel QSA selection | Ready in [PR #41](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41). The selector improved cached single-client decode by 6.75–6.89% at 96k and 10.50–10.96% at 185k against two stock processes. | GPT-6.2 Sol high, one isolated selector review, two native planner reviews, one startup diagnostic review and one bracketed device-evidence review |
+| Batched prompt encoding | Merged in [PR #38](https://github.com/SeriousRising/SM80InferrenceEngine/pull/38). Active streams progressed during standalone, chat and start-group encoding. | GPT-6.2 Sol high, two lifecycle reviews and one device-evidence review |
+| Prefix reuse for sibling prompts | Merged in [PR #40](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40). Three of five 185k siblings reused the document. Four exact repeats each paid one extra 80-token chunk. | GPT-6.2 Sol high, one scheduler review and one device-evidence review |
+| Parallel QSA selection | Merged in [PR #41](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41). The selector improved cached single-client decode by 6.75–6.89% at 96k and 10.50–10.96% at 185k against two stock processes. | GPT-6.2 Sol high, one isolated selector review, two native planner reviews, one startup diagnostic review and one bracketed device-evidence review |
 | Capped QSA score grid | Keep the original score kernel alongside parallel selection. Capping its grid at 256 blocks per row changed matched cached decode by −0.80% at 96k and −0.56% at 185k against the selector alone. | GPT-6.2 Sol high, one score-kernel review, one native replay review and one four-process serving review |
 | QSA page-table rows | Archived after paired cached decode gains below 1% at 8k and 96k. | GPT-6.2 Sol high, one implementation review |
 | GPU-resident MTP prefill rows | Archived after paired cold first-text gains below 1% despite lower PCIe traffic. | GPT-6.2 Sol high, three lifetime and fallback reviews |
 | Physical rank reversal | Keep the original assignment. Both stock processes put the cold gains below 1%. | Operator trial, GPT-6.2 Sol high device-evidence review |
 | Thermal state and SM80 arithmetic | Hot starts took 9.28% longer in the median of three matched 96k prefills. Corrected the GPU reference for one fused MoE result and verified all 90 checks on each card. | Operator device trials, GPT-6.2 Sol high independent hardware and numerical review |
 
-All 40 delegated units in this VM131 window used GPT-6.2 Sol at high reasoning effort. The original service passed its handoff checks at 02:48 UTC on November 19. The combined changes are available for review. [Combined source](https://github.com/SeriousRising/SM80InferrenceEngine/tree/experiments/cmp170-reviewed-serving)
+All 40 delegated units in this VM131 window used GPT-6.2 Sol at high reasoning effort. The original service passed its handoff checks at 02:48 UTC on November 19. PRs #33, #34, #35, #36, #38, #39, #40 and #41 merged between 02:53 and 02:57 UTC. Every tracked file in the resulting main tree matched the integration tested on VM131. [Merged source](https://github.com/SeriousRising/SM80InferrenceEngine/tree/b4e827918510e099e354aac1c86bc8c548563a39)
 
 [Serving measurements, hardware and reproduction commands](docs/cmp170-native-2026-11-18.md)
 
