@@ -1216,10 +1216,38 @@ prefix. Entries expire on eviction or helper restart. GPU prefix-cache credits
 continue to report prompt rows that the engine restored from GPU state. Both
 options can be used together.
 
+#### Changed-question latency on VM131
+
+With GPU group-prefix reuse enabled in both processes, keeping an exact
+tokenized prefix cut the last client's wait for first text on all five
+96k revisits. Each revisit asked three new questions about the same excerpt.
+Times below start at the earliest of the three completion POSTs. The first
+two columns show the median of each arm. The reduction is the median of
+the five matched percentage changes.
+
+| Revisit | First text for all clients, helper cache off | First text for all clients, helper cache on | Paired reduction | Last `[DONE]`, off → on |
+|---|---:|---:|---:|---:|
+| 8k | 0.309 s | 0.253 s | 20.23% | 1.857 → 1.797 s |
+| 96k | 1.015 s | 0.299 s | 69.81% | 2.710 → 2.003 s |
+
+All 60 tokenized prompts, 7,680 generated IDs and GPU cache credits matched
+across arms. Both served a further 10,240 identical output IDs in the
+singleton decode controls. The paired median changes for first-text latency
+on first visits were −0.20% at 8k and −0.25% at 96k. Warm decode throughput
+changed by −1.21% and −0.34%, respectively. The single 96k prime took
+3.87% longer to first text with the setting enabled. Both policies ran
+that prime before the timed groups.
+
+VM131 ran one fresh process per setting, cache off first. Combined idle
+proportional set size for its two helper processes was 1,876.6 MiB with the
+cache off and 1,892.8 MiB with it on. These process snapshots bracketed the
+group workload and follow-up prompt checks. [Per-branch clocks, output digests, memory and device telemetry](../baselines/2026-11-19-cmp170-tokenizer-prefix.json)
+
 #### Reproduce the three-client tokenizer comparison
 
-Use one fresh `serve-reuse-7ace253` process per arm with the same checkpoint,
-model packages and kernels. Start from `server.argv_after_listen` in the
+Build the measured Rust server from `7ace25325dda1b1d4225d419bf641432a5f89e02`
+and start one fresh process per arm with the same checkpoint, model packages
+and kernels. Start from `server.argv_after_listen` in the
 [retained native launch](../baselines/2026-11-18-native-serving.json). Listen on
 `127.0.0.1:18431`, use `qsa-parallel-stockscore` for `--qsa-kernels`, and add
 `--group-prefix-cache`. This keeps split 26, 80-token prefill chunks,
@@ -1230,16 +1258,18 @@ processes. Set `SM80_TOKENIZER_PREFIX_CACHE=0` for stock and `=1` for reuse in
 the server environment. The reuse helper prints `tokenizer prompt encoding
 cache enabled` on startup.
 
-Keep the original UTF-8 corpus, retained `group-plan.json`, and logs under
-`.local/`. From this checkout, use the local tokenizer Python and snapshot to
-freeze a fresh plan and compare it before running either arm.
+Generate the 994,437-byte document and set `doc` to its path. [Corpus recipe](cmp170-native-2026-11-18.md#how-the-serving-comparisons-were-made)
+
+Set `fresh_plan` to a new file under `.local/`. Generate the request plan
+from this checkout with the local tokenizer Python and snapshot, then verify
+its measured SHA-256 before starting either arm.
 
 ```sh
 umask 077
 python3 tools/bench_cmp170_tokenizer_groups.py
 "$tokenizer_python" tools/bench_cmp170_tokenizer_groups.py \
   --freeze "$snapshot" --doc "$doc" --plan "$fresh_plan"
-cmp "$fresh_plan" "$retained_plan"
+printf '%s  %s\n' cff9182d5fb03b33f8c4bee4e5081100546ad896ff6b2a244617e7fcfb5b5c13 "$fresh_plan" | sha256sum -c -
 ```
 
 Prime each ready server with the same eight-token request. Then run the
