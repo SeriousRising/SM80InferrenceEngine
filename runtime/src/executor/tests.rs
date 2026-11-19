@@ -4726,6 +4726,8 @@ fn a_qsa_kernel_set_from_before_the_select_scratch_is_refused() {
         matches!(&error, ExecutorError::Manifest(message) if message.contains("SELECT_GROUP=4")),
         "{error}"
     );
+    assert!(mock::allocations().is_empty());
+    assert!(!mock::calls().contains(&Operation::StreamCreate));
 }
 
 #[test]

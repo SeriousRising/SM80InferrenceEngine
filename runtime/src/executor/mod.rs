@@ -8231,6 +8231,11 @@ fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), Executo
         if qsa::PARALLEL_KERNEL_NAMES.contains(&spec.name.as_str()) {
             check_parallel_qsa_spec(spec, &manifest)?;
         }
+        if qsa_expected_arguments(&spec.name).is_some() {
+            for build in std::iter::once(spec).chain(&spec.variants) {
+                check_constexprs(build)?;
+            }
+        }
     }
     Ok((manifest, parallel != 0))
 }
@@ -8289,7 +8294,6 @@ fn load_qsa_kernels<'ctx>(
     for mut spec in specs.cloned() {
         let name = spec.name.as_str();
         for build in std::iter::once(&spec).chain(&spec.variants) {
-            check_constexprs(build)?;
             let cubin = directory.join(&build.cubin);
             let image = std::fs::read(&cubin).map_err(|source| ExecutorError::Io {
                 path: cubin.clone(),
