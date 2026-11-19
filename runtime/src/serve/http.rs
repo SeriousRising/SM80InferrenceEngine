@@ -1061,34 +1061,38 @@ fn fail_members(members: &[WaitingMember], error: &ApiError) {
     }
 }
 
-/// Fails every waiting group that can no longer start: a member's
-/// client is gone, or the group is still incomplete at its deadline.
-/// A complete group waits for its slots as long as it takes.
-fn fail_dead_groups(queue: &mut VecDeque<Queued>, group_wait: Duration) {
+/// Release waiting places when clients disconnect, even with no free engine slots.
+/// An incomplete group also fails at its deadline.
+fn prune_wait_queue(queue: &mut VecDeque<Queued>, group_wait: Duration) {
     let now = Instant::now();
-    queue.retain(|entry| {
-        let Queued::Group {
+    queue.retain(|entry| match entry {
+        Queued::Single(job) => {
+            let cancelled = job.cancel.load(Ordering::Relaxed);
+            if cancelled {
+                let _ = job.events.send(Event::Aborted);
+            }
+            !cancelled
+        }
+        Queued::Group {
             key,
             count,
             deadline,
             members,
-        } = entry
-        else {
-            return true;
-        };
-        let gone = |member: &WaitingMember| member.job.cancel.load(Ordering::Relaxed);
-        let error = if members.iter().any(gone) {
-            ApiError::bad_request(MEMBER_GONE)
-        } else if members.len() < *count && now >= *deadline {
-            ApiError::bad_request(format!(
-                "start group {key:?} timed out: {} of {count} members arrived within {group_wait:?}",
-                members.len()
-            ))
-        } else {
-            return true;
-        };
-        fail_members(members, &error);
-        false
+        } => {
+            let gone = |member: &WaitingMember| member.job.cancel.load(Ordering::Relaxed);
+            let error = if members.iter().any(gone) {
+                ApiError::bad_request(MEMBER_GONE)
+            } else if members.len() < *count && now >= *deadline {
+                ApiError::bad_request(format!(
+                    "start group {key:?} timed out: {} of {count} members arrived within {group_wait:?}",
+                    members.len()
+                ))
+            } else {
+                return true;
+            };
+            fail_members(members, &error);
+            false
+        }
     });
 }
 
@@ -1146,7 +1150,7 @@ fn enqueue_job(
     };
     // First, so a retry of a group whose clients left is not refused
     // for an index its dead predecessor still holds.
-    fail_dead_groups(queue, group_wait);
+    prune_wait_queue(queue, group_wait);
     let position = queue
         .iter()
         .position(|entry| matches!(entry, Queued::Group { key, .. } if *key == start.id));
@@ -1380,7 +1384,7 @@ fn run_batched_loop(
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => channel_closed = true,
             }
         }
-        fail_dead_groups(&mut queue, group_wait);
+        prune_wait_queue(&mut queue, group_wait);
         // Arrival order: an incomplete group holds nobody up, a complete
         // one makes everything behind it wait for its `count` slots.
         while let Some(position) = queue.iter().position(Queued::ready) {
@@ -4587,6 +4591,68 @@ mod tests {
             fail_cancel: false,
         };
         (engine, cancelled)
+    }
+
+    #[tokio::test]
+    async fn disconnected_waiter_frees_queue_place_while_all_slots_are_busy() {
+        use tokio::io::AsyncWriteExt;
+
+        let (engine, cancelled) = never_finish_engine();
+        let worker = spawn_worker_batched(move || {
+            Ok((
+                Box::new(engine),
+                Box::new(MockTokenizer::default()),
+                Box::new(MockTokenizer::default()),
+            ))
+        })
+        .unwrap();
+        let config = ServeConfig {
+            max_batch: 4,
+            max_queued: 1,
+            ..ServeConfig::default()
+        };
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+        let harness = Harness {
+            server,
+            _worker: worker,
+        };
+        let mut running = Vec::new();
+        for _ in 0..4 {
+            let response = post(&harness, chat_body(r#","stream":true"#)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            running.push(response);
+        }
+
+        // Close a real connection while it is still waiting for response headers.
+        let addr = harness.server.address;
+        let mut waiting = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = chat_body("");
+        let headers = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        waiting.write_all(headers.as_bytes()).await.unwrap();
+        waiting.write_all(&body).await.unwrap();
+        wait_inflight(&harness, 5).await;
+        assert_eq!(
+            post(&harness, chat_body("")).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(waiting);
+        wait_inflight(&harness, 4).await;
+
+        let replacement = post(&harness, chat_body(r#","stream":true"#));
+        tokio::pin!(replacement);
+        tokio::select! {
+            reply = &mut replacement => panic!("waiter received {} with all slots occupied", reply.status()),
+            () = wait_inflight(&harness, 5) => {}
+        }
+        assert!(cancelled.lock().unwrap().is_empty());
+        drop(running.pop());
+        let reply = tokio::time::timeout(Duration::from_secs(5), replacement)
+            .await
+            .expect("replacement should start when one running client leaves");
+        assert_eq!(reply.status(), StatusCode::OK);
     }
 
     /// A group still incomplete after the wait fails every member that
