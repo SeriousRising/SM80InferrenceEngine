@@ -250,7 +250,7 @@ impl PersistentTokenizer {
         // mark them no reply would ever close its thinking or return a
         // tool call, silently. A helper from an older tree fails here.
         tokenizer
-            .call_once(&json!({"op": "decode_marked", "ids": []}))
+            .call_once(&json!({"op": "decode_marked", "ids": []}), parse_response)
             .map_err(|error| {
                 format!(
                     "the tokenizer helper does not answer decode_marked ({error}); \
@@ -287,7 +287,11 @@ impl PersistentTokenizer {
         }
     }
 
-    fn call_once(&mut self, request: &Value) -> Result<Value, TokenizerError> {
+    fn call_once<T>(
+        &mut self,
+        request: &Value,
+        parse: fn(&str) -> Result<T, TokenizerError>,
+    ) -> Result<T, TokenizerError> {
         let writer = self
             .writer
             .as_ref()
@@ -341,17 +345,15 @@ impl PersistentTokenizer {
                 }
             }
         };
-        let response: Value = serde_json::from_str(line.trim()).map_err(|e| {
-            TokenizerError::unavailable(format!("tokenizer returned invalid JSON: {e}"))
-        })?;
-        if let Some(error) = response.get("error").and_then(Value::as_str) {
-            return Err(TokenizerError::helper(format!("tokenizer helper: {error}")));
-        }
-        Ok(response)
+        parse(line.trim())
     }
 
-    fn call(&mut self, request: &Value) -> Result<Value, TokenizerError> {
-        match self.call_once(request) {
+    fn call<T>(
+        &mut self,
+        request: &Value,
+        parse: fn(&str) -> Result<T, TokenizerError>,
+    ) -> Result<T, TokenizerError> {
+        match self.call_once(request, parse) {
             Ok(response) => Ok(response),
             // Helper-level errors are input problems on a live process;
             // timeouts already respawned inside call_once. Neither retries.
@@ -360,7 +362,7 @@ impl PersistentTokenizer {
                 self.respawn().map_err(|e| {
                     TokenizerError::unavailable(format!("{first}; respawn failed: {e}"))
                 })?;
-                self.call_once(request)
+                self.call_once(request, parse)
             }
         }
     }
@@ -372,6 +374,86 @@ impl Drop for PersistentTokenizer {
     }
 }
 
+fn parse_response(line: &str) -> Result<Value, TokenizerError> {
+    let response: Value = serde_json::from_str(line).map_err(|e| {
+        TokenizerError::unavailable(format!("tokenizer returned invalid JSON: {e}"))
+    })?;
+    if let Some(error) = response.get("error").and_then(Value::as_str) {
+        return Err(TokenizerError::helper(format!("tokenizer helper: {error}")));
+    }
+    Ok(response)
+}
+
+enum PromptResponse {
+    Ids(Vec<i64>),
+    Other(Value),
+}
+
+fn parse_prompt_response(line: &str) -> Result<PromptResponse, TokenizerError> {
+    if let Some(ids) = parse_python_prompt_ids(line) {
+        return Ok(PromptResponse::Ids(ids));
+    }
+    parse_response(line).map(PromptResponse::Other)
+}
+
+fn parse_python_prompt_ids(line: &str) -> Option<Vec<i64>> {
+    // Python emits this wrapper and comma-space separators. Limit the
+    // accumulator to nine digits. Other replies go through the JSON parser.
+    let mut input = line
+        .strip_prefix(r#"{"prompt_ids": ["#)?
+        .strip_suffix("]}")?
+        .as_bytes();
+    let mut ids = Vec::new();
+    if input.is_empty() {
+        return Some(ids);
+    }
+    loop {
+        let [first @ b'0'..=b'9', rest @ ..] = input else {
+            return None;
+        };
+        let mut id = i64::from(first - b'0');
+        input = rest;
+        if id != 0 {
+            for _ in 0..8 {
+                let [digit @ b'0'..=b'9', rest @ ..] = input else {
+                    break;
+                };
+                id = 10 * id + i64::from(digit - b'0');
+                input = rest;
+            }
+        }
+        ids.push(id);
+        if input.is_empty() {
+            return Some(ids);
+        }
+        input = input.strip_prefix(b", ")?;
+    }
+}
+
+impl PromptResponse {
+    fn into_ids(self) -> Result<Vec<i64>, TokenizerError> {
+        let ids = match self {
+            Self::Ids(ids) => ids,
+            Self::Other(response) => response["prompt_ids"]
+                .as_array()
+                .ok_or_else(|| {
+                    TokenizerError::unavailable("tokenizer helper returned no prompt_ids")
+                })?
+                .iter()
+                .map(|id| {
+                    id.as_i64().ok_or_else(|| {
+                        TokenizerError::unavailable("tokenizer returned a non-integer id")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        if ids.is_empty() {
+            return Err(TokenizerError::helper("the templated prompt is empty"));
+        }
+        Ok(ids)
+    }
+}
+
 impl Tokenizer for PersistentTokenizer {
     fn encode_chat(
         &mut self,
@@ -380,33 +462,23 @@ impl Tokenizer for PersistentTokenizer {
         chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError> {
         let messages: Vec<Value> = messages.iter().map(Message::to_json).collect();
-        let response = self.call(&json!({
-            "op": "encode_chat",
-            "messages": messages,
-            "tools": tools,
-            "chat_template_kwargs": chat_template_kwargs,
-        }))?;
-        let ids = response["prompt_ids"]
-            .as_array()
-            .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no prompt_ids"))?
-            .iter()
-            .map(|id| {
-                id.as_i64().ok_or_else(|| {
-                    TokenizerError::unavailable("tokenizer returned a non-integer id")
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if ids.is_empty() {
-            return Err(TokenizerError::helper("the templated prompt is empty"));
-        }
-        Ok(ids)
+        self.call(
+            &json!({
+                "op": "encode_chat",
+                "messages": messages,
+                "tools": tools,
+                "chat_template_kwargs": chat_template_kwargs,
+            }),
+            parse_prompt_response,
+        )?
+        .into_ids()
     }
 
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
         if ids.is_empty() {
             return Ok(String::new());
         }
-        let response = self.call(&json!({"op": "decode_marked", "ids": ids}))?;
+        let response = self.call(&json!({"op": "decode_marked", "ids": ids}), parse_response)?;
         response["text"]
             .as_str()
             .map(str::to_owned)
@@ -418,7 +490,10 @@ impl Tokenizer for PersistentTokenizer {
         added: &str,
         plain: &[&str],
     ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
-        let response = self.call(&json!({"op": "token_ids", "added": added, "plain": plain}))?;
+        let response = self.call(
+            &json!({"op": "token_ids", "added": added, "plain": plain}),
+            parse_response,
+        )?;
         let malformed = || TokenizerError::unavailable("tokenizer helper returned no token ids");
         let ids = response["plain"]
             .as_array()
@@ -685,6 +760,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompt_replies_preserve_helper_error_and_id_validation() {
+        let ids = |line: &str| parse_prompt_response(line)?.into_ids();
+        assert_eq!(
+            ids(r#"{"prompt_ids": [0, 9, 999999999]}"#).unwrap(),
+            [0, 9, 999999999]
+        );
+        assert_eq!(
+            ids(r#"{"prompt_ids": [1000000000, -9223372036854775808, 9223372036854775807]}"#)
+                .unwrap(),
+            [1_000_000_000, i64::MIN, i64::MAX]
+        );
+        assert_eq!(
+            ids(r#"{"error": null, "prompt_ids": [false], "prompt\u005fids": [7], "extra": {}}"#)
+                .unwrap(),
+            [7]
+        );
+        assert_eq!(
+            ids(r#"{"prompt_ids": [false], "error": "template blew up"}"#),
+            Err(TokenizerError::helper("tokenizer helper: template blew up"))
+        );
+        assert_eq!(
+            ids(r#"{"prompt_ids": []}"#),
+            Err(TokenizerError::helper("the templated prompt is empty"))
+        );
+        for line in [
+            r#"{"prompt_ids": [-0]}"#,
+            r#"{"prompt_ids": [1e0]}"#,
+            r#"{"prompt_ids": [9223372036854775808]}"#,
+            r#"{"prompt_ids": [false]}"#,
+        ] {
+            assert_eq!(
+                ids(line),
+                Err(TokenizerError::unavailable(
+                    "tokenizer returned a non-integer id"
+                ))
+            );
+        }
+        for line in [r#"{"prompt_ids": null}"#, "[[1]]"] {
+            assert_eq!(
+                ids(line),
+                Err(TokenizerError::unavailable(
+                    "tokenizer helper returned no prompt_ids"
+                ))
+            );
+        }
+        for invalid in [
+            r#"{"prompt_ids": [1, ]}"#,
+            r#"{"prompt_ids": [01]}"#,
+            r#"{"prompt_ids": [1, 2]} trailing]}"#,
+        ] {
+            assert_eq!(
+                ids(invalid).unwrap_err(),
+                parse_response(invalid).unwrap_err()
+            );
+        }
+    }
+
+    #[test]
     fn mock_tokenizer_round_trips_and_splits_utf8() {
         let mut tokenizer = MockTokenizer::default();
         let ids = tokenizer
@@ -820,12 +953,18 @@ mod tests {
         assert_eq!(tokenizer.token_ids("x", &["a", "b"]).unwrap().0, None);
         assert!(tokenizer.token_ids("<tool_call>", &["a"]).is_err());
         let error = tokenizer
-            .call(&json!({"op": "decode_marked", "ids": [1], "bad": true}))
+            .call(
+                &json!({"op": "decode_marked", "ids": [1], "bad": true}),
+                parse_response,
+            )
             .unwrap_err();
         assert!(error.message().contains("template blew up"), "{error}");
         assert!(matches!(error, TokenizerError::Helper(_)));
         // A crashed helper respawns once and the retry succeeds.
-        let _ = tokenizer.call(&json!({"op": "decode_marked", "ids": [1], "explode": true}));
+        let _ = tokenizer.call(
+            &json!({"op": "decode_marked", "ids": [1], "explode": true}),
+            parse_response,
+        );
         assert_eq!(tokenizer.decode(&[1]).unwrap(), "ok");
         drop(tokenizer);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -856,7 +995,10 @@ mod tests {
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let started = std::time::Instant::now();
         let error = tokenizer
-            .call(&json!({"op": "decode_marked", "ids": [1], "hang": true}))
+            .call(
+                &json!({"op": "decode_marked", "ids": [1], "hang": true}),
+                parse_response,
+            )
             .unwrap_err();
         assert!(matches!(error, TokenizerError::Timeout(_)), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5), "timeout fired");
