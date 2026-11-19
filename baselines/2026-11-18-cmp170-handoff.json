@@ -1,0 +1,60 @@
+{
+ "port": 18420,
+ "model": "qwen3.8-flash-next",
+ "executable": "sm80-serve-w4",
+ "sha256": "aa12550b0bd94c157314a5cae39f9214c7975bb05065e03e57d4e992357dbe77",
+ "original_launcher_sha256": "951d79d7b5ccb007c29aede97521ba267de8f5fef812238c350df209d4a2e663",
+ "pause_utc": "2026-11-18T19:14:19+00:00",
+ "ready_again_utc": "2026-11-19T02:48:18+00:00",
+ "restoration_verified_utc": "2026-11-19T02:48:49Z",
+ "exact_original_arguments_and_working_directory": true,
+ "one_serving_process_on_both_gpus": true,
+ "health": "ok",
+ "inflight_at_verification": 0,
+ "standing_operator_unit": "active",
+ "temporary_window_unit": "inactive",
+ "completed_private_jobs": 148,
+ "smoke": [
+  {
+   "case": "8k:90:greedy",
+   "stage": "first",
+   "prompt_tokens": 8381,
+   "cached_tokens": 0,
+   "completion_tokens": 128,
+   "prompt_ids_sha256": "1e4e15d1a359b1d0958ec6f321c260f7d1e0957e5a31ca251e268b68465ccde3",
+   "text_sha256": "115db67f37916f93315196c9431d6b1907e76692116057cb3c22c33e72a44ef1",
+   "output_ids_sha256": "90953db61e7868620f86bed66cf5a6be22e1b88dbcd2665ffe2c0ef67e965dc4",
+   "finish_reason": "length"
+  },
+  {
+   "case": "8k:90:greedy",
+   "stage": "repeat",
+   "prompt_tokens": 8381,
+   "cached_tokens": 8320,
+   "completion_tokens": 128,
+   "prompt_ids_sha256": "1e4e15d1a359b1d0958ec6f321c260f7d1e0957e5a31ca251e268b68465ccde3",
+   "text_sha256": "115db67f37916f93315196c9431d6b1907e76692116057cb3c22c33e72a44ef1",
+   "output_ids_sha256": "90953db61e7868620f86bed66cf5a6be22e1b88dbcd2665ffe2c0ef67e965dc4",
+   "finish_reason": "length"
+  }
+ ],
+ "named_tokenizer_helpers": {
+  "combined": {
+   "observed_utc": "2026-11-19T02:16:26+00:00",
+   "phase": "combined",
+   "live_server_pid": 1958735,
+   "running_named_helpers_for_live_server": 2,
+   "stopped_private_processes_checked": 15,
+   "surviving_named_helpers_for_those_processes": 0
+  },
+  "restored": {
+   "observed_utc": "2026-11-19T02:48:51+00:00",
+   "phase": "restored",
+   "live_server_pid": 1987333,
+   "running_named_helpers_for_live_server": 2,
+   "stopped_private_processes_checked": 17,
+   "surviving_named_helpers_for_those_processes": 0
+  }
+ },
+ "private_benchmark_port_closed": true
+}

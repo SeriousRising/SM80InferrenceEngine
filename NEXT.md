@@ -13,6 +13,8 @@
 | Physical rank reversal | Keep the original assignment. Both stock processes put the cold gains below 1%. | Operator trial, GPT-6.2 Sol high device-evidence review |
 | Thermal state and SM80 arithmetic | Hot starts took 9.28% longer in the median of three matched 96k prefills. Corrected the GPU reference for one fused MoE result and verified all 90 checks on each card. | Operator device trials, GPT-6.2 Sol high independent hardware and numerical review |
 
+All 40 delegated units in this VM131 window used GPT-6.2 Sol at high reasoning effort. The original service passed its handoff checks at 02:48 UTC on November 19. The combined changes are available for review. [Combined source](https://github.com/SeriousRising/SM80InferrenceEngine/tree/experiments/cmp170-reviewed-serving)
+
 [Serving measurements, hardware and reproduction commands](docs/cmp170-native-2026-11-18.md)
 
 ## Earlier November 18 audit and VM131 trials

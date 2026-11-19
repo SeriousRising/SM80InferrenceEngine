@@ -25,6 +25,8 @@ order each fell below the 3% serving threshold. The device measurements also
 cover PCIe transfer direction, HBM bandwidth, BF16 GEMMs and exact QSA
 selection. [Native experiment report](docs/cmp170-native-2026-11-18.md)
 
+Across the thirty-request replay, the reference and combined changes returned the same 15,360 IDs in 894.08 and 480.79 seconds. The ten 185k requests accounted for 411.69 seconds of the saving. The original serving process passed its cold and cached reply checks at 02:48 UTC on November 19 on port 18420. [Handoff receipt](baselines/2026-11-18-cmp170-handoff.json)
+
 ## Earlier November 18 audit and VM131 trials
 
 On the workstation, changing the SHA-256 implementation cut median parse and validation of the archived rank-0 package from 616.1 to 411.9 ms with software hashing. The full rank-1 mock load took 92.2–99.0 s before and 66.0–75.6 s after, with the same 619 uploads. A separate range-owner index saved a median 5.9 ms per paired rank-0 run with software hashing and gave no gain on the small package. It was dropped. On the VM131 serving package, which uses software hashing, seven pairs gave 680.9 to 639.6 ms, a 6.1% reduction in the median. On both GPUs, the complete native service reached readiness in 480 and 471 s with the reference and 447 and 459 s with the digest change. Checks ran every 3 s. Each build served an identical 64-token smoke test. [Audit and experiment](docs/native-engine-audit-2026-11-18.md) · [Raw CPU timings](baselines/2026-11-18-package-validation.json)
