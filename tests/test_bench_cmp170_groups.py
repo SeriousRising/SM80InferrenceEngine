@@ -141,6 +141,8 @@ class NativeHandler(BaseHTTPRequestHandler):
         mixed = content.startswith("Group trial 0 at mixed.")
         finish = "stop" if mixed and index == 0 else "length"
         count = 21 if finish == "stop" else body["max_tokens"]
+        if fault == "early stop":
+            finish, count = "stop", body["max_tokens"] - 1
         ids = output_ids(index, count)
         cached = 7 * index
         usage = {
@@ -481,6 +483,7 @@ class GroupReplayTests(unittest.TestCase):
             ("malformed cut", "Malformed native start group prefill"),
             ("missing log", "Missing native generated_ids"),
             ("under cap", "Usage completion_tokens does not agree with length and cap 128"),
+            ("early stop", "Branch 0 ended with stop after 127 of 128 tokens"),
         ):
             with self.subTest(fault=fault):
                 self.server.fault = fault

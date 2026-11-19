@@ -293,6 +293,10 @@ def run_group(args, document, depth, trial, *, family=None, expected_prefix=None
     origin = min(arm.begin for arm in arms)
     branches = []
     for index, (values, arm) in enumerate(zip(prompt_ids, arms)):
+        if repeated and (arm.finish != "length" or arm.tokens != args.max_tokens):
+            raise StreamError(
+                f"Branch {index} ended with {arm.finish} after {arm.tokens} of {args.max_tokens} tokens"
+            )
         ids = generated[len(values)]
         branch = dict(prompt_tokens=len(values), cached=arm.cached, tokens=arm.tokens, finish=arm.finish,
                       prompt_hash=digest(values), ids_hash=digest(ids), text_hash=arm.text_hash,
