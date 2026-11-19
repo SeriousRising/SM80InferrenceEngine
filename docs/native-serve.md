@@ -390,10 +390,12 @@ otherwise unused) and answers
 generation prompt included (`add_generation_prompt` is ignored),
 `max_model_len` is `--max-context`. `max_tokens` is not applied here (a
 chat request lowers it to the room the prompt leaves). `tools` and tool
-history are rendered exactly as the chat endpoint renders them. The request
-passes through the same queue limit as a chat request (429 when full)
-but takes no engine slot and is answered ahead of queued generations,
-at most 16 jobs between two scheduler steps.
+history are rendered exactly as the chat endpoint renders them. Chat
+and `/tokenize` share the `--max-batch + --max-queued` admission limit.
+At capacity, both return 429 with `Retry-After: 1`. One prompt helper
+encodes requests in arrival order while the engine continues to step
+active generations. The server answers `/tokenize` as soon as its
+encode completes, regardless of engine slot availability.
 
 Two optional chat-completions fields:
 
@@ -407,21 +409,22 @@ Rules:
 - Members wait in the server until all `count` have arrived. A group
   still incomplete 10 s after its first member fails every waiting
   member with a 400 (`start group "id" timed out: 2 of 3 members ...`).
-- A member refused on arrival (tokenizer failure, or prompt plus
-  `max_tokens` past the context) gets its own error and fails the
-  members already waiting with the same status (`start group "id"
-  failed: member 1 was rejected: ...`). Members that arrive later start a new group
-  under the same id, which times out.
-- A complete group is admitted when `count` slots are free, in arrival
-  order with other requests (its place is its first member's). It is
-  never partly admitted; requests that arrived after it wait behind it.
-  The 10 s limit does not apply to this wait.
+  The deadline runs even while the prompt helper is busy.
+- A member whose prompt fails encoding or exceeds the context limit
+  gets its own HTTP error. The server fails its waiting peers before
+  sending streaming headers, using the same status and a group error
+  message (`start group "id" failed: member 1 was rejected: ...`).
+  A later member with the same id starts a new group.
+- Once every member arrives, the group holds its first member's
+  place in the queue. The server admits the whole group when every
+  prompt is ready and `count` slots are free. The 10 s group deadline
+  applies only to member arrival.
 - A waiting group, complete or not, fails once one member's client is
   gone (400, `a start group member disconnected before the group
-  started`). The worker notices at its next job or step, or at the
-  10 s deadline on an idle server. The group leaves the queue and its
-  id can be used again, but a late member of the failed attempt would
-  join a retry under the same id, so use a fresh id per attempt.
+  started`). A disconnect wakes the scheduler even if it is idle
+  and the helper is busy. The group leaves the queue and frees its
+  admission capacity. Use a fresh id for each attempt so a member
+  that arrives late from a failed attempt cannot join a retry.
 - The shared prefix is the deepest `shared_prefixes` value, clamped to
   the longest common token prefix of the members, kept at least one
   token short of that prefix, and rounded down to a multiple of
@@ -718,12 +721,16 @@ unchanged, and no field is added.
   measured 12 ms gap per round); the serial (`--max-batch 1`) engine
   thread forwards each committed batch from its emit callback and
   steps again immediately, aborting only on the disconnect flag or a
-  detok notice (Unit QQQ). Either way the engine thread never waits on
-  tokenizer IPC between GPU rounds. Admission keeps the first helper
-  on the engine thread for one `encode_chat` per request. Ordering,
-  error and disconnect semantics are unchanged, including the serial
-  path's `--pp-overlap-prefill` and MTP. Design and gates:
+  detok notice (Unit QQQ). Both modes deliver decoded text without
+  blocking the engine thread. Design and gates are in
   [docs/batched-serving.md](batched-serving.md) stages 5 and 8.
+- **Prompt encoding.** In batched mode, a dedicated thread owns the
+  first tokenizer helper. The scheduler keeps the backlog within the
+  HTTP admission limit and sends one encode at a time. A disconnect
+  or group expiry frees admission capacity while the current encode
+  runs to completion or the helper times out. The scheduler validates
+  prompt length before opening a chat stream. In serial mode, the
+  engine thread encodes prompts before starting generation.
 - **Quoted markers stay text (Unit OOOO).** Added-token strings inside request
   strings (message content, `reasoning_content`, tool-call names and
   arguments, tool results, `tools`) are tokenized as plain text, so a message
@@ -1153,17 +1160,42 @@ Gates:
    without `--mtp` still serve the steps 2–3 smokes; batched mode is
    unchanged (stage 5/7 gates); `sm80-generate` ids unchanged.
 
+### Prompt encoding during native generation
+
+On November 18, VM131 ran the same Qwen checkpoint and production settings on two CMP 170HX cards, with the reference at `2b11946` and the encoder at `4c94176`. One client streamed 256 tokens from a cached 8,381-token prompt. A second process started its request after the eighth content event. Each gap below is the longest interval between content events overlapping the second request, measured on the client.
+
+| Second request | Trials per build | Reference median gap | Encoder median gap |
+|---|---:|---:|---:|
+| Tokenize 184,695 tokens | 5 | 525.3 ms | 21.5 ms |
+| Tokenize 39 tokens | 5 | 23.0 ms | 21.1 ms |
+| Admit a valid 96k chat, through response headers | 3 | 346.7 ms | 89.7 ms |
+| Reject an oversized chat before streaming headers | 3 | 821.1 ms | 22.3 ms |
+| Reject an oversized start-group member before streaming headers | 3 | 821.8 ms | 22.3 ms |
+
+During the 184,695-token encode, the active stream finished in a median 2.211 s with the worker, down from 2.714 s. The tokenization round trip rose from 551.4 to 561.5 ms. The short encode rose from 42.1 to 49.5 ms under the same active load. For valid chats, the active stream delivered 16–17 events during admission, up from two. Median contender header time rose from 299.1 to 345.9 ms. The first contender required cold prefill and the next two reused 96,080 tokens. All oversized requests received HTTP 400. Median time to receive that error rose by 91 ms for the ordinary chat and 101 ms for the group member.
+
+With an idle server, seven alternating short/long pairs took median round trips of
+2.87 and 519.34 ms on the later stock process, and 2.97 and 521.25 ms on the
+encoder process. The returned token IDs matched on all calls.
+
+All 18,944 generated IDs in 56 ordered requests matched, including the fixed-seed controls. Repeated 512-token dialogues changed median matched decode throughput by −0.31%, −0.24% and −0.28% at 8k, 96k and 185k respectively. The two-member start group and both participants in each concurrent chat also matched on generated IDs and text. [Paired observations](../baselines/2026-11-18-async-encoder.json)
+
 ## Known limitations
 
 - No logprobs/stop strings/forced tool choice (all 400, above), no
   `min_p`, and sampling only on the batched path (Sampling above). The
   November 14 and 15 [serving results](../STATUS.md) cover tool round trips,
   thinking replies and quoted tag handling.
-- Prompt tokenization stays on the worker/engine thread (both
-  workers): long-prompt tokenization delays the next queued request's
-  headers, and nothing is sent to the client until tokenization +
-  context validation pass (deliberate: those stay HTTP errors, unlike
-  vLLM's headers-first streaming). Detokenization is one decode per
+- Batched serving has one ordered prompt encoder. A long prompt can
+  delay the headers of requests waiting for that encoder while active
+  streams continue to decode. The serial engine encodes on its own
+  worker. Both modes wait for tokenization and context validation before
+  sending streaming headers so validation failures reach the client as
+  HTTP errors. The batched request log starts `total_ms` when the
+  scheduler dequeues the HTTP job. It includes time waiting for encoding
+  and an engine slot. Earlier batched single-request logs started when
+  a slot opened. Use request-start client clocks for cross-version
+  comparisons under load. Detokenization is one decode per
   committed batch over a ≤32-id window (O(n · window) total; see
   Design), attributed per request in the server log as
   `detokenize_ms`; in both modes it runs on its own thread with its
