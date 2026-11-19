@@ -430,6 +430,14 @@ Rules:
   token short of that prefix, and rounded down to a multiple of
   `--prefill-chunk`. With no hint, or a result of 0, nothing is shared:
   the members prefill separately and still start decode together.
+  Clients that want to share every eligible row can send the server's
+  context limit as their hint. For a 262,144-token server, send
+  `"shared_prefixes": [262144]` on each group member. The scheduler checks
+  the rendered token IDs of every member before it chooses the fork.
+  `tools/bench_branches.py --group --shared-prefix-limit 262144` exercises
+  this path and skips the preparatory `/tokenize` calls. Its output records
+  the requested limit. To measure the exact shared-token count on the
+  client, use the benchmark's default `--group` mode.
 - Members are admitted in index order whatever their arrival order, so a group is reproducible run to run. The lowest index prefills the shared prefix in its slot;
   the other members' slots are copies of it, and each member then
   prefills only its own tail, ahead of requests admitted after the
