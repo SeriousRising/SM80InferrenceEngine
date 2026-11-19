@@ -91,15 +91,40 @@ def edge_cases():
     yield "edges-overflow-max-width", positions, words.view(np.float32), None
 
 
-def check_case(case, reference, replay, torch, events, repeats, trials):
-    name, positions, scores, native = case
-    rows = len(positions)
+def expected_selection(replay, positions, scores):
     widths = (positions.astype(np.int64) + 1) // parallel.RATIO
-    plan = parallel.SelectorPlan(int(max(widths)))
-    expected = np.stack([
+    return np.stack([
         replay.packed_selection(replay.select_blocks(values[:width], parallel.TOP_K), int(pos), replay.CONFIG)
         for values, width, pos in zip(scores, widths, positions)
     ])
+
+
+def selection_work(reference, positions):
+    rows = len(positions)
+    visible = (int(positions.max()) + 1) // parallel.RATIO
+    plan = parallel.SelectorPlan(visible)
+    constants = reference.constants
+    baseline_stride = constants["SELECT_CANDIDATES"] + parallel.MAX_SCORES // constants["SELECT_GROUP"]
+    shapes = plan.scratch_shapes(rows)
+    return plan, baseline_stride, {
+        "rows": rows,
+        "max_visible_scores": visible,
+        "baseline_scratch_bytes": 4 * rows * baseline_stride,
+        "parallel_scratch_bytes": 8 * sum(math.prod(shape) for shape in shapes),
+        "parallel_run_strides": plan.run_strides,
+        "baseline_launches": 1,
+        "parallel_launches": (plan.run_strides[0] - 1).bit_length() + 1,
+    }
+
+
+def check_case(case, reference, replay, torch, events, repeats, trials):
+    if repeats <= 0 or trials <= 0:
+        raise ValueError("repeats and trials must be positive")
+    name, positions, scores, native = case
+    rows = len(positions)
+    widths = (positions.astype(np.int64) + 1) // parallel.RATIO
+    plan, baseline_stride, work = selection_work(reference, positions)
+    expected = expected_selection(replay, positions, scores)
     if native is not None:
         np.testing.assert_array_equal(expected, native, err_msg=f"{name}: native capture vs oracle")
 
@@ -111,7 +136,6 @@ def check_case(case, reference, replay, torch, events, repeats, trials):
     device_scores = torch.from_numpy(padded.view(np.float32)).cuda()
     device_positions = torch.from_numpy(positions).cuda()
     constants = reference.constants
-    baseline_stride = constants["SELECT_CANDIDATES"] + stride // constants["SELECT_GROUP"]
     baseline_scratch = torch.empty((rows, baseline_stride), dtype=torch.float32, device="cuda")
     parallel_scratch = tuple(torch.empty(shape, dtype=torch.int64, device="cuda")
                              for shape in plan.scratch_shapes(rows))
@@ -170,10 +194,7 @@ def check_case(case, reference, replay, torch, events, repeats, trials):
     return {
         "case": name, "positions": positions.tolist(), "repeats": repeats, "trials": trials,
         "baseline_us": samples["baseline"], "parallel_us": samples["parallel"],
-        "baseline_scratch_bytes": baseline_scratch.nbytes,
-        "parallel_scratch_bytes": sum(buffer.nbytes for buffer in parallel_scratch),
-        "parallel_run_strides": plan.run_strides,
-        "parallel_launches": (plan.run_strides[0] - 1).bit_length() + 1,
+        **work,
         "index_sha256": hashlib.sha256(expected.astype("<i4", copy=False).tobytes()).hexdigest(),
         "errors": 0,
     }
