@@ -558,7 +558,35 @@ def qsa_kernel_specs() -> tuple[KernelSpec, ...]:
     )
 
 
-KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs, "marlin_moe": None, "marlin_dense": None}
+def qsa_parallel_kernel_specs() -> tuple[KernelSpec, ...]:
+    """The stock QSA set plus the three exact tree stages."""
+    from kernels.qsa import parallel_selector as tree
+
+    constants = {"K": tree.TOP_K, "COMPRESS": tree.RATIO}
+    return (*qsa_kernel_specs(),
+        KernelSpec(
+            "qsa_select_tiles", tree._tile_topk,
+            {"scores": "*fp32", "score_stride": "i32", "positions": "*i32",
+             "runs": "*i64", "run_stride": "i32"},
+            {"TILE_SIZE": tree.TILE, **constants}, tree.LEAF_WARPS, tree.STAGES, "(M, N, 1)",
+        ),
+        KernelSpec(
+            "qsa_select_join", tree._join_runs,
+            {"positions": "*i32", "source": "*i64", "source_stride": "i32",
+             "target": "*i64", "target_stride": "i32", "span": "i32"},
+            constants, tree.JOIN_WARPS, tree.STAGES, "(M, N, 1)",
+        ),
+        KernelSpec(
+            "qsa_select_pack", tree._pack_selection,
+            {"positions": "*i32", "source": "*i64", "source_stride": "i32",
+             "output": "*i32", "span": "i32"},
+            constants, tree.JOIN_WARPS, tree.STAGES, "(M, 1, 1)",
+        ),
+    )
+
+
+KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
+               "qsa-parallel": qsa_parallel_kernel_specs, "marlin_moe": None, "marlin_dense": None}
 
 
 def gdn_batch_variant(spec: KernelSpec) -> KernelSpec:

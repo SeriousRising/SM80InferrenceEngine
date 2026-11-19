@@ -249,7 +249,8 @@ impl OverlapRank1Worker<'_, '_> {
                 device_inputs: peer,
             };
             let rank1_started = Instant::now();
-            let (output1, timing1) = match self.rank1.step_generation_timed(&[input1]) {
+            let (output1, timing1) = match self.rank1.step_generation_prompt(&[input1], true, true)
+            {
                 Ok(stepped) => stepped,
                 Err(error) => {
                     // Keep the step error; a resolve failure is secondary.
@@ -309,7 +310,7 @@ impl OverlapRank1Worker<'_, '_> {
                 let mut next_ids: Vec<i64> = job.token_ids[1..].to_vec();
                 next_ids.push(job.next_first.unwrap_or(i64::from(step.next_token)));
                 if job.is_last && self.draft_after {
-                    let round = drafter.draft_after_target_with_hook(
+                    let round = drafter.draft_after_prompt_with_hook(
                         &next_ids,
                         &step.multi_bf16,
                         self.draft_count,
@@ -976,8 +977,7 @@ fn prefill_rank0_stage_on(
         })
         .collect();
     let (mut output0, _) = match (flattened, peer) {
-        (false, false) => rank0.step_generation_timed(&batch0)?,
-        (false, true) => rank0.step_generation_timed_keep_payload(&batch0)?,
+        (false, _) => rank0.step_generation_prompt(&batch0, !peer, true)?,
         (true, false) => rank0.step_generation_prefill_timed(&batch0)?,
         (true, true) => rank0.step_generation_prefill_timed_keep_payload(&batch0)?,
     };
@@ -1093,7 +1093,7 @@ fn prefill_rank1_finish(
     let stepped = if pending.flattened {
         rank1.step_generation_prefill_timed(&batch1)
     } else {
-        rank1.step_generation_timed(&batch1)
+        rank1.step_generation_prompt(&batch1, true, true)
     };
     let stepped = stepped.and_then(|(output1, _)| {
         copy.gpu_seconds()?;
@@ -1298,8 +1298,21 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         token_ids: Vec<i64>,
         rank0_streams: Vec<u16>,
     ) -> Result<TwoRankStep, ExecutorError> {
+        self.run_chunk_inner(token_ids, rank0_streams, false)
+    }
+
+    pub fn run_prompt_chunk(&mut self, token_ids: Vec<i64>) -> Result<TwoRankStep, ExecutorError> {
+        self.run_chunk_inner(token_ids, Vec::new(), true)
+    }
+
+    fn run_chunk_inner(
+        &mut self,
+        token_ids: Vec<i64>,
+        rank0_streams: Vec<u16>,
+        prompt: bool,
+    ) -> Result<TwoRankStep, ExecutorError> {
         let accepted = token_ids.len().saturating_sub(1);
-        let mut step = self.run_verify(token_ids, rank0_streams)?;
+        let mut step = self.run_verify_inner(token_ids, rank0_streams, prompt)?;
         self.commit(accepted)?;
         if self.phase_timing {
             step.commit_rank0_seconds = self.last_commit_seconds.0;
@@ -1316,6 +1329,15 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         &mut self,
         token_ids: Vec<i64>,
         rank0_streams: Vec<u16>,
+    ) -> Result<TwoRankStep, ExecutorError> {
+        self.run_verify_inner(token_ids, rank0_streams, false)
+    }
+
+    fn run_verify_inner(
+        &mut self,
+        token_ids: Vec<i64>,
+        rank0_streams: Vec<u16>,
+        prompt: bool,
     ) -> Result<TwoRankStep, ExecutorError> {
         if token_ids.is_empty() {
             return Err(ExecutorError::InvalidBatch(
@@ -1337,7 +1359,9 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         // Peer mode keeps the payload on rank 0's device and copies it
         // device-to-device below; the rank-0 generation step has already
         // synchronized, so the copy on rank 1's stream needs no extra wait.
-        let (mut output0, timing0) = if peer {
+        let (mut output0, timing0) = if prompt {
+            self.rank0.step_generation_prompt(&[input0], !peer, true)?
+        } else if peer {
             self.rank0.step_generation_timed_keep_payload(&[input0])?
         } else {
             self.rank0.step_generation_timed(&[input0])?
@@ -1369,7 +1393,11 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             device_inputs: peer,
         };
         let rank1_started = Instant::now();
-        let (output1, timing1) = self.rank1.step_generation_timed(&[input1])?;
+        let (output1, timing1) = if prompt {
+            self.rank1.step_generation_prompt(&[input1], true, true)?
+        } else {
+            self.rank1.step_generation_timed(&[input1])?
+        };
         let rank1_wall_seconds = rank1_started.elapsed().as_secs_f64();
         // Rank 1's step synchronized its end event, so the copy's events
         // are complete; reading them adds no synchronization.
@@ -1455,11 +1483,11 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                         device_inputs: false,
                     };
                     let rank0_started = Instant::now();
-                    let stepped = if payload_mode == PpPayloadMode::Peer {
-                        rank0.step_generation_timed_keep_payload(&[input0])
-                    } else {
-                        rank0.step_generation_timed(&[input0])
-                    };
+                    let stepped = rank0.step_generation_prompt(
+                        &[input0],
+                        payload_mode != PpPayloadMode::Peer,
+                        true,
+                    );
                     let (mut output0, timing0) = match stepped {
                         Ok(stepped) => stepped,
                         Err(error) => {
@@ -2059,11 +2087,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             mtp_glue: None,
             device_inputs: false,
         };
-        let (mut output0, _) = if peer {
-            self.rank0.step_generation_timed_keep_payload(&[input0])?
-        } else {
-            self.rank0.step_generation_timed(&[input0])?
-        };
+        let (mut output0, _) = self.rank0.step_generation_prompt(&[input0], !peer, true)?;
         let (payload, peer_events) = if peer {
             let events = self.rank1.copy_peer_payload_into_inputs(
                 &self.rank0,
@@ -2084,7 +2108,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             mtp_glue: None,
             device_inputs: peer,
         };
-        let (output1, _) = self.rank1.step_generation_timed(&[input1])?;
+        let (output1, _) = self.rank1.step_generation_prompt(&[input1], true, true)?;
         // Reading the copy's events after rank 1's synchronized step adds
         // no synchronization; it also surfaces a copy-side error here.
         let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;

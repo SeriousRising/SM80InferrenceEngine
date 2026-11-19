@@ -469,7 +469,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         for (index, chunk) in chunks.iter().enumerate() {
             let started = Instant::now();
-            let step = generator.run_chunk(chunk.to_vec(), Vec::new())?;
+            let step = generator.run_prompt_chunk(chunk.to_vec())?;
             let elapsed = started.elapsed().as_secs_f64();
             prefill_seconds += elapsed;
             let is_last = index + 1 == chunks.len();
@@ -487,7 +487,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if is_last && arguments.max_tokens > 1 {
                     // Page in rank 0's rows for the first verify step while
                     // the drafter (rank 1) produces its drafts (Unit PP).
-                    let round = drafter.draft_after_target_with_hook(
+                    let round = drafter.draft_after_prompt_with_hook(
                         &next_ids,
                         &step.multi_bf16,
                         arguments.engine.mtp,

@@ -838,7 +838,7 @@ impl NativeEngine {
             for (index, chunk) in chunks.iter().enumerate() {
                 let step = self
                     .generator
-                    .run_chunk(chunk.to_vec(), Vec::new())
+                    .run_prompt_chunk(chunk.to_vec())
                     .map_err(internal)?;
                 let is_last = index + 1 == chunks.len();
                 if let Some(drafter) = self.drafter.as_mut() {
@@ -852,7 +852,7 @@ impl NativeEngine {
                         let generator = &self.generator;
                         let first = step.next_token;
                         let round = drafter
-                            .draft_after_target_with_hook(
+                            .draft_after_prompt_with_hook(
                                 &next_ids,
                                 &step.multi_bf16,
                                 self.mtp,

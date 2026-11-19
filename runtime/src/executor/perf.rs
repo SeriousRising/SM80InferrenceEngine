@@ -89,6 +89,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_index_prep"
         | "qsa_index_scores"
         | "qsa_select"
+        | super::qsa::SELECT_TILES
+        | super::qsa::SELECT_JOIN
+        | super::qsa::SELECT_PACK
         | "qsa_attention"
         | "qsa_attention_split"
         | "qsa_attention_merge" => "qsa_attention",
