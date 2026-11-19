@@ -276,6 +276,29 @@ class KernelManifestTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
 class QsaKernelManifestTest(unittest.TestCase):
+    def test_parallel_qsa_set_preserves_stock_and_builds_all_three_stages(self):
+        from tools.build_kernels import build
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stock = build(root / "stock", "qsa")["kernels"]
+            opt_in = build(root / "parallel", "qsa-parallel")["kernels"]
+            self.assertEqual(opt_in[:len(stock)], stock)
+            self.assertEqual(
+                [(kernel["name"], kernel["grid"]) for kernel in opt_in[len(stock):]],
+                [("qsa_select_tiles", "(M, N, 1)"), ("qsa_select_join", "(M, N, 1)"),
+                 ("qsa_select_pack", "(M, 1, 1)")],
+            )
+            for kernel in opt_in[len(stock):]:
+                with self.subTest(kernel=kernel["name"]):
+                    self.assertEqual([arg["bytes"] for arg in kernel["hidden_arguments"]], [0, 0])
+                    cubin = (root / "parallel" / kernel["cubin"]).read_bytes()
+                    self.assertTrue(cubin.startswith(b"\x7fELF"))
+                    self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+                    ptx = (root / "parallel" / kernel["ptx"]).read_text()
+                    self.assertIn(".target sm_80", ptx)
+                    self.assertIn(f".entry {kernel['entry_symbol']}(", ptx)
+
     def test_qsa_set_builds_the_executor_abi(self):
         from tools.build_kernels import build
 

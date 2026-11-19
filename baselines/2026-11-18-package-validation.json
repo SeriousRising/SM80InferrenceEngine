@@ -1,0 +1,630 @@
+{
+  "date": "2026-11-18",
+  "baseline": "2b11946a81a405d7c8de23b53856022d36b4b5c0",
+  "candidate": "90a0816962362700b883c22b63e0600e7ee36155",
+  "harness_commit": "eedbcf852c7b3681397263c1fe5b5062e16d88a3",
+  "host": "workstation, Ryzen 7 9800X3D, Linux x86_64, SHA-NI available",
+  "target_cpu_inspection": "VM131 exposes Xeon E5-2697 v4 and AVX2 without SHA-NI. The workstation and guest measurements are identified separately.",
+  "toolchain": "rustc 1.99.1, release profile, no target-cpu=native",
+  "metric": "Native ExecutionPackage::parse plus validate on mapped QEP bytes. External device ranges are parsed here. They are hashed later by the uploader.",
+  "acceptance": "At least 20% lower median time on layers0-23.ref.qep outside repeated-run noise, identical verification work, corrupted tensor rejected; test two mechanisms.",
+  "method": "One warm-up per binary and package, then nine measured iterations in rotating build order, cores 0,1,6,7. Each observation is a fresh process. File mapping precedes the timer; page faults inside parse or validate are included. No GPU. CPU affinity restricted the program to those cores. The workstation was shared. Its CPU-7 stream measurement overlapped the later rank-0 iterations by file timestamps.",
+  "build_order": [
+    "baseline",
+    "sha-auto",
+    "index-auto",
+    "sha-soft",
+    "index-soft"
+  ],
+  "default_backend": "sha-auto uses x86 SHA instructions on the workstation. sha-soft forces the same software algorithm selected on VM131, on the workstation CPU.",
+  "index_experiment": "index-auto and index-soft add a parser-local HashMap for device_range ownership. Reverted.",
+  "unexpected_errors": 0,
+  "inputs": {
+    "layers0-23.ref.qep": {
+      "file_bytes": 778563520,
+      "embedded_bytes_verified": 756157832,
+      "embedded_tensors": 55,
+      "device_ranges_parsed": 86494
+    },
+    "layers0-3.ref.qep": {
+      "file_bytes": 129786816,
+      "embedded_bytes_verified": 126026312,
+      "embedded_tensors": 10,
+      "device_ranges_parsed": 14424
+    }
+  },
+  "observations_ms": {
+    "layers0-23.ref.qep": {
+      "baseline": {
+        "total_ms": [
+          551.493,
+          550.009,
+          548.767,
+          665.756,
+          616.135,
+          670.838,
+          666.181,
+          635.261,
+          596.423
+        ],
+        "parse_ms": [
+          51.367,
+          50.587,
+          50.228,
+          50.901,
+          50.57,
+          56.6,
+          50.851,
+          53.083,
+          50.635
+        ],
+        "validate_ms": [
+          500.126,
+          499.423,
+          498.539,
+          614.855,
+          565.565,
+          614.237,
+          615.33,
+          582.178,
+          545.787
+        ]
+      },
+      "sha-auto": {
+        "total_ms": [
+          149.295,
+          142.784,
+          138.972,
+          167.437,
+          162.184,
+          162.101,
+          160.577,
+          146.032,
+          140.926
+        ],
+        "parse_ms": [
+          47.301,
+          46.303,
+          44.818,
+          45.894,
+          47.211,
+          46.472,
+          45.792,
+          48.184,
+          46.022
+        ],
+        "validate_ms": [
+          101.995,
+          96.48,
+          94.154,
+          121.543,
+          114.972,
+          115.629,
+          114.785,
+          97.849,
+          94.904
+        ]
+      },
+      "index-auto": {
+        "total_ms": [
+          135.176,
+          134.882,
+          134.331,
+          153.885,
+          158.581,
+          143.713,
+          158.475,
+          157.509,
+          135.68
+        ],
+        "parse_ms": [
+          39.892,
+          40.019,
+          39.919,
+          40.293,
+          39.636,
+          39.416,
+          40.318,
+          40.757,
+          40.909
+        ],
+        "validate_ms": [
+          95.284,
+          94.863,
+          94.412,
+          113.592,
+          118.945,
+          104.298,
+          118.157,
+          116.752,
+          94.77
+        ]
+      },
+      "sha-soft": {
+        "total_ms": [
+          378.965,
+          375.067,
+          376.078,
+          374.129,
+          450.719,
+          411.917,
+          447.582,
+          459.93,
+          436.879
+        ],
+        "parse_ms": [
+          48.079,
+          48.002,
+          48.142,
+          47.194,
+          47.738,
+          47.899,
+          49.121,
+          48.909,
+          49.447
+        ],
+        "validate_ms": [
+          330.887,
+          327.066,
+          327.936,
+          326.936,
+          402.982,
+          364.018,
+          398.461,
+          411.021,
+          387.433
+        ]
+      },
+      "index-soft": {
+        "total_ms": [
+          370.39,
+          371.314,
+          373.341,
+          368.197,
+          433.358,
+          427.159,
+          444.542,
+          445.77,
+          427.07
+        ],
+        "parse_ms": [
+          41.967,
+          40.581,
+          42.159,
+          40.583,
+          42.787,
+          42.714,
+          42.364,
+          40.998,
+          41.434
+        ],
+        "validate_ms": [
+          328.422,
+          330.733,
+          331.182,
+          327.614,
+          390.571,
+          384.444,
+          402.178,
+          404.771,
+          385.636
+        ]
+      }
+    },
+    "layers0-3.ref.qep": {
+      "baseline": {
+        "total_ms": [
+          108.165,
+          106.459,
+          108.013,
+          108.226,
+          106.386,
+          106.484,
+          106.706,
+          107.822,
+          106.378
+        ],
+        "parse_ms": [
+          7.346,
+          7.283,
+          7.286,
+          7.521,
+          7.318,
+          7.358,
+          7.359,
+          7.983,
+          7.319
+        ],
+        "validate_ms": [
+          100.819,
+          99.177,
+          100.728,
+          100.705,
+          99.068,
+          99.126,
+          99.347,
+          99.839,
+          99.059
+        ]
+      },
+      "sha-auto": {
+        "total_ms": [
+          25.667,
+          25.414,
+          25.409,
+          25.204,
+          25.32,
+          25.142,
+          26.628,
+          25.411,
+          25.791
+        ],
+        "parse_ms": [
+          7.488,
+          6.906,
+          6.953,
+          7.011,
+          6.794,
+          6.943,
+          8.188,
+          6.849,
+          7.05
+        ],
+        "validate_ms": [
+          18.18,
+          18.508,
+          18.456,
+          18.193,
+          18.526,
+          18.2,
+          18.44,
+          18.563,
+          18.741
+        ]
+      },
+      "index-auto": {
+        "total_ms": [
+          25.584,
+          25.365,
+          25.125,
+          25.617,
+          25.662,
+          25.366,
+          25.237,
+          25.547,
+          25.998
+        ],
+        "parse_ms": [
+          6.923,
+          6.892,
+          6.911,
+          7.057,
+          7.149,
+          6.965,
+          6.873,
+          7.055,
+          7.581
+        ],
+        "validate_ms": [
+          18.661,
+          18.473,
+          18.214,
+          18.56,
+          18.513,
+          18.401,
+          18.364,
+          18.492,
+          18.417
+        ]
+      },
+      "sha-soft": {
+        "total_ms": [
+          73.418,
+          71.44,
+          71.834,
+          71.66,
+          71.152,
+          72.497,
+          71.245,
+          72.357,
+          73.147
+        ],
+        "parse_ms": [
+          7.507,
+          6.976,
+          6.846,
+          6.945,
+          6.904,
+          6.969,
+          6.91,
+          6.953,
+          7.065
+        ],
+        "validate_ms": [
+          65.912,
+          64.464,
+          64.988,
+          64.715,
+          64.248,
+          65.528,
+          64.335,
+          65.405,
+          66.082
+        ]
+      },
+      "index-soft": {
+        "total_ms": [
+          72.997,
+          72.897,
+          72.692,
+          72.831,
+          72.71,
+          72.323,
+          72.289,
+          72.625,
+          71.679
+        ],
+        "parse_ms": [
+          7.016,
+          7.001,
+          6.786,
+          7.165,
+          6.795,
+          6.938,
+          6.938,
+          7.042,
+          6.907
+        ],
+        "validate_ms": [
+          65.981,
+          65.895,
+          65.906,
+          65.666,
+          65.914,
+          65.385,
+          65.351,
+          65.583,
+          64.772
+        ]
+      }
+    }
+  },
+  "rank1_mock_load": {
+    "package": "layers24-47.ref.qep",
+    "driver": "CPU mock without DMA, 16 logical slots, 4,096 context. Real checkpoint preads, staging, and range hashes.",
+    "order": "baseline, software, software, baseline; 4 physical cores (2,3,4,5); file cache uncontrolled. total_ms as printed starts after open_host_tensors and includes the loader call, not full process startup. Other workstation builds or tests also ran during these trials.",
+    "runs": [
+      {
+        "build": "baseline",
+        "total_ms": 98953.533,
+        "host_table_ms": 22.04,
+        "package_validation_ms": 875.085,
+        "weight_upload_ms": 97967.642,
+        "pinned_staging_fill_ms": 23065.522,
+        "device_range_hash_ms": 74743.472,
+        "h2d_upload_fence_ms": 1.313,
+        "kernel_load_ms": 10.199,
+        "uploads": 619
+      },
+      {
+        "build": "sha-soft",
+        "total_ms": 66032.201,
+        "host_table_ms": 22.297,
+        "package_validation_ms": 587.125,
+        "weight_upload_ms": 65323.388,
+        "pinned_staging_fill_ms": 18637.635,
+        "device_range_hash_ms": 46549.616,
+        "h2d_upload_fence_ms": 0.975,
+        "kernel_load_ms": 12.724,
+        "uploads": 619
+      },
+      {
+        "build": "sha-soft",
+        "total_ms": 75594.019,
+        "host_table_ms": 20.09,
+        "package_validation_ms": 772.701,
+        "weight_upload_ms": 74695.801,
+        "pinned_staging_fill_ms": 19763.986,
+        "device_range_hash_ms": 54803.912,
+        "h2d_upload_fence_ms": 0.562,
+        "kernel_load_ms": 11.396,
+        "uploads": 619
+      },
+      {
+        "build": "baseline",
+        "total_ms": 92242.309,
+        "host_table_ms": 21.824,
+        "package_validation_ms": 858.624,
+        "weight_upload_ms": 91268.179,
+        "pinned_staging_fill_ms": 18706.942,
+        "device_range_hash_ms": 72419.647,
+        "h2d_upload_fence_ms": 0.588,
+        "kernel_load_ms": 9.8,
+        "uploads": 619
+      }
+    ]
+  },
+  "corruption_control": "Each retained build accepted the original tiny.qep and returned HashMismatch(\"tiny.weight\") after flipping one byte of its first embedded tensor.",
+  "earlier_five_sample_series_ms": {
+    "baseline": [
+      554.643,
+      557.971,
+      554.377,
+      554.59,
+      596.737
+    ],
+    "sha-soft": [
+      378.568,
+      380.169,
+      402.319,
+      380.585,
+      383.752
+    ],
+    "sha-auto": [
+      141.899,
+      145.175,
+      146.476,
+      141.905,
+      141.203
+    ]
+  },
+  "index_pairs": "Within nine matched rank-0 iterations the index reduced software total time on eight pairs, median paired saving 5.9 ms. The small control had a median paired increase of 0.9 ms. The small and inconsistent cross-package benefit did not justify retaining the map.",
+  "guest_production_rank0": {
+    "package": "layers0-27.ref.qep",
+    "package_file_bytes": 908328896,
+    "logical_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "pairs": [
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 156.14388200000002,
+          "total_ms": 679.9388429999999,
+          "validate_ms": 523.7949610000001
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 159.633154,
+          "total_ms": 632.782482,
+          "validate_ms": 473.14932799999997
+        }
+      },
+      {
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 151.773113,
+          "total_ms": 629.093359,
+          "validate_ms": 477.320246
+        },
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 161.22651800000003,
+          "total_ms": 680.8930680000001,
+          "validate_ms": 519.6665499999999
+        }
+      },
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 161.964131,
+          "total_ms": 678.247508,
+          "validate_ms": 516.2833770000001
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 157.358306,
+          "total_ms": 648.807082,
+          "validate_ms": 491.44877599999995
+        }
+      },
+      {
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 172.041247,
+          "total_ms": 656.849463,
+          "validate_ms": 484.808216
+        },
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 159.082868,
+          "total_ms": 679.000141,
+          "validate_ms": 519.917273
+        }
+      },
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 164.814561,
+          "total_ms": 687.290587,
+          "validate_ms": 522.4760259999999
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 159.06146800000002,
+          "total_ms": 645.107631,
+          "validate_ms": 486.046163
+        }
+      },
+      {
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 158.06593999999998,
+          "total_ms": 636.630789,
+          "validate_ms": 478.56484900000004
+        },
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 173.084049,
+          "total_ms": 700.777718,
+          "validate_ms": 527.693669
+        }
+      },
+      {
+        "baseline": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 160.697833,
+          "total_ms": 683.939847,
+          "validate_ms": 523.242014
+        },
+        "sha-auto": {
+          "device_ranges_parsed": 100908,
+          "embedded_bytes_verified": 882184136,
+          "embedded_tensors": 64,
+          "parse_ms": 158.918643,
+          "total_ms": 639.556567,
+          "validate_ms": 480.637924
+        }
+      }
+    ],
+    "executable_sha256": {
+      "baseline": "c24038708bdf4950fae205e8e2dfe92273c10585636bea1d93d099cf53f9f4bc",
+      "sha-auto": "7a886ca34306d314274d7b5f9c8d820b177044b1fe44d1fd83b9da79a73b8c34"
+    },
+    "cpu": "VM131, Xeon E5-2697 v4, 16 vCPUs, no SHA-NI",
+    "method": "Default guest CPU affinity, one warm-up per build then seven pairs. Each pair ran both binaries on the same live rank-0 QEP. Even iterations began with baseline and odd iterations began with candidate. Inference service was idle. No GPU work in this timer.",
+    "unit": "milliseconds",
+    "error_count": 0
+  }
+}

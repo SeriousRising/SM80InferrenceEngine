@@ -17,6 +17,19 @@ All 40 delegated units in this VM131 window used GPT-6.2 Sol at high reasoning e
 
 [Serving measurements, hardware and reproduction commands](docs/cmp170-native-2026-11-18.md)
 
+## Earlier November 18 audit and VM131 trials
+
+Move prompt encoding off the batched engine thread. In five live pairs a 184,695-token `/tokenize` request increased the longest gap in an active stream from 23.3 to 510.1 ms. Reuse this pair to verify the fix. Preserve exact prompt IDs, admission order, group deadlines, cancellation and pre-header errors. Skipping middle-chunk vocabulary projections missed its cold-prefill gate. For long-context decode, capture real QSA score rows and measure selector fallback frequency before changing the selection kernel. [Audit and paired VM131 trials](docs/native-engine-audit-2026-11-18.md)
+
+| Unit | State | Model, effort, rounds |
+| --- | --- | --- |
+| Native audit and loader validation | RustCrypto digest retained, range-owner index dropped after measurement | three GPT-6.2 Sol high audit passes in parallel, two Sol high implementation trials, GPT-6.2 Astra orchestrator, Fable 5.2 high review, two rounds, corrected paired statistics accepted |
+| Incremental text delivery | 24 KiB CPU fixture improved on three cores, short-reply results varied | GPT-6.2 Sol high implementation, Fable 5.2 high review, one round |
+| Disconnected single waiters | Reclaims a queue place with every engine slot occupied, verified over TCP | GPT-6.2 Astra implementation, Fable 5.2 high review, one round |
+| First-content benchmark timing | Both native clients include header wait, regression and loopback checks passed | GPT-6.2 Astra implementation, Fable 5.2 high independent review, one round |
+| Discarded vocabulary work in batched MTP prefill | Exact GPU outputs, cold latency missed its 3% gate at both depths, experiment archived | GPT-6.2 Astra workers, medium, Fable 5.2 high code reviews, two rounds. GPT-6.2 Astra device trials and worker mutation check |
+| VM131 startup, prefill and tokenization measurements | Original service restored and window released, matched timing and cache evidence published | GPT-6.2 Astra device trials, Fable 5.2 high method review, three rounds. Orchestrator verified the final two-sided chart, late-call controls and restored service |
+
 ## November 5–8 program brief
 
 Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA compute) with Kimi K3.1 Pro (high) delegates; hourly updates. GPU windows on VM131 need Cody's explicit approval (Maya serves his agents); until then all work is CPU-side and GPU checks are prepared as ready-to-run steps.

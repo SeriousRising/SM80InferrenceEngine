@@ -838,7 +838,7 @@ impl NativeEngine {
             for (index, chunk) in chunks.iter().enumerate() {
                 let step = self
                     .generator
-                    .run_chunk(chunk.to_vec(), Vec::new())
+                    .run_prompt_chunk(chunk.to_vec())
                     .map_err(internal)?;
                 let is_last = index + 1 == chunks.len();
                 if let Some(drafter) = self.drafter.as_mut() {
@@ -852,7 +852,7 @@ impl NativeEngine {
                         let generator = &self.generator;
                         let first = step.next_token;
                         let round = drafter
-                            .draft_after_target_with_hook(
+                            .draft_after_prompt_with_hook(
                                 &next_ids,
                                 &step.multi_bf16,
                                 self.mtp,
@@ -2757,6 +2757,7 @@ struct StartGroup {
 struct RetainedPrefix<S> {
     tokens: Vec<i64>,
     slot: S,
+    shared: bool,
 }
 
 /// Hit, miss and eviction counts of the prefix cache since startup.
@@ -2785,6 +2786,22 @@ impl<S> PrefixCache<S> {
             .filter(|(_, entry)| prompt.starts_with(&entry.tokens))
             .max_by_key(|(_, entry)| entry.tokens.len())
             .map(|(index, _)| index)
+    }
+
+    /// On a miss, check the preceding chunk of ordinary entries at the
+    /// same depth. Include its lookahead token, just like a usable key.
+    fn miss_cut(&self, prompt: &[i64], end_cut: usize, chunk: usize) -> usize {
+        let Some(earlier) = end_cut.checked_sub(chunk).filter(|&cut| cut > 0) else {
+            return end_cut;
+        };
+        let key = &prompt[..=earlier];
+        if self.entries.iter().any(|entry| {
+            !entry.shared && entry.tokens.len() == end_cut + 1 && entry.tokens.starts_with(key)
+        }) {
+            earlier
+        } else {
+            end_cut
+        }
     }
 
     /// Whether an entry already holds exactly `tokens`. A deeper entry
@@ -3182,31 +3199,39 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self.requests.len() + unforked
     }
 
-    /// A slot for an ungrouped prompt and the prompt rows it already
-    /// holds: a fork of the deepest retained prefix the prompt starts
-    /// with, else a fresh slot.
-    fn admit_cached(&mut self, prompt: &[i64]) -> Result<(B::Slot, usize), ApiError> {
+    /// An ungrouped request's slot, cached row count and cut for a new copy.
+    fn admit_cached(
+        &mut self,
+        prompt: &[i64],
+    ) -> Result<(B::Slot, usize, Option<usize>), ApiError> {
         if self.prefix_cache.limit == 0 {
-            return Ok((self.backend.admit()?, 0));
+            return Ok((self.backend.admit()?, 0, None));
         }
-        if let Some(index) = self.prefix_cache.deepest(prompt) {
+        let at = prefix_cut(&[prompt], &[prompt.len()], self.prefill_chunk);
+        let cut = if let Some(index) = self.prefix_cache.deepest(prompt) {
             // A fork cannot run behind a staged prefill step. The staged
             // chunks are mid-prompt, so the drain emits nothing.
             self.backend.prefill_drain()?;
             let entry = self.prefix_cache.entries.remove(index);
             let forked = self.backend.fork(entry.slot);
             let position = entry.tokens.len() - 1;
+            // Preserve the shared cut for siblings one chunk farther on.
+            // Farther extensions still leave their own deeper copy.
+            let shared = entry.shared && position + self.prefill_chunk == at;
             self.prefix_cache.entries.push(entry);
             match forked {
                 Ok(slot) => {
                     self.prefix_cache.count_lookup(true);
-                    return Ok((slot, position));
+                    return Ok((slot, position, (position < at && !shared).then_some(at)));
                 }
                 Err(error) => eprintln!("sm80-serve: prefix cache fork failed: {error}"),
             }
-        }
+            at
+        } else {
+            self.prefix_cache.miss_cut(prompt, at, self.prefill_chunk)
+        };
         self.prefix_cache.count_lookup(false);
-        Ok((self.backend.admit()?, 0))
+        Ok((self.backend.admit()?, 0, (cut > 0).then_some(cut)))
     }
 
     /// Runs after every prefill step: copies the slot of each request
@@ -3229,7 +3254,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     retain_at: None,
                 };
                 let (source, tokens) = (request.slot, request.prompt[..=at].to_vec());
-                self.retain(source, tokens)?;
+                // The ordinary cut always leaves at most one chunk.
+                let shared = request.prompt.len() - at > self.prefill_chunk;
+                self.retain(source, tokens, shared)?;
             }
         }
         Ok(())
@@ -3239,7 +3266,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// one entry at the limit. Skipped when an entry already covers
     /// `tokens` or no executor slot can be spared. A failed copy is
     /// skipped too: the request it came from is unharmed.
-    fn retain(&mut self, source: B::Slot, tokens: Vec<i64>) -> Result<(), ApiError> {
+    fn retain(&mut self, source: B::Slot, tokens: Vec<i64>, shared: bool) -> Result<(), ApiError> {
         let cache = &self.prefix_cache;
         let evict = cache.entries.len() >= cache.limit;
         let kept = cache.entries.len() - usize::from(evict);
@@ -3260,10 +3287,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             self.backend.release(evicted.slot)?;
         }
         match self.backend.retain(source) {
-            Ok(slot) => self
-                .prefix_cache
-                .entries
-                .push(RetainedPrefix { tokens, slot }),
+            Ok(slot) => self.prefix_cache.entries.push(RetainedPrefix {
+                tokens,
+                slot,
+                shared,
+            }),
             Err(error) => eprintln!("sm80-serve: prefix cache copy failed: {error}"),
         }
         Ok(())
@@ -3888,12 +3916,8 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             ));
         }
         self.validate(prompt_ids.len(), max_tokens)?;
-        let (slot, cached) = self.admit_cached(&prompt_ids)?;
+        let (slot, cached, retain_at) = self.admit_cached(&prompt_ids)?;
         self.arm_sampling(slot, sampling, prompt_ids.len())?;
-        // The request's own deepest chunk-grid position that leaves a
-        // prompt token after it: the next turn's prompt can fork there.
-        let at = prefix_cut(&[&prompt_ids], &[prompt_ids.len()], self.prefill_chunk);
-        let retain_at = (self.prefix_cache.limit > 0 && cached < at).then_some(at);
         let think_close = self.think_close(thinking);
         let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens, think_close);
         request.phase = SchedPhase::Prefilling {
@@ -7794,8 +7818,20 @@ mod tests {
         prompt: &[i64],
         max_tokens: usize,
     ) -> (usize, (Vec<i32>, Option<bool>), Vec<usize>) {
+        cached_turn_sampled(engine, id, prompt, max_tokens, Sampling::GREEDY)
+    }
+
+    fn cached_turn_sampled(
+        engine: &mut MockBatchedEngine,
+        id: u64,
+        prompt: &[i64],
+        max_tokens: usize,
+        sampling: Sampling,
+    ) -> (usize, (Vec<i32>, Option<bool>), Vec<usize>) {
         let logged = engine.backend().prefill_log.len();
-        let cached = engine.submit(id, prompt.to_vec(), max_tokens).unwrap();
+        let cached = engine
+            .submit_sampled(id, prompt.to_vec(), max_tokens, sampling)
+            .unwrap();
         let mut outputs = std::collections::HashMap::new();
         run_to_idle(engine, &mut outputs);
         let rows = engine.backend().prefill_log[logged..]
@@ -8136,6 +8172,118 @@ mod tests {
         assert_eq!(cached, 44);
         assert_eq!(output, mode_solo(&branch, 64, MTP).0);
         assert_eq!(cached_turn(&mut engine, 4, &base, 64).0, 48);
+    }
+
+    #[test]
+    fn prefix_cache_chunk_grid_can_place_the_default_cut_before_the_branch() {
+        let mode = Mode { chunk: 6, ..MTP };
+        let mut engine = cache_scheduler(3, mode, true, 2);
+        for (id, prompt) in (1..).zip(branch_prompts(20, 5)) {
+            let expected = if id == 1 { 0 } else { 18 };
+            assert_eq!(cached_turn(&mut engine, id, &prompt, 64).0, expected);
+        }
+    }
+
+    #[test]
+    fn prefix_cache_learns_a_shared_cut_from_a_sibling_miss() {
+        // All five leaves have a deepest cut at 20, but its drafter
+        // lookahead token is already part of the divergent suffix.
+        let prompts = branch_prompts(20, 5);
+        for (mode, overlap) in cache_modes() {
+            for entries in [1, 2] {
+                for sampling in [Sampling::GREEDY, warm(17)] {
+                    let mut engine = slot_scheduler(3 + entries, 3, mode, overlap, entries);
+                    let mut uncached = cache_scheduler(3, mode, overlap, 0);
+                    engine.backend_mut().draft_sampling = mode.mtp > 0;
+                    uncached.backend_mut().draft_sampling = mode.mtp > 0;
+                    let first_cut = if entries == 2 { 20 } else { 16 };
+                    let turns = [
+                        (0, 0),
+                        (0, 20),
+                        (1, 0),
+                        (2, 16),
+                        (1, 16),
+                        (2, 16),
+                        (3, 16),
+                        (4, 16),
+                        (0, first_cut),
+                    ];
+                    for (id, (branch, expected)) in (1..).zip(turns) {
+                        let prompt = &prompts[branch];
+                        let context = format!("{mode:?} overlap={overlap} K={entries} turn={id}");
+                        let (cached, output, rows) =
+                            cached_turn_sampled(&mut engine, id, prompt, 64, sampling);
+                        let (_, solo, solo_rows) =
+                            cached_turn_sampled(&mut uncached, id, prompt, 64, sampling);
+                        assert_eq!(cached, expected, "{context}");
+                        assert_eq!(output, solo, "{context}");
+                        assert_eq!(rows, solo_rows[cached / GRID..], "{context}");
+                    }
+                    assert_eq!(engine.backend().live_slots(), entries);
+                    assert_eq!(engine.capacity(), 3);
+                    assert_eq!(
+                        engine.prefix_cache_stats(),
+                        PrefixCacheStats {
+                            hits: 7,
+                            misses: 2,
+                            evictions: u64::from(entries == 1),
+                        }
+                    );
+
+                    // A longer conversational turn can still move the
+                    // cache forward, even when it started at the shared cut.
+                    let mut next = prompts[1].clone();
+                    next.extend(900..908);
+                    for (id, expected) in [(10, 16), (11, 28)] {
+                        let (cached, output, _) =
+                            cached_turn_sampled(&mut engine, id, &next, 64, sampling);
+                        let (_, solo, _) =
+                            cached_turn_sampled(&mut uncached, id, &next, 64, sampling);
+                        assert_eq!((cached, output), (expected, solo));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_cache_sibling_cut_requires_the_same_depth_and_a_shared_lookahead() {
+        let base = &branch_prompts(20, 1)[0];
+        let mut no_lookahead = base[..16].to_vec();
+        no_lookahead.extend(900..906);
+        let mut deeper = base[..20].to_vec();
+        deeper.extend(900..910);
+        for (prompt, expected) in [(long_prompt(8, 22), 20), (no_lookahead, 20), (deeper, 28)] {
+            let mut engine = slot_scheduler(5, 3, MTP, true, 2);
+            assert_eq!(cached_turn(&mut engine, 1, base, 64).0, 0);
+            let (cached, output, _) = cached_turn(&mut engine, 2, &prompt, 64);
+            assert_eq!((cached, output), (0, mode_solo(&prompt, 64, MTP).0));
+            assert_eq!(cached_turn(&mut engine, 3, &prompt, 64).0, expected);
+            assert_eq!(cached_turn(&mut engine, 4, base, 64).0, 20);
+            assert_eq!(engine.backend().live_slots(), 2);
+            assert_eq!(engine.capacity(), 3);
+        }
+    }
+
+    #[test]
+    fn prefix_cache_sibling_cut_is_kept_only_after_prefill_reaches_it() {
+        let prompts = branch_prompts(20, 3);
+        for (steps, expected) in [(3, 0), (4, 16)] {
+            let mut engine = slot_scheduler(4, 3, MTP, true, 1);
+            assert_eq!(cached_turn(&mut engine, 1, &prompts[0], 64).0, 0);
+            assert_eq!(engine.submit(2, prompts[1].clone(), 64).unwrap(), 0);
+            for _ in 0..steps {
+                step_events(&mut engine);
+            }
+            engine.cancel(2).unwrap();
+            assert_eq!(engine.backend().live_slots(), 1);
+            assert_eq!(engine.capacity(), 3);
+            let (cached, output, _) = cached_turn(&mut engine, 3, &prompts[2], 64);
+            assert_eq!(
+                (cached, output),
+                (expected, mode_solo(&prompts[2], 64, MTP).0)
+            );
+        }
     }
 
     /// A source that is cancelled before its copy position leaves nothing.

@@ -25,6 +25,12 @@ pub const MAX_SPLITS: u32 = 16;
 /// candidate capacity (checked against the manifest at load).
 pub const SELECT_GROUP: usize = 16;
 pub const SELECT_CANDIDATES: usize = 8192;
+pub(super) const SELECT_TILE: u32 = 2048;
+pub(super) const SELECT_MAX_CONTEXT: usize = 65_536 * COMPRESS_RATIO;
+pub(super) const SELECT_TILES: &str = "qsa_select_tiles";
+pub(super) const SELECT_JOIN: &str = "qsa_select_join";
+pub(super) const SELECT_PACK: &str = "qsa_select_pack";
+pub(super) const PARALLEL_KERNEL_NAMES: [&str; 3] = [SELECT_TILES, SELECT_JOIN, SELECT_PACK];
 const LOWRANK: usize = 320;
 const DOWN_INJECT_ROWS: usize = 336;
 const EXPERTS: usize = 512;
@@ -100,6 +106,28 @@ pub(crate) fn qsa_expected_arguments(
         ("scratch_ptr", "*fp32"),
         ("scratch_stride", "i32"),
     ];
+    const TILES: &[(&str, &str)] = &[
+        ("scores", "*fp32"),
+        ("score_stride", "i32"),
+        ("positions", "*i32"),
+        ("runs", "*i64"),
+        ("run_stride", "i32"),
+    ];
+    const JOIN: &[(&str, &str)] = &[
+        ("positions", "*i32"),
+        ("source", "*i64"),
+        ("source_stride", "i32"),
+        ("target", "*i64"),
+        ("target_stride", "i32"),
+        ("span", "i32"),
+    ];
+    const PACK: &[(&str, &str)] = &[
+        ("positions", "*i32"),
+        ("source", "*i64"),
+        ("source_stride", "i32"),
+        ("output", "*i32"),
+        ("span", "i32"),
+    ];
     const ATTENTION: &[(&str, &str)] = &[
         ("q_ptr", "*bf16"),
         ("qkv_ptr", "*bf16"),
@@ -128,6 +156,9 @@ pub(crate) fn qsa_expected_arguments(
         "qsa_index_ring_write" => Some(RING_WRITE),
         "qsa_index_scores" => Some(SCORES),
         "qsa_select" => Some(SELECT),
+        SELECT_TILES => Some(TILES),
+        SELECT_JOIN => Some(JOIN),
+        SELECT_PACK => Some(PACK),
         "qsa_attention" | "qsa_attention_split" => Some(ATTENTION),
         "qsa_attention_merge" => Some(MERGE),
         _ => None,
@@ -240,6 +271,44 @@ pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
 /// Entries of one row of the `qsa_select` scratch: the candidates, then one maximum per group.
 pub fn select_scratch_stride(max_context: usize) -> usize {
     SELECT_CANDIDATES + (max_context / COMPRESS_RATIO).div_ceil(SELECT_GROUP)
+}
+
+/// The exact selector launch shape. A tree bucket covers every staged row.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Selector {
+    Single,
+    Parallel { leaves: u32 },
+}
+
+pub(super) fn visible_blocks(position: u32) -> u32 {
+    (position + 1) / COMPRESS_RATIO as u32
+}
+
+impl Selector {
+    pub(super) fn for_visible(enabled: bool, visible: u32) -> Self {
+        if enabled
+            && visible > BLOCK_TOPK as u32
+            && visible <= (SELECT_MAX_CONTEXT / COMPRESS_RATIO) as u32
+        {
+            Self::Parallel {
+                leaves: visible.div_ceil(SELECT_TILE).next_power_of_two().max(2),
+            }
+        } else {
+            Self::Single
+        }
+    }
+
+    pub(super) fn scratch_elements(self, rows: usize) -> [usize; 2] {
+        let strides = match self {
+            Self::Single => [0, 0],
+            Self::Parallel { leaves } => parallel_strides(leaves),
+        };
+        strides.map(|stride| rows * stride as usize * BLOCK_TOPK)
+    }
+}
+
+pub(super) fn parallel_strides(leaves: u32) -> [u32; 2] {
+    [leaves, if leaves > 2 { leaves / 2 } else { 0 }]
 }
 
 fn invalid(reason: &str) -> ExecutorError {

@@ -14,7 +14,7 @@ use super::sample::{Proposal, Sampling};
 use super::{
     DecodeRequest, DeviceMultiRows, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE,
     Layer0Executor, MAX_FLAT_ROWS, MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER,
-    MTP_NORM_HIDDEN, MtpGlueInput, MtpHidden, RMS_EPS, Request, StepTiming,
+    MTP_NORM_HIDDEN, MtpGlueInput, MtpHidden, RMS_EPS, Request, StepKind, StepTiming,
 };
 
 /// Draft tokens per round at most: a verify step holds `MAX_TOKENS` rows.
@@ -499,6 +499,7 @@ impl<'ctx> MtpDrafter<'ctx> {
         &mut self,
         token_ids: &[i64],
         multi_bf16: &[u16],
+        prompt: bool,
     ) -> Result<DraftStep, ExecutorError> {
         if token_ids.is_empty() || token_ids.len() > MAX_STEP_TOKENS {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -518,7 +519,12 @@ impl<'ctx> MtpDrafter<'ctx> {
             mtp_glue: Some(glue),
             device_inputs: false,
         };
-        let (output, timing) = match self.executor.step_generation_timed(&[decode]) {
+        let stepped = if prompt {
+            self.executor.step_generation_prompt(&[decode], true, true)
+        } else {
+            self.executor.step_generation_timed(&[decode])
+        };
+        let (output, timing) = match stepped {
             Ok(stepped) => stepped,
             Err(error) => {
                 let _ = self.executor.resolve_failed_generation_step(self.request);
@@ -572,19 +578,40 @@ impl<'ctx> MtpDrafter<'ctx> {
         drafts: usize,
         on_draft: &mut dyn FnMut(&[i32]),
     ) -> Result<DraftRound, ExecutorError> {
+        self.draft_with_hook(next_token_ids, target_multi, drafts, on_draft, false)
+    }
+
+    pub fn draft_after_prompt_with_hook(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        drafts: usize,
+        on_draft: &mut dyn FnMut(&[i32]),
+    ) -> Result<DraftRound, ExecutorError> {
+        self.draft_with_hook(next_token_ids, target_multi, drafts, on_draft, true)
+    }
+
+    fn draft_with_hook(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        drafts: usize,
+        on_draft: &mut dyn FnMut(&[i32]),
+        prompt: bool,
+    ) -> Result<DraftRound, ExecutorError> {
         if drafts == 0 || drafts > MAX_DRAFTS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "draft count must be in 1..={MAX_DRAFTS}"
             )));
         }
-        let mut steps = vec![self.absorb(next_token_ids, target_multi)?];
+        let mut steps = vec![self.absorb_inner(next_token_ids, target_multi, prompt)?];
         let mut tokens = vec![*steps[0].argmax.last().expect("checked rows")];
         on_draft(&tokens);
         for _ in 1..drafts {
             let previous = steps.last().expect("draft steps");
             let last_row = previous.multi_bf16[previous.multi_bf16.len() - HC_WIDTH..].to_vec();
             let previous_token = i64::from(*tokens.last().expect("drafts"));
-            let step = self.step_rows(&[previous_token], &last_row)?;
+            let step = self.step_rows(&[previous_token], &last_row, false)?;
             tokens.push(step.argmax[0]);
             on_draft(&tokens);
             steps.push(step);
@@ -603,8 +630,17 @@ impl<'ctx> MtpDrafter<'ctx> {
         next_token_ids: &[i64],
         target_multi: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
+        self.absorb_inner(next_token_ids, target_multi, true)
+    }
+
+    fn absorb_inner(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        prompt: bool,
+    ) -> Result<DraftStep, ExecutorError> {
         self.executor.rewind(self.request, self.base_position)?;
-        let step = self.step_rows(next_token_ids, target_multi)?;
+        let step = self.step_rows(next_token_ids, target_multi, prompt)?;
         self.base_position = self.executor.committed_position(self.request)?;
         Ok(step)
     }
@@ -813,7 +849,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     fn step_rows_batched(
         &mut self,
         rows: &[(Request, &[i64], TargetMulti<'_>)],
-        prefill: bool,
+        kind: StepKind,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         if rows.is_empty() || rows.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -855,7 +891,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             });
         }
         let glue_seconds = glue_started.elapsed().as_secs_f64();
-        let (output, timing) = match self.executor.step_generation_keep_multi(&batch, prefill) {
+        let (output, timing) = match self
+            .executor
+            .step_generation_inner(&batch, true, false, kind)
+        {
             Ok(stepped) => stepped,
             Err(error) => {
                 for &(request, _, _) in rows {
@@ -904,11 +943,14 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         next_token_ids: &[i64],
         target_multi: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
-        let mut steps = self.absorb_batched(&[DraftBatchInput {
-            request,
-            next_token_ids,
-            target_multi: TargetMulti::Host(target_multi),
-        }])?;
+        let mut steps = self.absorb_with_mode(
+            &[DraftBatchInput {
+                request,
+                next_token_ids,
+                target_multi: TargetMulti::Host(target_multi),
+            }],
+            StepKind::GenerationPrompt,
+        )?;
         Ok(steps.pop().expect("one absorb input"))
     }
 
@@ -919,7 +961,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.absorb_with_mode(inputs, false)
+        self.absorb_with_mode(inputs, StepKind::GenerationDecode)
     }
 
     /// Final-state-only, eager prefill absorb for every listed slot at once.
@@ -927,13 +969,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.absorb_with_mode(inputs, true)
+        self.absorb_with_mode(inputs, StepKind::GenerationPrefill)
     }
 
     fn absorb_with_mode(
         &mut self,
         inputs: &[DraftBatchInput<'_>],
-        prefill: bool,
+        kind: StepKind,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         for input in inputs {
             let base = self.base_positions[input.request.slot_index()];
@@ -944,7 +986,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|input| (input.request, input.next_token_ids, input.target_multi))
             .collect();
-        let steps = self.step_rows_batched(&rows, prefill)?;
+        let steps = self.step_rows_batched(&rows, kind)?;
         for input in inputs {
             self.base_positions[input.request.slot_index()] =
                 self.executor.committed_position(input.request)?;
@@ -961,13 +1003,14 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         target_multi: &[u16],
         drafts: usize,
     ) -> Result<Vec<i32>, ExecutorError> {
-        let mut all = self.draft_batched(
+        let mut all = self.draft_batched_with_mode(
             &[DraftBatchInput {
                 request,
                 next_token_ids,
                 target_multi: TargetMulti::Host(target_multi),
             }],
             drafts,
+            StepKind::GenerationPrompt,
         )?;
         Ok(all.pop().expect("one draft input"))
     }
@@ -980,12 +1023,21 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         inputs: &[DraftBatchInput<'_>],
         draft_count: usize,
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        self.draft_batched_with_mode(inputs, draft_count, StepKind::GenerationDecode)
+    }
+
+    fn draft_batched_with_mode(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        draft_count: usize,
+        kind: StepKind,
+    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
         if draft_count == 0 || draft_count > MAX_DRAFTS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "draft count must be in 1..={MAX_DRAFTS}"
             )));
         }
-        let steps = self.absorb_batched(inputs)?;
+        let steps = self.absorb_with_mode(inputs, kind)?;
         let absorbed = inputs
             .iter()
             .map(|input| input.request)
@@ -1043,7 +1095,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 let previous = self.executor.device_multi_rows(*request)?.last();
                 rows.push((*request, token.as_slice(), TargetMulti::Device(previous)));
             }
-            let steps = self.step_rows_batched(&rows, false)?;
+            let steps = self.step_rows_batched(&rows, StepKind::GenerationDecode)?;
             phases.add_step(&steps[0]);
             for (((request, _), tokens), step) in absorbed.iter().zip(&mut drafts).zip(steps) {
                 tokens.push(step.argmax[0]);
