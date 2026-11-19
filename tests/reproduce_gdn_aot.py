@@ -62,11 +62,14 @@ def main():
         # Triton 3.7.1 reads co_filename for line info. Compile the current function body.
         fn.__code__ = code.replace(co_filename=str(fixture))
         try:
-            return compile_kernel(spec, out, stem)
+            # The Triton cache key omits the source location recorded in the cubin.
+            with patch.dict(os.environ, TRITON_CACHE_DIR=fixture_cache):
+                return compile_kernel(spec, out, stem)
         finally:
             fn.__code__ = code
 
-    with patch.object(build_kernels, "compile_kernel", compile_fixture):
+    with TemporaryDirectory(prefix="gdn-fixture-cache-") as fixture_cache, \
+            patch.object(build_kernels, "compile_kernel", compile_fixture):
         unittest.main(module=None)
 
 

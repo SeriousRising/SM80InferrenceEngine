@@ -93,7 +93,7 @@ Triton emits source paths in PTX, and `ptxas -lineinfo` records source modificat
 
 The GDN fixture hashes came from four worktrees. In particular, the default and batch builds of `gdn_recurrent_prepared` use the same Python source file at different paths and modification times. The [fixture runner](../tests/reproduce_gdn_aot.py) records these inputs by kernel and uses them for line info while compiling the current checkout. It runs the regular tests against the checked-in manifest.
 
-Use the workstation venv at `/home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv`. The build used Triton 3.7.1 and its bundled SM80 `ptxas` 12.8.93. The venv's `lib/python3.12/site-packages/triton/language/standard.py` has Unix mtime `1793567273`. The command below uses Bubblewrap to expose timestamped copies of the current checkout at the four recorded build locations in a private mount namespace. Only the cache and temporary files are writable in that process. The old source trees can be absent.
+Use the workstation venv at `/home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv`. The build used Triton 3.7.1 and its bundled SM80 `ptxas` 12.8.93. The venv's `lib/python3.12/site-packages/triton/language/standard.py` has Unix mtime `1793567273`. The command below uses Bubblewrap to expose timestamped copies of the current checkout at the four recorded build locations in a private mount namespace. Only the cache and temporary files are writable in that process. The old source trees can be absent. The five fixture builds have a separate temporary Triton cache so that ordinary compilation earlier in test discovery cannot supply cubins with different line information.
 
 Run from the worktree root.
 
