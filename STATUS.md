@@ -1,6 +1,33 @@
 # Project status
 
-## 2026-11-18 native engine audit and VM131 trials
+## November 18 native serving on the unlocked CMP 170HX pair
+
+The ordered prompt encoder reduced the median longest interruption to an
+active stream from 525.3 to 21.5 ms during a 184,695-token encode. The long
+encode itself took 551.4 to 561.5 ms. All 18,944 generated IDs matched in the
+56 ordered requests across 8k, 96k and 185k. [Prompt worker and evidence](https://github.com/SeriousRising/SM80InferrenceEngine/pull/38)
+
+Learning an earlier prefix-cache cut allowed the last three of five different
+questions about a 185k document to reach first content in 0.63–0.64 s. The
+first two still took about 137 s apiece. Across all five first submissions the
+sum of first-content waits fell from 683.46 to 275.72 s. Exact repeats rose
+from 0.54 to 0.63 s median. [Learned prefix and measured cost](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40)
+
+The opt-in parallel QSA selector brought cached single-client decode to
+120.6 tokens/s at 96k and 126.7 at 185k, up 6.75–6.89% and 10.50–10.96%
+in matched medians against two fresh stock processes. All five cases at both
+depths were faster against each reference. The 8k and three-client
+whole-request measurements were flat. [Native selector](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41)
+
+On the five-slot serving shape, eliminating stable page-table uploads,
+keeping drafter prefill hidden rows on GPU 1, and reversing the physical GPU
+order each fell below the 3% serving threshold. The device measurements also
+cover PCIe transfer direction, HBM bandwidth, BF16 GEMMs and exact QSA
+selection. [Native experiment report](docs/cmp170-native-2026-11-18.md)
+
+Across the thirty-request replay, the reference and combined changes returned the same 15,360 IDs in 894.08 and 480.79 seconds. The ten 185k requests accounted for 411.69 seconds of the saving. The original serving process passed its cold and cached reply checks at 02:48 UTC on November 19 on port 18420. [Handoff receipt](baselines/2026-11-18-cmp170-handoff.json)
+
+## Earlier November 18 audit and VM131 trials
 
 On the workstation, changing the SHA-256 implementation cut median parse and validation of the archived rank-0 package from 616.1 to 411.9 ms with software hashing. The full rank-1 mock load took 92.2–99.0 s before and 66.0–75.6 s after, with the same 619 uploads. A separate range-owner index saved a median 5.9 ms per paired rank-0 run with software hashing and gave no gain on the small package. It was dropped. On the VM131 serving package, which uses software hashing, seven pairs gave 680.9 to 639.6 ms, a 6.1% reduction in the median. On both GPUs, the complete native service reached readiness in 480 and 471 s with the reference and 447 and 459 s with the digest change. Checks ran every 3 s. Each build served an identical 64-token smoke test. [Audit and experiment](docs/native-engine-audit-2026-11-18.md) · [Raw CPU timings](baselines/2026-11-18-package-validation.json)
 

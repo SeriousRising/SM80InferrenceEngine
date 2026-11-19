@@ -1,0 +1,3557 @@
+{
+  "source": "6a54e927289decd982fd08c91818198b6df321c2",
+  "reference_source": "2b11946a81a405d7c8de23b53856022d36b4b5c0",
+  "method": "Each trial replays a graph of 20 complete selections on a single physical card. For each case, arm order alternates over seven paired trials. The candidate times all tile, merge and pack launches with reusable scratch. The program poisons outputs, validates eager and captured writes, and checks outputs after every timed replay. Times are microseconds per complete selector call. Real inputs come from all QSA layers in both targets and the drafter. No model tensors are in this receipt.",
+  "workspace": "Scratch counts include both ping-pong buffers across all active rows. For the isolated replay, tree size is chosen from the largest active position. Static native graph buckets may perform different work.",
+  "native_score_distribution": {
+    "rows": 549,
+    "checked_packed_prefix": 2048,
+    "buckets": [
+      {
+        "depth": 8300,
+        "rank": 0,
+        "n": 90,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1.0,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 1623,
+            "median": 2020.0,
+            "max": 2092
+          },
+          "12": {
+            "min": 95,
+            "median": 226.5,
+            "max": 390
+          },
+          "16": {
+            "min": 6,
+            "median": 14.0,
+            "max": 33
+          }
+        }
+      },
+      {
+        "depth": 8300,
+        "rank": 26,
+        "n": 90,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1.0,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 1346,
+            "median": 1951.5,
+            "max": 2095
+          },
+          "12": {
+            "min": 80,
+            "median": 225.0,
+            "max": 383
+          },
+          "16": {
+            "min": 4,
+            "median": 15.0,
+            "max": 31
+          }
+        }
+      },
+      {
+        "depth": 8300,
+        "rank": 48,
+        "n": 3,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 1980,
+            "median": 1995,
+            "max": 2021
+          },
+          "12": {
+            "min": 184,
+            "median": 197,
+            "max": 198
+          },
+          "16": {
+            "min": 14,
+            "median": 14,
+            "max": 15
+          }
+        }
+      },
+      {
+        "depth": 96000,
+        "rank": 0,
+        "n": 90,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1.0,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 9644,
+            "median": 21208.5,
+            "max": 23935
+          },
+          "12": {
+            "min": 247,
+            "median": 444.0,
+            "max": 809
+          },
+          "16": {
+            "min": 12,
+            "median": 28.0,
+            "max": 41
+          }
+        }
+      },
+      {
+        "depth": 96000,
+        "rank": 26,
+        "n": 90,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1.0,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 635,
+            "median": 17017.5,
+            "max": 24028
+          },
+          "12": {
+            "min": 256,
+            "median": 405.0,
+            "max": 679
+          },
+          "16": {
+            "min": 13,
+            "median": 27.0,
+            "max": 67
+          }
+        }
+      },
+      {
+        "depth": 96000,
+        "rank": 48,
+        "n": 3,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 23387,
+            "median": 23572,
+            "max": 23681
+          },
+          "12": {
+            "min": 296,
+            "median": 318,
+            "max": 342
+          },
+          "16": {
+            "min": 26,
+            "median": 31,
+            "max": 35
+          }
+        }
+      },
+      {
+        "depth": 184500,
+        "rank": 0,
+        "n": 90,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1.0,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 20716,
+            "median": 38457.5,
+            "max": 45998
+          },
+          "12": {
+            "min": 254,
+            "median": 463.5,
+            "max": 858
+          },
+          "16": {
+            "min": 15,
+            "median": 27.0,
+            "max": 48
+          }
+        }
+      },
+      {
+        "depth": 184500,
+        "rank": 26,
+        "n": 90,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1.0,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 618,
+            "median": 29678.0,
+            "max": 46138
+          },
+          "12": {
+            "min": 258,
+            "median": 428.0,
+            "max": 847
+          },
+          "16": {
+            "min": 16,
+            "median": 27.0,
+            "max": 59
+          }
+        }
+      },
+      {
+        "depth": 184500,
+        "rank": 48,
+        "n": 3,
+        "total_nonfinite": 0,
+        "rows_with_tie_beyond_k": 0,
+        "equal_to_cut": {
+          "min": 1,
+          "median": 1,
+          "max": 1
+        },
+        "candidates_in_cut_bucket": {
+          "8": {
+            "min": 43588,
+            "median": 43972,
+            "max": 44201
+          },
+          "12": {
+            "min": 361,
+            "median": 468,
+            "max": 527
+          },
+          "16": {
+            "min": 18,
+            "median": 26,
+            "max": 31
+          }
+        }
+      }
+    ]
+  },
+  "device": {
+    "0": {
+      "summed_layer_medians": [
+        {
+          "depth_bucket": 8300,
+          "rank_first_layer": 0,
+          "matched_layer_sums_us": [
+            [312.576, 256.819],
+            [267.93, 220.16],
+            [246.221, 202.496]
+          ],
+          "median_paired_change_pct": -17.829
+        },
+        {
+          "depth_bucket": 8300,
+          "rank_first_layer": 26,
+          "matched_layer_sums_us": [
+            [246.477, 202.752],
+            [246.528, 202.752],
+            [246.477, 202.803]
+          ],
+          "median_paired_change_pct": -17.74
+        },
+        {
+          "depth_bucket": 8300,
+          "rank_first_layer": 48,
+          "matched_layer_sums_us": [
+            [40.858, 33.792],
+            [40.858, 33.741],
+            [40.909, 33.741]
+          ],
+          "median_paired_change_pct": -17.419
+        },
+        {
+          "depth_bucket": 96000,
+          "rank_first_layer": 0,
+          "matched_layer_sums_us": [
+            [741.274, 315.136],
+            [740.506, 315.238],
+            [741.222, 315.085]
+          ],
+          "median_paired_change_pct": -57.487
+        },
+        {
+          "depth_bucket": 96000,
+          "rank_first_layer": 26,
+          "matched_layer_sums_us": [
+            [740.608, 314.931],
+            [740.864, 315.085],
+            [740.966, 315.136]
+          ],
+          "median_paired_change_pct": -57.471
+        },
+        {
+          "depth_bucket": 96000,
+          "rank_first_layer": 48,
+          "matched_layer_sums_us": [
+            [122.88, 52.122],
+            [122.88, 52.173],
+            [122.88, 52.122]
+          ],
+          "median_paired_change_pct": -57.583
+        },
+        {
+          "depth_bucket": 184500,
+          "rank_first_layer": 0,
+          "matched_layer_sums_us": [
+            [1062.042, 492.237],
+            [1062.4, 492.339],
+            [1062.707, 492.237]
+          ],
+          "median_paired_change_pct": -53.658
+        },
+        {
+          "depth_bucket": 184500,
+          "rank_first_layer": 26,
+          "matched_layer_sums_us": [
+            [1062.605, 492.39],
+            [1062.298, 492.186],
+            [1062.605, 492.339]
+          ],
+          "median_paired_change_pct": -53.667
+        },
+        {
+          "depth_bucket": 184500,
+          "rank_first_layer": 48,
+          "matched_layer_sums_us": [
+            [176.333, 58.317],
+            [176.282, 58.368],
+            [176.23, 58.317]
+          ],
+          "median_paired_change_pct": -66.909
+        }
+      ],
+      "trials": [
+        {
+          "case": "depth-8300-rank0-sample1/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [52.3776, 52.8896, 52.0704, 52.1216, 52.1216, 52.0704, 52.5824],
+          "parallel_us": [42.8544, 43.2128, 42.752, 42.8032, 42.8032, 42.8032, 42.8544],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [52.1216, 52.0704, 52.0704, 52.0192, 52.0704, 52.0704, 52.0192],
+          "parallel_us": [42.8544, 42.8032, 42.8544, 42.8032, 42.8544, 42.8032, 42.8032],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [52.1216, 52.0704, 52.1216, 52.0704, 52.0192, 52.0704, 52.0192],
+          "parallel_us": [43.6736, 42.8544, 42.8032, 42.8032, 42.752, 42.8032, 42.8032],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [52.1728, 52.1728, 52.0704, 52.0704, 52.0704, 52.0192, 52.736],
+          "parallel_us": [42.8032, 42.8032, 43.6736, 42.8032, 42.8032, 42.752, 42.8032],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [52.1216, 52.5824, 52.1216, 52.0704, 52.3264, 52.1216, 52.0192],
+          "parallel_us": [42.8032, 42.8032, 43.2128, 43.5712, 42.8032, 42.8032, 42.8032],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [52.1216, 52.0192, 52.1216, 52.1216, 52.1216, 52.0704, 52.0704],
+          "parallel_us": [42.752, 42.8032, 42.8032, 42.8032, 42.8032, 42.752, 42.8032],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [52.1216, 52.0704, 52.0192, 52.1728, 51.968, 52.0192, 52.0704],
+          "parallel_us": [42.8032, 42.8032, 42.8032, 42.8032, 42.8032, 42.8544, 42.8544],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [52.0704, 52.0192, 52.0192, 52.0192, 52.0192, 52.0192, 47.4624],
+          "parallel_us": [42.8032, 42.752, 43.3152, 42.8032, 42.752, 42.8032, 34.4064],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.6256, 40.9088, 41.7792, 40.8576, 40.9088, 40.8576, 40.8576],
+          "parallel_us": [33.6896, 33.5872, 33.6384, 33.6896, 33.6384, 33.8432, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.0112, 41.6256, 40.96, 40.96, 41.7792, 40.96, 41.1136],
+          "parallel_us": [33.6384, 34.56, 33.6896, 33.6384, 33.6384, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [40.96, 40.8576, 40.96, 40.96, 40.9088, 40.9088, 40.8576],
+          "parallel_us": [33.6896, 33.6384, 33.6896, 33.6384, 33.6384, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.0112, 40.9088, 42.4448, 42.3936, 41.9328, 40.96, 41.0112],
+          "parallel_us": [34.4064, 33.6384, 33.6384, 33.6896, 33.6384, 33.6384, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0624, 40.96, 40.96, 41.0112, 41.2672, 41.0112, 41.0112],
+          "parallel_us": [34.4576, 33.6384, 33.6896, 33.7408, 33.7408, 33.7408, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0112, 41.0112, 40.96, 40.96, 41.0112, 40.96, 41.6768],
+          "parallel_us": [33.792, 33.7408, 33.6896, 33.6896, 33.6896, 33.6896, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.7792, 40.9088, 40.9088, 40.9088, 40.8576, 40.9088, 40.8064],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 33.6384, 34.048, 33.536, 33.5872],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.9088, 40.9088, 41.5744, 41.1136, 41.1648, 41.1136, 41.0624],
+          "parallel_us": [34.1504, 33.6384, 33.8432, 33.8432, 33.8432, 33.8432, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.1648, 41.0624, 41.1136, 41.0624, 41.9328, 41.0624, 41.1136],
+          "parallel_us": [33.8944, 33.792, 33.792, 33.792, 33.8432, 33.792, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0624, 41.0624, 41.0624, 41.0624, 41.1136, 41.0624, 41.0624],
+          "parallel_us": [33.792, 33.792, 33.7408, 33.7408, 33.792, 33.792, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [42.4448, 41.0624, 41.1136, 41.1136, 41.1136, 41.1648, 41.1136],
+          "parallel_us": [33.8944, 33.8944, 33.792, 33.792, 33.792, 33.792, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.1648, 41.0112, 41.8816, 41.1136, 41.1648, 41.0624, 41.0624],
+          "parallel_us": [33.8432, 33.7408, 33.8432, 33.7408, 33.792, 33.792, 34.2016],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.1648, 41.1136, 41.0624, 41.0624, 41.0624, 41.0624, 41.0624],
+          "parallel_us": [33.8432, 33.8432, 33.9456, 33.792, 33.792, 33.792, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.0624, 41.0112, 41.1136, 41.0112, 41.1136, 41.0624, 41.0624],
+          "parallel_us": [33.8432, 33.792, 33.792, 33.792, 33.792, 33.792, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.0624, 41.0624, 41.1136, 41.0112, 41.0624, 41.1136, 41.0624],
+          "parallel_us": [33.8432, 33.7408, 33.8432, 33.792, 33.7408, 33.792, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.1648, 41.1136, 41.1136, 41.0624, 41.0624, 41.0624, 41.0112],
+          "parallel_us": [33.792, 33.7408, 33.792, 33.792, 33.792, 33.792, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.1136, 41.0624, 41.0624, 41.1136, 41.1136, 41.1136, 41.1136],
+          "parallel_us": [33.792, 33.792, 33.7408, 33.792, 33.7408, 33.792, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.1136, 41.1136, 41.0624, 41.1136, 41.0624, 41.0624, 41.472],
+          "parallel_us": [33.792, 33.792, 33.792, 33.792, 33.8944, 33.792, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.1136, 41.0624, 41.0624, 41.0624, 41.0624, 41.0624, 41.0112],
+          "parallel_us": [33.792, 33.7408, 33.792, 33.7408, 33.7408, 33.792, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.1136, 41.1648, 41.0624, 41.0624, 41.0624, 41.0624, 41.0624],
+          "parallel_us": [33.792, 33.792, 33.792, 33.8432, 33.792, 33.792, 34.4064],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.1648, 41.216, 41.1136, 41.0624, 41.0112, 41.0624, 41.0112],
+          "parallel_us": [33.8432, 33.792, 33.792, 33.792, 33.792, 33.792, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.1648, 41.2672, 41.0624, 41.4208, 41.1136, 41.0624, 41.0624],
+          "parallel_us": [33.8432, 34.1504, 33.792, 33.792, 33.7408, 33.7408, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0624, 41.0624, 41.0112, 41.1136, 41.0112, 41.0624, 41.1136],
+          "parallel_us": [33.792, 34.5088, 33.7408, 33.792, 33.792, 33.7408, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.1648, 41.1136, 41.0624, 41.1136, 41.1136, 41.0624, 41.0112],
+          "parallel_us": [33.792, 33.792, 33.792, 33.7408, 33.792, 33.6896, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.1136, 41.0624, 41.0624, 41.1136, 41.1136, 41.0624, 41.0624],
+          "parallel_us": [33.792, 34.2016, 33.8432, 33.792, 33.792, 33.792, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0624, 41.1136, 41.1136, 41.0624, 41.0112, 41.0112, 40.96],
+          "parallel_us": [33.8432, 33.7408, 33.792, 33.8432, 33.7408, 33.792, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.1648, 41.2672, 41.0624, 41.0112, 41.0112, 41.1136, 41.0624],
+          "parallel_us": [33.8432, 34.3552, 33.792, 33.792, 33.792, 33.7408, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.1648, 41.1136, 41.0624, 41.0624, 41.6768, 41.1136, 41.0624],
+          "parallel_us": [34.4576, 33.792, 33.792, 33.8432, 33.792, 33.8432, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank48-sample1/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [40.8576, 40.8576, 40.8064, 40.8576, 40.8576, 40.8576, 40.9088],
+          "parallel_us": [33.7408, 33.792, 33.792, 34.56, 33.8944, 33.6896, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "depth-8300-rank48-sample2/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [8381],
+          "reference_us": [40.9088, 40.8576, 40.8576, 40.8576, 40.9088, 40.8576, 40.8576],
+          "parallel_us": [33.792, 33.7408, 33.7408, 33.7408, 33.7408, 33.7408, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "depth-8300-rank48-sample3/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [8382],
+          "reference_us": [40.9088, 40.9088, 40.8576, 40.9088, 40.8576, 40.9088, 40.96],
+          "parallel_us": [33.792, 33.792, 33.7408, 33.7408, 33.7408, 33.792, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.5968, 123.5456, 123.392, 123.4944, 123.5456, 123.4432, 123.4944],
+          "parallel_us": [52.5824, 52.48, 52.6336, 52.48, 52.48, 52.4288, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.4944, 123.4432, 123.5968, 123.4432, 123.392, 123.4432, 123.4432],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.6336, 53.1968, 52.5824, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [124.2624, 123.648, 123.392, 123.5456, 123.4944, 123.4432, 123.4944],
+          "parallel_us": [52.6336, 52.6336, 52.5312, 52.48, 52.48, 52.48, 52.5824],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.8528, 123.8016, 123.8016, 123.7504, 124.6208, 123.904, 123.904],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.4288, 52.5312, 52.5312, 52.5824],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.4944, 123.4944, 124.8256, 123.4944, 123.4944, 123.4432, 123.5456],
+          "parallel_us": [52.5312, 52.48, 52.48, 52.5312, 52.48, 52.5824, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.5968, 123.4432, 124.2624, 123.4432, 123.4944, 123.4944, 123.5456],
+          "parallel_us": [52.5824, 52.5312, 52.48, 52.48, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.4944, 123.4944, 123.648, 123.4432, 123.392, 123.392, 123.4432],
+          "parallel_us": [52.48, 52.4288, 52.48, 52.5824, 52.4288, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.392, 123.4432, 123.392, 123.392, 123.5456, 123.4944, 123.4432],
+          "parallel_us": [52.5312, 52.8384, 52.48, 52.5312, 52.8896, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.5968, 123.5456, 123.4432, 123.5968, 123.5456, 123.4432, 123.5456],
+          "parallel_us": [52.48, 52.5312, 53.1968, 52.5824, 52.5312, 52.8384, 52.5824],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.5456, 123.3408, 123.3408, 123.3408, 123.3408, 123.2384, 123.136],
+          "parallel_us": [52.5312, 52.48, 52.736, 52.5312, 52.48, 52.6336, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.3408, 123.392, 123.3408, 123.2384, 123.2384, 123.4432, 123.3408],
+          "parallel_us": [52.5312, 52.6336, 52.5824, 52.5824, 53.248, 52.5824, 52.6336],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.4432, 123.648, 123.4432, 123.2896, 123.3408, 123.392, 123.392],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.5824, 52.48, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.3408, 123.2896, 123.392, 123.3408, 123.8016, 123.3408, 123.2896],
+          "parallel_us": [52.48, 52.48, 52.48, 52.48, 52.5824, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.5456, 123.648, 123.4944, 123.5968, 123.4944, 123.5968, 124.0576],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.48, 52.48, 52.5312, 52.5824],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.648, 123.648, 123.648, 123.8016, 123.4432, 123.4432, 123.4944],
+          "parallel_us": [52.5824, 52.5824, 52.48, 52.5824, 52.5312, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.648, 123.6992, 123.5456, 123.5968, 123.5968, 123.4944, 123.5456],
+          "parallel_us": [52.6336, 52.5312, 52.48, 52.5312, 52.48, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.5968, 123.5456, 123.4944, 123.5456, 123.648, 123.648, 123.5456],
+          "parallel_us": [52.5824, 52.48, 52.48, 52.48, 52.5824, 52.4288, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.6992, 123.4944, 123.4944, 123.4432, 123.4944, 123.3408, 123.3408],
+          "parallel_us": [52.48, 52.8896, 52.5312, 52.5824, 52.48, 52.5312, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.5456, 123.4432, 123.392, 123.2896, 123.3408, 123.392, 123.4432],
+          "parallel_us": [52.4288, 52.5312, 52.48, 52.48, 52.5824, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.5456, 123.4432, 123.5456, 123.392, 123.3408, 123.4944, 123.392],
+          "parallel_us": [52.8896, 52.48, 52.5824, 52.4288, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.392, 123.3408, 123.392, 123.392, 123.4944, 123.3408, 124.672],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.48, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.4432, 123.5968, 123.3408, 123.4944, 123.4432, 123.4944, 123.4432],
+          "parallel_us": [52.48, 52.5312, 52.48, 52.4288, 52.6336, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.4432, 123.392, 123.3408, 123.392, 123.3408, 123.4944, 123.4432],
+          "parallel_us": [52.48, 52.48, 52.5824, 52.4288, 52.48, 52.48, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.4944, 123.5456, 123.5456, 124.3136, 123.5456, 123.392, 123.392],
+          "parallel_us": [52.5312, 52.5312, 53.4016, 52.7872, 52.5824, 52.5312, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.5456, 123.8016, 123.4944, 123.4432, 123.4432, 123.4432, 123.5968],
+          "parallel_us": [52.5312, 52.48, 52.48, 52.4288, 52.48, 52.3776, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.5456, 123.5456, 123.5456, 123.4432, 123.4432, 124.16, 123.3408],
+          "parallel_us": [52.6336, 52.5824, 52.5312, 52.5824, 52.48, 52.4288, 53.2992],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.4944, 123.3408, 123.4432, 123.8528, 123.3408, 123.392, 123.4432],
+          "parallel_us": [52.5824, 52.48, 52.5824, 52.4288, 52.48, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.5456, 123.5456, 123.4432, 123.3408, 123.3408, 123.3408, 123.4944],
+          "parallel_us": [52.48, 52.5312, 52.48, 52.5824, 52.5312, 52.5824, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.5968, 123.4432, 124.2112, 123.4432, 123.392, 123.3408, 123.392],
+          "parallel_us": [52.5824, 52.5824, 52.48, 52.48, 52.48, 52.5824, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.5968, 123.5456, 123.4432, 123.3408, 123.4944, 123.4432, 123.4944],
+          "parallel_us": [52.5312, 52.5824, 52.5824, 52.48, 52.5312, 52.48, 52.5824],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.5456, 123.392, 123.3408, 123.4944, 123.5456, 123.4432, 123.4944],
+          "parallel_us": [52.48, 52.5824, 52.48, 52.48, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.648, 123.4432, 123.5456, 123.5456, 123.4432, 123.5456, 123.5968],
+          "parallel_us": [52.7872, 52.5312, 52.5824, 52.48, 52.48, 52.48, 52.6336],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.4944, 123.5456, 123.4944, 123.4944, 123.4944, 123.5456, 123.5968],
+          "parallel_us": [52.6336, 52.48, 52.5824, 52.5824, 52.5824, 52.5824, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.4944, 123.648, 123.4432, 123.4944, 123.5456, 123.2896, 123.392],
+          "parallel_us": [52.5312, 52.5824, 52.5312, 52.5312, 52.5312, 52.5824, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.4944, 123.5968, 123.5456, 123.5456, 123.4944, 123.4432, 123.4432],
+          "parallel_us": [52.5824, 52.48, 52.5312, 52.48, 52.48, 52.48, 52.5824],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [123.5968, 123.4432, 123.4944, 123.392, 123.5456, 123.392, 123.392],
+          "parallel_us": [52.9408, 52.5312, 52.5312, 52.48, 52.6336, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank48-sample1/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [122.88, 122.88, 122.9824, 122.88, 122.8288, 122.8288, 122.7776],
+          "parallel_us": [52.1728, 52.1728, 52.1216, 52.224, 52.1216, 52.1216, 52.1216],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "depth-96000-rank48-sample2/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [96137],
+          "reference_us": [122.9312, 122.9824, 122.88, 123.0336, 122.88, 122.8288, 122.88],
+          "parallel_us": [52.1728, 52.1216, 52.1728, 52.1728, 52.1216, 52.1216, 52.1728],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "depth-96000-rank48-sample3/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [96138],
+          "reference_us": [122.9312, 122.88, 123.0848, 122.88, 122.7776, 122.7776, 122.6752],
+          "parallel_us": [52.1216, 52.0704, 52.1216, 52.1216, 52.0192, 51.968, 52.1216],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.2816, 176.2304, 176.2304, 176.1792, 176.1792, 176.2816, 176.2816],
+          "parallel_us": [81.9712, 81.8688, 82.7904, 82.5344, 81.92, 81.92, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.2032, 176.9984, 176.9472, 177.2032, 177.0496, 176.9984, 177.152],
+          "parallel_us": [82.0736, 82.1248, 82.0736, 82.0736, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.2544, 177.152, 177.2544, 177.1008, 177.2032, 177.2032, 177.152],
+          "parallel_us": [82.1248, 82.0736, 82.1248, 82.0224, 82.688, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.2032, 177.152, 177.152, 177.152, 177.1008, 177.1008, 177.152],
+          "parallel_us": [82.176, 82.0736, 82.0224, 82.4832, 82.0224, 81.9712, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.3056, 177.152, 177.152, 176.9984, 177.152, 177.152, 177.1008],
+          "parallel_us": [82.0736, 82.176, 82.0224, 82.0224, 81.9712, 81.92, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.2544, 177.3056, 177.2544, 177.2032, 177.152, 177.2032, 177.2544],
+          "parallel_us": [82.0736, 82.0736, 82.432, 82.0224, 82.0224, 82.0224, 82.176],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [177.2032, 177.5616, 176.9984, 177.0496, 176.9984, 176.9472, 177.1008],
+          "parallel_us": [82.0736, 82.176, 82.5856, 81.9712, 82.0736, 81.9712, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.9984, 178.688, 176.9472, 176.896, 176.9984, 176.9472, 176.9472],
+          "parallel_us": [82.0224, 82.0736, 82.0224, 82.0224, 82.0224, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.9472, 177.0496, 177.1008, 176.9984, 176.8448, 176.9472, 177.0496],
+          "parallel_us": [82.0736, 82.0736, 82.0224, 81.9712, 82.0736, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [177.2032, 177.1008, 177.152, 177.2032, 177.2032, 177.0496, 177.7152],
+          "parallel_us": [82.1248, 82.432, 82.1248, 82.0736, 82.0224, 82.0224, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [177.0496, 177.0496, 176.9984, 176.9472, 176.9472, 177.0496, 176.9984],
+          "parallel_us": [82.0224, 82.0224, 82.0224, 82.176, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [177.0496, 177.8176, 177.2032, 177.2544, 178.0736, 177.152, 177.2032],
+          "parallel_us": [81.9712, 82.0224, 82.0736, 82.176, 82.0224, 82.0224, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.2032, 177.3056, 177.2032, 177.3568, 177.3568, 177.4592, 176.9984],
+          "parallel_us": [82.0224, 82.0736, 82.0736, 82.0736, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.152, 177.152, 177.1008, 176.9984, 178.8416, 177.1008, 177.1008],
+          "parallel_us": [82.8928, 82.1248, 82.0224, 82.0224, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.152, 176.9984, 176.9472, 176.9472, 177.1008, 176.8448, 177.5104],
+          "parallel_us": [82.0736, 82.0736, 81.9712, 82.0224, 81.9712, 82.0224, 81.92],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.9984, 177.152, 176.9984, 177.0496, 177.0496, 177.0496, 177.152],
+          "parallel_us": [82.0224, 82.0224, 82.0736, 82.1248, 82.0736, 82.0736, 82.176],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.2544, 177.3056, 177.2032, 177.0496, 177.0496, 177.0496, 177.152],
+          "parallel_us": [82.0736, 82.5856, 82.0224, 82.9952, 82.0736, 82.0224, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.408, 177.1008, 177.1008, 177.1008, 177.2032, 176.9984, 177.2032],
+          "parallel_us": [82.0224, 82.0224, 82.8928, 82.0224, 82.0224, 81.9712, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.1008, 176.896, 176.9984, 177.2032, 177.2032, 177.1008, 176.9984],
+          "parallel_us": [82.944, 82.1248, 82.1248, 81.9712, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.2032, 177.2544, 177.0496, 177.1008, 177.0496, 177.1008, 177.9712],
+          "parallel_us": [82.0736, 82.0224, 82.0224, 82.0224, 82.0736, 82.1248, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.9984, 176.896, 176.9984, 176.9472, 177.1008, 177.152, 177.0496],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0736, 82.0736, 82.1248, 82.176],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.152, 177.0496, 177.0496, 176.9984, 178.0224, 177.92, 177.152],
+          "parallel_us": [82.0224, 81.9712, 82.0224, 82.0736, 82.0736, 82.7392, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.152, 177.664, 177.2032, 177.152, 177.2032, 177.152, 177.1008],
+          "parallel_us": [82.0224, 82.0224, 82.0224, 82.1248, 82.0224, 82.0224, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [177.3568, 177.152, 177.2032, 177.1008, 177.1008, 176.9472, 177.1008],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0224, 82.0736, 82.1248, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [177.1008, 177.3056, 177.3056, 177.1008, 177.1008, 177.2032, 177.152],
+          "parallel_us": [82.4832, 82.0736, 82.0224, 82.5856, 82.0736, 82.0224, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.9984, 176.9472, 177.1008, 176.8448, 176.896, 176.9472, 176.9472],
+          "parallel_us": [82.0224, 81.9712, 81.9712, 82.0736, 82.0224, 82.0736, 81.9712],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.9472, 176.9472, 176.7936, 176.9472, 177.152, 176.896, 176.896],
+          "parallel_us": [82.1248, 82.1248, 82.1248, 82.0224, 81.9712, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [177.2544, 177.152, 177.0496, 176.9472, 177.1008, 177.1008, 177.3056],
+          "parallel_us": [82.176, 82.0224, 82.0224, 82.0224, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [177.2544, 177.3056, 177.152, 177.3568, 177.152, 177.1008, 177.1008],
+          "parallel_us": [82.944, 81.92, 82.0224, 82.0224, 82.0224, 82.1248, 82.176],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.9472, 176.9984, 176.9472, 176.9472, 176.9984, 177.0496, 177.664],
+          "parallel_us": [82.0224, 82.0224, 82.1248, 82.0224, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.4592, 177.408, 177.2544, 177.152, 177.2544, 177.1008, 177.2544],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0224, 82.0736, 82.1248, 82.176],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.152, 176.9984, 177.8688, 177.1008, 176.896, 177.8688, 176.9984],
+          "parallel_us": [82.0224, 82.176, 82.1248, 82.5344, 81.9712, 81.9712, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.2032, 177.408, 177.2544, 177.2544, 177.2032, 177.0496, 177.1008],
+          "parallel_us": [82.0224, 82.0224, 82.0736, 82.0736, 81.9712, 82.0224, 81.9712],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.1008, 176.8448, 176.9472, 176.9472, 176.9472, 176.9984, 176.896],
+          "parallel_us": [82.0736, 82.0736, 82.0224, 82.432, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.9984, 176.9984, 176.9984, 176.8448, 176.7936, 176.8448, 177.3568],
+          "parallel_us": [82.0224, 82.0224, 82.0224, 82.0224, 81.9712, 82.8416, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.1008, 176.9984, 176.896, 177.152, 177.2032, 177.7664, 177.0496],
+          "parallel_us": [82.0736, 82.0224, 82.0736, 82.0224, 82.0736, 82.0224, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank48-sample1/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [184730],
+          "reference_us": [176.896, 176.384, 176.3328, 176.3328, 176.2304, 176.2816, 176.1792],
+          "parallel_us": [58.368, 58.3168, 58.3168, 58.3168, 58.368, 58.3168, 58.4192],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "depth-184500-rank48-sample2/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [184731],
+          "reference_us": [176.2304, 176.2816, 176.2816, 176.1792, 176.1792, 176.2816, 176.3328],
+          "parallel_us": [58.368, 58.3168, 58.3168, 58.3168, 58.4192, 58.7776, 58.8288],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "depth-184500-rank48-sample3/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [184732],
+          "reference_us": [176.2304, 176.2304, 177.1008, 176.1792, 176.3328, 176.2304, 176.6912],
+          "parallel_us": [58.3168, 58.2656, 58.3168, 58.3168, 58.4192, 58.3168, 58.3168],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-random-t8380-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [41.6768, 40.9088, 40.9088, 40.9088, 40.8576, 40.9088, 40.9088],
+          "parallel_us": [33.792, 34.6624, 34.0992, 33.7408, 33.6896, 33.6896, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t8380-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [40.96, 40.96, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088],
+          "parallel_us": [33.792, 33.792, 33.7408, 33.7408, 33.7408, 33.7408, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "synthetic-equal-t8380-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [40.704, 40.6528, 40.6528, 40.6528, 40.704, 40.6528, 40.6528],
+          "parallel_us": [33.7408, 33.7408, 33.7408, 33.7408, 33.7408, 33.6896, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "synthetic-random-t96136-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [123.0848, 123.0848, 123.0848, 123.0848, 123.0848, 123.0848, 123.0848],
+          "parallel_us": [52.2752, 52.1216, 52.1216, 52.1216, 52.0704, 52.1728, 52.1216],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t96136-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [123.3408, 123.2384, 123.392, 123.2384, 123.2384, 123.1872, 123.2896],
+          "parallel_us": [52.0704, 52.1216, 52.1216, 52.224, 52.224, 52.224, 52.1216],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "synthetic-equal-t96136-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [293.5296, 293.3248, 293.0688, 293.1712, 293.2736, 293.2224, 293.2224],
+          "parallel_us": [52.1216, 52.0704, 51.968, 51.968, 52.1216, 51.9168, 52.5824],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "synthetic-random-t184722-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [184722],
+          "reference_us": [176.4864, 176.4864, 176.4864, 176.5888, 176.4864, 176.4352, 176.5376],
+          "parallel_us": [58.3168, 58.3168, 58.3168, 58.2144, 58.1632, 58.1632, 58.2144],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t184722-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [184722],
+          "reference_us": [176.7936, 176.7424, 176.6912, 176.6912, 176.7424, 176.7424, 176.9984],
+          "parallel_us": [58.2144, 58.2656, 58.2144, 58.2144, 58.2144, 58.2656, 58.2144],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-equal-t184722-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [184722],
+          "reference_us": [611.1744, 611.0208, 610.7648, 611.1744, 611.2256, 611.2256, 611.1744],
+          "parallel_us": [58.2144, 58.2144, 58.2656, 58.3168, 58.368, 58.2656, 58.368],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-random-t8380-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.1648, 41.1136, 41.1136, 41.0624, 41.1648, 41.1136, 41.0624],
+          "parallel_us": [33.792, 33.7408, 33.7408, 33.6896, 33.6896, 33.6896, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t8380-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.1648, 41.1648, 41.1648, 41.1648, 41.1648, 41.1136, 41.1136],
+          "parallel_us": [33.792, 33.792, 33.7408, 33.7408, 33.7408, 33.7408, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "synthetic-equal-t8380-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.0624, 41.0624, 41.0112, 41.0112, 41.0112, 41.0112, 41.0112],
+          "parallel_us": [33.7408, 33.7408, 33.7408, 33.7408, 33.7408, 33.7408, 33.7408],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "synthetic-random-t96136-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.8016, 123.6992, 123.6992, 123.648, 123.5968, 123.7504, 123.6992],
+          "parallel_us": [52.6848, 52.5312, 52.48, 52.48, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t96136-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.8016, 123.7504, 123.648, 124.2624, 123.8016, 123.8016, 123.8016],
+          "parallel_us": [52.48, 52.5312, 52.48, 52.5312, 52.48, 52.5824, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "synthetic-equal-t96136-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [295.1168, 295.2704, 295.1168, 295.5264, 295.3728, 295.424, 295.3728],
+          "parallel_us": [52.48, 52.48, 52.48, 52.48, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "synthetic-random-t184722-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [184722, 184723, 184724, 184725, 184726],
+          "reference_us": [177.4592, 177.408, 177.4592, 177.408, 177.408, 177.3568, 177.3568],
+          "parallel_us": [82.0736, 82.0224, 82.0224, 81.9712, 82.0224, 81.9712, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t184722-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [184722, 184723, 184724, 184725, 184726],
+          "reference_us": [178.5344, 177.8176, 177.8176, 177.8176, 177.664, 177.7152, 177.7664],
+          "parallel_us": [82.0224, 82.0736, 82.0736, 81.9712, 82.688, 81.9712, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "synthetic-equal-t184722-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [184722, 184723, 184724, 184725, 184726],
+          "reference_us": [613.2224, 613.2224, 613.2224, 613.632, 613.3248, 613.2736, 612.9152],
+          "parallel_us": [82.0736, 82.0736, 82.8928, 82.0736, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "synthetic-random-t8380-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [8380, 8381, 8382, 8383, 8384, 8385, 8386, 8387, 8388, 8389, 8390, 8391, 8392, 8393, 8394],
+          "reference_us": [41.3184, 41.2672, 41.216, 41.3184, 41.216, 41.2672, 41.216],
+          "parallel_us": [33.9968, 33.9456, 33.9456, 33.9456, 33.9456, 33.9968, 33.8944],
+          "parallel_launches": 2,
+          "scratch_bytes": [737280, 122880]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t8380-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [8380, 8381, 8382, 8383, 8384, 8385, 8386, 8387, 8388, 8389, 8390, 8391, 8392, 8393, 8394],
+          "reference_us": [41.3184, 41.2672, 41.2672, 41.2672, 41.2672, 41.2672, 41.2672],
+          "parallel_us": [33.9968, 33.9456, 33.9968, 33.8944, 33.9456, 33.9456, 33.9456],
+          "parallel_launches": 2,
+          "scratch_bytes": [737280, 122880]
+        },
+        {
+          "case": "synthetic-equal-t8380-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [8380, 8381, 8382, 8383, 8384, 8385, 8386, 8387, 8388, 8389, 8390, 8391, 8392, 8393, 8394],
+          "reference_us": [41.1136, 41.0624, 41.0624, 41.1136, 41.0624, 41.0624, 41.0624],
+          "parallel_us": [33.9968, 33.9456, 33.9456, 33.9456, 33.9968, 33.9456, 33.9456],
+          "parallel_launches": 2,
+          "scratch_bytes": [737280, 122880]
+        },
+        {
+          "case": "synthetic-random-t96136-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [96136, 96137, 96138, 96139, 96140, 96141, 96142, 96143, 96144, 96145, 96146, 96147, 96148, 96149, 96150],
+          "reference_us": [124.1088, 124.1088, 124.0576, 124.0064, 124.0576, 124.1088, 124.16],
+          "parallel_us": [101.4272, 101.4272, 101.376, 101.4784, 101.4272, 101.4784, 101.4784],
+          "parallel_launches": 5,
+          "scratch_bytes": [737280, 1105920]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t96136-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [96136, 96137, 96138, 96139, 96140, 96141, 96142, 96143, 96144, 96145, 96146, 96147, 96148, 96149, 96150],
+          "reference_us": [124.2112, 124.1088, 124.0576, 124.0576, 124.0064, 124.5184, 123.904],
+          "parallel_us": [101.4784, 101.376, 101.376, 101.376, 101.4272, 101.376, 101.4272],
+          "parallel_launches": 5,
+          "scratch_bytes": [737280, 1105920]
+        },
+        {
+          "case": "synthetic-equal-t96136-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [96136, 96137, 96138, 96139, 96140, 96141, 96142, 96143, 96144, 96145, 96146, 96147, 96148, 96149, 96150],
+          "reference_us": [295.3728, 294.9632, 295.0656, 295.424, 295.936, 295.1168, 295.168],
+          "parallel_us": [101.4272, 101.376, 101.376, 101.376, 101.376, 101.4272, 101.376],
+          "parallel_launches": 5,
+          "scratch_bytes": [737280, 1105920]
+        },
+        {
+          "case": "synthetic-random-t184722-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [184722, 184723, 184724, 184725, 184726, 184727, 184728, 184729, 184730, 184731, 184732, 184733, 184734, 184735, 184736],
+          "reference_us": [178.432, 178.2784, 178.176, 178.2272, 178.176, 178.2784, 178.2784],
+          "parallel_us": [158.8736, 158.9248, 159.0272, 158.8736, 158.9248, 158.8736, 158.8736],
+          "parallel_launches": 6,
+          "scratch_bytes": [737280, 2150400]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t184722-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [184722, 184723, 184724, 184725, 184726, 184727, 184728, 184729, 184730, 184731, 184732, 184733, 184734, 184735, 184736],
+          "reference_us": [178.688, 178.6368, 178.688, 178.688, 178.8416, 178.6368, 178.688],
+          "parallel_us": [158.8736, 158.7712, 158.8736, 158.7712, 158.8224, 158.8224, 158.7712],
+          "parallel_launches": 6,
+          "scratch_bytes": [737280, 2150400]
+        },
+        {
+          "case": "synthetic-equal-t184722-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [184722, 184723, 184724, 184725, 184726, 184727, 184728, 184729, 184730, 184731, 184732, 184733, 184734, 184735, 184736],
+          "reference_us": [621.6704, 622.08, 621.8752, 622.4384, 621.9264, 621.8752, 621.824],
+          "parallel_us": [159.232, 158.9248, 158.8224, 158.8736, 158.8224, 158.976, 158.7712],
+          "parallel_launches": 6,
+          "scratch_bytes": [737280, 2150400]
+        },
+        {
+          "case": "edges-budget-tail",
+          "kind": "edge",
+          "rows": 13,
+          "source_positions": [0, 2046, 2047, 2048, 2050, 2051, 2052, 2053, 2054, 8189, 8191, 8192, 8195],
+          "reference_us": [41.1648, 41.1136, 41.1136, 41.1648, 41.1648, 41.1648, 41.1648],
+          "parallel_us": [33.9456, 33.9456, 33.8944, 33.8944, 33.8432, 33.8944, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [638976, 106496]
+        },
+        {
+          "case": "edges-nan-zero",
+          "kind": "edge",
+          "rows": 4,
+          "source_positions": [16395, 16396, 16397, 16398],
+          "reference_us": [79.5136, 79.4112, 79.4624, 79.4624, 79.4112, 79.4112, 79.4112],
+          "parallel_us": [40.192, 40.192, 40.1408, 40.1408, 40.1408, 40.1408, 40.1408],
+          "parallel_launches": 3,
+          "scratch_bytes": [196608, 81920]
+        },
+        {
+          "case": "edges-overflow-max-width",
+          "kind": "edge",
+          "rows": 4,
+          "source_positions": [262143, 262142, 95500, 2049],
+          "reference_us": [1049.4976, 1049.3952, 1049.2928, 1049.5488, 1049.4464, 821.76, 821.6576],
+          "parallel_us": [104.6016, 104.4992, 105.0112, 104.4992, 91.7504, 81.92, 81.9712],
+          "parallel_launches": 6,
+          "scratch_bytes": [196608, 786432]
+        }
+      ]
+    },
+    "1": {
+      "summed_layer_medians": [
+        {
+          "depth_bucket": 8300,
+          "rank_first_layer": 0,
+          "matched_layer_sums_us": [
+            [297.062, 244.122],
+            [279.91, 230.144],
+            [245.504, 201.933]
+          ],
+          "median_paired_change_pct": -17.779
+        },
+        {
+          "depth_bucket": 8300,
+          "rank_first_layer": 26,
+          "matched_layer_sums_us": [
+            [245.453, 201.83],
+            [245.453, 201.83],
+            [245.606, 202.086]
+          ],
+          "median_paired_change_pct": -17.772
+        },
+        {
+          "depth_bucket": 8300,
+          "rank_first_layer": 48,
+          "matched_layer_sums_us": [
+            [40.858, 33.587],
+            [40.909, 33.587],
+            [40.858, 33.536]
+          ],
+          "median_paired_change_pct": -17.897
+        },
+        {
+          "depth_bucket": 96000,
+          "rank_first_layer": 0,
+          "matched_layer_sums_us": [
+            [736.819, 315.136],
+            [736.461, 315.136],
+            [736.512, 315.136]
+          ],
+          "median_paired_change_pct": -57.212
+        },
+        {
+          "depth_bucket": 96000,
+          "rank_first_layer": 26,
+          "matched_layer_sums_us": [
+            [736.614, 315.136],
+            [736.666, 315.034],
+            [736.666, 315.136]
+          ],
+          "median_paired_change_pct": -57.221
+        },
+        {
+          "depth_bucket": 96000,
+          "rank_first_layer": 48,
+          "matched_layer_sums_us": [
+            [122.675, 51.866],
+            [122.726, 51.814],
+            [122.675, 51.814]
+          ],
+          "median_paired_change_pct": -57.763
+        },
+        {
+          "depth_bucket": 184500,
+          "rank_first_layer": 0,
+          "matched_layer_sums_us": [
+            [1057.587, 492.39],
+            [1057.587, 492.186],
+            [1057.741, 492.288]
+          ],
+          "median_paired_change_pct": -53.459
+        },
+        {
+          "depth_bucket": 184500,
+          "rank_first_layer": 26,
+          "matched_layer_sums_us": [
+            [1057.69, 492.39],
+            [1057.638, 492.339],
+            [1057.69, 492.288]
+          ],
+          "median_paired_change_pct": -53.449
+        },
+        {
+          "depth_bucket": 184500,
+          "rank_first_layer": 48,
+          "matched_layer_sums_us": [
+            [176.23, 58.01],
+            [176.179, 58.01],
+            [176.179, 57.958]
+          ],
+          "median_paired_change_pct": -67.083
+        }
+      ],
+      "trials": [
+        {
+          "case": "depth-8300-rank0-sample1/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [49.664, 49.5104, 49.5616, 49.5104, 49.5104, 49.5104, 49.5104],
+          "parallel_us": [40.8064, 41.5232, 41.1136, 40.704, 40.704, 40.704, 40.704],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [49.7664, 49.5104, 49.4592, 49.5104, 49.5104, 49.5104, 49.5104],
+          "parallel_us": [40.704, 40.704, 40.704, 40.704, 40.7552, 40.704, 40.704],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [49.5616, 49.5616, 49.5104, 49.5104, 49.5104, 49.5104, 49.5104],
+          "parallel_us": [40.7552, 40.7552, 40.704, 40.704, 40.6528, 40.6528, 40.704],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [49.5616, 49.5104, 49.5104, 49.5104, 49.4592, 49.4592, 49.4592],
+          "parallel_us": [40.704, 40.6528, 40.704, 40.704, 40.6528, 40.6528, 40.6528],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [49.5104, 49.5104, 49.5104, 49.5616, 49.5104, 49.5104, 49.5104],
+          "parallel_us": [40.7552, 40.704, 40.7552, 40.704, 40.704, 40.704, 40.6528],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample1/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [49.5104, 49.5104, 49.5104, 49.5104, 49.8688, 49.5104, 49.4592],
+          "parallel_us": [40.704, 40.6528, 40.6528, 40.6528, 40.704, 40.704, 40.6528],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [49.5616, 49.4592, 49.5104, 49.5104, 49.4592, 49.5104, 49.5104],
+          "parallel_us": [40.704, 40.6528, 40.704, 40.704, 40.704, 40.6528, 40.704],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [49.5616, 49.4592, 49.5104, 49.5104, 49.5616, 49.5104, 49.5104],
+          "parallel_us": [40.7552, 40.704, 40.704, 40.704, 40.6528, 40.6016, 40.6528],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [49.6128, 49.5104, 49.5104, 49.5104, 49.5104, 49.5104, 49.4592],
+          "parallel_us": [40.704, 40.704, 40.6528, 40.704, 40.6528, 40.6528, 40.704],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [49.5104, 49.5104, 49.5104, 49.4592, 49.5104, 49.5104, 49.4592],
+          "parallel_us": [40.704, 40.6528, 40.6528, 40.704, 40.7552, 40.6528, 40.704],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [40.96, 40.9088, 40.9088, 40.8576, 40.9088, 40.9088, 40.8576],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 33.6384, 33.6384, 33.6384, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample2/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.0112, 40.96, 40.96, 41.6256, 40.9088, 40.9088, 40.9088],
+          "parallel_us": [33.6896, 33.6896, 33.6896, 34.2528, 33.6384, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.96, 40.96, 41.0112, 40.9088, 41.1136, 40.9088, 40.96],
+          "parallel_us": [33.7408, 33.6896, 33.6896, 33.6896, 33.6896, 33.6896, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.9088, 40.8576, 40.8576, 40.9088, 40.8576, 40.9088, 40.9088],
+          "parallel_us": [33.6384, 33.6384, 33.6384, 33.6384, 33.6384, 33.5872, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.96, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088, 42.24],
+          "parallel_us": [33.6896, 33.6896, 33.6384, 33.5872, 33.6896, 33.5872, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.6768, 40.9088, 40.9088, 41.5232, 40.9088, 40.9088, 41.2672],
+          "parallel_us": [33.6896, 33.6384, 33.5872, 33.6384, 34.6112, 33.5872, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.96, 41.0112, 40.8576, 40.9088, 40.8576, 40.9088, 40.9088],
+          "parallel_us": [33.6896, 33.7408, 33.6384, 33.6384, 33.6384, 33.5872, 33.5872],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank0-sample3/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.9088, 40.9088, 40.9088, 40.9088, 41.2672, 40.9088, 40.9088],
+          "parallel_us": [33.6896, 33.6896, 33.6896, 33.6384, 33.6384, 33.6384, 33.9968],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [40.96, 40.96, 40.9088, 40.9088, 40.9088, 40.9088, 40.96],
+          "parallel_us": [33.6384, 33.6384, 33.6384, 33.6384, 33.6384, 33.5872, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [40.96, 40.8576, 40.96, 40.9088, 40.8576, 40.9088, 40.8576],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 33.6384, 33.5872, 33.6384, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [40.96, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088, 40.8576],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 33.6384, 33.6384, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.0112, 40.96, 40.96, 40.8576, 40.9088, 40.8576, 40.8576],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 33.6384, 33.6384, 34.304, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.0112, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088],
+          "parallel_us": [33.6384, 33.6384, 33.6896, 33.6896, 33.6896, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample1/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [40.96, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088],
+          "parallel_us": [33.6896, 33.8944, 33.6384, 33.6384, 33.6384, 33.6384, 33.6896],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [41.0112, 40.9088, 40.9088, 40.96, 40.9088, 40.9088, 42.3424],
+          "parallel_us": [33.6896, 33.6896, 33.6384, 33.6384, 34.56, 33.6384, 33.5872],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [40.96, 40.9088, 40.8576, 40.8576, 40.9088, 40.9088, 40.9088],
+          "parallel_us": [33.6384, 33.6384, 33.6384, 33.5872, 33.6896, 33.5872, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [40.96, 40.9088, 40.9088, 41.8304, 40.96, 40.9088, 40.9088],
+          "parallel_us": [33.6896, 33.6384, 33.6896, 33.6384, 33.6384, 33.6896, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [40.96, 40.9088, 40.8576, 40.9088, 40.96, 40.9088, 40.8576],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 34.2528, 33.6384, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [40.9088, 40.9088, 40.9088, 40.9088, 40.8576, 40.8576, 40.8576],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 33.6384, 33.5872, 33.7408, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample2/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8383, 8384, 8385, 8386, 8387],
+          "reference_us": [40.96, 40.9088, 40.9088, 40.9088, 40.9088, 40.9088, 40.8576],
+          "parallel_us": [33.6384, 33.6384, 33.6896, 33.6384, 33.6896, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.96, 40.9088, 41.0112, 40.9088, 40.9088, 40.9088, 41.6768],
+          "parallel_us": [33.6896, 33.9456, 33.6384, 33.6384, 33.5872, 33.5872, 34.0992],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0112, 41.0112, 40.96, 40.96, 40.96, 40.96, 40.8576],
+          "parallel_us": [34.2528, 34.2016, 34.0992, 33.6896, 33.6384, 33.8432, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0112, 40.96, 40.9088, 40.9088, 40.96, 40.9088, 40.9088],
+          "parallel_us": [33.7408, 33.6896, 33.6384, 33.6384, 33.6384, 34.2016, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [41.0112, 40.9088, 40.9088, 40.96, 40.96, 40.9088, 40.96],
+          "parallel_us": [33.6384, 33.6384, 33.6896, 33.6384, 33.6384, 34.304, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [40.96, 40.9088, 40.9088, 41.8304, 40.9088, 40.96, 40.9088],
+          "parallel_us": [33.6896, 33.6384, 33.6384, 33.6384, 33.6896, 33.7408, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank26-sample3/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [8385, 8386, 8387, 8388, 8389],
+          "reference_us": [42.3424, 40.9088, 40.9088, 42.2912, 40.96, 40.96, 40.96],
+          "parallel_us": [33.6384, 33.6896, 33.6896, 33.6896, 34.5088, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "depth-8300-rank48-sample1/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [40.96, 40.8576, 40.8576, 40.8576, 40.8576, 40.9088, 40.9088],
+          "parallel_us": [33.5872, 33.5872, 33.5872, 33.536, 33.5872, 33.536, 33.5872],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "depth-8300-rank48-sample2/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [8381],
+          "reference_us": [40.96, 40.9088, 40.9088, 40.96, 41.7792, 40.8576, 40.8576],
+          "parallel_us": [33.5872, 33.6384, 33.5872, 33.536, 33.5872, 33.5872, 33.536],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "depth-8300-rank48-sample3/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [8382],
+          "reference_us": [41.4208, 40.8576, 40.8576, 40.8576, 40.9088, 40.8576, 40.8576],
+          "parallel_us": [33.5872, 33.536, 33.536, 33.536, 33.536, 33.536, 33.536],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.8288, 122.7264, 122.7264, 122.6752, 122.7776, 122.7264, 122.88],
+          "parallel_us": [52.5824, 52.48, 52.48, 52.5312, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.8288, 122.8288, 122.7264, 122.7776, 122.8288, 122.7776, 122.7264],
+          "parallel_us": [52.5824, 52.5312, 52.48, 52.5312, 52.5312, 52.992, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.8288, 122.7264, 122.7264, 122.7776, 122.7776, 122.7264, 122.7264],
+          "parallel_us": [52.5312, 52.5312, 52.5312, 52.5312, 52.48, 52.4288, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.136, 123.0848, 123.0336, 123.0336, 123.0336, 123.0848, 123.0336],
+          "parallel_us": [52.5824, 52.5312, 52.48, 52.5312, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.7776, 122.7264, 122.7776, 122.7264, 122.8288, 122.7264, 122.8288],
+          "parallel_us": [52.48, 52.48, 52.5312, 52.48, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample1/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.7776, 122.7776, 122.6752, 122.7776, 122.7776, 122.7264, 122.7776],
+          "parallel_us": [53.1456, 52.48, 52.5312, 52.8896, 52.5312, 52.48, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.136, 122.6752, 122.6752, 122.7264, 122.6752, 122.7264, 122.7264],
+          "parallel_us": [52.5312, 52.6848, 52.5312, 52.48, 52.5312, 52.5312, 52.9408],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.8288, 122.8288, 122.8288, 122.7264, 122.7264, 122.6752, 122.7264],
+          "parallel_us": [52.5312, 52.5312, 52.5824, 55.3472, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [123.0336, 122.7264, 122.7264, 122.7264, 122.7776, 122.7264, 122.7776],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.5312, 52.5312, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.8288, 122.7776, 122.7264, 122.7264, 122.6752, 122.7264, 122.6752],
+          "parallel_us": [52.5312, 52.8896, 53.4016, 52.48, 52.5312, 52.5312, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.8288, 122.7776, 122.7264, 123.4432, 122.7264, 122.7264, 122.7264],
+          "parallel_us": [52.48, 52.5312, 53.3504, 52.4288, 52.48, 52.4288, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample2/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.88, 122.8288, 122.8288, 122.7776, 122.8288, 122.7264, 122.6752],
+          "parallel_us": [52.48, 52.5824, 52.48, 52.5824, 52.48, 52.5312, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.7776, 122.7264, 122.7776, 122.7264, 122.7264, 122.7776, 122.7264],
+          "parallel_us": [52.5312, 52.48, 52.48, 52.48, 52.48, 52.4288, 53.3504],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.88, 122.7264, 122.6752, 122.7776, 122.7264, 122.7264, 122.7264],
+          "parallel_us": [52.5312, 52.5312, 52.5312, 52.48, 52.5312, 52.5312, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.7776, 122.7776, 122.7264, 122.7264, 122.7264, 123.3408, 122.8288],
+          "parallel_us": [52.5312, 52.5824, 52.48, 52.5312, 52.5312, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.8288, 122.7264, 122.7264, 122.7776, 122.7776, 122.7776, 122.7264],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.5312, 52.48, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.8288, 122.7776, 122.7776, 122.7264, 122.7264, 122.7776, 122.7264],
+          "parallel_us": [52.5312, 52.5312, 52.5312, 52.736, 52.5312, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank0-sample3/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.8288, 122.7776, 122.7264, 122.7264, 122.7264, 122.7264, 122.7776],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.48, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.7776, 122.7264, 123.1872, 122.6752, 122.6752, 122.7264, 122.7264],
+          "parallel_us": [52.5312, 52.5312, 52.5312, 52.48, 52.48, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.7264, 122.7776, 122.7776, 122.7776, 122.7264, 123.5456, 122.8288],
+          "parallel_us": [52.5312, 52.5312, 52.5312, 52.5312, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.8288, 122.7264, 122.7264, 122.7776, 122.7264, 122.7264, 122.7264],
+          "parallel_us": [52.48, 52.48, 52.5312, 52.5312, 52.5312, 52.48, 52.4288],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.7504, 122.8288, 122.7264, 122.7776, 122.7776, 122.7776, 122.7776],
+          "parallel_us": [52.5312, 52.5312, 52.8896, 52.48, 52.5312, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.88, 122.9824, 123.6992, 122.7776, 122.7776, 122.7776, 122.8288],
+          "parallel_us": [52.48, 52.48, 52.5312, 52.5312, 52.48, 52.5312, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample1/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [122.8288, 122.7776, 122.7264, 122.7264, 123.2896, 122.7264, 122.7776],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.5312, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.7776, 122.7776, 122.7264, 122.7264, 122.7776, 122.7264, 122.7776],
+          "parallel_us": [52.5824, 52.48, 52.48, 52.48, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.8288, 122.7264, 122.7776, 123.136, 122.7264, 122.88, 122.88],
+          "parallel_us": [52.5312, 52.5312, 52.8896, 52.48, 52.6336, 52.48, 52.6336],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.7776, 122.7776, 122.7776, 122.7264, 122.7776, 122.7264, 122.7264],
+          "parallel_us": [52.5312, 52.48, 52.48, 52.48, 52.5312, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.7776, 122.7776, 122.7264, 122.7776, 122.7776, 122.7264, 122.7264],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.5312, 52.5312, 52.5312, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.7264, 122.7264, 122.7264, 123.8528, 122.6752, 122.7264, 122.7264],
+          "parallel_us": [52.48, 52.4288, 52.48, 52.48, 52.48, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample2/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96137, 96138, 96139, 96140, 96141],
+          "reference_us": [122.7776, 122.8288, 122.7776, 122.7776, 122.88, 122.7264, 122.7264],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.5312, 52.48, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.88, 122.8288, 122.8288, 122.8288, 122.8288, 123.5968, 122.7776],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.5312, 52.48, 52.5312, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.8288, 122.7264, 122.7776, 122.7776, 122.7264, 122.7776, 122.7264],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.5312, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.8288, 122.7776, 122.7776, 122.7264, 122.7776, 122.6752, 122.7776],
+          "parallel_us": [52.5312, 52.5312, 52.5312, 52.8896, 53.3504, 52.48, 52.9408],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.8288, 122.7264, 122.6752, 122.7776, 122.7776, 123.392, 122.6752],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.5312, 52.5312, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.7776, 122.7776, 122.7264, 122.6752, 122.6752, 122.7264, 122.7776],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.5312, 52.48, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank26-sample3/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [96141, 96142, 96143, 96144, 96145],
+          "reference_us": [122.8288, 122.7776, 122.7264, 122.7776, 122.7776, 122.7776, 122.7776],
+          "parallel_us": [52.48, 52.5312, 52.5312, 52.48, 52.5824, 52.5312, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "depth-96000-rank48-sample1/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [122.7264, 122.6752, 122.7264, 122.6752, 122.6752, 122.6752, 122.6752],
+          "parallel_us": [51.8656, 51.8656, 51.8656, 51.8144, 51.8144, 51.7632, 51.8656],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "depth-96000-rank48-sample2/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [96137],
+          "reference_us": [122.7264, 122.7264, 122.7776, 122.6752, 122.6752, 122.7776, 122.6752],
+          "parallel_us": [51.8656, 51.8144, 51.8656, 51.8656, 51.8144, 51.7632, 51.8144],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "depth-96000-rank48-sample3/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [96138],
+          "reference_us": [122.7264, 122.7264, 122.6752, 122.7264, 122.6752, 122.6752, 122.6752],
+          "parallel_us": [51.9168, 51.8656, 51.8656, 51.8144, 51.8144, 51.8144, 51.8144],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.3328, 176.2816, 176.2816, 176.2816, 176.1792, 176.2304, 176.2816],
+          "parallel_us": [82.0736, 82.0736, 82.0224, 82.0224, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.2816, 176.2816, 176.2304, 176.2304, 176.2304, 176.2304, 176.2304],
+          "parallel_us": [82.0736, 82.0224, 82.1248, 82.0736, 82.0736, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.2816, 176.2304, 176.2304, 176.2304, 176.2816, 176.2304, 176.2816],
+          "parallel_us": [82.0224, 82.0736, 82.1248, 81.9712, 82.0736, 82.0736, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.2816, 176.2816, 176.2816, 176.2816, 176.2816, 176.2304, 176.3328],
+          "parallel_us": [82.0736, 82.0736, 82.1248, 82.0736, 82.0736, 82.0224, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.2816, 176.2304, 176.2304, 176.2304, 176.1792, 176.2304, 176.1792],
+          "parallel_us": [82.0736, 82.0224, 81.9712, 82.0224, 82.0736, 82.0736, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample1/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.384, 176.3328, 176.384, 176.2816, 176.384, 176.2816, 176.3328],
+          "parallel_us": [82.0736, 82.1248, 82.0736, 82.0224, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.2304, 176.2816, 176.2304, 176.2304, 176.2816, 176.2816, 176.1792],
+          "parallel_us": [82.0224, 82.0224, 82.0736, 82.0224, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.3328, 176.2816, 176.3328, 176.2304, 176.2816, 176.2304, 176.2816],
+          "parallel_us": [82.0736, 82.0224, 82.0736, 82.0224, 82.0224, 82.0224, 81.9712],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.2816, 176.2304, 176.2304, 176.3328, 176.2816, 176.1792, 176.1792],
+          "parallel_us": [82.1248, 82.0736, 82.0224, 82.176, 82.0736, 82.0736, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.3328, 176.2304, 176.2816, 176.2304, 176.2304, 176.2816, 176.2304],
+          "parallel_us": [82.176, 82.0224, 82.0736, 82.0224, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.3328, 176.3328, 176.2816, 176.2816, 176.2304, 176.2816, 176.1792],
+          "parallel_us": [82.0736, 82.0224, 82.0736, 82.0224, 82.0224, 82.0736, 81.9712],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample2/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.4352, 176.7936, 176.384, 176.3328, 176.2816, 176.3328, 176.3328],
+          "parallel_us": [82.0736, 82.0224, 82.1248, 82.0224, 82.0224, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-3",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.2816, 176.2304, 176.2816, 176.64, 176.2304, 176.3328, 176.3328],
+          "parallel_us": [82.0736, 82.1248, 82.1248, 82.0736, 82.0736, 82.9952, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-7",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.4864, 176.384, 176.2816, 176.2816, 176.2304, 176.2816, 176.3328],
+          "parallel_us": [82.176, 82.1248, 82.0736, 82.0224, 82.0224, 82.7904, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-11",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.3328, 176.3328, 176.2816, 176.2304, 176.2304, 176.2304, 176.2816],
+          "parallel_us": [82.0224, 82.0224, 82.0736, 82.0736, 82.0736, 81.9712, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-15",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.2816, 176.2304, 176.2816, 176.2304, 176.2816, 176.2816, 176.896],
+          "parallel_us": [82.176, 82.0736, 82.0224, 82.0224, 82.0736, 82.0736, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-19",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.384, 176.3328, 176.384, 176.2816, 176.2304, 176.2816, 176.3328],
+          "parallel_us": [82.0224, 82.0224, 82.0736, 82.0224, 82.432, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank0-sample3/layer-23",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.3328, 176.3328, 176.2816, 176.3328, 176.2304, 176.2816, 176.2816],
+          "parallel_us": [82.0736, 82.0224, 82.0736, 82.0224, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.3328, 177.152, 176.2304, 176.384, 176.2816, 177.1008, 176.2304],
+          "parallel_us": [82.0736, 82.0224, 82.0736, 82.0736, 82.5344, 82.0224, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.3328, 176.2816, 176.9472, 176.2816, 176.2816, 176.2304, 176.2816],
+          "parallel_us": [82.0736, 82.0224, 82.0736, 82.0736, 82.0736, 82.0736, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.3328, 176.3328, 176.2304, 176.2304, 176.3328, 176.2304, 176.2304],
+          "parallel_us": [82.1248, 82.0736, 82.0736, 82.0224, 82.0736, 82.0224, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.2816, 176.2304, 176.3328, 176.1792, 176.2304, 176.2816, 176.2304],
+          "parallel_us": [82.0224, 82.0224, 82.0736, 82.0736, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.2816, 176.2816, 176.2816, 176.2304, 176.2304, 176.2304, 176.3328],
+          "parallel_us": [82.1248, 82.1248, 82.0736, 82.0224, 82.0736, 82.0736, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample1/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184730, 184731, 184732, 184733, 184734],
+          "reference_us": [176.3328, 176.384, 176.3328, 176.2816, 176.2304, 176.3328, 176.2304],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0736, 82.5344, 82.0224, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.3328, 176.2304, 176.2304, 176.2304, 176.2304, 176.2816, 176.2816],
+          "parallel_us": [82.176, 82.0224, 82.0736, 82.0224, 82.0224, 82.1248, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.2816, 176.8448, 176.2816, 176.2304, 176.2816, 176.64, 176.2816],
+          "parallel_us": [82.0736, 82.0736, 82.1248, 82.1248, 82.0736, 82.0736, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.3328, 176.2816, 176.4352, 176.2816, 176.5376, 176.2304, 176.2816],
+          "parallel_us": [82.1248, 82.4832, 82.1248, 82.0736, 82.1248, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.2816, 176.2816, 176.2304, 176.1792, 176.3328, 176.2816, 176.1792],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0224, 82.0224, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.2816, 176.2816, 176.2816, 176.1792, 176.2816, 176.2816, 176.2304],
+          "parallel_us": [82.944, 82.0224, 82.0736, 82.0224, 82.0224, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample2/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184731, 184732, 184733, 184734, 184735],
+          "reference_us": [176.3328, 176.2816, 176.2304, 176.2816, 176.2816, 176.2816, 176.2816],
+          "parallel_us": [82.0736, 82.0736, 82.1248, 82.0736, 82.0224, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-27",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.2816, 176.3328, 176.3328, 176.2816, 176.2816, 176.2304, 176.8448],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0224, 82.1248, 82.944, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-31",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.3328, 176.3328, 176.3328, 176.2816, 176.3328, 176.3328, 176.2816],
+          "parallel_us": [82.0736, 82.0224, 82.0224, 82.0224, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-35",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.2816, 176.3328, 176.2816, 176.2816, 176.2304, 176.3328, 176.2816],
+          "parallel_us": [82.0736, 82.0224, 82.0224, 82.0224, 82.0736, 82.0224, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-39",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [177.2032, 176.384, 176.2816, 176.2816, 176.2304, 176.3328, 176.2304],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.1248, 82.0224, 82.0736, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-43",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.3328, 176.2304, 176.2304, 176.2304, 176.2304, 176.2304, 176.2304],
+          "parallel_us": [82.0736, 82.1248, 82.0224, 82.0224, 82.0224, 81.9712, 81.9712],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank26-sample3/layer-47",
+          "kind": "capture",
+          "rows": 5,
+          "source_positions": [184736, 184737, 184738, 184739, 184740],
+          "reference_us": [176.2816, 176.2816, 176.2816, 176.2816, 176.3328, 176.2816, 176.2816],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0224, 82.0736, 82.0224, 82.0736],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "depth-184500-rank48-sample1/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [184730],
+          "reference_us": [176.2816, 176.2304, 176.1792, 176.9984, 176.1792, 176.2816, 176.1792],
+          "parallel_us": [58.0096, 58.0096, 58.0096, 57.9584, 57.9584, 57.9584, 58.7776],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "depth-184500-rank48-sample2/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [184731],
+          "reference_us": [176.1792, 176.2304, 176.1792, 176.1792, 176.2304, 176.1792, 176.1792],
+          "parallel_us": [58.0096, 58.0096, 57.9584, 57.9584, 58.0096, 57.9584, 58.0096],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "depth-184500-rank48-sample3/layer-48",
+          "kind": "capture",
+          "rows": 1,
+          "source_positions": [184732],
+          "reference_us": [176.2304, 177.6128, 176.1792, 176.1792, 176.1792, 176.1792, 176.128],
+          "parallel_us": [58.0096, 57.9584, 57.9584, 57.9584, 57.9584, 58.0096, 58.0096],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-random-t8380-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [41.0112, 40.9088, 41.5744, 41.0112, 40.96, 41.3184, 40.96],
+          "parallel_us": [33.6384, 33.5872, 33.6384, 33.536, 33.5872, 33.5872, 33.5872],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t8380-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [40.96, 40.9088, 40.8576, 40.9088, 40.9088, 40.9088, 40.9088],
+          "parallel_us": [33.5872, 33.5872, 33.5872, 33.5872, 33.5872, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "synthetic-equal-t8380-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [8380],
+          "reference_us": [40.704, 40.6528, 40.6528, 40.6528, 40.6016, 40.6528, 40.6016],
+          "parallel_us": [33.6384, 33.5872, 33.5872, 33.536, 33.5872, 33.536, 33.5872],
+          "parallel_launches": 2,
+          "scratch_bytes": [49152, 8192]
+        },
+        {
+          "case": "synthetic-random-t96136-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [123.0848, 123.0336, 123.904, 123.0336, 123.904, 123.0336, 122.9824],
+          "parallel_us": [51.9168, 51.8656, 51.8656, 51.8656, 51.8144, 51.8656, 51.8656],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t96136-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [123.4944, 123.2384, 123.1872, 123.136, 123.136, 123.0848, 123.136],
+          "parallel_us": [51.8656, 51.8656, 51.8656, 51.8144, 51.8656, 51.8656, 51.8656],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "synthetic-equal-t96136-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [96136],
+          "reference_us": [293.1712, 293.2736, 293.1712, 293.1712, 293.1712, 293.2224, 293.1712],
+          "parallel_us": [51.8656, 51.8656, 51.8656, 51.8656, 51.8144, 51.8656, 51.8656],
+          "parallel_launches": 5,
+          "scratch_bytes": [49152, 73728]
+        },
+        {
+          "case": "synthetic-random-t184722-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [184722],
+          "reference_us": [176.5888, 176.4864, 176.5376, 177.92, 176.5376, 176.4864, 178.4832],
+          "parallel_us": [58.0608, 57.9584, 58.0608, 58.2656, 58.0096, 58.0096, 58.88],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t184722-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [184722],
+          "reference_us": [176.8448, 176.7936, 176.7936, 176.7936, 176.8448, 176.7424, 176.7936],
+          "parallel_us": [58.0096, 58.0096, 58.0096, 57.9072, 57.9584, 57.9584, 58.0096],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-equal-t184722-m1",
+          "kind": "synthetic",
+          "rows": 1,
+          "source_positions": [184722],
+          "reference_us": [611.2256, 611.1744, 611.0208, 610.7648, 611.1744, 611.0208, 611.072],
+          "parallel_us": [58.0096, 57.9584, 57.9584, 57.9584, 57.9584, 57.9584, 57.9584],
+          "parallel_launches": 6,
+          "scratch_bytes": [49152, 143360]
+        },
+        {
+          "case": "synthetic-random-t8380-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [40.96, 41.0112, 40.96, 40.96, 40.96, 40.96, 40.96],
+          "parallel_us": [33.6896, 33.6384, 33.5872, 34.304, 33.6384, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t8380-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [41.0624, 41.0112, 40.9088, 41.0112, 40.96, 40.96, 40.9088],
+          "parallel_us": [33.6896, 33.5872, 33.6896, 33.5872, 33.6384, 33.6384, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "synthetic-equal-t8380-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [8380, 8381, 8382, 8383, 8384],
+          "reference_us": [40.8576, 40.7552, 40.704, 40.7552, 40.7552, 41.6256, 40.7552],
+          "parallel_us": [33.6384, 33.6384, 33.6384, 33.6384, 33.6384, 34.048, 33.6384],
+          "parallel_launches": 2,
+          "scratch_bytes": [245760, 40960]
+        },
+        {
+          "case": "synthetic-random-t96136-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.136, 123.0848, 123.136, 123.0848, 123.136, 123.136, 123.0848],
+          "parallel_us": [52.5312, 52.5312, 52.48, 52.48, 52.5312, 52.48, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t96136-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [123.2384, 123.2384, 123.1872, 123.1872, 123.1872, 123.136, 123.1872],
+          "parallel_us": [52.5312, 52.48, 52.5312, 52.5312, 52.48, 52.48, 52.48],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "synthetic-equal-t96136-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [96136, 96137, 96138, 96139, 96140],
+          "reference_us": [293.4784, 293.5296, 293.4784, 293.4784, 293.4784, 293.4784, 293.4272],
+          "parallel_us": [52.5312, 52.4288, 52.4288, 52.48, 52.48, 52.5312, 52.5312],
+          "parallel_launches": 5,
+          "scratch_bytes": [245760, 368640]
+        },
+        {
+          "case": "synthetic-random-t184722-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [184722, 184723, 184724, 184725, 184726],
+          "reference_us": [176.64, 176.64, 177.408, 176.5376, 176.64, 176.5888, 176.5888],
+          "parallel_us": [82.0736, 82.0736, 82.0736, 82.0736, 82.0736, 82.0224, 81.9712],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t184722-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [184722, 184723, 184724, 184725, 184726],
+          "reference_us": [177.2544, 176.9984, 177.7664, 176.9472, 176.9472, 176.896, 176.896],
+          "parallel_us": [82.0736, 82.0224, 82.0224, 81.9712, 82.0736, 81.9712, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "synthetic-equal-t184722-m5",
+          "kind": "synthetic",
+          "rows": 5,
+          "source_positions": [184722, 184723, 184724, 184725, 184726],
+          "reference_us": [611.7888, 611.5328, 611.584, 611.5328, 611.6352, 611.4816, 611.5328],
+          "parallel_us": [82.0736, 82.0224, 82.0224, 82.0736, 82.0224, 81.9712, 82.0224],
+          "parallel_launches": 6,
+          "scratch_bytes": [245760, 716800]
+        },
+        {
+          "case": "synthetic-random-t8380-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [8380, 8381, 8382, 8383, 8384, 8385, 8386, 8387, 8388, 8389, 8390, 8391, 8392, 8393, 8394],
+          "reference_us": [41.1136, 41.0112, 41.9328, 41.0112, 41.0112, 41.0112, 41.0112],
+          "parallel_us": [33.8944, 33.8944, 33.8944, 33.8432, 33.8432, 33.8432, 34.4576],
+          "parallel_launches": 2,
+          "scratch_bytes": [737280, 122880]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t8380-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [8380, 8381, 8382, 8383, 8384, 8385, 8386, 8387, 8388, 8389, 8390, 8391, 8392, 8393, 8394],
+          "reference_us": [41.0624, 41.0624, 41.0624, 41.0624, 41.0112, 41.0112, 41.0112],
+          "parallel_us": [33.9456, 33.8944, 33.8432, 33.8944, 33.8432, 33.8432, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [737280, 122880]
+        },
+        {
+          "case": "synthetic-equal-t8380-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [8380, 8381, 8382, 8383, 8384, 8385, 8386, 8387, 8388, 8389, 8390, 8391, 8392, 8393, 8394],
+          "reference_us": [40.9088, 40.8576, 41.4208, 40.8576, 40.8576, 40.8576, 40.8576],
+          "parallel_us": [33.8944, 33.8944, 33.8944, 33.8432, 33.8944, 33.8944, 33.8432],
+          "parallel_launches": 2,
+          "scratch_bytes": [737280, 122880]
+        },
+        {
+          "case": "synthetic-random-t96136-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [96136, 96137, 96138, 96139, 96140, 96141, 96142, 96143, 96144, 96145, 96146, 96147, 96148, 96149, 96150],
+          "reference_us": [123.392, 123.392, 123.3408, 123.392, 123.4432, 124.2112, 123.392],
+          "parallel_us": [101.5296, 101.4784, 101.4272, 101.4784, 101.5808, 101.4784, 101.4784],
+          "parallel_launches": 5,
+          "scratch_bytes": [737280, 1105920]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t96136-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [96136, 96137, 96138, 96139, 96140, 96141, 96142, 96143, 96144, 96145, 96146, 96147, 96148, 96149, 96150],
+          "reference_us": [123.4944, 123.392, 123.4432, 123.392, 123.4432, 123.4944, 123.4432],
+          "parallel_us": [101.3248, 101.3248, 101.376, 101.376, 101.376, 101.376, 101.4272],
+          "parallel_launches": 5,
+          "scratch_bytes": [737280, 1105920]
+        },
+        {
+          "case": "synthetic-equal-t96136-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [96136, 96137, 96138, 96139, 96140, 96141, 96142, 96143, 96144, 96145, 96146, 96147, 96148, 96149, 96150],
+          "reference_us": [294.6048, 293.7856, 293.7856, 293.7856, 293.7856, 293.7344, 293.7344],
+          "parallel_us": [101.376, 101.4272, 101.3248, 102.144, 101.4272, 101.376, 101.3248],
+          "parallel_launches": 5,
+          "scratch_bytes": [737280, 1105920]
+        },
+        {
+          "case": "synthetic-random-t184722-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [184722, 184723, 184724, 184725, 184726, 184727, 184728, 184729, 184730, 184731, 184732, 184733, 184734, 184735, 184736],
+          "reference_us": [177.3568, 177.3568, 177.3568, 177.3056, 177.3056, 177.4592, 177.3568],
+          "parallel_us": [158.8224, 158.7712, 158.8224, 158.8224, 158.72, 158.72, 158.8224],
+          "parallel_launches": 6,
+          "scratch_bytes": [737280, 2150400]
+        },
+        {
+          "case": "synthetic-cutoff_ties-t184722-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [184722, 184723, 184724, 184725, 184726, 184727, 184728, 184729, 184730, 184731, 184732, 184733, 184734, 184735, 184736],
+          "reference_us": [177.8688, 177.664, 177.7152, 177.664, 177.664, 177.7152, 177.6128],
+          "parallel_us": [158.72, 158.6688, 158.6688, 158.6176, 158.7712, 158.6688, 158.7712],
+          "parallel_launches": 6,
+          "scratch_bytes": [737280, 2150400]
+        },
+        {
+          "case": "synthetic-equal-t184722-m15",
+          "kind": "synthetic",
+          "rows": 15,
+          "source_positions": [184722, 184723, 184724, 184725, 184726, 184727, 184728, 184729, 184730, 184731, 184732, 184733, 184734, 184735, 184736],
+          "reference_us": [618.9568, 618.9056, 618.6496, 618.8032, 619.008, 618.8032, 619.776],
+          "parallel_us": [158.72, 158.6688, 158.6688, 158.6176, 158.72, 158.6688, 158.6688],
+          "parallel_launches": 6,
+          "scratch_bytes": [737280, 2150400]
+        },
+        {
+          "case": "edges-budget-tail",
+          "kind": "edge",
+          "rows": 13,
+          "source_positions": [0, 2046, 2047, 2048, 2050, 2051, 2052, 2053, 2054, 8189, 8191, 8192, 8195],
+          "reference_us": [41.1136, 40.96, 40.96, 41.0112, 40.96, 41.0112, 40.96],
+          "parallel_us": [33.792, 33.792, 33.792, 33.7408, 33.792, 33.7408, 33.792],
+          "parallel_launches": 2,
+          "scratch_bytes": [638976, 106496]
+        },
+        {
+          "case": "edges-nan-zero",
+          "kind": "edge",
+          "rows": 4,
+          "source_positions": [16395, 16396, 16397, 16398],
+          "reference_us": [79.5136, 79.4112, 79.4112, 79.36, 79.36, 79.36, 79.4624],
+          "parallel_us": [40.192, 40.192, 40.1408, 40.1408, 40.192, 40.1408, 40.192],
+          "parallel_launches": 3,
+          "scratch_bytes": [196608, 81920]
+        },
+        {
+          "case": "edges-overflow-max-width",
+          "kind": "edge",
+          "rows": 4,
+          "source_positions": [262143, 262142, 95500, 2049],
+          "reference_us": [822.1696, 822.1696, 822.2208, 822.016, 822.3232, 822.1696, 822.272],
+          "parallel_us": [82.2272, 82.1248, 82.0736, 82.176, 82.944, 82.1248, 82.1248],
+          "parallel_launches": 6,
+          "scratch_bytes": [196608, 786432]
+        }
+      ]
+    }
+  },
+  "reference_index_hashes": {
+    "depth-8300-rank0-sample1/layer-3": "b9e0b6bdcfd8c23f85616fa1490bfcb17926bbe6ea56cf2446ddb87e7691a2b8",
+    "depth-8300-rank0-sample1/layer-7": "774cff775d8ad8d203cf114ffb61f34b0bcf2b13461f5e1d80ad24078b46f82f",
+    "depth-8300-rank0-sample1/layer-11": "b6a7ca3f51630c92e44b6046f64ad600132c6465dc485005acc4c0d003ae6cf4",
+    "depth-8300-rank0-sample1/layer-15": "3cf470e7f3cfc35cca106cb91892c69beee7b2a2e92e0cb72a80195ff4fd9b68",
+    "depth-8300-rank0-sample1/layer-19": "a0cb22accc2816feeb36ab27287bda07b6dee722ff17027f90c94c643158dd8e",
+    "depth-8300-rank0-sample1/layer-23": "09bd3ec4cfbd3559a930e207fa31a7fbcfe9acae1ca331a9c33df2bab7e0fc04",
+    "depth-8300-rank0-sample2/layer-3": "7834d0d15afcc3c80db7a79ec85397f0a0196c4f876508f32f6218409e30e1ed",
+    "depth-8300-rank0-sample2/layer-7": "943abeb52f0d0214f9e1b9eaf61a8051eb238909d7502f9fa6775558f68e0a49",
+    "depth-8300-rank0-sample2/layer-11": "54c3773ab2d62b30fc99d6ba7c40e3a2f7fe2b33b358cf0ccdaf154bad15d259",
+    "depth-8300-rank0-sample2/layer-15": "f7ee417a01770c0219cfecf7084e31329eef51f46bd9504f1528d080420a3190",
+    "depth-8300-rank0-sample2/layer-19": "84ef6967470b19207d4d53966302d74e81db44bc9baace79077634abcd36bf76",
+    "depth-8300-rank0-sample2/layer-23": "cde5b9a165c1e57d1db5fd72bf3792bcce136da938a72b48edcb4bc4afa984ea",
+    "depth-8300-rank0-sample3/layer-3": "5896e5288ab0c53870daba9d9f6724abe0865a5e41c4b37f45c0f5dc9f14fd08",
+    "depth-8300-rank0-sample3/layer-7": "c95592a8a3775834292a2a2a6be42a3bf3e7d47f11a12592072bef21ee81f3bb",
+    "depth-8300-rank0-sample3/layer-11": "3cbf457731cfa614cb4b12ca2d8024e1a5cec21e3393dde2bb5d33b13ad55880",
+    "depth-8300-rank0-sample3/layer-15": "c9081b97d9c33301c794c6107621a09e938743f0dff3cc87239f9c496b06a8bc",
+    "depth-8300-rank0-sample3/layer-19": "a0478eda499d657ab7cd4296e57838a78b00a185cc707514f3e620140cb0ee77",
+    "depth-8300-rank0-sample3/layer-23": "d3d900c2d929db3694947aaf276208ecfbdee3c6cd97d29660d2589dd82f5d51",
+    "depth-8300-rank26-sample1/layer-27": "e42e752bd0d5192a842e953f3df7e8fa0878a798d619ece85795809c1c562af8",
+    "depth-8300-rank26-sample1/layer-31": "5fff5371decb3b6032dd79519e17a8e7df4397e92f9918af74268229f586a9bc",
+    "depth-8300-rank26-sample1/layer-35": "db8cfda0865169701b09f26b2031bc9bcef1eee1257b508040e35476f3dc3a3b",
+    "depth-8300-rank26-sample1/layer-39": "e45582f984045a4868da8a4a2c6657911aa3da53c6765be023af52a6f9244bd8",
+    "depth-8300-rank26-sample1/layer-43": "c38f065b988ccacf86e1135bba06242ad8dd185e790e6dc838acca6807039cf8",
+    "depth-8300-rank26-sample1/layer-47": "42914b797d877681bbc860f29f98ff5b681f3d1222b37449609966992462a88f",
+    "depth-8300-rank26-sample2/layer-27": "86c106c38be4276fb73599c7677098dc980b16557164af54e7a78950c69d8625",
+    "depth-8300-rank26-sample2/layer-31": "7732a600b03fb3ddb0e3760b8215d36f6cb0bb196688e72e503dcd1f422bb1d9",
+    "depth-8300-rank26-sample2/layer-35": "c14520c33d43b43b90500374860466e0c7504afeae03165ca4924b18a525ba95",
+    "depth-8300-rank26-sample2/layer-39": "1ff3bd8c340c6bfecc15112a729ba2ffaf58a683e6ae2354601019a2e101981c",
+    "depth-8300-rank26-sample2/layer-43": "ac5107ee0970ad7ec8237b08228f7695628df11b4391e71e3fa321cb408d5357",
+    "depth-8300-rank26-sample2/layer-47": "d7f40d4a7af4f1bd078354a65f64affad6ccf64c5630f328de0270483f5ed008",
+    "depth-8300-rank26-sample3/layer-27": "8b4d90dcd915b00940db3b4f882887494ca0b0f0d27450921740a3f7fc376745",
+    "depth-8300-rank26-sample3/layer-31": "27f7c5cf3107aef24de79726e73318ea6ef1aacfcbe18eda59db945da7697a61",
+    "depth-8300-rank26-sample3/layer-35": "14232f21559d7ba4b3d9b425eb6a1ac0ffc5b4f245e3124bead208d7f477e57c",
+    "depth-8300-rank26-sample3/layer-39": "49516377ff84fec5eaeeb65dbc62a47dd09fffa563adda048bc4baff4662e99e",
+    "depth-8300-rank26-sample3/layer-43": "fde47f92266153fff4bad95175768844e43792af3e1c264819bafff7140d5a1e",
+    "depth-8300-rank26-sample3/layer-47": "c271616a0e0ca7c78df6ca27acb68b317ac6657bdc358a265d4bf401327de329",
+    "depth-8300-rank48-sample1/layer-48": "97b9502b4d9f590f7417c917284d8df392834fa3b2748f0b1de120d8bb39fed2",
+    "depth-8300-rank48-sample2/layer-48": "cdbcad63d786b497693d5ac9eee1ca07cea34cb28ddb863490c153917852cb01",
+    "depth-8300-rank48-sample3/layer-48": "8446e7281e95a9007aef2711b808dae5e01b0de6a01a8c5a8b99f6aa65da01ef",
+    "depth-96000-rank0-sample1/layer-3": "33690176f775754fe5319527a553d26e2b471ec108047edbfcda9c3f7f6dea45",
+    "depth-96000-rank0-sample1/layer-7": "5633bb4b6b2a19ffe74db1a1b8e2b5bf2e3d581d97473b7281efc6a09e9656c8",
+    "depth-96000-rank0-sample1/layer-11": "874437b2fe7f7747bdf7d759753934ece5afa89a90cfb4fcb3968b934834fd37",
+    "depth-96000-rank0-sample1/layer-15": "4fd57383369e89adbd325990ff7d37544163d0b912dc185d2ce2d478b7494ec3",
+    "depth-96000-rank0-sample1/layer-19": "313c63aeeb7350d75553f842e25470c170d084fdafbe21202b8b0494a9cec888",
+    "depth-96000-rank0-sample1/layer-23": "2287c4282a5c0614317c05e1929db2336ca8e8cc639078602c55e632f03df415",
+    "depth-96000-rank0-sample2/layer-3": "6e9cc7eb5247e3e7528b7e4df240ca70e5aee17e7071cad4ad1a4aab8d89467d",
+    "depth-96000-rank0-sample2/layer-7": "46979d1ea7a159bac8c9c1419fff85ba6c1c263394cb6fde8bb26d6fef8a246c",
+    "depth-96000-rank0-sample2/layer-11": "a6a2699d9d9a4ca175e70bc843730c1d2eddac29ccf0a66267a8ba1e2f4932fd",
+    "depth-96000-rank0-sample2/layer-15": "f826a50050472d6bbec0c23e2934f27a4a25ea37bedf0f93245dc8daa2ff895b",
+    "depth-96000-rank0-sample2/layer-19": "6dd8495e7a2590c12a919593693155fcd74f68f5d85aacf88d4c5e08ec70c9d9",
+    "depth-96000-rank0-sample2/layer-23": "460b6710ee9171cf443ec83f3764d531459fa195936427ec31e1fb06485b88a0",
+    "depth-96000-rank0-sample3/layer-3": "1529546012cf50b41948a5fbdefe97c9a4edc774ba7721b18f54a12974ca9c8a",
+    "depth-96000-rank0-sample3/layer-7": "749bdb828300bc572570235fa4e5695b6996dbb31127f578784bf021d1da1939",
+    "depth-96000-rank0-sample3/layer-11": "bbe3d2f82e0ff27af0f83b57250cf886040688d4aa556c1078983f8ded88d22a",
+    "depth-96000-rank0-sample3/layer-15": "f3d971bee286b903fe362114fb439956b4db4a69195f4331ef542d49648b27d9",
+    "depth-96000-rank0-sample3/layer-19": "f51e0bf06ab4e60f06e5eb2236693de4a880531a3cb3e88cd8ff6c13a1cb6ebc",
+    "depth-96000-rank0-sample3/layer-23": "40773504f2071f59c8d96e27e7dd87c0ec3bff4dcaac73ca92c4024da20735a6",
+    "depth-96000-rank26-sample1/layer-27": "f679e1fcfc7acd6153f813d72f0826c20244d7a68ebe8049128c55a9137318c5",
+    "depth-96000-rank26-sample1/layer-31": "a16599291ef20b3b3fd108d7eed5a94ad48fc47cfd6f1974427bcabc076d7502",
+    "depth-96000-rank26-sample1/layer-35": "3e29a00cc370cda7e19dae4297c99311948a777248cb22c34e4f5644dbdaaab0",
+    "depth-96000-rank26-sample1/layer-39": "d2fef88743ca3691cab733a53f55ef0a8eadd9584626819e2b37b271935f96fd",
+    "depth-96000-rank26-sample1/layer-43": "c2c57ac09d0650bb32130a410d752cb8bcc87fea1f923c646a7a5930d13b9a6f",
+    "depth-96000-rank26-sample1/layer-47": "034b27b7434690a8a83b8284f04574b870dfe8a09ce90b9d7a2803cfa36552dd",
+    "depth-96000-rank26-sample2/layer-27": "3f1dab8bb905dd1b92f4f74560d8c8c1e2488cbd8fa2183cee25cd5ad4a0e130",
+    "depth-96000-rank26-sample2/layer-31": "cba33985c78f29d6bf00acbf9a398a074d8c6df3be2a53dea904c87a44c2f2d6",
+    "depth-96000-rank26-sample2/layer-35": "27e562abb31603e1728b697412bc9a1e313d939bb28e444039344c50ec8998ba",
+    "depth-96000-rank26-sample2/layer-39": "196949d5d5b716765e0ef0df9d2f3445b9c89ae7d73aaf20afdd4d8dab9b1a7c",
+    "depth-96000-rank26-sample2/layer-43": "927bb9ec0f2a3783e9048adcc3aa3e764cdcbc893af2c4d09485742e5978e2dc",
+    "depth-96000-rank26-sample2/layer-47": "4cf595da62074b410a4cd384dc0c5c6a2e1b012efb3941453a07377f98bda63a",
+    "depth-96000-rank26-sample3/layer-27": "9860a86fc885757d5a1895277271cb242679c5042866f201a25cb61789582d7f",
+    "depth-96000-rank26-sample3/layer-31": "684e1ed705ed538520d7f137945c36ff526490bef2b29e0184d5fed8d0415a1b",
+    "depth-96000-rank26-sample3/layer-35": "2a36ed4fba2a904979a4a4433026025c3739658577ffbdfb3805ac1976d41484",
+    "depth-96000-rank26-sample3/layer-39": "64d17e7a88cb5b7b1e08ea2f0865be74bfab0cd261b9390ea7f2cdedbc6a29f0",
+    "depth-96000-rank26-sample3/layer-43": "82499730a99a96e523ed1e7549c36c53f9d587a0d45bee4487f2fc8966fff8b4",
+    "depth-96000-rank26-sample3/layer-47": "57726b7026955ace031fc5b39bfcfa05150cf2f5f4274861fe5361b8af46b29c",
+    "depth-96000-rank48-sample1/layer-48": "da154d205a1db743ae23913a40f94c56d49b33d8532cc41b9ee615f4289cd6ef",
+    "depth-96000-rank48-sample2/layer-48": "f80ef66799e82102755bb03e1dbf31a30351d071232e6132ad9c9274402a9d4b",
+    "depth-96000-rank48-sample3/layer-48": "9d875cc0cd75232a2270840b7fbc65ea2a254a52d263e48646981cd7b63e93fa",
+    "depth-184500-rank0-sample1/layer-3": "bf7c3ec26a56c09dedb82a7bac8f3b718a585562cb5e3aa618b8b9ec6d7097f4",
+    "depth-184500-rank0-sample1/layer-7": "68c934d2016a5804a3f3070c3dbff56ee6fcaa30628cf0abc33397e69fa8d841",
+    "depth-184500-rank0-sample1/layer-11": "f699726fbff1bc4ad37dd205478059a270ba53f3c5c31a0a75705afd44d498dc",
+    "depth-184500-rank0-sample1/layer-15": "be239674fd51a75cb3654cbc4e14687c78a78579acbe5291b10c4adc12de3c4b",
+    "depth-184500-rank0-sample1/layer-19": "c7cd319b6306ccf3ebf07cefda453d2802066c7cf8069f85fee0f80d19eaf40e",
+    "depth-184500-rank0-sample1/layer-23": "7d583613dd981afac0f7e7516bdcc8cb3270186f9f220d4cf1b82ce226f7f280",
+    "depth-184500-rank0-sample2/layer-3": "325d229f07cd3cdbf005036433a2993a609d9e1e7623875ed6ff2fe5a3b045d5",
+    "depth-184500-rank0-sample2/layer-7": "4b0af36450f574899a5761f0ceca402042b6c6a3ad652514d4d43313328b838f",
+    "depth-184500-rank0-sample2/layer-11": "07db49c8b9366576d9f035efbf3e1226e872efed9ec8f01dc4d6531f305aa2dc",
+    "depth-184500-rank0-sample2/layer-15": "577e4d840cb1dd2e2674d3624b544a296f0d013a8f475ad90052fbac6dce1641",
+    "depth-184500-rank0-sample2/layer-19": "ca2c2e6313e1d9c982adc91c4d54f03cfed6a90b0c8816ce7167ec67c49a6884",
+    "depth-184500-rank0-sample2/layer-23": "875bfc44eae4f0736768b56990484aa0d6ade5d47c59bf9b9c845455fdec494b",
+    "depth-184500-rank0-sample3/layer-3": "addd02a880cba66697cd0d9804ee7c3a2d3e83bd8515e783aa6d7b495bc2e633",
+    "depth-184500-rank0-sample3/layer-7": "03e77593a481d5e22ecda8f3b06e336f1d3378fa0fc17d5fd201369a31777758",
+    "depth-184500-rank0-sample3/layer-11": "87616faa517fffb4864c9b245fa9970a99d9f5c958a01b006033701eb6c8c5bf",
+    "depth-184500-rank0-sample3/layer-15": "6911254604e253d86445d9f690f25a44383fb7dbeb3e4b71549c866ba120d385",
+    "depth-184500-rank0-sample3/layer-19": "682c7fff4e0b5ef2a79a72afc240394e070f094fdcdc8a45b27f92c6b13f27c8",
+    "depth-184500-rank0-sample3/layer-23": "aeda2f9c29aec9e0d12459c2ca5a15587f2578bab8762f7e743a0c87f3eeefe1",
+    "depth-184500-rank26-sample1/layer-27": "e2a3c6d05a500d8e647731dc357f443944bd76de0aa0a9686038c2825d7afd9f",
+    "depth-184500-rank26-sample1/layer-31": "7f9239d319d7f2b40d03fe98f185590ef39f5a96db914a7fe5de80fe60b9d354",
+    "depth-184500-rank26-sample1/layer-35": "e57163a3dd4f95d820d4ad15bc96fee7fac5e1aaf109c66d4efbd81acd411f0c",
+    "depth-184500-rank26-sample1/layer-39": "ec9735b97dc85015c15a56826f9e78700bb02a10ca21c6588dcef33b5abc1922",
+    "depth-184500-rank26-sample1/layer-43": "d5706f6382cc9eb906ee3509569fd4b4d02e387b9ecaccbef38ddc0fcd1115c4",
+    "depth-184500-rank26-sample1/layer-47": "462b081f57ab316462bbe0cee75ff3f8bab22580304d64f6d4a42dcddee7c8c1",
+    "depth-184500-rank26-sample2/layer-27": "3dfc8896787af4cba068275b35b9113c824f46b9aedcae29fa58ef659cbf4d64",
+    "depth-184500-rank26-sample2/layer-31": "a4af17b27d74e79b3c979db7446af028af00362671480a38c046c47130a87e0d",
+    "depth-184500-rank26-sample2/layer-35": "a08014ccb8d2348bd79e06c4f997e628fdf4f9edfba4e186801910414b27e586",
+    "depth-184500-rank26-sample2/layer-39": "abd214441cb6006d772ca7ebe4c3295ff67b2b91bd2f0780bf03468ee821b1a4",
+    "depth-184500-rank26-sample2/layer-43": "e5084fae3e74ed5c91c8faad99178b139fba4e64e50858897ddd7e1affac08f1",
+    "depth-184500-rank26-sample2/layer-47": "0159095a342376997c7e9a6e9249f38c5c5d0a82ef6d7b7e1661c4e499c13f88",
+    "depth-184500-rank26-sample3/layer-27": "5220deaa3abce5914e11464b7097ae389540a3afa0a349263affb3695ab2384f",
+    "depth-184500-rank26-sample3/layer-31": "2eaf34c236d7a39d88f2b5d603f2e8fd21471e1e3768ee701e3176524c5d0798",
+    "depth-184500-rank26-sample3/layer-35": "05194a18489fa6092024e27fb6d18164711d8ab63cec237b675facb4075b67b3",
+    "depth-184500-rank26-sample3/layer-39": "3ced273a11a9fd819eda6341388af2ee41bfdd90d8fa8424bd70a3146727579d",
+    "depth-184500-rank26-sample3/layer-43": "f35e467f3740e05f0059ecbc35b188e31d37ff8f59cdef78c9ae2c8f067fcd7a",
+    "depth-184500-rank26-sample3/layer-47": "61416519385152530833f802109f6bfbafc10383da8854a481268c96564f82e2",
+    "depth-184500-rank48-sample1/layer-48": "952c4c52e5a2a1dccf7d0906b8101e9aa70b261fd3f6deab7ba3e20bd22f586c",
+    "depth-184500-rank48-sample2/layer-48": "cb682b80a1b8b0d743effca28034d0467f0495d60b2e5973f432b22e0c1a046d",
+    "depth-184500-rank48-sample3/layer-48": "75ac75e82015d8a2a2954467588f1c50c36c3a36d3c2e0e4ab033147199e4497",
+    "synthetic-random-t8380-m1": "480c2263a01e309911256683f04bab3321de9bff4318a69102ab2c8cdea157f4",
+    "synthetic-cutoff_ties-t8380-m1": "135c4fa38248a9cc5f7faec71f103eb93c954c0cbb6324c8456772a2d1c81a8f",
+    "synthetic-equal-t8380-m1": "3d3e45ba2980800ae16118917bc627f2f8315391232eea9c6a0e478ed7c82c53",
+    "synthetic-random-t96136-m1": "e1ec97ee5a6d84d10e13c1ecf736144278091cb17358e06de37c436c64414d26",
+    "synthetic-cutoff_ties-t96136-m1": "b5b83665b2f32e781f2b7e81c10106b11043c45728a7211a713921b07518b31d",
+    "synthetic-equal-t96136-m1": "26234893b40a60cfcb23061a437a792eefa04d020d87c9e1fbe67ed461a67a25",
+    "synthetic-random-t184722-m1": "689a646c22cede952395f56e2dd07e819aea84a2a0200621633e1fa75dfc4686",
+    "synthetic-cutoff_ties-t184722-m1": "275cc58ca257c74714823a596b2e4ecb3b984a3c478042701bb67ffcbe117372",
+    "synthetic-equal-t184722-m1": "664b4e240747e40c8c6c9ce19efd29f069888f8779de79c073ee8e3b7e1ea323",
+    "synthetic-random-t8380-m5": "741ca487ba73d6f299a896bd2f42671adb6b37f33617633764eded02c42220f4",
+    "synthetic-cutoff_ties-t8380-m5": "c62819a5b63631bce356184abafd5e4100abaf861ddd08a4445a70922930a4e6",
+    "synthetic-equal-t8380-m5": "1cf2ad1927d89532cc708a71af7aed3773ec9f3d7ec4581d7fc8382815ea4c9a",
+    "synthetic-random-t96136-m5": "49fe54a7eba21d7ded78df77b93bdf12c672c2d4b31d67ecb07f12d63712eaab",
+    "synthetic-cutoff_ties-t96136-m5": "64cc03198248ad0299512bad0934ccdf74f3623e2f0247ebea8c46802351fcf4",
+    "synthetic-equal-t96136-m5": "c41d5ffcdaa545ec4adbf6a30b96ad166a0a14f072fcf47891118aa227772871",
+    "synthetic-random-t184722-m5": "4511f3bd50a4c55676f0fc4930ebd09391dc4e13cf3ae33a865e2ad57cd945bd",
+    "synthetic-cutoff_ties-t184722-m5": "9ed28379c14beaf57186ee488937a52042ffcc1272ebe0700348ee11f24814b8",
+    "synthetic-equal-t184722-m5": "4a728819fadabb962f01e6d6eae6a2f083445a2b8c65d22823cb987aff7f66c4",
+    "synthetic-random-t8380-m15": "3c102b2f8977651652ac6c4494de79ee212e6267f95bde39a92ea65eac63b30d",
+    "synthetic-cutoff_ties-t8380-m15": "a971df8d4ca381c37b4ce6ef05a436f87ccbc3999db41ebac46eb3a299441a87",
+    "synthetic-equal-t8380-m15": "8887b32f43c3893f018ffdced6a99e1c6e4b95b28ad2a2f0efe10c961013c06a",
+    "synthetic-random-t96136-m15": "7913d817182c2a376e727ce870921b5375b20de6a4c37b1bec239f27181a979c",
+    "synthetic-cutoff_ties-t96136-m15": "1ee2d045c97758039967c0f100d70393a9cb886aa16f67664f8b487ae834aa59",
+    "synthetic-equal-t96136-m15": "e25bbaf2bbcb1f23dbc942eb41cabc49662efe9a3ff4a2ff5868b4254a210496",
+    "synthetic-random-t184722-m15": "dff4070eb0cec7073847dcf8ed8cb40b913ffa1e24e8c256579ca8435cc30e4d",
+    "synthetic-cutoff_ties-t184722-m15": "61d7767dba51d2683cdd0cafbe1ae21fd623276a766dd37bae26224058d23da9",
+    "synthetic-equal-t184722-m15": "3bf7ff0c83c634f596cec87a380fe74f95a99e0b260c7cb051fd68cd01988598",
+    "edges-budget-tail": "8e22b56f7f6b40d8a3dd8ecb37b82ae9e975b235bc6f13a0fd04b47b6d9c2f7f",
+    "edges-nan-zero": "9f4d1a9d1b8d5040e231077555ba8b8c36ae1349009f3e36387bfba4726ec9f2",
+    "edges-overflow-max-width": "65f6c1faad0cf6ea4f8af393206a81b794da79307792b9c00f30020a29dd6820"
+  },
+  "error_count": 0
+}

@@ -1,0 +1,83 @@
+{
+ "method": "After completing the scheduled workloads, each otherwise idle process performed one untimed warmup per prompt and seven timed short and long /tokenize calls. Call order alternated each pair. Elapsed time includes encoding, response serialization and loopback transport. The pages executable provides an additional control using the original scheduler/tokenizer design. Each executable ran in its own process block.",
+ "measurements": {
+  "short": {
+   "tokens": 39,
+   "ids_sha256": "d2001849af4bfb932a1a4dc0b8e190da0858f81b943fd56ef4fce61e8997477c",
+   "rtt_ms": {
+    "reference-again": [
+     3.050088998861611,
+     3.0835639918223023,
+     1.9921469502151012,
+     2.872458891943097,
+     1.9325069151818752,
+     3.0009730253368616,
+     2.319808932952583
+    ],
+    "encoder": [
+     3.220429993234575,
+     3.119856002740562,
+     2.334699034690857,
+     2.965363906696439,
+     2.181817078962922,
+     3.0193510465323925,
+     2.252546022646129
+    ],
+    "pages": [
+     3.1997989863157272,
+     3.3803649712353945,
+     2.1395909134298563,
+     2.960672019980848,
+     1.8664440140128136,
+     2.814900013618171,
+     2.357688033953309
+    ]
+   },
+   "medians_ms": {
+    "reference-again": 2.872458891943097,
+    "encoder": 2.965363906696439,
+    "pages": 2.814900013618171
+   },
+   "median_paired_encoder_change_pct": 3.234337487437311
+  },
+  "long": {
+   "tokens": 184695,
+   "ids_sha256": "933b8792bd70e3e6db5e7be163962cd25228a41758c93ef172cfc3491b0951f2",
+   "rtt_ms": {
+    "reference-again": [
+     520.1159210409969,
+     485.19841209053993,
+     506.25820900313556,
+     483.71048795524985,
+     519.3406260805205,
+     520.158680039458,
+     520.7626570481807
+    ],
+    "encoder": [
+     499.9527590116486,
+     523.6083560157567,
+     487.6977470703423,
+     521.2491169804707,
+     485.9303990378976,
+     539.6147510036826,
+     521.2628029985353
+    ],
+    "pages": [
+     511.27176301088184,
+     506.17514504119754,
+     499.767261906527,
+     505.3501600632444,
+     524.1023870185018,
+     524.773460929282,
+     503.7807890912518
+    ]
+   },
+   "medians_ms": {
+    "reference-again": 519.3406260805205,
+    "encoder": 521.2491169804707,
+    "pages": 506.17514504119754
+   },
+   "median_paired_encoder_change_pct": 0.09604105509208871
+  }
+ }
+}

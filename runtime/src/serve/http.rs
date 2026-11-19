@@ -4931,7 +4931,12 @@ mod tests {
 
     #[tokio::test]
     async fn tokenize_and_models_expose_the_group_surface() {
-        let harness = make_batched_harness(FakeBatchBackend::default(), batched_config(2));
+        let released = Arc::new(AtomicUsize::new(0));
+        let backend = FakeBatchBackend {
+            shared_released: Some(Arc::clone(&released)),
+            ..FakeBatchBackend::default()
+        };
+        let harness = make_batched_harness(backend, batched_config(2));
         // The lab client's payload: a chat body plus add_generation_prompt.
         let body = chat_body_for("abc", r#","add_generation_prompt":true,"max_tokens":8"#);
         let (status, value) = send(&harness, Method::POST, "/tokenize", body).await;
@@ -4954,10 +4959,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["max_model_len"], DEFAULT_MAX_CONTEXT);
+        wait_inflight(&harness, 0).await;
+        assert_eq!(released.load(Ordering::Relaxed), 0);
         let (status, _) = chat_json(&harness, chat_body_for("abc", &above)).await;
         assert_eq!(status, StatusCode::OK);
-        let (_, health) = send(&harness, Method::GET, "/health", Bytes::new()).await;
-        assert_eq!(health["inflight"], 0, "a tokenize job holds no slot");
+        wait_inflight(&harness, 0).await;
+        assert_eq!(released.load(Ordering::Relaxed), 1);
         let (_, models) = send(&harness, Method::GET, "/v1/models", Bytes::new()).await;
         assert_eq!(
             models["data"][0]["capabilities"]["synchronized_start"],
