@@ -78,6 +78,14 @@ class GroupHintTests(unittest.TestCase):
         self.assertNotIn("shared_prefix_limit", summary)
         self.assertTrue(all("shared_prefixes" not in body for body in received.values()))
 
+    def test_impossible_alignment_stops_after_the_empty_prefix(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+            self.run_group("--shared-prefix-limit", "262144", "--prefix-chars", "0", "--align-tokens", "4")
+        self.assertIn("cannot align", error.getvalue())
+
     def test_default_groups_keep_reporting_the_exact_shared_prefix(self):
         summary, received, calls = self.run_group()
         self.assertEqual((calls, summary["shared_prefix_tokens"]), (2, 2))

@@ -4,9 +4,9 @@
 Reports time to first text per branch, the group interval (first request sent to
 last reply finished) and aggregate completion tokens per second over that interval.
 `--solo` sends the same requests one at a time, for an ids comparison.
-`--group` tokenizes every branch first, then sends them as one start group that
-shares the common token prefix (sm80-serve --max-batch >= branches).
-With --shared-prefix-limit, the server verifies the common prefix during admission.
+`--group` sends a synchronized start group (sm80-serve --max-batch >= branches).
+The client can compute an exact prefix hint with /tokenize or send an upper
+bound with --shared-prefix-limit. The server checks the shared tokens at admission.
 """
 
 import argparse
@@ -156,8 +156,11 @@ def main():
     if args.shared_prefix_limit is not None and (not args.group or not 1 <= args.shared_prefix_limit <= 2**64 - 1):
         parser.error("--shared-prefix-limit needs --group and a positive unsigned 64-bit token count")
 
-    prefix = open(args.prefix_file, encoding="utf-8").read()[: args.prefix_chars]
+    with open(args.prefix_file, encoding="utf-8") as source:
+        prefix = source.read()[: args.prefix_chars]
     while args.align_tokens and len(tokenize(args, body_for(args, prefix, 0))) % args.align_tokens:
+        if not prefix:
+            parser.error(f"cannot align this prompt to a multiple of {args.align_tokens} tokens")
         prefix = prefix[:-1]
     extras, shared = [{} for _ in range(args.branches)], None
     if args.group:
@@ -182,7 +185,8 @@ def main():
         summary["shared_prefix_limit"] = args.shared_prefix_limit
     if args.same_task:
         summary["replies_identical"] = len({b["text"] for b in branches}) == 1
-    json.dump({"summary": summary, "branches": branches}, open(args.output, "w"), indent=1)
+    with open(args.output, "w") as output:
+        json.dump({"summary": summary, "branches": branches}, output, indent=1)
     print(json.dumps(summary))
 
 
