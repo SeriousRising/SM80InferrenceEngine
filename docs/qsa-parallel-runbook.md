@@ -34,6 +34,28 @@ The tree runs on native decode and verify steps when the largest staged position
 
 At 262,144 context and five slots, each executor reserves scratch for at most 25 decode rows. The two 64-bit buffers hold up to 32 and 16 runs of 512 keys per row and add 4,915,200 bytes (4.6875 MiB) per QSA executor. The two target ranks and drafter add 14,745,600 bytes (14.0625 MiB) combined if all three have that configuration. Each executor shares its two buffers across all its QSA layers on its own stream.
 
+## Measured serving throughput
+
+VM131 ran the same release executable with the stock kernel pack, the
+parallel selector, then the stock pack again in a fresh process. Each rate
+below is the median of five cached 512-token greedy replies from one client.
+It covers first nonempty streamed text through completion. The last two
+columns are medians of the five changes for matching requests.
+
+| Prompt length | Stock before, tokens/s | Parallel, tokens/s | Stock after, tokens/s | Gain vs. stock before | Gain vs. stock after |
+|---|---:|---:|---:|---:|---:|
+| 8k | 131.9 | 132.0 | 132.6 | +0.07% | −0.26% |
+| 96k | 113.2 | 120.6 | 113.1 | +6.89% | +6.75% |
+| 185k | 113.8 | 126.7 | 114.1 | +10.96% | +10.50% |
+
+All five pairs at each deep context were faster against both stock runs.
+The 24 cold-prompt and repeat requests and the 30 longer decode requests
+matched all 18,432 generated IDs, cache counts and finish reasons. Both
+pipeline ranks and the drafter logged a parallel dispatch during warmup.
+The 8k and 96k cold time to first text changed by less than 0.6% in each
+matched median. Each set of five shares one process and its hardware state.
+[Hardware, workloads and measurements](https://github.com/SeriousRising/SM80InferrenceEngine/pull/39)
+
 ## Reproduce the measured kernel files
 
 The comparison used the retained `qwen38-pp2:rebuilt` image
