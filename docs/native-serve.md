@@ -457,7 +457,7 @@ offending request; the group keeps waiting.
 
 A harness that resends its whole conversation every turn needs no client
 change. With `--prefix-cache K` the server keeps the state of up to `K`
-prompt prefixes, normally taken from an ungrouped request at the last multiple
+prompt prefixes. For an ungrouped request it normally saves the last multiple
 of `--prefill-chunk` that leaves a prompt token after it. A later ungrouped
 request whose prompt starts with an entry's tokens, one token past its
 position included, is forked from it and prefills only the rest.
@@ -470,8 +470,12 @@ position included, is forked from it and prefills only the rest.
   deeper copy replaces its own shallower entry when the cache is full.
 - If a miss confirms that two same-depth prompts share the previous chunk
   boundary, the fresh prefill saves that shared cut for subsequent siblings.
-- Replies are meant to equal the cache-off server's. Start-group members
-  neither use nor feed the cache.
+- With `--group-prefix-cache`, a synchronized group can save a shared
+  prefix at its fork and reuse a compatible snapshot from an earlier
+  group or ordinary request. Each member reports the previously cached
+  token count in usage. The first group to compute a prefix reports zero
+  cached tokens for that work. Without this flag the cache serves
+  ungrouped requests only.
 - Thinking does not stop the cache from hitting, as long as a
   conversation keeps it on, or keeps it off, for every turn: the
   previous prompt is a token prefix of the next one when the history
@@ -479,8 +483,8 @@ position included, is forked from it and prefills only the rest.
   not. A conversation that switches between on and off changes the
   system block near the start of the prompt, and that turn misses.
 
-Mechanism, the capacity rule, what misses and the GPU gate:
-`docs/prefix-cache.md`. Not yet run on the GPUs.
+See the [prefix-cache guide](prefix-cache.md) for snapshot capacity,
+lookahead matching and the measured effects on serving.
 
 ### Lookup-draft shadow measurement (`--lookup-shadow`, Unit PPPP)
 
