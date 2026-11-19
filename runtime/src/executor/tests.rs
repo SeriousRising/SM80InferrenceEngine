@@ -5243,6 +5243,44 @@ fn load_refuses_a_range_that_does_not_fit_in_free_device_memory() {
 }
 
 #[test]
+fn memory_guard_reports_the_footprint_without_qsa_kernel_files() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, empty) = (kernels(), ple_directory(), Directory::new());
+    for qsa_kernels in [None, Some(empty.0.clone())] {
+        let options = ExecutorOptions {
+            qsa_kernels,
+            ..ple_options(&package, &table)
+        };
+        mock::set_memory_info(0, 64 << 30);
+        let error = load_range(&ctx, &package, &directory, &options)
+            .err()
+            .expect("zero free bytes must return the device footprint");
+        let ExecutorError::DeviceMemory {
+            footprint, free, ..
+        } = error
+        else {
+            panic!("{error}");
+        };
+        assert_eq!(free, 0);
+        assert!(footprint.qsa_cache > 0 && footprint.weights > 0);
+        assert_eq!(mock::allocated_bytes(), 0);
+
+        mock::set_memory_info(64 << 30, 64 << 30);
+        let error = load_range(&ctx, &package, &directory, &options)
+            .err()
+            .expect("loading a QSA range requires its manifest");
+        match options.qsa_kernels {
+            Some(path) => assert!(
+                matches!(error, ExecutorError::Io { path: p, .. } if p == path.join("manifest.json"))
+            ),
+            None => assert!(matches!(error, ExecutorError::Manifest(_))),
+        }
+        assert_eq!(mock::allocated_bytes(), 0);
+    }
+}
+
+#[test]
 fn token_ids_are_embedded_once_per_hc_stream_when_streams_are_omitted() {
     let ctx = context();
     let package = hybrid_package_through(3, true);
