@@ -13,6 +13,12 @@ first two still took about 137 s apiece. Across all five first submissions the
 sum of first-content waits fell from 683.46 to 275.72 s. Exact repeats rose
 from 0.54 to 0.63 s median. [Learned prefix and measured cost](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40)
 
+The opt-in parallel QSA selector brought cached single-client decode to
+120.6 tokens/s at 96k and 126.7 at 185k, up 6.75–6.89% and 10.50–10.96%
+in matched medians against two fresh stock processes. All five cases at both
+depths were faster against each reference. The 8k and three-client
+whole-request measurements were flat. [Native selector](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41)
+
 On the five-slot serving shape, eliminating stable page-table uploads,
 keeping drafter prefill hidden rows on GPU 1, and reversing the physical GPU
 order each fell below the 3% serving threshold. The device measurements also
