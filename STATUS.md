@@ -1,5 +1,9 @@
 # Project status
 
+## November 19 shared prompt reuse on VM131
+
+With `--group-prefix-cache`, a later group of three clients revisiting a 96k document with changed prompt suffixes reached first text in **1.02 s**, down from **68.48 s** across six matched groups. The first visit still took about 68 s. Across three first visits and six later visits, all three responses finished in a cumulative 226.05 s, down from 631.63 s. The two configurations produced identical output IDs across 144 requests. The option uses the existing cache slots and defaults off. [Cold and recurring group measurements](docs/shared-prefill-2026-11-19.md)
+
 ## November 18 native serving on the unlocked CMP 170HX pair
 
 The ordered prompt encoder reduced the median longest interruption to an

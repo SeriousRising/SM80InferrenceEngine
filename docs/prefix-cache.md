@@ -144,6 +144,8 @@ tokens. On a hit, every member reports the number of rows restored from the
 retained entry. Any rows computed by the leader during this submission
 are excluded from the cached count.
 
+On the two CMP 170HX cards, later three-client groups restored 96,080 tokens per member on the 96k test. The first visit still processed the full shared document. [Timing by context and reproduction commands](shared-prefill-2026-11-19.md)
+
 ## Capacity rule
 
 Every entry holds one of the slots each executor has (`--slots`, 16 by

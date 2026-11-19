@@ -1,0 +1,44 @@
+# Reusing shared prefill across synchronized groups on VM131
+
+With `--group-prefix-cache`, a later group of three clients could resume a 96k document after 96,080 cached tokens. Median time to first streamed text went from **68.48 to 1.02 seconds** across six matched groups. Every group improved. The median paired reduction was **98.5%**. Three early markers in one source document produced separate cache keys. The three question templates stayed the same across visits, and each visit changed their trailing review-pass marker. [Paired native measurements](../baselines/2026-11-19-shared-group-cache.json)
+
+| Context | First / later groups per arm | First group, seconds off → on | Later group, seconds off → on | Cached tokens per member on a later visit |
+|---|---:|---:|---:|---:|
+| 8k | 3 / 6 | 5.70 → 5.73 | 5.67 → 0.30 | 8,320 |
+| 96k | 3 / 6 | 68.49 → 68.13 | 68.48 → 1.02 | 96,080 |
+| 185k | 1 / 1 | 139.97 → 141.42 | 137.34 → 1.91 | 184,640 |
+
+The 185k result is one document and one later visit. All first visits reported zero prior-cache tokens. The 96k result also held for the last client to see text, with a median paired reduction of 98.5%. Across all nine 96k groups, including the three cold first visits and all three clients' replies, the sum of group completion times fell from **631.63 to 226.05 seconds** (64.2%). The scheduler avoided 576,480 common prompt rows per model.
+
+At 96k, the six later groups spent a median of 1.71 and 1.66 seconds from first text until all three replies finished, with reuse off and on. Between groups, preparing the next round, including the harness's three explicit tokenization calls, took 0.89 and 0.89 seconds. The complete 18-group 8k/96k run took 707 and 268 seconds, measured with a one-second job clock.
+
+## Cold cost and output checks
+
+The separate cold sweep used ten groups with a distinct document prefix and 512 outputs per client. At 8k the matched first-text change was +0.45%, and at 96k it was +0.44% (positive means a longer wait). These measurements include the first snapshot copy when the option is on. In a separate cached single-client sweep, the matched decode-rate changes at 8k, 96k and 185k were +0.25%, +0.63% and -0.35%. Each policy ran in one process. Process order and temperature limit what these small differences establish.
+
+All **41,472 generated token IDs per arm** matched across 144 requests. This included greedy groups, seeded groups, ordinary requests, and five pairs of cached single-client replies at each depth. All replies reached their 128- or 512-token limit with matching text and finish reason. In the cross-use cases an ordinary request supplied 3,760 cached rows to a partially matching group and 8,320 to a fully matching one. First text moved from 5.67 to 3.34 seconds on the partial hit and from 5.70 to 0.32 seconds on the full hit. An ordinary request reused 8,320 rows saved by an earlier group and reached first text in 0.10 seconds. Full and partial hits, cancellation, fork failure, retention limits and mixed per-member caps are covered in the scheduler tests. [Cache behavior and capacity](prefix-cache.md#reusing-a-start-group-prefix)
+
+The 37 periodic MTP verification blocks published across the cold, recurring, deep and seeded group workloads matched on block boundaries, draft acceptance, emitted counts and calls. The server reports these blocks periodically.
+
+## Reproduce the group workloads
+
+Use the [corpus recipe](cmp170-native-2026-11-18.md#how-the-serving-comparisons-were-made) to build the 994,437-byte document at `.local/tf/long-prefix.txt`. The tested file has SHA-256 `7adeafe169dc4f3c1dadfe25ab1f91474be5920a6e5bc77e8c597e72a5074470`. Start with five slots, three active clients, two prefix-cache entries, MTP4, overlapped batched prefill and 80-token chunks. The selected QSA pack uses its parallel selector for decode and the original score kernel. Add `--group-prefix-cache` to test persistence across groups. Each arm starts from a fresh process with its own log and new receipt filenames.
+
+The first command prints the workload without submitting it. Set the log path to the active benchmark server and the output directory to an existing private directory. These workloads require exclusive access to the server and its request log. For the paired runs, the server first processed an uncached 96k prompt with an eight-token reply.
+
+```bash
+url=http://127.0.0.1:18431
+doc=.local/tf/long-prefix.txt
+log=/path/to/benchmark-server.log
+out=/path/to/private/receipts
+run=(python3 tools/bench_cmp170_groups.py --url "$url" --doc "$doc" --log "$log")
+"${run[@]}" --family 201:203 --depths 8k 96k --rounds 3
+"${run[@]}" --execute --out "$out/cold.ndjson" --depths 8k 96k --rounds 5
+"${run[@]}" --execute --out "$out/recurring.ndjson" --family 201:203 --depths 8k 96k --rounds 3
+"${run[@]}" --execute --out "$out/deep.ndjson" --family 205 --depths 185k --rounds 2
+"${run[@]}" --execute --out "$out/seeded.ndjson" --family 207 --depths 8k 96k --rounds 2 --sampling sample --seed 26
+```
+
+The five cold groups at each depth use a different prefix for every case and generate 512 tokens per client. The three recurring families use the same source corpus with distinct markers near the start, so the cache keys differ. The three clients ask different questions. Each later visit uses those same three question templates with a different trailing `Review pass N` marker. Each client generates 128 tokens. Thinking is off. The client first obtains the token IDs to calculate the shared-prefix hint, then times the three completion requests on a common clock from the earliest POST. This includes request admission, model work and streamed delivery through the first nonempty text. The last completion is timed at `[DONE]`. The server tokenizes the chat request as usual. The preparatory `/tokenize` calls finish before the common clock starts.
+
+For a group with prompt lengths `A, B, C`, a fork cut `P` and a previously restored prefix of `H` rows, each model logically processes `A + B + C − 2P − H` prompt rows. The owner processes the common part once and each member processes its own suffix. On a hit, the usage response credits `H` cached tokens to each member. One later group therefore saves `H` rows of shared prefill on each target rank and the drafter. The scheduler cut and the checked usage supply this row calculation.

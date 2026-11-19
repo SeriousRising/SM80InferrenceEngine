@@ -1,5 +1,11 @@
 # Next steps
 
+## November 19 shared prefill
+
+| Unit | Decision and coverage | Subagent model, effort and review rounds |
+|---|---|---|
+| Shared snapshots across synchronized groups | Keep the opt-in flag. At 96k, each later group restored 96,080 rows and all six reached first text faster. [Workload, parity and timing](docs/shared-prefill-2026-11-19.md) | GPT-6.2 Sol high, one scheduler review, two benchmark reviews and one native evidence review |
+
 ## November 18 native prompt encoding and CMP 170HX trials
 
 | Unit | Decision and coverage | Subagent model, effort and review rounds |
