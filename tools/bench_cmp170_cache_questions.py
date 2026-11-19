@@ -156,7 +156,7 @@ def preflight(document, encode):
         row = dict(
             case=case.name, family=case.family, marker=MARKERS[case.marker], visit=case.visit + 1,
             excerpt_chars=[excerpt_start, excerpt_start + EXCERPT_CHARS],
-            questions=QUESTIONS[case.family][case.visit], prompt_counts=counts,
+            questions=list(QUESTIONS[case.family][case.visit]), prompt_counts=counts,
             prompt_hashes=[bench.digest(values) for values in ids], hint=common, cut=cut,
             cut_key_hash=key, lookahead_id=ids[0][cut], planned_hit_source=hit,
             expected_on_cached=cut if hit else 0,

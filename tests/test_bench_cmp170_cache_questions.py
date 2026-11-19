@@ -107,7 +107,7 @@ class NativeHandler(BaseHTTPRequestHandler):
 class HeldOutGroupsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.plan = bench.preflight(DOCUMENT, synthetic_ids)[0]
+        cls.plan = json.loads(json.dumps(bench.preflight(DOCUMENT, synthetic_ids)[0]))
 
     def run_policy(self, policy, *, bad_tokenizer=False, bad_stream=False):
         with TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), NativeHandler) as server:
