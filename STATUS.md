@@ -14,6 +14,21 @@ Added opt-in SM80 raw CUDA warp-parallel GDN kernels (`kernels/gdn_cuda/gdn_warp
   - `card` (sampled): `c1` **152.0 → 156.2 (+2.80%)**, `c8` **525.9 → 568.3 (+8.05%)**, `c16` **705.6 → 771.4 (+9.32%)**.
 - **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors; non-CUDA minor checks applied). CPU tests pass (`cargo test --offline`, `python3 -m unittest discover -s tests -v`).
 
+## November 19 whole-project performance baseline & ranked plan (VM131, `main` `2a42e36` + `qsa-full80`)
+
+Completed Phase 1 (full hot-path code audit across serving/scheduler/tokenizer, executor/PP/MTP/PCIe/syncs, GDN/HC/PLE/dense kernels, and QSA/MoE kernels), Phase 2 (VM131 GPU baseline across all Cody workloads and per-kernel `--perf-step --perf-inputs random` on both ranks at `--pp-split 26`), and Phase 3 ([`docs/perf-plan-2026-11-19.md`](docs/perf-plan-2026-11-19.md), raw receipt [`baselines/2026-11-19-perf-baseline.json`](baselines/2026-11-19-perf-baseline.json)). Both CMP 170HX cards ran at PCIe Gen2 (`x16` GPU 0, `x4` GPU 1), 175 W enforced cap (active median SM clocks 1,290–1,350 MHz, peak 82–85°C).
+
+- **Live `sm80-serve` baseline (`main` `2a42e36` + `qsa-full80` + `--group-prefix-cache`, MTP4, `--draft-sampling --model-card-sampling`):**
+  - **Single-client greedy (512 tok, 262k/5 slots):** 8k cold TTFT 5.91 s (incl. graph capture) / cached 0.092 s / **142.6–144.8 tok/s**; 96k cold **60.33 s** (1,593 input tok/s) / cached 0.323–0.331 s (0.250 s headers) / **124.9–133.3 tok/s**; 185k cold **116.41 s** (1,587 input tok/s) / cached 0.539 s (0.506 s headers) / **117.6 tok/s**.
+  - **Multi-turn agent (thinking ON + tools, sampled):** 8k Turn 1 cold+tool 5.14 s (144.5 tok/s), Turns 2–3 cached 0.176–0.183 s (141.5–145.3 tok/s); 115k Turn 1 cold+tool 73.93 s, Turns 2–3 cached 0.480–0.507 s (0.30–0.32 s tokenize), 117.5–141.8 tok/s.
+  - **Shared-prefix 3-client groups:** 8k cold 5.01 s / warm 0.300 s (240–245 tok/s post-first); 96k cold 58.90 s / warm 1.038 s (232–247 tok/s post-first).
+  - **Mixed prefill + active decode:** Concurrent cold 37.5k prompt collapsed active cached 8k decode from **110.8 → 24.5 tok/s (-78%)** (p95 SSE gap 22.6 → 110.1 ms) and slowed prefill to 1,083 input tok/s (-32%) due to 0% cross-GPU overlap under mixed turns.
+  - **16-slot throughput (`bench_suite.py`, 4k ctx):** Greedy c1 **168.8** / c8 **547.1** / c16 **713.6 tok/s**; Sampled (card + thinking) c1 **151.3** / c8 **527.8** / c16 **701.7 tok/s**. Live phase logs exposed `r0_stage` stalling GPU 0 for **3.47–3.60 ms** at c8 (`ple gather` 2.50–2.53 ms, 18% of step!) and **1.94–3.08 ms** at c16, plus eager drafter absorb (`enqueue` 0.41–0.50 ms vs 0.04 ms at c1) and +0.71 ms sampled draft cost (`lm_topk` + 20 blocking GPU 1 syncs/round).
+- **Per-kernel `--perf-step --perf-inputs random` (`--pp-split 26`, R0 26L / R1 22L+head):**
+  - `r1t5` (c1): **9.49 / 8.98 ms** graph (`hc` 2.51+2.19 ms vs 0.85 ms floor; `moe` 4.06+3.56 ms; `gdn_proj` 1.91+1.56 ms; `gdn_rec` 1.06+0.87 ms; `router` 0.79+0.68 ms; 216 D2D split copies).
+  - `r4t5` (c8/2): **19.00 / 16.68 ms** graph; `r8t5` (c16/2): **28.27 / 24.57 ms** graph (`gdn_rec` 4.47+3.56 ms).
+  - `r1t80` (prefill): **54.55 / 41.93 ms** eager (`gdn_prefill` **11.09+8.65 = 19.74 ms**, ~13× FP32 FMA peak / ~95× HBM floor; `marlin_dense` `64+16` double read 2.31+1.81 ms).
+
 ## November 19 shared prompt reuse on VM131
 
 With `--group-prefix-cache`, a later group of three clients revisiting a 96k document with changed prompt suffixes reached first text in **1.02 s**, down from **68.48 s** across six matched groups. The first visit still took about 68 s. Across three first visits and six later visits, all three responses finished in a cumulative 226.05 s, down from 631.63 s. The two configurations produced identical output IDs across 144 requests. The option uses the existing cache slots and defaults off. [Cold and recurring group measurements](docs/shared-prefill-2026-11-19.md)
