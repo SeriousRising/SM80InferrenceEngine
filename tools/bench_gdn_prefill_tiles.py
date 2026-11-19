@@ -5,6 +5,7 @@ import argparse
 from dataclasses import replace
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 import shutil
 from statistics import median
@@ -70,12 +71,10 @@ def arrays(lengths, seed, *, production=True):
     def bf16(shape, scale):
         fp32 = normal(shape, scale).view(np.uint32)
         return ((fp32 + np.uint32(0x7fff) + ((fp32 >> 16) & 1)) >> 16).astype(np.uint16)
-    # Slot zero and the second half of the physical slots are guards. The live slots
-    # are intentionally reordered. With accepted=1, the stock prefill ABI reads
-    # and overwrites index zero of each five-index table.
-    live_slots = np.arange(len(lengths), 0, -1, dtype=np.int32)
-    slots = np.repeat(live_slots, 5)
-    state = normal((2 * len(lengths) + 1, hv, v, k), 0.02)
+    # Accepted=1 reads and final-state-only writes the first slot of each group.
+    # Reverse the request order so a kernel cannot use request ordinals as slots.
+    slots = np.arange(1, 5 * len(lengths) + 1, dtype=np.int32).reshape(-1, 5)[::-1].flatten()
+    state = normal((len(slots) + 2, hv, v, k), 0.02)
     args = dict(A_log=rng.uniform(0.01, 0.5, size=hv).astype(np.float32),
                 a=bf16((rows, hv), 0.2), b=bf16((rows, hv), 0.3), dt_bias=bf16((hv,), 0.1),
                 beta=1.0, threshold=20.0, q=bf16((rows, h, k), 0.1), k=bf16((rows, h, k), 0.1),
@@ -85,28 +84,57 @@ def arrays(lengths, seed, *, production=True):
     return args, state
 
 
+def state_fixture(arguments, initial):
+    import numpy as np
+
+    live = np.zeros(len(initial), dtype=bool)
+    live[arguments["ssm_state_indices"][::5]] = True
+    poisoned = initial.copy()
+    poisoned[live] = np.nan
+    return live, poisoned
+
+
+def check_writes(output, state, initial, live, context):
+    import numpy as np
+
+    assert np.isfinite(state[live]).all(), (context, "final FP32 state unwritten or nonfinite")
+    assert state[~live].tobytes() == initial[~live].tobytes(), (context, "FP32 state guard overwritten")
+    assert not np.any((output & 0x7f80) == 0x7f80), (context, "BF16 output unwritten or nonfinite")
+    return output.tobytes(), state.tobytes()
+
+
 def cpu_check():
     import numpy as np
 
     sys.path.insert(0, str(ROOT / "tests"))
     from test_head_kernels import Buffer
 
+    source = specs()
     for lengths in ((6,), (3, 5), (2, 7, 11)):
         args, original = arrays(lengths, 20261119, production=False)
+        live, poisoned = state_fixture(args, original)
         expect = None
-        for tile, spec in specs().items():
-            state = original.copy()
+        for tile, spec in source.items():
             out = np.full((sum(lengths), 3, 128), 0xffff, np.uint16)
-            kwargs = dict(args, h0=state, ht=state, o=out)
-            wrapped = {k: Buffer(v) if isinstance(v, np.ndarray) else v for k, v in kwargs.items()}
             constants = {**spec.constants, "H": 1, "HV": 3, "stride_init_state_token": 3 * 128 * 128,
                          "stride_final_state_token": 3 * 128 * 128}
-            spec.function[(1, 128 // tile, len(lengths) * 3)](**wrapped, **constants)
-            assert np.isfinite(state).all() and not np.any(out == 0xffff)
-            assert np.array_equal(state[0], original[0]) and np.array_equal(state[len(lengths)+1:], original[len(lengths)+1:])
+            def launch(h0, ht):
+                kwargs = dict(args, h0=h0, ht=ht, o=out)
+                wrapped = {k: Buffer(v) if isinstance(v, np.ndarray) else v for k, v in kwargs.items()}
+                spec.function[(1, 128 // tile, len(lengths) * 3)](**wrapped, **constants)
+
+            context = (lengths, tile)
+            initial, final = original.copy(), poisoned.copy()
+            launch(initial, final)
+            actual = check_writes(out, final, original, live, (*context, "separate"))
+            assert initial.tobytes() == original.tobytes(), (context, "FP32 input state overwritten")
+            state = original.copy()
+            out.fill(0xffff)
+            launch(state, state)
+            assert check_writes(out, state, original, live, (*context, "in-place")) == actual, context
             if expect is None:
-                expect = out.copy(), state.copy()
-            assert np.array_equal(out, expect[0]) and np.array_equal(state.view(np.uint32), expect[1].view(np.uint32)), (lengths, tile)
+                expect = actual
+            assert actual == expect, context
         print("CPU exact", lengths, flush=True)
 
 
@@ -138,55 +166,72 @@ def gpu_cases(args):
     def device(array):
         tensor = torch.from_numpy(array.view(np.int16)).view(torch.bfloat16) if array.dtype == np.uint16 else torch.from_numpy(array)
         return tensor.cuda()
-    def raw(tensor):
-        return tensor.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+    def host(tensor, dtype):
+        return tensor.view(torch.uint8).cpu().numpy().view(dtype)
+
+    def same_bits(actual, expected):
+        return torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
     for index, lengths in enumerate(SHAPES):
         inputs, host_state = arrays(lengths, 20261119 + index)
+        live, poisoned = state_fixture(inputs, host_state)
         shared = {key: device(value) if isinstance(value, np.ndarray) else value for key, value in inputs.items()}
         initial = device(host_state)
+        separate_input = initial.clone()
         state = initial.clone()
+        poison = device(poisoned)
         output = torch.empty((sum(lengths), 48, 128), dtype=torch.bfloat16, device="cuda")
-        arguments = dict(shared, h0=state, ht=state, o=output)
         def reset():
             state.copy_(initial)
             output.fill_(float("nan"))
-        def launch(tile):
+        def launch(tile, h0):
+            arguments = dict(shared, h0=h0, ht=state, o=output)
             gate.launch(source[tile], (1, 128 // tile, len(lengths) * 48), arguments, f"bv{tile}")
-        def fingerprints():
-            assert torch.isfinite(output).all().item() and torch.isfinite(state).all().item()
-            assert torch.equal(state[0], initial[0]) and torch.equal(state[len(lengths)+1:], initial[len(lengths)+1:])
-            return digest(raw(output)), digest(raw(state))
+        def checked_result(tile, stage):
+            return check_writes(host(output, np.uint16), host(state, np.float32), host_state, live,
+                                (lengths, tile, stage))
+
         graphs = {}
-        # Compare every output bit and every FP32 state bit after the first step
-        # and after a full graph of consecutive in-place steps.
         single = None
-        expected = None
         for tile in TILES:
+            state.copy_(poison)
+            output.fill_(float("nan"))
+            launch(tile, separate_input)
+            actual = checked_result(tile, "separate")
+            assert same_bits(separate_input, initial), (lengths, tile, "FP32 input state overwritten")
             reset()
-            launch(tile)
-            actual = fingerprints()
+            launch(tile, state)
+            assert checked_result(tile, "in-place") == actual, (lengths, tile, "separate/in-place mismatch")
             if single is None:
                 single = actual
             if actual != single:
-                yield dict(shape=lengths, tile=tile, stage="single", exact=False, reference=single, observed=actual)
+                yield dict(shape=lengths, tile=tile, stage="single", exact=False,
+                           reference=tuple(map(digest, single)), observed=tuple(map(digest, actual)))
                 continue
-            if expected is None:
+            if tile == 32:
                 reset()
                 for _ in range(args.repeat):
-                    launch(32)
-                expected = fingerprints()
+                    launch(32, state)
+                repeated_digests = tuple(map(digest, checked_result(32, "eager repeat")))
+                repeated_output, repeated_state = output.clone(), state.clone()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 for _ in range(args.repeat):
-                    launch(tile)
+                    launch(tile, state)
             reset()
             graph.replay()
-            actual = fingerprints()
-            if actual != expected:
-                yield dict(shape=lengths, tile=tile, stage="graph", exact=False, reference=expected, observed=actual)
+            if not (same_bits(output, repeated_output) and same_bits(state, repeated_state)):
+                yield dict(shape=lengths, tile=tile, stage="graph", exact=False, reference=repeated_digests,
+                           observed=(digest(host(output, np.uint16).tobytes()), digest(host(state, np.float32).tobytes())))
                 continue
             graphs[tile] = graph
         assert 32 in graphs
+        single_digests = tuple(map(digest, single))
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        end.record()
+        end.synchronize()
         for tile in TILES[1:]:
             if tile not in graphs:
                 continue
@@ -195,18 +240,19 @@ def gpu_cases(args):
                 pair = {}
                 for value in ((32, tile) if trial % 2 == 0 else (tile, 32)):
                     reset()
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
                     start.record()
                     graphs[value].replay()
                     end.record()
                     end.synchronize()
-                    pair[str(value)] = 1000 * start.elapsed_time(end) / args.repeat
-                    assert fingerprints() == expected, (lengths, value, trial)
+                    elapsed = start.elapsed_time(end)
+                    assert isfinite(elapsed) and elapsed > 0, (lengths, value, trial, elapsed)
+                    pair[str(value)] = 1000 * elapsed / args.repeat
+                    assert same_bits(output, repeated_output) and same_bits(state, repeated_state), (
+                        lengths, value, trial, "timed output or state mismatch")
                 pairs.append(pair)
             reductions = [100 * (1 - pair[str(tile)] / pair["32"]) for pair in pairs]
-            yield dict(shape=lengths, tile=tile, exact=True, output_and_state_sha256=single,
-                       repeated_output_and_state_sha256=expected, packed_cubin_sha256=gate.compiled[NAME, f"bv{tile}"][0]["sha256"],
+            yield dict(shape=lengths, tile=tile, exact=True, output_and_state_sha256=single_digests,
+                       repeated_output_and_state_sha256=repeated_digests, packed_cubin_sha256=gate.compiled[NAME, f"bv{tile}"][0]["sha256"],
                        stock_cubin_sha256=gate.compiled[NAME, "bv32"][0]["sha256"], repeat=args.repeat,
                        pairs_us=pairs, median_reduction_pct=median(reductions))
 
