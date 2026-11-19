@@ -30,6 +30,9 @@ pub(super) const SELECT_MAX_CONTEXT: usize = 65_536 * COMPRESS_RATIO;
 pub(super) const SELECT_TILES: &str = "qsa_select_tiles";
 pub(super) const SELECT_JOIN: &str = "qsa_select_join";
 pub(super) const SELECT_PACK: &str = "qsa_select_pack";
+pub(super) const FULL80_ROWS: u32 = 80;
+pub(super) const FULL80_ATTENTION: &str = "qsa_attention_direct_pages";
+pub(super) const FULL80_SCORES: &str = "qsa_index_scores_full80";
 pub(super) const PARALLEL_KERNEL_NAMES: [&str; 3] = [SELECT_TILES, SELECT_JOIN, SELECT_PACK];
 const LOWRANK: usize = 320;
 const DOWN_INJECT_ROWS: usize = 336;
@@ -154,12 +157,12 @@ pub(crate) fn qsa_expected_arguments(
         "qsa_qk_norm_rope_cache" => Some(QK),
         "qsa_index_prep" => Some(INDEX_PREP),
         "qsa_index_ring_write" => Some(RING_WRITE),
-        "qsa_index_scores" => Some(SCORES),
+        "qsa_index_scores" | FULL80_SCORES => Some(SCORES),
         "qsa_select" => Some(SELECT),
         SELECT_TILES => Some(TILES),
         SELECT_JOIN => Some(JOIN),
         SELECT_PACK => Some(PACK),
-        "qsa_attention" | "qsa_attention_split" => Some(ATTENTION),
+        "qsa_attention" | "qsa_attention_split" | FULL80_ATTENTION => Some(ATTENTION),
         "qsa_attention_merge" => Some(MERGE),
         _ => None,
     }

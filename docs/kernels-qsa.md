@@ -113,6 +113,50 @@ At 185,000 positions (46,250 blocks, 12 iterations a pass) the direct search run
 
 The layer-0 kernels are reused unchanged. `default_splits` sizes split-K so a small batch still issues about 128 programs; this is an untuned heuristic. `plan` stays pure for tests; `attention_ops` is its attention section (qkv/indexer GEMM through o_proj). The range executor (`runtime/src/executor/mod.rs`, Unit T) runs its own HC/MoE launches for a QSA layer and interprets `attention_ops`, resolving each buffer to its scratch, step metadata and per-slot caches, and routing both GEMMs through `--gemm`. It hash- and ABI-checks the QSA kernels from their own directory (`--qsa-kernels`), uploads the BF16 cos/sin table from the Rust reference's `rope_cos_sin`, and stages positions, request slots and an identity page table per step (slot `s` owns pages `s*P..(s+1)*P`). Mock tests cover the plan's golden launch lists, the executor's 0-3 launch list (`hybrid_step_runs_layers_0_to_3_with_the_qsa_attention_section`), operand/ABI/dtype agreement for every launch, shape rejection, cubin tamper detection, and commit without cache copies. See docs/execution.md "Unit T" for the window commands.
 
+## Build the full-80 prefill opt-ins
+
+From the repository root on Linux, use Python with Triton 3.7.1 and its
+SM80 `ptxas` 12.8.93. Supply an existing stock QSA or parallel QSA pack
+and a new output directory outside the input pack.
+
+```sh
+CUDA_VISIBLE_DEVICES= python3 tools/build_kernels.py \
+  --qsa-base /path/to/current/qsa-pack --full80 both \
+  --out /path/to/new/qsa-full80
+```
+
+Use `score-only` or `attention-only` to add a single kernel. You can
+also add the other kernel to a pack that already contains one opt-in.
+The builder checks the known QSA launch ABIs and cubin hashes, preserves
+legacy manifest metadata, and copies files byte for byte. For symlinks to
+regular files, it copies the file contents into the new pack.
+
+The builder uses a fresh compiler cache beside the output directory.
+It publishes the complete pack in one step and refuses to replace any
+existing destination. If compilation stops before publication, retry with
+the same `--out`. An abrupt stop can leave a sibling `.qsa-build-*`
+temporary directory. Ordinary `--set qsa` and `--set qsa-parallel` builds
+remain stock prefill packs. The opt-in build runs on the CPU without
+model data.
+
+The packed-adjacent scorer uses four query rows per tile, adjacent head
+pair sums, and disabled FP fusion. The direct attention kernel uses the
+stock fused softmax and BF16 gate order, with contiguous page addressing.
+The builder checks the scorer's executable and ABI sections against the
+measured cubin. The scorer's source locations and timestamps can change
+line information, ELF file offsets, and alignment padding. The manifest
+records the actual rebuilt hash. The direct attention cubin matches the
+measured file in full.
+
+For a native trial, start a fresh process with the alternate
+`--qsa-kernels` directory. The scorer can replace a planned score launch
+for a singleton 80-row prefill. Direct attention also requires a planned
+direct launch and proof that the staged pages are contiguous. Set
+`SM80_QSA_FULL80_DIAGNOSTIC=1` to log the first enqueue of each selected
+kernel per executor. To roll back, drain and stop the trial process, then
+restart the retained native launch with its original binary, flags, and
+`--qsa-kernels` directory. With both entries enabled, five matched cold groups per depth improved against both stock processes on the CMP pair. Median paired first-text reductions were 6.91–7.13% at 96k and 8.43–8.57% at 185k. [Five-process serving trial](cold-shared-prefill-2026-11-19.md#cold-serving-with-the-two-qsa-kernels)
+
 ## GPU window steps (not run)
 
 ```sh

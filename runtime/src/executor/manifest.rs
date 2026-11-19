@@ -21,7 +21,7 @@ pub(crate) struct KernelSpec {
     pub shared_memory_bytes: u32,
     /// Alternative tile builds with the same arguments; `name` holds the variant label.
     pub variants: Vec<KernelSpec>,
-    /// Integer compile-time constants the cubin was built with (booleans omitted).
+    /// Integer compile-time constants, plus strictly checked boolean flags for optional QSA builds.
     pub constexprs: BTreeMap<String, u32>,
 }
 
@@ -201,10 +201,33 @@ fn compiled_kernel(
             "{name} needs {shared_memory_bytes} bytes of shared memory, above 48 KiB"
         )));
     }
+    let full80_flag = if strict {
+        match name.as_str() {
+            super::qsa::FULL80_SCORES => Some("STOCK_COLUMNS"),
+            super::qsa::FULL80_ATTENTION => Some("DIRECT"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if full80_flag.is_some()
+        && (native_cuda || number(required(entry, "num_stages")?, "kernel.num_stages")? != 2)
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "{name} requires a two-stage Triton build"
+        )));
+    }
     let mut constexprs = BTreeMap::new();
     if let Some(values) = entry.get("constexprs") {
         for (key, value) in object(values, "kernel.constexprs")? {
-            if strict || matches!(value, Json::Number(_)) {
+            if full80_flag == Some(key.as_str()) {
+                let Json::Bool(enabled) = value else {
+                    return Err(ExecutorError::Manifest(format!(
+                        "{name} {key} must be a boolean"
+                    )));
+                };
+                constexprs.insert(key.clone(), u32::from(*enabled));
+            } else if strict || matches!(value, Json::Number(_)) {
                 constexprs.insert(key.clone(), number(value, "kernel.constexprs")?);
             }
         }
@@ -286,7 +309,7 @@ fn number(value: &Json, what: &str) -> Result<u32, ExecutorError> {
 #[derive(Debug)]
 enum Json {
     Null,
-    Bool,
+    Bool(bool),
     Number(String),
     String(String),
     Array(Vec<Self>),
@@ -326,11 +349,11 @@ impl<'a> JsonParser<'a> {
             Some(b'"') => self.string().map(Json::String),
             Some(b't') => {
                 self.literal(b"true")?;
-                Ok(Json::Bool)
+                Ok(Json::Bool(true))
             }
             Some(b'f') => {
                 self.literal(b"false")?;
-                Ok(Json::Bool)
+                Ok(Json::Bool(false))
             }
             Some(b'n') => {
                 self.literal(b"null")?;

@@ -82,6 +82,7 @@ fn selector_launches(launches: Vec<LaunchRecord>) -> Vec<LaunchRecord> {
             matches!(
                 launch.name.as_str(),
                 "qsa_index_scores_kernel"
+                    | "qsa_prefill_scores4_round2_kernel"
                     | "qsa_select_kernel"
                     | "_tile_topk"
                     | "_join_runs"
@@ -460,4 +461,768 @@ fn parallel_qsa_drafter_absorbs_prompt_with_single_selector_then_drafts_with_tre
             "_pack_selection"
         ]
     );
+}
+
+fn full80_pack(qsa: &Directory, stock_columns: bool) -> Value {
+    let path = qsa.0.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let stock = entries
+        .iter()
+        .find(|entry| entry["name"] == "qsa_index_scores")
+        .unwrap();
+    let cubin = if stock_columns {
+        "shared-keys-stock-columns.cubin"
+    } else {
+        "packed-adjacent.cubin"
+    };
+    let image = format!("mock cubin for {cubin}");
+    std::fs::write(qsa.0.join(cubin), &image).unwrap();
+    entries.push(json!({
+        "name": "qsa_index_scores_full80",
+        "entry_symbol": "qsa_prefill_scores4_round2_kernel",
+        "arguments": stock["arguments"],
+        "hidden_arguments": stock["hidden_arguments"],
+        "constexprs": {
+            "INDEX_HEADS": 4, "HEADS_PAD": 16, "D": 128, "RATIO": 4, "PAGE": 64,
+            "BLOCK_N": 64, "STOCK_COLUMNS": stock_columns
+        },
+        "grid": "(cdiv(M, 4), cdiv(N, 64), 1)",
+        "num_warps": 4, "num_stages": 2, "shared_memory_bytes": 20480,
+        "cubin": cubin, "sha256": digest_hex(sha256(image.as_bytes()).as_bytes()),
+    }));
+    std::fs::write(path, manifest.to_string()).unwrap();
+    manifest
+}
+
+#[test]
+fn native_qsa_full80_is_a_single_request_prefill_override() {
+    let stock = opt_in_kernels();
+    let stock_scratch = check_full80_dispatch(&stock.0, false, false);
+    let attention = opt_in_kernels();
+    flat_attention_pack(&attention);
+    assert_eq!(
+        check_full80_dispatch(&attention.0, false, true),
+        stock_scratch
+    );
+    for stock_columns in [false, true] {
+        let candidate = opt_in_kernels();
+        full80_pack(&candidate, stock_columns);
+        for flat in [false, true] {
+            let score_only = check_full80_dispatch(&candidate.0, true, flat);
+            assert_eq!(score_only, stock_scratch);
+            if !flat {
+                flat_attention_pack(&candidate);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an AOT QSA kernel pack"]
+fn native_qsa_full80_pack_in_fresh_process() {
+    let pack = std::env::var_os("SM80_QSA_TEST_PACK").expect("set SM80_QSA_TEST_PACK");
+    let mode = std::env::var("SM80_QSA_TEST_MODE").expect("set SM80_QSA_TEST_MODE");
+    let (score, flat) = match mode.as_str() {
+        "stock" => (false, false),
+        "score-only" | "packed-adjacent" | "shared-keys-stock-columns" => (true, false),
+        "attention-only" => (false, true),
+        "both" => (true, true),
+        _ => panic!("unknown test mode: {mode}"),
+    };
+    let pack = Path::new(&pack);
+    let footprint = check_full80_dispatch(pack, score, flat);
+    let rank1_footprint = check_full80_rank1(pack, score, flat);
+    let drafter_footprint = check_full80_drafter(pack, score, flat);
+    eprintln!(
+        "full80 mock footprint rank0={footprint} rank1={rank1_footprint} drafter={drafter_footprint}"
+    );
+}
+
+fn check_full80_dispatch(pack: &Path, score_trial: bool, flat: bool) -> usize {
+    let (_, parallel) = read_qsa_manifest(pack).unwrap();
+    let ctx = context();
+    let (directory, table) = (kernels(), ple_directory());
+    let package = hybrid_package();
+    let options = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(16384),
+        pipeline_payload: true,
+        cuda_graph: true,
+        qsa_kernels: Some(pack.to_owned()),
+        ..ple_options(&package, &table)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let footprint = executor.footprint().allocated();
+    assert_eq!(footprint, mock::allocated_bytes());
+    let other = executor.acquire().unwrap();
+    let request = executor.acquire().unwrap();
+    for slot in [other, request] {
+        executor.initialize_fresh(slot).unwrap();
+    }
+    mock::clear_launches();
+    executor
+        .step_generation_prefill_timed(&[decode(request, 80)])
+        .unwrap();
+    let below_budget = selector_launches(mock::launches());
+    assert_eq!(below_budget.len(), 1);
+    assert_eq!(below_budget[0].name, "qsa_select_kernel");
+    let attention = attention_launches(mock::launches());
+    assert_eq!(attention.len(), 1);
+    assert_eq!(attention[0].name, attention_symbol(flat));
+    executor.commit(request, 79).unwrap();
+    for slot in [other, request] {
+        executor.slots[slot.slot_index()].position = 8190;
+    }
+    mock::clear_launches();
+    let (_, timing) = executor
+        .step_generation_prefill_timed(&[decode(request, 80)])
+        .unwrap();
+    assert!(!timing.graph.replay);
+    assert_eq!(executor.graph_bucket_count(), 0);
+    let all_launches = mock::launches();
+    let attention = attention_launches(all_launches.clone());
+    assert_eq!(attention.len(), 1);
+    let direct = &attention[0];
+    let scratch = executor.qsa.as_ref().unwrap();
+    let caches = executor.states.last().unwrap().qsa().unwrap();
+    assert_eq!(direct.name, attention_symbol(flat));
+    assert_eq!(direct.grid, [80, 2, 1]);
+    assert_eq!(direct.block, [128, 1, 1]);
+    assert_eq!(direct.shared_memory_bytes, 40_960);
+    if flat {
+        assert_eq!(
+            direct.arguments,
+            [
+                scratch.query.address(),
+                scratch.qkv.address(),
+                caches.key.address(),
+                caches.value.address(),
+                caches.selection.address(),
+                scratch.page_table.address(),
+                256,
+                executor.scratch.token_request.address(),
+                caches.gated.address(),
+                scratch.partial_out.address(),
+                scratch.partial_lse.address(),
+                1,
+                u64::from(0.0625f32.to_bits()),
+                0,
+                0,
+            ]
+        );
+    }
+    let launches = selector_launches(all_launches);
+    let [score, select] = launches.as_slice() else {
+        panic!("expected one scorer and the stock selector: {launches:?}");
+    };
+    assert_eq!(select.name, "qsa_select_kernel");
+    if score_trial {
+        assert_eq!(score.name, "qsa_prefill_scores4_round2_kernel");
+        assert_eq!(score.grid, [20, 33, 1]);
+        assert_eq!(score.block, [128, 1, 1]);
+        assert_eq!(score.shared_memory_bytes, 20480);
+        let scratch = executor.qsa.as_ref().unwrap();
+        let caches = executor.states.last().unwrap().qsa().unwrap();
+        assert_eq!(
+            score.arguments,
+            [
+                scratch.index_query.address(),
+                caches.compressed.address(),
+                scratch.page_table.address(),
+                256,
+                scratch.positions.address(),
+                executor.scratch.token_request.address(),
+                caches.scores.address(),
+                4096,
+                0,
+                0
+            ]
+        );
+    } else {
+        assert_eq!(score.name, "qsa_index_scores_kernel");
+        assert_eq!(score.grid, [80, 33, 1]);
+    }
+    assert_eq!(
+        &scratch.staged_positions.as_slice().unwrap()[..80],
+        &(8191..=8270).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        &executor.staging.token_request.as_slice().unwrap()[..80],
+        &[0; 80]
+    );
+    assert_eq!(
+        &scratch.staged_page_table.as_slice().unwrap()[..256],
+        &(256..512).collect::<Vec<_>>()
+    );
+    executor.commit(request, 79).unwrap();
+
+    for (batch, grid) in [
+        (vec![decode(request, 79)], [79, 33, 1]),
+        (vec![decode(request, 41), decode(other, 39)], [80, 33, 1]),
+    ] {
+        mock::clear_launches();
+        executor.step_generation_prefill_timed(&batch).unwrap();
+        let all_launches = mock::launches();
+        let attention = attention_launches(all_launches.clone());
+        assert_eq!(attention.len(), 1);
+        assert_eq!(attention[0].name, attention_symbol(false));
+        assert_eq!(attention[0].grid, [grid[0], 2, 1]);
+        let launches = selector_launches(all_launches);
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].name, "qsa_index_scores_kernel");
+        assert_eq!(launches[0].grid, grid);
+        assert_eq!(launches[1].name, "qsa_select_kernel");
+        let commits = batch
+            .iter()
+            .map(|r| (r.request, r.token_count() - 1))
+            .collect::<Vec<_>>();
+        executor.commit_many(&commits).unwrap();
+    }
+
+    executor.cuda_graph = false;
+    for rows in [1, 5] {
+        mock::clear_launches();
+        executor
+            .bench_step_generation(&[decode(request, rows)])
+            .unwrap();
+        let launches = mock::launches();
+        let attention = attention_launches(launches.clone());
+        assert_eq!(attention[0].name, attention_symbol(false));
+        assert!(attention[0].grid[2] > 1);
+        assert_eq!(attention[1].name, "qsa_attention_merge_kernel");
+        assert_eq!(
+            selector_launches(launches)[0].name,
+            "qsa_index_scores_kernel"
+        );
+        executor.commit(request, rows - 1).unwrap();
+    }
+    executor.cuda_graph = true;
+    for rows in [1, 5] {
+        let batch = [decode(request, rows), decode(other, rows)];
+        for replay in [false, true] {
+            mock::clear_launches();
+            let (_, timing) = executor.step_generation_timed(&batch).unwrap();
+            assert_eq!(timing.graph.replay, replay);
+            if replay {
+                assert!(selector_launches(mock::launches()).is_empty());
+            } else {
+                let all_captured = mock::captured_launches();
+                let attention = attention_launches(all_captured.clone());
+                assert_eq!(attention.len(), 2);
+                assert_eq!(attention[0].name, attention_symbol(false));
+                assert!(attention[0].grid[2] > 1);
+                assert_eq!(attention[1].name, "qsa_attention_merge_kernel");
+                let captured = selector_launches(all_captured);
+                assert_eq!(captured[0].name, "qsa_index_scores_kernel");
+                assert_eq!(captured[0].grid, [(2 * rows) as u32, 64, 1]);
+                if parallel {
+                    assert_eq!(captured[1].name, "_tile_topk");
+                    assert_eq!(captured.last().unwrap().name, "_pack_selection");
+                } else {
+                    assert_eq!(captured.len(), 2);
+                    assert_eq!(captured[1].name, "qsa_select_kernel");
+                }
+                assert!(
+                    !captured
+                        .iter()
+                        .any(|launch| launch.name == "qsa_prefill_scores4_round2_kernel")
+                );
+            }
+            executor
+                .commit_many(&[(request, rows - 1), (other, rows - 1)])
+                .unwrap();
+        }
+    }
+    assert_eq!(executor.graph_bucket_count(), 2);
+
+    let released_position = executor.committed_position(request).unwrap();
+    assert!(released_position > 8190);
+    executor.release(request).unwrap();
+    let reused = executor.acquire().unwrap();
+    assert_eq!(reused.slot_index(), request.slot_index());
+    assert_ne!(reused, request);
+    executor.initialize_fresh(reused).unwrap();
+    mock::clear_launches();
+    mock::clear_calls();
+    executor
+        .step_generation_prefill_timed(&[decode(reused, 80)])
+        .unwrap();
+    assert_eq!(
+        attention_launches(mock::launches())[0].name,
+        attention_symbol(flat)
+    );
+    assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+    executor.commit(reused, 79).unwrap();
+    assert_eq!(executor.committed_position(reused).unwrap(), 79);
+    footprint
+}
+
+#[test]
+fn native_qsa_full80_loader_rejects_wrong_abi_and_artifacts() {
+    let ctx = context();
+    let qsa = qsa_kernels();
+    let valid = full80_pack(&qsa, false);
+    let path = qsa.0.join("manifest.json");
+    let pack = |edit: &dyn Fn(&mut Value)| {
+        let mut manifest = valid.clone();
+        edit(&mut manifest);
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        read_qsa_manifest(&qsa.0)
+    };
+    for (field, value) in [
+        ("entry_symbol", json!("qsa_index_scores_kernel")),
+        ("arguments", json!([])),
+        ("hidden_arguments", json!([])),
+        ("grid", json!("(M, cdiv(N, 64), 1)")),
+        ("num_warps", json!(8)),
+        ("num_stages", json!(3)),
+        ("shared_memory_bytes", json!(0)),
+        ("cubin", json!("round1-packed.cubin")),
+    ] {
+        assert!(
+            pack(&|m| m["kernels"][8][field] = value.clone()).is_err(),
+            "{field}"
+        );
+    }
+    for (field, value) in [
+        ("STOCK_COLUMNS", json!(0)),
+        ("STOCK_COLUMNS", json!(true)),
+        ("STOCK_COLUMNS", Value::Null),
+        ("PAGE", json!(32)),
+        ("BLOCK_N", json!(32)),
+        ("EXTRA", json!(false)),
+    ] {
+        assert!(
+            pack(&|m| m["kernels"][8]["constexprs"][field] = value.clone()).is_err(),
+            "{field}"
+        );
+    }
+    for (field, value) in [("type", json!("*i64")), ("bytes", json!(16))] {
+        assert!(pack(&|m| m["kernels"][8]["hidden_arguments"][0][field] = value.clone()).is_err());
+    }
+    assert!(
+        pack(&|m| {
+            let kernels = m["kernels"].as_array_mut().unwrap();
+            let mut duplicate = kernels[8].clone();
+            duplicate["cubin"] = json!("shared-keys-stock-columns.cubin");
+            duplicate["constexprs"]["STOCK_COLUMNS"] = json!(true);
+            kernels.push(duplicate);
+        })
+        .is_err()
+    );
+    assert!(
+        pack(&|m| {
+            let kernels = m["kernels"].as_array_mut().unwrap();
+            let mut alias = kernels[8].clone();
+            alias["name"] = json!("unrelated");
+            kernels.push(alias);
+        })
+        .is_err()
+    );
+    assert!(
+        pack(&|m| {
+            m["format"] = json!("sm80-cuda-kernels/v1");
+            for entry in m["kernels"].as_array_mut().unwrap() {
+                entry["hidden_arguments"] = json!([]);
+                if let Some(variants) = entry["variants"].as_array_mut() {
+                    for variant in variants {
+                        variant["hidden_arguments"] = json!([]);
+                    }
+                }
+            }
+        })
+        .is_err()
+    );
+
+    let (manifest, parallel) = pack(&|_| {}).unwrap();
+    assert!(!parallel);
+    let load = || {
+        load_qsa_kernels(
+            &ctx,
+            &qsa.0,
+            &manifest,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+    };
+    load().unwrap();
+    let cubin = qsa.0.join("packed-adjacent.cubin");
+    std::fs::write(&cubin, b"changed").unwrap();
+    assert!(
+        matches!(load(), Err(ExecutorError::KernelHashMismatch(name)) if name == qsa::FULL80_SCORES)
+    );
+    std::fs::write(&cubin, []).unwrap();
+    assert!(
+        matches!(load(), Err(ExecutorError::Manifest(message)) if message.contains("empty cubin"))
+    );
+    std::fs::remove_file(&cubin).unwrap();
+    assert!(matches!(load(), Err(ExecutorError::Io { path, .. }) if path == cubin));
+}
+
+#[test]
+fn native_qsa_full80_drafter_uses_candidate_for_prompt_absorb_only() {
+    let stock = opt_in_kernels();
+    let footprint = check_full80_drafter(&stock.0, false, false);
+    for (score, flat) in [(true, false), (false, true), (true, true)] {
+        let trial = opt_in_kernels();
+        if score {
+            full80_pack(&trial, true);
+        }
+        if flat {
+            flat_attention_pack(&trial);
+        }
+        assert_eq!(check_full80_drafter(&trial.0, score, flat), footprint);
+    }
+}
+
+fn check_full80_drafter(pack: &Path, score: bool, flat: bool) -> usize {
+    use super::super::mtp::{DraftBatchInput, MtpDrafter, TargetMulti};
+
+    let (_, parallel) = read_qsa_manifest(pack).unwrap();
+    let _ctx0 = context();
+    let ctx = Context::with_driver(mock::driver(), 1).unwrap();
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let options = ExecutorOptions {
+        qsa_kernels: Some(pack.to_owned()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().unwrap();
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let footprint = executor.footprint().allocated();
+    assert_eq!(footprint, mock::allocated_bytes());
+    executor
+        .install_shared_lm_head(donor_lm_head(&ctx, &directory))
+        .unwrap();
+    let mut drafter = MtpDrafter::new(executor, host)
+        .unwrap()
+        .into_batched()
+        .unwrap();
+    let request = drafter.admit().unwrap();
+    let multi = vec![0; 80 * HC_WIDTH];
+    let prefill = [DraftBatchInput {
+        request,
+        next_token_ids: &[1; 80],
+        target_multi: TargetMulti::Host(&multi),
+    }];
+    for _ in 0..25 {
+        drafter.absorb_prefill_batched(&prefill).unwrap();
+    }
+    mock::clear_launches();
+    drafter.absorb_prefill_batched(&prefill).unwrap();
+    drafter.absorb(request, &[1], &multi[..HC_WIDTH]).unwrap();
+    drafter
+        .absorb_batched(&[DraftBatchInput {
+            request,
+            next_token_ids: &[1],
+            target_multi: TargetMulti::Host(&multi[..HC_WIDTH]),
+        }])
+        .unwrap();
+    let all_launches = mock::launches();
+    let attention = attention_launches(all_launches.clone());
+    assert_eq!(
+        attention
+            .iter()
+            .map(|launch| launch.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            attention_symbol(flat),
+            attention_symbol(false),
+            "qsa_attention_merge_kernel",
+            attention_symbol(false),
+            "qsa_attention_merge_kernel",
+        ],
+    );
+    let launches: Vec<_> = selector_launches(all_launches)
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    let score_launch = if score {
+        ("qsa_prefill_scores4_round2_kernel".to_owned(), [20, 9, 1])
+    } else {
+        ("qsa_index_scores_kernel".to_owned(), [80, 9, 1])
+    };
+    let mut expected = vec![
+        score_launch,
+        ("qsa_select_kernel".to_owned(), [80, 1, 1]),
+        ("qsa_index_scores_kernel".to_owned(), [1, 9, 1]),
+        ("qsa_select_kernel".to_owned(), [1, 1, 1]),
+        ("qsa_index_scores_kernel".to_owned(), [1, 9, 1]),
+    ];
+    if parallel {
+        expected.extend([
+            ("_tile_topk".to_owned(), [1, 2, 1]),
+            ("_pack_selection".to_owned(), [1, 1, 1]),
+        ]);
+    } else {
+        expected.push(("qsa_select_kernel".to_owned(), [1, 1, 1]));
+    }
+    assert_eq!(launches, expected);
+    footprint
+}
+
+fn attention_symbol(flat: bool) -> &'static str {
+    if flat {
+        "qsa_attention_direct_pages_kernel"
+    } else {
+        "qsa_attention_kernel"
+    }
+}
+
+fn attention_launches(launches: Vec<LaunchRecord>) -> Vec<LaunchRecord> {
+    launches
+        .into_iter()
+        .filter(|launch| launch.name.starts_with("qsa_attention"))
+        .collect()
+}
+
+fn flat_attention_pack(qsa: &Directory) -> Value {
+    let path = qsa.0.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let mut flat = entries
+        .iter()
+        .find(|entry| entry["name"] == "qsa_attention")
+        .unwrap()
+        .clone();
+    let image = b"mock cubin for qsa_attention_direct_pages";
+    let cubin = "qsa_attention_direct_pages.cubin";
+    std::fs::write(qsa.0.join(cubin), image).unwrap();
+    flat["name"] = json!("qsa_attention_direct_pages");
+    flat["entry_symbol"] = json!("qsa_attention_direct_pages_kernel");
+    flat["cubin"] = json!(cubin);
+    flat["sha256"] = json!(digest_hex(sha256(image).as_bytes()));
+    flat["shared_memory_bytes"] = json!(40960);
+    entries.push(flat);
+    std::fs::write(path, manifest.to_string()).unwrap();
+    manifest
+}
+
+#[test]
+fn native_qsa_full80_flat_attention_uses_staged_eager_prefill() {
+    let ctx = context();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let package = hybrid_package();
+    flat_attention_pack(&qsa);
+    let options = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(16384),
+        pipeline_payload: true,
+        cuda_graph: true,
+        ..hybrid_options(&package, &table, &qsa)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let _slot_zero = executor.acquire().unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    mock::clear_launches();
+    let (_, timing) = executor
+        .step_generation_prefill_timed(&[decode(request, 80)])
+        .unwrap();
+    assert!(!timing.graph.replay);
+    assert!(mock::captured_launches().is_empty());
+    assert!(mock::launches().iter().any(|launch| {
+        launch.name == "qsa_attention_direct_pages_kernel" && launch.grid == [80, 2, 1]
+    }));
+}
+
+fn check_full80_rank1(pack: &Path, score: bool, flat: bool) -> usize {
+    let _ctx0 = context();
+    let ctx = Context::with_driver(mock::driver(), 1).unwrap();
+    let directory = kernels();
+    let package = rank1_package();
+    let options = ExecutorOptions {
+        slots: Some(1),
+        max_context: Some(4096),
+        final_head: true,
+        qsa_kernels: Some(pack.to_owned()),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let footprint = executor.footprint().allocated();
+    assert_eq!(footprint, mock::allocated_bytes());
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    executor.slots[request.slot_index()].position = 2047;
+    for _ in 0..2 {
+        mock::clear_launches();
+        executor.bench_step_prefill(&[decode(request, 80)]).unwrap();
+        let launches = mock::launches();
+        let attention = attention_launches(launches.clone());
+        assert_eq!(attention.len(), 6);
+        assert!(
+            attention
+                .iter()
+                .all(|launch| launch.name == attention_symbol(flat))
+        );
+        let scorer = if score {
+            "qsa_prefill_scores4_round2_kernel"
+        } else {
+            "qsa_index_scores_kernel"
+        };
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|launch| launch.name == scorer)
+                .count(),
+            6
+        );
+        executor.commit(request, 79).unwrap();
+    }
+    footprint
+}
+
+#[test]
+fn native_qsa_full80_flat_attention_falls_back_without_a_staged_proof() {
+    let ctx = context();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let package = hybrid_package();
+    flat_attention_pack(&qsa);
+    let options = hybrid_options(&package, &table, &qsa);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.step_kind.set(StepKind::GenerationPrefill);
+    let unproven = StagedStep {
+        tokens: 80,
+        qsa_contiguous_full80: false,
+    };
+    mock::clear_launches();
+    executor.launch_qsa(3, 3, unproven, 1).unwrap();
+    assert_eq!(
+        attention_launches(mock::launches())[0].name,
+        attention_symbol(false)
+    );
+
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    let staged = executor.stage_inputs(&[decode(request, 80)]).unwrap();
+    executor.stream.synchronize().unwrap();
+    let scratch = executor.qsa.as_mut().unwrap();
+    let pages = scratch.max_context / PAGE;
+    // Simulate another staging layout. Swapping two interior pages keeps the same endpoints.
+    scratch.staged_page_table.as_mut_slice().unwrap().swap(1, 2);
+    executor
+        .stream
+        .copy_from_host_prefix_async(&scratch.staged_page_table, &scratch.page_table, pages)
+        .unwrap();
+    mock::clear_launches();
+    executor.launch_qsa(3, 3, unproven, 1).unwrap();
+    executor.stream.synchronize().unwrap();
+    let fallback = attention_launches(mock::launches());
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].name, attention_symbol(false));
+
+    let staged_again = executor.stage_inputs(&[decode(request, 80)]).unwrap();
+    assert_eq!(staged.tokens, staged_again.tokens);
+    mock::clear_launches();
+    executor.launch_qsa(3, 3, staged_again, 1).unwrap();
+    executor.stream.synchronize().unwrap();
+    let flat = attention_launches(mock::launches());
+    assert_eq!(flat.len(), 1);
+    assert_eq!(flat[0].name, attention_symbol(true));
+    assert_eq!(flat[0].grid, fallback[0].grid);
+    assert_eq!(flat[0].block, fallback[0].block);
+    assert_eq!(flat[0].shared_memory_bytes, fallback[0].shared_memory_bytes);
+
+    let public = qsa::plan(&QsaStep {
+        tokens: 80,
+        requests: 1,
+        max_context: 4096,
+        max_position: 79,
+        splits: 1,
+        prefill: true,
+        cuda_graph: true,
+    })
+    .unwrap();
+    assert!(public.iter().any(|op| matches!(
+        op,
+        qsa::Op::Launch {
+            kernel: "qsa_attention",
+            ..
+        }
+    )));
+    assert!(!public.iter().any(|op| matches!(
+        op,
+        qsa::Op::Launch {
+            kernel: qsa::FULL80_ATTENTION,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn native_qsa_full80_flat_attention_loader_rejects_wrong_abi_and_artifacts() {
+    let ctx = context();
+    let qsa = qsa_kernels();
+    let valid = flat_attention_pack(&qsa);
+    let path = qsa.0.join("manifest.json");
+    let pack = |edit: &dyn Fn(&mut Value)| {
+        let mut manifest = valid.clone();
+        edit(&mut manifest);
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        read_qsa_manifest(&qsa.0)
+    };
+    for (field, value) in [
+        ("entry_symbol", json!("qsa_attention_kernel")),
+        ("arguments", json!([])),
+        ("hidden_arguments", json!([])),
+        ("grid", json!("(M, 2, N)")),
+        ("num_warps", json!(8)),
+        ("num_stages", json!(3)),
+        ("shared_memory_bytes", json!(20480)),
+        ("cubin", json!("qsa_attention.cubin")),
+    ] {
+        assert!(
+            pack(&|m| m["kernels"][8][field] = value.clone()).is_err(),
+            "{field}"
+        );
+    }
+    for (field, value) in [
+        ("DIRECT", json!(1)),
+        ("DIRECT", json!(false)),
+        ("PAGE", json!(32)),
+        ("SEL_STRIDE", json!(2048)),
+    ] {
+        assert!(
+            pack(&|m| m["kernels"][8]["constexprs"][field] = value.clone()).is_err(),
+            "{field}"
+        );
+    }
+    assert!(pack(&|m| m["kernels"][8]["hidden_arguments"][1]["bytes"] = json!(8)).is_err());
+    assert!(pack(&|m| m["kernels"][8]["hidden_arguments"][1]["type"] = json!("*i32")).is_err());
+    assert!(
+        pack(&|m| {
+            let kernels = m["kernels"].as_array_mut().unwrap();
+            let mut alias = kernels[8].clone();
+            alias["name"] = json!("unrelated");
+            kernels.push(alias);
+        })
+        .is_err()
+    );
+    let (manifest, parallel) = pack(&|_| {}).unwrap();
+    assert!(!parallel);
+    let load = || {
+        load_qsa_kernels(
+            &ctx,
+            &qsa.0,
+            &manifest,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+    };
+    load().unwrap();
+    let cubin = qsa.0.join("qsa_attention_direct_pages.cubin");
+    std::fs::write(&cubin, b"changed").unwrap();
+    assert!(
+        matches!(load(), Err(ExecutorError::KernelHashMismatch(name)) if name == qsa::FULL80_ATTENTION)
+    );
+    std::fs::write(&cubin, []).unwrap();
+    assert!(
+        matches!(load(), Err(ExecutorError::Manifest(message)) if message.contains("empty cubin"))
+    );
+    std::fs::remove_file(&cubin).unwrap();
+    assert!(matches!(load(), Err(ExecutorError::Io { path, .. }) if path == cubin));
 }
