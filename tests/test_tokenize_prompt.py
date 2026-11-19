@@ -433,6 +433,64 @@ class TokenizeTests(unittest.TestCase):
         result, _ = self.run_helper("--decode-ids", " ".join(map(str, ids)), tokenizer=MarkerTokenizer())
         self.assertEqual(result, {"text": text + "</think><tool_call>"})
 
+    def test_markers_spec_is_cached_without_leaking_changed_flag(self):
+        tok = MarkerTokenizer()
+        m1 = tokenize.Markers(tok)
+        self.assertIn("<think>", m1.ids)
+        m1.string("quote <think> here")
+        self.assertTrue(m1.changed)
+        m2 = tokenize.Markers(tok)
+        self.assertFalse(m2.changed)
+        self.assertIs(m1.find, m2.find)
+        self.assertIs(m1.atoms, m2.atoms)
+
+    def test_prompt_encoding_cache_exact_hit_and_multiturn_advance(self):
+        calls = []
+
+        class ByteTokenizer:
+            def __call__(self, text, add_special_tokens=False, return_attention_mask=False):
+                calls.append(len(text))
+                return {"input_ids": list(text.encode("utf-8"))}
+
+        tok = ByteTokenizer()
+        cache = tokenize.PromptEncodingCache(
+            tok, max_entries=8, exact_entries=4, advance_on_hit=True
+        )
+        base = ("Alpha line of text here.\n" * 600)  # ~15 KB
+        turn1 = base + "Question one?\n" + ("Tail padding word.\n" * 100)
+        ids1 = cache.encode(turn1)
+        self.assertEqual(ids1, list(turn1.encode("utf-8")))
+        calls_after_t1 = len(calls)
+
+        # Exact repeat hits exact LRU with zero tokenizer calls.
+        ids1_repeat = cache.encode(turn1)
+        self.assertEqual(ids1_repeat, ids1)
+        self.assertEqual(len(calls), calls_after_t1)
+
+        # Turn 2 appends >4 KiB: hits prefix cache and advances the cut.
+        turn2 = turn1 + ("Assistant turn two reply text.\n" * 200)
+        calls.clear()
+        ids2 = cache.encode(turn2)
+        self.assertEqual(ids2, list(turn2.encode("utf-8")))
+        # Never re-encoded the 15 KB base prefix!
+        self.assertTrue(all(length < 10_000 for length in calls), calls)
+
+        # Turn 3 appends another 500 bytes: hits the advanced turn-2 cut!
+        turn3 = turn2 + "Followup question three?\n"
+        calls.clear()
+        ids3 = cache.encode(turn3)
+        self.assertEqual(ids3, list(turn3.encode("utf-8")))
+        self.assertEqual(len(calls), 1)
+        self.assertLess(calls[0], 3000)
+
+        # Original shorter prefix still retained in 8-entry LRU for sibling requests.
+        sibling = base + "Different sibling question?\n" + ("Tail padding word.\n" * 100)
+        calls.clear()
+        ids_sib = cache.encode(sibling)
+        self.assertEqual(ids_sib, list(sibling.encode("utf-8")))
+        self.assertEqual(len(calls), 1)
+        self.assertLess(calls[0], 3000)
+
 
 if __name__ == "__main__":
     unittest.main()

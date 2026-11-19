@@ -120,6 +120,8 @@ pub struct TokenizerCommand {
     /// Per-call reply deadline; on expiry the helper is killed and
     /// respawned and the call fails (see `PersistentTokenizer`).
     pub read_timeout: Duration,
+    /// Pass `SM80_TOKENIZER_PREFIX_CACHE=1` to the helper (`--fast-tokenizer-ipc`).
+    pub prefix_cache: bool,
 }
 
 type LineResult = Result<String, String>;
@@ -184,6 +186,9 @@ impl TokenizerCommand {
             command.arg(&self.helper);
             command
         };
+        if self.prefix_cache {
+            command.env("SM80_TOKENIZER_PREFIX_CACHE", "2");
+        }
         let mut child = command
             .arg("--checkpoint-dir")
             .arg(&self.checkpoint_dir)
@@ -908,6 +913,7 @@ mod tests {
             command: None,
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_secs(5),
+            prefix_cache: false,
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let mut messages = vec![Message {
@@ -991,6 +997,7 @@ mod tests {
             command: None,
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_millis(300),
+            prefix_cache: false,
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let started = std::time::Instant::now();

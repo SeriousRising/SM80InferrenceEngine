@@ -67,6 +67,7 @@ pub struct EngineConfig {
     pub draft_sampling: bool,
     /// `sm80-serve --group-prefix-cache` (docs/prefix-cache.md).
     pub group_prefix_cache: bool,
+    pub fast_tokenizer_ipc: bool,
     /// `sm80-serve --tool-call-header-newline` (docs/native-serve.md).
     pub tool_call_header_newline: bool,
     /// `--thinking-budget N` (`sm80-serve` only); None is off.
@@ -102,6 +103,7 @@ impl Default for EngineConfig {
             lookup_shadow: false,
             draft_sampling: false,
             group_prefix_cache: false,
+            fast_tokenizer_ipc: false,
             tool_call_header_newline: false,
             thinking_budget: None,
             gemm: "triton".to_owned(),
@@ -420,6 +422,7 @@ impl EngineConfig {
             helper: self.tokenizer_helper.clone(),
             command: self.tokenizer_command.clone(),
             read_timeout: self.tokenizer_timeout,
+            prefix_cache: self.fast_tokenizer_ipc,
             checkpoint_dir: self
                 .options
                 .host_dir
