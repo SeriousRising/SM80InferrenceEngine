@@ -1,5 +1,20 @@
 # Project status
 
+## November 19 Unit P4b: raw SM80 CUDA 12-bit smem-histogram QSA selector (`--qsa-cuda-select`)
+
+Added opt-in SM80 raw CUDA 12-bit shared-memory histogram QSA selector (`kernels/qsa_cuda/qsa_select_hist.cu`, `--qsa-cuda-select --qsa-cuda-kernels DIR`) replacing both the 64-pass 1-bit Triton radix selector in prefill (`M=80`) and the 6-launch Triton bitonic-tree selector in decode (`M=1..25`), with stock Triton `qsa_select` / `qsa-parallel` unchanged by default.
+
+- **Isolated GPU exactness (`tools/test_qsa_cuda.py --execute`, VM131 GPU 0):** 12/12 cases (synthetic + ties + NaN/Inf + full 185k depth) **100% bit-exact** against stock `qsa_select`.
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - **24/24 paired outputs (12/12 cases across 4 fresh processes) 100% bit-exact** (`output_ids_sha256` identical across `base-1`, `base-2`, `p4b-1`, `p4b-2`).
+  - **Cold TTFT:** `185k:1` **115.70 → 110.92 s (-4.13%)**, `185k:0` **116.48 → 113.17 s (-2.85%)**, `96k:0` **61.05 → 60.01 s (-1.70%)**.
+  - **Decode throughput (12/12 cases faster, 0 regressions):**
+    - `185k:0` cold **112.4 → 116.6 (+3.74%)**, cached **117.5 → 121.5 (+3.38%)**.
+    - `185k:1` cold **114.7 → 118.4 (+3.24%)**, cached **119.8 → 123.7 (+3.24%)**.
+    - `96k:0` cold **110.1 → 113.6 (+3.18%)**, cached **115.6 → 118.5 (+2.50%)**; `96k:1` cached **116.0 → 118.9 (+2.56%)**.
+    - `8k:0` cached **145.8 → 149.8 (+2.80%)**; `8k:1` cached **140.6 → 144.3 (+2.66%)**.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, full `cargo test --offline`, and `python3 -m unittest discover -s tests` (257 tests) all pass.
+
 ## November 19 whole-project performance baseline & ranked plan (VM131, `main` `2a42e36` + `qsa-full80`)
 
 Completed Phase 1 (full hot-path code audit across serving/scheduler/tokenizer, executor/PP/MTP/PCIe/syncs, GDN/HC/PLE/dense kernels, and QSA/MoE kernels), Phase 2 (VM131 GPU baseline across all Cody workloads and per-kernel `--perf-step --perf-inputs random` on both ranks at `--pp-split 26`), and Phase 3 ([`docs/perf-plan-2026-11-19.md`](docs/perf-plan-2026-11-19.md), raw receipt [`baselines/2026-11-19-perf-baseline.json`](baselines/2026-11-19-perf-baseline.json)). Both CMP 170HX cards ran at PCIe Gen2 (`x16` GPU 0, `x4` GPU 1), 175 W enforced cap (active median SM clocks 1,290–1,350 MHz, peak 82–85°C).

@@ -618,7 +618,8 @@ def qsa_full80_kernel_specs() -> tuple[KernelSpec, KernelSpec]:
 
 
 KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
-               "qsa-parallel": qsa_parallel_kernel_specs, "marlin_moe": None, "marlin_dense": None}
+               "qsa-parallel": qsa_parallel_kernel_specs, "qsa_cuda": None,
+               "marlin_moe": None, "marlin_dense": None}
 
 
 def gdn_batch_variant(spec: KernelSpec) -> KernelSpec:
@@ -911,6 +912,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         from tools.marlin_dense import build_marlin_dense
 
         return build_marlin_dense(out)
+    if kernel_set == "qsa_cuda":
+        from tools.qsa_cuda import build_qsa_cuda
+
+        return build_qsa_cuda(out)
     triton, _, _ = triton_compiler()
     out.mkdir(parents=True, exist_ok=True)
     kernels = []
