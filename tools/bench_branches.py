@@ -6,6 +6,7 @@ last reply finished) and aggregate completion tokens per second over that interv
 `--solo` sends the same requests one at a time, for an ids comparison.
 `--group` tokenizes every branch first, then sends them as one start group that
 shares the common token prefix (sm80-serve --max-batch >= branches).
+With --shared-prefix-limit, the server verifies the common prefix during admission.
 """
 
 import argparse
@@ -115,6 +116,23 @@ def ask(args, prefix, index, extra):
     }
 
 
+def group_extras(args, prefix):
+    """Return group fields and the exact common length when calculated by the client."""
+    hint = args.shared_prefix_limit
+    shared = None
+    if hint is None and not args.no_share:
+        shared = common_prefix([tokenize(args, body_for(args, prefix, i)) for i in range(args.branches)])
+        hint = shared
+    group = uuid.uuid4().hex
+    extras = []
+    for index in range(args.branches):
+        fields = {"start_group": {"id": group, "count": args.branches, "index": index}}
+        if hint is not None:
+            fields["shared_prefixes"] = [hint]
+        extras.append(fields)
+    return extras, shared
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:18431/v1")
@@ -128,25 +146,22 @@ def main():
     mode.add_argument("--solo", action="store_true", help="send the branches one at a time")
     mode.add_argument("--group", action="store_true", help="send the branches as one shared-prefix start group")
     parser.add_argument("--same-task", action="store_true", help="every branch sends the same prompt, so replies must match")
-    parser.add_argument("--no-share", action="store_true", help="with --group: start together but send no shared_prefixes")
+    sharing = parser.add_mutually_exclusive_group()
+    sharing.add_argument("--no-share", action="store_true", help="with --group: start together but send no shared_prefixes")
+    sharing.add_argument("--shared-prefix-limit", type=int, metavar="TOKENS",
+                         help="with --group, send this upper bound and let the server verify the common prefix")
     parser.add_argument("--align-tokens", type=int, default=0, help="shorten the prefix until branch 0's prompt is a multiple of N tokens")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
+    if args.shared_prefix_limit is not None and (not args.group or not 1 <= args.shared_prefix_limit <= 2**64 - 1):
+        parser.error("--shared-prefix-limit needs --group and a positive unsigned 64-bit token count")
 
     prefix = open(args.prefix_file, encoding="utf-8").read()[: args.prefix_chars]
     while args.align_tokens and len(tokenize(args, body_for(args, prefix, 0))) % args.align_tokens:
         prefix = prefix[:-1]
     extras, shared = [{} for _ in range(args.branches)], None
     if args.group:
-        shared = common_prefix([tokenize(args, body_for(args, prefix, i)) for i in range(args.branches)])
-        group = uuid.uuid4().hex
-        extras = [
-            {"shared_prefixes": [shared], "start_group": {"id": group, "count": args.branches, "index": i}}
-            for i in range(args.branches)
-        ]
-        if args.no_share:
-            for extra in extras:
-                del extra["shared_prefixes"]
+        extras, shared = group_extras(args, prefix)
     start = time.monotonic()
     with cf.ThreadPoolExecutor(1 if args.solo else args.branches) as pool:
         branches = list(pool.map(lambda i: ask(args, prefix, i, extras[i]), range(args.branches)))
@@ -163,6 +178,8 @@ def main():
         "aggregate_tok_s": tokens / interval,
         "first_text_s": [b["first_text_s"] for b in branches],
     }
+    if args.shared_prefix_limit is not None:
+        summary["shared_prefix_limit"] = args.shared_prefix_limit
     if args.same_task:
         summary["replies_identical"] = len({b["text"] for b in branches}) == 1
     json.dump({"summary": summary, "branches": branches}, open(args.output, "w"), indent=1)
