@@ -1302,6 +1302,16 @@ pub trait BatchBackend {
         ))
     }
 
+    fn prefill_overlapped_sampled(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+        _position: Option<usize>,
+    ) -> Result<Option<Value>, ApiError> {
+        self.prefill_overlapped(inputs, flattened)?;
+        Ok(None)
+    }
+
     /// Finishes the staged prefill step and returns its outcomes in
     /// input order (empty when nothing is staged). While a step is
     /// staged its requests' rank-1 and drafter state is one chunk
@@ -2274,6 +2284,16 @@ impl BatchBackend for BatchedMtpBackend {
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
         flattened: bool,
     ) -> Result<(), ApiError> {
+        self.prefill_overlapped_sampled(inputs, flattened, None)
+            .map(drop)
+    }
+
+    fn prefill_overlapped_sampled(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+        position: Option<usize>,
+    ) -> Result<Option<Value>, ApiError> {
         // The two stages exclude each other: each would step the other's
         // staged slots' executors out of order.
         if self.pipeline.pending().is_some() {
@@ -2290,7 +2310,13 @@ impl BatchBackend for BatchedMtpBackend {
             })
             .collect();
         self.generator
-            .prefill_overlapped(Some(&mut self.drafter), &steps, flattened, self.draft_count)
+            .prefill_overlapped_sampled(
+                Some(&mut self.drafter),
+                &steps,
+                flattened,
+                self.draft_count,
+                position,
+            )
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
@@ -2986,6 +3012,31 @@ impl<S: Copy> SchedRequest<S> {
     }
 }
 
+struct PrefillSamples {
+    positions: [usize; 8],
+    recorded: u8,
+}
+
+impl PrefillSamples {
+    fn pending_index(&self, position: usize) -> Option<usize> {
+        let index = self
+            .positions
+            .iter()
+            .position(|&sample| sample == position)?;
+        (self.recorded & (1 << index) == 0).then_some(index)
+    }
+
+    fn record(&mut self, index: usize, mut record: Value) {
+        self.recorded |= 1 << index;
+        record["sample_count"] = Value::from(self.recorded.count_ones());
+        record["sample_budget"] = Value::from(self.positions.len());
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "sm80_private_prefill_families {record}"
+        );
+    }
+}
+
 /// Continuous-batching scheduler over a [`BatchBackend`]: FIFO
 /// admission, serial or opt-in multi-request chunked prefill alternating
 /// with batched decode steps over every decoding request, per-request
@@ -3001,6 +3052,7 @@ pub struct BatchedScheduler<B: BatchBackend> {
     requests: Vec<SchedRequest<B::Slot>>,
     prefill_turn: bool,
     batched_prefill: bool,
+    prefill_samples: Option<PrefillSamples>,
     /// Events produced by a pipeline drain inside `cancel` (which
     /// has no event channel); flushed at the next `step`, ahead of
     /// that step's own events, so per-request order is preserved.
@@ -3037,6 +3089,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             requests: Vec::new(),
             prefill_turn: true,
             batched_prefill: false,
+            prefill_samples: None,
             queued_events: Vec::new(),
             groups: Vec::new(),
             prefix_cache: PrefixCache {
@@ -3148,6 +3201,14 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
     pub fn with_batched_prefill(mut self, enabled: bool) -> Self {
         self.batched_prefill = enabled;
+        self
+    }
+
+    pub(crate) fn with_prefill_samples(mut self, positions: Option<[usize; 8]>) -> Self {
+        self.prefill_samples = positions.map(|positions| PrefillSamples {
+            positions,
+            recorded: 0,
+        });
         self
     }
 
@@ -3501,8 +3562,31 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let outcomes = if !overlap {
             Some(self.backend.prefill_chunks(&inputs)?)
         } else {
-            self.backend
-                .prefill_overlapped(&inputs, self.batched_prefill)?;
+            if let Some(samples) = &mut self.prefill_samples
+                && self.batched_prefill
+                && !boundary
+                && rows == MAX_STEP_TOKENS
+                && let [(id, _, _, end, _, _)] = plans.as_slice()
+                && let Some(position) = end.checked_sub(2 * MAX_STEP_TOKENS)
+                && let Some(index) = samples.pending_index(position)
+                && let Some(group) = self
+                    .groups
+                    .iter()
+                    .find(|group| !group.unforked.is_empty() && group.members.as_slice() == [*id])
+            {
+                if let Some(mut record) =
+                    self.backend
+                        .prefill_overlapped_sampled(&inputs, true, Some(position))?
+                {
+                    record["shared_cut"] = Value::from(group.cut);
+                    record["group_members"] =
+                        Value::from(group.members.len() + group.unforked.len());
+                    samples.record(index, record);
+                }
+            } else {
+                self.backend
+                    .prefill_overlapped(&inputs, self.batched_prefill)?;
+            }
             if boundary {
                 Some(self.backend.prefill_drain()?)
             } else {
@@ -4085,6 +4169,12 @@ pub fn native_batched_engine(
         .map_err(|error| error.to_string())?;
     match drafter {
         Some(drafter) => {
+            let profile = (batched_prefill
+                && config.pp_overlap_prefill
+                && config.prefill_chunk == MAX_STEP_TOKENS
+                && std::env::var_os("SM80_PRIVATE_PREFILL_FAMILIES")
+                    .is_some_and(|value| value == "1"))
+            .then_some(crate::executor::prefill_profile::POSITIONS);
             let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
             let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
                 .with_pipeline_mtp(pipeline_mtp)
@@ -4098,6 +4188,7 @@ pub fn native_batched_engine(
                     eos_ids,
                 )
                 .with_batched_prefill(batched_prefill)
+                .with_prefill_samples(profile)
                 .with_prefix_cache(prefix_cache)
                 .with_lookup_shadow(config.lookup_shadow)
                 .with_tool_call_header_newline(header)

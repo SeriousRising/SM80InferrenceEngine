@@ -5,6 +5,7 @@ use super::mtp::{
     Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, ForcedRows, MAX_DRAFTS,
     MtpDrafter, TargetMulti, forced_accept, forced_rows_of, greedy_accept,
 };
+use super::prefill_profile::{LaneTiming, Rank1Timing, elapsed_ms, ms};
 use super::{
     DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
     StepTiming, validate_pp_layers,
@@ -788,6 +789,17 @@ pub fn absorb_prefill(
     chunks: &[BatchedPrefillChunk],
     draft_count: usize,
 ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    absorb_prefill_inner(drafter, flattened, absorbs, chunks, draft_count, None)
+}
+
+fn absorb_prefill_inner(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    flattened: bool,
+    absorbs: &[(PrefillAbsorb, &[i64])],
+    chunks: &[BatchedPrefillChunk],
+    draft_count: usize,
+    timing: Option<&mut LaneTiming>,
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
     if absorbs.len() != chunks.len()
         || if flattened {
             absorbs.is_empty()
@@ -829,7 +841,16 @@ pub fn absorb_prefill(
             target_multi: TargetMulti::Host(&chunk.multi_bf16),
         })
         .collect();
-    let absorbed = drafter.absorb_prefill_batched(&inputs)?;
+    let absorbed = if let Some(timing) = timing {
+        let mut steps = drafter.absorb_prefill_profiled(&inputs)?;
+        let step = &mut steps[0];
+        timing.draft_glue_ms = Some(ms(step.glue_seconds));
+        timing.commit_ms = ms(step.commit_seconds);
+        timing.finish(std::mem::take(&mut step.timing));
+        steps
+    } else {
+        drafter.absorb_prefill_batched(&inputs)?
+    };
     let chaining: Vec<_> = absorbs
         .iter()
         .zip(absorbed)
@@ -963,6 +984,7 @@ fn prefill_rank0_stage_on(
     peer: bool,
     inputs: &[PrefillStepInput<'_>],
     flattened: bool,
+    timing: Option<&mut LaneTiming>,
 ) -> Result<PendingPrefill, ExecutorError> {
     let batch0: Vec<DecodeRequest> = inputs
         .iter()
@@ -976,11 +998,12 @@ fn prefill_rank0_stage_on(
             device_inputs: false,
         })
         .collect();
-    let (mut output0, _) = match (flattened, peer) {
-        (false, _) => rank0.step_generation_prompt(&batch0, !peer, true)?,
-        (true, false) => rank0.step_generation_prefill_timed(&batch0)?,
-        (true, true) => rank0.step_generation_prefill_timed_keep_payload(&batch0)?,
-    };
+    let (mut output0, step) =
+        rank0.with_prefill_kernel_timing(timing.is_some(), |rank0| match (flattened, peer) {
+            (false, _) => rank0.step_generation_prompt(&batch0, !peer, true),
+            (true, false) => rank0.step_generation_prefill_timed(&batch0),
+            (true, true) => rank0.step_generation_prefill_timed_keep_payload(&batch0),
+        })?;
     let payload = if peer {
         PrefillPayload::Peer(
             inputs
@@ -1005,7 +1028,12 @@ fn prefill_rank0_stage_on(
         .iter()
         .map(|input| (input.request.rank0, input.token_ids.len() - 1))
         .collect();
+    let commit_started = timing.as_ref().map(|_| Instant::now());
     rank0.commit_many(&commits0)?;
+    if let Some((timing, started)) = timing.zip(commit_started) {
+        timing.commit_ms = elapsed_ms(started);
+        timing.finish(step);
+    }
     Ok(PendingPrefill {
         requests: inputs.iter().map(|input| input.request).collect(),
         token_ids: inputs
@@ -1031,6 +1059,7 @@ fn prefill_rank1_finish(
     job: PrefillRank1Job,
     copy_done: Option<&Sender<usize>>,
     copy_ack: Option<&Receiver<()>>,
+    mut timing: Option<&mut Rank1Timing>,
 ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
     let pending = job.pending;
     let resolve_rank1 = |rank1: &mut Layer0Executor<'_>| {
@@ -1053,7 +1082,10 @@ fn prefill_rank1_finish(
                 .zip(&pending.token_ids)
                 .map(|(handle, ids)| (handle, ids.len()))
                 .collect();
-            let copy = rank1.copy_peer_payload_handles_into_inputs(&rows, job.phase_timing)?;
+            let copy = rank1.copy_peer_payload_handles_into_inputs(
+                &rows,
+                job.phase_timing || timing.is_some(),
+            )?;
             let mut copy = PeerCopyAck {
                 copy: Some(copy),
                 ack: None,
@@ -1071,6 +1103,7 @@ fn prefill_rank1_finish(
             (Vec::new(), copy)
         }
     };
+    let mut target = timing.as_ref().map(|timing| LaneTiming::new(timing.origin));
     let batch1: Vec<DecodeRequest> = pending
         .requests
         .iter()
@@ -1090,13 +1123,15 @@ fn prefill_rank1_finish(
             device_inputs: peer,
         })
         .collect();
-    let stepped = if pending.flattened {
-        rank1.step_generation_prefill_timed(&batch1)
-    } else {
-        rank1.step_generation_prompt(&batch1, true, true)
-    };
-    let stepped = stepped.and_then(|(output1, _)| {
-        copy.gpu_seconds()?;
+    let stepped = rank1.with_prefill_kernel_timing(target.is_some(), |rank1| {
+        if pending.flattened {
+            rank1.step_generation_prefill_timed(&batch1)
+        } else {
+            rank1.step_generation_prompt(&batch1, true, true)
+        }
+    });
+    let stepped = stepped.and_then(|(output1, step)| {
+        let peer_copy_seconds = copy.gpu_seconds()?;
         let mut chunks = Vec::with_capacity(pending.requests.len());
         for output in output1.requests {
             chunks.push(BatchedPrefillChunk {
@@ -1112,7 +1147,16 @@ fn prefill_rank1_finish(
             .zip(&pending.token_ids)
             .map(|(request, ids)| (request.rank1, ids.len() - 1))
             .collect();
+        let commit_started = target.as_ref().map(|_| Instant::now());
         rank1.commit_many(&commits1)?;
+        if let Some(((timing, mut target), started)) =
+            timing.as_mut().zip(target.take()).zip(commit_started)
+        {
+            target.commit_ms = elapsed_ms(started);
+            target.finish(step);
+            timing.target = Some(target);
+            timing.peer_copy_ms = peer_copy_seconds.map(ms);
+        }
         Ok(chunks)
     });
     let chunks = match stepped {
@@ -1150,13 +1194,18 @@ fn prefill_rank1_finish(
         .zip(&pending.token_ids)
         .map(|(absorb, ids)| (*absorb, ids.as_slice()))
         .collect();
-    let drafts = absorb_prefill(
+    let mut draft = timing.as_ref().map(|timing| LaneTiming::new(timing.origin));
+    let drafts = absorb_prefill_inner(
         drafter,
         pending.flattened,
         &absorbs,
         &chunks,
         job.draft_count,
+        draft.as_mut(),
     )?;
+    if let Some(timing) = timing {
+        timing.drafter = draft;
+    }
     Ok(chunks
         .into_iter()
         .map(|chunk| chunk.next_token)
@@ -1184,7 +1233,7 @@ const _: () = {
 };
 
 impl PrefillRank1Worker<'_, '_, '_> {
-    fn run(self) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+    fn run(self, timing: Option<&mut Rank1Timing>) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
         self.rank1.context.make_current()?;
         prefill_rank1_finish(
             self.rank1,
@@ -1192,6 +1241,7 @@ impl PrefillRank1Worker<'_, '_, '_> {
             self.job,
             Some(&self.copy_done),
             Some(&self.copy_ack),
+            timing,
         )
     }
 }
@@ -2301,6 +2351,18 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         flattened: bool,
         draft_count: usize,
     ) -> Result<(), ExecutorError> {
+        self.prefill_overlapped_sampled(drafter, inputs, flattened, draft_count, None)
+            .map(drop)
+    }
+
+    pub(crate) fn prefill_overlapped_sampled(
+        &mut self,
+        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        inputs: &[PrefillStepInput<'_>],
+        flattened: bool,
+        draft_count: usize,
+        sample_position: Option<usize>,
+    ) -> Result<Option<serde_json::Value>, ExecutorError> {
         if !self.prefill_overlap.enabled() {
             return Err(ExecutorError::InvalidBatch(
                 "overlapped prefill is disabled".to_owned(),
@@ -2325,17 +2387,46 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let finish = self.prefill_overlap.take();
         let peer = self.payload_mode == PpPayloadMode::Peer;
         let rank0 = &mut self.rank0;
-        let stage = |rank0: &mut Layer0Executor<'_>| {
-            prefill_rank0_stage_on(rank0, peer, inputs, flattened).inspect_err(|_| {
+        let stage = |rank0: &mut Layer0Executor<'_>, timing: Option<&mut LaneTiming>| {
+            prefill_rank0_stage_on(rank0, peer, inputs, flattened, timing).inspect_err(|_| {
                 for input in inputs {
                     let _ = rank0.resolve_failed_generation_step(input.request.rank0);
                 }
             })
         };
         let Some(finish) = finish else {
-            let staged = stage(rank0)?;
-            return self.prefill_overlap.stage(staged);
+            let staged = stage(rank0, None)?;
+            self.prefill_overlap.stage(staged)?;
+            return Ok(None);
         };
+        let sample_position = sample_position.filter(|&position| {
+            if !flattened
+                || !finish.flattened
+                || total != super::MAX_STEP_TOKENS
+                || inputs.len() != 1
+                || finish.requests.as_slice() != [inputs[0].request]
+                || finish.token_ids[0].len() != super::MAX_STEP_TOKENS
+            {
+                return false;
+            }
+            let (Some(drafter), Some(absorbs), Some(current)) =
+                (drafter.as_ref(), finish.absorbs.as_ref(), inputs[0].absorb)
+            else {
+                return false;
+            };
+            let request = inputs[0].request;
+            let rank1_before = position as i64 - 1;
+            let rank0_before = rank1_before + super::MAX_STEP_TOKENS as i64;
+            absorbs[0].next_first.is_some()
+                && current.next_first.is_some()
+                && absorbs[0].drafter == current.drafter
+                && rank0.committed_position(request.rank0).ok() == Some(rank0_before)
+                && self.rank1.committed_position(request.rank1).ok() == Some(rank1_before)
+                && drafter.base_position(current.drafter) == rank1_before
+        });
+        let drafter_device =
+            sample_position.and_then(|_| drafter.as_ref().map(|d| d.profile_device()));
+        let origin = sample_position.map(|_| Instant::now());
         let job = PrefillRank1Job {
             pending: finish,
             draft_count,
@@ -2344,7 +2435,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let rank1 = &mut self.rank1;
-        let staged = std::thread::scope(|scope| {
+        let mut rank0_timing = None;
+        let (mut peer_handoff_ms, mut rank0_return_ms) = (None, None);
+        let (staged, rank1_timing) = std::thread::scope(|scope| {
             let worker = PrefillRank1Worker {
                 rank1,
                 drafter,
@@ -2352,7 +2445,14 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
             };
-            let handle = scope.spawn(move || worker.run());
+            let handle = scope.spawn(move || {
+                let mut timing = origin.map(Rank1Timing::new);
+                let result = worker.run(timing.as_mut());
+                if let Some(timing) = &mut timing {
+                    timing.return_ms = elapsed_ms(timing.origin);
+                }
+                (result, timing)
+            });
             // `ack_tx` lives only in this block, which ends before the
             // join below: sending after the wait releases the worker's
             // copy event, and dropping it on this thread's error path
@@ -2361,6 +2461,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 let ack_tx = ack_tx;
                 (|| {
                     if peer {
+                        let handoff = origin.map(|_| Instant::now());
                         let event = copy_rx.recv().map_err(|_| {
                             ExecutorError::InvalidBatch(
                                 "rank-1 worker exited before publishing its prefill payload copy"
@@ -2369,21 +2470,60 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         })?;
                         rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
+                        peer_handoff_ms = handoff.map(elapsed_ms);
                     }
-                    stage(rank0)
+                    rank0_timing = origin.map(LaneTiming::new);
+                    stage(rank0, rank0_timing.as_mut())
                 })()
             };
-            let worker_result = handle.join().map_err(|_| {
+            rank0_return_ms = origin.map(elapsed_ms);
+            let (worker_result, rank1_timing) = handle.join().map_err(|_| {
                 ExecutorError::InvalidBatch("rank-1 prefill overlap worker panicked".to_owned())
             })?;
             match (produced, worker_result) {
                 (Err(_), Err(worker_error)) => Err(worker_error),
                 (Err(error), Ok(_)) => Err(error),
                 (Ok(_), Err(error)) => Err(error),
-                (Ok(staged), Ok(_)) => Ok(staged),
+                (Ok(staged), Ok(_)) => Ok((staged, rank1_timing)),
             }
         })?;
-        self.prefill_overlap.stage(staged)
+        let overlapped_host_ms = origin.map(elapsed_ms);
+        self.prefill_overlap.stage(staged)?;
+        let Some(((position, rank0_timing), rank1_timing)) =
+            sample_position.zip(rank0_timing).zip(rank1_timing)
+        else {
+            return Ok(None);
+        };
+        let (Some(rank1_timing_target), Some(draft), Some(drafter_device)) =
+            (rank1_timing.target, rank1_timing.drafter, drafter_device)
+        else {
+            return Ok(None);
+        };
+        let target0 = rank0_timing.record(
+            "target",
+            0,
+            rank0.context.device_info().ordinal,
+            position + super::MAX_STEP_TOKENS,
+            rank0.layers(),
+        );
+        let target1 = rank1_timing_target.record(
+            "target",
+            1,
+            rank1.context.device_info().ordinal,
+            position,
+            rank1.layers(),
+        );
+        let drafter = draft.record("drafter", 1, drafter_device, position, &[super::MTP_LAYER]);
+        Ok(Some(serde_json::json!({
+            "schema": 1, "position": position, "rows": super::MAX_STEP_TOKENS,
+            "payload": if peer { "peer" } else { "host" },
+            "overlapped_host_ms": overlapped_host_ms,
+            "rank0_return_host_ms": rank0_return_ms,
+            "rank1_return_host_ms": rank1_timing.return_ms,
+            "peer_handoff_host_ms": peer_handoff_ms,
+            "peer_copy_gpu_ms": rank1_timing.peer_copy_ms,
+            "stages": [target0, target1, drafter],
+        })))
     }
 
     /// Finishes the staged prefill step on this thread: its device-1 half
@@ -2403,7 +2543,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             draft_count,
             phase_timing: self.phase_timing,
         };
-        prefill_rank1_finish(&mut self.rank1, drafter, job, None, None)
+        prefill_rank1_finish(&mut self.rank1, drafter, job, None, None, None)
     }
 
     /// One batched decode step: every `(request, token)` pair contributes

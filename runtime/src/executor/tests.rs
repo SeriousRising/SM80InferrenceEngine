@@ -15015,6 +15015,220 @@ mod overlap_prefill {
         }
     }
 
+    #[test]
+    fn private_prefill_samples_exercise_native_start_groups() {
+        const PROBE: &str = "SM80_MOCK_FAMILIES_PROBE";
+        const PREFIX: &str = "sm80_private_prefill_families ";
+        if let Ok(mode) = std::env::var(PROBE) {
+            let peer = mode.starts_with("peer");
+            let mut generator = generator(peer, true, true);
+            if !peer {
+                let requested = generate::PeerAccess {
+                    rank0_to_rank1: true,
+                    rank1_to_rank0: false,
+                };
+                let (mode, fallback) = generator
+                    .configure_payload(generate::PpPeerRequest::Auto, Some(requested))
+                    .unwrap();
+                assert_eq!(mode, generate::PpPayloadMode::Host);
+                assert!(fallback.is_some());
+            }
+            generator.set_overlap_prefill(true).unwrap();
+            let drafter = batched_distinct_drafter_with(generator.rank1_executor().context, true).0;
+            let backend = BatchedMtpBackend::new(generator, drafter, DRAFTS).unwrap();
+            let mut engine = BatchedScheduler::new(backend, 2, 80, 4096, vec![-1])
+                .with_batched_prefill(true)
+                .with_prefill_samples(
+                    mode.ends_with("on")
+                        .then_some([0, 80, 63920, 64000, 95920, 96000, 179920, 180000]),
+                );
+            let member = |id, prompt_ids| GroupMember {
+                id,
+                prompt_ids,
+                max_tokens: 1,
+                sampling: super::sample::Sampling::GREEDY,
+                thinking: false,
+            };
+            let mut events = Vec::new();
+            for shared in [false, true, true] {
+                let a = ids(322, 0);
+                let b = if shared {
+                    [a[..321].to_vec(), vec![0, 0]].concat()
+                } else {
+                    ids(323, 1)
+                };
+                engine
+                    .submit_group(vec![member(1, a), member(2, b)], &[321])
+                    .unwrap();
+                assert_eq!(engine.capacity(), 0);
+                assert!(engine.submit_group(vec![member(3, vec![1])], &[0]).is_err());
+                mock::clear_calls();
+                while !engine.is_idle() {
+                    engine.step(&mut events).unwrap();
+                }
+                assert_eq!(engine.capacity(), 2);
+                let fences = mock::calls()
+                    .iter()
+                    .filter(|op| {
+                        matches!(
+                            op,
+                            mock::Operation::EventSynchronize | mock::Operation::StreamSynchronize
+                        )
+                    })
+                    .count();
+                println!(
+                    "probe {shared}: {fences} fences, {:?}",
+                    std::mem::take(&mut events)
+                );
+            }
+            return;
+        }
+        for payload in ["host", "peer"] {
+            let run = |enabled| {
+                let mode = if enabled { "on" } else { "off" };
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--nocapture",
+                        "overlap_prefill::private_prefill_samples_exercise_native_start_groups",
+                    ])
+                    .env(PROBE, format!("{payload}-{mode}"))
+                    .output()
+                    .unwrap();
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert!(out.status.success(), "{payload}-{mode}: {err}");
+                let records: Vec<serde_json::Value> = err
+                    .lines()
+                    .filter_map(|line| {
+                        line.strip_prefix(PREFIX)
+                            .map(|json| serde_json::from_str(json).unwrap())
+                    })
+                    .collect();
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                let probes: Vec<_> = stdout
+                    .lines()
+                    .filter(|line| line.starts_with("probe "))
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(probes.len(), 3);
+                assert!(probes.iter().all(|probe| !probe.contains("Failed")));
+                (records, probes)
+            };
+            let (off, off_probes) = run(false);
+            let (on, on_probes) = run(true);
+            assert!(off.is_empty());
+            assert_eq!(
+                off_probes, on_probes,
+                "outputs, capacity fallback, or fence counts"
+            );
+            assert_eq!(
+                on.len(),
+                2,
+                "unmatched prefix hint or duplicate positions must stay quiet"
+            );
+            for (index, record) in on.iter().enumerate() {
+                assert_eq!(record["payload"], payload);
+                assert_eq!(record["position"], index * 80);
+                assert_eq!(record["rows"], 80);
+                assert_eq!(record["sample_count"], index + 1);
+                assert_eq!(record["sample_budget"], 8);
+                assert_eq!(record["peer_copy_gpu_ms"].is_number(), payload == "peer");
+                let stages = record["stages"].as_array().unwrap();
+                assert_eq!(stages.len(), 3);
+                for (stage, (role, rank, position)) in stages.iter().zip([
+                    ("target", 0, (index + 1) * 80),
+                    ("target", 1, index * 80),
+                    ("drafter", 1, index * 80),
+                ]) {
+                    assert_eq!(stage["stage"], role);
+                    assert_eq!(stage["rank"], rank);
+                    assert_eq!(stage["device"], rank);
+                    assert_eq!(stage["position"], position);
+                    assert_eq!(stage["rows"], 80);
+                    assert_eq!(stage["graph_replay"], false);
+                    let kernels = stage["kernels"].as_array().unwrap();
+                    let present = |family| kernels.iter().any(|event| event["family"] == family);
+                    assert!(present("hc") && present("qsa_attention") && present("moe"));
+                    if rank == 0 {
+                        assert!(present("gdn_conv_recurrent") && present("gdn_projection"));
+                    }
+                    assert_eq!(present("final_head"), rank == 1);
+                    assert_eq!(
+                        stage["host_ms"]["draft_glue"].is_number(),
+                        role == "drafter"
+                    );
+                    let calls: u64 = kernels
+                        .iter()
+                        .map(|event| event["calls"].as_u64().unwrap())
+                        .sum();
+                    assert_eq!(stage["timed_launches"], calls);
+                    assert!(calls > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_prefill_samples_report_selected_marlin_and_deep_qsa_launches() {
+        let ctx = context();
+        let package = hybrid_package();
+        let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+        let (moe, dense) = (marlin_kernels(), marlin_dense_kernels());
+        let options = ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(moe.0.clone()),
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense.0.clone()),
+            max_context: Some(12288),
+            cuda_graph: true,
+            ..hybrid_options(&package, &table, &qsa)
+        };
+        let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        executor.initialize_fresh(request).unwrap();
+        executor.slots[request.slot_index()].position = 8200;
+        let input = decode(request, 80);
+        mock::clear_launches();
+        mock::clear_calls();
+        let step = executor
+            .with_prefill_kernel_timing(true, |executor| {
+                executor.bench_step_prefill(std::slice::from_ref(&input))
+            })
+            .unwrap();
+        let launches = mock::launches();
+        assert_eq!(step.kernels.len(), launches.len());
+        assert!(mock::calls().contains(&mock::Operation::EventElapsedTime));
+        let present = |family, name: &str| {
+            step.kernels
+                .iter()
+                .any(|event| event.family == family && event.name.starts_with(name))
+        };
+        assert!(present("gdn_projection", "marlin_dense_u8_"));
+        assert!(present("moe", "marlin_nvfp4_"));
+        assert!(present("moe", "marlin_moe_align8"));
+        for name in [
+            "qsa_index_prep",
+            "qsa_index_scores",
+            "qsa_select",
+            "qsa_attention",
+        ] {
+            assert!(present("qsa_attention", name), "{name}");
+        }
+        executor.commit(request, 79).unwrap();
+        mock::clear_calls();
+        let ordinary = executor.bench_step_prefill(&[input]).unwrap();
+        assert!(
+            ordinary.kernels.is_empty(),
+            "the per-step timing flag leaked"
+        );
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|op| **op == mock::Operation::EventElapsedTime)
+                .count(),
+            1
+        );
+    }
+
     /// The engine `sm80-serve --max-batch N` builds honours
     /// `--pp-overlap-prefill`: its first prefill step launches on rank 0
     /// alone, and on both ranks without the flag.

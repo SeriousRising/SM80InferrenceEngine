@@ -972,6 +972,20 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.absorb_with_mode(inputs, StepKind::GenerationPrefill)
     }
 
+    pub(super) fn absorb_prefill_profiled(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        let previous = std::mem::replace(&mut self.executor.prefill_kernel_timing, true);
+        let result = self.absorb_prefill_batched(inputs);
+        self.executor.prefill_kernel_timing = previous;
+        result
+    }
+
+    pub(super) fn profile_device(&self) -> i32 {
+        self.executor.context.device_info().ordinal
+    }
+
     fn absorb_with_mode(
         &mut self,
         inputs: &[DraftBatchInput<'_>],

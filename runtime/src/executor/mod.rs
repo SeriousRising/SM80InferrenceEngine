@@ -12,6 +12,7 @@ pub use marlin_dense::MarlinDenseTiles;
 pub mod mtp;
 pub mod npz;
 pub mod perf;
+pub(crate) mod prefill_profile;
 pub mod qsa;
 pub mod replay;
 pub mod sample;
@@ -2175,6 +2176,7 @@ pub struct Layer0Executor<'ctx> {
     tolerances: HashMap<String, Tolerance>,
     initialize_states: bool,
     kernel_timing: bool,
+    prefill_kernel_timing: bool,
     final_head: bool,
     mtp_head: bool,
     draft_head: DraftHead,
@@ -3163,6 +3165,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tolerances,
                 initialize_states: strict_shapes,
                 kernel_timing: options.kernel_timing,
+                prefill_kernel_timing: false,
                 final_head: options.final_head,
                 mtp_head: options.mtp_head,
                 draft_head: options.draft_head,
@@ -4685,7 +4688,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
-        self.record_kernel_timing.set(self.kernel_timing);
+        self.record_kernel_timing
+            .set(self.kernel_timing && !self.prefill_kernel_timing);
         self.mtp_step
             .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
         self.head_topk.set(
@@ -4704,6 +4708,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             // Recorded after staging, so gpu_seconds is launch work only and
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
+            if self.prefill_kernel_timing {
+                self.record_kernel_timing.set(true);
+            }
             if injections.is_some() {
                 *self.last_graph.borrow_mut() = GraphStepInfo::default();
                 self.launch_step(tokens, batch.len() as u32, true)?;
@@ -7040,7 +7047,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         );
         let name = selected.spec.name.clone();
         self.timed(
-            || name,
+            || {
+                if self.prefill_kernel_timing {
+                    format!("{name}/{prob_m}x{prob_n}x{prob_k}")
+                } else {
+                    name
+                }
+            },
             || Ok(self.stream.launch(selected.function, config, &arguments)?),
         )
     }
@@ -7096,7 +7109,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             );
             let name = selected.spec.name.clone();
             self.timed(
-                || name,
+                || {
+                    if self.prefill_kernel_timing {
+                        format!("{name}/{rows}x{prob_n}x{prob_k}")
+                    } else {
+                        name
+                    }
+                },
                 || Ok(self.stream.launch(selected.function, config, &arguments)?),
             )?;
         }
@@ -7199,7 +7218,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         let (blas, workspace) = self.blas.as_ref().expect("cuBLAS loaded");
         let weight = weight_buffer;
         self.timed(
-            || "cublas_bf16_gemm".to_owned(),
+            || {
+                if self.prefill_kernel_timing {
+                    format!("cublas_bf16_gemm/{m}x{n}x{k}")
+                } else {
+                    "cublas_bf16_gemm".to_owned()
+                }
+            },
             || Ok(blas.gemm_bf16(&self.stream, workspace, input, weight, output, m, n, k)?),
         )
     }
@@ -7761,6 +7786,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut stamp = self.timing_stamp.get();
         stamp.section = section;
         self.timing_stamp.set(stamp);
+    }
+
+    fn with_prefill_kernel_timing<T>(
+        &mut self,
+        enabled: bool,
+        step: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if !enabled {
+            return step(self);
+        }
+        let previous = std::mem::replace(&mut self.prefill_kernel_timing, true);
+        let result = step(self);
+        self.prefill_kernel_timing = previous;
+        result
     }
 
     fn timed(
