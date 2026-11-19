@@ -118,7 +118,7 @@ pub const ENGINE_USAGE: &str = "\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
  --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
- --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill  GDN kernels: exact fusion or smaller value tiles for decode, or chunked WY recurrence for prefill chunks >5 (default legacy)\n\
+ --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp [--gdn-cuda-kernels DIR]  GDN kernels: exact fusion or smaller value tiles for decode, chunked WY for prefill >5, or raw-CUDA warp-private-row recurrence for both prefill and decode (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
@@ -175,6 +175,7 @@ impl EngineConfig {
             | "--gemm"
             | "--hc-kernels"
             | "--gdn-kernels"
+            | "--gdn-cuda-kernels"
             | "--gemm-triton-ops"
             | "--small-gemm"
             | "--cublaslt"
@@ -289,6 +290,7 @@ impl EngineConfig {
             "--gemm" => self.gemm = value,
             "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value)?,
             "--gdn-kernels" => self.options.gdn_kernels = GdnKernels::parse(&value)?,
+            "--gdn-cuda-kernels" => self.options.gdn_cuda_kernels = Some(PathBuf::from(value)),
             "--gemm-triton-ops" => {
                 self.options.gemm_triton_families = GemmFamily::parse_list(&value)?
             }
@@ -355,6 +357,11 @@ impl EngineConfig {
             return Err(
                 "--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
+        }
+        if self.options.gdn_kernels != GdnKernels::CudaWarp
+            && self.options.gdn_cuda_kernels.is_some()
+        {
+            return Err("--gdn-cuda-kernels requires --gdn-kernels cuda-warp".to_owned());
         }
         if self.mtp > 0 && self.mtp_package.is_none() {
             return Err(
