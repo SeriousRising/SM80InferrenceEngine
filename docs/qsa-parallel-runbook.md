@@ -34,6 +34,13 @@ The tree runs on native decode and verify steps when the largest staged position
 
 At 262,144 context and five slots, each executor reserves scratch for at most 25 decode rows. The two 64-bit buffers hold up to 32 and 16 runs of 512 keys per row and add 4,915,200 bytes (4.6875 MiB) per QSA executor. The two target ranks and drafter add 14,745,600 bytes (14.0625 MiB) combined if all three have that configuration. Each executor shares its two buffers across all its QSA layers on its own stream.
 
+The loader includes this scratch in its device-memory check when it reads
+a valid parallel pack. A caller measuring the stock footprint with zero
+free memory can omit the QSA files. The diagnostic reports the required
+memory for the supplied packages. With enough free memory to load the
+model, a malformed QSA manifest or an incompatible selector constant fails
+before the executor creates a CUDA stream or allocates device buffers.
+
 ## Measured serving throughput
 
 VM131 ran the same release executable with the stock kernel pack, the
