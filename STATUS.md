@@ -25,6 +25,8 @@ order each fell below the 3% serving threshold. The device measurements also
 cover PCIe transfer direction, HBM bandwidth, BF16 GEMMs and exact QSA
 selection. [Native experiment report](docs/cmp170-native-2026-11-18.md)
 
+Across the thirty-request replay, the reference and combined changes returned the same 15,360 IDs in 894.08 and 480.79 seconds. The ten 185k requests accounted for 411.69 seconds of the saving. The original serving process passed its cold and cached reply checks at 02:48 UTC on November 19 on port 18420. [Handoff receipt](baselines/2026-11-18-cmp170-handoff.json)
+
 ## 2026-11-17: the pruned draft head's spare rows hold real tokens (Unit YYYY, measured, no gain to see)
 
 The 119 spare rows of the pruned draft head were copies of row 0 (token id 0, `!`) and pushed real candidates out of a sampled draft's top 64. They now hold the lowest token ids the file lacks. No kernel changed. **The fix is correct and too small to measure in tok/s: it can add at most about 0.2%.** PR open, not deployed; port 18420 runs `sm80-serve-w4` as before.
