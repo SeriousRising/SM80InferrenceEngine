@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 import bench_qsa_parallel as bench
+import check_prefill_score_capture as capture
 import qsa_replay_inputs as replay
 
 
@@ -20,7 +21,8 @@ ROWS = 80
 REPEATS = 20
 TRIALS = 7
 SAMPLES = (1, 2, 3)
-ACTUAL_DEPTHS = (8192, 96000, 184000)
+ACTUAL_DEPTHS = capture.DEPTHS
+ACTUAL_SPLIT = 26
 RANK_NAMES = {0: "target0", 26: "target1", 48: "drafter"}
 HISTORY = bench.ROOT / "baselines/2026-11-18-cmp170-parallel-select.json"
 
@@ -106,47 +108,29 @@ def proxy_cases(retained):
 
 
 def actual_cases(root):
-    planned = {
-        source_name(depth, rank, 1, layer): (depth, rank, layer)
-        for depth, rank, layer in replay_matrix(ACTUAL_DEPTHS)
-    }
-    folders = {str(path.relative_to(root)) for path in root.glob("depth-*")}
-    layers = {str(path.relative_to(root)) for path in root.glob("depth-*/layer-*")}
-    if folders != {str(Path(name).parent) for name in planned} or layers != planned.keys():
-        raise ValueError("native prefill capture identities differ from the 15-cell plan")
-
-    for name, (depth, rank, layer) in planned.items():
+    capture.run(root, ACTUAL_SPLIT, ACTUAL_DEPTHS)
+    native_stride = bench.parallel.MAX_SCORES
+    max_context = native_stride * bench.parallel.RATIO
+    for depth, rank, layer in replay_matrix(ACTUAL_DEPTHS):
+        name = source_name(depth, rank, 1, layer)
         folder = root / name
         metadata = json.loads((folder / "meta.json").read_bytes())
-        positions_file = folder / "positions.i32"
-        if positions_file.stat().st_size != 4 * ROWS:
-            raise ValueError(f"{name}: expected {ROWS} packed i32 positions")
-        positions = np.fromfile(positions_file, dtype="<i4")
-        first, last = int(positions[0]), int(positions[-1])
-        stride = (last + 1) // bench.parallel.RATIO
-        fields = {"depth": depth, "rank": rank, "layer": layer, "rows": ROWS, "score_stride": stride,
-                  "first_position": first, "last_position": last}
-        if any(type(metadata.get(key)) is not int or metadata[key] != value for key, value in fields.items()):
-            raise ValueError(f"{name}: incorrect metadata, expected {fields}")
-        if (not np.all(np.diff(positions.astype(np.int64)) == 1)
-                or abs(first - depth) >= ROWS
-                or not 0 <= first <= last < bench.parallel.MAX_SCORES * bench.parallel.RATIO):
-            raise ValueError(f"{name}: expected contiguous positions close to depth {depth}")
-
-        scores_file = folder / "scores.f32"
-        indices_file = folder / "selection.i32"
-        if (scores_file.stat().st_size != 4 * ROWS * stride
-                or indices_file.stat().st_size != 4 * ROWS * bench.parallel.PACKED):
-            raise ValueError(f"{name}: score or selection byte count differs from metadata")
-        scores = np.fromfile(scores_file, dtype="<f4").reshape(ROWS, stride)
-        native = np.fromfile(indices_file, dtype="<i4").reshape(ROWS, bench.parallel.PACKED)
+        if (metadata["max_context"], metadata["native_score_stride"]) != (max_context, native_stride):
+            raise ValueError(f"{name}: serving-pitch replay requires max_context={max_context} "
+                             f"and native_score_stride={native_stride}")
+        stride = metadata["score_stride"]
+        positions = np.fromfile(folder / "positions.i32", dtype="<i4")
+        scores = np.fromfile(folder / "scores.f32", dtype="<f4").reshape(ROWS, stride)
+        native = np.fromfile(folder / "selection.i32", dtype="<i4").reshape(ROWS, bench.parallel.PACKED)
         np.testing.assert_array_equal(bench.expected_selection(replay, positions, scores), native,
                                       err_msg=f"{name}: native prefill selection vs host oracle")
         label = f"native-prefill-depth-{depth}-{RANK_NAMES[rank]}-layer-{layer}-m{ROWS}"
         yield (label, positions, scores, native), {
             "depth": depth, "rank": RANK_NAMES[rank], "rank_first_layer": rank, "layer": layer,
             "source_case": name, "source_score_stride": stride,
+            "source_max_context": max_context, "source_native_score_stride": native_stride,
             "scores_sha256": hashlib.sha256(scores.tobytes()).hexdigest(),
+            "source_selection_sha256": hashlib.sha256(native.tobytes()).hexdigest(),
         }
 
 
