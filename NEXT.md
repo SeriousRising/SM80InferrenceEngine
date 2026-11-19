@@ -1,6 +1,21 @@
 # Next steps
 
-## Native engine hill climb, 2026-11-18
+## November 18 native prompt encoding and CMP 170HX trials
+
+| Unit | Decision and coverage | Subagent model, effort and review rounds |
+|---|---|---|
+| Batched prompt encoding | Ready in [PR #38](https://github.com/SeriousRising/SM80InferrenceEngine/pull/38). Active streams progressed during standalone, chat and start-group encoding. | GPT-6.2 Sol high, two lifecycle reviews and one device-evidence review |
+| Prefix reuse for sibling prompts | Ready in [PR #40](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40). Three of five 185k siblings reused the document. Four exact repeats each paid one extra 80-token chunk. | GPT-6.2 Sol high, one scheduler review and one device-evidence review |
+| Parallel QSA selection | Ready in [PR #41](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41). The selector improved cached single-client decode by 6.75–6.89% at 96k and 10.50–10.96% at 185k against two stock processes. | GPT-6.2 Sol high, one isolated selector review, two native planner reviews, one startup diagnostic review and one bracketed device-evidence review |
+| Capped QSA score grid | Keep the original score kernel alongside parallel selection. Capping its grid at 256 blocks per row changed matched cached decode by −0.80% at 96k and −0.56% at 185k against the selector alone. | GPT-6.2 Sol high, one score-kernel review, one native replay review and one four-process serving review |
+| QSA page-table rows | Archived after paired cached decode gains below 1% at 8k and 96k. | GPT-6.2 Sol high, one implementation review |
+| GPU-resident MTP prefill rows | Archived after paired cold first-text gains below 1% despite lower PCIe traffic. | GPT-6.2 Sol high, three lifetime and fallback reviews |
+| Physical rank reversal | Keep the original assignment. Both stock processes put the cold gains below 1%. | Operator trial, GPT-6.2 Sol high device-evidence review |
+| Thermal state and SM80 arithmetic | Hot starts took 9.28% longer in the median of three matched 96k prefills. Corrected the GPU reference for one fused MoE result and verified all 90 checks on each card. | Operator device trials, GPT-6.2 Sol high independent hardware and numerical review |
+
+[Serving measurements, hardware and reproduction commands](docs/cmp170-native-2026-11-18.md)
+
+## Earlier November 18 audit and VM131 trials
 
 Move prompt encoding off the batched engine thread. In five live pairs a 184,695-token `/tokenize` request increased the longest gap in an active stream from 23.3 to 510.1 ms. Reuse this pair to verify the fix. Preserve exact prompt IDs, admission order, group deadlines, cancellation and pre-header errors. Skipping middle-chunk vocabulary projections missed its cold-prefill gate. For long-context decode, capture real QSA score rows and measure selector fallback frequency before changing the selection kernel. [Audit and paired VM131 trials](docs/native-engine-audit-2026-11-18.md)
 
@@ -14,20 +29,6 @@ Move prompt encoding off the batched engine thread. In five live pairs a 184,695
 | VM131 startup, prefill and tokenization measurements | Original service restored and window released, matched timing and cache evidence published | GPT-6.2 Astra device trials, Fable 5.2 high method review, three rounds. Orchestrator verified the final two-sided chart, late-call controls and restored service |
 
 ## November 5–8 program brief
-
-## November 18 native prompt encoding and CMP 170HX trials
-
-| Unit | Decision and coverage | Subagent model, effort and review rounds |
-|---|---|---|
-| Batched prompt encoding | Ready in [PR #38](https://github.com/SeriousRising/SM80InferrenceEngine/pull/38). Active streams progressed during standalone, chat and start-group encoding. | GPT-6.2 Sol high, two lifecycle reviews and one device-evidence review |
-| Prefix reuse for sibling prompts | Ready in [PR #40](https://github.com/SeriousRising/SM80InferrenceEngine/pull/40). Three of five 185k siblings reused the document. Four exact repeats each paid one extra 80-token chunk. | GPT-6.2 Sol high, one scheduler review and one device-evidence review |
-| Parallel QSA selection | Ready in [PR #41](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41). The selector improved cached single-client decode by 6.75–6.89% at 96k and 10.50–10.96% at 185k against two stock processes. | GPT-6.2 Sol high, one isolated selector review, two native planner reviews and one device-evidence review |
-| QSA page-table rows | Archived after paired cached decode gains below 1% at 8k and 96k. | GPT-6.2 Sol high, one implementation review |
-| GPU-resident MTP prefill rows | Archived after paired cold first-text gains below 1% despite lower PCIe traffic. | GPT-6.2 Sol high, three lifetime and fallback reviews |
-| Physical rank reversal | Keep the original assignment. Both stock processes put the cold gains below 1%. | Operator trial, GPT-6.2 Sol high device-evidence review |
-| Thermal state and SM80 arithmetic | Hot starts took 9.28% longer in the median of three matched 96k prefills. Corrected the GPU reference for one fused MoE result and verified all 90 checks on each card. | Operator device trials, GPT-6.2 Sol high independent hardware and numerical review |
-
-[Serving measurements, hardware and reproduction commands](docs/cmp170-native-2026-11-18.md)
 
 Cody's goal: continue the planned milestones (Bend policy, Rust serving, CUDA compute) with Kimi K3.1 Pro (high) delegates; hourly updates. GPU windows on VM131 need Cody's explicit approval (Maya serves his agents); until then all work is CPU-side and GPU checks are prepared as ready-to-run steps.
 

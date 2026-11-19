@@ -149,6 +149,376 @@
     "content_sha256": "928019ac18a3df80697920340e804983be6e80fc2c5d511547638ee0b4ba0638",
     "tool_calls": []
    }
+  ],
+  "stack-stock": [
+   {
+    "step": "tool request",
+    "prompt_tokens": 8717,
+    "prompt_sha256": "22d3a9080a77002357ac2011bc7872451475743a48a05086518e098cd8a66fc3",
+    "output_sha256": "0b78359e46f9c3055b9228fcb03b821761359dfc8dfa6cb0fc3847a49accdaf7",
+    "usage": {
+     "completion_tokens": 61,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8717,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 8778
+    },
+    "finish": "tool_calls",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\",\"days\":3}",
+      "has_id": true
+     }
+    ]
+   },
+   {
+    "step": "tool result",
+    "prompt_tokens": 8826,
+    "prompt_sha256": "9a8d9f910d583be3c37ea5b30912da5225fb46a8e42a2d1972ea9c6c43eae806",
+    "output_sha256": "15162600e8a51712e6f141078929f00bdc6437154e98028624dc888177e721e1",
+    "usage": {
+     "completion_tokens": 111,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8826,
+     "prompt_tokens_details": {
+      "cached_tokens": 8640
+     },
+     "total_tokens": 8937
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "ddb7c821d7fbfb9854cb3db0d480b686f3af522bc4395420c6f667ce1b9a9799",
+    "tool_calls": []
+   },
+   {
+    "step": "literal markup",
+    "prompt_tokens": 22,
+    "prompt_sha256": "cdc86235e753f7a655a32906634e6d7b5a42d5170804347ff0ac510288de1b3d",
+    "output_sha256": "ae66349dd9da14bc1b26c285dc17c21eab9599446013fe98f3a88ace527d53ff",
+    "usage": {
+     "completion_tokens": 46,
+     "completion_tokens_details": {
+      "reasoning_tokens": 40
+     },
+     "prompt_tokens": 22,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 68
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "d252a2a328a3624841d1e3f8d744f64b9ef7998d3b2228b79922656a388e2535",
+    "content_sha256": "928019ac18a3df80697920340e804983be6e80fc2c5d511547638ee0b4ba0638",
+    "tool_calls": []
+   }
+  ],
+  "stack-tree": [
+   {
+    "step": "tool request",
+    "prompt_tokens": 8717,
+    "prompt_sha256": "22d3a9080a77002357ac2011bc7872451475743a48a05086518e098cd8a66fc3",
+    "output_sha256": "0b78359e46f9c3055b9228fcb03b821761359dfc8dfa6cb0fc3847a49accdaf7",
+    "usage": {
+     "completion_tokens": 61,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8717,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 8778
+    },
+    "finish": "tool_calls",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\",\"days\":3}",
+      "has_id": true
+     }
+    ]
+   },
+   {
+    "step": "tool result",
+    "prompt_tokens": 8826,
+    "prompt_sha256": "9a8d9f910d583be3c37ea5b30912da5225fb46a8e42a2d1972ea9c6c43eae806",
+    "output_sha256": "15162600e8a51712e6f141078929f00bdc6437154e98028624dc888177e721e1",
+    "usage": {
+     "completion_tokens": 111,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8826,
+     "prompt_tokens_details": {
+      "cached_tokens": 8640
+     },
+     "total_tokens": 8937
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "ddb7c821d7fbfb9854cb3db0d480b686f3af522bc4395420c6f667ce1b9a9799",
+    "tool_calls": []
+   },
+   {
+    "step": "literal markup",
+    "prompt_tokens": 22,
+    "prompt_sha256": "cdc86235e753f7a655a32906634e6d7b5a42d5170804347ff0ac510288de1b3d",
+    "output_sha256": "ae66349dd9da14bc1b26c285dc17c21eab9599446013fe98f3a88ace527d53ff",
+    "usage": {
+     "completion_tokens": 46,
+     "completion_tokens_details": {
+      "reasoning_tokens": 40
+     },
+     "prompt_tokens": 22,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 68
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "d252a2a328a3624841d1e3f8d744f64b9ef7998d3b2228b79922656a388e2535",
+    "content_sha256": "928019ac18a3df80697920340e804983be6e80fc2c5d511547638ee0b4ba0638",
+    "tool_calls": []
+   }
+  ],
+  "stack-stock-bracket": [
+   {
+    "step": "tool request",
+    "prompt_tokens": 8717,
+    "prompt_sha256": "22d3a9080a77002357ac2011bc7872451475743a48a05086518e098cd8a66fc3",
+    "output_sha256": "0b78359e46f9c3055b9228fcb03b821761359dfc8dfa6cb0fc3847a49accdaf7",
+    "usage": {
+     "completion_tokens": 61,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8717,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 8778
+    },
+    "finish": "tool_calls",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\",\"days\":3}",
+      "has_id": true
+     }
+    ]
+   },
+   {
+    "step": "tool result",
+    "prompt_tokens": 8826,
+    "prompt_sha256": "9a8d9f910d583be3c37ea5b30912da5225fb46a8e42a2d1972ea9c6c43eae806",
+    "output_sha256": "15162600e8a51712e6f141078929f00bdc6437154e98028624dc888177e721e1",
+    "usage": {
+     "completion_tokens": 111,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8826,
+     "prompt_tokens_details": {
+      "cached_tokens": 8640
+     },
+     "total_tokens": 8937
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "ddb7c821d7fbfb9854cb3db0d480b686f3af522bc4395420c6f667ce1b9a9799",
+    "tool_calls": []
+   },
+   {
+    "step": "literal markup",
+    "prompt_tokens": 22,
+    "prompt_sha256": "cdc86235e753f7a655a32906634e6d7b5a42d5170804347ff0ac510288de1b3d",
+    "output_sha256": "ae66349dd9da14bc1b26c285dc17c21eab9599446013fe98f3a88ace527d53ff",
+    "usage": {
+     "completion_tokens": 46,
+     "completion_tokens_details": {
+      "reasoning_tokens": 40
+     },
+     "prompt_tokens": 22,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 68
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "d252a2a328a3624841d1e3f8d744f64b9ef7998d3b2228b79922656a388e2535",
+    "content_sha256": "928019ac18a3df80697920340e804983be6e80fc2c5d511547638ee0b4ba0638",
+    "tool_calls": []
+   }
+  ],
+  "stack-tree-grid": [
+   {
+    "step": "tool request",
+    "prompt_tokens": 8717,
+    "prompt_sha256": "22d3a9080a77002357ac2011bc7872451475743a48a05086518e098cd8a66fc3",
+    "output_sha256": "0b78359e46f9c3055b9228fcb03b821761359dfc8dfa6cb0fc3847a49accdaf7",
+    "usage": {
+     "completion_tokens": 61,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8717,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 8778
+    },
+    "finish": "tool_calls",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\",\"days\":3}",
+      "has_id": true
+     }
+    ]
+   },
+   {
+    "step": "tool result",
+    "prompt_tokens": 8826,
+    "prompt_sha256": "9a8d9f910d583be3c37ea5b30912da5225fb46a8e42a2d1972ea9c6c43eae806",
+    "output_sha256": "15162600e8a51712e6f141078929f00bdc6437154e98028624dc888177e721e1",
+    "usage": {
+     "completion_tokens": 111,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8826,
+     "prompt_tokens_details": {
+      "cached_tokens": 8640
+     },
+     "total_tokens": 8937
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "ddb7c821d7fbfb9854cb3db0d480b686f3af522bc4395420c6f667ce1b9a9799",
+    "tool_calls": []
+   },
+   {
+    "step": "literal markup",
+    "prompt_tokens": 22,
+    "prompt_sha256": "cdc86235e753f7a655a32906634e6d7b5a42d5170804347ff0ac510288de1b3d",
+    "output_sha256": "ae66349dd9da14bc1b26c285dc17c21eab9599446013fe98f3a88ace527d53ff",
+    "usage": {
+     "completion_tokens": 46,
+     "completion_tokens_details": {
+      "reasoning_tokens": 40
+     },
+     "prompt_tokens": 22,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 68
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "d252a2a328a3624841d1e3f8d744f64b9ef7998d3b2228b79922656a388e2535",
+    "content_sha256": "928019ac18a3df80697920340e804983be6e80fc2c5d511547638ee0b4ba0638",
+    "tool_calls": []
+   }
+  ],
+  "reviewed-stack-final": [
+   {
+    "step": "tool request",
+    "prompt_tokens": 8717,
+    "prompt_sha256": "22d3a9080a77002357ac2011bc7872451475743a48a05086518e098cd8a66fc3",
+    "output_sha256": "0b78359e46f9c3055b9228fcb03b821761359dfc8dfa6cb0fc3847a49accdaf7",
+    "usage": {
+     "completion_tokens": 61,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8717,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 8778
+    },
+    "finish": "tool_calls",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\",\"days\":3}",
+      "has_id": true
+     }
+    ]
+   },
+   {
+    "step": "tool result",
+    "prompt_tokens": 8826,
+    "prompt_sha256": "9a8d9f910d583be3c37ea5b30912da5225fb46a8e42a2d1972ea9c6c43eae806",
+    "output_sha256": "15162600e8a51712e6f141078929f00bdc6437154e98028624dc888177e721e1",
+    "usage": {
+     "completion_tokens": 111,
+     "completion_tokens_details": {
+      "reasoning_tokens": 22
+     },
+     "prompt_tokens": 8826,
+     "prompt_tokens_details": {
+      "cached_tokens": 8640
+     },
+     "total_tokens": 8937
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "8b29373145ab51ce6a0409458c21582769863e538aa82c4c3230bbd208944ac2",
+    "content_sha256": "ddb7c821d7fbfb9854cb3db0d480b686f3af522bc4395420c6f667ce1b9a9799",
+    "tool_calls": []
+   },
+   {
+    "step": "literal markup",
+    "prompt_tokens": 22,
+    "prompt_sha256": "cdc86235e753f7a655a32906634e6d7b5a42d5170804347ff0ac510288de1b3d",
+    "output_sha256": "ae66349dd9da14bc1b26c285dc17c21eab9599446013fe98f3a88ace527d53ff",
+    "usage": {
+     "completion_tokens": 46,
+     "completion_tokens_details": {
+      "reasoning_tokens": 40
+     },
+     "prompt_tokens": 22,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "total_tokens": 68
+    },
+    "finish": "stop",
+    "native_status": "stop",
+    "reasoning_sha256": "d252a2a328a3624841d1e3f8d744f64b9ef7998d3b2228b79922656a388e2535",
+    "content_sha256": "928019ac18a3df80697920340e804983be6e80fc2c5d511547638ee0b4ba0638",
+    "tool_calls": []
+   }
   ]
  }
 }
