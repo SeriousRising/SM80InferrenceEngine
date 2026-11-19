@@ -1,0 +1,132 @@
+{
+  "8k:0": {
+    "common": 8343,
+    "counts": [
+      8369,
+      8375,
+      8380
+    ],
+    "hashes": [
+      "5038b118070a32ad5a44359baf161fab42888faaa1150b94ea433f844a9bcffa",
+      "a27644f03be28fcf1fdc4fdc7b2b8d44239fdd7cf19771a6663763554acfb5a9",
+      "819aa8d7b19b31fa76fac98d34d610a8ee7f36a4ddbb8d86e7c513cf439cc26b"
+    ]
+  },
+  "96k:0": {
+    "common": 96099,
+    "counts": [
+      96125,
+      96131,
+      96136
+    ],
+    "hashes": [
+      "ce40cff55b5656762c9a8b8fc9bc10947420b123c25886821ff2f58a943e67bf",
+      "57966b65eae30221f7e53e04ac350987b834708c708ef037106c2ed5a985fbe2",
+      "8d60efb03f758767e444bee3d1a267551212218f099c2b9f4f85890618f58b95"
+    ]
+  },
+  "8k:1": {
+    "common": 8343,
+    "counts": [
+      8369,
+      8375,
+      8380
+    ],
+    "hashes": [
+      "93289afa03f0e7733f7a2498c8af2fe9f9f94df8f6bedbd223e7a2651abe190c",
+      "7bc0e5fd75a7ae8a312f357ce621a8a8b8087e867e2f7e27ce6b309d140e922e",
+      "e0ce6217ba99bc363b545ef6c6a6bb9f4ae882208051f4396672d42693b4752d"
+    ]
+  },
+  "96k:1": {
+    "common": 96099,
+    "counts": [
+      96125,
+      96131,
+      96136
+    ],
+    "hashes": [
+      "63d61df283d661a38f696980eae3080ecd07399a5aa732260ec45dc22b6d012c",
+      "4d00897023a93afadc043defe7ed158ad9c9bfc28e02a590984e7e200be74923",
+      "43ec19d6d32268239c7ed9341b8741c6b2deadc75e79fe87c8fe98427600b198"
+    ]
+  },
+  "8k:2": {
+    "common": 8343,
+    "counts": [
+      8369,
+      8375,
+      8380
+    ],
+    "hashes": [
+      "f6b8153f36bf7802f6ad893cf9fc74c04ca5cdb30cd9e0015c1a5633bef0d251",
+      "659ac3c286848debf5aa6dae7770c8e3a0a225c2669b80b8044c449b9ada84db",
+      "66bc8975a539a153dbe768ac2675919e67173d3c5504c9ed8a92aab4612fa4e2"
+    ]
+  },
+  "96k:2": {
+    "common": 96099,
+    "counts": [
+      96125,
+      96131,
+      96136
+    ],
+    "hashes": [
+      "b197c04d444c9ba02173389311149cf1a1818594f274a6c2cd08a3645f1d9eba",
+      "cd9a18d191b1e4e4fab811a32cc9aebb54731c597597bce8df628b96042ccde5",
+      "38b23d731defa10f783cc21a61416dc9b2a5b3eea53c84e0b439c72e1679d3d8"
+    ]
+  },
+  "8k:3": {
+    "common": 8343,
+    "counts": [
+      8369,
+      8375,
+      8380
+    ],
+    "hashes": [
+      "f60c11217080abd6ebb66d01d9abd45e098421327a833a52fc8a4f7be5bab210",
+      "87f243a11a992bb00d3eaf94574ae953d816ef99e1ebebeb735c5b91ee99564c",
+      "6a6ce217953acb40849b35a0f50b73615cef572a843612786db9218a11bc9507"
+    ]
+  },
+  "96k:3": {
+    "common": 96099,
+    "counts": [
+      96125,
+      96131,
+      96136
+    ],
+    "hashes": [
+      "9296f3b349b64faad2cbcb1357f4c7891e202f793533ed079a122aa37f5d0a3a",
+      "1c89ff4781103795ea9e7dca2e44bbabc5123c6279a71e4a60cf074b6827aef7",
+      "1512816b60c4cb08ce289231a3f3473dc4527778967404d9a9d945c967b79be4"
+    ]
+  },
+  "8k:4": {
+    "common": 8343,
+    "counts": [
+      8369,
+      8375,
+      8380
+    ],
+    "hashes": [
+      "54c6ea8a35e614f568566c0f3e409d710a705e29b56b615351b79db16b7242bf",
+      "1f825d760f4d3ecd9c20d31e6ea4f57810f3af04181277e0481d7fa46317fc6b",
+      "922d365b3b510cc24ce2f8681a3cf1990cf8f844b15993ee84d3d1a8816bc828"
+    ]
+  },
+  "96k:4": {
+    "common": 96099,
+    "counts": [
+      96125,
+      96131,
+      96136
+    ],
+    "hashes": [
+      "10af951fe002b31ceeb4f76b6e7d34dc103f87f73cb8db60b9b4ff2cd07f0ce9",
+      "69da43dbd0cecbc06860619b3ca83269bb03926e4ee5541570f77b92f9413d2f",
+      "cff41410bac4f08ccce05328613e153720bf365972f72cdd5fd01089237584a5"
+    ]
+  }
+}
