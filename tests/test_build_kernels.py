@@ -504,5 +504,120 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     self.assertNotIn("#include <torch", source.read_text())
 
 
+class QsaDecodeFastPackValidationTest(unittest.TestCase):
+    def _write_fake_base(self, base: Path, *, fmt="sm80-triton-kernels/v1", target=None, names=None, cubin_override=None):
+        base.mkdir(parents=True, exist_ok=True)
+        if target is None:
+            target = {"backend": "cuda", "architecture": 80, "warp_size": 32}
+        if names is None:
+            names = [
+                "qsa_qk_norm_rope_cache",
+                "qsa_index_prep",
+                "qsa_index_scores",
+                "qsa_select",
+                "qsa_attention",
+                "qsa_attention_split",
+                "qsa_attention_merge",
+            ]
+        kernels = []
+        for name in names:
+            cubin_name = cubin_override if cubin_override is not None else f"{name}.cubin"
+            data = b"\x7fELF" + name.encode()
+            if "/" not in cubin_name and ".." not in cubin_name:
+                (base / cubin_name).write_bytes(data)
+            kernels.append({
+                "name": name,
+                "entry_symbol": f"{name}_kernel",
+                "cubin": cubin_name,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+        manifest = {"format": fmt, "target": target, "kernels": kernels}
+        (base / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_extend_qsa_decode_fast_validates_schema_stock_paths_and_collisions(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest import mock
+        from tools import build_kernels as bk
+
+        fake_triton = SimpleNamespace(
+            knobs=SimpleNamespace(
+                cache=SimpleNamespace(scope=nullcontext, dir="", manager_class=None),
+                compilation=SimpleNamespace(scope=nullcontext, override=False),
+                language=SimpleNamespace(scope=nullcontext, default_fp_fusion=True),
+            )
+        )
+        fake_spec = lambda name: SimpleNamespace(name=name)
+
+        def fake_compile(spec, stage, name):
+            data = b"\x7fELF" + name.encode()
+            (stage / f"{name}.cubin").write_bytes(data)
+            return {
+                "name": name,
+                "entry_symbol": f"{name}_kernel",
+                "cubin": f"{name}.cubin",
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+
+        with (
+            mock.patch.object(bk, "triton_compiler", return_value=(fake_triton, None, None)),
+            mock.patch.object(bk, "qsa_kernel_specs", return_value=[fake_spec(n) for n in [
+                "qsa_qk_norm_rope_cache", "qsa_index_prep", "qsa_index_scores",
+                "qsa_select", "qsa_attention", "qsa_attention_split", "qsa_attention_merge",
+            ]]),
+            mock.patch.object(bk, "qsa_decode_fast_kernel_specs", return_value=[
+                fake_spec("qsa_decode_scores5_direct"),
+                fake_spec("qsa_index_scores_direct"),
+                fake_spec("qsa_attention_split_direct"),
+            ]),
+            mock.patch.object(bk, "qsa_full80_kernel_specs", return_value=[
+                fake_spec("qsa_index_scores_full80"),
+                fake_spec("qsa_attention_direct_pages"),
+            ]),
+            mock.patch.object(bk, "compile_kernel", side_effect=fake_compile),
+            mock.patch.object(bk, "check_qsa_cubin", return_value=None),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            root = Path(tmp)
+            # Valid stock QSA pack auto-compiles qsa_attention_direct_pages + 3 decode-fast kernels.
+            base = root / "base"
+            self._write_fake_base(base)
+            out = root / "out_ok"
+            manifest = bk.extend_qsa_decode_fast(out, base)
+            names = {k["name"] for k in manifest["kernels"]}
+            self.assertIn("qsa_attention_direct_pages", names)
+            self.assertIn("qsa_decode_scores5_direct", names)
+
+            # Wrong format rejected.
+            bad_fmt = root / "bad_fmt"
+            self._write_fake_base(bad_fmt, fmt="sm80-kernels/v1")
+            with self.assertRaises(ValueError):
+                bk.extend_qsa_decode_fast(root / "out_fmt", bad_fmt)
+
+            # Wrong target schema rejected.
+            bad_tgt = root / "bad_tgt"
+            self._write_fake_base(bad_tgt, target={"backend": "cuda", "arch": 80})
+            with self.assertRaises(ValueError):
+                bk.extend_qsa_decode_fast(root / "out_tgt", bad_tgt)
+
+            # Non-QSA (e.g. layer0) pack rejected.
+            not_qsa = root / "not_qsa"
+            self._write_fake_base(not_qsa, names=["hc_combine"])
+            with self.assertRaises(ValueError):
+                bk.extend_qsa_decode_fast(root / "out_not_qsa", not_qsa)
+
+            # Path traversal rejected.
+            bad_path = root / "bad_path"
+            self._write_fake_base(bad_path, cubin_override="../evil.cubin")
+            with self.assertRaises(ValueError):
+                bk.extend_qsa_decode_fast(root / "out_path", bad_path)
+
+            # Filename collision with reserved output rejected.
+            bad_col = root / "bad_col"
+            self._write_fake_base(bad_col, cubin_override="qsa_decode_scores5_direct.cubin")
+            with self.assertRaises(ValueError):
+                bk.extend_qsa_decode_fast(root / "out_col", bad_col)
+
+
 if __name__ == "__main__":
     unittest.main()

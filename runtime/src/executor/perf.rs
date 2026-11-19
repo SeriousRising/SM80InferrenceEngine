@@ -92,6 +92,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_index_prep"
         | "qsa_index_scores"
         | super::qsa::FULL80_SCORES
+        | super::qsa::DECODE_FAST_SCORES5
+        | super::qsa::DECODE_FAST_SCORES
         | "qsa_select"
         | super::qsa_cuda::SELECT_KERNEL
         | super::qsa::SELECT_TILES
@@ -100,6 +102,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_attention"
         | super::qsa::FULL80_ATTENTION
         | "qsa_attention_split"
+        | super::qsa::DECODE_FAST_ATTENTION_SPLIT
         | "qsa_attention_merge" => "qsa_attention",
         "hc_combine"
         | "hc_gemma_rms_norm"

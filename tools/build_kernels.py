@@ -617,6 +617,39 @@ def qsa_full80_kernel_specs() -> tuple[KernelSpec, KernelSpec]:
     )
 
 
+def qsa_decode_fast_kernel_specs() -> tuple[KernelSpec, KernelSpec, KernelSpec]:
+    from kernels.qsa.decode_fast import (
+        qsa_attention_split_direct_kernel,
+        qsa_decode_scores5_direct_kernel,
+        qsa_index_scores_direct_kernel,
+    )
+
+    stock = {spec.name: spec for spec in qsa_kernel_specs()}
+    score = stock["qsa_index_scores"]
+    return (
+        replace(
+            score,
+            name="qsa_decode_scores5_direct",
+            function=qsa_decode_scores5_direct_kernel,
+            constants={**score.constants, "HEADS_PAD": 32},
+            grid="(B, cdiv(N, 64), 1)",
+            fp_fusion=False,
+        ),
+        replace(
+            score,
+            name="qsa_index_scores_direct",
+            function=qsa_index_scores_direct_kernel,
+            grid="(M, cdiv(N, 64), 1)",
+            fp_fusion=False,
+        ),
+        replace(
+            stock["qsa_attention_split"],
+            name="qsa_attention_split_direct",
+            function=qsa_attention_split_direct_kernel,
+        ),
+    )
+
+
 KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
                "qsa-parallel": qsa_parallel_kernel_specs, "qsa_cuda": None,
                "marlin_moe": None, "marlin_dense": None, "gdn_cuda": None}
@@ -903,6 +936,97 @@ def extend_qsa(out: Path, base: Path, mode: str) -> dict[str, Any]:
     return manifest
 
 
+def extend_qsa_decode_fast(out: Path, base: Path) -> dict[str, Any]:
+    """Copy a verified QSA pack (e.g. qsa-full80) and add Unit P4a decode-fast kernels."""
+    parent = out.parent.resolve()
+    out = parent.parent if out.name == ".." else parent / out.name
+    base = base.resolve()
+    if out.is_relative_to(base):
+        raise ValueError("--out must be outside the input pack")
+    if os.path.lexists(out):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), out)
+    triton, _, _ = triton_compiler()
+    manifest_path = base / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"missing manifest.json in {base}")
+    manifest = json.loads(manifest_path.read_bytes())
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("kernels"), list):
+        raise ValueError(f"{base}: expected a QSA kernel manifest")
+    target = manifest.get("target")
+    if (
+        manifest.get("format") != "sm80-triton-kernels/v1"
+        or not isinstance(target, dict)
+        or target.get("backend") != "cuda"
+        or target.get("architecture") != 80
+        or target.get("warp_size") != 32
+    ):
+        raise ValueError(f"{base}: expected an SM80 sm80-triton-kernels/v1 QSA pack")
+    if not all(isinstance(entry, dict) and isinstance(entry.get("name"), str) for entry in manifest["kernels"]):
+        raise ValueError(f"{base}: invalid kernel entry in manifest")
+    existing_names = {entry["name"] for entry in manifest["kernels"]}
+    stock_qsa_names = {spec.name for spec in qsa_kernel_specs()}
+    missing_stock = sorted(stock_qsa_names - existing_names)
+    if missing_stock:
+        raise ValueError(f"{base}: missing stock QSA kernels {missing_stock}")
+    new_specs = list(qsa_decode_fast_kernel_specs())
+    for spec in new_specs:
+        if spec.name in existing_names:
+            raise ValueError(f"{base} already contains {spec.name}")
+    # Layer0Executor --qsa-decode-fast requires qsa_attention_direct_pages for splits==1.
+    full80_attn_spec = qsa_full80_kernel_specs()[1]
+    if full80_attn_spec.name not in existing_names:
+        new_specs.append(full80_attn_spec)
+    reserved_files = {f"{spec.name}.cubin" for spec in new_specs} | {
+        f"{spec.name}.ptx" for spec in new_specs
+    }
+
+    files: dict[str, bytes] = {}
+    for entry in manifest["kernels"]:
+        for build_entry in (entry, *entry.get("variants", ())):
+            cubin_name = build_entry["cubin"]
+            if (
+                not isinstance(cubin_name, str)
+                or Path(cubin_name).name != cubin_name
+                or cubin_name in ("", ".", "..")
+            ):
+                raise ValueError(f"{base}: invalid cubin filename {cubin_name!r}")
+            if cubin_name in reserved_files:
+                raise ValueError(f"{base}: cubin filename collision with {cubin_name}")
+            cubin_path = base / cubin_name
+            data = cubin_path.read_bytes()
+            check_qsa_cubin(cubin_path, data, build_entry.get("sha256"))
+            files[cubin_name] = data
+            ptx_name = Path(cubin_name).with_suffix(".ptx").name
+            if ptx_name in reserved_files:
+                raise ValueError(f"{base}: ptx filename collision with {ptx_name}")
+            ptx_path = base / ptx_name
+            if ptx_path.is_file():
+                files[ptx_name] = ptx_path.read_bytes()
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".qsa-decode-fast-") as scratch:
+        scratch = Path(scratch)
+        stage = scratch / "pack"
+        stage.mkdir()
+        for name, data in files.items():
+            (stage / name).write_bytes(data)
+        knobs = triton.knobs
+        with knobs.cache.scope(), knobs.compilation.scope(), knobs.language.scope():
+            knobs.cache.dir = str(scratch / "cache")
+            knobs.cache.manager_class = None
+            knobs.compilation.override = False
+            knobs.language.default_fp_fusion = True
+            for spec in new_specs:
+                entry = compile_kernel(spec, stage, spec.name)
+                path = stage / entry["cubin"]
+                cubin = path.read_bytes()
+                check_qsa_cubin(path, cubin, entry.get("sha256"))
+                manifest["kernels"].append(entry)
+        write_manifest(stage, manifest)
+        publish_pack(stage, out)
+    return manifest
+
+
 def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
     if kernel_set == "marlin_moe":
         from tools.marlin_moe import build_marlin
@@ -1002,12 +1126,27 @@ def main() -> None:
     parser.add_argument("--set", choices=sorted(KERNEL_SETS), help="default: layer0")
     parser.add_argument("--qsa-base", type=Path, help="existing stock QSA or parallel QSA pack")
     parser.add_argument("--full80", choices=FULL80_MODES, help="add full-80 QSA kernels to a copy of --qsa-base")
+    parser.add_argument(
+        "--decode-fast",
+        action="store_true",
+        help="add Unit P4a direct-page / packed-5 decode QSA kernels to a copy of --qsa-base",
+    )
     args = parser.parse_args()
-    if args.qsa_base is not None or args.full80 is not None:
-        if args.qsa_base is None or args.full80 is None or args.out is None or args.set is not None:
-            parser.error("--qsa-base and --full80 require a new --out directory and cannot be used with --set")
+    if args.qsa_base is not None or args.full80 is not None or args.decode_fast:
+        if args.full80 is not None and args.decode_fast:
+            parser.error("--full80 and --decode-fast are mutually exclusive")
+        if args.qsa_base is None or args.out is None or args.set is not None or (
+            args.full80 is None and not args.decode_fast
+        ):
+            parser.error(
+                "--qsa-base with --full80 or --decode-fast requires a new --out directory and cannot be used with --set"
+            )
         try:
-            manifest = extend_qsa(args.out, args.qsa_base, args.full80)
+            manifest = (
+                extend_qsa_decode_fast(args.out, args.qsa_base)
+                if args.decode_fast
+                else extend_qsa(args.out, args.qsa_base, args.full80)
+            )
         except (OSError, ValueError) as error:
             parser.error(str(error))
     else:

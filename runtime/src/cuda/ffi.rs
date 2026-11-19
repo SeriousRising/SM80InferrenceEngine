@@ -2033,8 +2033,12 @@ pub(crate) mod mock {
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
                     "qsa_select_hist_cuda" => (4, &[1]),
-                    "qsa_prefill_scores4_round2_kernel" => (10, &[3, 7]),
-                    "qsa_attention_direct_pages_kernel" => (15, &[6, 11, 12]),
+                    "qsa_prefill_scores4_round2_kernel"
+                    | "qsa_decode_scores5_direct_kernel"
+                    | "qsa_index_scores_direct_kernel" => (10, &[3, 7]),
+                    "qsa_attention_direct_pages_kernel" | "qsa_attention_split_direct_kernel" => {
+                        (15, &[6, 11, 12])
+                    }
                     "_tile_topk" => (5, &[1, 4]),
                     "_join_runs" => (6, &[2, 4, 5]),
                     "_pack_selection" => (5, &[2, 4]),

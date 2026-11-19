@@ -1,5 +1,19 @@
 # Project status
 
+## November 19 Unit P4a: QSA decode fast path (`--qsa-decode-fast`)
+
+Added opt-in QSA decode fast kernels (`kernels/qsa/decode_fast.py`, built with `tools/build_kernels.py --qsa-base ... --decode-fast`, enabled via `--qsa-decode-fast`): contiguous direct-page split-K attention (`qsa_attention_split_direct`), packed-5 compressed-key scorer (`qsa_decode_scores5_direct`, 5× fewer compressed-key loads per MTP4 verify step), direct-page general scorer (`qsa_index_scores_direct`), and 4096-block score grid bucketing (`score_rows_fast`) while preserving baseline `default_splits` (`13` splits at `c1`) for bit-exactness. Default off.
+
+- **Isolated GPU exactness (`tools/test_qsa_decode_fast.py --execute`, VM131 GPU 0):** 13/13 cases (`max_abs_err = 0.0`, 100% bit-exact vs stock QSA kernels).
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - **24/24 paired outputs (12/12 cases across 4 fresh processes) 100% bit-exact** (`output_ids_sha256` identical across `base-1`, `base-2`, `p4a-v2-1`, `p4a-v2-2`).
+  - **12/12 decode cases faster (0 regressions):**
+    - `185k:1` cold **114.7 → 119.5 (+4.16%)**, cached **119.8 → 124.3 (+3.74%)**.
+    - `185k:0` cold **112.4 → 116.1 (+3.31%)**, cached **117.5 → 122.1 (+3.93%)**.
+    - `96k:0` cold **110.1 → 112.6 (+2.22%)**, cached **115.6 → 118.3 (+2.35%)**; `96k:1` cached **116.0 → 118.7 (+2.40%)**.
+    - `8k` decode **+0.84% to +1.11%**.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 4 rounds — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, `cargo test --offline`, and `python3 -m unittest discover -s tests` all pass.
+
 ## November 19 Unit P7: fast tokenizer IPC & prefix-cache advance (`--fast-tokenizer-ipc`)
 
 Added opt-in serving host/tokenizer optimizations (`--fast-tokenizer-ipc` plus `SM80_TOKENIZER_PREFIX_CACHE=1` / cached `Markers(tokenizer)` / advancing 8-entry prefix cache in `tools/tokenize_prompt.py`), eliminating the Python tokenization bottleneck on warm multi-turn and repeated prompts, skipping redundant whole-reply/per-step detokenization, decoupling the prompt encoder queue, setting `TCP_NODELAY`, and dropping redundant `admit_group` prompt clones. Default off; byte-identical responses.
