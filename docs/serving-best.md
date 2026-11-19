@@ -74,3 +74,11 @@ These parked experiments exist only on their branches, not on main. All were mea
 - `--moe-decode fused`: `t3/fused-moe-small-m`.
 - `--marlin-moe-sched large-m`: `t3/moe-large-m-sched`.
 - Per-projection Marlin tile tables: `t3/moe-small-m`. Calibration picked the default tile everywhere.
+
+## Five-slot long-context serving on CMP 170HX
+
+The November 18 comparison used 262,144 tokens of context, split 26, peer
+copies, MTP4 and two retained prefixes. With the parallel QSA pack, a single
+cached client reached 120.6 output tokens/s at 96k and 126.7 at 185k. The
+report also measures stream continuity during prompt encoding and the cost
+of reusing a long document across questions. [Measured configuration and results](cmp170-native-2026-11-18.md) · [Opt-in kernel build and rollback](https://github.com/SeriousRising/SM80InferrenceEngine/pull/41)

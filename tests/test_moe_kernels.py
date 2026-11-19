@@ -279,9 +279,13 @@ def run_checks(gpu=False, splitk_only=False):
                 moe.moe_reduce_shared_gate_kernel[(tokens, 10)](*tensors, **kwargs)
             copy_back(tensors, arrays)
             summed = from_bf16(partials).reshape(tokens, 10, 2560).sum(axis=1)
-            expected_out = to_bf16(
-                summed + from_bf16(shared) * sigmoid(from_bf16(shared_gate))[:, None]
-            )
+            shared_values = from_bf16(shared)
+            if gpu:
+                # SM80 contracts the final multiply-add to fma.rn.f32. With
+                # these BF16 inputs the FP64 intermediate preserves the product
+                # until to_bf16 rounds the sum first to FP32 and then to BF16.
+                shared_values = shared_values.astype(np.float64)
+            expected_out = to_bf16(summed + shared_values * sigmoid(from_bf16(shared_gate))[:, None])
             np.testing.assert_array_equal(out, expected_out, err_msg=f"reduce/m{tokens}")
             print(f"PASS reduce/m{tokens}", flush=True)
 

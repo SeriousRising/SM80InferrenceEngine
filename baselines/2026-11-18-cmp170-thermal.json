@@ -1,0 +1,1036 @@
+{
+ "host": "VM131, stock release executable and service arguments on a private port",
+ "method": "Same loaded process, same 96k prompt and output cap. Two distinct short requests evict the cached target before each trial. Cooling uses idle time. A hot trial can add up to two unrelated 96k prefills when necessary. The three hot trials added one, zero and two, respectively. Three pairs alternate trial order. Temperatures and throttling counters come from the driver. Timings are request start through first text.",
+ "program": {
+  "unit": "reference-again-thermal",
+  "code": 0,
+  "seconds": 806.2937662019394,
+  "command": [
+   "python3",
+   "thermal-trial.py",
+   "reference-again"
+  ]
+ },
+ "temperature_targets_c": {
+  "cool_both_at_most": 65,
+  "hot_both_at_least": 79
+ },
+ "all_targets_met": false,
+ "prompt": 96136,
+ "generated_tokens": 128,
+ "cached_tokens": 0,
+ "prompt_sha256": "557e519af302db86b667bac87a176252744bcf2b9bc3d438b94c2f82c68aa06e",
+ "ids_sha256": "ba0a7865c027861245c4a2acb6f2dee1974b7764029d287bdd4441d989dea0bb",
+ "finish": "length",
+ "text_sha256": "95228c7cf956d9516e8768a924e48b1a6c50518fcece2abad1ec489c63e3f495",
+ "trials": [
+  {
+   "pair": 0,
+   "mode": "cool",
+   "met_target": true,
+   "start_temperatures": [
+    65,
+    62
+   ],
+   "additional_heating_prefills": 0,
+   "whole_invocation_driver_event_durations": [
+    {
+     "gpu": 0,
+     "elapsed_s": 62.52824664115906,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    },
+    {
+     "gpu": 1,
+     "elapsed_s": 62.52824664115906,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    }
+   ],
+   "starting_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "65",
+     "temperature.memory": "74",
+     "clocks.sm": "1140",
+     "clocks.mem": "1728",
+     "power.draw": "57.25",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3046655120",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "62",
+     "temperature.memory": "69",
+     "clocks.sm": "1140",
+     "clocks.mem": "1728",
+     "power.draw": "48.93",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "ending_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "79",
+     "temperature.memory": "84",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "143.54",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3046655120",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "74",
+     "temperature.memory": "79",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "156.07",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "prefill_samples": [
+    {
+     "n": 31,
+     "median": {
+      "sm_mhz": 1290,
+      "hbm_mhz": 1728,
+      "watts": 171.6,
+      "temp_c": 76,
+      "gpu_busy_pct": 97,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "minimum": {
+      "sm_mhz": 1140,
+      "hbm_mhz": 1728,
+      "watts": 57.17,
+      "temp_c": 65,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "maximum": {
+      "sm_mhz": 1320,
+      "hbm_mhz": 1728,
+      "watts": 186.63,
+      "temp_c": 79,
+      "gpu_busy_pct": 98,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     }
+    },
+    {
+     "n": 31,
+     "median": {
+      "sm_mhz": 1335,
+      "hbm_mhz": 1728,
+      "watts": 172.5,
+      "temp_c": 72,
+      "gpu_busy_pct": 91,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "minimum": {
+      "sm_mhz": 1140,
+      "hbm_mhz": 1728,
+      "watts": 49.82,
+      "temp_c": 61,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "maximum": {
+      "sm_mhz": 1380,
+      "hbm_mhz": 1728,
+      "watts": 195.34,
+      "temp_c": 75,
+      "gpu_busy_pct": 94,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     }
+    }
+   ],
+   "first_s": 61.11847594403662,
+   "headers_s": 0.25935522106010467,
+   "decode_tok_s": 128.90454571583786
+  },
+  {
+   "pair": 0,
+   "mode": "hot",
+   "met_target": false,
+   "start_temperatures": [
+    83,
+    78
+   ],
+   "additional_heating_prefills": 1,
+   "whole_invocation_driver_event_durations": [
+    {
+     "gpu": 0,
+     "elapsed_s": 66.94318199157715,
+     "seconds": {
+      "sw_thermal_slowdown": 0.849887,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    },
+    {
+     "gpu": 1,
+     "elapsed_s": 66.94318199157715,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    }
+   ],
+   "starting_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "83",
+     "temperature.memory": "86",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "95.92",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3046655120",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "78",
+     "temperature.memory": "82",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "82.22",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "ending_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "84",
+     "temperature.memory": "88",
+     "clocks.sm": "1335",
+     "clocks.mem": "1728",
+     "power.draw": "120.82",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3047505007",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "81",
+     "temperature.memory": "84",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "134.76",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "prefill_samples": [
+    {
+     "n": 33,
+     "median": {
+      "sm_mhz": 1170,
+      "hbm_mhz": 1728,
+      "watts": 158.7,
+      "temp_c": 85,
+      "gpu_busy_pct": 97,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "minimum": {
+      "sm_mhz": 1110,
+      "hbm_mhz": 1728,
+      "watts": 107.08,
+      "temp_c": 82,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "maximum": {
+      "sm_mhz": 1440,
+      "hbm_mhz": 1728,
+      "watts": 181.72,
+      "temp_c": 85,
+      "gpu_busy_pct": 98,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     }
+    },
+    {
+     "n": 33,
+     "median": {
+      "sm_mhz": 1335,
+      "hbm_mhz": 1728,
+      "watts": 181.82,
+      "temp_c": 81,
+      "gpu_busy_pct": 87,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "minimum": {
+      "sm_mhz": 1275,
+      "hbm_mhz": 1728,
+      "watts": 86.09,
+      "temp_c": 76,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "maximum": {
+      "sm_mhz": 1440,
+      "hbm_mhz": 1728,
+      "watts": 194.29,
+      "temp_c": 82,
+      "gpu_busy_pct": 90,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     }
+    }
+   ],
+   "first_s": 65.52054964599665,
+   "headers_s": 0.25204251101240516,
+   "decode_tok_s": 127.12925929603362
+  },
+  {
+   "pair": 1,
+   "mode": "hot",
+   "met_target": true,
+   "start_temperatures": [
+    84,
+    81
+   ],
+   "additional_heating_prefills": 0,
+   "whole_invocation_driver_event_durations": [
+    {
+     "gpu": 0,
+     "elapsed_s": 68.34304451942444,
+     "seconds": {
+      "sw_thermal_slowdown": 1.165255,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    },
+    {
+     "gpu": 1,
+     "elapsed_s": 68.34304451942444,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    }
+   ],
+   "starting_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "84",
+     "temperature.memory": "88",
+     "clocks.sm": "1380",
+     "clocks.mem": "1728",
+     "power.draw": "117.85",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3047525410",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "81",
+     "temperature.memory": "83",
+     "clocks.sm": "1410",
+     "clocks.mem": "1728",
+     "power.draw": "135.07",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "ending_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "84",
+     "temperature.memory": "87",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "112.10",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3048690665",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "82",
+     "temperature.memory": "84",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "132.23",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "prefill_samples": [
+    {
+     "n": 34,
+     "median": {
+      "sm_mhz": 1155.0,
+      "hbm_mhz": 1728.0,
+      "watts": 154.655,
+      "temp_c": 85.0,
+      "gpu_busy_pct": 97.0,
+      "device_memory_mib": 59632.0,
+      "pcie_generation": 2.0,
+      "pcie_lanes": 16.0
+     },
+     "minimum": {
+      "sm_mhz": 1140,
+      "hbm_mhz": 1728,
+      "watts": 135.53,
+      "temp_c": 85,
+      "gpu_busy_pct": 60,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "maximum": {
+      "sm_mhz": 1215,
+      "hbm_mhz": 1728,
+      "watts": 182.94,
+      "temp_c": 85,
+      "gpu_busy_pct": 98,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     }
+    },
+    {
+     "n": 34,
+     "median": {
+      "sm_mhz": 1320.0,
+      "hbm_mhz": 1728.0,
+      "watts": 178.385,
+      "temp_c": 83.0,
+      "gpu_busy_pct": 84.5,
+      "device_memory_mib": 58802.0,
+      "pcie_generation": 2.0,
+      "pcie_lanes": 4.0
+     },
+     "minimum": {
+      "sm_mhz": 1245,
+      "hbm_mhz": 1728,
+      "watts": 130.35,
+      "temp_c": 81,
+      "gpu_busy_pct": 81,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "maximum": {
+      "sm_mhz": 1350,
+      "hbm_mhz": 1728,
+      "watts": 197.07,
+      "temp_c": 84,
+      "gpu_busy_pct": 89,
+      "device_memory_mib": 58802,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     }
+    }
+   ],
+   "first_s": 66.91487095807679,
+   "headers_s": 0.2598631720757112,
+   "decode_tok_s": 126.48617710657142
+  },
+  {
+   "pair": 1,
+   "mode": "cool",
+   "met_target": true,
+   "start_temperatures": [
+    65,
+    61
+   ],
+   "additional_heating_prefills": 0,
+   "whole_invocation_driver_event_durations": [
+    {
+     "gpu": 0,
+     "elapsed_s": 62.57235097885132,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    },
+    {
+     "gpu": 1,
+     "elapsed_s": 62.57235097885132,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    }
+   ],
+   "starting_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "65",
+     "temperature.memory": "74",
+     "clocks.sm": "1140",
+     "clocks.mem": "1728",
+     "power.draw": "57.31",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3048690665",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "61",
+     "temperature.memory": "68",
+     "clocks.sm": "1140",
+     "clocks.mem": "1728",
+     "power.draw": "48.51",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "ending_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "79",
+     "temperature.memory": "83",
+     "clocks.sm": "1440",
+     "clocks.mem": "1728",
+     "power.draw": "166.88",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3048690665",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "74",
+     "temperature.memory": "79",
+     "clocks.sm": "1440",
+     "clocks.mem": "1728",
+     "power.draw": "138.50",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "prefill_samples": [
+    {
+     "n": 31,
+     "median": {
+      "sm_mhz": 1290,
+      "hbm_mhz": 1728,
+      "watts": 174.33,
+      "temp_c": 76,
+      "gpu_busy_pct": 97,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "minimum": {
+      "sm_mhz": 1140,
+      "hbm_mhz": 1728,
+      "watts": 57.17,
+      "temp_c": 66,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "maximum": {
+      "sm_mhz": 1320,
+      "hbm_mhz": 1728,
+      "watts": 188.72,
+      "temp_c": 80,
+      "gpu_busy_pct": 98,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     }
+    },
+    {
+     "n": 31,
+     "median": {
+      "sm_mhz": 1350,
+      "hbm_mhz": 1728,
+      "watts": 168.23,
+      "temp_c": 71,
+      "gpu_busy_pct": 91,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "minimum": {
+      "sm_mhz": 1140,
+      "hbm_mhz": 1728,
+      "watts": 48.9,
+      "temp_c": 61,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "maximum": {
+      "sm_mhz": 1380,
+      "hbm_mhz": 1728,
+      "watts": 195.03,
+      "temp_c": 74,
+      "gpu_busy_pct": 94,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     }
+    }
+   ],
+   "first_s": 61.16485844692215,
+   "headers_s": 0.27277060388587415,
+   "decode_tok_s": 129.3411831481968
+  },
+  {
+   "pair": 2,
+   "mode": "cool",
+   "met_target": true,
+   "start_temperatures": [
+    65,
+    60
+   ],
+   "additional_heating_prefills": 0,
+   "whole_invocation_driver_event_durations": [
+    {
+     "gpu": 0,
+     "elapsed_s": 62.50890278816223,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    },
+    {
+     "gpu": 1,
+     "elapsed_s": 62.50890278816223,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    }
+   ],
+   "starting_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "65",
+     "temperature.memory": "73",
+     "clocks.sm": "1140",
+     "clocks.mem": "1728",
+     "power.draw": "57.07",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3048690665",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "60",
+     "temperature.memory": "68",
+     "clocks.sm": "1140",
+     "clocks.mem": "1728",
+     "power.draw": "48.48",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "ending_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "78",
+     "temperature.memory": "81",
+     "clocks.sm": "1425",
+     "clocks.mem": "1728",
+     "power.draw": "119.21",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3048690665",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "72",
+     "temperature.memory": "77",
+     "clocks.sm": "1440",
+     "clocks.mem": "1728",
+     "power.draw": "184.05",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "prefill_samples": [
+    {
+     "n": 31,
+     "median": {
+      "sm_mhz": 1290,
+      "hbm_mhz": 1728,
+      "watts": 173.68,
+      "temp_c": 76,
+      "gpu_busy_pct": 97,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "minimum": {
+      "sm_mhz": 1140,
+      "hbm_mhz": 1728,
+      "watts": 57.17,
+      "temp_c": 66,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "maximum": {
+      "sm_mhz": 1335,
+      "hbm_mhz": 1728,
+      "watts": 183.56,
+      "temp_c": 79,
+      "gpu_busy_pct": 98,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     }
+    },
+    {
+     "n": 31,
+     "median": {
+      "sm_mhz": 1350,
+      "hbm_mhz": 1728,
+      "watts": 170.69,
+      "temp_c": 70,
+      "gpu_busy_pct": 91,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "minimum": {
+      "sm_mhz": 1140,
+      "hbm_mhz": 1728,
+      "watts": 47.83,
+      "temp_c": 60,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "maximum": {
+      "sm_mhz": 1380,
+      "hbm_mhz": 1728,
+      "watts": 194.54,
+      "temp_c": 74,
+      "gpu_busy_pct": 93,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     }
+    }
+   ],
+   "first_s": 61.093095157062635,
+   "headers_s": 0.2677847819868475,
+   "decode_tok_s": 129.3588354702944
+  },
+  {
+   "pair": 2,
+   "mode": "hot",
+   "met_target": true,
+   "start_temperatures": [
+    84,
+    81
+   ],
+   "additional_heating_prefills": 2,
+   "whole_invocation_driver_event_durations": [
+    {
+     "gpu": 0,
+     "elapsed_s": 68.21841859817505,
+     "seconds": {
+      "sw_thermal_slowdown": 1.649046,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    },
+    {
+     "gpu": 1,
+     "elapsed_s": 68.21841859817505,
+     "seconds": {
+      "sw_thermal_slowdown": 0.0,
+      "sw_power_cap": 0.0,
+      "hw_thermal_slowdown": 0.0,
+      "hw_power_brake_slowdown": 0.0
+     }
+    }
+   ],
+   "starting_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "84",
+     "temperature.memory": "87",
+     "clocks.sm": "1200",
+     "clocks.mem": "1728",
+     "power.draw": "111.54",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3050094701",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "81",
+     "temperature.memory": "84",
+     "clocks.sm": "1335",
+     "clocks.mem": "1728",
+     "power.draw": "185.15",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "ending_driver_sample": [
+    {
+     "index": "0",
+     "temperature.gpu": "84",
+     "temperature.memory": "86",
+     "clocks.sm": "1395",
+     "clocks.mem": "1728",
+     "power.draw": "178.90",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "3051743747",
+     "clocks_event_reasons_counters.sw_power_cap": "10337331",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    },
+    {
+     "index": "1",
+     "temperature.gpu": "82",
+     "temperature.memory": "85",
+     "clocks.sm": "1440",
+     "clocks.mem": "1728",
+     "power.draw": "145.09",
+     "enforced.power.limit": "175.00",
+     "clocks_event_reasons.sw_thermal_slowdown": "Not Active",
+     "clocks_event_reasons.sw_power_cap": "Not Active",
+     "clocks_event_reasons_counters.sw_thermal_slowdown": "29445947",
+     "clocks_event_reasons_counters.sw_power_cap": "0",
+     "clocks_event_reasons_counters.hw_thermal_slowdown": "0",
+     "clocks_event_reasons_counters.hw_power_brake_slowdown": "0"
+    }
+   ],
+   "prefill_samples": [
+    {
+     "n": 34,
+     "median": {
+      "sm_mhz": 1155.0,
+      "hbm_mhz": 1728.0,
+      "watts": 154.635,
+      "temp_c": 85.0,
+      "gpu_busy_pct": 97.0,
+      "device_memory_mib": 59632.0,
+      "pcie_generation": 2.0,
+      "pcie_lanes": 16.0
+     },
+     "minimum": {
+      "sm_mhz": 1125,
+      "hbm_mhz": 1728,
+      "watts": 140.54,
+      "temp_c": 84,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     },
+     "maximum": {
+      "sm_mhz": 1200,
+      "hbm_mhz": 1728,
+      "watts": 201.59,
+      "temp_c": 85,
+      "gpu_busy_pct": 98,
+      "device_memory_mib": 59632,
+      "pcie_generation": 2,
+      "pcie_lanes": 16
+     }
+    },
+    {
+     "n": 34,
+     "median": {
+      "sm_mhz": 1320.0,
+      "hbm_mhz": 1728.0,
+      "watts": 179.945,
+      "temp_c": 82.0,
+      "gpu_busy_pct": 85.0,
+      "device_memory_mib": 58804.0,
+      "pcie_generation": 2.0,
+      "pcie_lanes": 4.0
+     },
+     "minimum": {
+      "sm_mhz": 1260,
+      "hbm_mhz": 1728,
+      "watts": 89.92,
+      "temp_c": 80,
+      "gpu_busy_pct": 0,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     },
+     "maximum": {
+      "sm_mhz": 1365,
+      "hbm_mhz": 1728,
+      "watts": 199.51,
+      "temp_c": 83,
+      "gpu_busy_pct": 90,
+      "device_memory_mib": 58804,
+      "pcie_generation": 2,
+      "pcie_lanes": 4
+     }
+    }
+   ],
+   "first_s": 66.76505746005569,
+   "headers_s": 0.2936668280744925,
+   "decode_tok_s": 126.488912694247
+  }
+ ],
+ "hot_vs_cool_pct": [
+  7.20252531491592,
+  9.400843322713492,
+  9.284129881472115
+ ],
+ "median_matched_pct": 9.284129881472115
+}

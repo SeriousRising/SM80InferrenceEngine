@@ -85,7 +85,25 @@ Single-request generation prefill accepts up to 80 rows. The `prefill` variants 
 
 The `w8a16_gemm` entry keeps its default build (`BLOCK_N=64`, `BLOCK_K=128`, 4 warps) at top level and lists the other 17 points of `BLOCK_N` {16, 32, 64} x `BLOCK_K` {128, 256, 512} x `num_warps` {2, 4} under `variants`, followed by the M<=5 `gemv_n32_k128_w4` build and the shared-expert `gemv_silu_n32_k128_w4` build (Unit WW, `docs/kernels-moe.md`). The tile space is the autotune space of `patches/vllm/w8a16/low_latency_gemm.py:239-248` without `num_stages`: Triton 3.7.1 does not pipeline this loop, and stages 2, 3 and 4 produce byte-identical cubins, so every variant uses 3. Tiled `BLOCK_M` stays 16 with grid `(cdiv(M,16), cdiv(N,BLOCK_N))`. Each tile variant is named `n<BLOCK_N>_k<BLOCK_K>_w<warps>`; every variant has its own `w8a16_gemm.<name>.cubin`/`.ptx`, SHA-256, entry symbol, shared-memory size and the same `hidden_arguments`, and passes the same PTX parameter-count check at build time. Shared memory peaks at exactly 48 KiB (`n64_k512_*`); the executor rejects any build above 48 KiB because it does not set the opt-in launch attribute. At load the executor hash-checks and resolves every variant, not only the one a table selects. The tuner measures M=1, 2, 4, 5, 8, ... explicitly, skips GEMV above M=5, and rejects a table that assigns GEMV to a larger bucket.
 
-Cubin hashes depend on the build path (PTX line info embeds source and site-packages paths). The committed `docs/kernels-layer0.manifest.json` is a local Triton 3.7.1 metadata and test fixture. Rebuild in the image before a window; the executor checks hashes against whatever manifest sits beside the cubins.
+The committed `docs/kernels-layer0.manifest.json` is a local Triton 3.7.1 metadata and test fixture. Rebuild in the image before a GPU window. The executor checks full cubin hashes against the manifest beside the cubins.
+
+## Reproduce the shipped GDN cubins on the workstation
+
+Triton emits source paths in PTX, and `ptxas -lineinfo` records source modification times in the cubin. A fresh compile from a different checkout can fail the shipped SHA-256 checks even when the instructions and ABI match. A warm Triton cache can hide this difference because its keys can match across checkouts.
+
+The GDN fixture hashes came from four worktrees. In particular, the default and batch builds of `gdn_recurrent_prepared` use the same Python source file at different paths and modification times. The [fixture runner](../tests/reproduce_gdn_aot.py) records these inputs by kernel and uses them for line info while compiling the current checkout. It runs the regular tests against the checked-in manifest.
+
+Use the workstation venv at `/home/charrison/Projects/SM80InferrenceEngine/.local/triton-venv`. The build used Triton 3.7.1 and its bundled SM80 `ptxas` 12.8.93. The venv's `lib/python3.12/site-packages/triton/language/standard.py` has Unix mtime `1793567273`. The command below uses Bubblewrap to expose timestamped copies of the current checkout at the four recorded build locations in a private mount namespace. Only the cache and temporary files are writable in that process. The old source trees can be absent. The five fixture builds have a separate temporary Triton cache so that ordinary compilation earlier in test discovery cannot supply cubins with different line information.
+
+Run from the worktree root.
+
+```sh
+cache=$(mktemp -d ../../.local/triton-gdn-fixture.XXXXXX)
+TRITON_CACHE_DIR="$cache" ../../.local/triton-venv/bin/python tests/reproduce_gdn_aot.py --stage-sources \
+    discover -s tests -p test_gdn_kernels.py -k AotCompileTest -v
+```
+
+Expect two passing tests and five distinct `AOT verified` hashes. The tests check the complete image, reject a corrupt batch hash, and verify the runtime argument packing with a fake CUDA driver. To run the full suite with these same fixture inputs, use `discover -s tests -v`.
 
 ## Unit UU: GDN GEMV at M<=5 (CPU implemented, GPU validation pending)
 

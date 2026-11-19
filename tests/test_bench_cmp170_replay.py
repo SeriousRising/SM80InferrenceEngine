@@ -168,6 +168,19 @@ class ReplayTests(unittest.TestCase):
                     self.assertLess(row["first_s"], row["total_s"])
                     self.assertEqual(row["decode_tok_s"], 2 / (row["total_s"] - row["first_s"]))
 
+    def test_short_source_rejected_before_starting_any_case(self):
+        for workload, depth, chars in (("cold", "96k", 330000), ("warm", "185k", 625000),
+                                       ("prefix-seed", "8k", 29904)):
+            with self.subTest(workload=workload):
+                self.doc.write_text("a" * (chars - 1), encoding="utf-8")
+                self.out = self.root / f"{workload}.json"
+                self.server.requests.clear()
+                result = self.cli(workload, "--execute", "smoke:0:greedy", f"{depth}:1:sample")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(chars), result.stderr)
+                self.assertEqual(self.server.requests, [])
+                self.assertFalse(self.out.exists())
+
     def test_single_completion_and_existing_receipt(self):
         result = self.cli("cold", "--execute", "--tokens", "1", "smoke:1:greedy")
         self.assertEqual(result.returncode, 0, result.stderr)
