@@ -1976,8 +1976,17 @@ impl StepKind {
     }
 
     fn is_prefill(self) -> bool {
-        self == Self::GenerationPrefill
+        match self {
+            Self::GenerationPrefill => true,
+            Self::Reference | Self::GenerationDecode | Self::GenerationPrompt => false,
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+struct StagedStep {
+    tokens: u32,
+    qsa_contiguous_full80: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2935,6 +2944,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if let Some((directory, manifest, parallel)) = qsa_manifest {
             load_qsa_kernels(ctx, directory, &manifest, &mut functions, &mut kernels)?;
+            if std::env::var_os("SM80_QSA_FULL80_DIAGNOSTIC").is_some() {
+                let scratch = qsa.as_ref().expect("QSA scratch");
+                scratch
+                    .report_full80_score
+                    .set(kernels.contains_key(qsa::FULL80_SCORES));
+                scratch
+                    .report_full80_attention
+                    .set(kernels.contains_key(qsa::FULL80_ATTENTION));
+            }
             if parallel && std::env::var_os("SM80_QSA_PARALLEL_DIAGNOSTIC").is_some() {
                 let role = if options.mtp_head {
                     "drafter"
@@ -4696,7 +4714,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         );
         let result = (|| {
             let host_started = Instant::now();
-            let tokens = self.stage_inputs(batch)?;
+            let staged = self.stage_inputs(batch)?;
             if let Some(injections) = injections {
                 self.stage_injections(batch, injections)?;
             }
@@ -4706,9 +4724,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let start = self.stream.record_event()?;
             if injections.is_some() {
                 *self.last_graph.borrow_mut() = GraphStepInfo::default();
-                self.launch_step(tokens, batch.len() as u32, true)?;
+                self.launch_step(staged, batch.len() as u32, true)?;
             } else {
-                self.launch_step_graphed(batch, tokens)?;
+                self.launch_step_graphed(batch, staged)?;
             }
             let end = self.stream.record_event()?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
@@ -4906,8 +4924,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Reference steps never sample; do not inherit the last generation step's flag.
         self.head_topk.set(false);
         let result = (|| {
-            let tokens = self.stage_inputs(batch)?;
-            self.launch_step_graphed(batch, tokens)
+            let staged = self.stage_inputs(batch)?;
+            self.launch_step_graphed(batch, staged)
         })();
         self.mtp_step.set(false);
         result
@@ -4986,10 +5004,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn launch_step_graphed(
         &mut self,
         batch: &[DecodeRequest],
-        tokens: u32,
+        staged: StagedStep,
     ) -> Result<(), ExecutorError> {
-        let result = self.launch_step_graphed_inner(batch, tokens);
-        if result.is_ok() && self.graph_key(batch, tokens).is_some() {
+        let result = self.launch_step_graphed_inner(batch, staged);
+        if result.is_ok() && self.graph_key(batch, staged.tokens).is_some() {
             let counts = self.graph_steps.entry(batch.len() as u32).or_default();
             if self.last_graph.borrow().replay {
                 counts.replayed += 1;
@@ -5003,11 +5021,15 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn launch_step_graphed_inner(
         &mut self,
         batch: &[DecodeRequest],
-        tokens: u32,
+        staged: StagedStep,
     ) -> Result<(), ExecutorError> {
         *self.last_graph.borrow_mut() = GraphStepInfo::default();
-        let Some(key) = self.graph_key(batch, tokens) else {
-            return self.launch_step(tokens, batch.len() as u32, false);
+        let Some(key) = self.graph_key(batch, staged.tokens) else {
+            return self.launch_step(staged, batch.len() as u32, false);
+        };
+        let staged = StagedStep {
+            qsa_contiguous_full80: false,
+            ..staged
         };
         if let Some(exec) = self.graphs.get(&key) {
             self.stream.launch_graph(exec)?;
@@ -5019,14 +5041,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Ok(());
         }
         if self.graphs.len() >= MAX_GRAPH_BUCKETS || self.eager_only.contains(&key) {
-            return self.launch_step(tokens, batch.len() as u32, false);
+            return self.launch_step(staged, batch.len() as u32, false);
         }
         let (free, _) = self.context.memory_info()?;
         if free < GRAPH_CAPTURE_FREE_FLOOR {
             self.eager_only.insert(key);
-            return self.launch_step(tokens, batch.len() as u32, false);
+            return self.launch_step(staged, batch.len() as u32, false);
         }
-        self.launch_step(tokens, batch.len() as u32, false)?;
+        self.launch_step(staged, batch.len() as u32, false)?;
         self.stream.synchronize()?;
         let timing_was_on = self.record_kernel_timing.get();
         self.record_kernel_timing.set(false);
@@ -5035,7 +5057,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .begin_capture(CaptureMode::ThreadLocal)
             .map_err(ExecutorError::from)
             .and_then(|()| {
-                let enqueued = self.launch_step(tokens, batch.len() as u32, false);
+                let enqueued = self.launch_step(staged, batch.len() as u32, false);
                 // Always end the capture so the stream is usable again, then report
                 // the first failure.
                 let graph = self.stream.end_capture().map_err(ExecutorError::from);
@@ -5069,7 +5091,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    fn stage_inputs(&mut self, batch: &[DecodeRequest]) -> Result<u32, ExecutorError> {
+    fn stage_inputs(&mut self, batch: &[DecodeRequest]) -> Result<StagedStep, ExecutorError> {
         // Only the compact prefix is ever read on device (grids are sized by
         // token/request counts), so zero and upload just that prefix; the
         // uploaded bytes for every read region are unchanged.
@@ -5220,6 +5242,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.staging.query_starts.as_mut_slice()?[batch.len()] = compact as i32;
         self.staging.ones.as_mut_slice()?[..lengths.ones].fill(1);
         let qsa_started = Instant::now();
+        let mut qsa_contiguous_full80 = false;
         if let Some(qsa) = &mut self.qsa {
             let pages = qsa.max_context / PAGE;
             let mut token = 0;
@@ -5257,6 +5280,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &qsa.page_table,
                 batch.len() * pages,
             )?;
+            // The single compact request row maps logical page i to slot * pages + i.
+            // Carry the proof only after enqueueing that row on the launch stream.
+            qsa_contiguous_full80 = self.step_kind.get().is_prefill()
+                && batch.len() == 1
+                && token == qsa::FULL80_ROWS as usize;
         }
         stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
         if let Some(ple) = &mut self.ple {
@@ -5405,7 +5433,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         stage.other_seconds =
             (stage_started.elapsed().as_secs_f64() - stage.named_seconds() - ple_seconds).max(0.0);
         self.stage_timing = stage;
-        Ok(compact as u32)
+        Ok(StagedStep {
+            tokens: compact as u32,
+            qsa_contiguous_full80,
+        })
     }
 
     /// Uploads flattened injections into the scratch slots `launch_step` reads.
@@ -5435,7 +5466,13 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// With `isolated`, layers after the first take the staged injections instead of
     /// the previous layer's streams/pending. The graph path only ever passes `false`.
-    fn launch_step(&self, tokens: u32, batch: u32, isolated: bool) -> Result<(), ExecutorError> {
+    fn launch_step(
+        &self,
+        staged: StagedStep,
+        batch: u32,
+        isolated: bool,
+    ) -> Result<(), ExecutorError> {
+        let tokens = staged.tokens;
         if self.mtp_step.get() {
             // MTP input fusion on device (mtp.py:366-380): the normed
             // embedding through fc_embedding becomes the entry pending
@@ -5554,7 +5591,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
             }
             if self.states[position].qsa().is_some() {
-                self.launch_qsa(position, layer, tokens, batch)?;
+                self.launch_qsa(position, layer, staged, batch)?;
             } else {
                 self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
             }
@@ -6416,9 +6453,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         &self,
         position: usize,
         layer: u32,
-        tokens: u32,
+        staged: StagedStep,
         batch: u32,
     ) -> Result<(), ExecutorError> {
+        let tokens = staged.tokens;
         self.set_timing_section(perf::TimingSection::QsaAttention);
         let scratch = self.qsa.as_ref().expect("QSA scratch");
         let step = QsaStep {
@@ -6488,9 +6526,31 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa::Operand::F32(value) => (*value).into(),
                 });
             }
-            if kernel == "qsa_index_prep" && self.step_kind.get().is_prefill() {
-                let build = self.prefill_spec(kernel)?;
-                self.launch_spec(kernel, build, m, b, n, &values)?;
+            let trial = match kernel {
+                "qsa_index_scores" if step.prefill && m == qsa::FULL80_ROWS && b == 1 => {
+                    Some((qsa::FULL80_SCORES, &scratch.report_full80_score))
+                }
+                // The planner emits qsa_attention only for the direct, one-split layout.
+                "qsa_attention" if staged.qsa_contiguous_full80 => {
+                    Some((qsa::FULL80_ATTENTION, &scratch.report_full80_attention))
+                }
+                _ => None,
+            };
+            if let Some((name, report)) = trial
+                && let Some(build) = self.kernels.get(name)
+            {
+                self.launch_spec(name, build, m, b, n, &values)?;
+                if report.replace(false) {
+                    let role = if self.mtp_head { "drafter" } else { "target" };
+                    eprintln!(
+                        "qsa-full80: {role} device={} layer={layer} enqueued kernel={name} cubin={} rows={m} requests={b} visible_blocks={}",
+                        self.context.device_info().ordinal,
+                        build.cubin,
+                        qsa::visible_blocks(step.max_position),
+                    );
+                }
+            } else if kernel == "qsa_index_prep" && step.prefill {
+                self.launch_spec(kernel, self.prefill_spec(kernel)?, m, b, n, &values)?;
             } else {
                 self.launch(kernel, m, b, n, &values)?;
             }
@@ -6601,7 +6661,30 @@ impl<'ctx> Layer0Executor<'ctx> {
             B::PageTable => I32(&scratch.page_table),
             B::TokenRequest => I32(&self.scratch.token_request),
             B::QueryStart => I32(&self.scratch.query_starts),
-            other => {
+            other @ (B::Inputs
+            | B::EntryBlock
+            | B::EntryInjection
+            | B::HasEntry
+            | B::Ones
+            | B::StreamsA
+            | B::StreamsB
+            | B::Normed
+            | B::DownProjection
+            | B::Lowrank
+            | B::Gates
+            | B::MlpInput
+            | B::AttnInjection
+            | B::MlpInjection
+            | B::RouterLogits
+            | B::RouterIds
+            | B::RouterWeights
+            | B::ExpertAct
+            | B::ExpertPartial
+            | B::SharedGateUp
+            | B::SharedHidden
+            | B::SharedOutput
+            | B::SharedGate
+            | B::PendingBlock) => {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "QSA attention does not use {other:?}"
                 )));
@@ -8194,7 +8277,14 @@ fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), Executo
         path: path.clone(),
         source,
     })?;
-    let manifest = KernelManifest::parse_with_strict_kernels(&text, &qsa::PARALLEL_KERNEL_NAMES)?;
+    let strict = [
+        qsa::SELECT_TILES,
+        qsa::SELECT_JOIN,
+        qsa::SELECT_PACK,
+        qsa::FULL80_SCORES,
+        qsa::FULL80_ATTENTION,
+    ];
+    let manifest = KernelManifest::parse_with_strict_kernels(&text, &strict)?;
     for spec in &manifest.kernels {
         let Some(expected) = qsa_expected_arguments(&spec.name) else {
             continue;
@@ -8230,6 +8320,10 @@ fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), Executo
     for spec in &manifest.kernels {
         if qsa::PARALLEL_KERNEL_NAMES.contains(&spec.name.as_str()) {
             check_parallel_qsa_spec(spec, &manifest)?;
+        } else if spec.name == qsa::FULL80_SCORES {
+            check_full80_qsa_spec(spec, &manifest)?;
+        } else if spec.name == qsa::FULL80_ATTENTION {
+            check_flat_qsa_spec(spec, &manifest)?;
         }
         if qsa_expected_arguments(&spec.name).is_some() {
             for build in std::iter::once(spec).chain(&spec.variants) {
@@ -8257,19 +8351,13 @@ fn check_parallel_qsa_spec(
     if spec.name == qsa::SELECT_TILES {
         constants.insert("TILE_SIZE".to_owned(), qsa::SELECT_TILE);
     }
-    let cubin_uses = manifest
-        .kernels
-        .iter()
-        .flat_map(|spec| std::iter::once(spec).chain(&spec.variants))
-        .filter(|build| build.cubin == spec.cubin)
-        .count();
     if spec.entry_symbol != symbol
         || spec.grid != Grid::parse(grid)?
         || spec.num_warps != warps
         || spec.shared_memory_bytes != shared
         || spec.constexprs != constants
         || !spec.variants.is_empty()
-        || cubin_uses != 1
+        || !unique_qsa_cubin(spec, manifest)
     {
         return Err(ExecutorError::Manifest(format!(
             "invalid parallel QSA launch ABI for {}",
@@ -8277,6 +8365,84 @@ fn check_parallel_qsa_spec(
         )));
     }
     Ok(())
+}
+
+fn check_full80_qsa_spec(
+    spec: &KernelSpec,
+    manifest: &KernelManifest,
+) -> Result<(), ExecutorError> {
+    let stock_columns = match spec.cubin.as_str() {
+        "packed-adjacent.cubin" => 0,
+        "shared-keys-stock-columns.cubin" => 1,
+        _ => {
+            return Err(ExecutorError::Manifest(format!(
+                "unknown {} cubin",
+                spec.name
+            )));
+        }
+    };
+    let constants = BTreeMap::from([
+        ("INDEX_HEADS".to_owned(), qsa::INDEX_HEADS as u32),
+        ("HEADS_PAD".to_owned(), 16),
+        ("D".to_owned(), INDEX_DIM as u32),
+        ("RATIO".to_owned(), COMPRESS_RATIO as u32),
+        ("PAGE".to_owned(), PAGE as u32),
+        ("BLOCK_N".to_owned(), 64),
+        ("STOCK_COLUMNS".to_owned(), stock_columns),
+    ]);
+    if spec.entry_symbol != "qsa_prefill_scores4_round2_kernel"
+        || spec.grid != Grid::parse("(cdiv(M, 4), cdiv(N, 64), 1)")?
+        || spec.num_warps != 4
+        || spec.shared_memory_bytes != 20_480
+        || spec.constexprs != constants
+        || !spec.variants.is_empty()
+        || !unique_qsa_cubin(spec, manifest)
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid full80 QSA launch ABI for {}",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+fn check_flat_qsa_spec(spec: &KernelSpec, manifest: &KernelManifest) -> Result<(), ExecutorError> {
+    let constants = BTreeMap::from([
+        ("BLOCK_M".to_owned(), 16),
+        ("BLOCK_N".to_owned(), 32),
+        ("D".to_owned(), qsa::HEAD_DIM as u32),
+        ("DIRECT".to_owned(), 1),
+        ("HEADS".to_owned(), qsa::NUM_HEADS as u32),
+        ("KV_HEADS".to_owned(), qsa::KV_HEADS as u32),
+        ("PAGE".to_owned(), PAGE as u32),
+        ("QKV_STRIDE".to_owned(), qsa::QKV_INDEX_ROWS as u32),
+        ("SEL_STRIDE".to_owned(), SELECTION_STRIDE as u32),
+    ]);
+    if spec.cubin != "qsa_attention_direct_pages.cubin"
+        || spec.entry_symbol != "qsa_attention_direct_pages_kernel"
+        || spec.grid != Grid::parse("(M, 2, 1)")?
+        || spec.num_warps != 4
+        || spec.shared_memory_bytes != 40_960
+        || spec.constexprs != constants
+        || !spec.variants.is_empty()
+        || !unique_qsa_cubin(spec, manifest)
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid full80 QSA launch ABI for {}",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+fn unique_qsa_cubin(spec: &KernelSpec, manifest: &KernelManifest) -> bool {
+    manifest
+        .kernels
+        .iter()
+        .flat_map(|spec| std::iter::once(spec).chain(&spec.variants))
+        .filter(|build| build.cubin == spec.cubin)
+        .count()
+        == 1
 }
 
 /// QSA cubins live in their own directory, so modules are keyed `qsa/<cubin>`.
@@ -8289,7 +8455,8 @@ fn load_qsa_kernels<'ctx>(
 ) -> Result<(), ExecutorError> {
     let names = QSA_KERNEL_NAMES
         .into_iter()
-        .chain(qsa::PARALLEL_KERNEL_NAMES);
+        .chain(qsa::PARALLEL_KERNEL_NAMES)
+        .chain([qsa::FULL80_SCORES, qsa::FULL80_ATTENTION]);
     let specs = names.filter_map(|name| manifest.kernels.iter().find(|spec| spec.name == name));
     for mut spec in specs.cloned() {
         let name = spec.name.as_str();
@@ -8299,7 +8466,10 @@ fn load_qsa_kernels<'ctx>(
                 path: cubin.clone(),
                 source,
             })?;
-            if image.is_empty() && qsa::PARALLEL_KERNEL_NAMES.contains(&name) {
+            if image.is_empty()
+                && (qsa::PARALLEL_KERNEL_NAMES.contains(&name)
+                    || matches!(name, qsa::FULL80_SCORES | qsa::FULL80_ATTENTION))
+            {
                 return Err(ExecutorError::Manifest(format!("empty cubin for {name}")));
             }
             if sha256(&image).as_bytes() != &build.sha256 {
@@ -8707,6 +8877,8 @@ struct QsaScratch<'ctx> {
     // Layers enqueue on one stream. The next layer reuses both run buffers.
     select_runs: Vec<DeviceBuffer<'ctx, i64>>,
     report_parallel: Cell<bool>,
+    report_full80_score: Cell<bool>,
+    report_full80_attention: Cell<bool>,
     positions: DeviceBuffer<'ctx, i32>,
     request_slot: DeviceBuffer<'ctx, i32>,
     page_table: DeviceBuffer<'ctx, i32>,
@@ -8760,6 +8932,8 @@ impl<'ctx> QsaScratch<'ctx> {
                 .map(|elements| ctx.allocate(elements))
                 .collect::<Result<_, _>>()?,
             report_parallel: Cell::new(false),
+            report_full80_score: Cell::new(false),
+            report_full80_attention: Cell::new(false),
             positions: ctx.allocate(flat)?,
             request_slot: ctx.allocate(MAX_REQUESTS)?,
             page_table: ctx.allocate(MAX_REQUESTS * max_context / PAGE)?,

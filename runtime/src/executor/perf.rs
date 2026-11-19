@@ -88,11 +88,13 @@ pub fn classify_kernel(name: &str) -> &'static str {
         "qsa_qk_norm_rope_cache"
         | "qsa_index_prep"
         | "qsa_index_scores"
+        | super::qsa::FULL80_SCORES
         | "qsa_select"
         | super::qsa::SELECT_TILES
         | super::qsa::SELECT_JOIN
         | super::qsa::SELECT_PACK
         | "qsa_attention"
+        | super::qsa::FULL80_ATTENTION
         | "qsa_attention_split"
         | "qsa_attention_merge" => "qsa_attention",
         "hc_combine"
