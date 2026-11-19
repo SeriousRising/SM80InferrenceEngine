@@ -137,6 +137,7 @@ pub const ENGINE_USAGE: &str = "\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
  --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
+ --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
 
 impl EngineConfig {
@@ -153,6 +154,7 @@ impl EngineConfig {
             "--kernel-timing" => self.options.kernel_timing = true,
             "--phase-timing" => self.phase_timing = true,
             "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
+            "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--rank0-package"
             | "--rank1-package"
@@ -190,6 +192,7 @@ impl EngineConfig {
             | "--checkpoint-dir"
             | "--ple-dir"
             | "--qsa-kernels"
+            | "--qsa-cuda-kernels"
             | "--max-context"
             | "--slots" => {
                 let value = args
@@ -321,6 +324,7 @@ impl EngineConfig {
             }
             "--checkpoint-dir" | "--ple-dir" => self.options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => self.options.qsa_kernels = Some(PathBuf::from(value)),
+            "--qsa-cuda-kernels" => self.options.qsa_cuda_kernels = Some(PathBuf::from(value)),
             "--max-context" => {
                 self.options.max_context = Some(
                     value

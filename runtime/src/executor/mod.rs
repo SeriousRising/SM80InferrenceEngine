@@ -14,6 +14,7 @@ pub mod mtp;
 pub mod npz;
 pub mod perf;
 pub mod qsa;
+mod qsa_cuda;
 pub mod replay;
 pub mod sample;
 mod tuning;
@@ -767,6 +768,13 @@ pub struct ExecutorOptions {
     /// Worst elements kept per (mode, layer, output) in the dump; 0 means
     /// [`dump::DEFAULT_TOP`].
     pub dump_worst_top: usize,
+    /// Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector
+    /// (`--qsa-cuda-select`), replacing both prefill `qsa_select` and decode
+    /// `parallel_selector` with a single bit-exact kernel launch.
+    pub qsa_cuda_select: bool,
+    /// `tools/build_kernels.py --set qsa_cuda` output. Defaults to the sibling
+    /// `qsa_cuda` directory next to `--kernels`.
+    pub qsa_cuda_kernels: Option<PathBuf>,
 }
 
 /// One head row's top-2 margin: the largest and second-largest logits
@@ -2166,6 +2174,8 @@ pub struct Layer0Executor<'ctx> {
     ple: Option<PleState<'ctx>>,
     /// Present when the range has a QSA layer.
     qsa: Option<QsaScratch<'ctx>>,
+    /// Present when `--qsa-cuda-select` is enabled and the range has a QSA layer.
+    qsa_cuda: Option<qsa_cuda::QsaCudaBackend<'ctx>>,
     /// Present when the range starts at layer 0 and the package has `embed_tokens.weight`.
     embedding: Option<Arc<HostTensors>>,
     /// Present with [`ExecutorOptions::layer_inputs`].
@@ -2983,6 +2993,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 scratch.report_parallel.set(enabled);
             }
         }
+        let qsa_cuda = if options.qsa_cuda_select && qsa.is_some() {
+            let directory = options.qsa_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("qsa_cuda")
+            });
+            Some(qsa_cuda::QsaCudaBackend::load(ctx, &directory)?)
+        } else {
+            None
+        };
         let w8a16_tuning = options
             .w8a16_tuning
             .as_deref()
@@ -3167,6 +3188,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 states,
                 ple,
                 qsa,
+                qsa_cuda,
                 embedding,
                 layer_inputs: if options.layer_inputs {
                     Some(LayerInputs::new(ctx, layers_len)?)
@@ -4986,6 +5008,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         let (qsa_splits, qsa_scores_tokens, qsa_selector) = match &self.qsa {
             Some(qsa) => {
                 let max_visible = qsa::visible_blocks(qsa.max_position);
+                let selector = if self.qsa_cuda.is_some() {
+                    qsa::Selector::Single
+                } else {
+                    qsa.selector(self.step_kind.get())
+                };
                 (
                     qsa::default_splits(tokens, qsa.max_position),
                     if max_visible as usize > BLOCK_TOPK {
@@ -4993,7 +5020,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     } else {
                         0
                     },
-                    qsa.selector(self.step_kind.get()),
+                    selector,
                 )
             }
             None => (0, 0, qsa::Selector::Single),
@@ -6554,7 +6581,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             prefill: self.step_kind.get().is_prefill(),
             cuda_graph: self.cuda_graph,
         };
-        let selector = scratch.selector(self.step_kind.get());
+        let selector = if self.qsa_cuda.is_some() {
+            qsa::Selector::Single
+        } else {
+            scratch.selector(self.step_kind.get())
+        };
         for op in qsa::attention_ops(&step)? {
             let qsa::Op::Launch {
                 kernel,
@@ -6566,6 +6597,27 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
+            if kernel == "qsa_select"
+                && let Some(qsa_cuda) = &self.qsa_cuda
+            {
+                let caches = self.states[position].qsa().expect("a QSA layer");
+                let score_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
+                let cuda_args = [
+                    caches.scores.as_arg(),
+                    score_stride.into(),
+                    scratch.positions.as_arg(),
+                    caches.selection.as_arg(),
+                ];
+                self.timed(
+                    || qsa_cuda::SELECT_KERNEL.to_owned(),
+                    || {
+                        self.stream
+                            .launch(qsa_cuda.function(), qsa_cuda.config(m), &cuda_args)
+                            .map_err(ExecutorError::from)
+                    },
+                )?;
+                continue;
+            }
             if kernel == "qsa_select"
                 && let qsa::Selector::Parallel { leaves } = selector
             {
