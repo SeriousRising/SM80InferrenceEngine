@@ -127,6 +127,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.shared_int8 = true;
             continue;
         }
+        if argument == "--qsa-cuda-select" {
+            options.qsa_cuda_select = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {argument}"))?;
@@ -213,6 +217,7 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             }
             "--ple-dir" | "--checkpoint-dir" => options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => options.qsa_kernels = Some(PathBuf::from(value)),
+            "--qsa-cuda-kernels" => options.qsa_cuda_kernels = Some(PathBuf::from(value)),
             "--max-context" => {
                 options.max_context = Some(
                     value

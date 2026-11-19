@@ -93,6 +93,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_index_scores"
         | super::qsa::FULL80_SCORES
         | "qsa_select"
+        | super::qsa_cuda::SELECT_KERNEL
         | super::qsa::SELECT_TILES
         | super::qsa::SELECT_JOIN
         | super::qsa::SELECT_PACK
