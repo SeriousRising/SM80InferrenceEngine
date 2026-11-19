@@ -2457,20 +2457,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             _ => None,
         };
         let qsa_count = layers.iter().filter(|&&layer| is_qsa(layer)).count();
-        let qsa_manifest = if qsa_count > 0 {
+        // A valid opt-in manifest adds selector scratch. Keep a manifest error until
+        // after the memory check so footprint-only callers can omit the kernel files.
+        let qsa_manifest = (qsa_count > 0).then(|| -> Result<_, ExecutorError> {
             let directory = options.qsa_kernels.as_deref().ok_or_else(|| {
                 ExecutorError::Manifest(
                     "the range has a QSA layer; pass the QSA kernel directory".to_owned(),
                 )
             })?;
             let (manifest, parallel) = read_qsa_manifest(directory)?;
-            Some((directory, manifest, parallel))
-        } else {
-            None
-        };
-        let parallel = qsa_manifest
-            .as_ref()
-            .is_some_and(|(_, _, parallel)| *parallel);
+            Ok((directory, manifest, parallel))
+        });
+        let parallel = matches!(qsa_manifest, Some(Ok((_, _, true))));
         let parallel_elements = qsa::Selector::for_visible(
             parallel && max_context <= qsa::SELECT_MAX_CONTEXT,
             (max_context / COMPRESS_RATIO) as u32,
@@ -2636,6 +2634,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 total,
             });
         }
+        let qsa_manifest = qsa_manifest.transpose()?;
         let stream = ctx.stream()?;
         let states = layers
             .iter()
