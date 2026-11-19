@@ -1194,6 +1194,28 @@ encoder process. The returned token IDs matched on all calls.
 
 All 18,944 generated IDs in 56 ordered requests matched, including the fixed-seed controls. Repeated 512-token dialogues changed median matched decode throughput by −0.31%, −0.24% and −0.28% at 8k, 96k and 185k respectively. The two-member start group and both participants in each concurrent chat also matched on generated IDs and text. [Paired observations](../baselines/2026-11-18-async-encoder.json)
 
+### Reusing tokenization across document questions
+
+Set `SM80_TOKENIZER_PREFIX_CACHE=1` when starting `sm80-serve` to let its
+persistent Qwen2 tokenizer reuse an already encoded document prefix. The
+shipped `tools/tokenize_image.sh` forwards the setting into the helper. Each
+new request still renders the complete chat template with its own messages,
+tools and thinking settings. The helper compares the rendered text before
+reusing any IDs. It also keeps the plain-text path for quoted model markers
+separate from the normal template path.
+
+The helper checks the running tokenizer's normalization, splitting and added
+token rules at startup. With the supported Qwen2 split, a newline followed by
+an ASCII letter is a tokenization boundary. The helper checks the boundary
+again on reuse and encodes the remaining suffix. Other tokenizer configurations
+use the full encoder. An opt-in startup line reports which path is available.
+
+Each helper can retain two prefixes. It considers text between 10,241 and
+1,048,576 characters long and stores at most 262,144 compact token IDs per
+prefix. Entries expire on eviction or helper restart. GPU prefix-cache credits
+continue to report prompt rows that the engine restored from GPU state. Both
+options can be used together.
+
 ## Known limitations
 
 - No logprobs/stop strings/forced tool choice (all 400, above), no

@@ -19,6 +19,7 @@ for arg in "$@"; do [[ $arg == --serve ]] && INTERACTIVE=(-i); done
 NAME=()
 [[ -n ${SM80_TOKENIZER_CONTAINER:-} ]] && NAME=(--name "$SM80_TOKENIZER_CONTAINER")
 exec ${DOCKER:-sudo docker} run --rm --network none "${INTERACTIVE[@]}" "${NAME[@]}" \
+  -e "SM80_TOKENIZER_PREFIX_CACHE=${SM80_TOKENIZER_PREFIX_CACHE:-0}" \
   -v "$REPO:/repo:ro" -v "$CHECKPOINT:$CHECKPOINT:ro" \
   --entrypoint /opt/v/bin/python "$IMAGE" \
   /repo/tools/tokenize_prompt.py --checkpoint-dir "$CHECKPOINT" "$@"
