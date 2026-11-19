@@ -2226,7 +2226,7 @@
    "stack-stock-bracket",
    "stack-tree"
   ],
-  "method": "Whole-group throughput uses every output token and the interval from first request start to last completion. Offsets use one clock per group. Each time series omits the first MTP record, which can include work from before the group. The remaining complete blocks describe native pipeline step time, accepted and emitted tokens, calls, active requests and device work.",
+  "method": "Whole-group throughput uses every output token and the interval from first request start to last completion. Offsets use one clock per group. Per-client delivery rate uses 511 divided by that client\u2019s first nonempty text to [DONE] interval. The reported group median first pairs each client with the same request on the other process. Clients share a run and have correlated timings. Each time series omits the first MTP record, which can include work from before the group. The remaining complete blocks describe native pipeline step time, accepted and emitted tokens, calls, active requests and device work.",
   "trials": [
    {
     "trial": 0,
@@ -2303,6 +2303,19 @@
       }
      ]
     ],
+    "per_client_post_first_tokens_per_s": [
+     [
+      94.93999975913098,
+      90.58075558872223,
+      88.0069317255649
+     ],
+     [
+      95.25550296608726,
+      90.85984230544643,
+      88.26622940503523
+     ]
+    ],
+    "median_of_three_matched_client_rate_changes_pct": 0.3081081791715068,
     "within_group_mtp_blocks": [
      [
       {
@@ -2498,6 +2511,19 @@
       }
      ]
     ],
+    "per_client_post_first_tokens_per_s": [
+     [
+      88.3287733764611,
+      101.36837233211338,
+      78.59239444136799
+     ],
+     [
+      91.76585538110707,
+      105.27040113714358,
+      81.98596849434642
+     ]
+    ],
+    "median_of_three_matched_client_rate_changes_pct": 3.8912371057129747,
     "within_group_mtp_blocks": [
      [
       {
@@ -2641,6 +2667,19 @@
       }
      ]
     ],
+    "per_client_post_first_tokens_per_s": [
+     [
+      92.8701468605248,
+      85.65910056296767,
+      88.83613753897359
+     ],
+     [
+      93.53223430141148,
+      86.28671830145295,
+      89.47964274455946
+     ]
+    ],
+    "median_of_three_matched_client_rate_changes_pct": 0.7243732375279643,
     "within_group_mtp_blocks": [
      [
       {
@@ -2784,6 +2823,19 @@
       }
      ]
     ],
+    "per_client_post_first_tokens_per_s": [
+     [
+      77.58160767536134,
+      87.57596372117857,
+      77.01485371494792
+     ],
+     [
+      80.0950577299184,
+      90.34753425963049,
+      79.52943465163241
+     ]
+    ],
+    "median_of_three_matched_client_rate_changes_pct": 3.2397498967468463,
     "within_group_mtp_blocks": [
      [
       {
@@ -2927,6 +2979,19 @@
       }
      ]
     ],
+    "per_client_post_first_tokens_per_s": [
+     [
+      95.09544659112225,
+      90.62800643144509,
+      88.41001569096218
+     ],
+     [
+      95.8056138040564,
+      91.30003753929645,
+      89.0536003836909
+     ]
+    ],
+    "median_of_three_matched_client_rate_changes_pct": 0.7415269675602021,
     "within_group_mtp_blocks": [
      [
       {
@@ -3070,6 +3135,19 @@
       }
      ]
     ],
+    "per_client_post_first_tokens_per_s": [
+     [
+      78.02230767118435,
+      82.04383911533239,
+      75.78681112821168
+     ],
+     [
+      81.17081458989117,
+      85.34077065707933,
+      78.9175709696838
+     ]
+    ],
+    "median_of_three_matched_client_rate_changes_pct": 4.035393226224238,
     "within_group_mtp_blocks": [
      [
       {
