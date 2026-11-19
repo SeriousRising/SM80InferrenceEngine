@@ -1,5 +1,19 @@
 # Project status
 
+## November 19 Unit P7: fast tokenizer IPC & prefix-cache advance (`--fast-tokenizer-ipc`)
+
+Added opt-in serving host/tokenizer optimizations (`--fast-tokenizer-ipc` plus `SM80_TOKENIZER_PREFIX_CACHE=1` / cached `Markers(tokenizer)` / advancing 8-entry prefix cache in `tools/tokenize_prompt.py`), eliminating the Python tokenization bottleneck on warm multi-turn and repeated prompts, skipping redundant whole-reply/per-step detokenization, decoupling the prompt encoder queue, setting `TCP_NODELAY`, and dropping redundant `admit_group` prompt clones. Default off; byte-identical responses.
+
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - **24/24 paired outputs (12/12 cases across 4 fresh processes) 100% bit-exact** (`output_ids_sha256` identical across `base-1`, `base-2`, `p7-1`, `p7-2`).
+  - **Warm/cached TTFT:**
+    - `8k`: **0.093 → 0.073 s (-20.5% to -21.6%)**, headers `0.024 → 0.005 s` (**-80.3% to -81.3%**).
+    - `96k`: **0.320 → 0.093 s (-70.6% to -70.8%)**, headers `0.246 → 0.020 s` (**-91.8% to -92.2%**).
+    - `185k:0` repeat: **0.501 → 0.086 s (-82.81%)**, headers `0.468 → 0.053 s` (**-88.7%**).
+    - `185k:1` repeat: **0.588 → 0.169 s (-71.20%)**, headers `0.473 → 0.053 s` (**-88.7%**).
+  - **Cold TTFT & decode throughput:** unchanged (`-0.33% to +1.47%` cold TTFT, `-0.62% to +0.47%` decode — zero regressions).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, full `cargo test --offline`, and `python3 -m unittest discover -s tests` (257 tests) all pass.
+
 ## November 19 whole-project performance baseline & ranked plan (VM131, `main` `2a42e36` + `qsa-full80`)
 
 Completed Phase 1 (full hot-path code audit across serving/scheduler/tokenizer, executor/PP/MTP/PCIe/syncs, GDN/HC/PLE/dense kernels, and QSA/MoE kernels), Phase 2 (VM131 GPU baseline across all Cody workloads and per-kernel `--perf-step --perf-inputs random` on both ranks at `--pp-split 26`), and Phase 3 ([`docs/perf-plan-2026-11-19.md`](docs/perf-plan-2026-11-19.md), raw receipt [`baselines/2026-11-19-perf-baseline.json`](baselines/2026-11-19-perf-baseline.json)). Both CMP 170HX cards ran at PCIe Gen2 (`x16` GPU 0, `x4` GPU 1), 175 W enforced cap (active median SM clocks 1,290–1,350 MHz, peak 82–85°C).
