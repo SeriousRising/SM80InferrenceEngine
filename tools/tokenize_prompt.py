@@ -24,11 +24,14 @@ ESC = "\ufdd2"
 TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
 
 
-class Markers:
-    """Keeps added-token strings quoted in request strings plain text (Unit OOOO)."""
+_MARKERS_SPEC = {}
+_RESTORE_RE = re.compile(SENT + "(.)", flags=re.S)
+
+
+class _MarkersSpec:
+    __slots__ = ("ids", "code", "edge", "back", "prefixes", "suffixes", "reach", "find", "atoms")
 
     def __init__(self, tokenizer):
-        self.tokenizer = tokenizer
         self.ids = dict(tokenizer.get_added_vocab())
         names = sorted(self.ids, key=len, reverse=True)
         self.code = {m: SENT + chr(CODE_BASE + k) for k, m in enumerate(names)}
@@ -42,6 +45,31 @@ class Markers:
         self.reach = max(map(len, names), default=1) - 1
         self.find = re.compile("|".join(map(re.escape, [SENT, *names])))
         self.atoms = re.compile("(" + "|".join(map(re.escape, names)) + ")") if names else None
+
+
+def _markers_spec(tokenizer):
+    held = _MARKERS_SPEC.get(id(tokenizer))
+    if held is None or held[0] is not tokenizer:
+        held = (tokenizer, _MarkersSpec(tokenizer))
+        _MARKERS_SPEC[id(tokenizer)] = held
+    return held[1]
+
+
+class Markers:
+    """Keeps added-token strings quoted in request strings plain text (Unit OOOO)."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        spec = _markers_spec(tokenizer)
+        self.ids = spec.ids
+        self.code = spec.code
+        self.edge = spec.edge
+        self.back = spec.back
+        self.prefixes = spec.prefixes
+        self.suffixes = spec.suffixes
+        self.reach = spec.reach
+        self.find = spec.find
+        self.atoms = spec.atoms
         self.changed = False
 
     def string(self, s):
@@ -80,7 +108,7 @@ class Markers:
             if k % 2:
                 ids.append(self.ids[piece])
             elif piece:
-                piece = re.sub(SENT + "(.)", lambda m: self.back.get(m.group(1), m.group(0)), piece, flags=re.S)
+                piece = _RESTORE_RE.sub(lambda m: self.back.get(m.group(1), m.group(0)), piece)
                 ids += (plain_encode(self.tokenizer, piece) if prefix_cache is None
                         else prefix_cache.encode(piece, plain=True))
         return ids
@@ -141,20 +169,29 @@ def ascii_letter(char):
 
 
 class PromptEncodingCache:
-    """Two exact prefixes, local to one helper and one tokenizer."""
+    """Bounded exact + advancing-prefix cache, local to one helper and one tokenizer."""
 
-    def __init__(self, tokenizer):
+    MAX_TEXT_CHARS = 2_097_152
+    MAX_CACHED_IDS = 262_144
+
+    def __init__(self, tokenizer, *, max_entries=2, exact_entries=0, advance_on_hit=False):
         self.tokenizer = tokenizer
+        self.max_entries = max_entries
+        self.exact_entries = exact_entries
+        self.advance_on_hit = advance_on_hit
         self.entries = []
+        self.exact = []
 
     @classmethod
-    def for_tokenizer(cls, tokenizer):
+    def for_tokenizer(cls, tokenizer, *, enhanced=False):
         kind = type(tokenizer)
         if kind.__name__ not in ("Qwen2Tokenizer", "Qwen2TokenizerFast") or not kind.__module__.startswith("transformers.models.qwen2."):
             return None
         backend = getattr(tokenizer, "backend_tokenizer", None)
         if backend is None or not supported_prefix_splits(json.loads(backend.to_str())):
             return None
+        if enhanced:
+            return cls(tokenizer, max_entries=8, exact_entries=4, advance_on_hit=True)
         return cls(tokenizer)
 
     def _ids(self, text, plain):
@@ -162,14 +199,77 @@ class PromptEncodingCache:
             return plain_encode(self.tokenizer, text)
         return self.tokenizer(text, add_special_tokens=False, return_attention_mask=False)["input_ids"]
 
+    def _remember_exact(self, plain, text, ids):
+        if self.exact_entries > 0 and len(ids) <= self.MAX_CACHED_IDS:
+            self.exact.insert(0, (plain, text, array("I", ids)))
+            del self.exact[self.exact_entries:]
+
+    def _remember_prefix(self, plain, prefix, ids):
+        if len(ids) <= self.MAX_CACHED_IDS:
+            for j, (ekind, eprefix, _) in enumerate(self.entries):
+                if ekind == plain and eprefix == prefix:
+                    self.entries.pop(j)
+                    break
+            self.entries.insert(0, (plain, prefix, array("I", ids)))
+            del self.entries[self.max_entries:]
+
+    @staticmethod
+    def _find_cut(text, minimum, end):
+        while end > minimum:
+            pos = text.rfind("\n", minimum, end)
+            if pos < 0:
+                break
+            if pos + 1 < len(text) and ascii_letter(text[pos + 1]):
+                return pos
+            end = pos
+        return -1
+
     def encode(self, text, *, plain=False):
-        if not 10_240 < len(text) <= 1_048_576:
+        if not 10_240 < len(text) <= self.MAX_TEXT_CHARS:
             return self._ids(text, plain)
-        for i, (kind, prefix, ids) in enumerate(self.entries):
+        if self.exact_entries > 0:
+            for i, (kind, cached_text, ids) in enumerate(self.exact):
+                if kind == plain and cached_text == text:
+                    self.exact.insert(0, self.exact.pop(i))
+                    return ids.tolist()
+
+        # Prefer the longest matching prefix so advancing multi-turn entries
+        # win over older shorter cuts kept for sibling group members.
+        best_idx = -1
+        best_end = -1
+        for i, (kind, prefix, _) in enumerate(self.entries):
             end = len(prefix)
-            if kind == plain and end < len(text) and ascii_letter(text[end]) and text.startswith(prefix):
-                self.entries.insert(0, self.entries.pop(i))
-                return ids.tolist() + self._ids(text[end:], plain)
+            if (
+                kind == plain
+                and end > best_end
+                and end < len(text)
+                and ascii_letter(text[end])
+                and text.startswith(prefix)
+            ):
+                best_idx = i
+                best_end = end
+
+        if best_idx >= 0:
+            _, _, ids = self.entries[best_idx]
+            self.entries.insert(0, self.entries.pop(best_idx))
+            prefix_ids = ids.tolist()
+            # Advance the prefix cut on multi-turn growth (>4 KiB past the hit)
+            # without discarding the older cut (kept in the 8-entry LRU).
+            if self.advance_on_hit and len(text) - best_end > 4096:
+                cut_end = len(text) - 2048
+                cut_min = max(best_end, cut_end - 16_384)
+                pos = self._find_cut(text, cut_min, cut_end)
+                if pos >= best_end:
+                    mid = self._ids(text[best_end:pos + 1], plain)
+                    tail = self._ids(text[pos + 1:], plain)
+                    new_prefix_ids = prefix_ids + mid
+                    self._remember_prefix(plain, text[:pos + 1], new_prefix_ids)
+                    full = new_prefix_ids + tail
+                    self._remember_exact(plain, text, full)
+                    return full
+            full = prefix_ids + self._ids(text[best_end:], plain)
+            self._remember_exact(plain, text, full)
+            return full
 
         # Leave room for the next question. In the supported Split, an LF
         # belongs to the preceding punctuation/whitespace match; a letter
@@ -177,20 +277,18 @@ class PromptEncodingCache:
         # none of the supported added tokens can contain or absorb the LF.
         end = len(text) - 2048
         minimum = max(8191, end - 16_384)
-        while end > minimum:
-            pos = text.rfind("\n", minimum, end)
-            if pos < 0:
-                break
-            if ascii_letter(text[pos + 1]):
-                prefix = text[:pos + 1]
-                ids = self._ids(prefix, plain)
-                suffix = self._ids(text[pos + 1:], plain)
-                if len(ids) <= 262_144:
-                    self.entries.insert(0, (plain, prefix, array("I", ids)))
-                    del self.entries[2:]
-                return ids + suffix
-            end = pos
-        return self._ids(text, plain)
+        pos = self._find_cut(text, minimum, end)
+        if pos >= 0:
+            prefix = text[:pos + 1]
+            ids = self._ids(prefix, plain)
+            suffix = self._ids(text[pos + 1:], plain)
+            self._remember_prefix(plain, prefix, ids)
+            full = ids + suffix
+            self._remember_exact(plain, text, full)
+            return full
+        full = self._ids(text, plain)
+        self._remember_exact(plain, text, full)
+        return full
 
 
 _TAG_IDS = {}
@@ -365,8 +463,11 @@ def main():
         plain_encode(tokenizer, "")  # build the plain copy before the first request needs it
 
         prefix_cache = None
-        if os.environ.get("SM80_TOKENIZER_PREFIX_CACHE") == "1":
-            prefix_cache = PromptEncodingCache.for_tokenizer(tokenizer)
+        cache_mode = os.environ.get("SM80_TOKENIZER_PREFIX_CACHE", "0")
+        if cache_mode in ("1", "2"):
+            prefix_cache = PromptEncodingCache.for_tokenizer(
+                tokenizer, enhanced=(cache_mode == "2")
+            )
             print("tokenizer prompt encoding cache " + ("enabled" if prefix_cache else "unsupported by this tokenizer"),
                   file=sys.stderr, flush=True)
         serve(tokenizer, sys.stdin, sys.stdout, prefix_cache)
