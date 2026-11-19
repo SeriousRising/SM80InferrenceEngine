@@ -8,9 +8,8 @@ copy of a request's state near the end of its prompt. A later request whose
 prompt starts with the same tokens forks the copy and prefills only the rest.
 The client does nothing.
 
-Default `--prefix-cache 0` is off and changes nothing. CPU complete. No GPU
-result yet: every time and every GPU claim below is a hypothesis until the
-gate at the end has run.
+The default is `--prefix-cache 0`. The VM131 measurements below compare two
+cache policies with two retained entries and the deployed 80-token chunk.
 
 ## Data shape
 
@@ -170,8 +169,8 @@ dropped, which is how both shutdown and a dead worker end.
 - **A prompt whose entry was evicted.** `K` conversations or fewer taking
   turns each keep an entry.
 - **A start-group member.**
-- **A turn whose previous turn shared a prefill step** with another request
-  under `--batched-prefill`: that turn left no copy.
+- **A turn whose previous turn shared a prefill step before saving its
+  copy.** That step cancels the pending copy under `--batched-prefill`.
 - **Any request on a `--max-batch 1` server.** The serial path is unchanged.
 
 A hit prefills `len - P` tokens: the previous turn's last partial chunk, its
@@ -187,7 +186,7 @@ reply, and the new turn.
   `sm80-serve: prefix cache: H hits, M misses, E evictions, n of K entries held`.
 - The startup line reports `prefix cache K`.
 
-## Cost of a miss (not measured)
+## Cost of taking a snapshot
 
 A request that leaves a copy pays for the fork: the QSA key and value rows up
 to `P`, the compressed rows, the ring, the GDN and PLE state, on rank 0, rank
@@ -263,7 +262,38 @@ HTTP (`serve::http` tests): `cached_tokens` in the completion and in the
 streamed usage chunk, text equal to the cache-off server's, and a fatal
 engine error releasing the retained slots.
 
-## GPU gate (not run)
+## Learned prefix measurements on VM131
+
+Five questions about the same 185k-token document shared their first 184,694
+tokens. The existing snapshot at 184,720 included part of the question and
+missed on all five first submissions. With the learned cut, the first two
+questions still needed full prefill. The next three each reused 184,640
+tokens and reached first content in 0.63–0.64 seconds.
+
+| Five 185k questions, in submission order | Previous policy | Learned cut |
+|---|---:|---:|
+| Median time to first content on first submission | 136.65 s | 0.64 s |
+| Sum of time to first content across all five first submissions | 683.46 s | 275.72 s |
+| Prompt rows processed on first submissions | 923,647 | 369,727 |
+| Median time to first content on immediate exact repeat | 0.54 s | 0.63 s |
+| Prompt rows processed across five exact repeats | 47 | 367 |
+
+The sum captures the cost of learning the boundary on the second request.
+Four immediate repeats each processed 80 additional prompt rows. The 8k and
+96k controls retained the same cache hit counts. Both executables returned
+the same 15,360 generated IDs across the three depths, five questions per
+depth, and their immediate repeats. Each response was capped at 512 tokens.
+These times measure the start of the HTTP request through its first nonempty
+text event on the two CMP 170HX cards. They come from one process per policy.
+
+A separate five-question fixture used sampled responses with seeds 21–25
+and 7,521–7,524 prompt tokens. The last three questions reused 7,440 tokens.
+Median first content fell from 4.84 s to 0.135 s on first submission, while
+exact repeats rose from 0.050 s to 0.137 s. All 1,280 generated IDs matched.
+The ordinary 128-token workload also matched all 3,072 IDs, with equal cache
+counts and finish reasons. [Paired native measurements](../baselines/2026-11-18-learned-prefix.json)
+
+## Original cache-on versus cache-off test plan
 
 Use an approved VM131 window, the best batched flags and `--pp-split 26
 --max-context 16384`. The cache needs `--max-batch 12 --prefix-cache 4` (or
