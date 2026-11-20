@@ -1,0 +1,44 @@
+name: SM80 CPU checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The local act image already contains these tools and the locked crates.
+      - name: Prepare hosted CPU tools
+        if: ${{ !env.ACT }}
+        run: |
+          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/sm80-python"
+          "$RUNNER_TEMP/sm80-python/bin/pip" install --only-binary=:all: numpy==1.26.4
+          echo "$RUNNER_TEMP/sm80-python/bin" >> "$GITHUB_PATH"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked --manifest-path runtime/Cargo.toml
+
+      - name: Run Python reference and tooling tests
+        run: |
+          g++ --version
+          python3 -c 'import numpy; print("NumPy", numpy.__version__)'
+          python3 -m unittest discover -s tests -v
+
+      - name: Test the Rust runtime offline
+        run: cargo test --locked --offline --manifest-path runtime/Cargo.toml
+
+      - name: Smoke-test the server CLI
+        run: cargo run --locked --offline --manifest-path runtime/Cargo.toml --bin sm80-serve -- --help
