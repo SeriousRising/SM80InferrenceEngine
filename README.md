@@ -8,7 +8,9 @@ Rust loads execution packages and launches SM80 kernels through the CUDA driver.
 
 ## What runs today
 
-Python 3.12 and its standard library are enough for these commands:
+The [CPU workflow](.github/workflows/sm80-cpu.yml) runs on pull requests, pushes to main, and manual dispatch. Python test discovery uses Python 3.12, NumPy 1.26.4, and g++ for the Marlin alignment check. The job also runs the locked Rust tests and checks that `sm80-serve --help` starts. Triton, CUDA, and private-capture tests retain their existing skip conditions.
+
+For Python tests, host inventory, and a baseline launch plan:
 
 ```sh
 python3 -m unittest discover -s tests -v

@@ -158,6 +158,13 @@ pub struct DeviceRangeSource<'a> {
     pub byte_length: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HostTensorRef {
+    mapping: usize,
+    start: usize,
+    end: usize,
+}
+
 pub struct HostTensors {
     mappings: Vec<Mapping>,
     files: Vec<File>,
@@ -318,6 +325,23 @@ impl HostTensors {
             let end = start + descriptor.byte_length as usize;
             (descriptor, &self.mappings[*index].bytes()[start..end])
         })
+    }
+
+    pub fn tensor_ref(&self, name: &str) -> Option<HostTensorRef> {
+        self.tensors.get(name).map(|(descriptor, index)| {
+            let start = descriptor.offset as usize;
+            let end = start + descriptor.byte_length as usize;
+            HostTensorRef {
+                mapping: *index,
+                start,
+                end,
+            }
+        })
+    }
+
+    #[inline]
+    pub fn bytes_at(&self, tensor: HostTensorRef) -> &[u8] {
+        &self.mappings[tensor.mapping].bytes()[tensor.start..tensor.end]
     }
 
     pub fn device(

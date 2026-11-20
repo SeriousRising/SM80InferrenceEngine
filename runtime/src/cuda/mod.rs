@@ -314,6 +314,20 @@ impl Context {
         })
     }
 
+    /// Creates a reusable non-timing event (`CU_EVENT_DISABLE_TIMING`) for cross-stream
+    /// fork/join dependencies (including inside CUDA graph stream capture).
+    pub fn sync_event(&self) -> Result<SyncEvent<'_>> {
+        const EVENT_DISABLE_TIMING: u32 = 0x2;
+        self.make_current()?;
+        let handle = self.inner.driver.event_create_flags(EVENT_DISABLE_TIMING)?;
+        Ok(SyncEvent {
+            context: Rc::clone(&self.inner),
+            driver: Rc::clone(&self.inner.driver),
+            handle: Cell::new(handle),
+            brand: PhantomData,
+        })
+    }
+
     pub fn allocate<T: Element>(&self, len: usize) -> Result<DeviceBuffer<'_, T>> {
         self.make_current()?;
         let bytes = byte_len::<T>(len)?;
@@ -943,6 +957,37 @@ impl<'ctx> Event<'ctx> {
     }
 }
 
+/// Reusable non-timing CUDA event for cross-stream fork/join dependencies.
+pub struct SyncEvent<'ctx> {
+    context: Rc<ContextInner>,
+    driver: Rc<Driver>,
+    handle: Cell<ffi::EventHandle>,
+    brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
+}
+
+impl SyncEvent<'_> {
+    #[cfg(test)]
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.handle.get() as usize
+    }
+
+    fn close_inner(&self) -> Result<()> {
+        let handle = self.handle.get();
+        if handle.is_null() {
+            return Ok(());
+        }
+        self.context.make_current()?;
+        self.handle.replace(std::ptr::null_mut());
+        self.driver.event_destroy(handle)
+    }
+}
+
+impl Drop for SyncEvent<'_> {
+    fn drop(&mut self) {
+        let _ = self.close_inner();
+    }
+}
+
 enum Resource {
     Device(Rc<Allocation>),
     Host(Rc<HostAllocation>),
@@ -1135,6 +1180,47 @@ impl<'ctx> Stream<'ctx> {
     #[cfg(test)]
     pub(crate) fn raw_handle(&self) -> usize {
         self.inner.handle.get() as usize
+    }
+
+    /// Orders all subsequent work on this stream after `event` (`cuStreamWaitEvent`).
+    pub fn wait_event(&self, event: &Event<'ctx>) -> Result<()> {
+        self.inner.context.make_current()?;
+        self.inner
+            .context
+            .driver
+            .stream_wait_event(self.inner.handle.get(), event.inner.handle.get())
+    }
+
+    /// Records a reusable non-timing event on this stream (`cuEventRecord`).
+    pub fn record_sync_event(&self, event: &SyncEvent<'ctx>) -> Result<()> {
+        self.inner.context.make_current()?;
+        self.inner
+            .context
+            .driver
+            .event_record(event.handle.get(), self.inner.handle.get())
+    }
+
+    /// Orders all subsequent work on this stream after `event` (`cuStreamWaitEvent`).
+    pub fn wait_sync_event(&self, event: &SyncEvent<'ctx>) -> Result<()> {
+        self.inner.context.make_current()?;
+        self.inner
+            .context
+            .driver
+            .stream_wait_event(self.inner.handle.get(), event.handle.get())
+    }
+
+    /// Joins `other` back onto this stream via `event` (`cuEventRecord` on `other`, then
+    /// `cuStreamWaitEvent` on `self`), transferring `other`'s pending resource retentions
+    /// onto `self` so they stay alive until `self` completes past the join without
+    /// growing `other`'s pending queue across eager steps.
+    pub fn join_stream(&self, other: &Stream<'ctx>, event: &SyncEvent<'ctx>) -> Result<()> {
+        other.record_sync_event(event)?;
+        self.wait_sync_event(event)?;
+        let transferred = std::mem::take(&mut *other.inner.pending.borrow_mut());
+        if !transferred.is_empty() {
+            self.inner.pending.borrow_mut().extend(transferred);
+        }
+        Ok(())
     }
 
     pub(crate) fn wait_event_raw(&self, event: usize) -> Result<()> {

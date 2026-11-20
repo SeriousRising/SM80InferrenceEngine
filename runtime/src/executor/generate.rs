@@ -489,6 +489,7 @@ fn mtp_rank1_finish(
     job: MtpRank1Job,
     copy_done: Option<&Sender<usize>>,
     copy_ack: Option<&Receiver<()>>,
+    commits0_tx: Option<&Sender<Vec<(Request, usize)>>>,
 ) -> Result<MtpPipelineFinish, ExecutorError> {
     let started = Instant::now();
     let pending = job.pending;
@@ -567,6 +568,7 @@ fn mtp_rank1_finish(
     }
     let accept_started = Instant::now();
     let mut outcomes = Vec::with_capacity(pending.requests.len());
+    let mut commits0 = Vec::with_capacity(pending.requests.len());
     let mut commits1 = Vec::with_capacity(pending.requests.len());
     for (index, ((request, drafts), output)) in pending
         .requests
@@ -587,6 +589,7 @@ fn mtp_rank1_finish(
                 return Err(error);
             }
         };
+        commits0.push((request.rank0, accepted.count));
         commits1.push((request.rank1, accepted.count));
         outcomes.push(BatchedVerifyOutcome {
             accepted,
@@ -595,6 +598,11 @@ fn mtp_rank1_finish(
         });
     }
     let accept_seconds = accept_started.elapsed().as_secs_f64();
+    if let Some(tx) = commits0_tx {
+        // Publish rank-0 commits before drafting so GPU 0 commits concurrently
+        // while GPU 1 commits and runs the drafter.
+        let _ = tx.send(commits0);
+    }
     let commit_started = Instant::now();
     if let Err(error) = rank1.commit_many(&commits1) {
         resolve_rank1(rank1);
@@ -662,6 +670,7 @@ struct MtpPipelineRank1Worker<'a, 'ctx, 'dctx> {
     job: MtpRank1Job,
     copy_done: Sender<usize>,
     copy_ack: Receiver<()>,
+    commits0_tx: Option<Sender<Vec<(Request, usize)>>>,
 }
 
 // SAFETY: the scoped pipeline step gives this worker exclusive access
@@ -687,20 +696,109 @@ impl MtpPipelineRank1Worker<'_, '_, '_> {
             self.job,
             Some(&self.copy_done),
             Some(&self.copy_ack),
+            self.commits0_tx.as_ref(),
         )
     }
 }
 
-/// Rank 0's half of a pipelined verify: steps the group as its own
-/// flattened batch and extracts the payload (host bytes, or a peer
-/// handle to the compact rows in `streams_a`). The caller resolves
-/// pending steps on error.
-fn verify_rank0_stage_on(
-    rank0: &mut Layer0Executor<'_>,
-    peer: bool,
+/// Persistent OS worker thread for device-1 pipeline jobs (`--fast-pipeline-stage`).
+/// Avoids per-step OS thread creation and CUDA TLS churn while preserving the
+/// exact lifetime/panic soundness of `std::thread::scope` via a mandatory wait
+/// guard on every call.
+struct Device1Worker {
+    tx: Option<Sender<Box<dyn FnOnce() + Send>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Device1Worker {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let handle = std::thread::Builder::new()
+            .name("device1-pipeline".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("spawn device1 pipeline worker");
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn run_scoped<'a, R, F, P, Q>(&mut self, worker_fn: F, parent_fn: P) -> (Q, Result<R, String>)
+    where
+        F: FnOnce() -> R + Send + 'a,
+        R: Send + 'a,
+        P: FnOnce() -> Q,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<R, String>>();
+        let closure: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(worker_fn))
+                .map_err(|_| "device-1 pipeline worker panicked".to_owned());
+            let _ = done_tx.send(outcome);
+        });
+        // SAFETY: `WaitOnDrop` unconditionally blocks on `done_rx.recv()` before
+        // `run_scoped` returns or unwinds, so every borrow captured by `closure`
+        // for `'a` remains strictly alive until after `closure` finishes.
+        let erased: Box<dyn FnOnce() + Send + 'static> = unsafe { std::mem::transmute(closure) };
+
+        struct WaitOnDrop<'r, R> {
+            rx: &'r Receiver<Result<R, String>>,
+            collected: bool,
+        }
+        impl<R> Drop for WaitOnDrop<'_, R> {
+            fn drop(&mut self) {
+                if !self.collected {
+                    let _ = self.rx.recv();
+                }
+            }
+        }
+
+        if let Err(err) = self.tx.as_ref().expect("device1 worker live").send(erased) {
+            // Worker thread died unexpectedly; respawn once and retry cleanly.
+            *self = Self::spawn();
+            if self
+                .tx
+                .as_ref()
+                .expect("device1 worker live")
+                .send(err.0)
+                .is_err()
+            {
+                let parent_out = parent_fn();
+                return (
+                    parent_out,
+                    Err("device-1 pipeline worker channel closed".to_owned()),
+                );
+            }
+        }
+        let mut guard = WaitOnDrop {
+            rx: &done_rx,
+            collected: false,
+        };
+        let parent_out = parent_fn();
+        let worker_out = match done_rx.recv() {
+            Ok(outcome) => outcome,
+            Err(_) => Err("device-1 pipeline worker panicked".to_owned()),
+        };
+        guard.collected = true;
+        (parent_out, worker_out)
+    }
+}
+
+impl Drop for Device1Worker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn build_verify_rank0_batch(
     inputs: &[(BatchedRequest, i64, &[i32])],
-    forced: &[ForcedRows],
-) -> Result<PendingVerify, ExecutorError> {
+) -> (usize, Vec<Vec<i64>>, Vec<DecodeRequest>) {
     let rows = inputs[0].2.len() + 1;
     let token_ids: Vec<Vec<i64>> = inputs
         .iter()
@@ -724,11 +822,39 @@ fn verify_rank0_stage_on(
             device_inputs: false,
         })
         .collect();
+    (rows, token_ids, batch0)
+}
+
+/// Rank 0's half of a pipelined verify: steps the group as its own
+/// flattened batch and extracts the payload (host bytes, or a peer
+/// handle to the compact rows in `streams_a`). The caller resolves
+/// pending steps on error.
+fn verify_rank0_stage_on(
+    rank0: &mut Layer0Executor<'_>,
+    peer: bool,
+    inputs: &[(BatchedRequest, i64, &[i32])],
+    forced: &[ForcedRows],
+) -> Result<PendingVerify, ExecutorError> {
+    let (rows, token_ids, batch0) = build_verify_rank0_batch(inputs);
+    verify_rank0_stage_with(rank0, peer, inputs, forced, rows, token_ids, &batch0, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_rank0_stage_with(
+    rank0: &mut Layer0Executor<'_>,
+    peer: bool,
+    inputs: &[(BatchedRequest, i64, &[i32])],
+    forced: &[ForcedRows],
+    rows: usize,
+    token_ids: Vec<Vec<i64>>,
+    batch0: &[DecodeRequest],
+    prepared: Option<super::PreparedHostStaging>,
+) -> Result<PendingVerify, ExecutorError> {
     let started = Instant::now();
-    let (mut output0, timing0) = if peer {
-        rank0.step_generation_timed_keep_payload(&batch0)?
-    } else {
-        rank0.step_generation_timed(&batch0)?
+    let (mut output0, timing0) = match (peer, prepared) {
+        (true, Some(prepared)) => rank0.step_generation_prepared_keep_payload(batch0, prepared)?,
+        (true, None) => rank0.step_generation_timed_keep_payload(batch0)?,
+        (false, _) => rank0.step_generation_timed(batch0)?,
     };
     let rank0_wall_seconds = started.elapsed().as_secs_f64();
     let payload = if peer {
@@ -955,16 +1081,8 @@ struct PrefillRank1Job {
     phase_timing: bool,
 }
 
-/// Rank 0's half of an overlapped prefill step: the rank-0 step and
-/// commit of the serial path for these chunks, with the payload kept
-/// for rank 1. The caller resolves pending steps on error.
-fn prefill_rank0_stage_on(
-    rank0: &mut Layer0Executor<'_>,
-    peer: bool,
-    inputs: &[PrefillStepInput<'_>],
-    flattened: bool,
-) -> Result<PendingPrefill, ExecutorError> {
-    let batch0: Vec<DecodeRequest> = inputs
+fn build_prefill_rank0_batch(inputs: &[PrefillStepInput<'_>]) -> Vec<DecodeRequest> {
+    inputs
         .iter()
         .map(|input| DecodeRequest {
             request: input.request.rank0,
@@ -975,11 +1093,40 @@ fn prefill_rank0_stage_on(
             mtp_glue: None,
             device_inputs: false,
         })
-        .collect();
-    let (mut output0, _) = match (flattened, peer) {
-        (false, _) => rank0.step_generation_prompt(&batch0, !peer, true)?,
-        (true, false) => rank0.step_generation_prefill_timed(&batch0)?,
-        (true, true) => rank0.step_generation_prefill_timed_keep_payload(&batch0)?,
+        .collect()
+}
+
+/// Rank 0's half of an overlapped prefill step: the rank-0 step and
+/// commit of the serial path for these chunks, with the payload kept
+/// for rank 1. The caller resolves pending steps on error.
+fn prefill_rank0_stage_on(
+    rank0: &mut Layer0Executor<'_>,
+    peer: bool,
+    inputs: &[PrefillStepInput<'_>],
+    flattened: bool,
+) -> Result<PendingPrefill, ExecutorError> {
+    let batch0 = build_prefill_rank0_batch(inputs);
+    prefill_rank0_stage_with(rank0, peer, inputs, flattened, &batch0, None)
+}
+
+fn prefill_rank0_stage_with(
+    rank0: &mut Layer0Executor<'_>,
+    peer: bool,
+    inputs: &[PrefillStepInput<'_>],
+    flattened: bool,
+    batch0: &[DecodeRequest],
+    prepared: Option<super::PreparedHostStaging>,
+) -> Result<PendingPrefill, ExecutorError> {
+    let (mut output0, _) = match (flattened, peer, prepared) {
+        (false, _, Some(prepared)) => {
+            rank0.step_generation_prompt_prepared(batch0, !peer, true, prepared)?
+        }
+        (false, _, None) => rank0.step_generation_prompt(batch0, !peer, true)?,
+        (true, false, _) => rank0.step_generation_prefill_timed(batch0)?,
+        (true, true, Some(prepared)) => {
+            rank0.step_generation_prefill_prepared_keep_payload(batch0, prepared)?
+        }
+        (true, true, None) => rank0.step_generation_prefill_timed_keep_payload(batch0)?,
     };
     let payload = if peer {
         PrefillPayload::Peer(
@@ -1651,6 +1798,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             pipeline_decode: false,
             decode_steps: 0,
             prefill_overlap: PrefillOverlap::Disabled,
+            device1_worker: None,
         })
     }
 
@@ -1790,6 +1938,7 @@ pub struct BatchedGenerator<'ctx0, 'ctx1> {
     pipeline_decode: bool,
     decode_steps: u64,
     prefill_overlap: PrefillOverlap,
+    device1_worker: Option<Device1Worker>,
 }
 
 /// Graph step counters are logged this often; serve exits by signal, so the
@@ -1816,6 +1965,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             pipeline_decode: false,
             decode_steps: 0,
             prefill_overlap: PrefillOverlap::Disabled,
+            device1_worker: None,
         })
     }
 
@@ -2330,7 +2480,6 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         // the staged step for the next one or the drain.
         let finish = self.prefill_overlap.take();
         let peer = self.payload_mode == PpPayloadMode::Peer;
-        let rank0 = &mut self.rank0;
         let stage = |rank0: &mut Layer0Executor<'_>| {
             prefill_rank0_stage_on(rank0, peer, inputs, flattened).inspect_err(|_| {
                 for input in inputs {
@@ -2339,7 +2488,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             })
         };
         let Some(finish) = finish else {
-            let staged = stage(rank0)?;
+            let staged = stage(&mut self.rank0)?;
             return self.prefill_overlap.stage(staged);
         };
         let job = PrefillRank1Job {
@@ -2349,8 +2498,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         };
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-        let rank1 = &mut self.rank1;
-        let staged = std::thread::scope(|scope| {
+        let fast = self.rank0.fast_pipeline_stage();
+        let staged = if fast {
+            let worker_slot = self.device1_worker.get_or_insert_with(Device1Worker::spawn);
+            let rank0 = &mut self.rank0;
+            let rank1 = &mut self.rank1;
             let worker = PrefillRank1Worker {
                 rank1,
                 drafter,
@@ -2358,14 +2510,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
             };
-            let handle = scope.spawn(move || worker.run());
-            // `ack_tx` lives only in this block, which ends before the
-            // join below: sending after the wait releases the worker's
-            // copy event, and dropping it on this thread's error path
-            // disconnects the ack and releases it too.
-            let produced = {
-                let ack_tx = ack_tx;
-                (|| {
+            let (produced, worker_result) = worker_slot.run_scoped(
+                move || worker.run(),
+                move || {
+                    let ack_tx = ack_tx;
+                    let copy_rx = copy_rx;
                     if peer {
                         let event = copy_rx.recv().map_err(|_| {
                             ExecutorError::InvalidBatch(
@@ -2376,19 +2525,65 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
                     }
-                    stage(rank0)
-                })()
-            };
-            let worker_result = handle.join().map_err(|_| {
-                ExecutorError::InvalidBatch("rank-1 prefill overlap worker panicked".to_owned())
-            })?;
+                    let batch0 = build_prefill_rank0_batch(inputs);
+                    prefill_rank0_stage_with(rank0, peer, inputs, flattened, &batch0, None)
+                        .inspect_err(|_| {
+                            for input in inputs {
+                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                            }
+                        })
+                },
+            );
+            let worker_result = worker_result.map_err(ExecutorError::InvalidBatch)?;
             match (produced, worker_result) {
                 (Err(_), Err(worker_error)) => Err(worker_error),
                 (Err(error), Ok(_)) => Err(error),
                 (Ok(_), Err(error)) => Err(error),
                 (Ok(staged), Ok(_)) => Ok(staged),
             }
-        })?;
+        } else {
+            let rank0 = &mut self.rank0;
+            let rank1 = &mut self.rank1;
+            std::thread::scope(|scope| {
+                let worker = PrefillRank1Worker {
+                    rank1,
+                    drafter,
+                    job,
+                    copy_done: copy_tx,
+                    copy_ack: ack_rx,
+                };
+                let handle = scope.spawn(move || worker.run());
+                // `ack_tx` lives only in this block, which ends before the
+                // join below: sending after the wait releases the worker's
+                // copy event, and dropping it on this thread's error path
+                // disconnects the ack and releases it too.
+                let produced = {
+                    let ack_tx = ack_tx;
+                    (|| {
+                        if peer {
+                            let event = copy_rx.recv().map_err(|_| {
+                                ExecutorError::InvalidBatch(
+                                    "rank-1 worker exited before publishing its prefill payload copy"
+                                        .into(),
+                                )
+                            })?;
+                            rank0.wait_for_peer_payload(event)?;
+                            let _ = ack_tx.send(());
+                        }
+                        stage(rank0)
+                    })()
+                };
+                let worker_result = handle.join().map_err(|_| {
+                    ExecutorError::InvalidBatch("rank-1 prefill overlap worker panicked".to_owned())
+                })?;
+                match (produced, worker_result) {
+                    (Err(_), Err(worker_error)) => Err(worker_error),
+                    (Err(error), Ok(_)) => Err(error),
+                    (Ok(_), Err(error)) => Err(error),
+                    (Ok(staged), Ok(_)) => Ok(staged),
+                }
+            })
+        }?;
         self.prefill_overlap.stage(staged)
     }
 
@@ -2555,7 +2750,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
         };
-        let mut finish = match mtp_rank1_finish(&mut self.rank1, drafter, job, None, None) {
+        let mut finish = match mtp_rank1_finish(&mut self.rank1, drafter, job, None, None, None) {
             Ok(finish) => finish,
             Err(error) => {
                 self.resolve_pending(&requests);
@@ -2611,26 +2806,28 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         };
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-        let rank0 = &mut self.rank0;
-        let rank1 = &mut self.rank1;
         let payload_mode = self.payload_mode;
         let peer = payload_mode == PpPayloadMode::Peer;
-        let (staged, mut finished) = std::thread::scope(|scope| {
+        let fast = self.rank0.fast_pipeline_stage();
+        let (staged, mut finished, rank0_committed_in_parallel) = if fast {
+            let (commits0_tx, commits0_rx) = std::sync::mpsc::channel();
+            let worker_slot = self.device1_worker.get_or_insert_with(Device1Worker::spawn);
+            let rank0 = &mut self.rank0;
+            let rank1 = &mut self.rank1;
             let worker = MtpPipelineRank1Worker {
                 rank1,
                 drafter,
                 job,
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
+                commits0_tx: Some(commits0_tx),
             };
-            let handle = scope.spawn(move || worker.run());
-            // `ack_tx` lives only in this block, which ends before
-            // the join below: sending after the wait releases the
-            // worker's copy, and dropping it on this thread's error
-            // path disconnects the ack and releases it too.
-            let produced = {
-                let ack_tx = ack_tx;
-                (|| {
+            let (produced, worker_result) = worker_slot.run_scoped(
+                move || worker.run(),
+                move || {
+                    let ack_tx = ack_tx;
+                    let copy_rx = copy_rx;
+                    let commits0_rx = commits0_rx;
                     if peer {
                         let event = copy_rx.recv().map_err(|_| {
                             ExecutorError::InvalidBatch(
@@ -2641,21 +2838,94 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
                     }
-                    verify_rank0_stage_on(rank0, peer, start_inputs, start_forced)
-                })()
-            };
-            let worker_result = handle.join().map_err(|_| {
-                ExecutorError::InvalidBatch("rank-1 MTP pipeline worker panicked".to_owned())
-            })?;
+                    let (rows, token_ids, batch0) = build_verify_rank0_batch(start_inputs);
+                    let staged = verify_rank0_stage_with(
+                        rank0,
+                        peer,
+                        start_inputs,
+                        start_forced,
+                        rows,
+                        token_ids,
+                        &batch0,
+                        None,
+                    )?;
+                    // Commit the finished group on rank 0 concurrently while GPU 1
+                    // finishes its own commit and runs the drafter.
+                    let commit_seconds = match commits0_rx.recv() {
+                        Ok(commits0) => {
+                            let started = Instant::now();
+                            rank0.commit_many(&commits0)?;
+                            Some(started.elapsed().as_secs_f64())
+                        }
+                        Err(_) => None,
+                    };
+                    Ok::<_, ExecutorError>((staged, commit_seconds))
+                },
+            );
+            let worker_result = worker_result.map_err(ExecutorError::InvalidBatch)?;
             match (produced, worker_result) {
-                (Err(_), Err(worker_error)) => Err(worker_error),
-                (Err(error), Ok(_)) => Err(error),
-                (Ok(_), Err(error)) => Err(error),
-                (Ok(staged), Ok(finished)) => Ok((staged, finished)),
+                (Err(_), Err(worker_error)) => return Err(worker_error),
+                (Err(error), Ok(_)) => return Err(error),
+                (Ok(_), Err(error)) => return Err(error),
+                (Ok((staged, commit_seconds)), Ok(mut finished)) => {
+                    let committed = if let Some(secs) = commit_seconds {
+                        finished.timing.commit_rank0_seconds = secs;
+                        true
+                    } else {
+                        false
+                    };
+                    (staged, finished, committed)
+                }
             }
-        })?;
+        } else {
+            let rank0 = &mut self.rank0;
+            let rank1 = &mut self.rank1;
+            let (staged, finished) = std::thread::scope(|scope| {
+                let worker = MtpPipelineRank1Worker {
+                    rank1,
+                    drafter,
+                    job,
+                    copy_done: copy_tx,
+                    copy_ack: ack_rx,
+                    commits0_tx: None,
+                };
+                let handle = scope.spawn(move || worker.run());
+                // `ack_tx` lives only in this block, which ends before
+                // the join below: sending after the wait releases the
+                // worker's copy, and dropping it on this thread's error
+                // path disconnects the ack and releases it too.
+                let produced = {
+                    let ack_tx = ack_tx;
+                    (|| {
+                        if peer {
+                            let event = copy_rx.recv().map_err(|_| {
+                                ExecutorError::InvalidBatch(
+                                    "rank-1 worker exited before publishing its MTP payload copy"
+                                        .into(),
+                                )
+                            })?;
+                            rank0.wait_for_peer_payload(event)?;
+                            let _ = ack_tx.send(());
+                        }
+                        verify_rank0_stage_on(rank0, peer, start_inputs, start_forced)
+                    })()
+                };
+                let worker_result = handle.join().map_err(|_| {
+                    ExecutorError::InvalidBatch("rank-1 MTP pipeline worker panicked".to_owned())
+                })?;
+                match (produced, worker_result) {
+                    (Err(_), Err(worker_error)) => Err(worker_error),
+                    (Err(error), Ok(_)) => Err(error),
+                    (Ok(_), Err(error)) => Err(error),
+                    (Ok(staged), Ok(finished)) => Ok((staged, finished)),
+                }
+            })?;
+            (staged, finished, false)
+        };
         let device0_seconds = staged.rank0_wall_seconds;
-        self.commit_rank0_finish(&finish_requests, &mut finished)?;
+        if !rank0_committed_in_parallel {
+            self.commit_rank0_finish(&finish_requests, &mut finished)?;
+        }
         let timing = MtpPipelineStepTiming {
             wall_seconds: step_started.elapsed().as_secs_f64(),
             device0_seconds: device0_seconds + finished.timing.commit_rank0_seconds,

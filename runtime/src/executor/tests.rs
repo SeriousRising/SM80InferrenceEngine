@@ -16506,6 +16506,459 @@ mod overlap_prefill {
         }
     }
 }
+#[test]
+fn fast_pipeline_stage_elides_redundant_target_uploads_and_preserves_launches() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+
+    let mut legacy = load_with(&ctx, &package, &directory, &ExecutorOptions::default()).unwrap();
+    let mut fast = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            fast_pipeline_stage: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let legacy_reqs: Vec<_> = (0..4).map(|_| legacy.acquire().unwrap()).collect();
+    let fast_reqs: Vec<_> = (0..4).map(|_| fast.acquire().unwrap()).collect();
+    let legacy_batch: Vec<_> = legacy_reqs.iter().map(|r| decode(*r, 5)).collect();
+    let fast_batch: Vec<_> = fast_reqs.iter().map(|r| decode(*r, 5)).collect();
+
+    mock::clear_launches();
+    mock::clear_uploads();
+    legacy.step(&legacy_batch).unwrap();
+    let legacy_launches: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|l| (l.name, l.grid, l.block))
+        .collect();
+    let legacy_uploads = mock::uploads();
+
+    mock::clear_launches();
+    mock::clear_uploads();
+    fast.step(&fast_batch).unwrap();
+    let fast_launches: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|l| (l.name, l.grid, l.block))
+        .collect();
+    let fast_uploads = mock::uploads();
+
+    assert_eq!(fast_launches, legacy_launches);
+    // Fast stage skips pending_block, pending_injection, has_pending, and ones.
+    assert_eq!(fast_uploads.len() + 4, legacy_uploads.len());
+
+    for r in legacy_reqs {
+        legacy.commit(r, 0).unwrap();
+        legacy.release(r).unwrap();
+    }
+    for r in fast_reqs {
+        fast.commit(r, 0).unwrap();
+        fast.release(r).unwrap();
+    }
+}
+
+#[test]
+fn moe_zero_copy_overlap_eliminates_all_strided_copies_and_dispatches_cuda_router() {
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+
+    // Compare baseline (off) vs opt-in (on) across Fused + Legacy HC (all 4 copy_2d sites).
+    for (enabled, small_gemm) in [
+        (false, SmallGemm::Fused),
+        (true, SmallGemm::Fused),
+        (true, SmallGemm::Cublas),
+    ] {
+        let ctx = context();
+        let package = package_with_gemm_weights();
+        let directory = kernels();
+        let options = ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm,
+            hc_kernels: HcKernels::Legacy,
+            moe_zero_copy_overlap: enabled,
+            router_cuda_kernels: enabled.then(|| router_pack.0.clone()),
+            ..ExecutorOptions::default()
+        };
+        let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+        let request = executor.acquire().unwrap();
+        mock::clear_launches();
+        mock::clear_device_copies();
+        mock::clear_stream_log();
+        crate::cuda::cublaslt::mock::clear_calls();
+        executor
+            .bench_step_generation(&[decode(request, 5)])
+            .unwrap();
+
+        let copies = mock::device_copies();
+        let strided_copies: Vec<_> = copies
+            .iter()
+            .filter(|copy| copy.rows > 1 || copy.source_pitch != copy.row_bytes)
+            .collect();
+        let launches = mock::launches();
+
+        if !enabled {
+            // 2 legacy HC mixes x 2 + 1 GDN in_proj_ba x 2 + 1 fused MLP x 3 = 9 strided copies.
+            assert_eq!(strided_copies.len(), 9, "baseline strided copies");
+            assert!(launches.iter().any(|l| l.name == "router_top10_kernel"));
+            assert!(!launches.iter().any(|l| l.name == "router_top10_cuda"));
+            continue;
+        }
+
+        assert!(
+            strided_copies.is_empty(),
+            "small_gemm={small_gemm:?}: expected 0 strided 2D copies on generation step, got {strided_copies:?}"
+        );
+        // Legacy HC split (2 mixes) and GDN ba split (1 layer) replaced by fused CUDA splits.
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == "split_hc_down_bf16")
+                .count(),
+            2
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == "split_ba_bf16")
+                .count(),
+            1
+        );
+        let router = launches
+            .iter()
+            .find(|l| l.name == "router_top10_cuda")
+            .expect("router_top10_cuda launched");
+        assert_eq!(router.grid, [2, 1, 1]);
+        assert_eq!(router.block, [128, 1, 1]);
+        assert_eq!(router.shared_memory_bytes, 0);
+        let silu = launches
+            .iter()
+            .find(|l| l.name == "silu_and_mul_strided_bf16")
+            .expect("silu_and_mul_strided_bf16 launched");
+        let reduce = launches
+            .iter()
+            .find(|l| l.name == "moe_reduce_shared_gate_strided_bf16")
+            .expect("moe_reduce_shared_gate_strided_bf16 launched");
+
+        if small_gemm == SmallGemm::Fused {
+            let fused_addr = executor.scratch.small_gemm_fused.address();
+            assert_eq!(router.arguments[0], fused_addr);
+            assert_eq!(router.arguments[3], FUSED_MLP_N as u64);
+            assert_eq!(router.arguments[4], 5);
+            assert_eq!(silu.arguments[0], fused_addr + (512 * 2) as u64);
+            assert_eq!(silu.arguments[2], FUSED_MLP_N as u64);
+            assert_eq!(
+                reduce.arguments[2],
+                fused_addr + ((512 + SHARED_GATE_UP_N) * 2) as u64
+            );
+            assert_eq!(reduce.arguments[4], FUSED_MLP_N as u64);
+        } else {
+            assert_eq!(
+                router.arguments[0],
+                executor.scratch.router_logits[0].address()
+            );
+            assert_eq!(router.arguments[3], 512);
+            assert_eq!(silu.arguments[0], executor.scratch.shared_gate_up.address());
+            assert_eq!(silu.arguments[2], SHARED_GATE_UP_N as u64);
+            assert_eq!(reduce.arguments[2], executor.scratch.shared_gate.address());
+            assert_eq!(reduce.arguments[4], 1);
+        }
+    }
+}
+
+#[test]
+fn moe_zero_copy_overlap_aux_stream_fork_join_order_and_cublas_error_recovery() {
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Cublas,
+        moe_zero_copy_overlap: true,
+        router_cuda_kernels: Some(router_pack.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let main_stream = executor.stream.raw_handle();
+    let aux = executor.moe_aux.as_ref().expect("moe_aux present");
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+    let main_ws = executor.blas.as_ref().unwrap().1.address();
+    let aux_ws = executor.moe_aux_blas_workspace.as_ref().unwrap().address();
+    assert_ne!(main_stream, aux_stream);
+    assert_ne!(main_ws, aux_ws);
+    assert_eq!(
+        executor.footprint.cublas_workspace,
+        2 * CUBLAS_WORKSPACE_BYTES
+    );
+
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    mock::clear_stream_log();
+    crate::cuda::cublaslt::mock::clear_calls();
+    executor.step(&[decode(request, 5)]).unwrap();
+
+    // Verify exact stream-event fork/join ordering in stream_log.
+    let log = mock::stream_log();
+    let fork_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork record on main");
+    let fork_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: aux_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork wait on aux");
+    let join_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: aux_stream,
+                event: join_event,
+            }
+        })
+        .expect("join record on aux");
+    let join_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: main_stream,
+                event: join_event,
+            }
+        })
+        .expect("join wait on main");
+    assert!(fork_record < fork_wait);
+    assert!(fork_wait < join_record);
+    assert!(join_record < join_wait);
+
+    // Verify aux kernel & routed kernel stream assignments.
+    let launch_streams = mock::launch_streams();
+    assert!(launch_streams.contains(&("silu_and_mul_strided_bf16".to_owned(), aux_stream)));
+    assert!(launch_streams.contains(&("router_top10_cuda".to_owned(), main_stream)));
+    assert!(launch_streams.contains(&(
+        "moe_reduce_shared_gate_strided_bf16".to_owned(),
+        main_stream
+    )));
+
+    // Verify cuBLASLt matmuls on aux_stream use aux_ws and main_stream matmuls use main_ws.
+    let matmuls: Vec<(usize, u64)> = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            crate::cuda::cublaslt::mock::Call::Matmul {
+                stream, workspace, ..
+            } => Some((stream, workspace)),
+            _ => None,
+        })
+        .collect();
+    let aux_matmuls: Vec<_> = matmuls.iter().filter(|(s, _)| *s == aux_stream).collect();
+    let main_matmuls: Vec<_> = matmuls.iter().filter(|(s, _)| *s == main_stream).collect();
+    // Unfused shared expert runs 3 cuBLASLt GEMMs on aux_stream: gate_up, down, shared_gate.
+    assert_eq!(aux_matmuls.len(), 3);
+    assert!(aux_matmuls.iter().all(|(_, ws)| *ws == aux_ws));
+    assert!(!main_matmuls.is_empty());
+    assert!(main_matmuls.iter().all(|(_, ws)| *ws == main_ws));
+
+    // Error recovery: force a cuBLASLt failure inside aux_stream's shared branch inside
+    // launch_moe_zero_copy_overlap. Even on error, aux_stream MUST still join back to
+    // main_stream, and the next step's main_stream matmuls still use main_stream + main_ws!
+    mock::clear_stream_log();
+    crate::cuda::cublaslt::mock::clear_calls();
+    crate::cuda::cublaslt::mock::fail_once(crate::cuda::cublaslt::mock::Operation::Matmul);
+    let err = executor.launch_moe(0, 0, 5, &executor.scratch.mlp_input);
+    assert!(err.is_err(), "expected cuBLASLt failure on aux_stream");
+    let err_log = mock::stream_log();
+    assert!(
+        err_log.contains(&mock::StreamOp::Record {
+            stream: aux_stream,
+            event: join_event,
+        }) && err_log.contains(&mock::StreamOp::Wait {
+            stream: main_stream,
+            event: join_event,
+        }),
+        "aux_stream must still join back to main_stream on error: {err_log:?}"
+    );
+    // Subsequent step runs cleanly and main_stream matmuls remain bound to main_stream + main_ws.
+    crate::cuda::cublaslt::mock::clear_calls();
+    let request3 = executor.acquire().unwrap();
+    executor.step(&[decode(request3, 5)]).unwrap();
+    let post_matmuls: Vec<(usize, u64)> = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            crate::cuda::cublaslt::mock::Call::Matmul {
+                stream, workspace, ..
+            } => Some((stream, workspace)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        post_matmuls
+            .iter()
+            .filter(|(s, _)| *s == main_stream)
+            .all(|(_, ws)| *ws == main_ws)
+    );
+    assert!(
+        post_matmuls
+            .iter()
+            .filter(|(s, _)| *s == aux_stream)
+            .all(|(_, ws)| *ws == aux_ws)
+    );
+}
+
+#[test]
+fn moe_zero_copy_overlap_load_validation_sibling_discovery_and_graph_capture() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let root = Directory::new();
+    let layer0_dir = root.0.join("layer0");
+    std::fs::create_dir_all(&layer0_dir).unwrap();
+    let src_kernels = kernels();
+    for entry in std::fs::read_dir(&src_kernels.0).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), layer0_dir.join(entry.file_name())).unwrap();
+    }
+    let sibling_router = root.0.join("router_cuda");
+    super::router_cuda::write_mock_pack(&sibling_router);
+
+    // --router-cuda-kernels without --moe-zero-copy-overlap is rejected.
+    let rejected = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_zero_copy_overlap: false,
+            router_cuda_kernels: Some(sibling_router.clone()),
+            ..ExecutorOptions::default()
+        },
+    );
+    assert!(rejected.is_err());
+
+    // Sibling router_cuda is discovered automatically when router_cuda_kernels is None,
+    // and CUDA graph capture + replay works cleanly with 0 strided copies.
+    let (mut executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            cuda_graph: true,
+            moe_zero_copy_overlap: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(executor.router_cuda.is_some());
+    let request = executor.acquire().unwrap();
+    mock::clear_device_copies();
+    executor
+        .bench_step_generation(&[decode(request, 5)])
+        .unwrap();
+    assert_eq!(executor.graph_bucket_count(), 1);
+    let strided: Vec<_> = mock::device_copies()
+        .into_iter()
+        .filter(|copy| copy.rows > 1 || copy.source_pitch != copy.row_bytes)
+        .collect();
+    assert!(
+        strided.is_empty(),
+        "expected 0 strided copies in generation graph capture"
+    );
+
+    // Corrupt sibling cubin fails load with KernelHashMismatch.
+    std::fs::write(sibling_router.join("router_top10.cubin"), b"corrupt").unwrap();
+    let corrupt_err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_zero_copy_overlap: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(corrupt_err, ExecutorError::KernelHashMismatch(_)));
+    let _ = root;
+}
+
+#[test]
+fn moe_zero_copy_overlap_router_logits_reference_vs_generation() {
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    // Explicitly no --dump-worst (diagnostics == false).
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Fused,
+        hc_kernels: HcKernels::Legacy,
+        moe_zero_copy_overlap: true,
+        router_cuda_kernels: Some(router_pack.0.clone()),
+        dump_worst: None,
+        ..ExecutorOptions::default()
+    };
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    assert!(!executor.scratch.diagnostics);
+
+    // 1. Generation step without --dump-worst must perform 0 strided copies.
+    let req_gen = executor.acquire().unwrap();
+    mock::clear_device_copies();
+    executor
+        .bench_step_generation(&[decode(req_gen, 5)])
+        .unwrap();
+    executor.commit(req_gen, 4).unwrap();
+    let gen_strided: Vec<_> = mock::device_copies()
+        .into_iter()
+        .filter(|copy| copy.rows > 1 || copy.source_pitch != copy.row_bytes)
+        .collect();
+    assert!(
+        gen_strided.is_empty(),
+        "expected 0 strided copies on generation step without --dump-worst, got {gen_strided:?}"
+    );
+
+    // 2. StepKind::Reference without --dump-worst MUST still populate scratch.router_logits[0]
+    //    from small_gemm_fused[:, 0:512] so router_logits_for_mismatches reads live logits.
+    let req_ref = executor.acquire().unwrap();
+    mock::clear_device_copies();
+    executor.step(&[decode(req_ref, 5)]).unwrap();
+    let ref_strided: Vec<_> = mock::device_copies()
+        .into_iter()
+        .filter(|copy| copy.rows > 1 || copy.source_pitch != copy.row_bytes)
+        .collect();
+    assert_eq!(
+        ref_strided.len(),
+        1,
+        "expected exactly 1 strided copy (router_logits) on Reference step, got {ref_strided:?}"
+    );
+    let copy = ref_strided[0];
+    assert_eq!(copy.source, executor.scratch.small_gemm_fused.address());
+    assert_eq!(
+        copy.destination,
+        executor.scratch.router_logits[0].address()
+    );
+    assert_eq!(copy.source_pitch, FUSED_MLP_N * 2);
+    assert_eq!(copy.destination_pitch, 512 * 2);
+    assert_eq!(copy.row_bytes, 512 * 2);
+    assert_eq!(copy.rows, 5);
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;
