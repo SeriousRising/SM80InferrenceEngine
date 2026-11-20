@@ -20,6 +20,82 @@ use super::{
 /// Draft tokens per round at most: a verify step holds `MAX_TOKENS` rows.
 pub const MAX_DRAFTS: usize = MAX_TOKENS - 1;
 
+/// Default cumulative confidence threshold for `--adaptive-mtp` (Unit P13,
+/// SpecDec++ / SVIP).
+pub const DEFAULT_ADAPTIVE_MTP_THRESHOLD: f32 = 0.35;
+
+/// Default minimum drafts before `--adaptive-mtp` may early-exit.
+pub const DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS: usize = 1;
+
+/// Confidence-adaptive uniform-batch MTP early-exit parameters
+/// (`--adaptive-mtp`, Unit P13).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveMtpConfig {
+    /// Cumulative confidence threshold in `(0.0, 1.0)`: stop drafting early
+    /// after draft step `d >= min_drafts` when group mean cumulative draft
+    /// confidence falls strictly below this value.
+    pub threshold: f32,
+    /// Minimum draft tokens proposed before early-exit can trigger (`1..=max_drafts`).
+    pub min_drafts: usize,
+}
+
+impl Default for AdaptiveMtpConfig {
+    fn default() -> Self {
+        Self {
+            threshold: DEFAULT_ADAPTIVE_MTP_THRESHOLD,
+            min_drafts: DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS,
+        }
+    }
+}
+
+impl AdaptiveMtpConfig {
+    pub fn validate(self, max_drafts: usize) -> Result<(), ExecutorError> {
+        if !self.threshold.is_finite() || self.threshold <= 0.0 || self.threshold >= 1.0 {
+            return Err(ExecutorError::InvalidBatch(
+                "adaptive MTP threshold must be strictly between 0 and 1".to_owned(),
+            ));
+        }
+        if max_drafts < 2 {
+            return Err(ExecutorError::InvalidBatch(
+                "adaptive MTP requires max draft count >= 2".to_owned(),
+            ));
+        }
+        if self.min_drafts == 0 || self.min_drafts > max_drafts {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "adaptive MTP min_drafts must be in 1..={max_drafts}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// SpecDec++ / SVIP uniform-batch stopping rule: updates per-request cumulative
+/// confidence `cum_conf[r] *= step_probs[r]` and returns `true` when drafting
+/// should stop early at `drafted` tokens (`drafted < max_drafts`,
+/// `drafted >= config.min_drafts`, and `mean(cum_conf) < config.threshold`).
+pub fn should_stop_adaptive(
+    config: AdaptiveMtpConfig,
+    drafted: usize,
+    max_drafts: usize,
+    cum_conf: &mut [f32],
+    step_probs: &[f32],
+) -> bool {
+    debug_assert_eq!(cum_conf.len(), step_probs.len());
+    for (cum, &prob) in cum_conf.iter_mut().zip(step_probs) {
+        let p = if prob.is_finite() {
+            prob.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        *cum *= p;
+    }
+    if drafted >= max_drafts || drafted < config.min_drafts || cum_conf.is_empty() {
+        return false;
+    }
+    let mean_conf = cum_conf.iter().copied().sum::<f32>() / cum_conf.len() as f32;
+    mean_conf < config.threshold
+}
+
 /// Host tensor name of the embedding glue norm in the drafter package (the
 /// FCs are device tensors the executor GEMMs against; the hidden norm weight
 /// is `MTP_NORM_HIDDEN`, read here and uploaded by the executor).
@@ -345,6 +421,8 @@ pub struct DraftStep {
     pub argmax: Vec<i32>,
     /// What the last row's token was drawn from (`--draft-sampling`).
     pub proposal: Option<Proposal>,
+    /// Draft probability of the last row's proposed token (`--adaptive-mtp`).
+    pub draft_confidence: Option<f32>,
     /// Pre-mixer multi rows `[tokens, 10240]` for the next draft step.
     /// Empty from the batched drafter, whose rows stay on device.
     pub multi_bf16: Vec<u16>,
@@ -462,6 +540,7 @@ pub struct MtpDrafter<'ctx> {
     request: Request,
     glue: MtpGlue,
     base_position: i64,
+    adaptive: Option<AdaptiveMtpConfig>,
 }
 
 impl<'ctx> MtpDrafter<'ctx> {
@@ -482,7 +561,23 @@ impl<'ctx> MtpDrafter<'ctx> {
             request,
             glue,
             base_position: -1,
+            adaptive: None,
         })
+    }
+
+    /// Enables or disables confidence-adaptive MTP early-exit (`--adaptive-mtp`,
+    /// Unit P13). Preserved across [`Self::reset`] and [`Self::into_batched`].
+    pub fn set_adaptive_mtp(
+        &mut self,
+        config: Option<AdaptiveMtpConfig>,
+    ) -> Result<(), ExecutorError> {
+        self.executor.set_draft_confidence(config.is_some())?;
+        self.adaptive = config;
+        Ok(())
+    }
+
+    pub fn adaptive_mtp(&self) -> Option<AdaptiveMtpConfig> {
+        self.adaptive
     }
 
     pub fn base_position(&self) -> i64 {
@@ -546,6 +641,7 @@ impl<'ctx> MtpDrafter<'ctx> {
         Ok(DraftStep {
             argmax: result.argmax.clone(),
             proposal: None,
+            draft_confidence: result.draft_confidence,
             multi_bf16: result.multi_bf16.clone(),
             timing,
             glue_seconds,
@@ -607,14 +703,51 @@ impl<'ctx> MtpDrafter<'ctx> {
         let mut steps = vec![self.absorb_inner(next_token_ids, target_multi, prompt)?];
         let mut tokens = vec![*steps[0].argmax.last().expect("checked rows")];
         on_draft(&tokens);
-        for _ in 1..drafts {
+        let mut cum_conf = [1.0_f32];
+        if let Some(adaptive) = self.adaptive
+            && should_stop_adaptive(
+                adaptive,
+                1,
+                drafts,
+                &mut cum_conf,
+                &[steps[0].draft_confidence.unwrap_or(1.0)],
+            )
+        {
+            return Ok(DraftRound {
+                drafts: tokens,
+                steps,
+            });
+        }
+        for step_index in 1..drafts {
             let previous = steps.last().expect("draft steps");
             let last_row = previous.multi_bf16[previous.multi_bf16.len() - HC_WIDTH..].to_vec();
             let previous_token = i64::from(*tokens.last().expect("drafts"));
-            let step = self.step_rows(&[previous_token], &last_row, false)?;
+            let need_confidence = self.adaptive.is_some() && step_index + 1 < drafts;
+            let step = if self.adaptive.is_some() && !need_confidence {
+                self.executor.set_draft_confidence(false)?;
+                let res = self.step_rows(&[previous_token], &last_row, false);
+                let restore = self.executor.set_draft_confidence(true);
+                let step = res?;
+                restore?;
+                step
+            } else {
+                self.step_rows(&[previous_token], &last_row, false)?
+            };
+            let step_conf = step.draft_confidence.unwrap_or(1.0);
             tokens.push(step.argmax[0]);
             on_draft(&tokens);
             steps.push(step);
+            if let Some(adaptive) = self.adaptive
+                && should_stop_adaptive(
+                    adaptive,
+                    step_index + 1,
+                    drafts,
+                    &mut cum_conf,
+                    &[step_conf],
+                )
+            {
+                break;
+            }
         }
         Ok(DraftRound {
             drafts: tokens,
@@ -630,6 +763,14 @@ impl<'ctx> MtpDrafter<'ctx> {
         next_token_ids: &[i64],
         target_multi: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
+        if self.adaptive.is_some() {
+            self.executor.set_draft_confidence(false)?;
+            let res = self.absorb_inner(next_token_ids, target_multi, true);
+            let restore = self.executor.set_draft_confidence(true);
+            let step = res?;
+            restore?;
+            return Ok(step);
+        }
         self.absorb_inner(next_token_ids, target_multi, true)
     }
 
@@ -671,6 +812,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             base_positions: [-1; MAX_REQUESTS],
             round_phases: DraftPhaseTiming::default(),
             proposals: std::array::from_fn(|_| Vec::new()),
+            adaptive: self.adaptive,
         })
     }
 }
@@ -740,6 +882,8 @@ pub struct BatchedMtpDrafter<'ctx> {
     /// (`--draft-sampling`), until the verify step takes them. An absorb
     /// rewinds the chain and empties its slot's entry.
     proposals: [Vec<Proposal>; MAX_REQUESTS],
+    /// `--adaptive-mtp` (Unit P13): uniform-batch confidence early-exit.
+    adaptive: Option<AdaptiveMtpConfig>,
 }
 
 impl<'ctx> BatchedMtpDrafter<'ctx> {
@@ -758,7 +902,23 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             base_positions: [-1; MAX_REQUESTS],
             round_phases: DraftPhaseTiming::default(),
             proposals: std::array::from_fn(|_| Vec::new()),
+            adaptive: None,
         })
+    }
+
+    /// Enables or disables confidence-adaptive uniform-batch MTP early-exit
+    /// (`--adaptive-mtp`, Unit P13).
+    pub fn set_adaptive_mtp(
+        &mut self,
+        config: Option<AdaptiveMtpConfig>,
+    ) -> Result<(), ExecutorError> {
+        self.executor.set_draft_confidence(config.is_some())?;
+        self.adaptive = config;
+        Ok(())
+    }
+
+    pub fn adaptive_mtp(&self) -> Option<AdaptiveMtpConfig> {
+        self.adaptive
     }
 
     /// Phases of every [`Self::draft_next_round`] call since the last take.
@@ -925,6 +1085,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .map(|result| DraftStep {
                 argmax: result.argmax.clone(),
                 proposal: result.proposal.clone(),
+                draft_confidence: result.draft_confidence,
                 multi_bf16: Vec::new(),
                 timing: timing.clone(),
                 glue_seconds,
@@ -943,13 +1104,14 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         next_token_ids: &[i64],
         target_multi: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
-        let mut steps = self.absorb_with_mode(
+        let mut steps = self.absorb_with_mode_and_confidence(
             &[DraftBatchInput {
                 request,
                 next_token_ids,
                 target_multi: TargetMulti::Host(target_multi),
             }],
             StepKind::GenerationPrompt,
+            false,
         )?;
         Ok(steps.pop().expect("one absorb input"))
     }
@@ -972,7 +1134,41 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.absorb_with_mode(inputs, StepKind::GenerationPrefill)
     }
 
+    /// Final-state-only, eager prefill absorb for mid-prompt chunks that do not
+    /// need drafts (suppresses `--adaptive-mtp` confidence `lm_topk` + D2H syncs).
+    pub fn absorb_prefill_batched_no_drafts(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode_and_confidence(inputs, StepKind::GenerationPrefill, false)
+    }
+
     fn absorb_with_mode(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        kind: StepKind,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode_and_confidence(inputs, kind, true)
+    }
+
+    fn absorb_with_mode_and_confidence(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        kind: StepKind,
+        allow_confidence: bool,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        if self.adaptive.is_some() && !allow_confidence {
+            self.executor.set_draft_confidence(false)?;
+            let res = self.absorb_with_mode_inner(inputs, kind);
+            let restore = self.executor.set_draft_confidence(true);
+            let steps = res?;
+            restore?;
+            return Ok(steps);
+        }
+        self.absorb_with_mode_inner(inputs, kind)
+    }
+
+    fn absorb_with_mode_inner(
         &mut self,
         inputs: &[DraftBatchInput<'_>],
         kind: StepKind,
@@ -1085,7 +1281,17 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             on_draft(*request, tokens);
         }
         let mut phases = DraftPhaseTiming::default();
-        for _ in 1..draft_count {
+        let mut cum_conf = vec![1.0_f32; absorbed.len()];
+        if let Some(adaptive) = self.adaptive {
+            let step_probs: Vec<f32> = absorbed
+                .iter()
+                .map(|(_, step)| step.draft_confidence.unwrap_or(1.0))
+                .collect();
+            if should_stop_adaptive(adaptive, 1, draft_count, &mut cum_conf, &step_probs) {
+                return Ok((drafts, phases));
+            }
+        }
+        for step_index in 1..draft_count {
             let tokens: Vec<[i64; 1]> = drafts
                 .iter()
                 .map(|tokens| [i64::from(*tokens.last().expect("drafts"))])
@@ -1095,14 +1301,37 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 let previous = self.executor.device_multi_rows(*request)?.last();
                 rows.push((*request, token.as_slice(), TargetMulti::Device(previous)));
             }
-            let steps = self.step_rows_batched(&rows, StepKind::GenerationDecode)?;
+            let need_confidence = self.adaptive.is_some() && step_index + 1 < draft_count;
+            let steps = if self.adaptive.is_some() && !need_confidence {
+                self.executor.set_draft_confidence(false)?;
+                let res = self.step_rows_batched(&rows, StepKind::GenerationDecode);
+                let restore = self.executor.set_draft_confidence(true);
+                let steps = res?;
+                restore?;
+                steps
+            } else {
+                self.step_rows_batched(&rows, StepKind::GenerationDecode)?
+            };
             phases.add_step(&steps[0]);
+            let mut step_probs = Vec::with_capacity(steps.len());
             for (((request, _), tokens), step) in absorbed.iter().zip(&mut drafts).zip(steps) {
                 tokens.push(step.argmax[0]);
                 self.proposals[request.slot_index()].extend(step.proposal);
+                step_probs.push(step.draft_confidence.unwrap_or(1.0));
             }
             for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
                 on_draft(*request, tokens);
+            }
+            if let Some(adaptive) = self.adaptive
+                && should_stop_adaptive(
+                    adaptive,
+                    step_index + 1,
+                    draft_count,
+                    &mut cum_conf,
+                    &step_probs,
+                )
+            {
+                break;
             }
         }
         Ok((drafts, phases))
@@ -1280,6 +1509,7 @@ mod tests {
         let step = DraftStep {
             argmax: Vec::new(),
             proposal: None,
+            draft_confidence: None,
             multi_bf16: Vec::new(),
             timing: StepTiming {
                 stage_inputs_seconds: 0.002,
@@ -1391,5 +1621,70 @@ mod tests {
             injection_bf16: vec![0; HC_STREAMS],
         };
         assert_eq!(bad.rows(), None);
+    }
+
+    #[test]
+    fn adaptive_mtp_stopping_rule_and_validation() {
+        let cfg = AdaptiveMtpConfig::default();
+        assert!((cfg.threshold - 0.35).abs() < 1e-6);
+        assert_eq!(cfg.min_drafts, 1);
+        assert!(cfg.validate(4).is_ok());
+        assert!(cfg.validate(2).is_ok());
+        assert!(cfg.validate(1).is_err(), "requires max_drafts >= 2");
+        for bad_t in [0.0, -0.1, 1.0, 1.5, f32::NAN, f32::INFINITY] {
+            let bad = AdaptiveMtpConfig {
+                threshold: bad_t,
+                min_drafts: 1,
+            };
+            assert!(bad.validate(4).is_err(), "threshold={bad_t}");
+        }
+        assert!(
+            AdaptiveMtpConfig {
+                threshold: 0.35,
+                min_drafts: 0
+            }
+            .validate(4)
+            .is_err()
+        );
+        assert!(
+            AdaptiveMtpConfig {
+                threshold: 0.35,
+                min_drafts: 5
+            }
+            .validate(4)
+            .is_err()
+        );
+
+        // Single request: stays above threshold for all 4 steps -> never early-exits.
+        let mut cum = [1.0_f32];
+        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.9]));
+        assert!(!should_stop_adaptive(cfg, 2, 4, &mut cum, &[0.9]));
+        assert!(!should_stop_adaptive(cfg, 3, 4, &mut cum, &[0.9]));
+        assert!(!should_stop_adaptive(cfg, 4, 4, &mut cum, &[0.1]));
+
+        // Drops below threshold at step 2: 0.5 -> 0.25 < 0.35.
+        let mut cum = [1.0_f32];
+        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.5]));
+        assert!(should_stop_adaptive(cfg, 2, 4, &mut cum, &[0.5]));
+
+        // Exact equality with threshold does not early-exit (strict `<`).
+        let mut cum = [1.0_f32];
+        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.35]));
+
+        // Respects min_drafts=2 while still accumulating step-1 confidence.
+        let min2 = AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 2,
+        };
+        let mut cum = [1.0_f32];
+        assert!(!should_stop_adaptive(min2, 1, 4, &mut cum, &[0.2]));
+        assert!((cum[0] - 0.2).abs() < 1e-6);
+        assert!(should_stop_adaptive(min2, 2, 4, &mut cum, &[0.9]));
+
+        // Group mean across 2 requests: (0.9 + 0.1)/2 = 0.5 >= 0.35 (continue),
+        // then step 2: (0.45 + 0.05)/2 = 0.25 < 0.35 (stop both uniformly).
+        let mut cum = [1.0_f32, 1.0];
+        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.9, 0.1]));
+        assert!(should_stop_adaptive(cfg, 2, 4, &mut cum, &[0.5, 0.5]));
     }
 }

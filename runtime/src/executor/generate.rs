@@ -532,8 +532,11 @@ fn mtp_rank1_finish(
             (Vec::new(), copy)
         }
     };
+    let verify_drafts = rows - 1;
     for (request, slot) in pending.requests.iter().zip(&job.drafter_slots) {
-        rank1.set_draft_proposals(request.rank1, drafter.take_proposals(*slot))?;
+        let mut proposals = drafter.take_proposals(*slot);
+        proposals.truncate(verify_drafts);
+        rank1.set_draft_proposals(request.rank1, proposals)?;
     }
     let batch1: Vec<DecodeRequest> = pending
         .requests
@@ -628,6 +631,7 @@ fn mtp_rank1_finish(
     Ok(MtpPipelineFinish {
         outcomes,
         next_drafts,
+        verified_drafts: verify_drafts,
         timing: BatchedVerifyTiming {
             rank0: pending.timing0,
             rank1: timing1,
@@ -955,7 +959,12 @@ pub fn absorb_prefill(
             target_multi: TargetMulti::Host(&chunk.multi_bf16),
         })
         .collect();
-    let absorbed = drafter.absorb_prefill_batched(&inputs)?;
+    let any_want_drafts = absorbs.iter().any(|(absorb, _)| drafts_first_round(absorb));
+    let absorbed = if any_want_drafts {
+        drafter.absorb_prefill_batched(&inputs)?
+    } else {
+        drafter.absorb_prefill_batched_no_drafts(&inputs)?
+    };
     let chaining: Vec<_> = absorbs
         .iter()
         .zip(absorbed)
@@ -1892,6 +1901,8 @@ impl PendingVerify {
 pub struct MtpPipelineFinish {
     pub outcomes: Vec<BatchedVerifyOutcome>,
     pub next_drafts: Vec<Vec<i32>>,
+    /// Uniform draft count verified by this pipelined group (`rows - 1`).
+    pub verified_drafts: usize,
     pub timing: BatchedVerifyTiming,
     /// Wall time of the device-1 work before drafting (peer copy,
     /// rank-1 step, accept, rank-1 commit).

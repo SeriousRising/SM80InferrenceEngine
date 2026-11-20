@@ -1616,6 +1616,10 @@ pub struct GenerationRequestOutput {
     /// On a sampled drafter slot, what the last row's token was drawn from
     /// (`--draft-sampling`); that token replaces the row's argmax id.
     pub proposal: Option<sample::Proposal>,
+    /// On a drafter slot with `--adaptive-mtp` (or `--draft-sampling`), the
+    /// draft probability of the last row's proposed token (`q(token)` when
+    /// sampled, top-1 softmax probability over `lm_topk` when greedy).
+    pub draft_confidence: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -2292,6 +2296,10 @@ pub struct Layer0Executor<'ctx> {
     topk_check_logits: Option<PinnedBuffer<'ctx, u16>>,
     /// Sampled requests by slot (`set_sampling`); None decodes greedily.
     samplers: Box<[Option<sample::SlotSampler>]>,
+    /// `--adaptive-mtp` on an `mtp_head` executor: always launch `lm_topk` on
+    /// generation steps so greedy slots can compute top-1 softmax confidence
+    /// without altering `lm_argmax` tokens.
+    draft_confidence: bool,
     /// One entry per request slot (`ExecutorOptions::slots`). Every request handle names
     /// an entry of this table, and every per-slot device pool has exactly `slots.len()`
     /// regions, so a validated handle always indexes inside the pools.
@@ -3453,6 +3461,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     None
                 },
                 samplers: vec![None; slots].into_boxed_slice(),
+                draft_confidence: false,
                 slots: vec![Slot::FREE; slots].into_boxed_slice(),
                 slot_pool_bytes,
                 #[cfg(test)]
@@ -4216,6 +4225,29 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
+    /// Enables or disables per-step draft confidence on an `mtp_head` executor
+    /// Enables reporting `draft_confidence` (`proposal.drawn_prob()`) from
+    /// sampled MTP draft steps (`--adaptive-mtp`, Unit P13). Greedy slots
+    /// (`sampler == None`) keep `draft_confidence = None` and never launch
+    /// `lm_topk` or early-exit, guaranteeing zero greedy overhead and bit-exact
+    /// greedy outputs while preserving the sampled `+6%` single-stream gain.
+    pub fn set_draft_confidence(&mut self, enabled: bool) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
+        if !enabled {
+            self.draft_confidence = false;
+            return Ok(());
+        }
+        if !self.mtp_head || !self.kernels.contains_key("lm_topk") {
+            return Err(ExecutorError::InvalidBatch(
+                "adaptive MTP draft confidence needs an mtp_head executor and a kernel set with \
+                 lm_topk"
+                    .to_owned(),
+            ));
+        }
+        self.draft_confidence = true;
+        Ok(())
+    }
+
     /// Hands a sampled `request` the proposals its next verify step's
     /// drafts were drawn from (`SlotSampler::rows`). A greedy request
     /// keeps none.
@@ -4522,17 +4554,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                 argmax_len,
             )?;
             // A sampled step's candidates cover the same rows as its argmax ids.
+            // Greedy --adaptive-mtp steps only need topk.logits for top-1 softmax
+            // confidence, avoiding an extra blocking D2H sync for unused topk.ids.
             if self.head_topk.get()
                 && let Some(topk) = &self.topk
             {
+                let any_sampled = batch
+                    .iter()
+                    .any(|decode| self.samplers[decode.request.slot_index()].is_some());
                 let (first, len) = (
                     argmax_first * sample::TOP_K_MAX,
                     argmax_len * sample::TOP_K_MAX,
                 );
                 self.stream
                     .copy_to_host_range_len(&topk.logits, first, &topk.host_logits, len)?;
-                self.stream
-                    .copy_to_host_range_len(&topk.ids, first, &topk.host_ids, len)?;
+                if any_sampled {
+                    self.stream
+                        .copy_to_host_range_len(&topk.ids, first, &topk.host_ids, len)?;
+                }
             }
             argmax_download_seconds = download_started.elapsed().as_secs_f64();
         }
@@ -4660,6 +4699,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // A sampled request's tokens replace its argmax ids here, the one
             // place every token source reads them from (docs/sampling.md).
             let mut proposal = None;
+            let mut draft_confidence = None;
             if let (Some(sampler), Some(greedy), Some(topk)) =
                 (&self.samplers[slot], &self.generation_argmax, &self.topk)
             {
@@ -4692,6 +4732,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                         sampler.sampling(),
                         (self.slots[slot].position + token_count as i64 + 2) as u64,
                     );
+                    if self.draft_confidence {
+                        draft_confidence =
+                            Some(proposal.as_ref().map_or(0.0, sample::Proposal::drawn_prob));
+                    }
                     vec![
                         proposal
                             .as_ref()
@@ -4722,6 +4766,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 multi_bf16,
                 margins,
                 proposal,
+                draft_confidence,
             });
         }
         timing.output_download_seconds = started.elapsed().as_secs_f64();

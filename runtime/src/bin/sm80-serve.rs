@@ -403,10 +403,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let max_batch = arguments.max_batch;
             let prefill_chunk = arguments.engine.prefill_chunk;
             let mtp = arguments.engine.mtp;
+            let adaptive_mtp = arguments.engine.adaptive_mtp_config();
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
-                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}"
+                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP drafts {mtp}, adaptive MTP {}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
+                adaptive_mtp.is_some()
             );
             let header = arguments
                 .engine
@@ -424,6 +426,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             BatchedScheduler::new(
                                 FakeBatchBackend {
                                     mtp,
+                                    adaptive_mtp,
                                     draft_sampling,
                                     mtp_pipeline: pipeline_mtp,
                                     prefill_overlap,
@@ -489,7 +492,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, overlap mixed {}, pipeline decode {}, MTP drafts {}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
+            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, overlap mixed {}, pipeline decode {}, MTP drafts {}, adaptive MTP {}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
@@ -497,6 +500,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             overlap_mixed_turns,
             arguments.pipeline_decode && config.mtp == 0,
             config.mtp,
+            config.adaptive_mtp,
             pipeline_mtp,
             rebalance_groups,
             prefix_cache
@@ -933,5 +937,138 @@ mod tests {
         // Flag order does not matter.
         let reversed = parse(&["--mock-engine", "--slots", "4", "--max-batch", "5"]);
         assert!(reversed.is_err());
+    }
+
+    #[test]
+    fn adaptive_mtp_flags_default_off_and_validate_bounds() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default.engine.adaptive_mtp);
+        assert_eq!(default.engine.adaptive_mtp_threshold, None);
+        assert_eq!(default.engine.adaptive_mtp_min_drafts, None);
+        assert_eq!(default.engine.adaptive_mtp_config(), None);
+
+        // Enabled with defaults.
+        let on = parse(&[
+            "--mock-engine",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--adaptive-mtp",
+        ])
+        .unwrap()
+        .unwrap();
+        let cfg = on.engine.adaptive_mtp_config().unwrap();
+        assert!((cfg.threshold - 0.35).abs() < 1e-6);
+        assert_eq!(cfg.min_drafts, 1);
+
+        // Explicit threshold and min_drafts.
+        let custom = parse(&[
+            "--mock-engine",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--adaptive-mtp",
+            "--adaptive-mtp-threshold",
+            "0.5",
+            "--adaptive-mtp-min-drafts",
+            "2",
+        ])
+        .unwrap()
+        .unwrap();
+        let cfg = custom.engine.adaptive_mtp_config().unwrap();
+        assert!((cfg.threshold - 0.5).abs() < 1e-6);
+        assert_eq!(cfg.min_drafts, 2);
+
+        // Threshold / min-drafts require --adaptive-mtp.
+        let err = parse(&[
+            "--mock-engine",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--adaptive-mtp-threshold",
+            "0.5",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--adaptive-mtp"), "{err}");
+        let err = parse(&[
+            "--mock-engine",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--adaptive-mtp-min-drafts",
+            "2",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--adaptive-mtp"), "{err}");
+
+        // Requires --mtp >= 2.
+        for bad_mtp in [
+            vec!["--mock-engine", "--adaptive-mtp"],
+            vec![
+                "--mock-engine",
+                "--mtp",
+                "1",
+                "--mtp-package",
+                "mtp.qep",
+                "--adaptive-mtp",
+            ],
+        ] {
+            let err = parse(&bad_mtp).err().unwrap();
+            assert!(err.contains("--mtp 2"), "{err}");
+        }
+
+        // Threshold must be strictly in (0, 1).
+        for bad in ["0", "0.0", "1", "1.0", "-0.2", "1.2", "NaN", "inf", "half"] {
+            let err = parse(&[
+                "--mock-engine",
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--adaptive-mtp",
+                "--adaptive-mtp-threshold",
+                bad,
+            ])
+            .err()
+            .unwrap();
+            assert!(err.contains("between 0 and 1"), "{bad}: {err}");
+        }
+
+        // min-drafts must be in 1..=--mtp.
+        for bad in ["0", "5", "-1"] {
+            assert!(
+                parse(&[
+                    "--mock-engine",
+                    "--mtp",
+                    "4",
+                    "--mtp-package",
+                    "mtp.qep",
+                    "--adaptive-mtp",
+                    "--adaptive-mtp-min-drafts",
+                    bad,
+                ])
+                .is_err(),
+                "min_drafts={bad}"
+            );
+        }
+        let err = parse(&[
+            "--mock-engine",
+            "--mtp",
+            "2",
+            "--mtp-package",
+            "mtp.qep",
+            "--adaptive-mtp",
+            "--adaptive-mtp-min-drafts",
+            "3",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("exceeds --mtp 2"), "{err}");
     }
 }

@@ -524,15 +524,18 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut decode_warmup_seconds = Vec::new();
     let mut decode_steady_seconds = Vec::new();
     // MTP speculative rounds (docs/mtp.md); the plain loop below runs when off.
+    let mut drafted_counts: Vec<usize> = Vec::new();
     let mut accepted_counts: Vec<usize> = Vec::new();
     let mut emitted_counts: Vec<usize> = Vec::new();
     let mut glue_seconds = 0.0f64;
     if let Some(drafter) = drafter.as_mut() {
         while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
             let current = i64::from(*generated_ids.last().expect("prefill emits one token"));
+            let round_drafts = drafts.len();
             let started = Instant::now();
             let (accepted, step) = generator.verify_round(current, &drafts, Vec::new())?;
             let verify_seconds = started.elapsed().as_secs_f64();
+            drafted_counts.push(round_drafts);
             accepted_counts.push(accepted.count);
             let remaining = arguments.max_tokens - generated_ids.len();
             let mut emitted_now = 0usize;
@@ -553,7 +556,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     generated_ids.len() - 1,
                     token,
                     accepted.count,
-                    arguments.engine.mtp
+                    round_drafts
                 );
                 if eos.contains(&(i64::from(*token))) {
                     stopped_on_eos = true;
@@ -561,8 +564,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             emitted_counts.push(emitted_now);
-            let mut entry = step_json("spec", 1 + arguments.engine.mtp, verify_seconds, &step);
+            let mut entry = step_json("spec", 1 + round_drafts, verify_seconds, &step);
             entry["drafts"] = json!(drafts);
+            entry["drafted"] = json!(round_drafts);
             entry["accepted"] = json!(accepted.count);
             entry["emitted"] = json!(accepted.emitted);
             entry["emitted_counted"] = json!(emitted_now);
@@ -631,14 +635,26 @@ fn run() -> Result<(), Box<dyn Error>> {
             decode_rank0_seconds.push(step.rank0_seconds());
             decode_rank1_seconds.push(step.rank1_seconds());
             decode_transfer_seconds.push(step.transfer_seconds());
-            println!(
-                "spec round {} accepted={} emitted={} verify_ms={:.3} round_ms={:.3}",
-                accepted_counts.len(),
-                accepted.count,
-                accepted.emitted.len(),
-                milliseconds(verify_seconds),
-                milliseconds(round_seconds),
-            );
+            if arguments.engine.adaptive_mtp {
+                println!(
+                    "spec round {} drafted={} accepted={} emitted={} verify_ms={:.3} round_ms={:.3}",
+                    accepted_counts.len(),
+                    round_drafts,
+                    accepted.count,
+                    accepted.emitted.len(),
+                    milliseconds(verify_seconds),
+                    milliseconds(round_seconds),
+                );
+            } else {
+                println!(
+                    "spec round {} accepted={} emitted={} verify_ms={:.3} round_ms={:.3}",
+                    accepted_counts.len(),
+                    accepted.count,
+                    accepted.emitted.len(),
+                    milliseconds(verify_seconds),
+                    milliseconds(round_seconds),
+                );
+            }
             if step.phases_timed {
                 let draft_wall = draft_phase.map_or(0.0, |(wall, ..)| wall);
                 // Everything the named phases do not cover: emitted-token
@@ -830,6 +846,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .collect();
             json!({
                 "drafts_per_round": arguments.engine.mtp,
+                "adaptive_mtp": arguments.engine.adaptive_mtp_config().map(|cfg| json!({
+                    "threshold": cfg.threshold,
+                    "min_drafts": cfg.min_drafts,
+                })),
                 "draft_head": arguments.engine.options.draft_head.as_str(),
                 "verify_head": "bf16",
                 "draft_vocab": draft_vocab.as_ref().map(|vocab| json!({
@@ -840,8 +860,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 })),
                 "draft_head_additional_device_bytes": draft_head_additional_device_bytes,
                 "rounds": rounds,
+                "drafted_counts": drafted_counts,
                 "accepted_counts": accepted_counts,
                 "emitted_counts": emitted_counts,
+                "mean_drafted_per_round": (rounds > 0).then(|| {
+                    drafted_counts.iter().sum::<usize>() as f64 / rounds as f64
+                }),
                 "mean_accepted_drafts": (rounds > 0).then(|| {
                     accepted_counts.iter().sum::<usize>() as f64 / rounds as f64
                 }),

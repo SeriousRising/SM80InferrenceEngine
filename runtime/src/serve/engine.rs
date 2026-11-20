@@ -19,8 +19,9 @@ use crate::executor::generate::{
     absorb_prefill,
 };
 use crate::executor::mtp::{
-    BatchedMtpDrafter, DraftNextInput, ForcedRows, MAX_DRAFTS, MtpDrafter,
-    draft_next_round_with_hook, forced_accept, forced_rows_of,
+    AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS,
+    DEFAULT_ADAPTIVE_MTP_THRESHOLD, DraftNextInput, ForcedRows, MAX_DRAFTS, MtpDrafter,
+    draft_next_round_with_hook, forced_accept, forced_rows_of, should_stop_adaptive,
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
@@ -78,6 +79,15 @@ pub struct EngineConfig {
     /// `sm80-serve --rebalance-groups`: rebalance A/B MTP pipeline groups at
     /// safe round boundaries when `|len(A) - len(B)| >= 2` (default off).
     pub rebalance_groups: bool,
+    /// `--adaptive-mtp` (Unit P13): confidence-adaptive uniform-batch MTP
+    /// early-exit (SpecDec++ / SVIP; default off).
+    pub adaptive_mtp: bool,
+    /// `--adaptive-mtp-threshold FLOAT`: cumulative draft confidence threshold
+    /// in `(0, 1)` (default 0.35; requires `--adaptive-mtp`).
+    pub adaptive_mtp_threshold: Option<f32>,
+    /// `--adaptive-mtp-min-drafts K`: minimum drafts proposed before early-exit
+    /// may trigger, `1..=--mtp` (default 1; requires `--adaptive-mtp`).
+    pub adaptive_mtp_min_drafts: Option<usize>,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -114,6 +124,9 @@ impl Default for EngineConfig {
             thinking_budget: None,
             overlap_mixed_turns: false,
             rebalance_groups: false,
+            adaptive_mtp: false,
+            adaptive_mtp_threshold: None,
+            adaptive_mtp_min_drafts: None,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -141,6 +154,9 @@ pub const ENGINE_USAGE: &str = "\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
+ --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
+ --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
+ --adaptive-mtp-min-drafts K  minimum draft tokens before adaptive early-exit (1..=--mtp, default 1; requires --adaptive-mtp)\n\
  --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
  --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16; verify stays full BF16)\n\
  --draft-vocab-size N         keep only the first N ids of --draft-vocab (default: the whole file)\n\
@@ -179,6 +195,7 @@ impl EngineConfig {
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
+            "--adaptive-mtp" => self.adaptive_mtp = true,
             "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
@@ -186,6 +203,8 @@ impl EngineConfig {
             | "--pp-split"
             | "--prefill-chunk"
             | "--mtp"
+            | "--adaptive-mtp-threshold"
+            | "--adaptive-mtp-min-drafts"
             | "--draft-head"
             | "--draft-vocab"
             | "--draft-vocab-size"
@@ -265,6 +284,28 @@ impl EngineConfig {
                     .ok()
                     .filter(|count| (1..=MAX_DRAFTS).contains(count))
                     .ok_or_else(|| format!("--mtp must be in 1..={MAX_DRAFTS}"))?
+            }
+            "--adaptive-mtp-threshold" => {
+                self.adaptive_mtp_threshold = Some(
+                    value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
+                        .ok_or_else(|| {
+                            "--adaptive-mtp-threshold must be strictly between 0 and 1".to_owned()
+                        })?,
+                )
+            }
+            "--adaptive-mtp-min-drafts" => {
+                self.adaptive_mtp_min_drafts = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|k| (1..=MAX_DRAFTS).contains(k))
+                        .ok_or_else(|| {
+                            format!("--adaptive-mtp-min-drafts must be in 1..={MAX_DRAFTS}")
+                        })?,
+                )
             }
             "--draft-head" => {
                 self.options.draft_head = match value.as_str() {
@@ -429,6 +470,23 @@ impl EngineConfig {
         if self.mtp == 0 && self.mtp_package.is_some() {
             return Err("--mtp-package without --mtp would never run".to_owned());
         }
+        if !self.adaptive_mtp && self.adaptive_mtp_threshold.is_some() {
+            return Err("--adaptive-mtp-threshold requires --adaptive-mtp".to_owned());
+        }
+        if !self.adaptive_mtp && self.adaptive_mtp_min_drafts.is_some() {
+            return Err("--adaptive-mtp-min-drafts requires --adaptive-mtp".to_owned());
+        }
+        if self.adaptive_mtp && self.mtp < 2 {
+            return Err("--adaptive-mtp requires --mtp 2 or more".to_owned());
+        }
+        if let Some(min_drafts) = self.adaptive_mtp_min_drafts
+            && min_drafts > self.mtp
+        {
+            return Err(format!(
+                "--adaptive-mtp-min-drafts {min_drafts} exceeds --mtp {}",
+                self.mtp
+            ));
+        }
         if self.options.moe_align == MoeAlign::Warp
             && self.options.moe_backend == MoeBackend::Triton
         {
@@ -491,6 +549,18 @@ impl EngineConfig {
     /// Request slots every executor is loaded with (`--slots`).
     pub fn slots(&self) -> usize {
         self.options.slots.unwrap_or(MAX_REQUESTS)
+    }
+
+    /// Confidence-adaptive MTP config when `--adaptive-mtp` is enabled, else `None`.
+    pub fn adaptive_mtp_config(&self) -> Option<AdaptiveMtpConfig> {
+        self.adaptive_mtp.then(|| AdaptiveMtpConfig {
+            threshold: self
+                .adaptive_mtp_threshold
+                .unwrap_or(DEFAULT_ADAPTIVE_MTP_THRESHOLD),
+            min_drafts: self
+                .adaptive_mtp_min_drafts
+                .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS),
+        })
     }
 }
 
@@ -750,7 +820,15 @@ pub fn load_engine(
                     format!(" pruned to {} ids ({} rows)", vocab.file_len(), vocab.len())
                 })
             );
-            Some(MtpDrafter::new(executor, host)?)
+            let mut drafter = MtpDrafter::new(executor, host)?;
+            if let Some(adaptive) = config.adaptive_mtp_config() {
+                drafter.set_adaptive_mtp(Some(adaptive))?;
+                eprintln!(
+                    "adaptive MTP: on (threshold {:.3}, min drafts {}, max drafts {})",
+                    adaptive.threshold, adaptive.min_drafts, config.mtp
+                );
+            }
+            Some(drafter)
         }
         None => None,
     };
@@ -1313,6 +1391,13 @@ pub trait BatchBackend {
         0
     }
 
+    /// Confidence-adaptive uniform-batch MTP early-exit (`--adaptive-mtp`,
+    /// Unit P13): when true, each round may propose `1..=draft_count()` drafts
+    /// uniformly across the verify group. Default off.
+    fn adaptive_mtp_enabled(&self) -> bool {
+        false
+    }
+
     /// MTP prefill chunk: steps the chunk, absorbs its rows into the
     /// slot's drafter state, and on the prompt's last chunk
     /// (`next_first == None`) with `want_drafts` drafts the first round.
@@ -1629,11 +1714,16 @@ pub struct BatchedMtpSlot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MtpAcceptanceStats {
     pub rounds: u64,
+    pub drafted_tokens: u64,
     pub accepted_drafts: u64,
     pub emitted_tokens: u64,
 }
 
 impl MtpAcceptanceStats {
+    pub fn mean_drafted_per_round(&self) -> f64 {
+        self.drafted_tokens as f64 / self.rounds.max(1) as f64
+    }
+
     pub fn mean_accepted_per_round(&self) -> f64 {
         self.accepted_drafts as f64 / self.rounds.max(1) as f64
     }
@@ -2021,6 +2111,43 @@ pub struct BatchedMtpBackend {
     rebalance_groups: bool,
 }
 
+/// Trims a verify batch's drafts and forced rows to a uniform draft count
+/// `k = min_i drafts_i.len()` when `--adaptive-mtp` is active and a boundary
+/// transition (new prefill join, group rebalance, or mixed-turn merge) mixes
+/// requests with different draft lengths. When `adaptive` is false or all
+/// requests already share the same draft length, inputs stay untouched.
+fn normalize_verify_batch<'a>(
+    inputs: &'a [(BatchedMtpSlot, i64, Vec<i32>)],
+    forced: &'a [ForcedRows],
+    adaptive: bool,
+) -> (Vec<(BatchedRequest, i64, &'a [i32])>, Vec<ForcedRows>) {
+    let uniform_k = if adaptive && !inputs.is_empty() {
+        let min_len = inputs.iter().map(|(_, _, d)| d.len()).min().unwrap_or(0);
+        let max_len = inputs.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
+        (min_len > 0 && min_len < max_len).then_some(min_len)
+    } else {
+        None
+    };
+    let verify_inputs = inputs
+        .iter()
+        .map(|(slot, current, drafts)| {
+            let slice = match uniform_k {
+                Some(k) => &drafts[..k],
+                None => drafts.as_slice(),
+            };
+            (slot.target, *current, slice)
+        })
+        .collect();
+    let verify_forced = match uniform_k {
+        Some(k) if !forced.is_empty() => forced
+            .iter()
+            .map(|rows| rows.iter().copied().filter(|(row, _)| *row <= k).collect())
+            .collect(),
+        _ => forced.to_vec(),
+    };
+    (verify_inputs, verify_forced)
+}
+
 impl BatchedMtpBackend {
     pub fn new(
         generator: BatchedGenerator<'static, 'static>,
@@ -2046,6 +2173,20 @@ impl BatchedMtpBackend {
             overlap_mixed_turns: false,
             rebalance_groups: false,
         })
+    }
+
+    /// Enables or disables confidence-adaptive uniform-batch MTP early-exit
+    /// (`--adaptive-mtp`, Unit P13). Default off keeps fixed `draft_count`.
+    pub fn with_adaptive_mtp(mut self, config: Option<AdaptiveMtpConfig>) -> Result<Self, String> {
+        if let Some(adaptive) = config {
+            adaptive
+                .validate(self.draft_count)
+                .map_err(|error| error.to_string())?;
+        }
+        self.drafter
+            .set_adaptive_mtp(config)
+            .map_err(|error| error.to_string())?;
+        Ok(self)
     }
 
     /// Enables sampled drafts (`--draft-sampling`). Default off keeps
@@ -2162,7 +2303,13 @@ impl BatchedMtpBackend {
         let counts: Vec<_> = finish
             .outcomes
             .iter()
-            .map(|outcome| (outcome.accepted.count, outcome.accepted.emitted.len()))
+            .map(|outcome| {
+                (
+                    finish.verified_drafts,
+                    outcome.accepted.count,
+                    outcome.accepted.emitted.len(),
+                )
+            })
             .collect();
         let outcomes: Vec<_> = slots
             .into_iter()
@@ -2328,6 +2475,10 @@ impl BatchBackend for BatchedMtpBackend {
 
     fn draft_count(&self) -> usize {
         self.draft_count
+    }
+
+    fn adaptive_mtp_enabled(&self) -> bool {
+        self.drafter.adaptive_mtp().is_some()
     }
 
     fn prefill_chunk_mtp(
@@ -2500,17 +2651,15 @@ impl BatchBackend for BatchedMtpBackend {
                 "cannot stage a mixed MTP batch while another MTP batch is staged",
             ));
         }
-        let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = inputs
-            .iter()
-            .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
-            .collect();
+        let (verify_inputs, verify_forced) =
+            normalize_verify_batch(inputs, forced, self.adaptive_mtp_enabled());
         let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
         let started = std::time::Instant::now();
         self.timing.round_started(started);
         match self.generator.verify_stage_overlapped_with_prefill_finish(
             Some(&mut self.drafter),
             &verify_inputs,
-            forced,
+            &verify_forced,
             self.draft_count,
         ) {
             Ok((verify, _prefill_outcomes)) => {
@@ -2542,14 +2691,16 @@ impl BatchBackend for BatchedMtpBackend {
         forced: &[ForcedRows],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = inputs
-            .iter()
-            .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
-            .collect();
+        let adaptive = self.adaptive_mtp_enabled();
+        let (verify_inputs, verify_forced) = normalize_verify_batch(inputs, forced, adaptive);
+        let verified_drafts = verify_inputs.first().map_or(0, |(_, _, d)| d.len());
         // The proposals behind each request's drafts go to its verify rows
         // (empty unless `--draft-sampling` drew them).
         for (slot, _, _) in inputs {
-            let proposals = self.drafter.take_proposals(slot.drafter);
+            let mut proposals = self.drafter.take_proposals(slot.drafter);
+            if adaptive {
+                proposals.truncate(verified_drafts);
+            }
             self.generator
                 .set_draft_proposals(slot.target, proposals)
                 .map_err(internal)?;
@@ -2558,13 +2709,14 @@ impl BatchBackend for BatchedMtpBackend {
         self.timing.round_started(verify_started);
         let (verified, verify_timing) = self
             .generator
-            .verify_step_timed(&verify_inputs, forced)
+            .verify_step_timed(&verify_inputs, &verify_forced)
             .map_err(internal)?;
         let draft_started = std::time::Instant::now();
         let next_inputs: Vec<DraftNextInput<'_>> = inputs
             .iter()
+            .zip(&verify_inputs)
             .zip(&verified)
-            .map(|((slot, _, drafts), outcome)| DraftNextInput {
+            .map(|(((slot, _, _), (_, _, drafts)), outcome)| DraftNextInput {
                 request: slot.drafter,
                 accepted: &outcome.accepted,
                 drafts,
@@ -2581,9 +2733,16 @@ impl BatchBackend for BatchedMtpBackend {
         let round_end = std::time::Instant::now();
         self.timing
             .round_ended(verify_started, draft_started, round_end, &verify_timing);
-        let counts: Vec<_> = verified
+        let counts: Vec<_> = verify_inputs
             .iter()
-            .map(|outcome| (outcome.accepted.count, outcome.accepted.emitted.len()))
+            .zip(&verified)
+            .map(|((_, _, drafts), outcome)| {
+                (
+                    drafts.len(),
+                    outcome.accepted.count,
+                    outcome.accepted.emitted.len(),
+                )
+            })
             .collect();
         let outcomes: Vec<_> = verified
             .into_iter()
@@ -2691,13 +2850,11 @@ impl BatchBackend for BatchedMtpBackend {
                 inputs: start,
                 forced: start_forced,
             } = std::mem::take(&mut by_group[usize::from(group)]);
-            let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = start
-                .iter()
-                .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
-                .collect();
+            let (verify_inputs, verify_forced) =
+                normalize_verify_batch(&start, &start_forced, self.adaptive_mtp_enabled());
             return match self
                 .generator
-                .verify_rank0_stage(&verify_inputs, &start_forced)
+                .verify_rank0_stage(&verify_inputs, &verify_forced)
             {
                 Ok(verify) => {
                     self.pipeline.stage(PendingMtpGroup {
@@ -2806,17 +2963,15 @@ impl BatchBackend for BatchedMtpBackend {
                 Err(error) => Err(internal(error)),
             };
         }
-        let start_inputs: Vec<(BatchedRequest, i64, &[i32])> = start
-            .iter()
-            .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
-            .collect();
+        let (start_inputs, start_verify_forced) =
+            normalize_verify_batch(&start, &start_forced, self.adaptive_mtp_enabled());
         let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
         match self.generator.verify_pipeline_step(
             &mut self.drafter,
             pending.verify,
             &finish_drafter_slots,
             &start_inputs,
-            &start_forced,
+            &start_verify_forced,
             self.draft_count,
         ) {
             Ok((verify, finish, step_timing)) => {
@@ -2865,6 +3020,87 @@ impl BatchBackend for BatchedMtpBackend {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_mtp_acceptance_log(
+    total_rounds: u64,
+    rounds: u64,
+    drafted: u64,
+    accepted: u64,
+    emitted: u64,
+    draft_count: usize,
+    adaptive_mtp: bool,
+    interval: &MtpTimingInterval,
+    draft: crate::executor::mtp::DraftPhaseTiming,
+) -> String {
+    let phases = interval.verify_phases.per_call_ms(interval.calls);
+    let pipeline = if interval.pipeline_calls > 0 {
+        format!(
+            "; pipeline ({} concurrent steps): step {:.2} ms, device0 {:.2} ms, \
+             device1 {:.2} ms, overlap {:.2} ms",
+            interval.pipeline_calls,
+            interval.pipeline_wall_ms_per_step(),
+            interval.pipeline_device0_ms_per_step(),
+            interval.pipeline_device1_ms_per_step(),
+            interval.pipeline_overlap_ms_per_step(),
+        )
+    } else {
+        String::new()
+    };
+    let drafted_clause = if adaptive_mtp {
+        format!(
+            ", mean drafted {:.3}/{}",
+            drafted as f64 / rounds.max(1) as f64,
+            draft_count
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "sm80-serve: batched MTP acceptance after {} request-rounds (last {}): \
+         mean accepted {:.3}/{}{drafted_clause}, mean emitted {:.3} tokens/round; \
+         per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms; \
+         verify phases ms: r0 stage {:.2}, ple gather {:.2}, dequant {:.2}, upload {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}, payload {:.2}; \
+         peer {:.2}; r1 stage {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}; \
+         argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}{pipeline}; \
+         draft phases ms: glue {:.2}, stage {:.2}, enqueue {:.2}, wait {:.2}, \
+         download {:.2}, commit {:.2}",
+        total_rounds,
+        rounds,
+        accepted as f64 / rounds.max(1) as f64,
+        draft_count,
+        emitted as f64 / rounds.max(1) as f64,
+        interval.calls,
+        rounds as f64 / interval.calls.max(1) as f64,
+        interval.verify_ms_per_call(),
+        interval.draft_ms_per_call(),
+        interval.gap_ms_per_gap(),
+        phases.rank0_stage_seconds,
+        phases.rank0_ple_gather_seconds,
+        phases.rank0_ple_dequant_seconds,
+        phases.rank0_ple_upload_seconds,
+        phases.rank0_enqueue_seconds,
+        phases.rank0_gpu_seconds,
+        phases.rank0_wait_seconds,
+        phases.rank0_payload_download_seconds,
+        phases.peer_copy_seconds,
+        phases.rank1_stage_seconds,
+        phases.rank1_enqueue_seconds,
+        phases.rank1_gpu_seconds,
+        phases.rank1_wait_seconds,
+        phases.argmax_download_seconds,
+        phases.multi_download_seconds,
+        phases.accept_seconds,
+        phases.commit_rank0_seconds,
+        phases.commit_rank1_seconds,
+        draft.glue_seconds,
+        draft.stage_seconds,
+        draft.enqueue_seconds,
+        draft.wait_seconds,
+        draft.download_seconds,
+        draft.commit_seconds,
+    )
+}
+
 impl BatchedMtpBackend {
     /// Acceptance accounting and the periodic log line, shared by the
     /// serial and pipelined round paths. `rounds` grows by the batch
@@ -2873,77 +3109,35 @@ impl BatchedMtpBackend {
     /// leading cumulative round count), and gaps only span live
     /// batches, so an idle period between batches never inflates
     /// `gap to next`.
-    fn note_acceptance(&mut self, rounds: &[(usize, usize)]) {
+    fn note_acceptance(&mut self, rounds: &[(usize, usize, usize)]) {
         let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
-        for &(accepted, emitted) in rounds {
+        for &(drafted, accepted, emitted) in rounds {
             self.stats.rounds += 1;
+            self.stats.drafted_tokens += drafted as u64;
             self.stats.accepted_drafts += accepted as u64;
             self.stats.emitted_tokens += emitted as u64;
         }
         if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
             let interval = self.timing.take_interval();
             let rounds = self.stats.rounds - self.logged_stats.rounds;
+            let drafted = self.stats.drafted_tokens - self.logged_stats.drafted_tokens;
             let accepted = self.stats.accepted_drafts - self.logged_stats.accepted_drafts;
             let emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
             self.logged_stats = self.stats;
-            let phases = interval.verify_phases.per_call_ms(interval.calls);
             let draft = self.drafter.take_round_phases().per_call_ms(interval.calls);
-            let pipeline = if interval.pipeline_calls > 0 {
-                format!(
-                    "; pipeline ({} concurrent steps): step {:.2} ms, device0 {:.2} ms, \
-                     device1 {:.2} ms, overlap {:.2} ms",
-                    interval.pipeline_calls,
-                    interval.pipeline_wall_ms_per_step(),
-                    interval.pipeline_device0_ms_per_step(),
-                    interval.pipeline_device1_ms_per_step(),
-                    interval.pipeline_overlap_ms_per_step(),
-                )
-            } else {
-                String::new()
-            };
             eprintln!(
-                "sm80-serve: batched MTP acceptance after {} request-rounds (last {}): \
-                 mean accepted {:.3}/{}, mean emitted {:.3} tokens/round; \
-                 per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms; \
-                 verify phases ms: r0 stage {:.2}, ple gather {:.2}, dequant {:.2}, upload {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}, payload {:.2}; \
-                 peer {:.2}; r1 stage {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}; \
-                 argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}{pipeline}; \
-                 draft phases ms: glue {:.2}, stage {:.2}, enqueue {:.2}, wait {:.2}, \
-                 download {:.2}, commit {:.2}",
-                self.stats.rounds,
-                rounds,
-                accepted as f64 / rounds.max(1) as f64,
-                self.draft_count,
-                emitted as f64 / rounds.max(1) as f64,
-                interval.calls,
-                rounds as f64 / interval.calls.max(1) as f64,
-                interval.verify_ms_per_call(),
-                interval.draft_ms_per_call(),
-                interval.gap_ms_per_gap(),
-                phases.rank0_stage_seconds,
-                phases.rank0_ple_gather_seconds,
-                phases.rank0_ple_dequant_seconds,
-                phases.rank0_ple_upload_seconds,
-                phases.rank0_enqueue_seconds,
-                phases.rank0_gpu_seconds,
-                phases.rank0_wait_seconds,
-                phases.rank0_payload_download_seconds,
-                phases.peer_copy_seconds,
-                phases.rank1_stage_seconds,
-                phases.rank1_enqueue_seconds,
-                phases.rank1_gpu_seconds,
-                phases.rank1_wait_seconds,
-                phases.argmax_download_seconds,
-                phases.multi_download_seconds,
-                phases.accept_seconds,
-                phases.commit_rank0_seconds,
-                phases.commit_rank1_seconds,
-                draft.glue_seconds,
-                draft.stage_seconds,
-                draft.enqueue_seconds,
-                draft.wait_seconds,
-                draft.download_seconds,
-                draft.commit_seconds,
+                "{}",
+                format_mtp_acceptance_log(
+                    self.stats.rounds,
+                    rounds,
+                    drafted,
+                    accepted,
+                    emitted,
+                    self.draft_count,
+                    self.adaptive_mtp_enabled(),
+                    &interval,
+                    draft,
+                )
             );
         }
     }
@@ -3952,11 +4146,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         &self,
     ) -> Result<(Vec<(B::Slot, i64, Vec<i32>)>, Vec<ForcedRows>), ApiError> {
         let draft_count = self.backend.draft_count();
+        let adaptive = self.backend.adaptive_mtp_enabled();
         let mut inputs = Vec::new();
         let mut forced = Vec::new();
         for request in self.requests.iter().filter(|request| request.is_decoding()) {
             let decoding = request.decoding().expect("decoding phase selected");
-            if decoding.drafts.len() != draft_count {
+            if decoding.drafts.is_empty()
+                || decoding.drafts.len() > draft_count
+                || (!adaptive && decoding.drafts.len() != draft_count)
+            {
                 return Err(ApiError::internal(
                     "decoding request has no drafts for its MTP round",
                 ));
@@ -4060,6 +4258,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         events: &mut Vec<BatchEvent>,
     ) -> Result<(), ApiError> {
         let draft_count = self.backend.draft_count();
+        let adaptive = self.backend.adaptive_mtp_enabled();
         let mut finished = Vec::new();
         let mut replaced = Vec::new();
         for (slot, outcome) in outcomes {
@@ -4122,7 +4321,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
             } else {
-                if outcome.next_drafts.len() != draft_count {
+                if outcome.next_drafts.is_empty()
+                    || outcome.next_drafts.len() > draft_count
+                    || (!adaptive && outcome.next_drafts.len() != draft_count)
+                {
                     return Err(ApiError::internal(
                         "batched MTP backend returned the wrong draft count",
                     ));
@@ -4644,6 +4846,13 @@ pub struct FakeBatchBackend {
     pub eos_token: i32,
     /// MTP drafts per round; 0 (the default) keeps plain greedy decode.
     pub mtp: usize,
+    /// `--adaptive-mtp` (Unit P13): uniform-batch confidence early-exit.
+    pub adaptive_mtp: Option<AdaptiveMtpConfig>,
+    /// Optional scripted per-step draft confidence probabilities for
+    /// deterministic `--adaptive-mtp` tests.
+    pub fake_draft_probs: Option<Vec<f32>>,
+    /// Witness: verified draft lengths of every request in each `mtp_round`.
+    pub verified_draft_lens: Vec<Vec<usize>>,
     /// `--draft-sampling` (docs/sampling.md).
     pub draft_sampling: bool,
     /// 1-indexed prefill/decode call that fails once (error-path tests).
@@ -4753,6 +4962,9 @@ impl Default for FakeBatchBackend {
         Self {
             eos_token: super::tokenizer::MOCK_EOS,
             mtp: 0,
+            adaptive_mtp: None,
+            fake_draft_probs: None,
+            verified_draft_lens: Vec::new(),
             draft_sampling: false,
             fail_prefill_on_call: None,
             fail_decode_on_call: None,
@@ -5012,6 +5224,46 @@ impl FakeBatchBackend {
             .collect();
         (drafts, Vec::new())
     }
+
+    fn fake_draft_prob(prompt: &[i64], generation: usize, step: usize) -> f32 {
+        let mut hash: u64 = 0x517c_c1b7_2722_0a95;
+        for id in prompt {
+            hash = (hash ^ (*id as u64).wrapping_add(1)).wrapping_mul(0x100_0000_0193);
+        }
+        hash ^= ((generation as u64) << 8) ^ (step as u64);
+        hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        0.15 + 0.80 * (((hash >> 32) % 100) as f32 / 99.0)
+    }
+
+    fn adaptive_draft_len(
+        adaptive: Option<AdaptiveMtpConfig>,
+        max_drafts: usize,
+        fake_draft_probs: Option<&[f32]>,
+        slots: &[(&[i64], usize, &[Proposal])],
+    ) -> usize {
+        let Some(config) = adaptive else {
+            return max_drafts;
+        };
+        let mut cum_conf = vec![1.0_f32; slots.len()];
+        for step in 1..=max_drafts {
+            let step_probs: Vec<f32> = slots
+                .iter()
+                .map(|(prompt, generation, proposals)| {
+                    if let Some(scripted) = fake_draft_probs {
+                        scripted.get(step - 1).copied().unwrap_or(1.0)
+                    } else if let Some(proposal) = proposals.get(step - 1) {
+                        proposal.drawn_prob()
+                    } else {
+                        Self::fake_draft_prob(prompt, *generation, step)
+                    }
+                })
+                .collect();
+            if should_stop_adaptive(config, step, max_drafts, &mut cum_conf, &step_probs) {
+                return step;
+            }
+        }
+        max_drafts
+    }
 }
 
 impl BatchBackend for FakeBatchBackend {
@@ -5203,6 +5455,10 @@ impl BatchBackend for FakeBatchBackend {
         self.mtp
     }
 
+    fn adaptive_mtp_enabled(&self) -> bool {
+        self.adaptive_mtp.is_some()
+    }
+
     fn prefill_chunk_mtp(
         &mut self,
         slot: Self::Slot,
@@ -5218,6 +5474,8 @@ impl BatchBackend for FakeBatchBackend {
         self.prefill_log.push((slot, token_ids.len()));
         let eos = self.eos_token;
         let drafts = self.mtp;
+        let adaptive_mtp = self.adaptive_mtp;
+        let fake_draft_probs = self.fake_draft_probs.clone();
         let draft_sampling = self.draft_sampling;
         let fake = self
             .slots
@@ -5242,12 +5500,22 @@ impl BatchBackend for FakeBatchBackend {
         fake.generation = 1;
         fake.position = fake.prompt.len() as i64 - 1;
         fake.round = 0;
-        let (drafted, proposals) = if want_drafts {
+        let (mut drafted, mut proposals) = if want_drafts {
             let sampling = fake.sampling.as_ref();
             Self::make_drafts(eos, &fake.prompt, 1, 0, drafts, sampling, draft_sampling)
         } else {
             (Vec::new(), Vec::new())
         };
+        if want_drafts && adaptive_mtp.is_some() {
+            let k = Self::adaptive_draft_len(
+                adaptive_mtp,
+                drafts,
+                fake_draft_probs.as_deref(),
+                &[(&fake.prompt, 1, &proposals)],
+            );
+            drafted.truncate(k);
+            proposals.truncate(k);
+        }
         fake.drafts = drafted.clone();
         fake.proposals = proposals;
         Ok((token, drafted))
@@ -5301,6 +5569,7 @@ impl BatchBackend for FakeBatchBackend {
         // Validate every input before mutating any slot: a round that
         // hands one request another's current token or drafts fails
         // here, exactly the cross-request mutations the tests inject.
+        let adaptive = self.adaptive_mtp;
         for (slot, current, drafts) in inputs {
             let fake = self
                 .slots
@@ -5311,34 +5580,58 @@ impl BatchBackend for FakeBatchBackend {
                     "fake backend MTP current token is not this slot's last output",
                 ));
             }
-            if drafts.len() != self.mtp || *drafts != fake.drafts {
+            let len_bad = if adaptive.is_some() {
+                drafts.is_empty() || drafts.len() > self.mtp
+            } else {
+                drafts.len() != self.mtp
+            };
+            if len_bad || *drafts != fake.drafts {
                 return Err(ApiError::internal(
                     "fake backend MTP drafts are not this slot's drafts",
                 ));
             }
         }
+        let verify_k = if adaptive.is_some() {
+            inputs.iter().map(|(_, _, d)| d.len()).min().unwrap_or(0)
+        } else {
+            self.mtp
+        };
+        self.verified_draft_lens.push(vec![verify_k; inputs.len()]);
         let eos = self.eos_token;
         let draft_count = self.mtp;
         let draft_sampling = self.draft_sampling;
-        let mut outcomes = Vec::with_capacity(inputs.len());
+        let mut verified = Vec::with_capacity(inputs.len());
+        let mut next_candidates = Vec::with_capacity(inputs.len());
         for (index, (slot, _, drafts)) in inputs.iter().enumerate() {
             let fake = self.slots.get_mut(slot).expect("validated slot");
+            let verify_drafts = &drafts[..verify_k];
             // The presented drafts are the slot's own (validated above), so its
             // proposals, when it has any, are theirs; the bonus row has none.
-            let target: Vec<i32> = (0..=draft_count)
+            let target: Vec<i32> = (0..=verify_k)
                 .map(|index| {
+                    let proposal = (index < verify_k)
+                        .then(|| fake.proposals.get(index))
+                        .flatten();
                     Self::slot_token(
                         eos,
                         &fake.prompt,
                         fake.generation + index,
                         fake.sampling.as_ref(),
-                        fake.proposals.get(index),
+                        proposal,
                     )
                 })
                 .collect();
-            let (accepted, replaced) =
-                forced_accept(drafts, &target, forced_rows_of(forced, index))
-                    .map_err(|error| ApiError::internal(error.to_string()))?;
+            let slot_forced: ForcedRows = if adaptive.is_some() && verify_k < drafts.len() {
+                forced_rows_of(forced, index)
+                    .iter()
+                    .copied()
+                    .filter(|(row, _)| *row <= verify_k)
+                    .collect()
+            } else {
+                forced_rows_of(forced, index).to_vec()
+            };
+            let (accepted, replaced) = forced_accept(verify_drafts, &target, &slot_forced)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
             fake.position += accepted.count as i64 + 1;
             fake.accepts.push(accepted.count);
             fake.generation += accepted.emitted.len();
@@ -5353,6 +5646,32 @@ impl BatchBackend for FakeBatchBackend {
                 fake.sampling.as_ref(),
                 draft_sampling,
             );
+            verified.push((*slot, accepted, replaced));
+            next_candidates.push((fake.prompt.clone(), fake.generation, next_drafts, proposals));
+        }
+        let next_k = if adaptive.is_some() {
+            let meta: Vec<(&[i64], usize, &[Proposal])> = next_candidates
+                .iter()
+                .map(|(prompt, generation, _, proposals)| {
+                    (prompt.as_slice(), *generation, proposals.as_slice())
+                })
+                .collect();
+            Self::adaptive_draft_len(
+                adaptive,
+                draft_count,
+                self.fake_draft_probs.as_deref(),
+                &meta,
+            )
+        } else {
+            draft_count
+        };
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        for ((slot, accepted, replaced), (_, _, mut next_drafts, mut proposals)) in
+            verified.into_iter().zip(next_candidates)
+        {
+            next_drafts.truncate(next_k);
+            proposals.truncate(next_k);
+            let fake = self.slots.get_mut(&slot).expect("validated slot");
             fake.drafts = next_drafts.clone();
             fake.proposals = proposals;
             outcomes.push(MtpRoundOutcome {
@@ -5530,7 +5849,12 @@ impl BatchBackend for FakeBatchBackend {
                     "fake backend MTP current token is not this slot's last output",
                 ));
             }
-            if drafts.len() != self.mtp || *drafts != fake.drafts {
+            let len_bad = if self.adaptive_mtp.is_some() {
+                drafts.is_empty() || drafts.len() > self.mtp
+            } else {
+                drafts.len() != self.mtp
+            };
+            if len_bad || *drafts != fake.drafts {
                 return Err(ApiError::internal(
                     "fake backend MTP drafts are not this slot's drafts",
                 ));
@@ -11783,5 +12107,254 @@ mod tests {
         let stock = run(false);
         let rebalanced = run(true);
         assert_eq!(rebalanced, stock);
+    }
+
+    /// Unit P13 (`--adaptive-mtp`) greedy bit-exactness and uniform-batch
+    /// invariant across serial, `--pp-pipeline-mtp`, `--rebalance-groups`,
+    /// `--overlap-mixed-turns`, and forced rows for 1, 2, and 4 requests,
+    /// including when adaptive `k` varies round-to-round across `1..=4`.
+    #[test]
+    fn adaptive_mtp_scheduler_is_bit_exact_and_uniform_across_modes() {
+        let prompts: Vec<Vec<i64>> = (0..4)
+            .map(|i| {
+                let script = recital(14 + i * 2);
+                let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+                let mut prompt = FakeBatchBackend::scripted_prompt(&reply);
+                prompt.push(3000 + i as i64);
+                prompt
+            })
+            .collect();
+
+        for count in [1usize, 2, 4] {
+            for (pipeline, rebalance, mixed) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (false, false, true),
+            ] {
+                let run = |adaptive: Option<AdaptiveMtpConfig>, probs: Option<Vec<f32>>| {
+                    let mut engine = BatchedScheduler::new(
+                        FakeBatchBackend {
+                            mtp: 4,
+                            adaptive_mtp: adaptive,
+                            fake_draft_probs: probs,
+                            mtp_pipeline: pipeline,
+                            rebalance_groups: rebalance,
+                            prefill_overlap: mixed,
+                            overlap_mixed_turns: mixed,
+                            ..FakeBatchBackend::default()
+                        },
+                        4,
+                        5,
+                        1024,
+                        vec![super::super::tokenizer::MOCK_EOS as i64],
+                    )
+                    .with_overlap_mixed_turns(mixed);
+                    for i in 0..count {
+                        engine.submit(i as u64 + 1, prompts[i].clone(), 20).unwrap();
+                    }
+                    let mut out: std::collections::BTreeMap<u64, Vec<i32>> =
+                        std::collections::BTreeMap::new();
+                    let mut events = Vec::new();
+                    let mut steps = 0;
+                    while !engine.is_idle() {
+                        events.clear();
+                        engine.step(&mut events).unwrap();
+                        for event in &events {
+                            if let BatchEvent::Token { id, token } = *event {
+                                out.entry(id).or_default().push(token);
+                            }
+                        }
+                        steps += 1;
+                        assert!(steps < 500, "scheduler must finish");
+                    }
+                    let lens = engine.backend().verified_draft_lens.clone();
+                    (out, lens)
+                };
+
+                let (fixed_out, fixed_lens) = run(None, None);
+                assert!(
+                    fixed_lens.iter().all(|row| row.iter().all(|&k| k == 4)),
+                    "default off must always verify k=4"
+                );
+
+                // Varying k across rounds (deterministic pseudo-random confidence per round).
+                let (adaptive_out, adaptive_lens) = run(
+                    Some(AdaptiveMtpConfig {
+                        threshold: 0.45,
+                        min_drafts: 1,
+                    }),
+                    None,
+                );
+                assert_eq!(
+                    adaptive_out, fixed_out,
+                    "count={count} pipeline={pipeline} rebalance={rebalance} mixed={mixed}"
+                );
+                assert!(!adaptive_lens.is_empty());
+                for row in &adaptive_lens {
+                    assert!(!row.is_empty());
+                    assert!(
+                        row.iter().all(|&k| k == row[0] && (1..=4).contains(&k)),
+                        "every verify batch must be strictly uniform: {row:?}"
+                    );
+                }
+                assert!(
+                    adaptive_lens.iter().any(|row| row[0] < 4),
+                    "early exit must trigger on at least one round: {adaptive_lens:?}"
+                );
+
+                // Scripted high confidence: never triggers early exit (always k=4).
+                let (high_out, high_lens) = run(
+                    Some(AdaptiveMtpConfig {
+                        threshold: 0.35,
+                        min_drafts: 1,
+                    }),
+                    Some(vec![0.95, 0.95, 0.95, 0.95]),
+                );
+                assert_eq!(high_out, fixed_out);
+                assert!(
+                    high_lens.iter().all(|row| row.iter().all(|&k| k == 4)),
+                    "high confidence must stay at k=4: {high_lens:?}"
+                );
+
+                // Scripted confidence dropping below 0.35 at step 2 -> every round k=2.
+                let (k2_out, k2_lens) = run(
+                    Some(AdaptiveMtpConfig {
+                        threshold: 0.35,
+                        min_drafts: 1,
+                    }),
+                    Some(vec![0.5, 0.5, 0.9, 0.9]),
+                );
+                assert_eq!(k2_out, fixed_out);
+                assert!(
+                    k2_lens.iter().all(|row| row.iter().all(|&k| k == 2)),
+                    "0.5*0.5=0.25 < 0.35 must stop every round at k=2: {k2_lens:?}"
+                );
+            }
+        }
+    }
+
+    /// Unit P13 sampled mode (`--draft-sampling` + `--adaptive-mtp`):
+    /// - Fixed-seed adaptive runs are 100% deterministic across repeated runs.
+    /// - Empirical token frequencies match the exact target distribution `p`
+    ///   when adaptive early-exit stops at `k < 4`.
+    #[test]
+    fn adaptive_mtp_sampled_preserves_target_distribution_and_seed_determinism() {
+        let prompt = FakeBatchBackend::scripted_prompt(&[
+            &[10, 11, 12],
+            &[20, 21, 22],
+            &[30, 31, 32],
+            &[40, 41, 42],
+            &[50, 51, 52],
+        ]);
+        let run_once = |seed: u64, adaptive: Option<AdaptiveMtpConfig>| {
+            let mut engine = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    draft_sampling: true,
+                    adaptive_mtp: adaptive,
+                    ..FakeBatchBackend::default()
+                },
+                2,
+                5,
+                256,
+                vec![super::super::tokenizer::MOCK_EOS as i64],
+            );
+            let sampling = Sampling {
+                temperature: 1.0,
+                seed,
+                ..Sampling::GREEDY
+            };
+            engine
+                .submit_request(GroupMember {
+                    id: 1,
+                    prompt_ids: prompt.clone(),
+                    max_tokens: 6,
+                    sampling,
+                    thinking: false,
+                })
+                .unwrap();
+            let mut tokens = Vec::new();
+            let mut events = Vec::new();
+            while !engine.is_idle() {
+                events.clear();
+                engine.step(&mut events).unwrap();
+                for event in &events {
+                    if let BatchEvent::Token { token, .. } = *event {
+                        tokens.push(token);
+                    }
+                }
+            }
+            (tokens, engine.backend().verified_draft_lens.clone())
+        };
+
+        let adaptive = Some(AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 1,
+        });
+        // Fixed-seed determinism.
+        let (first, lens1) = run_once(42, adaptive);
+        let (second, lens2) = run_once(42, adaptive);
+        assert_eq!(first, second);
+        assert_eq!(lens1, lens2);
+        assert!(
+            lens1.iter().any(|row| row[0] < 4),
+            "sampled adaptive early-exit must trigger: {lens1:?}"
+        );
+
+        // Distribution check across 4,000 seeds on reply token 2 (candidates [30, 31, 32]
+        // with logits [1.0, 0.5, 0.0]): adaptive and fixed must match exact softmax of p.
+        let weights = [1.0_f64.exp(), 0.5_f64.exp(), 0.0_f64.exp()];
+        let total: f64 = weights.iter().sum();
+        let expected = [weights[0] / total, weights[1] / total, weights[2] / total];
+        let mut counts = [0u32; 3];
+        let trials = 4_000u64;
+        for seed in 0..trials {
+            let (tokens, _) = run_once(seed, adaptive);
+            match tokens[2] {
+                30 => counts[0] += 1,
+                31 => counts[1] += 1,
+                32 => counts[2] += 1,
+                other => panic!("unexpected token {other}"),
+            }
+        }
+        for i in 0..3 {
+            let observed = counts[i] as f64 / trials as f64;
+            assert!(
+                (observed - expected[i]).abs() < 0.025,
+                "token {}: observed {observed:.4} vs expected {:.4}",
+                30 + i,
+                expected[i]
+            );
+        }
+    }
+
+    /// `--phase-timing` / periodic acceptance log includes average drafted length
+    /// when `--adaptive-mtp` is active and leaves the default-off format untouched.
+    #[test]
+    fn phase_timing_log_reports_mean_drafted_when_adaptive_mtp_is_active() {
+        let interval = MtpTimingInterval {
+            calls: 10,
+            verify_seconds: 0.1,
+            draft_seconds: 0.05,
+            gap_seconds: 0.01,
+            gaps: 9,
+            ..MtpTimingInterval::default()
+        };
+        let draft = crate::executor::mtp::DraftPhaseTiming::default();
+        let off = format_mtp_acceptance_log(256, 256, 1024, 512, 768, 4, false, &interval, draft);
+        assert!(
+            !off.contains("mean drafted"),
+            "default-off log must stay unchanged: {off}"
+        );
+        assert!(off.contains("mean accepted 2.000/4, mean emitted 3.000 tokens/round"));
+
+        let on = format_mtp_acceptance_log(256, 256, 640, 512, 768, 4, true, &interval, draft);
+        assert!(
+            on.contains(
+                "mean accepted 2.000/4, mean drafted 2.500/4, mean emitted 3.000 tokens/round"
+            ),
+            "adaptive log must include mean drafted length: {on}"
+        );
     }
 }
