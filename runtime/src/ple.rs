@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::execution_package::{DType, ValidatedPackage};
 use crate::executor::e1::f32_to_bf16;
-use crate::host_tensors::HostTensors;
+use crate::host_tensors::{HostTensorRef, HostTensors};
 use crate::reference::{decode_bf16, decode_fp8_e4m3};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,12 +60,31 @@ impl NgramHash {
     /// One request's ids, `[tokens.len(), heads]` row-major. `context` holds the
     /// `context_len()` tokens before `tokens[0]`, oldest first.
     pub fn ids(&self, tokens: &[i64], context: &[i64]) -> Vec<i64> {
+        let mut ids = Vec::with_capacity(tokens.len() * self.heads());
+        self.ids_into(tokens, context, &mut ids);
+        ids
+    }
+
+    /// Appends one request's ids into `out` without per-token heap allocations.
+    pub fn ids_into(&self, tokens: &[i64], context: &[i64], out: &mut Vec<i64>) {
         let context_len = self.context_len();
         assert_eq!(context.len(), context_len, "n-gram context length");
-        let heads_per_ngram = self.heads() / context_len;
-        let mut ids = Vec::with_capacity(tokens.len() * self.heads());
+        let heads = self.heads();
+        let heads_per_ngram = heads / context_len;
+        out.reserve(tokens.len() * heads);
+        let mut stack = [0i64; 64];
+        let mut heap = if heads > stack.len() {
+            vec![0i64; heads]
+        } else {
+            Vec::new()
+        };
+        let mixed = if heads <= stack.len() {
+            &mut stack[..heads]
+        } else {
+            &mut heap[..]
+        };
         for (position, &token) in tokens.iter().enumerate() {
-            let mut mixed = vec![token.wrapping_mul(self.multipliers[0]); self.heads()];
+            mixed.fill(token.wrapping_mul(self.multipliers[0]));
             let mut crossed = false;
             for shift in 1..=context_len {
                 let mut candidate = if position >= shift {
@@ -85,11 +104,10 @@ impl NgramHash {
                     }
                 }
             }
-            for (head, value) in mixed.into_iter().enumerate() {
-                ids.push(value.rem_euclid(self.sizes[head]) + self.offsets[head]);
+            for (head, &value) in mixed.iter().enumerate() {
+                out.push(value.rem_euclid(self.sizes[head]) + self.offsets[head]);
             }
         }
-        ids
     }
 
     /// The context after accepting `accepted`, oldest first.
@@ -107,7 +125,7 @@ pub struct PleHost {
     /// gives the same bits as computing it per value.
     bf16: [u16; 256],
     host: Arc<HostTensors>,
-    shards: Vec<String>,
+    shards: Vec<HostTensorRef>,
     shard_rows: usize,
     row_bytes: usize,
 }
@@ -172,7 +190,10 @@ impl PleHost {
             } else if shape[1] as usize != row_bytes || shape[0] as usize > shard_rows {
                 return Err(format!("{} breaks the equal-shard layout", descriptor.name));
             }
-            shards.push(descriptor.name.clone());
+            let tensor_ref = host
+                .tensor_ref(&descriptor.name)
+                .ok_or_else(|| format!("missing host tensor ref {}", descriptor.name))?;
+            shards.push(tensor_ref);
         }
         if shards.is_empty() {
             return Err(format!(
@@ -197,14 +218,14 @@ impl PleHost {
         self.row_bytes
     }
 
+    #[inline]
     pub fn row(&self, id: i64) -> Result<&[u8], String> {
         let id = usize::try_from(id).map_err(|_| format!("negative PLE row {id}"))?;
         let (shard, row) = (id / self.shard_rows, id % self.shard_rows);
         let bytes = self
             .shards
             .get(shard)
-            .and_then(|name| self.host.get(name))
-            .map(|(_, bytes)| bytes)
+            .map(|&tensor_ref| self.host.bytes_at(tensor_ref))
             .filter(|bytes| (row + 1) * self.row_bytes <= bytes.len())
             .ok_or_else(|| format!("PLE row {id} is outside the table"))?;
         Ok(&bytes[row * self.row_bytes..(row + 1) * self.row_bytes])
@@ -242,6 +263,21 @@ impl PleHost {
         }
     }
 
+    /// Fused gather + BF16 dequantization directly into `out`, bit-identical
+    /// to [`Self::gather`] followed by [`Self::dequantize`].
+    pub fn gather_dequant_into(&self, ids: &[i64], out: &mut [u16]) -> Result<(), String> {
+        if out.len() != ids.len() * self.row_bytes {
+            return Err("PLE gather buffer has the wrong length".to_owned());
+        }
+        for (target, &id) in out.chunks_exact_mut(self.row_bytes).zip(ids) {
+            let src = self.row(id)?;
+            for (dst, &byte) in target.iter_mut().zip(src) {
+                *dst = self.bf16[usize::from(byte)];
+            }
+        }
+        Ok(())
+    }
+
     /// One request's embeddings `[tokens, heads * row_bytes]` as f32, i.e. FP8 value times scale.
     pub fn embeddings(&self, tokens: &[i64], context: &[i64]) -> Result<Vec<f32>, String> {
         let mut values = Vec::with_capacity(tokens.len() * self.hash.heads() * self.row_bytes);
@@ -259,6 +295,7 @@ impl PleHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn ngram_ids_match_the_numpy_golden_case() {
@@ -276,5 +313,113 @@ mod tests {
         );
         assert_eq!(hash.advance(&[1, 2], &[3]), [2, 3]);
         assert_eq!(hash.advance(&[1, 2], &[3, 7, 5]), [7, 5]);
+    }
+
+    #[test]
+    fn ids_into_edge_cases_and_heap_fallback() {
+        let hash = NgramHash::new(
+            vec![3, 5, 7],
+            vec![101, 103, 107, 109],
+            vec![0, 101, 204, 311],
+            999,
+        )
+        .unwrap();
+        // Empty tokens appends nothing.
+        let mut out = vec![42];
+        hash.ids_into(&[], &[1, 2], &mut out);
+        assert_eq!(out, [42]);
+        // Single token and multi-token append to non-empty buffer.
+        let one = hash.ids(&[12], &[1, 2]);
+        hash.ids_into(&[12], &[1, 2], &mut out);
+        assert_eq!(out[0], 42);
+        assert_eq!(&out[1..], one.as_slice());
+
+        // >64 heads exercises the heap fallback path and matches manual modulo arithmetic.
+        let heads = 70usize;
+        let big = NgramHash::new(
+            vec![3, 5, 7],
+            vec![101; heads],
+            (0..heads).map(|i| (i * 101) as i64).collect(),
+            999,
+        )
+        .unwrap();
+        let got = big.ids(&[12, 999, 45], &[1, 2]);
+        assert_eq!(got.len(), 3 * heads);
+        let mut appended = vec![7];
+        big.ids_into(&[12, 999, 45], &[1, 2], &mut appended);
+        assert_eq!(&appended[1..], got.as_slice());
+    }
+
+    #[test]
+    fn fused_gather_dequant_matches_serial_bit_for_bit() {
+        use crate::execution_package::{HostTensorDescriptor, Layout, sha256};
+        use std::num::NonZeroU64;
+
+        let dir = std::env::temp_dir().join(format!("sm80-ple-fused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let row_bytes = 16usize;
+        let shard_rows = 64usize;
+        let shard0: Vec<u8> = (0..(shard_rows * row_bytes))
+            .map(|i| ((i * 37 + 11) % 256) as u8)
+            .collect();
+        let shard1: Vec<u8> = (0..(shard_rows * row_bytes))
+            .map(|i| ((i * 53 + 29) % 256) as u8)
+            .collect();
+        std::fs::write(dir.join("s0.bin"), &shard0).unwrap();
+        std::fs::write(dir.join("s1.bin"), &shard1).unwrap();
+        let make_desc = |name: &str, file: &str, data: &[u8]| HostTensorDescriptor {
+            name: name.to_owned(),
+            dtype: DType::Fp8E4m3,
+            shape: vec![
+                NonZeroU64::new(shard_rows as u64).unwrap(),
+                NonZeroU64::new(row_bytes as u64).unwrap(),
+            ],
+            layout: Layout::RowMajor,
+            file: file.to_owned(),
+            offset: 0,
+            byte_length: data.len() as u64,
+            sha256: sha256(data),
+        };
+        let host = Arc::new(
+            HostTensors::open(
+                &[
+                    make_desc("s0", "s0.bin", &shard0),
+                    make_desc("s1", "s1.bin", &shard1),
+                ],
+                &dir,
+            )
+            .unwrap(),
+        );
+        let scale = 0.125f32;
+        let ple = PleHost {
+            hash: NgramHash::new(vec![3, 5], vec![128], vec![0], 0).unwrap(),
+            scale,
+            bf16: std::array::from_fn(|b| f32_to_bf16(decode_fp8_e4m3(b as u8) * scale)),
+            shards: vec![
+                host.tensor_ref("s0").unwrap(),
+                host.tensor_ref("s1").unwrap(),
+            ],
+            host,
+            shard_rows,
+            row_bytes,
+        };
+        for count in [0usize, 1, 17, 127, 128, 129, 333] {
+            let ids: Vec<i64> = (0..count).map(|i| ((i * 19 + 7) % 128) as i64).collect();
+            let mut fp8 = vec![0u8; count * row_bytes];
+            let mut expected = vec![0u16; count * row_bytes];
+            ple.gather(&ids, &mut fp8).unwrap();
+            ple.dequantize(&fp8, &mut expected);
+            let mut got = vec![0u16; count * row_bytes];
+            ple.gather_dequant_into(&ids, &mut got).unwrap();
+            assert_eq!(got, expected, "count={count}");
+        }
+        // Out-of-bounds and negative ids return Err.
+        for bad_id in [-1i64, 999] {
+            let mut bad_ids = vec![0i64; 16];
+            bad_ids[7] = bad_id;
+            let mut out = vec![0u16; 16 * row_bytes];
+            assert!(ple.gather_dequant_into(&bad_ids, &mut out).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

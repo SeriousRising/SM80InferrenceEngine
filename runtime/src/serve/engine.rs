@@ -137,7 +137,8 @@ pub const ENGINE_USAGE: &str = "\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
  --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
- --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
+ --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
+ --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)";
 
 impl EngineConfig {
     /// Consumes one engine flag (and its value, if any) from `args`.
@@ -154,6 +155,7 @@ impl EngineConfig {
             "--phase-timing" => self.phase_timing = true,
             "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
             "--shared-int8" => self.options.shared_int8 = true,
+            "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
