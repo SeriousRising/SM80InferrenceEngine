@@ -1,11 +1,209 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::cublaslt::{CublasLt, Handle, Plan};
-use super::{Context, CudaError, DeviceBuffer, Resource, Result, Stream};
+use serde_json::{Value, json};
+
+use super::cublaslt::{Algorithm, Candidate, CublasLt, Handle, Plan};
+use super::{CaptureStatus, Context, CudaError, DeviceBuffer, Resource, Result, Stream};
+
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Static cuBLASLt tuning table format identifier (`--cublaslt-tuning` / `--save-cublaslt-tuning`).
+pub const CUBLASLT_TUNING_FORMAT: &str = "sm80-cublaslt-tuning/v1";
+/// Fixed matmul descriptor configuration encoded by [`Blas::gemm_bf16`]:
+/// `COMPUTE_32F`, `R_32F` scale, `R_16BF` operands, `OP_T`/`OP_N`.
+pub const CUBLASLT_COMPUTE_MODE: &str = "bf16_f32acc_tn";
+
+/// Startup autotuning bounds (Unit P23): fast, bounded search executed ONCE before `/health`.
+const STARTUP_AUTOTUNE_MAX_CANDIDATES: usize = 16;
+const STARTUP_AUTOTUNE_WARMUP: usize = 2;
+const STARTUP_AUTOTUNE_ITERS: usize = 5;
+/// Huge shapes (e.g. `lm_head`, `n >= 65536`) trim candidates and iters further.
+const STARTUP_AUTOTUNE_HUGE_N: u32 = 65_536;
+const STARTUP_AUTOTUNE_HUGE_MAX_CANDIDATES: usize = 8;
+const STARTUP_AUTOTUNE_HUGE_WARMUP: usize = 1;
+const STARTUP_AUTOTUNE_HUGE_ITERS: usize = 3;
+
+/// Timing and algorithm summary returned by [`Blas::autotune_shape`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutotuneRecord {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub algorithm: [u64; 8],
+    pub workspace_bytes: usize,
+    pub tested_candidates: usize,
+    pub heuristic_us: f64,
+    pub best_us: f64,
+    pub best_index: usize,
+    pub speedup: f64,
+}
+
+/// One serialized cuBLASLt algorithm entry with compatibility metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CublasLtAlgoEntry {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub compute_mode: String,
+    pub cublaslt_version: u64,
+    pub sm_major: i32,
+    pub sm_minor: i32,
+    pub algo_data: [u64; 8],
+    pub workspace_bytes: usize,
+}
+
+/// Static JSON table of pre-tuned cuBLASLt BF16 GEMM algorithms (`--cublaslt-tuning`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CublasLtTuning {
+    pub entries: Vec<CublasLtAlgoEntry>,
+}
+
+/// Outcome of loading a [`CublasLtTuning`] table into [`Blas`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CublasLtLoadReport {
+    pub loaded: usize,
+    pub skipped_metadata: usize,
+    pub skipped_check: usize,
+}
+
+impl CublasLtTuning {
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let root: Value = serde_json::from_str(text).map_err(|source| source.to_string())?;
+        if root.get("format").and_then(Value::as_str) != Some(CUBLASLT_TUNING_FORMAT) {
+            return Err(format!(
+                "unsupported cuBLASLt tuning table format (expected {CUBLASLT_TUNING_FORMAT:?})"
+            ));
+        }
+        let raw_entries = root
+            .get("entries")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "entries must be an array".to_owned())?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for (idx, entry) in raw_entries.iter().enumerate() {
+            let positive_u32 = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| format!("entry[{idx}].{key} must be a positive u32"))
+            };
+            let i32_field = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_i64)
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| format!("entry[{idx}].{key} must be an i32"))
+            };
+            let m = positive_u32("m")?;
+            let n = positive_u32("n")?;
+            let k = positive_u32("k")?;
+            let compute_mode = entry
+                .get("compute_mode")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("entry[{idx}].compute_mode must be a nonempty string"))?
+                .to_owned();
+            let cublaslt_version = entry
+                .get("cublaslt_version")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("entry[{idx}].cublaslt_version must be a u64"))?;
+            let sm_major = i32_field("sm_major")?;
+            let sm_minor = i32_field("sm_minor")?;
+            let raw_algo = entry
+                .get("algo_data")
+                .and_then(Value::as_array)
+                .filter(|arr| arr.len() == 8)
+                .ok_or_else(|| format!("entry[{idx}].algo_data must be an array of 8 u64s"))?;
+            let mut algo_data = [0_u64; 8];
+            for (word_idx, word) in raw_algo.iter().enumerate() {
+                algo_data[word_idx] = word.as_u64().ok_or_else(|| {
+                    format!("entry[{idx}].algo_data[{word_idx}] must be an unsigned 64-bit integer")
+                })?;
+            }
+            let workspace_bytes = match entry.get("workspace_bytes") {
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| format!("entry[{idx}].workspace_bytes must be a usize"))?,
+                None => 0,
+            };
+            entries.push(CublasLtAlgoEntry {
+                m,
+                n,
+                k,
+                compute_mode,
+                cublaslt_version,
+                sm_major,
+                sm_minor,
+                algo_data,
+                workspace_bytes,
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn to_json(&self) -> String {
+        let value = json!({
+            "format": CUBLASLT_TUNING_FORMAT,
+            "entries": self.entries.iter().map(|entry| json!({
+                "m": entry.m,
+                "n": entry.n,
+                "k": entry.k,
+                "compute_mode": entry.compute_mode,
+                "cublaslt_version": entry.cublaslt_version,
+                "sm_major": entry.sm_major,
+                "sm_minor": entry.sm_minor,
+                "algo_data": entry.algo_data,
+                "workspace_bytes": entry.workspace_bytes,
+            })).collect::<Vec<_>>(),
+        });
+        serde_json::to_string_pretty(&value).expect("JSON values serialize") + "\n"
+    }
+
+    /// Atomically writes the serialized tuning table to `path` via a sibling temporary file and
+    /// rename, cleaning up the temporary file if any step fails.
+    pub fn write_atomic(&self, path: &Path) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".cublaslt-tuning.{}.{seq}.tmp", std::process::id()));
+        let json_text = self.to_json();
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(json_text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        result
+    }
+
+    /// Merges entries from `other`, deduplicating by `(m, n, k)` (keeping later entries) and
+    /// sorting deterministically by `(m, n, k)`.
+    pub fn merge(&mut self, other: Self) {
+        let mut by_shape: BTreeMap<[u32; 3], CublasLtAlgoEntry> = BTreeMap::new();
+        for entry in self.entries.drain(..).chain(other.entries) {
+            by_shape.insert([entry.m, entry.n, entry.k], entry);
+        }
+        self.entries = by_shape.into_values().collect();
+    }
+}
 
 /// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
 pub struct Blas<'ctx> {
@@ -34,16 +232,22 @@ impl<'ctx> Blas<'ctx> {
         })
     }
 
-    /// Enqueues row-major `y[m,n] = x[m,k] * w[n,k]^T` on `stream`. Descriptors and the heuristic's
-    /// algorithm are cached per shape, so only the first call for a shape queries the heuristic.
-    /// Capture safety: that first call (descriptor creation plus heuristic query) is illegal
-    /// during stream capture, so a shape must run eagerly once before it is captured; with a
-    /// cached plan and the caller's fixed workspace the matmul enqueue itself is capturable.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemm_bf16(
-        &self,
-        stream: &Stream<'ctx>,
-        workspace: &DeviceBuffer<'ctx, u8>,
+    /// Reports the runtime `cublasLtGetVersion()` value (or 0 if the symbol is absent).
+    pub fn cublaslt_version(&self) -> u64 {
+        self.library.version()
+    }
+
+    /// Whether a plan for `(m, n, k)` is already cached (from static JSON or startup tuning).
+    pub fn has_plan(&self, m: u32, n: u32, k: u32) -> bool {
+        self.plans.borrow().contains_key(&[m, n, k])
+    }
+
+    /// Number of cached `(m, n, k)` plans currently held by this instance.
+    pub fn cached_plan_count(&self) -> usize {
+        self.plans.borrow().len()
+    }
+
+    fn validate_buffers(
         x: &DeviceBuffer<'ctx, u16>,
         w: &DeviceBuffer<'ctx, u16>,
         y: &DeviceBuffer<'ctx, u16>,
@@ -51,7 +255,6 @@ impl<'ctx> Blas<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<()> {
-        self.context.make_current()?;
         if m == 0 || n == 0 || k == 0 {
             return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero"));
         }
@@ -71,6 +274,35 @@ impl<'ctx> Blas<'ctx> {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Enqueues row-major `y[m,n] = x[m,k] * w[n,k]^T` on `stream`. Descriptors and the selected
+    /// algorithm are cached per shape.
+    ///
+    /// **Unit P23 startup-only invariant:** `gemm_bf16` NEVER runs candidate benchmarking or
+    /// timing events during serving. Any pre-populated plan (from [`Self::load_tuning`] or
+    /// [`Self::autotune_shape`]) is an `O(1)` HashMap hit; any cache miss falls back immediately
+    /// to `heuristic[0]` via `cublasLtMatmulAlgoGetHeuristic(..., 1, ...)`.
+    ///
+    /// Capture safety: that first call (descriptor creation plus heuristic query) is illegal
+    /// during stream capture, so a shape must be pre-populated or run eagerly once before it is
+    /// captured; with a cached plan and the caller's fixed workspace the matmul enqueue itself is
+    /// capturable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        Self::validate_buffers(x, w, y, m, n, k)?;
         let key = [m, n, k];
         if !self.plans.borrow().contains_key(&key) {
             let plan = self
@@ -104,6 +336,361 @@ impl<'ctx> Blas<'ctx> {
             Resource::Device(Rc::clone(&workspace.allocation)),
         ]);
         Ok(())
+    }
+
+    /// Startup-only per-shape autotuning (Unit P23): enumerates up to 16 candidates (8 for
+    /// `n >= 65536`), including FP32-accumulated split-K `[2, 4]` variants for thin/deep decode
+    /// shapes, benchmarks them on `stream`, caches the winning plan for `(m, n, k)`, and returns
+    /// its [`AutotuneRecord`]. Called ONLY at executor startup, never during serving.
+    #[allow(clippy::too_many_arguments)]
+    pub fn autotune_shape(
+        &mut self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<AutotuneRecord> {
+        self.context.make_current()?;
+        Self::validate_buffers(x, w, y, m, n, k)?;
+        let x_ptr = x.allocation.pointer.get();
+        let w_ptr = w.allocation.pointer.get();
+        let y_ptr = y.allocation.pointer.get();
+        if y_ptr == x_ptr || y_ptr == w_ptr {
+            return Err(CudaError::InvalidLaunch(
+                "cuBLASLt startup autotuning requires non-aliased output buffer",
+            ));
+        }
+        if stream.capture_status()? != CaptureStatus::None {
+            return Err(CudaError::InvalidLaunch(
+                "cuBLASLt startup autotuning cannot run during CUDA stream capture",
+            ));
+        }
+
+        let huge = n >= STARTUP_AUTOTUNE_HUGE_N;
+        let (max_candidates, warmup, iters) = if huge {
+            (
+                STARTUP_AUTOTUNE_HUGE_MAX_CANDIDATES,
+                STARTUP_AUTOTUNE_HUGE_WARMUP,
+                STARTUP_AUTOTUNE_HUGE_ITERS,
+            )
+        } else {
+            (
+                STARTUP_AUTOTUNE_MAX_CANDIDATES,
+                STARTUP_AUTOTUNE_WARMUP,
+                STARTUP_AUTOTUNE_ITERS,
+            )
+        };
+        let (mut plan, candidates) = self.library.plan_candidates(
+            self.handle,
+            m,
+            n,
+            k,
+            workspace.byte_len(),
+            max_candidates,
+        )?;
+        let benchmarked = self.benchmark_candidates(
+            stream,
+            &plan,
+            &candidates,
+            workspace,
+            x,
+            w,
+            y,
+            m,
+            n,
+            k,
+            warmup,
+            iters,
+        );
+        match benchmarked {
+            Ok((winner, record)) => {
+                plan.set_candidate(winner);
+                if let Some(previous) = self.plans.get_mut().insert([m, n, k], plan) {
+                    let _ = self.library.destroy_plan(&previous);
+                }
+                Ok(record)
+            }
+            Err(error) => {
+                let _ = self.library.destroy_plan(&plan);
+                Err(error)
+            }
+        }
+    }
+
+    /// Loads and validates static JSON tuning entries into the plan cache. Entries whose metadata
+    /// (`compute_mode`, `cublaslt_version`, `sm_major`, `sm_minor`) disagrees with this runtime or
+    /// that fail `cublasLtMatmulAlgoCheck` / `workspace_limit` are skipped gracefully with a
+    /// diagnostic log message.
+    pub fn load_tuning(
+        &mut self,
+        tuning: &CublasLtTuning,
+        workspace_limit: usize,
+    ) -> Result<CublasLtLoadReport> {
+        self.context.make_current()?;
+        let info = self.context.device_info();
+        let runtime_version = self.library.version();
+        let mut report = CublasLtLoadReport::default();
+
+        for entry in &tuning.entries {
+            if entry.m == 0 || entry.n == 0 || entry.k == 0 {
+                eprintln!(
+                    "cublaslt-tuning: skipping shape=[{},{},{}]: dimensions must be nonzero",
+                    entry.m, entry.n, entry.k
+                );
+                report.skipped_metadata += 1;
+                continue;
+            }
+            if entry.compute_mode != CUBLASLT_COMPUTE_MODE {
+                eprintln!(
+                    "cublaslt-tuning: skipping shape=[{},{},{}]: compute_mode mismatch (file={}, runtime={})",
+                    entry.m, entry.n, entry.k, entry.compute_mode, CUBLASLT_COMPUTE_MODE
+                );
+                report.skipped_metadata += 1;
+                continue;
+            }
+            if entry.sm_major != info.compute_capability_major
+                || entry.sm_minor != info.compute_capability_minor
+            {
+                eprintln!(
+                    "cublaslt-tuning: skipping shape=[{},{},{}]: SM mismatch (file=sm_{}{}, runtime=sm_{}{})",
+                    entry.m,
+                    entry.n,
+                    entry.k,
+                    entry.sm_major,
+                    entry.sm_minor,
+                    info.compute_capability_major,
+                    info.compute_capability_minor
+                );
+                report.skipped_metadata += 1;
+                continue;
+            }
+            if runtime_version == 0 || entry.cublaslt_version != runtime_version {
+                eprintln!(
+                    "cublaslt-tuning: skipping shape=[{},{},{}]: cuBLASLt version mismatch (file={}, runtime={})",
+                    entry.m, entry.n, entry.k, entry.cublaslt_version, runtime_version
+                );
+                report.skipped_metadata += 1;
+                continue;
+            }
+            let algorithm = Algorithm {
+                data: entry.algo_data,
+            };
+            match self.library.plan_with_algorithm(
+                self.handle,
+                entry.m,
+                entry.n,
+                entry.k,
+                algorithm,
+                workspace_limit,
+            )? {
+                Some(plan) => {
+                    if let Some(previous) = self
+                        .plans
+                        .get_mut()
+                        .insert([entry.m, entry.n, entry.k], plan)
+                    {
+                        let _ = self.library.destroy_plan(&previous);
+                    }
+                    report.loaded += 1;
+                }
+                None => {
+                    eprintln!(
+                        "cublaslt-tuning: skipping shape=[{},{},{}]: cublasLtMatmulAlgoCheck rejected algorithm or workspace exceeded {}B",
+                        entry.m, entry.n, entry.k, workspace_limit
+                    );
+                    report.skipped_check += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Exports all cached plans in deterministic `(m, n, k)` order with runtime metadata.
+    pub fn export_tuning(&self) -> CublasLtTuning {
+        let info = self.context.device_info();
+        let cublaslt_version = self.library.version();
+        let plans = self.plans.borrow();
+        let mut keys: Vec<[u32; 3]> = plans.keys().copied().collect();
+        keys.sort_unstable();
+        let entries = keys
+            .into_iter()
+            .map(|key| {
+                let plan = &plans[&key];
+                CublasLtAlgoEntry {
+                    m: key[0],
+                    n: key[1],
+                    k: key[2],
+                    compute_mode: CUBLASLT_COMPUTE_MODE.to_owned(),
+                    cublaslt_version,
+                    sm_major: info.compute_capability_major,
+                    sm_minor: info.compute_capability_minor,
+                    algo_data: plan.algorithm().data,
+                    workspace_bytes: plan.workspace_bytes,
+                }
+            })
+            .collect();
+        CublasLtTuning { entries }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn benchmark_candidates(
+        &self,
+        stream: &Stream<'ctx>,
+        plan: &Plan,
+        candidates: &[Candidate],
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<(Candidate, AutotuneRecord)> {
+        let x_ptr = x.allocation.pointer.get();
+        let w_ptr = w.allocation.pointer.get();
+        let y_ptr = y.allocation.pointer.get();
+        let ws_ptr = workspace.allocation.pointer.get();
+        let ws_bytes = workspace.byte_len();
+        let stream_handle = stream.inner.handle.get();
+        let retain_buffers = || {
+            stream.inner.submit([
+                Resource::Device(Rc::clone(&x.allocation)),
+                Resource::Device(Rc::clone(&w.allocation)),
+                Resource::Device(Rc::clone(&y.allocation)),
+                Resource::Device(Rc::clone(&workspace.allocation)),
+            ]);
+        };
+        let mut tested = 0usize;
+        let mut h0_us: Option<f64> = None;
+        let mut best: Option<(usize, f64)> = None;
+        let mut needs_sync = false;
+
+        let loop_result = (|| -> Result<()> {
+            for (index, candidate) in candidates.iter().enumerate() {
+                let mut ok = true;
+                let mut retained_warmup = false;
+                for _ in 0..warmup {
+                    if self
+                        .library
+                        .matmul_algorithm(
+                            self.handle,
+                            plan,
+                            &candidate.algorithm,
+                            w_ptr,
+                            x_ptr,
+                            y_ptr,
+                            ws_ptr,
+                            ws_bytes,
+                            stream_handle,
+                        )
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if !retained_warmup {
+                        retain_buffers();
+                        retained_warmup = true;
+                        needs_sync = true;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let start = stream.record_event()?;
+                let mut retained_iters = false;
+                for _ in 0..iters {
+                    if self
+                        .library
+                        .matmul_algorithm(
+                            self.handle,
+                            plan,
+                            &candidate.algorithm,
+                            w_ptr,
+                            x_ptr,
+                            y_ptr,
+                            ws_ptr,
+                            ws_bytes,
+                            stream_handle,
+                        )
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if !retained_iters {
+                        retain_buffers();
+                        retained_iters = true;
+                        needs_sync = true;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let end = stream.record_event()?;
+                end.synchronize()?;
+                needs_sync = false;
+                let elapsed_ms = start.elapsed_time(&end)?;
+                let avg_us = f64::from(elapsed_ms) * 1000.0 / (iters as f64);
+                tested += 1;
+                if avg_us.is_finite() && avg_us > 0.0 {
+                    if index == 0 {
+                        h0_us = Some(avg_us);
+                    }
+                    // Strict `<` breaks ties in favor of lower index / heuristic[0].
+                    if best.is_none_or(|(_, best_us)| avg_us < best_us) {
+                        best = Some((index, avg_us));
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = loop_result {
+            if needs_sync {
+                let _ = stream.synchronize();
+            }
+            return Err(error);
+        }
+
+        if needs_sync {
+            stream.synchronize()?;
+        }
+
+        let best_index = best.map_or(0, |(index, _)| index);
+        let best_us = best.map_or(0.0, |(_, us)| us);
+        let heuristic_us = h0_us.unwrap_or(best_us);
+        let speedup = if best_us > 0.0 && heuristic_us > 0.0 {
+            heuristic_us / best_us
+        } else {
+            1.0
+        };
+        let winner = candidates[best_index];
+        if std::env::var_os("SM80_CUBLASLT_AUTOTUNE_VERBOSE").is_some() {
+            eprintln!(
+                "cublaslt-autotune: shape=[{m},{n},{k}] tested={tested} h0={heuristic_us:.1}us best=#{best_index}={best_us:.1}us ({speedup:.2}x, ws={}B)",
+                winner.workspace_bytes
+            );
+        }
+        let record = AutotuneRecord {
+            m,
+            n,
+            k,
+            algorithm: winner.algorithm.data,
+            workspace_bytes: winner.workspace_bytes,
+            tested_candidates: tested,
+            heuristic_us,
+            best_us,
+            best_index,
+            speedup,
+        };
+        Ok((winner, record))
     }
 }
 

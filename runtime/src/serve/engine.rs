@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::cuda::Context;
+use crate::cuda::{Context, CublasLtTuning};
 use crate::execution_package::ExecutionPackage;
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpPipelineFinish, PeerAccess,
@@ -139,7 +139,10 @@ pub const ENGINE_USAGE: &str = "\
  --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
  --tokenizer-timeout-secs N   tokenizer helper reply deadline before kill+respawn (default 30)\n\
- --gemm triton|cublas --cublaslt LIBRARY --w8a16-tuning TABLE.json\n\
+ --gemm triton|cublas --cublaslt LIBRARY [--cublaslt-autotune-startup] [--cublaslt-tuning FILE.json] [--save-cublaslt-tuning FILE.json] --w8a16-tuning TABLE.json\n\
+ --cublaslt-autotune-startup  Unit P23 opt-in startup-only cuBLASLt BF16 GEMM autotuning across fixed model shapes (zero mid-request tuning; requires --gemm cublas; default off)\n\
+ --cublaslt-tuning FILE.json  load and validate pre-tuned cuBLASLt BF16 GEMM algorithms from a static JSON table at startup (requires --gemm cublas)\n\
+ --save-cublaslt-tuning FILE.json  write tuned cuBLASLt BF16 GEMM algorithms to FILE.json after startup autotuning (requires --cublaslt-autotune-startup)\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
  --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp [--gdn-cuda-kernels DIR]  GDN kernels: exact fusion or smaller value tiles for decode, chunked WY for prefill >5, or raw-CUDA warp-private-row recurrence for both prefill and decode (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
@@ -197,6 +200,7 @@ impl EngineConfig {
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
+            "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--rank0-package"
             | "--rank1-package"
@@ -225,6 +229,8 @@ impl EngineConfig {
             | "--gemm-triton-ops"
             | "--small-gemm"
             | "--cublaslt"
+            | "--cublaslt-tuning"
+            | "--save-cublaslt-tuning"
             | "--w8a16-tuning"
             | "--moe-tuning"
             | "--moe-backend"
@@ -372,6 +378,10 @@ impl EngineConfig {
             }
             "--small-gemm" => self.options.small_gemm = SmallGemm::parse(&value)?,
             "--cublaslt" => self.cublaslt = Some(PathBuf::from(value)),
+            "--cublaslt-tuning" => self.options.cublaslt_tuning = Some(PathBuf::from(value)),
+            "--save-cublaslt-tuning" => {
+                self.options.save_cublaslt_tuning = Some(PathBuf::from(value))
+            }
             "--w8a16-tuning" => self.options.w8a16_tuning = Some(PathBuf::from(value)),
             "--moe-tuning" => self.options.moe_tuning = Some(PathBuf::from(value)),
             "--moe-backend" => {
@@ -439,6 +449,25 @@ impl EngineConfig {
             },
             _ => return Err("--gemm must be triton or cublas".to_owned()),
         };
+        if self.options.save_cublaslt_tuning.is_some() && !self.options.cublaslt_autotune_startup {
+            return Err("--save-cublaslt-tuning requires --cublaslt-autotune-startup".to_owned());
+        }
+        if self.options.cublaslt_autotune_startup
+            && matches!(self.options.gemm, GemmBackend::Triton)
+        {
+            return Err(
+                "--cublaslt-autotune-startup requires --gemm cublas (cannot combine with --gemm triton)"
+                    .to_owned(),
+            );
+        }
+        if self.options.cublaslt_tuning.is_some()
+            && matches!(self.options.gemm, GemmBackend::Triton)
+        {
+            return Err(
+                "--cublaslt-tuning requires --gemm cublas (cannot combine with --gemm triton)"
+                    .to_owned(),
+            );
+        }
         if matches!(self.options.moe_backend, MoeBackend::Triton)
             && self.options.marlin_kernels.is_some()
         {
@@ -764,6 +793,7 @@ pub fn load_engine(
     let options0 = ExecutorOptions {
         pipeline_payload: true,
         layers: Some(rank0_layers),
+        save_cublaslt_tuning: None,
         ..config.options.clone()
     };
     let rank0 = load_rank(context0, rank0_package, kernels, &options0)?;
@@ -774,6 +804,12 @@ pub fn load_engine(
         "loaded rank 0 (layers {}-{}) on device {}",
         rank0_layers.0, rank0_layers.1, config.device0
     );
+    // Propagate rank 0's loaded/tuned cuBLASLt plans in-memory to rank 1 (and then the merged
+    // table, including rank 1's `lm_head` plans, to the MTP drafter) so shared shapes are tuned
+    // at most once across all three executors and `--draft-head bf16` inherits `lm_head` plans.
+    let mut shared_cublaslt_tuning = rank0
+        .export_cublaslt_tuning()
+        .filter(|table| !table.entries.is_empty());
     let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
     require_sm80(context1)?;
     let options1 = ExecutorOptions {
@@ -782,6 +818,13 @@ pub fn load_engine(
         head_margins: record_margins,
         head_topk_check: config.check_topk,
         layers: Some(rank1_layers),
+        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
+            None
+        } else {
+            config.options.cublaslt_tuning.clone()
+        },
+        cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
+        save_cublaslt_tuning: None,
         ..config.options.clone()
     };
     let rank1 = load_rank(context1, rank1_package, kernels, &options1)?;
@@ -789,6 +832,13 @@ pub fn load_engine(
         "loaded rank 1 (layers {}-{}) on device {}",
         rank1_layers.0, rank1_layers.1, config.device1
     );
+    if let Some(table) = rank1.export_cublaslt_tuning()
+        && !table.entries.is_empty()
+    {
+        shared_cublaslt_tuning
+            .get_or_insert_with(CublasLtTuning::default)
+            .merge(table);
+    }
     let shared_lm_head = if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
         Some(
             rank1
@@ -805,6 +855,13 @@ pub fn load_engine(
                 mtp_head: true,
                 external_lm_head: true,
                 draft_vocab: draft_vocab.clone(),
+                cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
+                    None
+                } else {
+                    config.options.cublaslt_tuning.clone()
+                },
+                cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
+                save_cublaslt_tuning: None,
                 ..config.options.clone()
             };
             let (options, _) = open_host_tensors(&bytes, &options)?;
@@ -818,6 +875,13 @@ pub fn load_engine(
                 kernels,
                 &options,
             )?;
+            if let Some(table) = executor.export_cublaslt_tuning()
+                && !table.entries.is_empty()
+            {
+                shared_cublaslt_tuning
+                    .get_or_insert_with(CublasLtTuning::default)
+                    .merge(table);
+            }
             match config.options.draft_head {
                 DraftHead::Bf16 => executor.install_shared_lm_head(
                     shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
@@ -850,6 +914,16 @@ pub fn load_engine(
         }
         None => None,
     };
+    if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
+        let empty = CublasLtTuning::default();
+        let merged = shared_cublaslt_tuning.as_ref().unwrap_or(&empty);
+        merged.write_atomic(save_path)?;
+        eprintln!(
+            "cublaslt tuning saved to {} ({} entries)",
+            save_path.display(),
+            merged.entries.len()
+        );
+    }
     let mut generator = TwoRankGenerator::new(rank0, rank1)?;
     generator.set_phase_timing(config.phase_timing);
     // PP payload path (docs/perf-step.md): probe + enable peer access once,
@@ -6478,6 +6552,68 @@ mod tests {
         assert_eq!(
             p14.options.qsa_prefill_cuda_kernels,
             Some(PathBuf::from("qsa_prefill_cuda"))
+        );
+    }
+
+    #[test]
+    fn cublaslt_startup_tuning_engine_flags_default_off_and_validate() {
+        let defaults = EngineConfig::default();
+        assert!(!defaults.options.cublaslt_autotune_startup);
+        assert!(defaults.options.cublaslt_tuning.is_none());
+        assert!(defaults.options.save_cublaslt_tuning.is_none());
+
+        let apply_all = |flags: &[&str]| -> Result<EngineConfig, String> {
+            let mut config = EngineConfig::default();
+            let mut iter = flags.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = iter.next() {
+                assert!(config.apply(&arg, &mut iter)?, "unrecognized flag {arg}");
+            }
+            config.finish()?;
+            Ok(config)
+        };
+
+        let err = apply_all(&["--gemm", "cublas", "--save-cublaslt-tuning", "out.json"])
+            .err()
+            .expect("--save-cublaslt-tuning requires --cublaslt-autotune-startup");
+        assert!(
+            err.contains("--save-cublaslt-tuning") && err.contains("--cublaslt-autotune-startup"),
+            "{err}"
+        );
+
+        let err = apply_all(&["--cublaslt-autotune-startup"])
+            .err()
+            .expect("--cublaslt-autotune-startup requires --gemm cublas");
+        assert!(
+            err.contains("--cublaslt-autotune-startup") && err.contains("--gemm cublas"),
+            "{err}"
+        );
+
+        let err = apply_all(&["--cublaslt-tuning", "in.json"])
+            .err()
+            .expect("--cublaslt-tuning requires --gemm cublas");
+        assert!(
+            err.contains("--cublaslt-tuning") && err.contains("--gemm cublas"),
+            "{err}"
+        );
+
+        let config = apply_all(&[
+            "--gemm",
+            "cublas",
+            "--cublaslt-autotune-startup",
+            "--cublaslt-tuning",
+            "in.json",
+            "--save-cublaslt-tuning",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(config.options.cublaslt_autotune_startup);
+        assert_eq!(
+            config.options.cublaslt_tuning,
+            Some(PathBuf::from("in.json"))
+        );
+        assert_eq!(
+            config.options.save_cublaslt_tuning,
+            Some(PathBuf::from("out.json"))
         );
     }
 

@@ -1086,6 +1086,7 @@ pub(crate) mod mock {
         node_indices: HashMap<usize, usize>,
         graph_launches: Vec<usize>,
         launch_gate: Option<LaunchGate>,
+        elapsed_times: std::collections::VecDeque<f32>,
     }
 
     struct LaunchGate {
@@ -1299,6 +1300,10 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_graph_launches() {
         STATE.with(|state| state.borrow_mut().graph_launches.clear());
+    }
+
+    pub(crate) fn queue_elapsed_times(times_ms: impl IntoIterator<Item = f32>) {
+        STATE.with(|state| state.borrow_mut().elapsed_times.extend(times_ms));
     }
 
     /// Arms a one-shot rendezvous that only two streams in flight at once
@@ -1659,8 +1664,11 @@ pub(crate) mod mock {
             if second_result != 0 {
                 return second_result;
             }
+            let ms = STATE
+                .with(|state| state.borrow_mut().elapsed_times.pop_front())
+                .unwrap_or(1.25);
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *elapsed = 1.25 };
+            unsafe { *elapsed = ms };
         }
         result
     }

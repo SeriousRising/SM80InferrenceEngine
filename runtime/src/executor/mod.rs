@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CudaError, DeviceBuffer, Event, Function, GraphExec, KernelArg,
-    LaunchConfig, PinnedBuffer, Stream, SyncEvent,
+    Blas, CaptureMode, Context, CublasLtTuning, CudaError, DeviceBuffer, Event, Function,
+    GraphExec, KernelArg, LaunchConfig, PinnedBuffer, Stream, SyncEvent,
 };
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError,
@@ -134,6 +134,12 @@ const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
 pub const W8A16_TUNE_M: [u32; 10] = [1, 2, 4, 5, 8, 16, 32, 48, 64, 80];
 /// M values `--tune-moe` measures on both real NVFP4 expert projections.
 pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
+/// Decode & prefill M values tuned once at startup by `--cublaslt-autotune-startup` (Unit P23).
+pub const CUBLASLT_STARTUP_M: [u32; 17] =
+    [1, 2, 3, 4, 5, 8, 10, 15, 16, 20, 25, 30, 35, 40, 48, 64, 80];
+/// Focused M values tuned for the 1.27 GiB `lm_head` weight (`[VOCAB_SIZE, HIDDEN_SIZE]`) so
+/// startup tuning stays fast while covering single-req, batched decode/MTP, and prefill chunks.
+pub const CUBLASLT_STARTUP_LM_HEAD_M: [u32; 10] = [1, 2, 4, 5, 8, 10, 16, 20, 40, 80];
 const GEMV_MAX_M: u32 = 5;
 /// Shared-expert projections (docs/kernels-moe.md, Unit WW): gate_up is
 /// [1280, 2560], down is [2560, 640]. The opt-in int8 copy costs one byte
@@ -295,6 +301,121 @@ fn fused_mlp_enabled(mode: SmallGemm, has_blas: bool, triton_families: &[GemmFam
         && has_blas
         && !triton_families.contains(&GemmFamily::Router)
         && !triton_families.contains(&GemmFamily::SharedExpert)
+}
+
+/// Exact deduplicated non-vocab `(N, K)` BF16 GEMM shapes executed on cuBLASLt for a loaded rank
+/// (Unit P23 startup-only autotuning). `lm_head` (`[VOCAB_SIZE, HIDDEN_SIZE]`) is handled
+/// separately using the already-resident weight and head scratch buffers.
+#[allow(clippy::too_many_arguments)]
+fn startup_cublaslt_non_vocab_shapes(
+    has_layers: bool,
+    has_gdn: bool,
+    has_qsa: bool,
+    has_ple: bool,
+    qkvz_bf16: bool,
+    fused_mlp: bool,
+    shared_int8: bool,
+    head: bool,
+    mtp_head: bool,
+    triton_families: &[GemmFamily],
+) -> Vec<(u32, u32)> {
+    let mut shapes: Vec<(u32, u32)> = Vec::new();
+    let mut push_unique = |n: usize, k: usize| {
+        let pair = (n as u32, k as u32);
+        if !shapes.contains(&pair) {
+            shapes.push(pair);
+        }
+    };
+    let on_cublas = |family: GemmFamily| !triton_families.contains(&family);
+
+    if has_layers && on_cublas(GemmFamily::Hc) {
+        push_unique(336, HC_WIDTH);
+        push_unique(HC_WIDTH, 320);
+    }
+    if head && on_cublas(GemmFamily::Hc) {
+        push_unique(320, HC_WIDTH);
+        push_unique(HC_WIDTH, 320);
+    }
+    if has_gdn && on_cublas(GemmFamily::Gdn) {
+        push_unique(96, HIDDEN_SIZE);
+        push_unique(HIDDEN_SIZE, 6144);
+        if qkvz_bf16 {
+            push_unique(QKVZ_WIDTH, HIDDEN_SIZE);
+        }
+    }
+    if has_qsa && on_cublas(GemmFamily::Qsa) {
+        push_unique(qsa::QKV_INDEX_ROWS, HIDDEN_SIZE);
+        push_unique(HIDDEN_SIZE, qsa::ATTENTION_WIDTH);
+    }
+    if has_ple && on_cublas(GemmFamily::Ple) {
+        push_unique(PLE_KV_WIDTH, PLE_EMBED);
+    }
+    if has_layers {
+        if fused_mlp {
+            push_unique(FUSED_MLP_N, HIDDEN_SIZE);
+            push_unique(HIDDEN_SIZE, SHARED_DOWN_K);
+            if shared_int8 {
+                // At M <= GEMV_MAX_M with shared_int8, fused_mlp_active is false so router + gate
+                // still run unfused on cuBLASLt.
+                push_unique(512, HIDDEN_SIZE);
+                push_unique(1, HIDDEN_SIZE);
+            }
+        } else {
+            if on_cublas(GemmFamily::Router) {
+                push_unique(512, HIDDEN_SIZE);
+            }
+            if on_cublas(GemmFamily::SharedExpert) {
+                push_unique(1, HIDDEN_SIZE);
+                push_unique(SHARED_GATE_UP_N, HIDDEN_SIZE);
+                push_unique(HIDDEN_SIZE, SHARED_DOWN_K);
+            }
+        }
+    }
+    if mtp_head {
+        // MTP input fusion GEMMs (`mtp.fc_embedding.weight`, `mtp.fc_hidden.weight`).
+        push_unique(HIDDEN_SIZE, HIDDEN_SIZE);
+    }
+    shapes
+}
+
+/// Whether `(m, n, k)` can actually dispatch to cuBLASLt during serving under the given
+/// executor options. Skips shapes routed to `SmallGemm::Triton`, W8A16 `shared_int8` GEMVs (and
+/// the mutually exclusive fused/unfused MLP-input split at `GEMV_MAX_M`), and `M > 64` (`M = 80`)
+/// on the MTP drafter (whose max batch is `MAX_REQUESTS * HC_STREAMS = 64`).
+fn startup_cublaslt_shape_active(
+    m: u32,
+    n: u32,
+    k: u32,
+    small_gemm: SmallGemm,
+    fused_mlp: bool,
+    shared_int8: bool,
+    mtp_head: bool,
+) -> bool {
+    if mtp_head && m > (MAX_REQUESTS * HC_STREAMS) as u32 {
+        return false;
+    }
+    if small_gemm == SmallGemm::Triton
+        && small_gemm_triton_eligible(m, n, k)
+        && small_gemm_partials_fit(m, n)
+    {
+        return false;
+    }
+    if shared_int8 {
+        if m <= GEMV_MAX_M
+            && ((n == SHARED_GATE_UP_N as u32 && k == HIDDEN_SIZE as u32)
+                || (n == HIDDEN_SIZE as u32 && k == SHARED_DOWN_K as u32)
+                || (fused_mlp && n == FUSED_MLP_N as u32 && k == HIDDEN_SIZE as u32))
+        {
+            return false;
+        }
+        if fused_mlp
+            && m > GEMV_MAX_M
+            && ((n == 512 && k == HIDDEN_SIZE as u32) || (n == 1 && k == HIDDEN_SIZE as u32))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// How the small per-layer BF16 GEMMs run at decode sizes (Unit RRR,
@@ -661,6 +782,22 @@ impl DraftVocab {
 #[derive(Clone, Debug, Default)]
 pub struct ExecutorOptions {
     pub gemm: GemmBackend,
+    /// Unit P23 (`--cublaslt-autotune-startup`): run cuBLASLt BF16 GEMM autotuning
+    /// ONCE at executor startup over the rank's fixed model shapes (zero mid-request
+    /// tuning, zero steady-state VRAM overhead). Requires `--gemm cublas`. Default off.
+    pub cublaslt_autotune_startup: bool,
+    /// Unit P23 (`--cublaslt-tuning PATH`): load and `cublasLtMatmulAlgoCheck`-validate
+    /// pre-tuned cuBLASLt BF16 GEMM algorithms from a static JSON table at startup.
+    /// Requires `--gemm cublas`. Default None.
+    pub cublaslt_tuning: Option<PathBuf>,
+    /// In-memory cuBLASLt tuning seed loaded and validated before startup autotuning (Unit P23).
+    /// Used by `load_engine` so rank 1 inherits rank 0's tuned plans and the MTP drafter inherits
+    /// the merged table (including `lm_head` plans) without repeating startup tuning. Default None.
+    pub cublaslt_seed_tuning: Option<CublasLtTuning>,
+    /// Unit P23 (`--save-cublaslt-tuning PATH`): write tuned cuBLASLt BF16 GEMM
+    /// algorithms to a static JSON table after startup autotuning. Requires
+    /// `--cublaslt-autotune-startup`. Default None.
+    pub save_cublaslt_tuning: Option<PathBuf>,
     /// BF16 GEMM families routed to the Triton `bf16_gemm` kernel even
     /// under `--gemm cublas` (`--gemm-triton-ops`); empty by default, so
     /// the global backend choice is unchanged until a GPU A/B says a
@@ -3206,6 +3343,25 @@ impl<'ctx> Layer0Executor<'ctx> {
             .as_deref()
             .map(|path| load_moe_tuning(path, &kernels["nvfp4_gate_up"], &kernels["nvfp4_down"]))
             .transpose()?;
+        if options.save_cublaslt_tuning.is_some() && !options.cublaslt_autotune_startup {
+            return Err(ExecutorError::Manifest(
+                "--save-cublaslt-tuning requires --cublaslt-autotune-startup".to_owned(),
+            ));
+        }
+        if options.cublaslt_autotune_startup && matches!(options.gemm, GemmBackend::Triton) {
+            return Err(ExecutorError::Manifest(
+                "--cublaslt-autotune-startup requires --gemm cublas (cannot combine with --gemm triton)"
+                    .to_owned(),
+            ));
+        }
+        if (options.cublaslt_tuning.is_some() || options.cublaslt_seed_tuning.is_some())
+            && matches!(options.gemm, GemmBackend::Triton)
+        {
+            return Err(ExecutorError::Manifest(
+                "--cublaslt-tuning requires --gemm cublas (cannot combine with --gemm triton)"
+                    .to_owned(),
+            ));
+        }
         let blas = match &options.gemm {
             GemmBackend::Triton => None,
             GemmBackend::Cublas { library } => Some(Blas::new(ctx, library.as_deref())?),
@@ -3215,7 +3371,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 crate::cuda::cublaslt::mock::library(),
             )?),
         };
-        let blas = blas
+        let mut blas = blas
             .map(|blas| Ok::<_, CudaError>((blas, ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)))
             .transpose()?;
         if options.moe_align == MoeAlign::Warp && !options.moe_backend.uses_marlin() {
@@ -3476,6 +3632,179 @@ impl<'ctx> Layer0Executor<'ctx> {
             stream.synchronize()?;
             scratch.device_has_pending = DeviceHasPending::AllZero;
         }
+        let qkvz_bf16 = options
+            .qkvz_bf16
+            .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some());
+        if let Some((blas_handle, blas_workspace)) = blas.as_mut() {
+            if let Some(path) = options.cublaslt_tuning.as_deref() {
+                let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                let table = CublasLtTuning::parse(&text).map_err(ExecutorError::Tuning)?;
+                let report = blas_handle.load_tuning(&table, blas_workspace.byte_len())?;
+                eprintln!(
+                    "cublaslt tuning loaded from {}: {} loaded, {} skipped (metadata), {} skipped (algo_check)",
+                    path.display(),
+                    report.loaded,
+                    report.skipped_metadata,
+                    report.skipped_check
+                );
+            }
+            if let Some(seed) = options.cublaslt_seed_tuning.as_ref() {
+                let report = blas_handle.load_tuning(seed, blas_workspace.byte_len())?;
+                if report.loaded > 0 || report.skipped_metadata > 0 || report.skipped_check > 0 {
+                    eprintln!(
+                        "cublaslt tuning seeded in-memory: {} loaded, {} skipped (metadata), {} skipped (algo_check)",
+                        report.loaded, report.skipped_metadata, report.skipped_check
+                    );
+                }
+            }
+            if options.cublaslt_autotune_startup {
+                let started = Instant::now();
+                let fused_mlp =
+                    fused_mlp_enabled(options.small_gemm, true, &options.gemm_triton_families);
+                let non_vocab_nk = startup_cublaslt_non_vocab_shapes(
+                    !layers.is_empty(),
+                    has_gdn,
+                    qsa.is_some(),
+                    ple.is_some(),
+                    qkvz_bf16,
+                    fused_mlp,
+                    options.shared_int8,
+                    head,
+                    options.mtp_head,
+                    &options.gemm_triton_families,
+                );
+                let mut startup_m: Vec<u32> = CUBLASLT_STARTUP_M.to_vec();
+                if flat > MAX_STEP_TOKENS {
+                    startup_m.push(flat as u32);
+                }
+                let mut non_vocab_todo: Vec<(u32, u32, u32)> = Vec::new();
+                for &(n, k) in &non_vocab_nk {
+                    for &m in &startup_m {
+                        if startup_cublaslt_shape_active(
+                            m,
+                            n,
+                            k,
+                            options.small_gemm,
+                            fused_mlp,
+                            options.shared_int8,
+                            options.mtp_head,
+                        ) && !blas_handle.has_plan(m, n, k)
+                        {
+                            non_vocab_todo.push((m, n, k));
+                        }
+                    }
+                }
+                let mut tuned_count = 0usize;
+                let mut speedup_sum = 0.0_f64;
+                if !non_vocab_todo.is_empty() {
+                    let max_x = non_vocab_todo
+                        .iter()
+                        .map(|&(m, _, k)| (m as usize) * (k as usize))
+                        .max()
+                        .unwrap_or(1);
+                    let max_w = non_vocab_todo
+                        .iter()
+                        .map(|&(_, n, k)| (n as usize) * (k as usize))
+                        .max()
+                        .unwrap_or(1);
+                    let max_y = non_vocab_todo
+                        .iter()
+                        .map(|&(m, n, _)| (m as usize) * (n as usize))
+                        .max()
+                        .unwrap_or(1);
+                    let tmp_x = ctx.allocate::<u16>(max_x)?;
+                    let tmp_w = ctx.allocate::<u16>(max_w)?;
+                    let tmp_y = ctx.allocate::<u16>(max_y)?;
+                    let tune_result = (|| -> Result<(), ExecutorError> {
+                        for &(m, n, k) in &non_vocab_todo {
+                            let record = blas_handle.autotune_shape(
+                                &stream,
+                                blas_workspace,
+                                &tmp_x,
+                                &tmp_w,
+                                &tmp_y,
+                                m,
+                                n,
+                                k,
+                            )?;
+                            tuned_count += 1;
+                            speedup_sum += record.speedup;
+                        }
+                        Ok(())
+                    })();
+                    let sync = stream.synchronize();
+                    drop((tmp_x, tmp_w, tmp_y));
+                    tune_result?;
+                    sync?;
+                }
+                if options.final_head
+                    && !options
+                        .gemm_triton_families
+                        .contains(&GemmFamily::FinalHead)
+                    && let Some(TensorBuffer::Bf16(lm_head_weight)) = tensors.get("lm_head.weight")
+                    && lm_head_weight.len() >= VOCAB_SIZE * HIDDEN_SIZE
+                {
+                    let mut attempted_vocab = false;
+                    let vocab_result = (|| -> Result<(), ExecutorError> {
+                        let (n, k) = (VOCAB_SIZE as u32, HIDDEN_SIZE as u32);
+                        for &m in &CUBLASLT_STARTUP_LM_HEAD_M {
+                            if blas_handle.has_plan(m, n, k) {
+                                continue;
+                            }
+                            if scratch.head_sample.len() < (m as usize) * HIDDEN_SIZE
+                                || scratch.head_logits.len() < (m as usize) * VOCAB_SIZE
+                            {
+                                continue;
+                            }
+                            attempted_vocab = true;
+                            let record = blas_handle.autotune_shape(
+                                &stream,
+                                blas_workspace,
+                                &scratch.head_sample,
+                                lm_head_weight,
+                                &scratch.head_logits,
+                                m,
+                                n,
+                                k,
+                            )?;
+                            tuned_count += 1;
+                            speedup_sum += record.speedup;
+                        }
+                        Ok(())
+                    })();
+                    let sync = if attempted_vocab {
+                        Some(stream.synchronize())
+                    } else {
+                        None
+                    };
+                    vocab_result?;
+                    if let Some(sync) = sync {
+                        sync?;
+                    }
+                }
+                let elapsed_ms = started.elapsed().as_millis();
+                let mean_speedup = if tuned_count > 0 {
+                    speedup_sum / (tuned_count as f64)
+                } else {
+                    1.0
+                };
+                eprintln!(
+                    "cublaslt startup autotune: {tuned_count} shapes tuned in {elapsed_ms} ms, mean speedup {mean_speedup:.2}x"
+                );
+            }
+            if let Some(save_path) = options.save_cublaslt_tuning.as_deref() {
+                let table = blas_handle.export_tuning();
+                table
+                    .write_atomic(save_path)
+                    .map_err(|source| ExecutorError::Io {
+                        path: save_path.to_path_buf(),
+                        source,
+                    })?;
+            }
+        }
         Ok((
             Self {
                 context: ctx,
@@ -3492,9 +3821,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
                 gdn_cuda,
-                qkvz_bf16: options
-                    .qkvz_bf16
-                    .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
+                qkvz_bf16,
                 last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
                 moe_aux_blas_workspace,
@@ -3625,6 +3952,11 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn has_mtp_head(&self) -> bool {
         self.mtp_head
+    }
+
+    /// Exports this executor's cached cuBLASLt BF16 GEMM plans as a static JSON table.
+    pub fn export_cublaslt_tuning(&self) -> Option<CublasLtTuning> {
+        self.blas.as_ref().map(|(blas, _)| blas.export_tuning())
     }
 
     /// A shared handle to this executor's uploaded `lm_head.weight`, for an
