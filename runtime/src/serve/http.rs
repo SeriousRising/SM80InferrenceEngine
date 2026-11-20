@@ -75,6 +75,10 @@ pub struct ServeConfig {
     /// Whether a request that sends neither `enable_thinking` nor
     /// `reasoning_effort` thinks (`--thinking`).
     pub thinking: bool,
+    /// Opt-in fast tokenizer/IPC path (`--fast-tokenizer-ipc`):
+    /// tokenizer prefix+exact cache, pipelined prompt encoder, fast stream/non-stream
+    /// detokenization, and `TCP_NODELAY`.
+    pub fast_tokenizer_ipc: bool,
 }
 
 impl ServeConfig {
@@ -106,6 +110,7 @@ impl Default for ServeConfig {
             max_queued: 16,
             max_batch: 1,
             thinking: false,
+            fast_tokenizer_ipc: false,
         }
     }
 }
@@ -434,6 +439,18 @@ impl WindowDetokenizer {
         let tail = self.emit_delta(&text, 0);
         Ok((text, tail))
     }
+
+    /// Final decode for streaming requests: only decodes the active tail window
+    /// `ids[self.start..]` (`<= 32` tokens) to flush any trailing bytes that
+    /// `push_batch` held back behind `U+FFFD`, without re-decoding the whole reply.
+    fn finish_stream(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        ids: &[i32],
+    ) -> Result<String, TokenizerError> {
+        let window = self.decode_timed(tokenizer, &ids[self.start..])?;
+        Ok(self.emit_delta(&window, self.head_bytes))
+    }
 }
 
 /// The completion cap to run with: `max_tokens`, or the largest smaller
@@ -547,6 +564,7 @@ fn run_job(
     let registered = detok.send(DetokMsg::Register {
         id,
         events: events.clone(),
+        stream: request.stream,
         thinking: request.thinking,
         tools: request.tools,
         prompt_tokens,
@@ -661,6 +679,8 @@ enum DetokMsg {
     Register {
         id: u64,
         events: mpsc::UnboundedSender<Event>,
+        /// Whether the client requested SSE streaming (`stream: true`).
+        stream: bool,
         /// The reply starts with reasoning, up to `</think>`.
         thinking: bool,
         /// The request's declared tools; any make the answer go through
@@ -711,6 +731,7 @@ struct Reply {
 /// the old synchronous `ActiveJob` held, moved off the engine thread.
 struct DetokState {
     events: mpsc::UnboundedSender<Event>,
+    stream: bool,
     ids: Vec<i32>,
     detokenizer: WindowDetokenizer,
     /// `Some` for a request that thinks or declared tools.
@@ -823,6 +844,7 @@ fn run_detok_loop(
     rx: std_mpsc::Receiver<DetokMsg>,
     tokenizer: &mut dyn Tokenizer,
     notices: WakingSender<DetokNotice>,
+    fast_detok: bool,
 ) {
     let mut states: HashMap<u64, DetokState> = HashMap::new();
     for message in rx {
@@ -830,6 +852,7 @@ fn run_detok_loop(
             DetokMsg::Register {
                 id,
                 events,
+                stream,
                 thinking,
                 tools,
                 prompt_tokens,
@@ -841,6 +864,7 @@ fn run_detok_loop(
                     id,
                     DetokState {
                         events,
+                        stream,
                         ids: Vec::new(),
                         detokenizer: WindowDetokenizer::new(),
                         reply: (thinking || !tools.is_empty()).then(|| Reply {
@@ -867,6 +891,16 @@ fn run_detok_loop(
                 let (window, from) = (state.detokenizer.start, state.ids.len());
                 state.ids.extend_from_slice(&tokens);
                 state.completion_tokens += tokens.len();
+                // Non-streaming plain replies do not emit per-step SSE deltas;
+                // decode once at Finish instead of on every step.
+                if fast_detok && !state.stream && state.reply.is_none() {
+                    if state.events.is_closed() {
+                        let state = states.remove(&id).expect("state just used");
+                        state.log("aborted");
+                        let _ = notices.send(DetokNotice { id });
+                    }
+                    continue;
+                }
                 match state.detokenizer.push_batch(tokenizer, &state.ids) {
                     Ok(delta) => {
                         if !state.deliver_step(tokenizer, delta, window, from) {
@@ -889,7 +923,15 @@ fn run_detok_loop(
                 let Some(mut state) = states.remove(&id) else {
                     continue;
                 };
-                match state.detokenizer.finish(tokenizer, &state.ids) {
+                let finished = if fast_detok && state.stream {
+                    state
+                        .detokenizer
+                        .finish_stream(tokenizer, &state.ids)
+                        .map(|tail| (String::new(), tail))
+                } else {
+                    state.detokenizer.finish(tokenizer, &state.ids)
+                };
+                match finished {
                     Ok((text, tail)) => {
                         state.log(if stop { "stop" } else { "length" });
                         if !state.deliver(tail, true) {
@@ -967,8 +1009,20 @@ fn run_detok_loop(
 
 /// Spawns the detokenization thread and its two channels.
 fn spawn_detok_thread(
+    tokenizer: Box<dyn Tokenizer + Send>,
+    wake: Option<WakeOnDrop>,
+) -> (
+    std_mpsc::Sender<DetokMsg>,
+    mpsc::UnboundedReceiver<DetokNotice>,
+    std::thread::JoinHandle<()>,
+) {
+    spawn_detok_thread_with_options(tokenizer, wake, false)
+}
+
+fn spawn_detok_thread_with_options(
     mut tokenizer: Box<dyn Tokenizer + Send>,
     wake: Option<WakeOnDrop>,
+    fast_detok: bool,
 ) -> (
     std_mpsc::Sender<DetokMsg>,
     mpsc::UnboundedReceiver<DetokNotice>,
@@ -984,6 +1038,7 @@ fn spawn_detok_thread(
                 tx: notice_tx,
                 wake,
             },
+            fast_detok,
         );
     });
     (msg_tx, notice_rx, thread)
@@ -1043,6 +1098,7 @@ fn admit_job(
             let registered = detok.send(DetokMsg::Register {
                 id,
                 events: events.clone(),
+                stream: request.stream,
                 thinking: request.thinking,
                 tools: request.tools,
                 prompt_tokens,
@@ -1094,13 +1150,24 @@ struct PromptOutput {
 struct PromptEncoder {
     inputs: std_mpsc::SyncSender<PromptInput>,
     outputs: std_mpsc::Receiver<PromptOutput>,
-    pending: Option<u64>,
+    pending: VecDeque<u64>,
+    max_inflight: usize,
 }
 
 impl PromptEncoder {
-    fn spawn(mut tokenizer: Box<dyn Tokenizer + Send>, wake: WakeOnDrop) -> Self {
-        let (inputs, work) = std_mpsc::sync_channel::<PromptInput>(1);
-        let (results, outputs) = std_mpsc::sync_channel(1);
+    #[cfg(test)]
+    fn spawn(tokenizer: Box<dyn Tokenizer + Send>, wake: WakeOnDrop) -> Self {
+        Self::spawn_with_capacity(tokenizer, wake, 1)
+    }
+
+    fn spawn_with_capacity(
+        mut tokenizer: Box<dyn Tokenizer + Send>,
+        wake: WakeOnDrop,
+        max_inflight: usize,
+    ) -> Self {
+        let cap = max_inflight.max(1);
+        let (inputs, work) = std_mpsc::sync_channel::<PromptInput>(cap);
+        let (results, outputs) = std_mpsc::sync_channel(cap);
         std::thread::spawn(move || {
             // Drop the result sender before waking on exit, including on panic.
             let wake = wake;
@@ -1110,7 +1177,7 @@ impl PromptEncoder {
                     tokenizer.encode_chat(&input.messages, &input.tools, input.kwargs.as_ref())
                 });
                 if results
-                    .try_send(PromptOutput {
+                    .send(PromptOutput {
                         ids,
                         tools: input.tools,
                     })
@@ -1124,39 +1191,39 @@ impl PromptEncoder {
         Self {
             inputs,
             outputs,
-            pending: None,
+            pending: VecDeque::with_capacity(cap),
+            max_inflight: cap,
         }
     }
 
     fn dispatch(&mut self, queue: &mut VecDeque<Queued>) -> Result<(), ApiError> {
-        if self.pending.is_some() {
-            return Ok(());
+        while self.pending.len() < self.max_inflight {
+            let Some(waiting) = queue
+                .iter_mut()
+                .flat_map(Queued::jobs_mut)
+                .filter(|waiting| matches!(waiting.prompt, PromptState::Unencoded))
+                .min_by_key(|waiting| waiting.ticket)
+            else {
+                break;
+            };
+            let request = &mut waiting.job.request;
+            let input = PromptInput {
+                messages: std::mem::take(&mut request.messages),
+                tools: std::mem::take(&mut request.tools),
+                kwargs: request.chat_template_kwargs.take(),
+                cancel: waiting.job.cancel.clone(),
+            };
+            self.inputs.try_send(input).map_err(|_| encoder_gone())?;
+            self.pending.push_back(waiting.ticket);
+            waiting.prompt = PromptState::Encoding;
         }
-        let Some(waiting) = queue
-            .iter_mut()
-            .flat_map(Queued::jobs_mut)
-            .filter(|waiting| matches!(waiting.prompt, PromptState::Unencoded))
-            .min_by_key(|waiting| waiting.ticket)
-        else {
-            return Ok(());
-        };
-        let request = &mut waiting.job.request;
-        let input = PromptInput {
-            messages: std::mem::take(&mut request.messages),
-            tools: std::mem::take(&mut request.tools),
-            kwargs: request.chat_template_kwargs.take(),
-            cancel: waiting.job.cancel.clone(),
-        };
-        self.inputs.try_send(input).map_err(|_| encoder_gone())?;
-        self.pending = Some(waiting.ticket);
-        waiting.prompt = PromptState::Encoding;
         Ok(())
     }
 
     fn take_result(&mut self) -> Result<Option<(u64, PromptOutput)>, ApiError> {
         match self.outputs.try_recv() {
             Ok(result) => Ok(Some((
-                self.pending.take().expect("one prompt dispatched"),
+                self.pending.pop_front().expect("one prompt dispatched"),
                 result,
             ))),
             Err(std_mpsc::TryRecvError::Empty) => Ok(None),
@@ -1447,17 +1514,6 @@ fn admit_group(
             );
         }
     }
-    let submitted = members
-        .iter()
-        .zip(first_id..)
-        .map(|(member, id)| GroupMember {
-            id,
-            prompt_ids: member.prompt_ids.clone(),
-            max_tokens: member.job.request.max_tokens,
-            sampling: member.job.request.sampling,
-            thinking: member.job.request.thinking,
-        })
-        .collect();
     // A client can leave while the group is encoding or preparing the submission.
     // This check is the admission boundary. Later departures cancel running slots.
     if members
@@ -1470,6 +1526,21 @@ fn admit_group(
         }
         return Ok(Vec::new());
     }
+    let prompt_lens: Vec<usize> = members
+        .iter()
+        .map(|member| member.prompt_ids.len())
+        .collect();
+    let submitted = members
+        .iter_mut()
+        .zip(first_id..)
+        .map(|(member, id)| GroupMember {
+            id,
+            prompt_ids: std::mem::take(&mut member.prompt_ids),
+            max_tokens: member.job.request.max_tokens,
+            sampling: member.job.request.sampling,
+            thinking: member.job.request.thinking,
+        })
+        .collect();
     let cached_tokens = match engine.submit_group_cached(submitted, &hints) {
         Ok(cached_tokens) => cached_tokens,
         Err(error) => {
@@ -1484,7 +1555,7 @@ fn admit_group(
         }
     };
     let mut actives = Vec::with_capacity(members.len());
-    for (member, id) in members.into_iter().zip(first_id..) {
+    for ((member, prompt_tokens), id) in members.into_iter().zip(prompt_lens).zip(first_id..) {
         let Job {
             request,
             events,
@@ -1492,7 +1563,6 @@ fn admit_group(
             _inflight,
             ..
         } = member.job;
-        let prompt_tokens = member.prompt_ids.len();
         // A member whose client is already gone trips its cancel flag;
         // the sweep then fails the group through the scheduler.
         let _ = events.send(Event::Started { prompt_tokens });
@@ -1500,6 +1570,7 @@ fn admit_group(
             .send(DetokMsg::Register {
                 id,
                 events,
+                stream: request.stream,
                 thinking: request.thinking,
                 tools: request.tools,
                 prompt_tokens,
@@ -1581,12 +1652,12 @@ fn run_batched_loop(
             }
         }
         discard_dead_jobs(&mut queue, group_wait);
-        let encode_progress = encoder.take_result().and_then(|result| {
-            if let Some((ticket, output)) = result {
+        let encode_progress = (|| -> Result<(), ApiError> {
+            while let Some((ticket, output)) = encoder.take_result()? {
                 finish_encoding(&mut queue, ticket, output, engine);
             }
             encoder.dispatch(&mut queue)
-        });
+        })();
         if let Err(error) = encode_progress {
             // Close admission first so a racing submit either gets this error
             // from the worker or observes that its send failed.
@@ -1747,6 +1818,24 @@ where
         > + Send
         + 'static,
 {
+    spawn_worker_batched_with_fast_ipc(false, factory)
+}
+
+pub fn spawn_worker_batched_with_fast_ipc<F>(
+    fast_tokenizer_ipc: bool,
+    factory: F,
+) -> Result<WorkerHandle, String>
+where
+    F: FnOnce() -> Result<
+            (
+                Box<dyn BatchedEngine>,
+                Box<dyn Tokenizer + Send>,
+                Box<dyn Tokenizer + Send>,
+            ),
+            String,
+        > + Send
+        + 'static,
+{
     let (tx, rx) = mpsc::unbounded_channel::<Job>();
     let (wake, wakes) = std_mpsc::sync_channel(1);
     let wake = WakeOnDrop(wake);
@@ -1764,9 +1853,13 @@ where
                     return;
                 }
             };
-            let encoder = PromptEncoder::spawn(tokenizer, wake.clone());
+            let encoder = PromptEncoder::spawn_with_capacity(
+                tokenizer,
+                wake.clone(),
+                if fast_tokenizer_ipc { 16 } else { 1 },
+            );
             let (detok_tx, mut notice_rx, detok_thread) =
-                spawn_detok_thread(detok_tokenizer, Some(wake));
+                spawn_detok_thread_with_options(detok_tokenizer, Some(wake), fast_tokenizer_ipc);
             let _ = ready_tx.send(Ok(()));
             let fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_batched_loop(
@@ -1864,6 +1957,9 @@ impl Server {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                if state.config.fast_tokenizer_ipc {
+                    let _ = stream.set_nodelay(true);
+                }
                 let state = state.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request| route(request, state.clone()));
@@ -3935,6 +4031,7 @@ mod tests {
             tx.send(DetokMsg::Register {
                 id,
                 events,
+                stream: true,
                 thinking: false,
                 tools: Vec::new(),
                 prompt_tokens,
@@ -4025,6 +4122,7 @@ mod tests {
             tx.send(DetokMsg::Register {
                 id: 7,
                 events,
+                stream: true,
                 thinking: true,
                 tools: Vec::new(),
                 prompt_tokens: 2,
@@ -4094,6 +4192,7 @@ mod tests {
         tx.send(DetokMsg::Register {
             id: 7,
             events,
+            stream: true,
             thinking: false,
             tools: Vec::new(),
             prompt_tokens: 2,
@@ -4122,6 +4221,130 @@ mod tests {
             saw_finished |= matches!(event, Event::Finished { .. });
         }
         assert!(saw_finished, "queued Finish was not drained before join");
+    }
+
+    #[test]
+    fn fast_detok_skips_redundant_decodes_and_preserves_byte_identical_output() {
+        struct CountingTokenizer {
+            inner: MockTokenizer,
+            calls: Arc<AtomicUsize>,
+            max_len: Arc<AtomicUsize>,
+        }
+        impl Tokenizer for CountingTokenizer {
+            fn encode_chat(
+                &mut self,
+                messages: &[super::super::openai::Message],
+                tools: &[Value],
+                chat_template_kwargs: Option<&Value>,
+            ) -> Result<Vec<i64>, TokenizerError> {
+                self.inner
+                    .encode_chat(messages, tools, chat_template_kwargs)
+            }
+            fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.max_len.fetch_max(ids.len(), Ordering::Relaxed);
+                self.inner.decode(ids)
+            }
+        }
+
+        // 80 bytes with multi-byte UTF-8 and trailing truncated byte so window slides past 32.
+        let mut ids: Vec<i32> = "café ".repeat(16).bytes().map(i32::from).collect();
+        ids.push(0xC3);
+        ids.push(MOCK_EOS);
+        let expected = format!("{}\u{fffd}", "café ".repeat(16));
+
+        // 1) stream: false with fast_detok runs exactly 1 decode at Finish and returns exact text.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let max_len = Arc::new(AtomicUsize::new(0));
+        let (tx, _notices, thread) = spawn_detok_thread_with_options(
+            Box::new(CountingTokenizer {
+                inner: MockTokenizer::default(),
+                calls: Arc::clone(&calls),
+                max_len: Arc::clone(&max_len),
+            }),
+            None,
+            true,
+        );
+        let (events, mut rx) = mpsc::unbounded_channel();
+        tx.send(DetokMsg::Register {
+            id: 1,
+            events,
+            stream: false,
+            thinking: false,
+            tools: Vec::new(),
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        for &tok in &ids {
+            tx.send(DetokMsg::Tokens {
+                id: 1,
+                tokens: vec![tok],
+            })
+            .unwrap();
+        }
+        tx.send(DetokMsg::Finish { id: 1, stop: true }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let mut got_text = None;
+        while let Some(ev) = rx.blocking_recv() {
+            if let Event::Finished { text, .. } = ev {
+                got_text = Some(text);
+            }
+        }
+        assert_eq!(got_text.as_deref(), Some(expected.as_str()));
+
+        // 2) stream: true with fast_detok never decodes the entire 98-token reply at Finish,
+        // yet streams the exact byte-identical concatenated text including the trailing U+FFFD.
+        let calls_s = Arc::new(AtomicUsize::new(0));
+        let max_len_s = Arc::new(AtomicUsize::new(0));
+        let (tx, _notices, thread) = spawn_detok_thread_with_options(
+            Box::new(CountingTokenizer {
+                inner: MockTokenizer::default(),
+                calls: Arc::clone(&calls_s),
+                max_len: Arc::clone(&max_len_s),
+            }),
+            None,
+            true,
+        );
+        let (events, mut rx) = mpsc::unbounded_channel();
+        tx.send(DetokMsg::Register {
+            id: 2,
+            events,
+            stream: true,
+            thinking: false,
+            tools: Vec::new(),
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        for &tok in &ids {
+            tx.send(DetokMsg::Tokens {
+                id: 2,
+                tokens: vec![tok],
+            })
+            .unwrap();
+        }
+        tx.send(DetokMsg::Finish { id: 2, stop: true }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert!(
+            max_len_s.load(Ordering::Relaxed) <= DETOK_WINDOW_MAX + 1,
+            "stream finish must not re-decode the whole reply: max_len={}",
+            max_len_s.load(Ordering::Relaxed)
+        );
+        let mut streamed = String::new();
+        while let Some(ev) = rx.blocking_recv() {
+            if let Event::Delta(d) = ev {
+                streamed.push_str(&d);
+            }
+        }
+        assert_eq!(streamed, expected);
     }
 
     /// The MMM proof: with the detok tokenizer gate shut (decode
@@ -5302,7 +5525,8 @@ mod tests {
         let encoder = PromptEncoder {
             inputs,
             outputs,
-            pending: None,
+            pending: VecDeque::new(),
+            max_inflight: 1,
         };
         let mut replies = Vec::new();
         for _ in 0..=JOBS_PER_STEP {

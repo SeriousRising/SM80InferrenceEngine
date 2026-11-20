@@ -204,13 +204,17 @@ fn compiled_kernel(
     let full80_flag = if strict {
         match name.as_str() {
             super::qsa::FULL80_SCORES => Some("STOCK_COLUMNS"),
-            super::qsa::FULL80_ATTENTION => Some("DIRECT"),
+            super::qsa::FULL80_ATTENTION | super::qsa::DECODE_FAST_ATTENTION_SPLIT => {
+                Some("DIRECT")
+            }
             _ => None,
         }
     } else {
         None
     };
-    if full80_flag.is_some()
+    let require_two_stage = full80_flag.is_some()
+        || (strict && super::qsa::DECODE_FAST_KERNEL_NAMES.contains(&name.as_str()));
+    if require_two_stage
         && (native_cuda || number(required(entry, "num_stages")?, "kernel.num_stages")? != 2)
     {
         return Err(ExecutorError::Manifest(format!(
