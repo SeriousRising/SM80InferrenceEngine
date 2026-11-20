@@ -2063,6 +2063,10 @@ pub(crate) mod mock {
                     "qsa_attention_direct_pages_kernel" | "qsa_attention_split_direct_kernel" => {
                         (15, &[6, 11, 12])
                     }
+                    "qsa_prefill_attn_direct_cuda" | "qsa_prefill_attn_split_cuda" => {
+                        (14, &[6, 11, 12, 13])
+                    }
+                    "qsa_prefill_attn_merge_cuda" => (5, &[4]),
                     "_tile_topk" => (5, &[1, 4]),
                     "_join_runs" => (6, &[2, 4, 5]),
                     "_pack_selection" => (5, &[2, 4]),
