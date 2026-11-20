@@ -15889,6 +15889,622 @@ mod overlap_prefill {
             }
         }
     }
+
+    /// Direct mock-CUDA verification of Unit P8's real `BatchedGenerator`
+    /// mixed-overlap methods (`verify_stage_overlapped_with_prefill_finish`
+    /// and `prefill_stage_overlapped_with_verify_finish`) in both Host and
+    /// Peer modes, including peer `StreamWaitEvent` ordering and slot
+    /// isolation rejection.
+    #[test]
+    fn mixed_overlap_generator_host_peer_and_slot_isolation() {
+        let dec_prompt = ids(4, 1);
+        let pre_prompt = ids(9, 2);
+        for peer in [false, true] {
+            for flattened in [false, true] {
+                let what = format!("peer={peer} flattened={flattened}");
+                let mut batched = generator(peer, true, false);
+                batched.set_overlap_prefill(true).unwrap();
+                let ctx1 = batched.rank1_executor().context;
+                let mut drafter = batched_distinct_drafter_with(ctx1, false).0;
+                let rank0_stream = batched.rank0_executor().stream.raw_handle();
+
+                let dec_t = batched.admit().unwrap();
+                let dec_d = drafter.admit().unwrap();
+                let pre_t = batched.admit().unwrap();
+                let pre_d = drafter.admit().unwrap();
+
+                // Prefill decoder serially and produce initial drafts.
+                let chunk = batched.prefill_chunk_mtp(dec_t, &dec_prompt).unwrap();
+                let mut absorb_ids: Vec<i64> = dec_prompt[1..].to_vec();
+                absorb_ids.push(i64::from(chunk.next_token));
+                let cur_tok = chunk.next_token;
+                let drafts = drafter
+                    .draft_after_target(dec_d, &absorb_ids, &chunk.multi_bf16, DRAFTS)
+                    .unwrap();
+
+                let make_prefill = |range: std::ops::Range<usize>| {
+                    vec![generate::PrefillStepInput {
+                        request: pre_t,
+                        token_ids: &pre_prompt[range.clone()],
+                        absorb: Some(generate::PrefillAbsorb {
+                            drafter: pre_d,
+                            next_first: pre_prompt.get(range.end).copied(),
+                            want_drafts: range.end == pre_prompt.len(),
+                        }),
+                    }]
+                };
+
+                // Stage chunk 0 of `pre_t`.
+                batched
+                    .prefill_overlapped(Some(&mut drafter), &make_prefill(0..3), flattened, DRAFTS)
+                    .unwrap();
+                assert!(batched.prefill_staged_contains(pre_t), "{what}");
+
+                // Slot isolation: verifying a slot whose prefill is staged must fail
+                // and leave the staged prefill intact.
+                assert!(
+                    batched
+                        .verify_stage_overlapped_with_prefill_finish(
+                            Some(&mut drafter),
+                            &[(pre_t, i64::from(cur_tok), &drafts)],
+                            &[],
+                            DRAFTS,
+                        )
+                        .is_err(),
+                    "slot isolation on verify_stage_overlapped_with_prefill_finish: {what}"
+                );
+                assert!(
+                    batched.prefill_staged_contains(pre_t),
+                    "rejected verify must keep prefill staged: {what}"
+                );
+
+                // Overlap direction 1: stage verify for `dec_t` on rank 0 while
+                // finishing `pre_t` chunk 0 on rank 1 + drafter.
+                let log_before = mock::stream_log().len();
+                let (pending_verify, prefill_outcomes) = batched
+                    .verify_stage_overlapped_with_prefill_finish(
+                        Some(&mut drafter),
+                        &[(dec_t, i64::from(cur_tok), &drafts)],
+                        &[],
+                        DRAFTS,
+                    )
+                    .unwrap();
+                assert!(!batched.prefill_staged(), "{what}");
+                assert_eq!(prefill_outcomes.len(), 1, "{what}");
+                assert_eq!(
+                    batched.committed_positions(pre_t).unwrap(),
+                    (2, 2),
+                    "{what}"
+                );
+                assert_eq!(drafter.base_position(pre_d), 2, "{what}");
+                assert!(
+                    batched.rank0_executor().slots[dec_t.rank0.slot_index()].is_pending(),
+                    "verify must stay pending on rank 0: {what}"
+                );
+                if peer {
+                    let ops = &mock::stream_log()[log_before..];
+                    assert!(
+                        ops.iter().any(|op| matches!(
+                            op,
+                            StreamOp::Wait { stream, .. } if *stream == rank0_stream
+                        )),
+                        "peer mode must wait on rank-1 prefill copy before rank-0 verify: {what}"
+                    );
+                }
+
+                // Slot isolation: prefilling a slot whose verify is staged must fail
+                // and resolve the staged verify's pending rank-0 step cleanly.
+                let bad_prefill = vec![generate::PrefillStepInput {
+                    request: dec_t,
+                    token_ids: &pre_prompt[3..6],
+                    absorb: Some(generate::PrefillAbsorb {
+                        drafter: dec_d,
+                        next_first: Some(pre_prompt[6]),
+                        want_drafts: false,
+                    }),
+                }];
+                assert!(
+                    batched
+                        .prefill_stage_overlapped_with_verify_finish(
+                            &mut drafter,
+                            pending_verify,
+                            &[dec_d],
+                            &bad_prefill,
+                            flattened,
+                            DRAFTS,
+                        )
+                        .is_err(),
+                    "slot isolation on prefill_stage_overlapped_with_verify_finish: {what}"
+                );
+                assert!(!batched.prefill_staged(), "{what}");
+                assert!(no_pending_step(batched.rank0_executor()), "{what}");
+                assert!(no_pending_step(batched.rank1_executor()), "{what}");
+                assert!(no_pending_step(drafter.executor()), "{what}");
+
+                // Re-stage `dec_t` verify, then run overlap direction 2: stage
+                // `pre_t` chunk 1 on rank 0 while finishing `dec_t` verify on rank 1.
+                let pending_verify = batched
+                    .verify_rank0_stage(&[(dec_t, i64::from(cur_tok), &drafts)], &[])
+                    .unwrap();
+                let log_before = mock::stream_log().len();
+                let (finish, _timing) = batched
+                    .prefill_stage_overlapped_with_verify_finish(
+                        &mut drafter,
+                        pending_verify,
+                        &[dec_d],
+                        &make_prefill(3..6),
+                        flattened,
+                        DRAFTS,
+                    )
+                    .unwrap();
+                assert_eq!(finish.outcomes.len(), 1, "{what}");
+                assert!(batched.prefill_staged_contains(pre_t), "{what}");
+                assert_eq!(
+                    batched.committed_positions(pre_t).unwrap(),
+                    (5, 2),
+                    "{what}"
+                );
+                assert!(no_pending_step(batched.rank0_executor()), "{what}");
+                assert!(no_pending_step(batched.rank1_executor()), "{what}");
+                assert!(no_pending_step(drafter.executor()), "{what}");
+                if peer {
+                    let ops = &mock::stream_log()[log_before..];
+                    assert!(
+                        ops.iter().any(|op| matches!(
+                            op,
+                            StreamOp::Wait { stream, .. } if *stream == rank0_stream
+                        )),
+                        "peer mode must wait on rank-1 verify copy before rank-0 prefill: {what}"
+                    );
+                }
+
+                // Finish remaining prefill chunks cleanly and release.
+                batched
+                    .prefill_overlapped(Some(&mut drafter), &make_prefill(6..9), flattened, DRAFTS)
+                    .unwrap();
+                let drained = batched.prefill_drain(Some(&mut drafter), DRAFTS).unwrap();
+                assert_eq!(drained.len(), 1, "{what}");
+                assert_eq!(drained[0].1.len(), DRAFTS, "{what}");
+                assert_eq!(
+                    batched.committed_positions(pre_t).unwrap(),
+                    (8, 8),
+                    "{what}"
+                );
+                assert_eq!(drafter.base_position(pre_d), 8, "{what}");
+
+                batched.release(dec_t).unwrap();
+                drafter.release(dec_d).unwrap();
+                batched.release(pre_t).unwrap();
+                drafter.release(pre_d).unwrap();
+            }
+        }
+    }
+
+    /// Injected mock CUDA failures in either mixed-overlap direction on the
+    /// real `BatchedMtpBackend` + `BatchedGenerator` leave nothing staged, no
+    /// pending step on rank 0, rank 1, or drafter, every slot releasable, and
+    /// the backend able to serve a fresh request afterward.
+    #[test]
+    fn mixed_overlap_error_cleanup_leaves_no_pending_step() {
+        #[derive(Clone, Copy, Debug)]
+        enum Direction {
+            VerifyWithPrefillFinish,
+            PrefillWithVerifyFinish,
+        }
+        let cases = [
+            (
+                false,
+                Direction::VerifyWithPrefillFinish,
+                Operation::CopyDeviceToHost,
+            ),
+            (
+                false,
+                Direction::VerifyWithPrefillFinish,
+                Operation::LaunchKernel,
+            ),
+            (
+                false,
+                Direction::VerifyWithPrefillFinish,
+                Operation::CopyHostToDevice,
+            ),
+            (
+                true,
+                Direction::VerifyWithPrefillFinish,
+                Operation::CopyPeer,
+            ),
+            (
+                true,
+                Direction::VerifyWithPrefillFinish,
+                Operation::CopyDeviceToHost,
+            ),
+            (
+                true,
+                Direction::VerifyWithPrefillFinish,
+                Operation::StreamWaitEvent,
+            ),
+            (
+                false,
+                Direction::PrefillWithVerifyFinish,
+                Operation::CopyDeviceToHost,
+            ),
+            (
+                false,
+                Direction::PrefillWithVerifyFinish,
+                Operation::LaunchKernel,
+            ),
+            (
+                false,
+                Direction::PrefillWithVerifyFinish,
+                Operation::CopyHostToDevice,
+            ),
+            (
+                true,
+                Direction::PrefillWithVerifyFinish,
+                Operation::CopyPeer,
+            ),
+            (
+                true,
+                Direction::PrefillWithVerifyFinish,
+                Operation::CopyDeviceToHost,
+            ),
+            (
+                true,
+                Direction::PrefillWithVerifyFinish,
+                Operation::StreamWaitEvent,
+            ),
+        ];
+        let dec_prompt = ids(4, 1);
+        let pre_prompt = ids(9, 2);
+
+        // Flag off must refuse both mixed-overlap methods cleanly.
+        {
+            let mut backend = mtp_backend(false, true);
+            let slot = backend.admit().unwrap();
+            let (tok, drafts) = backend
+                .prefill_chunk_mtp(slot, &dec_prompt, None, true)
+                .unwrap();
+            assert!(
+                backend
+                    .mtp_stage_overlapped_with_prefill_finish(
+                        &[(slot, i64::from(tok), drafts)],
+                        &[]
+                    )
+                    .is_err()
+            );
+            assert!(
+                backend
+                    .prefill_overlapped_with_mtp_finish(
+                        &[chunk_input(slot, &pre_prompt, 0..3)],
+                        false
+                    )
+                    .is_err()
+            );
+            backend.release(slot).unwrap();
+        }
+
+        for (peer, direction, operation) in cases {
+            let what = format!("peer={peer} {direction:?} {operation:?}");
+            let mut backend = mtp_backend(peer, true).with_overlap_mixed_turns(true);
+            let dec = backend.admit().unwrap();
+            let pre = backend.admit().unwrap();
+            let (tok, drafts) = backend
+                .prefill_chunk_mtp(dec, &dec_prompt, None, true)
+                .unwrap();
+            let round = [(dec, i64::from(tok), drafts)];
+
+            let failed = match direction {
+                Direction::VerifyWithPrefillFinish => {
+                    backend
+                        .prefill_overlapped(&[chunk_input(pre, &pre_prompt, 0..3)], false)
+                        .unwrap();
+                    mock::fail_once_with(operation, 700);
+                    backend.mtp_stage_overlapped_with_prefill_finish(&round, &[])
+                }
+                Direction::PrefillWithVerifyFinish => {
+                    backend
+                        .prefill_overlapped(&[chunk_input(pre, &pre_prompt, 0..3)], false)
+                        .unwrap();
+                    backend
+                        .mtp_stage_overlapped_with_prefill_finish(&round, &[])
+                        .unwrap();
+                    mock::fail_once_with(operation, 700);
+                    backend
+                        .prefill_overlapped_with_mtp_finish(
+                            &[chunk_input(pre, &pre_prompt, 3..6)],
+                            false,
+                        )
+                        .map(|_| ())
+                }
+            };
+            assert!(failed.is_err(), "{what}");
+            assert!(!backend.prefill_staged(), "{what}");
+            assert!(!backend.mtp_pipeline_pending(), "{what}");
+            assert!(
+                no_pending_step(backend.generator().rank0_executor()),
+                "{what}"
+            );
+            assert!(
+                no_pending_step(backend.generator().rank1_executor()),
+                "{what}"
+            );
+            assert!(no_pending_step(backend.drafter().executor()), "{what}");
+            backend.release(dec).unwrap();
+            backend.release(pre).unwrap();
+
+            // Backend remains usable for a fresh request.
+            let fresh = backend.admit().unwrap();
+            let (fresh_tok, fresh_drafts) = backend
+                .prefill_chunk_mtp(fresh, &dec_prompt, None, true)
+                .unwrap();
+            let outcomes = backend
+                .mtp_round(&[(fresh, i64::from(fresh_tok), fresh_drafts)], &[])
+                .unwrap();
+            assert_eq!(outcomes.len(), 1, "{what}");
+            backend.release(fresh).unwrap();
+        }
+    }
+
+    /// End-to-end `BatchedScheduler<BatchedMtpBackend>` with
+    /// `--overlap-mixed-turns` on the mock CUDA driver produces identical
+    /// generated tokens to stock non-overlapped serving in Host and Peer
+    /// modes across `pipeline` and `batched_prefill` settings.
+    #[test]
+    fn real_batched_mtp_backend_overlap_mixed_turns_matches_stock() {
+        let dec_a = ids(4, 1);
+        let dec_b = ids(4, 3);
+        let cold_long = ids(15, 5);
+        for peer in [false, true] {
+            for pipeline in [false, true] {
+                for batched_prefill in [false, true] {
+                    let what = format!(
+                        "peer={peer} pipeline={pipeline} batched_prefill={batched_prefill}"
+                    );
+                    let run_case = |overlap_mixed: bool| {
+                        let backend = mtp_backend(peer, true)
+                            .with_pipeline_mtp(pipeline)
+                            .with_overlap_mixed_turns(overlap_mixed);
+                        let mut engine =
+                            BatchedScheduler::new(backend, 4, 3, DEFAULT_MAX_CONTEXT, vec![-1])
+                                .with_batched_prefill(batched_prefill)
+                                .with_overlap_mixed_turns(overlap_mixed);
+                        engine.submit(1, dec_a.clone(), 10).unwrap();
+                        engine.submit(2, dec_b.clone(), 10).unwrap();
+                        let mut outputs: BTreeMap<u64, (Vec<i32>, Option<bool>)> = BTreeMap::new();
+                        let mut submitted_cold = false;
+                        for step in 0..300 {
+                            if engine.is_idle() {
+                                break;
+                            }
+                            if !submitted_cold
+                                && outputs.contains_key(&1)
+                                && outputs.contains_key(&2)
+                            {
+                                engine.submit(3, cold_long.clone(), 4).unwrap();
+                                submitted_cold = true;
+                            }
+                            let mut events = Vec::new();
+                            engine.step(&mut events).unwrap();
+                            assert!(
+                                !engine.backend().prefill_staged()
+                                    || !engine.backend().mtp_pipeline_pending(),
+                                "both stages active at step {step}: {what}"
+                            );
+                            for event in events {
+                                match event {
+                                    BatchEvent::Token { id, token } => {
+                                        outputs.entry(id).or_default().0.push(token)
+                                    }
+                                    BatchEvent::Finished { id, stop } => {
+                                        outputs.entry(id).or_default().1 = Some(stop)
+                                    }
+                                    BatchEvent::Failed { id, .. } => {
+                                        panic!("request {id} failed ({what})")
+                                    }
+                                }
+                            }
+                        }
+                        assert!(submitted_cold, "{what}");
+                        assert!(engine.is_idle(), "{what}");
+                        assert_eq!(engine.backend().request_accounting(), (0, [0, 0]), "{what}");
+                        assert!(
+                            no_pending_step(engine.backend().generator().rank0_executor()),
+                            "{what}"
+                        );
+                        assert!(
+                            no_pending_step(engine.backend().generator().rank1_executor()),
+                            "{what}"
+                        );
+                        assert!(
+                            no_pending_step(engine.backend().drafter().executor()),
+                            "{what}"
+                        );
+                        outputs
+                    };
+                    assert_eq!(run_case(true), run_case(false), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Real `BatchedMtpBackend` with `--rebalance-groups` on the mock CUDA
+    /// driver:
+    /// 1) Finding #1 out-of-order fill-step rebalance regression:
+    ///    `inputs = [s1(g1), s2(g1), s3(g1), s4(g0)]` with `preferred = 0`
+    ///    moves older slot `s3` ahead of `s4`, passes the positional snapshot
+    ///    check on subsequent rounds, and matches stock outputs (with forced
+    ///    rows).
+    /// 2) End-to-end `BatchedScheduler<BatchedMtpBackend>` 0-vs-4 tail
+    ///    imbalance rebalances to 2-vs-2 and matches stock outputs identically.
+    #[test]
+    fn real_batched_mtp_backend_rebalance_groups_and_fill_order_regression() {
+        for peer in [false, true] {
+            let what = format!("peer={peer}");
+
+            // Part A: direct fill-step out-of-order rebalance regression on real BatchedMtpBackend.
+            let run_direct = |rebalance: bool| {
+                let mut backend = mtp_backend(peer, false)
+                    .with_pipeline_mtp(true)
+                    .with_rebalance_groups(rebalance);
+                // Admit alternating group-0 and group-1 slots, then release three
+                // group-0 slots so remaining slots are [s1(g1), s2(g1), s3(g1), s4(g0)].
+                let a0 = backend.admit().unwrap(); // g0
+                let s1 = backend.admit().unwrap(); // g1
+                let a2 = backend.admit().unwrap(); // g0
+                let s2 = backend.admit().unwrap(); // g1
+                let a4 = backend.admit().unwrap(); // g0
+                let s3 = backend.admit().unwrap(); // g1
+                let s4 = backend.admit().unwrap(); // g0
+                backend.release(a0).unwrap();
+                backend.release(a2).unwrap();
+                backend.release(a4).unwrap();
+                assert_eq!(backend.request_accounting(), (4, [1, 3]), "{what}");
+
+                let active = [s1, s2, s3, s4];
+                let mut state = Vec::new();
+                let mut emitted: BTreeMap<usize, Vec<i32>> = BTreeMap::new();
+                for (i, slot) in active.into_iter().enumerate() {
+                    let prompt = ids(4, i as i64 + 1);
+                    let (tok, drafts) = backend
+                        .prefill_chunk_mtp(slot, &prompt, None, true)
+                        .unwrap();
+                    emitted.entry(i).or_default().push(tok);
+                    state.push((slot, i64::from(tok), drafts));
+                }
+
+                let make_forced = |emitted: &BTreeMap<usize, Vec<i32>>| -> Vec<mtp::ForcedRows> {
+                    (0..4)
+                        .map(|i| {
+                            if emitted[&i].len() == 1 && i == 2 {
+                                vec![(0, 3)]
+                            } else if emitted[&i].len() == 1 && i == 3 {
+                                vec![(0, 5)]
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .collect()
+                };
+
+                // Round 0 (fill): preferred = 0, so with rebalance=true s3 moves
+                // from g1 into g0 ahead of s4 -> [2, 2].
+                assert!(
+                    backend
+                        .mtp_round_pipelined(&state, &make_forced(&emitted))
+                        .unwrap()
+                        .is_empty(),
+                    "{what}"
+                );
+                if rebalance {
+                    assert_eq!(backend.request_accounting(), (4, [2, 2]), "{what}");
+                } else {
+                    assert_eq!(backend.request_accounting(), (4, [1, 3]), "{what}");
+                }
+
+                // Subsequent rounds must pass the real positional snapshot check cleanly.
+                for _ in 0..6 {
+                    let forced = make_forced(&emitted);
+                    let outcomes = backend.mtp_round_pipelined(&state, &forced).unwrap();
+                    assert!(!outcomes.is_empty(), "{what}");
+                    for (slot, outcome) in outcomes {
+                        let idx = state.iter().position(|(s, _, _)| *s == slot).unwrap();
+                        let last = *outcome.emitted.last().unwrap();
+                        emitted.entry(idx).or_default().extend(outcome.emitted);
+                        state[idx].1 = i64::from(last);
+                        state[idx].2 = outcome.next_drafts;
+                    }
+                }
+                for (slot, outcome) in backend.mtp_pipeline_drain().unwrap() {
+                    let idx = state.iter().position(|(s, _, _)| *s == slot).unwrap();
+                    emitted.entry(idx).or_default().extend(outcome.emitted);
+                }
+                for (slot, _, _) in state {
+                    backend.release(slot).unwrap();
+                }
+                assert_eq!(backend.request_accounting(), (0, [0, 0]), "{what}");
+                assert!(
+                    no_pending_step(backend.generator().rank0_executor()),
+                    "{what}"
+                );
+                assert!(
+                    no_pending_step(backend.generator().rank1_executor()),
+                    "{what}"
+                );
+                assert!(no_pending_step(backend.drafter().executor()), "{what}");
+                emitted
+                    .into_iter()
+                    .map(|(i, toks)| (i, toks.into_iter().take(6).collect::<Vec<_>>()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(run_direct(true), run_direct(false), "direct {what}");
+
+            // Part B: end-to-end scheduler 0-vs-4 tail rebalance on real BatchedMtpBackend.
+            let run_sched = |rebalance: bool| {
+                let backend = mtp_backend(peer, false)
+                    .with_pipeline_mtp(true)
+                    .with_rebalance_groups(rebalance);
+                let mut engine =
+                    BatchedScheduler::new(backend, 8, 8, DEFAULT_MAX_CONTEXT, vec![-1])
+                        .with_batched_prefill(true);
+                for i in 0..8usize {
+                    // Even slots (group 0) finish quickly; odd slots (group 1) form a 0-vs-4 tail.
+                    let max_tokens = if i % 2 == 0 { 2 } else { 14 };
+                    engine
+                        .submit((i + 1) as u64, ids(4, i as i64 + 1), max_tokens)
+                        .unwrap();
+                }
+                let mut outputs: BTreeMap<u64, (Vec<i32>, Option<bool>)> = BTreeMap::new();
+                let mut accounting_history = Vec::new();
+                for _ in 0..200 {
+                    if engine.is_idle() {
+                        break;
+                    }
+                    let mut events = Vec::new();
+                    engine.step(&mut events).unwrap();
+                    accounting_history.push(engine.backend().request_accounting());
+                    for event in events {
+                        match event {
+                            BatchEvent::Token { id, token } => {
+                                outputs.entry(id).or_default().0.push(token)
+                            }
+                            BatchEvent::Finished { id, stop } => {
+                                outputs.entry(id).or_default().1 = Some(stop)
+                            }
+                            BatchEvent::Failed { id, .. } => {
+                                panic!("request {id} failed ({what})")
+                            }
+                        }
+                    }
+                }
+                assert!(engine.is_idle(), "{what}");
+                assert_eq!(engine.backend().request_accounting(), (0, [0, 0]), "{what}");
+                assert!(
+                    no_pending_step(engine.backend().generator().rank0_executor()),
+                    "{what}"
+                );
+                assert!(
+                    no_pending_step(engine.backend().generator().rank1_executor()),
+                    "{what}"
+                );
+                assert!(
+                    no_pending_step(engine.backend().drafter().executor()),
+                    "{what}"
+                );
+                (outputs, accounting_history)
+            };
+
+            let (stock_outputs, stock_history) = run_sched(false);
+            let (rebal_outputs, rebal_history) = run_sched(true);
+            assert_eq!(rebal_outputs, stock_outputs, "scheduler {what}");
+            assert!(
+                stock_history.contains(&(4, [0, 4])),
+                "stock should hit 0-vs-4 tail imbalance ({what}): {stock_history:?}"
+            );
+            assert!(
+                rebal_history.contains(&(4, [2, 2])),
+                "rebalanced should recover 2-vs-2 tail ({what}): {rebal_history:?}"
+            );
+        }
+    }
 }
 #[test]
 fn fast_pipeline_stage_elides_redundant_target_uploads_and_preserves_launches() {
