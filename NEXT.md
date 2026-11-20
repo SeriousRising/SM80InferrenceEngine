@@ -1,5 +1,28 @@
 # Next steps
 
+## November 19 whole-project performance plan (Phase 4 execution)
+
+Baseline measured on VM131 (`main` `2a42e36` + 13-kernel `qsa-full80` pack, `--pp-split 26`, PCIe Gen2 x16 / Gen2 x4, 175 W enforced cap): [`baselines/2026-11-19-perf-baseline.json`](baselines/2026-11-19-perf-baseline.json). Full hardware-floor analysis and ranked plan: [`docs/perf-plan-2026-11-19.md`](docs/perf-plan-2026-11-19.md).
+
+- **Blockers:** None for Units P1–P8.
+- **Decisions for Cody (non-blocking):**
+  1. Deploying a newer build (`main` `2a42e36` + `qsa-full80` + `--group-prefix-cache`, or upcoming P1–P8 wins) to production port `18420` (currently running Nov 16 `sm80-serve-w4`).
+  2. Host/rig settings (untouched): 175 W enforced power limit vs 250 W firmware default (sustained load currently throttles SM clocks to 1,140–1,350 MHz at 82–85°C), and GPU 1 PCIe Gen2 x4 slot width.
+  3. Workload policy: mixed prefill+decode priority (`1:1` overlapped in P8 has no ITL trade-off; `N:1` prefill-heavy would trade ITL for TTFT) and `--thinking-budget` policy.
+
+| Unit | Scope & Acceptance Criteria | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| **P1** | **Raw CUDA warp-private-row GDN recurrence (`--gdn-kernels cuda-warp`)** for 80-row prefill and decode. VM131 paired A/B: Config A cold TTFT **-15.34% / -16.25% / -16.57%** (`8k/96k/185k`), cached decode **+8.24% to +14.46%** on 4/5 cases (`8k:0` -5.67% from late greedy token-21 MTP variance; 100% deterministic across repeats); Config B `greedy` **+3.27% / +4.88% / +8.46%** (`c1/c8/c16`), `card` **+2.80% / +8.05% / +9.32%**. | PR #51 open | Gemini 4 Neon high, 1 independent review round (PASS) |
+| **P2** | **Rank-0 staging overhaul, persistent pipeline worker & parallel Rank-0 commit (`--fast-pipeline-stage`)** attacking measured `r0_stage` 3.5 ms at c8 / 2.5 ms at c16 / 0.8 ms at c1. Gate: 100% bit-identical generated IDs, mock & GPU parity, ≥3% paired median gain on c8/c16 (and c1). | starting | Gemini 4 Neon high, 0 reviews yet |
+| **P3** | **Raw CUDA BF16 Tensor-Core fused HC (`--hc-kernels cuda-mma`)**: `hc_up + hc_gated_mix` (1 launch, 0 `gates` traffic) + `hc_down(324) + epilogue` (drop 12 dead cols). Now 2.51+2.19 = 4.70 ms at c1 (5.5× HBM floor). Gate: device parity + capture 8/8 PASS + near-tie clean + ≥3% paired median c1 gain. | queued | — |
+| **P4a** | **QSA decode direct-pages + pack-5 bucketed scorer (`--qsa-decode-fast`)** (preserves baseline `default_splits` for bit-exactness). VM131 Config A (2 fresh pairs): **24/24 outputs 100% bit-exact**, `185k` decode **+3.31% to +4.16%** (`96k` **+1.98% to +2.40%**, `8k` **+0.84% to +1.11%**, 12/12 faster). | PR open | Gemini 4 Neon high, 4 independent review rounds (PASS) |
+| **P4b** | **CUDA 12-bit smem-histogram QSA selector (`--qsa-cuda-select`)**. VM131 Config A paired A/B (2 fresh pairs): **24/24 outputs 100% bit-exact**, `185k:1` cold TTFT **-4.13%** (`185k:0` **-2.85%**), decode **+3.18% to +3.74%** at `96k`/`185k` and **+2.29% to +2.80%** at `8k` (12/12 cases faster). | PR open | Gemini 4 Neon high, 1 independent review round (PASS) |
+| **P5** | **GPU-1 async D2H coalescing, graphed batched drafter absorb & Split-V `lm_topk` (`--fast-draft-sampling`)**. Cuts 20→5 GPU 1 blocking syncs/round, fixes 0.48 ms eager absorb enqueue, cuts +0.71 ms sampled draft penalty. Gate: bit-exact top-64 & fixed-seed sampled IDs, ≥3% paired median sampled gain. | queued | — |
+| **P6a** | **NVFP4 Marlin L1 reclaim (`cache` smem vs 55 KB), W13 interleaved `silu_and_mul` fusion, Marlin dense `m80` & short-K Stream-K fix**. Gate: device parity, identical/near-tie IDs, ≥3% paired median gain. | queued | — |
+| **P6b** | **0-copy strided consumers (kill 216 D2D split copies), fused/overlapped `shared_down + moe_reduce`, 1-warp `router_top10` & `in_proj_ba` MMA**. Gate: device parity, identical/near-tie IDs, ≥3% paired median c1 gain. | queued | — |
+| **P7** | **Serving host/tokenizer path (`--fast-tokenizer-ipc`)**: cache `Markers(tokenizer)`, advance prefix cache on multi-turn hits (cap 8), skip redundant whole-reply `finish()` / non-stream per-step detok, decouple encoder queue, `TCP_NODELAY`. VM131 Config A (2 fresh pairs): **24/24 outputs 100% bit-exact**, warm TTFT **-20.5% to -21.6%** (`8k`), **-70.6% to -70.8%** (`96k`), **-71.2% to -82.8%** (`185k`), headers **-80% to -92%**. | PR open | Gemini 4 Neon high, 1 independent review round (PASS) |
+| **P8** | **Overlapped mixed prefill+decode scheduling & A/B group rebalancing (`--overlap-mixed-turns`, `--rebalance-groups`)**, terminal draft skip, shared-prefix eviction fix. Gate: exact solo IDs, ≥3% paired gain on mixed prefill+decode and c8/c16 tails. | queued | — |
+
 ## November 19 shared prefill
 
 | Unit | Decision and coverage | Subagent model, effort and review rounds |

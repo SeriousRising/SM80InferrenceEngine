@@ -1,5 +1,77 @@
 # Project status
 
+## November 19 Unit P4a: QSA decode fast path (`--qsa-decode-fast`)
+
+Added opt-in QSA decode fast kernels (`kernels/qsa/decode_fast.py`, built with `tools/build_kernels.py --qsa-base ... --decode-fast`, enabled via `--qsa-decode-fast`): contiguous direct-page split-K attention (`qsa_attention_split_direct`), packed-5 compressed-key scorer (`qsa_decode_scores5_direct`, 5× fewer compressed-key loads per MTP4 verify step), direct-page general scorer (`qsa_index_scores_direct`), and 4096-block score grid bucketing (`score_rows_fast`) while preserving baseline `default_splits` (`13` splits at `c1`) for bit-exactness. Default off.
+
+- **Isolated GPU exactness (`tools/test_qsa_decode_fast.py --execute`, VM131 GPU 0):** 13/13 cases (`max_abs_err = 0.0`, 100% bit-exact vs stock QSA kernels).
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - **24/24 paired outputs (12/12 cases across 4 fresh processes) 100% bit-exact** (`output_ids_sha256` identical across `base-1`, `base-2`, `p4a-v2-1`, `p4a-v2-2`).
+  - **12/12 decode cases faster (0 regressions):**
+    - `185k:1` cold **114.7 → 119.5 (+4.16%)**, cached **119.8 → 124.3 (+3.74%)**.
+    - `185k:0` cold **112.4 → 116.1 (+3.31%)**, cached **117.5 → 122.1 (+3.93%)**.
+    - `96k:0` cold **110.1 → 112.6 (+2.22%)**, cached **115.6 → 118.3 (+2.35%)**; `96k:1` cached **116.0 → 118.7 (+2.40%)**.
+    - `8k` decode **+0.84% to +1.11%**.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 4 rounds — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, `cargo test --offline`, and `python3 -m unittest discover -s tests` all pass.
+
+## November 19 Unit P7: fast tokenizer IPC & prefix-cache advance (`--fast-tokenizer-ipc`)
+
+Added opt-in serving host/tokenizer optimizations (`--fast-tokenizer-ipc` plus `SM80_TOKENIZER_PREFIX_CACHE=1` / cached `Markers(tokenizer)` / advancing 8-entry prefix cache in `tools/tokenize_prompt.py`), eliminating the Python tokenization bottleneck on warm multi-turn and repeated prompts, skipping redundant whole-reply/per-step detokenization, decoupling the prompt encoder queue, setting `TCP_NODELAY`, and dropping redundant `admit_group` prompt clones. Default off; byte-identical responses.
+
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - **24/24 paired outputs (12/12 cases across 4 fresh processes) 100% bit-exact** (`output_ids_sha256` identical across `base-1`, `base-2`, `p7-1`, `p7-2`).
+  - **Warm/cached TTFT:**
+    - `8k`: **0.093 → 0.073 s (-20.5% to -21.6%)**, headers `0.024 → 0.005 s` (**-80.3% to -81.3%**).
+    - `96k`: **0.320 → 0.093 s (-70.6% to -70.8%)**, headers `0.246 → 0.020 s` (**-91.8% to -92.2%**).
+    - `185k:0` repeat: **0.501 → 0.086 s (-82.81%)**, headers `0.468 → 0.053 s` (**-88.7%**).
+    - `185k:1` repeat: **0.588 → 0.169 s (-71.20%)**, headers `0.473 → 0.053 s` (**-88.7%**).
+  - **Cold TTFT & decode throughput:** unchanged (`-0.33% to +1.47%` cold TTFT, `-0.62% to +0.47%` decode — zero regressions).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, full `cargo test --offline`, and `python3 -m unittest discover -s tests` (257 tests) all pass.
+
+## November 19 Unit P4b: raw SM80 CUDA 12-bit smem-histogram QSA selector (`--qsa-cuda-select`)
+
+Added opt-in SM80 raw CUDA 12-bit shared-memory histogram QSA selector (`kernels/qsa_cuda/qsa_select_hist.cu`, `--qsa-cuda-select --qsa-cuda-kernels DIR`) replacing both the 64-pass 1-bit Triton radix selector in prefill (`M=80`) and the 6-launch Triton bitonic-tree selector in decode (`M=1..25`), with stock Triton `qsa_select` / `qsa-parallel` unchanged by default.
+
+- **Isolated GPU exactness (`tools/test_qsa_cuda.py --execute`, VM131 GPU 0):** 12/12 cases (synthetic + ties + NaN/Inf + full 185k depth) **100% bit-exact** against stock `qsa_select`.
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - **24/24 paired outputs (12/12 cases across 4 fresh processes) 100% bit-exact** (`output_ids_sha256` identical across `base-1`, `base-2`, `p4b-1`, `p4b-2`).
+  - **Cold TTFT:** `185k:1` **115.70 → 110.92 s (-4.13%)**, `185k:0` **116.48 → 113.17 s (-2.85%)**, `96k:0` **61.05 → 60.01 s (-1.70%)**.
+  - **Decode throughput (12/12 cases faster, 0 regressions):**
+    - `185k:0` cold **112.4 → 116.6 (+3.74%)**, cached **117.5 → 121.5 (+3.38%)**.
+    - `185k:1` cold **114.7 → 118.4 (+3.24%)**, cached **119.8 → 123.7 (+3.24%)**.
+    - `96k:0` cold **110.1 → 113.6 (+3.18%)**, cached **115.6 → 118.5 (+2.50%)**; `96k:1` cached **116.0 → 118.9 (+2.56%)**.
+    - `8k:0` cached **145.8 → 149.8 (+2.80%)**; `8k:1` cached **140.6 → 144.3 (+2.66%)**.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, full `cargo test --offline`, and `python3 -m unittest discover -s tests` (257 tests) all pass.
+
+## November 19 Unit P1: warp-parallel CUDA GDN recurrence (`--gdn-kernels cuda-warp`)
+
+Added opt-in SM80 raw CUDA warp-parallel GDN kernels (`kernels/gdn_cuda/gdn_warp.cu`, `--gdn-kernels cuda-warp --gdn-cuda-kernels DIR`) replacing Triton's fused GDN recurrence on both prefill (`T=80`) and graphed MTP decode (`T=1..5`), with `GdnKernels::Legacy` unchanged by default.
+
+- **Isolated GPU exactness (`tools/test_gdn_cuda.py --execute`, VM131 GPU 0):** 10/10 cases pass against Triton (`max_abs_err <= 2.38e-7` prefill, `<= 1.22e-4` BF16 output). Prefill `N=1,T=80` **3.51×** faster (`486 → 139 µs`); decode `N=1,T=5` **2.86×**, `N=8,T=5` **2.39×**, `N=16,T=5` **2.49×**.
+- **Full-rank `layer0-run --perf-step` (VM131, 8 shapes):** every shape beat the 3% gate (`r0-r1t80` **-14.79%**, `r1-r1t80` **-15.05%**, `r0-r8t5` **-7.31%**, `r1-r8t5` **-7.10%**, `r0-r4t5` **-6.19%**, `r0-r1t5` **-3.80%**, `r1-r1t5` **-3.38%**).
+- **Live `sm80-serve` Config A (`262k / 5-slot`, 2 fresh alternating pairs, VM131):**
+  - Cold TTFT: `8k:0` **5.75 → 4.87 s (-15.34%)**, `96k:0` **59.13 → 49.52 s (-16.25%)**, `185k:0` **115.16 → 96.07 s (-16.57%)**.
+  - Cached decode: `8k:1` **140.6 → 152.8 tok/s (+8.67%)**, `96k:0` **115.4 → 128.6 (+11.43%)**, `96k:1` **115.9 → 132.5 (+14.46%)**, `185k:0` **117.7 → 127.4 (+8.24%)**, `8k:0` **145.8 → 137.5 (-5.67%)** (greedy argmax drift at token 21 from BF16/FP32 rounding changed the reply's MTP acceptance length; `p1-1 == p1-2` and cold == cached bit-for-bit across all 10 cases).
+- **Live `sm80-serve` Config B (`4k / 16-slot`, 2 fresh alternating pairs, VM131):**
+  - `greedy-nothink`: `c1` **168.7 → 174.2 (+3.27%)**, `c8` **557.8 → 585.1 (+4.88%)**, `c16` **716.9 → 777.5 (+8.46%)**.
+  - `card` (sampled): `c1` **152.0 → 156.2 (+2.80%)**, `c8` **525.9 → 568.3 (+8.05%)**, `c16` **705.6 → 771.4 (+9.32%)**.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors; non-CUDA minor checks applied). CPU tests pass (`cargo test --offline`, `python3 -m unittest discover -s tests -v`).
+
+## November 19 whole-project performance baseline & ranked plan (VM131, `main` `2a42e36` + `qsa-full80`)
+
+Completed Phase 1 (full hot-path code audit across serving/scheduler/tokenizer, executor/PP/MTP/PCIe/syncs, GDN/HC/PLE/dense kernels, and QSA/MoE kernels), Phase 2 (VM131 GPU baseline across all Cody workloads and per-kernel `--perf-step --perf-inputs random` on both ranks at `--pp-split 26`), and Phase 3 ([`docs/perf-plan-2026-11-19.md`](docs/perf-plan-2026-11-19.md), raw receipt [`baselines/2026-11-19-perf-baseline.json`](baselines/2026-11-19-perf-baseline.json)). Both CMP 170HX cards ran at PCIe Gen2 (`x16` GPU 0, `x4` GPU 1), 175 W enforced cap (active median SM clocks 1,290–1,350 MHz, peak 82–85°C).
+
+- **Live `sm80-serve` baseline (`main` `2a42e36` + `qsa-full80` + `--group-prefix-cache`, MTP4, `--draft-sampling --model-card-sampling`):**
+  - **Single-client greedy (512 tok, 262k/5 slots):** 8k cold TTFT 5.91 s (incl. graph capture) / cached 0.092 s / **142.6–144.8 tok/s**; 96k cold **60.33 s** (1,593 input tok/s) / cached 0.323–0.331 s (0.250 s headers) / **124.9–133.3 tok/s**; 185k cold **116.41 s** (1,587 input tok/s) / cached 0.539 s (0.506 s headers) / **117.6 tok/s**.
+  - **Multi-turn agent (thinking ON + tools, sampled):** 8k Turn 1 cold+tool 5.14 s (144.5 tok/s), Turns 2–3 cached 0.176–0.183 s (141.5–145.3 tok/s); 115k Turn 1 cold+tool 73.93 s, Turns 2–3 cached 0.480–0.507 s (0.30–0.32 s tokenize), 117.5–141.8 tok/s.
+  - **Shared-prefix 3-client groups:** 8k cold 5.01 s / warm 0.300 s (240–245 tok/s post-first); 96k cold 58.90 s / warm 1.038 s (232–247 tok/s post-first).
+  - **Mixed prefill + active decode:** Concurrent cold 37.5k prompt collapsed active cached 8k decode from **110.8 → 24.5 tok/s (-78%)** (p95 SSE gap 22.6 → 110.1 ms) and slowed prefill to 1,083 input tok/s (-32%) due to 0% cross-GPU overlap under mixed turns.
+  - **16-slot throughput (`bench_suite.py`, 4k ctx):** Greedy c1 **168.8** / c8 **547.1** / c16 **713.6 tok/s**; Sampled (card + thinking) c1 **151.3** / c8 **527.8** / c16 **701.7 tok/s**. Live phase logs exposed `r0_stage` stalling GPU 0 for **3.47–3.60 ms** at c8 (`ple gather` 2.50–2.53 ms, 18% of step!) and **1.94–3.08 ms** at c16, plus eager drafter absorb (`enqueue` 0.41–0.50 ms vs 0.04 ms at c1) and +0.71 ms sampled draft cost (`lm_topk` + 20 blocking GPU 1 syncs/round).
+- **Per-kernel `--perf-step --perf-inputs random` (`--pp-split 26`, R0 26L / R1 22L+head):**
+  - `r1t5` (c1): **9.49 / 8.98 ms** graph (`hc` 2.51+2.19 ms vs 0.85 ms floor; `moe` 4.06+3.56 ms; `gdn_proj` 1.91+1.56 ms; `gdn_rec` 1.06+0.87 ms; `router` 0.79+0.68 ms; 216 D2D split copies).
+  - `r4t5` (c8/2): **19.00 / 16.68 ms** graph; `r8t5` (c16/2): **28.27 / 24.57 ms** graph (`gdn_rec` 4.47+3.56 ms).
+  - `r1t80` (prefill): **54.55 / 41.93 ms** eager (`gdn_prefill` **11.09+8.65 = 19.74 ms**, ~13× FP32 FMA peak / ~95× HBM floor; `marlin_dense` `64+16` double read 2.31+1.81 ms).
+
 ## November 19 shared prompt reuse on VM131
 
 With `--group-prefix-cache`, a later group of three clients revisiting a 96k document with changed prompt suffixes reached first text in **1.02 s**, down from **68.48 s** across six matched groups. The first visit still took about 68 s. Across three first visits and six later visits, all three responses finished in a cumulative 226.05 s, down from 631.63 s. The two configurations produced identical output IDs across 144 requests. The option uses the existing cache slots and defaults off. [Cold and recurring group measurements](docs/shared-prefill-2026-11-19.md)

@@ -18,7 +18,10 @@ pub use engine::{
     MockEngine, MtpAcceptanceStats, MtpRoundOutcome, NativeBatchedEngine, NativeBatchedMtpEngine,
     NativeEngine, eos_ids, load_engine, native_batched_engine,
 };
-pub use http::{ServeConfig, Server, WorkerHandle, spawn_worker, spawn_worker_batched};
+pub use http::{
+    ServeConfig, Server, WorkerHandle, spawn_worker, spawn_worker_batched,
+    spawn_worker_batched_with_fast_ipc,
+};
 pub use openai::{MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING, SamplingPolicy};
 pub use tokenizer::{
     ControlledMockTokenizer, DetokControl, MockTokenizer, PersistentTokenizer, Tokenizer,

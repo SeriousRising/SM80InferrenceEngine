@@ -33,6 +33,15 @@ pub(super) const SELECT_PACK: &str = "qsa_select_pack";
 pub(super) const FULL80_ROWS: u32 = 80;
 pub(super) const FULL80_ATTENTION: &str = "qsa_attention_direct_pages";
 pub(super) const FULL80_SCORES: &str = "qsa_index_scores_full80";
+pub(super) const DECODE_FAST_SCORES5: &str = "qsa_decode_scores5_direct";
+pub(super) const DECODE_FAST_SCORES: &str = "qsa_index_scores_direct";
+pub(super) const DECODE_FAST_ATTENTION_SPLIT: &str = "qsa_attention_split_direct";
+pub(super) const DECODE_FAST_KERNEL_NAMES: [&str; 3] = [
+    DECODE_FAST_SCORES5,
+    DECODE_FAST_SCORES,
+    DECODE_FAST_ATTENTION_SPLIT,
+];
+pub(super) const SCORE_BUCKET: u32 = 4096;
 pub(super) const PARALLEL_KERNEL_NAMES: [&str; 3] = [SELECT_TILES, SELECT_JOIN, SELECT_PACK];
 const LOWRANK: usize = 320;
 const DOWN_INJECT_ROWS: usize = 336;
@@ -157,12 +166,17 @@ pub(crate) fn qsa_expected_arguments(
         "qsa_qk_norm_rope_cache" => Some(QK),
         "qsa_index_prep" => Some(INDEX_PREP),
         "qsa_index_ring_write" => Some(RING_WRITE),
-        "qsa_index_scores" | FULL80_SCORES => Some(SCORES),
+        "qsa_index_scores" | FULL80_SCORES | DECODE_FAST_SCORES5 | DECODE_FAST_SCORES => {
+            Some(SCORES)
+        }
         "qsa_select" => Some(SELECT),
         SELECT_TILES => Some(TILES),
         SELECT_JOIN => Some(JOIN),
         SELECT_PACK => Some(PACK),
-        "qsa_attention" | "qsa_attention_split" | FULL80_ATTENTION => Some(ATTENTION),
+        "qsa_attention"
+        | "qsa_attention_split"
+        | FULL80_ATTENTION
+        | DECODE_FAST_ATTENTION_SPLIT => Some(ATTENTION),
         "qsa_attention_merge" => Some(MERGE),
         _ => None,
     }
@@ -271,6 +285,22 @@ pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
     128_u32.div_ceil(programs).clamp(1, MAX_SPLITS.min(tiles))
 }
 
+/// Graph-bucketed score row count for `--qsa-decode-fast`: rounds visible
+/// blocks up to multiples of `SCORE_BUCKET` (4096 compressed blocks = 16k
+/// tokens) so graphed decode avoids launching full-262k dead tiles at 8k–185k
+/// without churning graph buckets.
+pub fn score_rows_fast(max_visible: u32, max_context: u32, cuda_graph: bool, prefill: bool) -> u32 {
+    let cap = max_context / COMPRESS_RATIO as u32;
+    if cuda_graph && !prefill {
+        max_visible
+            .div_ceil(SCORE_BUCKET)
+            .saturating_mul(SCORE_BUCKET)
+            .min(cap)
+    } else {
+        max_visible
+    }
+}
+
 /// Entries of one row of the `qsa_select` scratch: the candidates, then one maximum per group.
 pub fn select_scratch_stride(max_context: usize) -> usize {
     SELECT_CANDIDATES + (max_context / COMPRESS_RATIO).div_ceil(SELECT_GROUP)
@@ -321,6 +351,13 @@ fn invalid(reason: &str) -> ExecutorError {
 /// The attention section of a step: the qkv/indexer GEMM through o_proj, reading `AttnInput`
 /// and writing `AttnOutput`.
 pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
+    attention_ops_with_fast(step, false)
+}
+
+pub(crate) fn attention_ops_with_fast(
+    step: &QsaStep,
+    fast_decode: bool,
+) -> Result<Vec<Op>, ExecutorError> {
     let (m, b) = (step.tokens, step.requests);
     if !(1..=MAX_REQUESTS as u32).contains(&b) || m < b || m > MAX_FLAT_ROWS as u32 {
         return Err(invalid(
@@ -433,9 +470,11 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
             Buf(B::Scores),
             scores_stride.clone(),
         ]);
-        // Graphed decode keeps a context-sized launch shape so buckets do not
+        // Graphed decode keeps a bucketed launch shape so buckets do not
         // churn every four positions. Other steps launch only visible tiles.
-        let score_rows = if step.cuda_graph && !step.prefill {
+        let score_rows = if fast_decode {
+            score_rows_fast(max_visible, step.max_context, step.cuda_graph, step.prefill)
+        } else if step.cuda_graph && !step.prefill {
             step.max_context / COMPRESS_RATIO as u32
         } else {
             max_visible
