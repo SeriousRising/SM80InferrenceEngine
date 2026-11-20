@@ -1,6 +1,8 @@
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
+use crate::ple::{PlePrefetcher, PrefetchRequest};
+
 use super::mtp::{
     Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, ForcedRows, MAX_DRAFTS,
     MtpDrafter, TargetMulti, forced_accept, forced_rows_of, greedy_accept,
@@ -434,6 +436,81 @@ struct MtpRank1Job {
     draft_count: usize,
     payload_mode: PpPayloadMode,
     phase_timing: bool,
+    ple_prefetcher: Option<PlePrefetcher>,
+}
+
+/// Exact 2-token post-commit PLE n-gram context after committing `accepted` tokens
+/// (`accepted` is `token_ids[..=accepted_count]`). Matches [`crate::ple::NgramHash::advance`]
+/// for `context_len == 2` without heap allocation.
+#[inline]
+pub(crate) fn advance_ngram_context_2(context: [i64; 2], accepted: &[i64]) -> [i64; 2] {
+    match accepted.len() {
+        0 => context,
+        1 => [context[1], accepted[0]],
+        n => [accepted[n - 2], accepted[n - 1]],
+    }
+}
+
+/// Exact 2-token PLE n-gram context immediately preceding the newest draft token in
+/// `drafts_so_far` (returns `next_context` if `drafts_so_far` is empty).
+#[inline]
+pub(crate) fn draft_token_context_2(
+    next_context: [i64; 2],
+    bonus: i64,
+    drafts_so_far: &[i32],
+) -> [i64; 2] {
+    match drafts_so_far.len() {
+        0 => next_context,
+        1 => [next_context[1], bonus],
+        2 => [bonus, i64::from(drafts_so_far[0])],
+        m => [
+            i64::from(drafts_so_far[m - 3]),
+            i64::from(drafts_so_far[m - 2]),
+        ],
+    }
+}
+
+/// Runs batched MTP drafting while streaming each draft step's newly generated token
+/// (with its exact 2-token PLE n-gram context) to `prefetcher` in a single non-blocking
+/// batch per draft step. Integrates cleanly with `--adaptive-mtp` early-exit and
+/// `--fast-draft-sampling`.
+pub(crate) fn draft_with_async_prefetch(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    next_inputs: &[DraftNextInput<'_>],
+    draft_count: usize,
+    prefetcher: &PlePrefetcher,
+    slot_contexts: &[(Request, [i64; 2], i64)],
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    let mut by_slot: [Option<([i64; 2], i64)>; super::MAX_REQUESTS] = [None; super::MAX_REQUESTS];
+    for &(slot, ctx, bonus) in slot_contexts {
+        by_slot[slot.slot_index()] = Some((ctx, bonus));
+    }
+    let group_len = next_inputs.len();
+    let mut step_batch: Vec<PrefetchRequest> = Vec::with_capacity(group_len);
+    let drafts = drafter.draft_next_round_with_hook(
+        next_inputs,
+        draft_count,
+        &mut |slot, drafts_so_far| {
+            let Some(&last_draft) = drafts_so_far.last() else {
+                return;
+            };
+            if let Some((next_ctx, bonus)) = by_slot[slot.slot_index()] {
+                let ctx = draft_token_context_2(next_ctx, bonus, drafts_so_far);
+                step_batch.push(PrefetchRequest {
+                    context: ctx.to_vec(),
+                    tokens: vec![i64::from(last_draft)],
+                });
+                if step_batch.len() == group_len {
+                    let batch = std::mem::replace(&mut step_batch, Vec::with_capacity(group_len));
+                    prefetcher.prefetch_async(batch);
+                }
+            }
+        },
+    )?;
+    if !step_batch.is_empty() {
+        prefetcher.prefetch_async(step_batch);
+    }
+    Ok(drafts)
 }
 
 /// Holds a peer copy until the parent acknowledges it has enqueued
@@ -606,6 +683,27 @@ fn mtp_rank1_finish(
         // while GPU 1 commits and runs the drafter.
         let _ = tx.send(commits0);
     }
+    // Stream speculative async prefetch for the next round's bonus tokens
+    // immediately after acceptance (7-22 ms before rank 0 stages this group again).
+    let prefetch_slot_contexts = if let Some(prefetcher) = &job.ple_prefetcher {
+        let mut slot_contexts = Vec::with_capacity(outcomes.len());
+        let mut bonus_items = Vec::with_capacity(outcomes.len());
+        for (index, outcome) in outcomes.iter().enumerate() {
+            let pre_ctx = pending.ngram_contexts[index];
+            let committed = &pending.token_ids[index][..=outcome.accepted.count];
+            let next_ctx = advance_ngram_context_2(pre_ctx, committed);
+            let bonus = i64::from(outcome.accepted.bonus);
+            slot_contexts.push((job.drafter_slots[index], next_ctx, bonus));
+            bonus_items.push(PrefetchRequest {
+                context: next_ctx.to_vec(),
+                tokens: vec![bonus],
+            });
+        }
+        prefetcher.prefetch_async(bonus_items);
+        Some(slot_contexts)
+    } else {
+        None
+    };
     let commit_started = Instant::now();
     if let Err(error) = rank1.commit_many(&commits1) {
         resolve_rank1(rank1);
@@ -625,7 +723,19 @@ fn mtp_rank1_finish(
             verify_multi: outcome.multi,
         })
         .collect();
-    let next_drafts = drafter.draft_next_round(&next_inputs, job.draft_count)?;
+    let next_drafts = if let (Some(prefetcher), Some(slot_contexts)) =
+        (&job.ple_prefetcher, prefetch_slot_contexts.as_deref())
+    {
+        draft_with_async_prefetch(
+            drafter,
+            &next_inputs,
+            job.draft_count,
+            prefetcher,
+            slot_contexts,
+        )?
+    } else {
+        drafter.draft_next_round(&next_inputs, job.draft_count)?
+    };
     let draft_wall_seconds = draft_started.elapsed().as_secs_f64();
     let device1_wall_seconds = started.elapsed().as_secs_f64();
     Ok(MtpPipelineFinish {
@@ -878,6 +988,10 @@ fn verify_rank0_stage_with(
         }
         Rank0Payload::Host(payload)
     };
+    let ngram_contexts = inputs
+        .iter()
+        .map(|(request, _, _)| rank0.ngram_context(request.rank0))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(PendingVerify {
         requests: inputs.iter().map(|(request, _, _)| *request).collect(),
         token_ids,
@@ -885,6 +999,7 @@ fn verify_rank0_stage_with(
             .iter()
             .map(|(_, _, drafts)| drafts.to_vec())
             .collect(),
+        ngram_contexts,
         forced: forced.to_vec(),
         payload,
         rows,
@@ -1885,6 +2000,9 @@ pub struct PendingVerify {
     requests: Vec<BatchedRequest>,
     token_ids: Vec<Vec<i64>>,
     drafts: Vec<Vec<i32>>,
+    /// Pre-step 2-token PLE n-gram contexts captured on rank 0 at stage time,
+    /// so GPU 1's worker can compute exact post-commit contexts for async prefetch.
+    ngram_contexts: Vec<[i64; 2]>,
     /// Each request's forced rows, applied when the group is accepted.
     forced: Vec<ForcedRows>,
     payload: Rank0Payload,
@@ -2161,6 +2279,16 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let mut ids = vec![current];
         ids.extend(drafts.iter().map(|id| i64::from(*id)));
         let _ = self.rank0.prefetch_token_inputs(request.rank0, &ids);
+    }
+
+    /// Rank 0's current 2-token PLE n-gram context for `request`.
+    pub fn rank0_ngram_context(&self, request: BatchedRequest) -> Result<[i64; 2], ExecutorError> {
+        self.rank0.ngram_context(request.rank0)
+    }
+
+    /// Cloneable async PLE/embedding prefetcher for rank 0 when `--fast-ple-stage` is active.
+    pub fn rank0_ple_prefetcher(&self) -> Option<PlePrefetcher> {
+        self.rank0.ple_prefetcher()
     }
 
     pub fn committed_positions(
@@ -2766,12 +2894,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         draft_count: usize,
     ) -> Result<MtpPipelineFinish, ExecutorError> {
         let requests = pending.requests().to_vec();
+        if drafter_slots.len() != requests.len() {
+            self.resolve_pending(&requests);
+            return Err(ExecutorError::InvalidBatch(
+                "drafter slots must match the pending verify group".to_owned(),
+            ));
+        }
         let job = MtpRank1Job {
             pending,
             drafter_slots: drafter_slots.to_vec(),
             draft_count,
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
+            ple_prefetcher: self.rank0.ple_prefetcher(),
         };
         let mut finish = match mtp_rank1_finish(&mut self.rank1, drafter, job, None, None, None) {
             Ok(finish) => finish,
@@ -2826,6 +2961,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             draft_count,
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
+            ple_prefetcher: self.rank0.ple_prefetcher(),
         };
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
@@ -3146,6 +3282,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             draft_count,
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
+            ple_prefetcher: self.rank0.ple_prefetcher(),
         };
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();

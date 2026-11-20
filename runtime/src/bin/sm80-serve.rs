@@ -396,6 +396,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if group_prefix_cache {
         eprintln!("group prefix cache: on (docs/prefix-cache.md)");
     }
+    if arguments.engine.fast_ple_stage {
+        eprintln!(
+            "fast PLE stage: on (parallel PLE+embed staging pool, 2-thread async prefetcher, parallel prefill madvise; Unit P26v2)"
+        );
+    }
     let (worker, mode) = if arguments.mock_engine {
         eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode)");
         let eos = arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS));
@@ -1225,5 +1230,18 @@ mod tests {
             parsed.engine.options.qsa_prefill_cuda_kernels,
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
+    }
+
+    #[test]
+    fn fast_ple_stage_flag_defaults_off_and_enables_opt_in() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default.engine.fast_ple_stage);
+        assert!(!default.engine.options.fast_ple_stage);
+
+        let enabled = parse(&["--mock-engine", "--fast-ple-stage"])
+            .unwrap()
+            .unwrap();
+        assert!(enabled.engine.fast_ple_stage);
+        assert!(enabled.engine.options.fast_ple_stage);
     }
 }

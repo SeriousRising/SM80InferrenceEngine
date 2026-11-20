@@ -1762,3 +1762,188 @@ fn fast_draft_sampling_composes_with_adaptive_mtp() {
     );
     backend.release(a).unwrap();
 }
+
+#[test]
+fn fast_ple_stage_async_prefetch_composes_with_adaptive_mtp_and_fast_draft_sampling() {
+    use crate::ple::{MAX_PREFETCH_THREADS, PrefetchRequest};
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    use mtp::AdaptiveMtpConfig;
+
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let topk_dir = topk_cuda_kernels();
+
+    let executor0 = load_range(
+        ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            fast_ple_stage: true,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            topk_cuda_kernels: Some(topk_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        executor0
+            .ple_pool()
+            .expect("rank0 ple pool")
+            .prefetch_threads(),
+        MAX_PREFETCH_THREADS
+    );
+    let generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let mtp_pkg = mtp_package(&records);
+    let drafter_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_dir.0.clone()),
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let host = drafter_opts.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(ctx1, &directory);
+    let mut drafter_exec = load_range(ctx1, &mtp_pkg, &directory, &drafter_opts).unwrap();
+    drafter_exec.install_shared_lm_head(shared).unwrap();
+    let drafter = mtp::BatchedMtpDrafter::new(drafter_exec, host).unwrap();
+
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+        .unwrap()
+        .with_draft_sampling(true)
+        .with_adaptive_mtp(Some(AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 1,
+        }))
+        .unwrap();
+
+    let a = backend.admit().unwrap();
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 7,
+        ..Sampling::GREEDY
+    };
+    backend.set_sampling(a, sampling, 3).unwrap();
+    let pair: &[(i32, f32)] = &[(4, 0.0), (5, 0.0)];
+    queue_topk(backend.generator(), &[&[], &[], &[(6, 0.0)]]);
+    queue_drafter_topk(backend.drafter(), &[&[], &[], pair]);
+    queue_drafter_topk(backend.drafter(), &[pair]);
+    let (current, drafts) = backend
+        .prefill_chunk_mtp(a, &[1, 2, 3], None, true)
+        .unwrap();
+    assert_eq!(current, 6);
+    assert_eq!(drafts.len(), 2);
+
+    // 1. BatchedMtpBackend::mtp_round with adaptive early-exit at k = 2 (pair -> 0.5 -> 0.25 < 0.35)
+    //    must stream exact bonus + 2 sampled draft batches (3 total, NOT 5).
+    backend
+        .generator()
+        .rank0_executor()
+        .ple_pool()
+        .unwrap()
+        .take_prefetch_log();
+    queue_verify_argmax(backend.generator(), &[0; 3]);
+    queue_topk(backend.generator(), &[pair, pair, &[(2, 0.0)]]);
+    queue_drafter_topk(backend.drafter(), &[&[], &[], pair]);
+    queue_drafter_topk(backend.drafter(), &[pair]);
+    let outcome = backend
+        .mtp_round(&[(a, i64::from(current), drafts.clone())], &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(outcome.accepted, 2);
+    assert_eq!(outcome.emitted, [drafts[0], drafts[1], 2]);
+    assert_eq!(
+        outcome.next_drafts.len(),
+        2,
+        "adaptive_mtp + fast_draft_sampling must still early-exit at k=2 with fast_ple_stage"
+    );
+    let post_ctx = backend.generator().rank0_ngram_context(a.target).unwrap();
+    let log = backend
+        .generator()
+        .rank0_executor()
+        .ple_pool()
+        .unwrap()
+        .take_prefetch_log();
+    assert_eq!(
+        log,
+        vec![
+            vec![PrefetchRequest {
+                context: post_ctx.to_vec(),
+                tokens: vec![2],
+            }],
+            vec![PrefetchRequest {
+                context: generate::draft_token_context_2(post_ctx, 2, &outcome.next_drafts[..1])
+                    .to_vec(),
+                tokens: vec![i64::from(outcome.next_drafts[0])],
+            }],
+            vec![PrefetchRequest {
+                context: generate::draft_token_context_2(post_ctx, 2, &outcome.next_drafts[..2])
+                    .to_vec(),
+                tokens: vec![i64::from(outcome.next_drafts[1])],
+            }],
+        ]
+    );
+
+    // 2. Round exiting at k = 1 (quad -> drawn_prob = 0.25 < 0.35) must stream exact 2 batches
+    //    (bonus + 1 draft).
+    let quad: &[(i32, f32)] = &[(4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0)];
+    queue_verify_argmax(backend.generator(), &[0; 3]);
+    queue_topk(backend.generator(), &[pair, pair, &[(3, 0.0)]]);
+    queue_drafter_topk(backend.drafter(), &[&[], &[], quad]);
+    let outcome2 = backend
+        .mtp_round(&[(a, 2, outcome.next_drafts.clone())], &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(outcome2.accepted, 2);
+    assert_eq!(outcome2.next_drafts.len(), 1);
+    let post_ctx2 = backend.generator().rank0_ngram_context(a.target).unwrap();
+    let log2 = backend
+        .generator()
+        .rank0_executor()
+        .ple_pool()
+        .unwrap()
+        .take_prefetch_log();
+    assert_eq!(
+        log2,
+        vec![
+            vec![PrefetchRequest {
+                context: post_ctx2.to_vec(),
+                tokens: vec![3],
+            }],
+            vec![PrefetchRequest {
+                context: generate::draft_token_context_2(post_ctx2, 3, &outcome2.next_drafts[..1])
+                    .to_vec(),
+                tokens: vec![i64::from(outcome2.next_drafts[0])],
+            }],
+        ]
+    );
+    backend.release(a).unwrap();
+}
