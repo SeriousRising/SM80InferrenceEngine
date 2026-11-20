@@ -1176,4 +1176,54 @@ mod tests {
             Some(std::path::PathBuf::from("qsa_scores_cuda"))
         );
     }
+
+    #[test]
+    fn qsa_decode_cuda_flags_default_off_and_validate() {
+        use sm80_runtime::executor::QsaDecodeCudaSplits;
+        use std::path::PathBuf;
+
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default.engine.options.qsa_decode_cuda);
+        assert!(default.engine.options.qsa_decode_cuda_splits.is_none());
+        assert!(default.engine.options.qsa_prefill_cuda_kernels.is_none());
+
+        // --qsa-decode-cuda-splits requires --qsa-decode-cuda.
+        let err = parse(&["--mock-engine", "--qsa-decode-cuda-splits", "4"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--qsa-decode-cuda"), "{err}");
+
+        // Invalid split value rejected.
+        let err = parse(&[
+            "--mock-engine",
+            "--qsa-decode-cuda",
+            "--qsa-decode-cuda-splits",
+            "3",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--qsa-decode-cuda-splits"), "{err}");
+
+        // --qsa-prefill-cuda-kernels accepted with --qsa-decode-cuda alone.
+        let parsed = parse(&[
+            "--mock-engine",
+            "--qsa-decode-cuda",
+            "--qsa-decode-cuda-splits",
+            "8",
+            "--qsa-prefill-cuda-kernels",
+            "qsa_prefill_cuda",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(parsed.engine.options.qsa_decode_cuda);
+        assert!(!parsed.engine.options.qsa_prefill_fast);
+        assert_eq!(
+            parsed.engine.options.qsa_decode_cuda_splits,
+            Some(QsaDecodeCudaSplits::Fixed(8))
+        );
+        assert_eq!(
+            parsed.engine.options.qsa_prefill_cuda_kernels,
+            Some(PathBuf::from("qsa_prefill_cuda"))
+        );
+    }
 }

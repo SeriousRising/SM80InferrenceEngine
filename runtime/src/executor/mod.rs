@@ -17,6 +17,7 @@ pub mod perf;
 pub mod qsa;
 mod qsa_cuda;
 mod qsa_prefill_cuda;
+pub use qsa_prefill_cuda::QsaDecodeCudaSplits;
 mod qsa_scores_cuda;
 pub mod replay;
 mod router_cuda;
@@ -965,6 +966,13 @@ pub struct ExecutorOptions {
     /// `qsa_attention_direct_pages` on prefill chunks with Tensor-Core
     /// `cp.async` FlashAttention-2 and wave-balanced split-K.
     pub qsa_prefill_fast: bool,
+    /// Unit P19 opt-in raw SM80 CUDA QSA decode attention (`--qsa-decode-cuda`),
+    /// extending the `qsa_prefill_cuda` SM80 FlashAttention-2 cubin to decode
+    /// steps (`!step.prefill`) with static CUDA-graph-safe split-K.
+    pub qsa_decode_cuda: bool,
+    /// Optional split-K override for `--qsa-decode-cuda`
+    /// (`--qsa-decode-cuda-splits auto|1|2|4|8|16`). `None` uses `Auto`.
+    pub qsa_decode_cuda_splits: Option<QsaDecodeCudaSplits>,
     /// `tools/build_kernels.py --set qsa_prefill_cuda` output. Defaults to the
     /// sibling `qsa_prefill_cuda` directory next to `--kernels`.
     pub qsa_prefill_cuda_kernels: Option<PathBuf>,
@@ -2193,8 +2201,12 @@ struct GraphKey {
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
     qsa_selector: qsa::Selector,
-    /// Proof-carrying `--qsa-decode-fast` flags: an unproven `StagedStep` can never
-    /// replay a graph captured with direct-page or packed-5 kernels.
+    /// Whether decode dispatches `--qsa-decode-cuda` (`max_position >= DECODE_CUDA_MIN_POS`).
+    /// Separates `< 4096` (Triton) and `>= 4096` (CUDA) graphs even when score buckets,
+    /// selector shapes, and split-K factors coincide across `4095 -> 4096`.
+    qsa_decode_cuda: bool,
+    /// Proof-carrying `--qsa-decode-fast` / `--qsa-decode-cuda` flags: an unproven
+    /// `StagedStep` can never replay a graph captured with direct-page or packed-5 kernels.
     qsa_contiguous_pages: bool,
     qsa_uniform_five: bool,
 }
@@ -2434,6 +2446,9 @@ pub struct Layer0Executor<'ctx> {
     fast_pipeline_stage: bool,
     has_gdn: bool,
     qsa_decode_fast: bool,
+    qsa_prefill_fast: bool,
+    qsa_decode_cuda: bool,
+    qsa_decode_cuda_splits: QsaDecodeCudaSplits,
     gdn_cuda: Option<gdn_cuda::GdnCudaBackend<'ctx>>,
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
@@ -3326,24 +3341,36 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        if !options.qsa_prefill_fast && options.qsa_prefill_cuda_kernels.is_some() {
+        if !(options.qsa_prefill_fast || options.qsa_decode_cuda)
+            && options.qsa_prefill_cuda_kernels.is_some()
+        {
             return Err(ExecutorError::Manifest(
-                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast".to_owned(),
+                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast or --qsa-decode-cuda"
+                    .to_owned(),
             ));
         }
-        let qsa_prefill_cuda = if options.qsa_prefill_fast && qsa.is_some() {
-            let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("qsa_prefill_cuda")
-            });
-            Some(qsa_prefill_cuda::QsaPrefillCudaBackend::load(
-                ctx, &directory,
-            )?)
-        } else {
-            None
-        };
+        if !options.qsa_decode_cuda && options.qsa_decode_cuda_splits.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned(),
+            ));
+        }
+        if let Some(mode) = options.qsa_decode_cuda_splits {
+            mode.validate()?;
+        }
+        let qsa_prefill_cuda =
+            if (options.qsa_prefill_fast || options.qsa_decode_cuda) && qsa.is_some() {
+                let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
+                    kernels_dir
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("qsa_prefill_cuda")
+                });
+                Some(qsa_prefill_cuda::QsaPrefillCudaBackend::load(
+                    ctx, &directory,
+                )?)
+            } else {
+                None
+            };
         if !options.qsa_scores_cuda && options.qsa_scores_cuda_kernels.is_some() {
             return Err(ExecutorError::Manifest(
                 "--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned(),
@@ -3849,6 +3876,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 fast_pipeline_stage: options.fast_pipeline_stage,
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
+                qsa_prefill_fast: options.qsa_prefill_fast,
+                qsa_decode_cuda: options.qsa_decode_cuda,
+                qsa_decode_cuda_splits: options.qsa_decode_cuda_splits.unwrap_or_default(),
                 gdn_cuda,
                 qkvz_bf16,
                 last_graph: RefCell::new(GraphStepInfo::default()),
@@ -5919,6 +5949,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         &self.graph_steps
     }
 
+    fn use_qsa_decode_cuda(&self, max_position: u32) -> bool {
+        self.qsa_prefill_cuda.is_some()
+            && qsa_prefill_cuda::decode_cuda_active(self.qsa_decode_cuda, max_position)
+    }
+
     /// The bucket `batch` launches under, or None when graphs are off or the requests do
     /// not all carry the same token count (those steps stay eager). `stage_inputs` has
     /// already run, so the QSA host scalars match what `launch_step` recomputes.
@@ -5948,10 +5983,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             return None;
         };
-        let (qsa_splits, qsa_scores_tokens, qsa_selector) = match &self.qsa {
+        let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) = match &self.qsa {
             Some(qsa) => {
                 let max_visible = qsa::visible_blocks(qsa.max_position);
-                let splits = qsa::default_splits(tokens, qsa.max_position);
+                let use_decode_cuda = self.use_qsa_decode_cuda(qsa.max_position);
+                let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
+                    prefill_cuda.decode_splits(tokens, self.qsa_decode_cuda_splits)
+                } else {
+                    qsa::default_splits(tokens, qsa.max_position)
+                };
                 let scores_tokens = if max_visible as usize > BLOCK_TOPK {
                     if self.qsa_decode_fast {
                         qsa::score_rows_fast(max_visible, qsa.max_context as u32, true, false)
@@ -5966,9 +6006,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     qsa.selector(self.step_kind.get())
                 };
-                (splits, scores_tokens, selector)
+                (splits, scores_tokens, selector, use_decode_cuda)
             }
-            None => (0, 0, qsa::Selector::Single),
+            None => (0, 0, qsa::Selector::Single, false),
         };
         Some(GraphKey {
             batch: batch.len() as u32,
@@ -5984,7 +6024,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_splits,
             qsa_scores_tokens,
             qsa_selector,
-            qsa_contiguous_pages: self.qsa_decode_fast && staged.qsa_contiguous_pages,
+            qsa_decode_cuda,
+            qsa_contiguous_pages: (self.qsa_decode_fast || qsa_decode_cuda)
+                && staged.qsa_contiguous_pages,
             qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
         })
     }
@@ -6033,8 +6075,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let staged = StagedStep {
             qsa_contiguous_full80: false,
-            qsa_contiguous_pages: self.qsa_decode_fast && staged.qsa_contiguous_pages,
-            qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
+            qsa_contiguous_pages: key.qsa_contiguous_pages,
+            qsa_uniform_five: key.qsa_uniform_five,
             ..staged
         };
         if let Some(exec) = self.graphs.get(&key) {
@@ -7873,12 +7915,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 continue;
             }
-            if step.prefill
-                && let Some(prefill_cuda) = &self.qsa_prefill_cuda
-            {
+            let use_decode_cuda = !step.prefill && self.use_qsa_decode_cuda(step.max_position);
+            let use_cuda_attn = (step.prefill && self.qsa_prefill_fast) || use_decode_cuda;
+            if use_cuda_attn && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
                 if matches!(kernel, "qsa_attention" | "qsa_attention_split") {
                     let caches = self.states[position].qsa().expect("a QSA layer");
-                    let splits = prefill_cuda.prefill_splits(m, step.max_position);
+                    let splits = if step.prefill {
+                        prefill_cuda.prefill_splits(m, step.max_position)
+                    } else {
+                        prefill_cuda.decode_splits(m, self.qsa_decode_cuda_splits)
+                    };
                     let page_stride = (scratch.max_context / PAGE) as i32;
                     let scale = (qsa::HEAD_DIM as f32).sqrt().recip();
                     let direct_pages = i32::from(staged.qsa_contiguous_pages);
