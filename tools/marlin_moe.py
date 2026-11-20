@@ -91,6 +91,15 @@ PREPROCESS_CONFIGS = [
         8,
         0,
     ),
+    (
+        "marlin_moe_align8_chunk256",
+        [("topk_ids", "*i32"), ("sorted_token_ids", "*i32"),
+         ("expert_ids", "*i32"), ("total_tokens_post_pad", "*i32"),
+         ("tokens", "i32"), ("max_num_tokens_padded", "i32"),
+         ("max_num_m_blocks", "i32")],
+        8,
+        0,
+    ),
 ]
 
 

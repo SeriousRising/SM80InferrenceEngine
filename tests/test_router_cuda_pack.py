@@ -41,7 +41,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 5)
+            self.assertEqual(len(manifest["kernels"]), 6)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -51,12 +51,14 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "moe_reduce_shared_gate_strided_bf16",
                     "split_ba_bf16",
                     "split_hc_down_bf16",
+                    "marlin_moe_align8_chunk256",
                 ],
             )
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
-                self.assertEqual(kernel["num_warps"], 4)
+                expected_warps = 8 if kernel["name"] == "marlin_moe_align8_chunk256" else 4
+                self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], router_cuda.CUBIN_NAME)
                 self.assertEqual(kernel["sha256"], expected_sha)
@@ -80,7 +82,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 5 kernels", proc.stdout)
+            self.assertIn("wrote 6 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -96,8 +98,27 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [1, 5, 20, 40, 80])
-            self.assertEqual(len(payload["kernels"]), 5)
+            self.assertEqual(payload["align256_m_values"], [1, 5, 80, 160, 256])
+            self.assertEqual(len(payload["kernels"]), 6)
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):
+        for m in test_router_cuda.ALIGN256_TEST_MS:
+            pairs = m * 10
+            ids = [(p * 37 + 13) % 512 for p in range(pairs)]
+            sorted_ids, expert_ids, total = test_router_cuda.reference_marlin_align8_python(ids)
+            self.assertEqual(total, len(sorted_ids))
+            self.assertEqual(total % 8, 0)
+            self.assertEqual(len(expert_ids), total // 8)
+            self.assertLessEqual(total, pairs + 512 * 7)
+            real = [p for p in sorted_ids if p < pairs]
+            self.assertEqual(sorted(real), list(range(pairs)))
+            # Within every expert block, pairs must be strictly ascending (stable).
+            for block_idx, expert in enumerate(expert_ids):
+                chunk = sorted_ids[block_idx * 8 : (block_idx + 1) * 8]
+                live = [p for p in chunk if p < pairs]
+                self.assertEqual(live, sorted(live))
+                self.assertTrue(all(ids[p] == expert for p in live))
 
     def test_reference_router_top10_exact_tie_breaking(self):
         # All zeros -> lowest 10 indices, uniform 0.1 weights.

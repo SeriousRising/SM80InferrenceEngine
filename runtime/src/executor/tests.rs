@@ -2097,7 +2097,7 @@ fn slot_exhaustion_and_double_release_are_typed_errors() {
 fn slot_state_rejects_illegal_transitions() {
     let mut slot = Slot {
         state: SlotState::Ready,
-        ..Slot::FREE
+        ..Slot::free(MAX_STEP_TOKENS)
     };
     assert!(matches!(slot.finish_step(), Err(ExecutorError::NoStep)));
     slot.begin_step(StepKind::GenerationPrefill).unwrap();
@@ -2111,7 +2111,7 @@ fn slot_state_rejects_illegal_transitions() {
     slot.finish_step().unwrap();
     assert!(matches!(slot.finish_step(), Err(ExecutorError::NoStep)));
 
-    let mut free = Slot::FREE;
+    let mut free = Slot::free(MAX_STEP_TOKENS);
     assert!(matches!(
         free.begin_step(StepKind::Reference),
         Err(ExecutorError::DoubleRelease)
@@ -2143,7 +2143,7 @@ fn commit_selects_only_the_requested_snapshot() {
     mock::clear_launches();
     executor.commit(request, 2).unwrap();
 
-    let slot = executor.slots[0];
+    let slot = &executor.slots[0];
     assert_eq!(slot.recurrent_index, 2);
     assert_eq!(slot.position, 3);
     assert!(!slot.is_pending());
@@ -4232,13 +4232,13 @@ fn stage_breakdown_accounts_for_staging_and_prefetch_is_state_free() {
         let request = executor.acquire().unwrap();
         if prefetch {
             let (context, position, step_tokens) = {
-                let slot = executor.slots[0];
-                (slot.ngram_context, slot.position, slot.step_tokens)
+                let slot = &executor.slots[0];
+                (slot.ngram_context, slot.position, slot.step_tokens.clone())
             };
             executor
                 .prefetch_token_inputs(request, &[100, 101, 102])
                 .unwrap();
-            let slot = executor.slots[0];
+            let slot = &executor.slots[0];
             assert_eq!(slot.ngram_context, context, "prefetch must not move state");
             assert_eq!(slot.position, position);
             assert_eq!(slot.step_tokens, step_tokens);
@@ -11890,7 +11890,7 @@ fn commit_many_validates_every_entry_before_mutating_state() {
                 slot.recurrent_index,
                 slot.position,
                 slot.ngram_context,
-                slot.step_tokens,
+                slot.step_tokens.clone(),
             )
         })
         .collect();
@@ -11913,7 +11913,7 @@ fn commit_many_validates_every_entry_before_mutating_state() {
                 slot.recurrent_index,
                 slot.position,
                 slot.ngram_context,
-                slot.step_tokens,
+                slot.step_tokens.clone(),
             )
         })
         .collect();
@@ -12614,7 +12614,9 @@ fn marlin_backend_repacks_then_launches_all_decode_shapes() {
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     assert!(executor.footprint.weights >= marlin::REPACK_PEAK_BYTES);
-    assert!(executor.footprint.step_scratch >= marlin::MarlinBackend::device_bytes(74));
+    assert!(
+        executor.footprint.step_scratch >= marlin::MarlinBackend::device_bytes(74, MAX_FLAT_ROWS)
+    );
 
     let load_launches = mock::launches();
     let load_names: Vec<&str> = load_launches
@@ -14775,7 +14777,7 @@ fn fork_rejects_a_pending_source_and_copies_the_live_recurrent_row() {
         expected.sort();
         expected
     });
-    let (copied, original) = (executor.slots[2], executor.slots[1]);
+    let (copied, original) = (&executor.slots[2], &executor.slots[1]);
     assert_eq!(copied.state, SlotState::Ready);
     assert_eq!(
         (
@@ -17145,6 +17147,253 @@ fn marlin_moe_fast_validation_sibling_discovery_zero_extra_vram_and_config_overr
     .err()
     .unwrap();
     assert!(matches!(corrupt_err, ExecutorError::KernelHashMismatch(_)));
+}
+
+#[test]
+fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let router_dir = Directory::new();
+    router_cuda::write_mock_pack(&router_dir.0);
+
+    let default_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let explicit_80 = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            max_step_tokens: Some(80),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(default_exec.max_step_tokens(), MAX_STEP_TOKENS);
+    assert_eq!(explicit_80.max_step_tokens(), MAX_STEP_TOKENS);
+    assert_eq!(default_exec.footprint, explicit_80.footprint);
+
+    for invalid in [0, 79, 257, 512] {
+        let err = load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                max_step_tokens: Some(invalid),
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, ExecutorError::InvalidPackage(_)), "{err}");
+    }
+
+    let large_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_dir.0.clone()),
+            max_step_tokens: Some(256),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(large_exec.max_step_tokens(), 256);
+    let expected_delta = (Scratch::device_bytes(1, false, false, false, false, 256)
+        - Scratch::device_bytes(1, false, false, false, false, 80))
+        + (marlin::MarlinBackend::device_bytes(74, 256)
+            - marlin::MarlinBackend::device_bytes(74, 80));
+    assert_eq!(
+        large_exec.footprint.step_scratch - default_exec.footprint.step_scratch,
+        expected_delta
+    );
+    assert_eq!(large_exec.footprint.weights, default_exec.footprint.weights);
+    assert_eq!(
+        large_exec.footprint.gdn_state,
+        default_exec.footprint.gdn_state
+    );
+}
+
+#[test]
+fn dynamic_large_prefill_chunk256_runs_marlin_from_router_cuda_or_marlin_pack() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+
+    // Missing marlin_moe_align8_chunk256 in both marlin_moe and router_cuda fails clearly.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            max_step_tokens: Some(256),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(marlin::ALIGN_CHUNK256_KERNEL)),
+        "{err}"
+    );
+
+    // Legacy 5-kernel router_cuda pack (without chunk256) also fails clearly.
+    let legacy_router_dir = Directory::new();
+    router_cuda::write_mock_pack_with_align(&legacy_router_dir.0, false);
+    let legacy_err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(legacy_router_dir.0.clone()),
+            max_step_tokens: Some(256),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(legacy_err, ExecutorError::Manifest(ref msg) if msg.contains(marlin::ALIGN_CHUNK256_KERNEL)),
+        "{legacy_err}"
+    );
+
+    // 6-kernel router_cuda pack supplies marlin_moe_align8_chunk256 without needing
+    // --moe-zero-copy-overlap. Also verify W8a16Tuning clamps M=256 to the M=80 entry.
+    let router_dir = Directory::new();
+    router_cuda::write_mock_pack(&router_dir.0);
+    let tuning_opts = write_tuning(&directory, &[(80, "n32_k256_w4")]);
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_dir.0.clone()),
+            w8a16_tuning: tuning_opts.w8a16_tuning,
+            kernel_timing: true,
+            max_step_tokens: Some(256),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req = executor.acquire().unwrap();
+    executor.initialize_fresh(req).unwrap();
+
+    // M = 80 still uses legacy marlin_moe_align8 with default 4384 / 548 bounds.
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(req, 80)]).unwrap();
+    let launches_80 = mock::launches();
+    let align_80 = launches_80
+        .iter()
+        .find(|l| l.name == "marlin_moe_align8")
+        .expect("M=80 uses legacy align");
+    assert_eq!(&align_80.arguments[4..7], &[80, 4_384, 548]);
+    assert!(
+        !launches_80
+            .iter()
+            .any(|l| l.name == marlin::ALIGN_CHUNK256_KERNEL)
+    );
+    assert!(!launches_80.iter().any(|l| l.name == "router_top10_cuda"));
+    executor.commit(req, 79).unwrap();
+
+    // M = 160 and M = 256 dispatch marlin_moe_align8_chunk256 with 6144 / 768 bounds.
+    for m in [160usize, 256usize] {
+        mock::clear_launches();
+        let timing = executor.bench_step_prefill(&[decode(req, m)]).unwrap();
+        let launches = mock::launches();
+        let align = launches
+            .iter()
+            .find(|l| l.name == marlin::ALIGN_CHUNK256_KERNEL)
+            .unwrap_or_else(|| panic!("M={m} must dispatch marlin_moe_align8_chunk256"));
+        assert_eq!(align.grid, [1, 1, 1]);
+        assert_eq!(align.block, [256, 1, 1]);
+        assert_eq!(&align.arguments[4..7], &[m as u64, 6_144, 768]);
+        // W8a16Tuning clamps M > 80 to the M = 80 entry ("n32_k256_w4").
+        assert!(
+            timing
+                .kernels
+                .iter()
+                .any(|k| k.name == "w8a16_gemm/n32_k256_w4"),
+            "M={m} should reuse the M=80 W8A16 tuning entry"
+        );
+        executor.commit(req, m - 1).unwrap();
+    }
+
+    // M = 257 is rejected.
+    assert!(matches!(
+        executor.bench_step_prefill(&[decode(req, 257)]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+
+    // Also verify marlin_moe itself supplying marlin_moe_align8_chunk256 (no router_cuda).
+    let marlin256_dir = marlin_kernels();
+    let manifest_path = marlin256_dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let mut align256 = manifest["kernels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "marlin_moe_align8")
+        .unwrap()
+        .clone();
+    align256["name"] = serde_json::json!(marlin::ALIGN_CHUNK256_KERNEL);
+    align256["entry_symbol"] = serde_json::json!(marlin::ALIGN_CHUNK256_KERNEL);
+    manifest["kernels"].as_array_mut().unwrap().push(align256);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut marlin_only = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin256_dir.0.clone()),
+            max_step_tokens: Some(256),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(marlin_only.router_cuda.is_none());
+    let req2 = marlin_only.acquire().unwrap();
+    marlin_only.initialize_fresh(req2).unwrap();
+    mock::clear_launches();
+    marlin_only
+        .bench_step_prefill(&[decode(req2, 256)])
+        .unwrap();
+    let launches = mock::launches();
+    let align = launches
+        .iter()
+        .find(|l| l.name == marlin::ALIGN_CHUNK256_KERNEL)
+        .expect("marlin_moe pack supplies marlin_moe_align8_chunk256");
+    assert_eq!(align.grid, [1, 1, 1]);
+    assert_eq!(align.block, [256, 1, 1]);
+    assert_eq!(&align.arguments[4..7], &[256, 6_144, 768]);
 }
 mod parallel_qsa;
 mod sampling;

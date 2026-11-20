@@ -26,11 +26,31 @@ if str(ROOT) not in sys.path:
 from tools.router_cuda import CUBIN_NAME, KERNEL_CONFIGS, SOURCE_FILE
 
 TEST_MS = (1, 5, 20, 40, 80)
+ALIGN256_TEST_MS = (1, 5, 80, 160, 256)
 FUSED_MLP_STRIDE = 1800
 ODD_STRIDE = 1793
 EXPERTS = 512
 TOPK = 10
 WEIGHT_TOL = 1e-6
+
+
+def reference_marlin_align8_python(topk_ids: list[int]) -> tuple[list[int], list[int], int]:
+    """Exact pure-Python reference for stable 8-row-padded Marlin MoE alignment."""
+    pairs = len(topk_ids)
+    by_expert: list[list[int]] = [[] for _ in range(EXPERTS)]
+    for pair, expert in enumerate(topk_ids):
+        if 0 <= expert < EXPERTS:
+            by_expert[expert].append(pair)
+    sorted_ids: list[int] = []
+    expert_ids: list[int] = []
+    for expert, members in enumerate(by_expert):
+        if not members:
+            continue
+        blocks = (len(members) + 7) // 8
+        sorted_ids.extend(members)
+        sorted_ids.extend([pairs] * (blocks * 8 - len(members)))
+        expert_ids.extend([expert] * blocks)
+    return sorted_ids, expert_ids, len(sorted_ids)
 
 
 def reference_router_top10_python(logits_row: list[float]) -> tuple[list[int], list[float]]:
@@ -70,6 +90,7 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
         "kernels": [name for name, *_ in KERNEL_CONFIGS],
         "m_values": list(TEST_MS),
+        "align256_m_values": list(ALIGN256_TEST_MS),
         "strides": {
             "router_top10_cuda": [EXPERTS, FUSED_MLP_STRIDE, ODD_STRIDE],
             "silu_and_mul_strided_bf16": [1280, FUSED_MLP_STRIDE, ODD_STRIDE],
@@ -359,10 +380,49 @@ def execute_device_checks(kernels_dir: Path) -> dict[str, Any]:
         assert torch.equal(lowrank, down[:, :320]), f"split_hc_down lowrank M={m}"
         assert torch.equal(injection, down[:, 320:324]), f"split_hc_down injection M={m}"
 
+    # 4. marlin_moe_align8_chunk256 exact parity vs CPU reference across M = 1, 5, 80, 160, 256.
+    if "marlin_moe_align8_chunk256" in functions:
+        for m in ALIGN256_TEST_MS:
+            pairs = m * TOPK
+            max_padded = pairs + EXPERTS * 7
+            max_blocks = max_padded // 8
+            patterns = [
+                torch.randint(0, EXPERTS, (pairs,), dtype=torch.int32, device=device, generator=gen),
+                torch.full((pairs,), EXPERTS - 1, dtype=torch.int32, device=device),
+                (torch.arange(pairs, dtype=torch.int32, device=device) % 4),
+            ]
+            for p_idx, topk_ids in enumerate(patterns):
+                ref_sorted, ref_experts, ref_total = reference_marlin_align8_python(
+                    topk_ids.cpu().tolist()
+                )
+                sorted_ids = torch.full((max_padded,), -777, dtype=torch.int32, device=device)
+                expert_ids = torch.full((max_blocks,), -777, dtype=torch.int32, device=device)
+                total_buf = torch.full((1,), -777, dtype=torch.int32, device=device)
+                driver.launch(
+                    functions["marlin_moe_align8_chunk256"],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    [topk_ids, sorted_ids, expert_ids, total_buf, m, max_padded, max_blocks],
+                    stream,
+                )
+                torch.cuda.synchronize(device)
+                got_total = int(total_buf.item())
+                assert got_total == ref_total, (
+                    f"align8_chunk256 M={m} pat={p_idx} total {got_total} != {ref_total}"
+                )
+                assert sorted_ids[:got_total].cpu().tolist() == ref_sorted, (
+                    f"align8_chunk256 M={m} pat={p_idx} sorted_ids mismatch"
+                )
+                assert expert_ids[: got_total // 8].cpu().tolist() == ref_experts, (
+                    f"align8_chunk256 M={m} pat={p_idx} expert_ids mismatch"
+                )
+
     return {
         "mode": "execute",
         "status": "PASS",
         "m_values": list(TEST_MS),
+        "align256_m_values": list(ALIGN256_TEST_MS),
         "max_router_weight_diff": max_weight_diff,
     }
 
