@@ -1600,3 +1600,186 @@ fn qsa_cuda_select_replaces_stock_and_parallel_selectors_with_single_launch() {
             .all(|l| l.name != "qsa_select_kernel")
     );
 }
+
+#[test]
+fn qsa_prefill_fast_default_off_validation_and_prefill_dispatch() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    let package = hybrid_package();
+    let prefill_pack = Directory::new();
+    super::qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
+
+    // 1. Flag validation: --qsa-prefill-cuda-kernels without --qsa-prefill-fast is rejected.
+    let bad_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        qsa_prefill_fast: false,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let err = load_range(&ctx, &package, &directory, &bad_opts)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qsa-prefill-fast")),
+        "{err}"
+    );
+
+    // 2. Default OFF leaves prefill on stock Triton qsa_attention / qsa_attention_direct_pages.
+    let off_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    assert!(!off_opts.qsa_prefill_fast);
+    let mut off_exec = load_range(&ctx, &package, &directory, &off_opts).unwrap();
+    let req_off = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(req_off).unwrap();
+    off_exec.slots[req_off.slot_index()].position = 4096;
+    mock::clear_launches();
+    off_exec
+        .step_generation_prefill_timed(&[decode(req_off, 80)])
+        .unwrap();
+    let off_launches = mock::launches();
+    assert!(off_launches.iter().any(|l| matches!(
+        l.name.as_str(),
+        "qsa_attention_kernel" | "qsa_attention_direct_pages_kernel"
+    )));
+    assert!(off_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_attn_direct_cuda"
+            | "qsa_prefill_attn_split_cuda"
+            | "qsa_prefill_attn_merge_cuda"
+    )));
+
+    // 3. Opt-in ON dispatches direct on short context, split+merge on deep context,
+    //    covers small prefill chunks (M=16) without double-launching Triton merge,
+    //    and leaves decode untouched.
+    let on_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        qsa_prefill_fast: true,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut exec = load_range(&ctx, &package, &directory, &on_opts).unwrap();
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+
+    // 3a. Short prefill (position 0..79 -> max_position=79, 3 tiles <= 4): single-split direct CUDA.
+    mock::clear_launches();
+    exec.step_generation_prefill_timed(&[decode(req, 80)])
+        .unwrap();
+    let short_launches = mock::launches();
+    let direct = short_launches
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_direct_cuda")
+        .expect("short prefill must launch qsa_prefill_attn_direct_cuda");
+    assert_eq!(direct.grid, [80, 2, 1]);
+    assert_eq!(direct.block, [128, 1, 1]);
+    assert_eq!(direct.arguments[11], 1); // num_splits == 1
+    assert_eq!(direct.arguments[13], 1); // direct_pages == 1
+    assert!(short_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_attn_split_cuda"
+            | "qsa_prefill_attn_merge_cuda"
+            | "qsa_attention_kernel"
+            | "qsa_attention_direct_pages_kernel"
+            | "qsa_attention_merge_kernel"
+    )));
+    exec.commit(req, 79).unwrap();
+
+    // 3b. Deep prefill M=80 (position=4096 -> 65 tiles): wave-balanced split + CUDA merge.
+    exec.slots[req.slot_index()].position = 4096;
+    let sm_count = ctx.multi_processor_count().unwrap().max(1) as u32;
+    let expected_s80 = super::qsa_prefill_cuda::prefill_splits(80, 4096 + 80, sm_count);
+    assert!(expected_s80 > 1);
+    mock::clear_launches();
+    exec.step_generation_prefill_timed(&[decode(req, 80)])
+        .unwrap();
+    let deep80 = mock::launches();
+    let split80 = deep80
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_split_cuda")
+        .expect("deep M=80 prefill must launch qsa_prefill_attn_split_cuda");
+    let merge80 = deep80
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_merge_cuda")
+        .expect("deep M=80 prefill must launch qsa_prefill_attn_merge_cuda");
+    assert_eq!(split80.grid, [80, expected_s80, 2]);
+    assert_eq!(split80.block, [128, 1, 1]);
+    assert_eq!(split80.arguments[11], u64::from(expected_s80));
+    assert_eq!(split80.arguments[13], 1);
+    assert_eq!(merge80.grid, [80, 6, 1]);
+    assert_eq!(merge80.block, [128, 1, 1]);
+    assert_eq!(merge80.arguments[4], u64::from(expected_s80));
+    assert!(deep80.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_attention_kernel" | "qsa_attention_direct_pages_kernel" | "qsa_attention_merge_kernel"
+    )));
+    exec.commit(req, 79).unwrap();
+
+    // 3c. Deep prefill M=16 (default_splits > 1, so planner emits split+merge):
+    //     must intercept split AND skip Triton qsa_attention_merge_kernel.
+    let expected_s16 = super::qsa_prefill_cuda::prefill_splits(16, 4096 + 80 + 16, sm_count);
+    mock::clear_launches();
+    exec.step_generation_prefill_timed(&[decode(req, 16)])
+        .unwrap();
+    let deep16 = mock::launches();
+    let split16 = deep16
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_split_cuda")
+        .expect("deep M=16 prefill must launch qsa_prefill_attn_split_cuda");
+    let merge16 = deep16
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_merge_cuda")
+        .expect("deep M=16 prefill must launch qsa_prefill_attn_merge_cuda");
+    assert_eq!(split16.grid, [16, expected_s16, 2]);
+    assert_eq!(merge16.grid, [16, 6, 1]);
+    assert_eq!(
+        deep16
+            .iter()
+            .filter(|l| l.name == "qsa_attention_merge_kernel")
+            .count(),
+        0
+    );
+    exec.commit(req, 15).unwrap();
+
+    // 3d. Decode step (M=5) stays on Triton attention, never invoking prefill CUDA kernels.
+    mock::clear_launches();
+    exec.step(&[decode(req, 5)]).unwrap();
+    let decode_launches = mock::launches();
+    assert!(decode_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_attn_direct_cuda"
+            | "qsa_prefill_attn_split_cuda"
+            | "qsa_prefill_attn_merge_cuda"
+    )));
+    assert!(
+        decode_launches
+            .iter()
+            .any(|l| l.name == "qsa_attention_kernel")
+    );
+
+    // 4. Sibling directory discovery (`DIR/../qsa_prefill_cuda`) when path is omitted.
+    let parent = Directory::new();
+    let child_kernels = parent.0.join("layer0");
+    std::fs::create_dir_all(&child_kernels).unwrap();
+    for entry in std::fs::read_dir(&directory.0).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), child_kernels.join(entry.file_name())).unwrap();
+    }
+    super::qsa_prefill_cuda::write_mock_pack(&parent.0.join("qsa_prefill_cuda"));
+    let sibling_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        qsa_prefill_fast: true,
+        qsa_prefill_cuda_kernels: None,
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let sibling_exec =
+        load_range(&ctx, &package, &Directory(child_kernels), &sibling_opts).unwrap();
+    assert!(sibling_exec.qsa_prefill_cuda.is_some());
+}

@@ -152,6 +152,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
+ --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
@@ -173,6 +174,7 @@ impl EngineConfig {
             "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
+            "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
@@ -217,6 +219,7 @@ impl EngineConfig {
             | "--ple-dir"
             | "--qsa-kernels"
             | "--qsa-cuda-kernels"
+            | "--qsa-prefill-cuda-kernels"
             | "--max-context"
             | "--slots" => {
                 let value = args
@@ -356,6 +359,9 @@ impl EngineConfig {
             "--checkpoint-dir" | "--ple-dir" => self.options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => self.options.qsa_kernels = Some(PathBuf::from(value)),
             "--qsa-cuda-kernels" => self.options.qsa_cuda_kernels = Some(PathBuf::from(value)),
+            "--qsa-prefill-cuda-kernels" => {
+                self.options.qsa_prefill_cuda_kernels = Some(PathBuf::from(value))
+            }
             "--max-context" => {
                 self.options.max_context = Some(
                     value
@@ -406,6 +412,9 @@ impl EngineConfig {
         }
         if !self.options.moe_zero_copy_overlap && self.options.router_cuda_kernels.is_some() {
             return Err("--router-cuda-kernels requires --moe-zero-copy-overlap".to_owned());
+        }
+        if !self.options.qsa_prefill_fast && self.options.qsa_prefill_cuda_kernels.is_some() {
+            return Err("--qsa-prefill-cuda-kernels requires --qsa-prefill-fast".to_owned());
         }
         if self.options.gdn_kernels != GdnKernels::CudaWarp
             && self.options.gdn_cuda_kernels.is_some()
@@ -6021,7 +6030,6 @@ mod tests {
             p6b.options.router_cuda_kernels,
             Some(PathBuf::from("router_cuda"))
         );
-
         // Unit P11: default off, rejects kernels/config without --marlin-moe-fast,
         // and rejects --marlin-moe-fast without a Marlin MoE backend.
         assert!(!EngineConfig::default().options.marlin_moe_fast);
@@ -6079,6 +6087,30 @@ mod tests {
         assert_eq!(
             p11.options.marlin_moe_fast_config.as_deref(),
             Some("marlin_nvfp4_fast_m8_k128_n128_t256_s3")
+        );
+
+        // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.
+        assert!(!EngineConfig::default().options.qsa_prefill_fast);
+        assert!(
+            EngineConfig::default()
+                .options
+                .qsa_prefill_cuda_kernels
+                .is_none()
+        );
+        let mut p14 = EngineConfig::default();
+        let mut p14_args = ["--qsa-prefill-cuda-kernels", "qsa_prefill_cuda"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = p14_args.next().unwrap();
+        assert!(p14.apply(&flag, &mut p14_args).unwrap());
+        assert!(p14.finish().is_err());
+        let mut p14_flag = std::iter::empty();
+        assert!(p14.apply("--qsa-prefill-fast", &mut p14_flag).unwrap());
+        p14.finish().unwrap();
+        assert!(p14.options.qsa_prefill_fast);
+        assert_eq!(
+            p14.options.qsa_prefill_cuda_kernels,
+            Some(PathBuf::from("qsa_prefill_cuda"))
         );
     }
 

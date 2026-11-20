@@ -16,6 +16,7 @@ pub mod npz;
 pub mod perf;
 pub mod qsa;
 mod qsa_cuda;
+mod qsa_prefill_cuda;
 pub mod replay;
 mod router_cuda;
 pub mod sample;
@@ -805,6 +806,14 @@ pub struct ExecutorOptions {
     /// `tools/build_kernels.py --set qsa_cuda` output. Defaults to the sibling
     /// `qsa_cuda` directory next to `--kernels`.
     pub qsa_cuda_kernels: Option<PathBuf>,
+    /// Unit P14 opt-in raw SM80 CUDA QSA prefill attention kernel
+    /// (`--qsa-prefill-fast`), replacing `qsa_attention` /
+    /// `qsa_attention_direct_pages` on prefill chunks with Tensor-Core
+    /// `cp.async` FlashAttention-2 and wave-balanced split-K.
+    pub qsa_prefill_fast: bool,
+    /// `tools/build_kernels.py --set qsa_prefill_cuda` output. Defaults to the
+    /// sibling `qsa_prefill_cuda` directory next to `--kernels`.
+    pub qsa_prefill_cuda_kernels: Option<PathBuf>,
 }
 
 /// One head row's top-2 margin: the largest and second-largest logits
@@ -2263,6 +2272,8 @@ pub struct Layer0Executor<'ctx> {
     qsa: Option<QsaScratch<'ctx>>,
     /// Present when `--qsa-cuda-select` is enabled and the range has a QSA layer.
     qsa_cuda: Option<qsa_cuda::QsaCudaBackend<'ctx>>,
+    /// Present when `--qsa-prefill-fast` is enabled and the range has a QSA layer.
+    qsa_prefill_cuda: Option<qsa_prefill_cuda::QsaPrefillCudaBackend<'ctx>>,
     /// Present when the range starts at layer 0 and the package has `embed_tokens.weight`.
     embedding: Option<Arc<HostTensors>>,
     embed_ref: Option<HostTensorRef>,
@@ -3107,6 +3118,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        if !options.qsa_prefill_fast && options.qsa_prefill_cuda_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast".to_owned(),
+            ));
+        }
+        let qsa_prefill_cuda = if options.qsa_prefill_fast && qsa.is_some() {
+            let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("qsa_prefill_cuda")
+            });
+            Some(qsa_prefill_cuda::QsaPrefillCudaBackend::load(
+                ctx, &directory,
+            )?)
+        } else {
+            None
+        };
         let w8a16_tuning = options
             .w8a16_tuning
             .as_deref()
@@ -3387,6 +3416,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple,
                 qsa,
                 qsa_cuda,
+                qsa_prefill_cuda,
                 embedding,
                 embed_ref,
                 layer_inputs: if options.layer_inputs {
@@ -7120,6 +7150,62 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let caches = self.states[position].qsa().expect("a QSA layer");
                 self.launch_parallel_qsa_selector(scratch, caches, &step, leaves)?;
                 continue;
+            }
+            if step.prefill
+                && let Some(prefill_cuda) = &self.qsa_prefill_cuda
+            {
+                if matches!(kernel, "qsa_attention" | "qsa_attention_split") {
+                    let caches = self.states[position].qsa().expect("a QSA layer");
+                    let splits = prefill_cuda.prefill_splits(m, step.max_position);
+                    let page_stride = (scratch.max_context / PAGE) as i32;
+                    let scale = (qsa::HEAD_DIM as f32).sqrt().recip();
+                    let direct_pages = i32::from(staged.qsa_contiguous_pages);
+                    let cuda_args = [
+                        scratch.query.as_arg(),
+                        scratch.qkv.as_arg(),
+                        caches.key.as_arg(),
+                        caches.value.as_arg(),
+                        caches.selection.as_arg(),
+                        scratch.page_table.as_arg(),
+                        page_stride.into(),
+                        self.scratch.token_request.as_arg(),
+                        caches.gated.as_arg(),
+                        scratch.partial_out.as_arg(),
+                        scratch.partial_lse.as_arg(),
+                        (splits as i32).into(),
+                        scale.into(),
+                        direct_pages.into(),
+                    ];
+                    if splits == 1 {
+                        self.timed(
+                            || qsa_prefill_cuda::DIRECT_KERNEL.to_owned(),
+                            || prefill_cuda.launch_direct(&self.stream, m, &cuda_args),
+                        )?;
+                    } else {
+                        self.timed(
+                            || qsa_prefill_cuda::SPLIT_KERNEL.to_owned(),
+                            || prefill_cuda.launch_split(&self.stream, m, splits, &cuda_args),
+                        )?;
+                        self.timed(
+                            || qsa_prefill_cuda::MERGE_KERNEL.to_owned(),
+                            || {
+                                prefill_cuda.launch_merge(
+                                    &self.stream,
+                                    m,
+                                    &scratch.partial_out,
+                                    &scratch.partial_lse,
+                                    &scratch.qkv,
+                                    &caches.gated,
+                                    splits,
+                                )
+                            },
+                        )?;
+                    }
+                    continue;
+                }
+                if kernel == "qsa_attention_merge" {
+                    continue;
+                }
             }
             if kernel == "bf16_gemm" {
                 let [

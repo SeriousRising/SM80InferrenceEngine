@@ -1,0 +1,159 @@
+"""Build the raw SM80 CUDA QSA prefill attention kernel pack (Unit P14)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIR = ROOT / "kernels" / "qsa_prefill_cuda"
+SOURCE_FILE = SOURCE_DIR / "qsa_prefill_attn.cu"
+CUBIN_NAME = "qsa_prefill_attn.cubin"
+
+HEADS = 24
+KV_HEADS = 2
+HEAD_DIM = 256
+BN = 32
+PAGE = 64
+SEL_STRIDE = 2052
+QKV_STRIDE = 13952
+MAX_SPLITS = 16
+
+ATTN_ARGUMENTS: list[tuple[str, str]] = [
+    ("q_ptr", "*bf16"),
+    ("qkv_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("selection_ptr", "*i32"),
+    ("page_table_ptr", "*i32"),
+    ("page_table_stride", "i32"),
+    ("token_request_ptr", "*i32"),
+    ("out_ptr", "*bf16"),
+    ("partial_out_ptr", "*fp32"),
+    ("partial_lse_ptr", "*fp32"),
+    ("num_splits", "i32"),
+    ("scale", "fp32"),
+    ("direct_pages", "i32"),
+]
+
+MERGE_ARGUMENTS: list[tuple[str, str]] = [
+    ("partial_out_ptr", "*fp32"),
+    ("partial_lse_ptr", "*fp32"),
+    ("qkv_ptr", "*bf16"),
+    ("out_ptr", "*bf16"),
+    ("num_splits", "i32"),
+]
+
+ATTN_CONSTEXPRS: dict[str, int] = {
+    "HEADS": HEADS,
+    "KV_HEADS": KV_HEADS,
+    "D": HEAD_DIM,
+    "BN": BN,
+    "PAGE": PAGE,
+    "SEL_STRIDE": SEL_STRIDE,
+    "QKV_STRIDE": QKV_STRIDE,
+}
+
+MERGE_CONSTEXPRS: dict[str, int] = {
+    "HEADS": HEADS,
+    "D": HEAD_DIM,
+    "QKV_STRIDE": QKV_STRIDE,
+    "MAX_SPLITS": MAX_SPLITS,
+}
+
+# (name, arguments, num_warps, shared_memory_bytes, grid, constexprs)
+KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
+    (
+        "qsa_prefill_attn_direct_cuda",
+        ATTN_ARGUMENTS,
+        4,
+        0,
+        "(M, 2, 1)",
+        ATTN_CONSTEXPRS,
+    ),
+    (
+        "qsa_prefill_attn_split_cuda",
+        ATTN_ARGUMENTS,
+        4,
+        0,
+        "(M, N, 2)",
+        ATTN_CONSTEXPRS,
+    ),
+    (
+        "qsa_prefill_attn_merge_cuda",
+        MERGE_ARGUMENTS,
+        4,
+        0,
+        "(M, 6, 1)",
+        MERGE_CONSTEXPRS,
+    ),
+]
+
+
+def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"name": name, "type": kind} for name, kind in values]
+
+
+def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
+    subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "-O3",
+            "-arch=sm_80",
+            "--cubin",
+            "-o",
+            str(output),
+            str(source),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def manifest_for_digest(sha256_hex: str) -> dict[str, Any]:
+    kernels = [
+        {
+            "name": name,
+            "entry_symbol": name,
+            "arguments": _arguments(args),
+            "hidden_arguments": [],
+            "constexprs": dict(constexprs),
+            "num_warps": warps,
+            "num_stages": 1,
+            "shared_memory_bytes": shared,
+            "grid": grid,
+            "cubin": CUBIN_NAME,
+            "sha256": sha256_hex,
+        }
+        for name, args, warps, shared, grid, constexprs in KERNEL_CONFIGS
+    ]
+    return {
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "kernels": kernels,
+    }
+
+
+def build_qsa_prefill_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required for --set qsa_prefill_cuda (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    cubin = out / CUBIN_NAME
+    compile_cubin(nvcc, SOURCE_FILE, cubin)
+    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
+    manifest = manifest_for_digest(digest)
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest

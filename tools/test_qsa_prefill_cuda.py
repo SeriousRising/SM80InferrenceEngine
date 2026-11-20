@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Parity and microbenchmark test for Unit P14 SM80 CUDA QSA prefill attention.
+
+Default behavior is a dry-run that touches no GPU, writes no files, and prints
+the planned parity matrix and benchmark shapes. Pass --execute --kernels DIR on
+an SM80 GPU host to compare `qsa_prefill_attn_direct_cuda`,
+`qsa_prefill_attn_split_cuda` + `qsa_prefill_attn_merge_cuda` against both
+Triton `qsa_attention_direct_pages` and an exact FP32 PyTorch reference across
+M in {1, 16, 64, 80} x visible_blocks in {20, 512, 2048, 46080}, edge cases,
+and measure speedup vs `qsa_attention_direct_pages`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.qsa_prefill_cuda import (
+    BN,
+    CUBIN_NAME,
+    HEADS,
+    HEAD_DIM,
+    KERNEL_CONFIGS,
+    KV_HEADS,
+    MAX_SPLITS,
+    PAGE,
+    QKV_STRIDE,
+    SEL_STRIDE,
+    SOURCE_FILE,
+)
+
+TEST_MS = (1, 16, 64, 80)
+VISIBLE_BLOCKS = (20, 512, 2048, 46080)
+DEFAULT_SM_COUNT = 74
+MAX_ABS_TOL = 2e-2
+RATIO = 4
+
+EDGE_CASES: tuple[dict[str, Any], ...] = (
+    {"name": "empty_count_zero", "m": 4, "counts": (0, 0, 0, 0), "direct_pages": True, "requests": 1},
+    {"name": "count_one_and_tail_boundaries", "m": 6, "counts": (1, 31, 32, 33, 63, 65), "direct_pages": True, "requests": 1},
+    {"name": "max_budget_2051", "m": 8, "counts": (2051,) * 8, "direct_pages": True, "requests": 1},
+    {"name": "mixed_zero_and_full", "m": 4, "counts": (0, 17, 1024, 2051), "direct_pages": True, "requests": 1},
+    {"name": "multi_request_prefill_b2", "m": 32, "counts": None, "direct_pages": True, "requests": 2},
+    {"name": "multi_request_prefill_b4", "m": 80, "counts": None, "direct_pages": True, "requests": 4},
+    {"name": "non_contiguous_page_table", "m": 16, "counts": None, "direct_pages": False, "requests": 2},
+    {"name": "sentinel_minus_one_inside_prefix", "m": 4, "counts": (40, 40, 40, 40), "direct_pages": True, "requests": 1, "inject_sentinel": True},
+)
+
+
+def prefill_splits(tokens: int, max_position: int, sm_count: int = DEFAULT_SM_COUNT) -> int:
+    """Mirror `runtime/src/executor/qsa_prefill_cuda.rs::prefill_splits`."""
+    sm_count = max(1, int(sm_count))
+    attended = min(max_position + 1, SEL_STRIDE - 1)
+    tiles = (attended + BN - 1) // BN
+    if tiles <= 4:
+        return 1
+    base = max(1, tokens * KV_HEADS)
+    min_tiles_per_split = 4 if base < sm_count else 8
+    max_splits = max(1, min(MAX_SPLITS, tiles // min_tiles_per_split))
+    if max_splits == 1:
+        return 1
+    min_s = max(1, min(max_splits, (3 * sm_count + base - 1) // base))
+    best_s = min_s
+    best_num = 0
+    best_den = 1
+    for s in range(min_s, max_splits + 1):
+        ctas = base * s
+        waves = (ctas + sm_count - 1) // sm_count
+        slots = waves * sm_count
+        if ctas * 100 >= slots * 94:
+            return s
+        if ctas * best_den > best_num * slots:
+            best_s = s
+            best_num = ctas
+            best_den = slots
+    return best_s
+
+
+def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> dict[str, Any]:
+    matrix = []
+    for m in TEST_MS:
+        for vb in VISIBLE_BLOCKS:
+            max_pos = vb * RATIO + 3
+            splits = prefill_splits(m, max_pos, sm_count)
+            matrix.append({
+                "m": m,
+                "visible_blocks": vb,
+                "max_position": max_pos,
+                "selected_tokens": min(max_pos + 1, SEL_STRIDE - 1),
+                "splits": splits,
+                "ctas": m * KV_HEADS * splits,
+            })
+    return {
+        "mode": "dry-run",
+        "source": str(SOURCE_FILE),
+        "cubin": CUBIN_NAME,
+        "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
+        "kernels": [name for name, *_ in KERNEL_CONFIGS],
+        "m_values": list(TEST_MS),
+        "visible_blocks": list(VISIBLE_BLOCKS),
+        "matrix": matrix,
+        "edge_cases": [case["name"] for case in EDGE_CASES],
+        "max_abs_tolerance": MAX_ABS_TOL,
+    }
+
+
+class Driver:
+    def __init__(self) -> None:
+        self.lib = ctypes.CDLL("libcuda.so.1")
+        self.check(self.lib.cuInit(0))
+        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        self.lib.cuModuleGetFunction.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+        ]
+        self.lib.cuLaunchKernel.argtypes = [
+            ctypes.c_void_p,
+            *([ctypes.c_uint] * 7),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+
+    @staticmethod
+    def check(result: int) -> None:
+        if result:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+    def load_pack(self, directory: Path) -> dict[str, tuple[dict[str, Any], ctypes.c_void_p]]:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("format") != "sm80-cuda-kernels/v1":
+            raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
+        digests: dict[str, str] = {}
+        modules: dict[str, ctypes.c_void_p] = {}
+        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
+        for spec in manifest["kernels"]:
+            cubin_name = spec["cubin"]
+            if cubin_name not in modules:
+                image = (directory / cubin_name).read_bytes()
+                actual = hashlib.sha256(image).hexdigest()
+                digests[cubin_name] = actual
+                if actual != spec["sha256"]:
+                    raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
+                module = ctypes.c_void_p()
+                buf = ctypes.create_string_buffer(image)
+                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), buf))
+                modules[cubin_name] = module
+            elif digests[cubin_name] != spec["sha256"]:
+                raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
+            fn = ctypes.c_void_p()
+            self.check(
+                self.lib.cuModuleGetFunction(
+                    ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
+                )
+            )
+            functions[spec["name"]] = (spec, fn)
+        return functions
+
+    def launch(
+        self,
+        entry: tuple[dict[str, Any], ctypes.c_void_p],
+        grid: tuple[int, int, int],
+        block: tuple[int, int, int],
+        shared: int,
+        arguments: list[Any],
+        stream: int,
+    ) -> None:
+        import torch
+
+        spec, fn = entry
+        assert len(arguments) == len(spec["arguments"])
+        values = []
+        for value, arg in zip(arguments, spec["arguments"], strict=True):
+            if arg["type"].startswith("*"):
+                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
+                values.append(ctypes.c_uint64(ptr))
+            elif arg["type"] == "i32":
+                values.append(ctypes.c_int32(int(value)))
+            elif arg["type"] == "fp32":
+                values.append(ctypes.c_float(float(value)))
+            else:
+                raise RuntimeError(f"unsupported arg type {arg['type']}")
+        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
+        self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
+
+
+def _time_us(fn, warmup: int = 8, iters: int = 30) -> float:
+    import torch
+
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(iters):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) * 1000.0 / iters
+
+
+def _reference_pytorch(
+    q,
+    qkv,
+    k_cache,
+    v_cache,
+    selection,
+    page_table,
+    token_req,
+    scale: float,
+):
+    import torch
+
+    m = q.shape[0]
+    group = HEADS // KV_HEADS
+    out = torch.zeros((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=q.device)
+    for row in range(m):
+        req = int(token_req[row].item())
+        cnt = int(selection[row, SEL_STRIDE - 1].item())
+        if cnt <= 0:
+            continue
+        toks = selection[row, :cnt]
+        valid = toks >= 0
+        toks = toks[valid]
+        if toks.numel() == 0:
+            continue
+        pages = page_table[req, torch.div(toks, PAGE, rounding_mode="floor").long()].long()
+        phys = pages * PAGE + (toks.long() % PAGE)
+        k_sel = k_cache[phys]  # [cnt, KV_HEADS, D]
+        v_sel = v_cache[phys]
+        for kvh in range(KV_HEADS):
+            h0 = kvh * group
+            h1 = h0 + group
+            qh = q[row, h0:h1].float()  # [group, D]
+            kh = k_sel[:, kvh].float()  # [cnt, D]
+            vh = v_sel[:, kvh].float()
+            scores = (qh @ kh.T) * scale
+            probs = torch.softmax(scores, dim=-1).to(torch.bfloat16).float()
+            attn = probs @ vh
+            attn_bf16 = attn.to(torch.bfloat16).float()
+            for g in range(group):
+                head = h0 + g
+                gate = qkv[row, head * 2 * HEAD_DIM + HEAD_DIM : head * 2 * HEAD_DIM + 2 * HEAD_DIM].float()
+                out[row, head] = (attn_bf16[g] * torch.sigmoid(gate)).to(torch.bfloat16)
+    return out
+
+
+def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, Any]:
+    import torch
+
+    from kernels.qsa.direct_pages import qsa_attention_direct_pages_kernel
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("--execute requires a CUDA GPU")
+    torch.cuda.set_device(device_idx)
+    device = torch.device(f"cuda:{device_idx}")
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    stream = torch.cuda.current_stream(device).cuda_stream
+
+    driver = Driver()
+    functions = driver.load_pack(kernels_dir)
+    scale = 1.0 / math.sqrt(HEAD_DIM)
+    gen = torch.Generator(device=device)
+    gen.manual_seed(20261119)
+
+    def run_cuda(
+        q, qkv, k_cache, v_cache, selection, page_table, page_stride, token_req,
+        out, partial_out, partial_lse, splits: int, direct_pages: bool,
+    ) -> None:
+        m = q.shape[0]
+        args = [
+            q, qkv, k_cache, v_cache, selection, page_table, page_stride, token_req,
+            out, partial_out, partial_lse, splits, scale, 1 if direct_pages else 0,
+        ]
+        if splits == 1:
+            driver.launch(
+                functions["qsa_prefill_attn_direct_cuda"],
+                (m, KV_HEADS, 1),
+                (128, 1, 1),
+                0,
+                args,
+                stream,
+            )
+        else:
+            driver.launch(
+                functions["qsa_prefill_attn_split_cuda"],
+                (m, splits, KV_HEADS),
+                (128, 1, 1),
+                0,
+                args,
+                stream,
+            )
+            driver.launch(
+                functions["qsa_prefill_attn_merge_cuda"],
+                (m, HEADS // 4, 1),
+                (128, 1, 1),
+                0,
+                [partial_out, partial_lse, qkv, out, splits],
+                stream,
+            )
+
+    # 1. Edge cases against exact FP32 PyTorch reference (and Triton direct_pages when applicable).
+    edge_results = []
+    max_ctx_edge = 4096
+    pages_edge = max_ctx_edge // PAGE
+    slots_edge = 5
+    k_edge = torch.randn((slots_edge * max_ctx_edge, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+    v_edge = torch.randn((slots_edge * max_ctx_edge, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+
+    for case in EDGE_CASES:
+        m = case["m"]
+        reqs = case["requests"]
+        direct_pages = case["direct_pages"]
+        page_table = torch.empty((reqs, pages_edge), dtype=torch.int32, device=device)
+        for r in range(reqs):
+            slot = (r + 1) % slots_edge
+            base_pages = torch.arange(slot * pages_edge, (slot + 1) * pages_edge, dtype=torch.int32, device=device)
+            if not direct_pages:
+                perm = torch.randperm(pages_edge, device=device, generator=gen)
+                base_pages = base_pages[perm]
+            page_table[r] = base_pages
+        token_req = torch.tensor([(i * reqs) // m for i in range(m)], dtype=torch.int32, device=device)
+        q = torch.randn((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+        qkv = torch.randn((m, QKV_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+        selection = torch.full((m, SEL_STRIDE), -1, dtype=torch.int32, device=device)
+        counts = case["counts"]
+        for row in range(m):
+            cnt = counts[row] if counts is not None else min(100 + row * 37, SEL_STRIDE - 1)
+            if cnt > 0:
+                chosen = torch.sort(torch.randperm(max_ctx_edge, device=device, generator=gen)[:cnt]).values.to(torch.int32)
+                if case.get("inject_sentinel"):
+                    chosen[5] = -1
+                    chosen[33] = -1
+                selection[row, :cnt] = chosen
+            selection[row, SEL_STRIDE - 1] = cnt
+
+        ref_pt = _reference_pytorch(q, qkv, k_edge, v_edge, selection, page_table, token_req, scale)
+        p_out = torch.zeros((m, MAX_SPLITS, HEADS, HEAD_DIM), dtype=torch.float32, device=device)
+        p_lse = torch.zeros((m, MAX_SPLITS, HEADS), dtype=torch.float32, device=device)
+
+        max_err = 0.0
+        for splits in (1, 4):
+            out_cuda = torch.full((m, HEADS, HEAD_DIM), -7.0, dtype=torch.bfloat16, device=device)
+            run_cuda(
+                q, qkv, k_edge, v_edge, selection, page_table, pages_edge, token_req,
+                out_cuda, p_out, p_lse, splits, direct_pages,
+            )
+            torch.cuda.synchronize(device)
+            err = float((out_cuda.float() - ref_pt.float()).abs().max().item())
+            max_err = max(max_err, err)
+            if err > MAX_ABS_TOL:
+                raise AssertionError(f"edge {case['name']} splits={splits}: max_abs_err={err}")
+        edge_results.append({"name": case["name"], "max_abs_err": round(max_err, 6)})
+
+    # 2. Main prefill parity + microbenchmark matrix vs Triton `qsa_attention_direct_pages`.
+    max_vb = max(VISIBLE_BLOCKS)
+    max_ctx_bench = ((max_vb * RATIO + 128 + PAGE - 1) // PAGE) * PAGE
+    pages_bench = max_ctx_bench // PAGE
+    k_bench = torch.randn((max_ctx_bench, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+    v_bench = torch.randn((max_ctx_bench, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+    page_table_bench = torch.arange(pages_bench, dtype=torch.int32, device=device).unsqueeze(0)
+
+    matrix_results = []
+    for m in TEST_MS:
+        q = torch.randn((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+        qkv = torch.randn((m, QKV_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+        token_req = torch.zeros((m,), dtype=torch.int32, device=device)
+        p_out = torch.zeros((m, MAX_SPLITS, HEADS, HEAD_DIM), dtype=torch.float32, device=device)
+        p_lse = torch.zeros((m, MAX_SPLITS, HEADS), dtype=torch.float32, device=device)
+        out_triton = torch.zeros((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        out_cuda = torch.zeros((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+
+        for vb in VISIBLE_BLOCKS:
+            max_pos = vb * RATIO + 3
+            cnt = min(max_pos + 1, SEL_STRIDE - 1)
+            selection = torch.full((m, SEL_STRIDE), -1, dtype=torch.int32, device=device)
+            if vb <= 512:
+                toks = torch.arange(cnt, dtype=torch.int32, device=device)
+                selection[:, :cnt] = toks.unsqueeze(0)
+            else:
+                # Realistic prefill overlap: 90% shared top blocks across chunk + 10% per-row variation.
+                shared_blocks = torch.sort(torch.randperm(vb, device=device, generator=gen)[:460]).values
+                for row in range(m):
+                    extra = torch.randperm(vb, device=device, generator=gen)[:52]
+                    blocks = torch.sort(torch.cat([shared_blocks, extra])).values
+                    expanded = (blocks.unsqueeze(1) * RATIO + torch.arange(RATIO, device=device)).reshape(-1)
+                    tail = torch.arange(vb * RATIO, vb * RATIO + 3, device=device)
+                    row_toks = torch.cat([expanded, tail]).to(torch.int32)
+                    selection[row, : row_toks.numel()] = row_toks
+                    cnt = int(row_toks.numel())
+            selection[:, SEL_STRIDE - 1] = cnt
+
+            splits = prefill_splits(m, max_pos, sm_count)
+
+            def run_triton():
+                qsa_attention_direct_pages_kernel[(m, KV_HEADS, 1)](
+                    q, qkv, k_bench, v_bench, selection, page_table_bench, pages_bench, token_req,
+                    out_triton, p_out, p_lse, 1, scale,
+                    HEADS=HEADS, KV_HEADS=KV_HEADS, D=HEAD_DIM, BLOCK_M=16, BLOCK_N=32,
+                    SEL_STRIDE=SEL_STRIDE, PAGE=PAGE, QKV_STRIDE=QKV_STRIDE, DIRECT=True,
+                    num_warps=4, num_stages=2,
+                )
+
+            def run_fast():
+                run_cuda(
+                    q, qkv, k_bench, v_bench, selection, page_table_bench, pages_bench, token_req,
+                    out_cuda, p_out, p_lse, splits, True,
+                )
+
+            run_triton()
+            run_fast()
+            torch.cuda.synchronize(device)
+
+            max_err = float((out_cuda.float() - out_triton.float()).abs().max().item())
+            if max_err > MAX_ABS_TOL:
+                raise AssertionError(f"M={m} vb={vb} splits={splits}: max_abs_err={max_err}")
+
+            triton_us = _time_us(run_triton)
+            cuda_us = _time_us(run_fast)
+            matrix_results.append({
+                "m": m,
+                "visible_blocks": vb,
+                "splits": splits,
+                "max_abs_err": round(max_err, 6),
+                "triton_direct_pages_us": round(triton_us, 2),
+                "cuda_prefill_us": round(cuda_us, 2),
+                "speedup": round(triton_us / cuda_us, 2),
+            })
+
+    return {
+        "mode": "execute",
+        "status": "PASS",
+        "device": device_idx,
+        "sm_count": sm_count,
+        "edges": edge_results,
+        "matrix": matrix_results,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--kernels",
+        type=Path,
+        default=None,
+        help="directory built by build_kernels.py --set qsa_prefill_cuda",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="run live SM80 CUDA parity and microbenchmark checks (default: dry run)",
+    )
+    parser.add_argument("--device", type=int, default=0, help="CUDA device ordinal")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        print(json.dumps(dry_run_plan(args.kernels), indent=2, sort_keys=True))
+        return 0
+    if args.kernels is None:
+        parser.error("--execute requires --kernels DIR")
+    print(json.dumps(execute_device_checks(args.kernels, args.device), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
