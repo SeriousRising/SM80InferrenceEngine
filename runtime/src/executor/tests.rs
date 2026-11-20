@@ -16553,6 +16553,11 @@ fn fast_pipeline_stage_elides_redundant_target_uploads_and_preserves_launches() 
     // Fast stage skips pending_block, pending_injection, has_pending, and ones.
     assert_eq!(fast_uploads.len() + 4, legacy_uploads.len());
 
+    assert!(
+        !fast.ple_pool.is_some(),
+        "fast_pipeline_stage alone must not create PleGatherPool"
+    );
+
     for r in legacy_reqs {
         legacy.commit(r, 0).unwrap();
         legacy.release(r).unwrap();
@@ -16560,6 +16565,285 @@ fn fast_pipeline_stage_elides_redundant_target_uploads_and_preserves_launches() 
     for r in fast_reqs {
         fast.commit(r, 0).unwrap();
         fast.release(r).unwrap();
+    }
+}
+
+#[test]
+fn fast_ple_stage_default_off_invariance_bit_exact_staging_and_timing() {
+    let ctx = context();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+
+    // 1. Default-off invariance: fast_ple_stage=false never spawns PleGatherPool.
+    //    Also fast_ple_stage=true without PLE or embedding spawns no pool (rank 1 / drafter).
+    let tiny = tiny_package();
+    let default_exec = load_with(&ctx, &tiny, &directory, &ExecutorOptions::default()).unwrap();
+    assert!(!default_exec.fast_ple_stage());
+    assert!(default_exec.ple_pool.is_none());
+    assert!(default_exec.ple_prefetcher().is_none());
+    let no_host_fast = load_with(
+        &ctx,
+        &tiny,
+        &directory,
+        &ExecutorOptions {
+            fast_ple_stage: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(no_host_fast.fast_ple_stage());
+    assert!(
+        no_host_fast.ple_pool.is_none(),
+        "executor without PLE or embedding must not spawn PleGatherPool"
+    );
+    assert!(no_host_fast.ple_prefetcher().is_none());
+
+    // 2. Hybrid package with BOTH embedding + PLE (rank 0 path).
+    let package = hybrid_package_through(3, true);
+    let table = ple_directory();
+    std::fs::write(table.0.join(EMBEDDING_FILE), embedding_table()).unwrap();
+    let base_opts = hybrid_options(&package, &table, &qsa);
+
+    let default_rank0 = load_range(&ctx, &package, &directory, &base_opts).unwrap();
+    assert!(
+        default_rank0.ple_pool.is_none(),
+        "default fast_ple_stage=false must not allocate PleGatherPool on rank 0"
+    );
+
+    let make_exec = |fast_ple: bool, max_step: Option<usize>| {
+        let mut opts = base_opts.clone();
+        opts.fast_ple_stage = fast_ple;
+        opts.max_step_tokens = max_step;
+        load_range(&ctx, &package, &directory, &opts).unwrap()
+    };
+
+    // Helper: run identical token-id batch on stock vs fast_ple_stage and assert bit-exact
+    // staged inputs + PLE rows, zero ple_prefetch_seconds, and additive StepTiming.
+    let check_token_batch = |req_counts: &[usize],
+                             max_step: Option<usize>,
+                             expected_dispatches: usize| {
+        let mut stock = make_exec(false, max_step);
+        let mut fast = make_exec(true, max_step);
+        assert!(fast.ple_pool.is_some());
+        assert_eq!(
+            fast.ple_pool.as_ref().unwrap().prefetch_threads(),
+            crate::ple::MAX_PREFETCH_THREADS
+        );
+        assert!(fast.ple_prefetcher().is_some());
+
+        let stock_reqs: Vec<_> = (0..req_counts.len())
+            .map(|_| stock.acquire().unwrap())
+            .collect();
+        let fast_reqs: Vec<_> = (0..req_counts.len())
+            .map(|_| fast.acquire().unwrap())
+            .collect();
+        let build_batch = |reqs: &[Request]| -> Vec<DecodeRequest> {
+            reqs.iter()
+                .zip(req_counts)
+                .enumerate()
+                .map(|(r, (&request, &n))| DecodeRequest {
+                    request,
+                    tokens_bf16: Vec::new(),
+                    token_ids: (0..n)
+                        .map(|t| ((r * 5 + t * 3 + 1) % TEST_VOCAB) as i64)
+                        .collect(),
+                    entry_pending: None,
+                    layer_inputs: Vec::new(),
+                    mtp_glue: None,
+                    device_inputs: false,
+                })
+                .collect()
+        };
+        let total: usize = req_counts.iter().sum();
+        let stock_batch = build_batch(&stock_reqs);
+        let fast_batch = build_batch(&fast_reqs);
+
+        let before = fast.ple_pool.as_ref().unwrap().dispatch_count();
+        let before_madvise = fast.ple_pool.as_ref().unwrap().madvise_chunks();
+        let is_prefill = req_counts.iter().any(|&n| n > MAX_TOKENS);
+        let _stock_timing = if is_prefill {
+            stock.bench_step_prefill(&stock_batch).unwrap()
+        } else {
+            stock.bench_step(&stock_batch).unwrap()
+        };
+        let fast_timing = if is_prefill {
+            fast.bench_step_prefill(&fast_batch).unwrap()
+        } else {
+            fast.bench_step(&fast_batch).unwrap()
+        };
+        let dispatches = fast.ple_pool.as_ref().unwrap().dispatch_count() - before;
+        assert_eq!(
+            dispatches, expected_dispatches,
+            "total={total} dispatch count"
+        );
+        let madvise_delta = fast.ple_pool.as_ref().unwrap().madvise_chunks() - before_madvise;
+        if is_prefill {
+            assert!(
+                madvise_delta >= 1,
+                "prefill step total={total} must issue parallel per-chunk madvise"
+            );
+        } else {
+            assert_eq!(
+                madvise_delta, 0,
+                "decode step total={total} must skip synchronous madvise"
+            );
+        }
+
+        let stock_inputs = stock.staging.inputs.as_slice().unwrap()[..total * HC_WIDTH].to_vec();
+        let fast_inputs = fast.staging.inputs.as_slice().unwrap()[..total * HC_WIDTH].to_vec();
+        assert_eq!(
+            fast_inputs, stock_inputs,
+            "staged inputs must be bit-identical for total={total}"
+        );
+
+        let stock_ple =
+            stock.ple.as_ref().unwrap().staged.as_slice().unwrap()[..total * PLE_EMBED].to_vec();
+        let fast_ple =
+            fast.ple.as_ref().unwrap().staged.as_slice().unwrap()[..total * PLE_EMBED].to_vec();
+        assert_eq!(
+            fast_ple, stock_ple,
+            "staged PLE must be bit-identical for total={total}"
+        );
+
+        assert_eq!(
+            fast_timing.stage.ple_prefetch_seconds, 0.0,
+            "fast_ple_stage must skip per-row madvise prefetch"
+        );
+        assert_eq!(
+            fast_timing.stage.embed_seconds, 0.0,
+            "fused embed+PLE stage records timing in ple.gather_seconds"
+        );
+        assert_eq!(fast_timing.ple.dequant_seconds, 0.0);
+        let ple = fast_timing.ple;
+        let accounted = fast_timing.stage.named_seconds()
+            + fast_timing.stage.other_seconds
+            + ple.ids_seconds
+            + ple.gather_seconds
+            + ple.dequant_seconds
+            + ple.upload_seconds;
+        assert!(
+            (accounted - fast_timing.stage_inputs_seconds).abs() < 0.002,
+            "total={total}: breakdown {accounted} vs stage_inputs {}",
+            fast_timing.stage_inputs_seconds
+        );
+    };
+
+    // Small single-request batch (c1: 3 tokens < 8 -> inline, 0 wakeups).
+    check_token_batch(&[3], None, 0);
+    // Batched decode (c16 x 5 = 80 tokens >= 8 -> single-wake parallel dispatch).
+    check_token_batch(&[5; 16], None, 1);
+    // Large prefill chunk (256 tokens with max_step_tokens=256 -> single-wake parallel dispatch).
+    check_token_batch(&[256], Some(256), 1);
+
+    // 3. Fallback path: tokens_bf16 provided with PLE (uses gather_dequant_parallel_with).
+    {
+        let mut stock = make_exec(false, None);
+        let mut fast = make_exec(true, None);
+        let s_reqs: Vec<_> = (0..16).map(|_| stock.acquire().unwrap()).collect();
+        let f_reqs: Vec<_> = (0..16).map(|_| fast.acquire().unwrap()).collect();
+        let s_batch: Vec<_> = s_reqs.iter().map(|&r| decode(r, 5)).collect();
+        let f_batch: Vec<_> = f_reqs.iter().map(|&r| decode(r, 5)).collect();
+        let before = fast.ple_pool.as_ref().unwrap().dispatch_count();
+        stock.bench_step(&s_batch).unwrap();
+        let timing = fast.bench_step(&f_batch).unwrap();
+        assert_eq!(
+            fast.ple_pool.as_ref().unwrap().dispatch_count() - before,
+            1,
+            "tokens_bf16 fallback with 80*16 PLE rows must dispatch parallel PLE gather"
+        );
+        assert_eq!(timing.stage.ple_prefetch_seconds, 0.0);
+        let s_ple =
+            stock.ple.as_ref().unwrap().staged.as_slice().unwrap()[..80 * PLE_EMBED].to_vec();
+        let f_ple =
+            fast.ple.as_ref().unwrap().staged.as_slice().unwrap()[..80 * PLE_EMBED].to_vec();
+        assert_eq!(
+            f_ple, s_ple,
+            "fallback PLE staged bytes must be bit-identical"
+        );
+    }
+
+    // 3b. Embed-only path (layer 0 only: embedding present, PLE absent).
+    {
+        let mut opts_stock = base_opts.clone();
+        opts_stock.layers = Some((0, 0));
+        let mut opts_fast = opts_stock.clone();
+        opts_fast.fast_ple_stage = true;
+        let mut stock = load_range(&ctx, &package, &directory, &opts_stock).unwrap();
+        let mut fast = load_range(&ctx, &package, &directory, &opts_fast).unwrap();
+        assert!(fast.ple.is_none());
+        assert!(fast.ple_pool.is_some());
+        let s_reqs: Vec<_> = (0..4).map(|_| stock.acquire().unwrap()).collect();
+        let f_reqs: Vec<_> = (0..4).map(|_| fast.acquire().unwrap()).collect();
+        let make_embed_batch = |reqs: &[Request]| -> Vec<DecodeRequest> {
+            reqs.iter()
+                .enumerate()
+                .map(|(r, &request)| DecodeRequest {
+                    request,
+                    tokens_bf16: Vec::new(),
+                    token_ids: (0..5)
+                        .map(|t| ((r * 3 + t + 2) % TEST_VOCAB) as i64)
+                        .collect(),
+                    entry_pending: None,
+                    layer_inputs: Vec::new(),
+                    mtp_glue: None,
+                    device_inputs: false,
+                })
+                .collect()
+        };
+        let s_batch = make_embed_batch(&s_reqs);
+        let f_batch = make_embed_batch(&f_reqs);
+        let before = fast.ple_pool.as_ref().unwrap().dispatch_count();
+        stock.bench_step(&s_batch).unwrap();
+        let timing = fast.bench_step(&f_batch).unwrap();
+        assert_eq!(
+            fast.ple_pool.as_ref().unwrap().dispatch_count() - before,
+            1,
+            "20 tokens without PLE must dispatch once for parallel embed staging"
+        );
+        assert_eq!(timing.stage.ple_prefetch_seconds, 0.0);
+        assert_eq!(timing.ple.gather_seconds, 0.0);
+        let s_inputs = stock.staging.inputs.as_slice().unwrap()[..20 * HC_WIDTH].to_vec();
+        let f_inputs = fast.staging.inputs.as_slice().unwrap()[..20 * HC_WIDTH].to_vec();
+        assert_eq!(
+            f_inputs, s_inputs,
+            "embed-only staged inputs must be bit-identical"
+        );
+        let accounted = timing.stage.named_seconds() + timing.stage.other_seconds;
+        assert!(
+            (accounted - timing.stage_inputs_seconds).abs() < 0.002,
+            "embed-only breakdown {accounted} vs stage_inputs {}",
+            timing.stage_inputs_seconds
+        );
+    }
+
+    // 4. prefetch_token_inputs validation, test recording, and async pool submission remain intact when fast_ple_stage=true.
+    {
+        let mut fast = make_exec(true, None);
+        let request = fast.acquire().unwrap();
+        let (ctx_before, pos_before, step_before) = {
+            let slot = &fast.slots[0];
+            (slot.ngram_context, slot.position, slot.step_tokens.clone())
+        };
+        fast.ple_pool().unwrap().take_prefetch_log();
+        fast.prefetch_token_inputs(request, &[1, 2, 3]).unwrap();
+        assert_eq!(
+            fast.prefetch_calls.borrow().as_slice(),
+            &[(request, vec![1, 2, 3])]
+        );
+        assert_eq!(
+            fast.ple_pool().unwrap().take_prefetch_log(),
+            vec![vec![crate::ple::PrefetchRequest {
+                context: ctx_before.to_vec(),
+                tokens: vec![1, 2, 3],
+            }]]
+        );
+        assert_eq!(fast.slots[0].ngram_context, ctx_before);
+        assert_eq!(fast.slots[0].position, pos_before);
+        assert_eq!(fast.slots[0].step_tokens, step_before);
+        assert!(fast.prefetch_token_inputs(request, &[]).is_err());
+        assert!(fast.prefetch_token_inputs(request, &[1; 81]).is_err());
+        fast.release(request).unwrap();
+        assert!(fast.prefetch_token_inputs(request, &[1]).is_err());
     }
 }
 
@@ -17891,6 +18175,246 @@ fn cublaslt_startup_autotune_static_json_and_zero_mid_request_tuning() {
                     && *d == head_logits.address()
         )
     }));
+}
+
+#[test]
+fn fast_ple_stage_pipelined_decode_matches_stock_and_streams_async_prefetch() {
+    use crate::ple::{MAX_PREFETCH_THREADS, PrefetchRequest};
+
+    let run = |fast_ple_stage: bool, fast_pipeline_stage: bool| {
+        mock::reset();
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let package0 = hybrid_package_through(23, true);
+        let package1 = rank1_package();
+        let directory = kernels();
+        let qsa = qsa_kernels();
+        let ple_dir = embedding_directory();
+        let executor0 = load_range(
+            &ctx0,
+            &package0,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                qsa_kernels: Some(qsa.0.clone()),
+                fast_ple_stage,
+                fast_pipeline_stage,
+                ..ple_options(&package0, &ple_dir)
+            },
+        )
+        .unwrap();
+        let executor1 = load_range(
+            &ctx1,
+            &package1,
+            &directory,
+            &ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                head_multi: true,
+                fast_ple_stage,
+                fast_pipeline_stage,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Rank 1 has no PLE or embedding table so it must never spawn a PleGatherPool.
+        assert!(executor1.ple_pool().is_none());
+        assert_eq!(executor0.ple_pool().is_some(), fast_ple_stage);
+        assert_eq!(executor0.fast_ple_stage(), fast_ple_stage);
+        if let Some(pool) = executor0.ple_pool() {
+            assert_eq!(pool.prefetch_threads(), MAX_PREFETCH_THREADS);
+        }
+
+        let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+        let probe = generator.peer_access().unwrap();
+        generator
+            .configure_payload(generate::PpPeerRequest::On, Some(probe))
+            .unwrap();
+        let mut drafter = batched_distinct_drafter_with(&ctx1, false).0;
+
+        // 2 pipeline groups x 4 requests x 5 verify tokens (20 tokens per group -> hits
+        // PARALLEL_TOKEN_THRESHOLD >= 8 for single-wake fused staging).
+        const GROUP_SIZE: usize = 4;
+        const DRAFTS: usize = 4;
+        let mut group_a = Vec::new();
+        let mut group_b = Vec::new();
+        let mut drafter_a = Vec::new();
+        let mut drafter_b = Vec::new();
+        for i in 0..GROUP_SIZE {
+            let ra = generator.admit().unwrap();
+            let da = drafter.admit().unwrap();
+            let prompt_a = vec![1 + (i as i64 % 3), 2 + (i as i64 % 3), 3];
+            let chunk_a = generator.prefill_chunk_mtp(ra, &prompt_a).unwrap();
+            let mut next_a = prompt_a[1..].to_vec();
+            next_a.push(i64::from(chunk_a.next_token));
+            let drafts_a = drafter
+                .draft_after_target(da, &next_a, &chunk_a.multi_bf16, DRAFTS)
+                .unwrap();
+            group_a.push((ra, i64::from(chunk_a.next_token), drafts_a));
+            drafter_a.push(da);
+
+            let rb = generator.admit().unwrap();
+            let db = drafter.admit().unwrap();
+            let prompt_b = vec![2 + (i as i64 % 3), 3, 1 + (i as i64 % 3)];
+            let chunk_b = generator.prefill_chunk_mtp(rb, &prompt_b).unwrap();
+            let mut next_b = prompt_b[1..].to_vec();
+            next_b.push(i64::from(chunk_b.next_token));
+            let drafts_b = drafter
+                .draft_after_target(db, &next_b, &chunk_b.multi_bf16, DRAFTS)
+                .unwrap();
+            group_b.push((rb, i64::from(chunk_b.next_token), drafts_b));
+            drafter_b.push(db);
+        }
+
+        // Capture uploads & launches during the steady-state pipelined verify cycle.
+        let madvise_before = generator
+            .rank0_executor()
+            .ple_pool()
+            .map(|pool| {
+                pool.take_prefetch_log();
+                pool.madvise_chunks()
+            })
+            .unwrap_or(0);
+        mock::enable_upload_contents();
+        mock::clear_uploads();
+        mock::clear_launches();
+
+        let inputs_a: Vec<_> = group_a
+            .iter()
+            .map(|(r, cur, d)| (*r, *cur, d.as_slice()))
+            .collect();
+        let pending_a = generator.verify_rank0_stage(&inputs_a, &[]).unwrap();
+
+        let inputs_b: Vec<_> = group_b
+            .iter()
+            .map(|(r, cur, d)| (*r, *cur, d.as_slice()))
+            .collect();
+        let (pending_b, finish_a, _step_timing) = generator
+            .verify_pipeline_step(&mut drafter, pending_a, &drafter_a, &inputs_b, &[], DRAFTS)
+            .unwrap();
+
+        if fast_ple_stage {
+            let pool = generator.rank0_executor().ple_pool().expect("ple pool");
+            // Decode verify stages rely on async prefetcher and skip synchronous madvise.
+            assert_eq!(pool.madvise_chunks() - madvise_before, 0);
+            let prefetch_log_after_step = pool.take_prefetch_log();
+            // Expect 1 bonus batch + DRAFTS per-step draft batches streamed from GPU 1.
+            assert_eq!(prefetch_log_after_step.len(), 1 + DRAFTS);
+            let post_contexts_a: Vec<[i64; 2]> = group_a
+                .iter()
+                .map(|(r, _, _)| generator.rank0_ngram_context(*r).unwrap())
+                .collect();
+            let expected_bonus: Vec<PrefetchRequest> = post_contexts_a
+                .iter()
+                .zip(&finish_a.outcomes)
+                .map(|(ctx, outcome)| PrefetchRequest {
+                    context: ctx.to_vec(),
+                    tokens: vec![i64::from(outcome.accepted.bonus)],
+                })
+                .collect();
+            assert_eq!(prefetch_log_after_step[0], expected_bonus);
+
+            for step in 0..DRAFTS {
+                let expected_step: Vec<PrefetchRequest> = post_contexts_a
+                    .iter()
+                    .zip(&finish_a.outcomes)
+                    .zip(&finish_a.next_drafts)
+                    .map(|((ctx, outcome), drafts)| {
+                        let bonus = i64::from(outcome.accepted.bonus);
+                        let draft_ctx =
+                            generate::draft_token_context_2(*ctx, bonus, &drafts[..=step]);
+                        PrefetchRequest {
+                            context: draft_ctx.to_vec(),
+                            tokens: vec![i64::from(drafts[step])],
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    prefetch_log_after_step[1 + step],
+                    expected_step,
+                    "draft step {step}"
+                );
+            }
+        }
+
+        let finish_b = generator
+            .verify_finish_pending(&mut drafter, pending_b, &drafter_b, DRAFTS)
+            .unwrap();
+
+        let r0_inputs_addr = generator.rank0_executor().scratch.inputs.address();
+        let r0_ple_addr = generator
+            .rank0_executor()
+            .ple
+            .as_ref()
+            .expect("PLE layer present")
+            .embeddings
+            .address();
+        let mut r0_embed_uploads = Vec::new();
+        let mut r0_ple_uploads = Vec::new();
+        for (upload, bytes) in mock::uploads().into_iter().zip(mock::upload_contents()) {
+            if upload.destination == r0_inputs_addr {
+                r0_embed_uploads.push(bytes);
+            } else if upload.destination == r0_ple_addr {
+                r0_ple_uploads.push(bytes);
+            }
+        }
+        assert_eq!(r0_embed_uploads.len(), 2, "two rank-0 verify stages");
+        assert_eq!(r0_ple_uploads.len(), 2, "two rank-0 verify stages");
+
+        let launches: Vec<_> = mock::launches()
+            .into_iter()
+            .map(|l| (l.name, l.grid, l.block))
+            .collect();
+        let emitted_a: Vec<_> = finish_a
+            .outcomes
+            .iter()
+            .map(|o| o.accepted.emitted.clone())
+            .collect();
+        let emitted_b: Vec<_> = finish_b
+            .outcomes
+            .iter()
+            .map(|o| o.accepted.emitted.clone())
+            .collect();
+        let positions: Vec<_> = group_a
+            .iter()
+            .chain(&group_b)
+            .map(|(r, _, _)| generator.committed_positions(*r).unwrap())
+            .collect();
+
+        (
+            emitted_a,
+            finish_a.next_drafts,
+            emitted_b,
+            finish_b.next_drafts,
+            positions,
+            r0_embed_uploads,
+            r0_ple_uploads,
+            launches,
+        )
+    };
+
+    let stock = run(false, false);
+    let p26_only = run(true, false);
+    let p26_and_fast = run(true, true);
+
+    assert_eq!(p26_only.0, stock.0, "emitted_a standalone");
+    assert_eq!(p26_only.1, stock.1, "next_drafts_a standalone");
+    assert_eq!(p26_only.2, stock.2, "emitted_b standalone");
+    assert_eq!(p26_only.3, stock.3, "next_drafts_b standalone");
+    assert_eq!(p26_only.4, stock.4, "committed positions standalone");
+    assert_eq!(p26_only.5, stock.5, "rank-0 embedding uploads standalone");
+    assert_eq!(p26_only.6, stock.6, "rank-0 PLE uploads standalone");
+    assert_eq!(p26_only.7.len(), stock.7.len(), "launch count standalone");
+
+    assert_eq!(p26_and_fast.0, stock.0, "emitted_a composed");
+    assert_eq!(p26_and_fast.1, stock.1, "next_drafts_a composed");
+    assert_eq!(p26_and_fast.2, stock.2, "emitted_b composed");
+    assert_eq!(p26_and_fast.3, stock.3, "next_drafts_b composed");
+    assert_eq!(p26_and_fast.4, stock.4, "committed positions composed");
+    assert_eq!(p26_and_fast.5, stock.5, "rank-0 embedding uploads composed");
+    assert_eq!(p26_and_fast.6, stock.6, "rank-0 PLE uploads composed");
+    assert_eq!(p26_and_fast.7.len(), stock.7.len(), "launch count composed");
 }
 mod parallel_qsa;
 mod sampling;

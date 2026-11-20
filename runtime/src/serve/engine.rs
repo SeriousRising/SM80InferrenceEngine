@@ -16,7 +16,7 @@ use crate::execution_package::ExecutionPackage;
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpPipelineFinish, PeerAccess,
     PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput, TwoRankGenerator,
-    absorb_prefill,
+    absorb_prefill, draft_with_async_prefetch,
 };
 use crate::executor::mtp::{
     AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS,
@@ -29,6 +29,7 @@ use crate::executor::{
     MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, Request,
     SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors, pp_layer_ranges,
 };
+use crate::ple::PrefetchRequest;
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
 use super::openai::ApiError;
@@ -88,6 +89,10 @@ pub struct EngineConfig {
     /// `--adaptive-mtp-min-drafts K`: minimum drafts proposed before early-exit
     /// may trigger, `1..=--mtp` (default 1; requires `--adaptive-mtp`).
     pub adaptive_mtp_min_drafts: Option<usize>,
+    /// `--fast-ple-stage` (Unit P26v2): opt-in parallel PLE+embedding staging pool
+    /// with 2-thread async speculative prefetching and parallel prefill `madvise`
+    /// on rank 0 (default off).
+    pub fast_ple_stage: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -127,6 +132,7 @@ impl Default for EngineConfig {
             adaptive_mtp: false,
             adaptive_mtp_threshold: None,
             adaptive_mtp_min_drafts: None,
+            fast_ple_stage: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -177,6 +183,7 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-scores-cuda            Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (--qsa-scores-cuda-kernels DIR)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
+ --fast-ple-stage             Unit P26v2 opt-in parallel PLE+embedding host staging pool, 2-thread async speculative prefetch, parallel prefill madvise, and x86_64 L1 software prefetching (opt-in; bit-exact; default off)\n\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
  --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)";
 
@@ -201,6 +208,10 @@ impl EngineConfig {
             "--qsa-scores-cuda" => self.options.qsa_scores_cuda = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
+            "--fast-ple-stage" => {
+                self.fast_ple_stage = true;
+                self.options.fast_ple_stage = true;
+            }
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
@@ -579,6 +590,9 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        let fast_ple_stage = self.fast_ple_stage || self.options.fast_ple_stage;
+        self.fast_ple_stage = fast_ple_stage;
+        self.options.fast_ple_stage = fast_ple_stage;
         Ok(())
     }
 
@@ -817,6 +831,7 @@ pub fn load_engine(
         pipeline_payload: true,
         layers: Some(rank0_layers),
         save_cublaslt_tuning: None,
+        fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         ..config.options.clone()
     };
     let rank0 = load_rank(context0, rank0_package, kernels, &options0)?;
@@ -848,6 +863,7 @@ pub fn load_engine(
         },
         cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
         save_cublaslt_tuning: None,
+        fast_ple_stage: false,
         ..config.options.clone()
     };
     let rank1 = load_rank(context1, rank1_package, kernels, &options1)?;
@@ -885,6 +901,7 @@ pub fn load_engine(
                 },
                 cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
                 save_cublaslt_tuning: None,
+                fast_ple_stage: false,
                 ..config.options.clone()
             };
             let (options, _) = open_host_tensors(&bytes, &options)?;
@@ -2838,13 +2855,38 @@ impl BatchBackend for BatchedMtpBackend {
                 verify_multi: outcome.multi,
             })
             .collect();
-        // No rank-0 prefetch here: measured on SM80 (Unit NNN) the PLE gather is
-        // ~0.25 ms per verify, while per-prefix madvise hints added ~1.8 ms to
-        // every batched draft phase.
-        let next_drafts = self
-            .drafter
-            .draft_next_round(&next_inputs, self.draft_count)
-            .map_err(internal)?;
+        // Default mode skips synchronous rank-0 prefetch here (measured on SM80 Unit NNN,
+        // serial madvise hints added ~1.8 ms to the draft phase). When `--fast-ple-stage`
+        // is enabled, submit non-blocking prefetch jobs to the background 2-thread pool.
+        let next_drafts = if let Some(prefetcher) = self.generator.rank0_ple_prefetcher() {
+            let mut slot_contexts = Vec::with_capacity(inputs.len());
+            let mut bonus_items = Vec::with_capacity(inputs.len());
+            for ((slot, _, _), outcome) in inputs.iter().zip(&verified) {
+                let next_ctx = self
+                    .generator
+                    .rank0_ngram_context(slot.target)
+                    .map_err(internal)?;
+                let bonus = i64::from(outcome.accepted.bonus);
+                slot_contexts.push((slot.drafter, next_ctx, bonus));
+                bonus_items.push(PrefetchRequest {
+                    context: next_ctx.to_vec(),
+                    tokens: vec![bonus],
+                });
+            }
+            prefetcher.prefetch_async(bonus_items);
+            draft_with_async_prefetch(
+                &mut self.drafter,
+                &next_inputs,
+                self.draft_count,
+                &prefetcher,
+                &slot_contexts,
+            )
+            .map_err(internal)?
+        } else {
+            self.drafter
+                .draft_next_round(&next_inputs, self.draft_count)
+                .map_err(internal)?
+        };
         let round_end = std::time::Instant::now();
         self.timing
             .round_ended(verify_started, draft_started, round_end, &verify_timing);
@@ -6648,6 +6690,16 @@ mod tests {
             p19.options.qsa_prefill_cuda_kernels,
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
+
+        // Unit P26: --fast-ple-stage defaults off and syncs EngineConfig + ExecutorOptions.
+        assert!(!EngineConfig::default().fast_ple_stage);
+        assert!(!EngineConfig::default().options.fast_ple_stage);
+        let mut p26 = EngineConfig::default();
+        let mut p26_flag = std::iter::empty();
+        assert!(p26.apply("--fast-ple-stage", &mut p26_flag).unwrap());
+        p26.finish().unwrap();
+        assert!(p26.fast_ple_stage);
+        assert!(p26.options.fast_ple_stage);
     }
 
     #[test]

@@ -78,6 +78,34 @@ pub fn prefetch_mapped(bytes: &[u8]) {
     }
 }
 
+/// Touches one byte per 4 KiB page of `bytes` via volatile read so the kernel
+/// finishes any pending page-in and installs the PTE before a critical-path
+/// gather reads the row. Pure read; has no effect on the mapped bytes.
+#[inline]
+pub fn touch_mapped(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        // SAFETY: `offset < bytes.len()` is inside the caller's live read-only slice.
+        unsafe {
+            std::ptr::read_volatile(bytes.as_ptr().add(offset));
+        }
+        offset += PAGE;
+    }
+    let last = bytes.len() - 1;
+    let last_stepped = offset - PAGE;
+    let base = bytes.as_ptr() as usize;
+    if (base + last) / PAGE != (base + last_stepped) / PAGE {
+        // SAFETY: `last < bytes.len()` is inside the caller's live read-only slice.
+        unsafe {
+            std::ptr::read_volatile(bytes.as_ptr().add(last));
+        }
+    }
+}
+
 unsafe extern "C" {
     fn mmap(
         address: *mut c_void,
@@ -401,6 +429,9 @@ mod tests {
         // unaligned interior slice); it must not change what reads return.
         prefetch_mapped(&[]);
         prefetch_mapped(&tensors.get("second").unwrap().1[7..123]);
+        touch_mapped(&[]);
+        touch_mapped(&tensors.get("second").unwrap().1[7..123]);
+        touch_mapped(tensors.get("second").unwrap().1);
         assert_eq!(tensors.get("second").unwrap().1, &data[1008..5000]);
         assert_eq!(tensors.get("third").unwrap().1, &data[..100]);
         assert!(tensors.get("missing").is_none());

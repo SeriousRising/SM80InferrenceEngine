@@ -43,7 +43,7 @@ use crate::execution_package::{
     StateBuffer, Tolerance, ValidatedPackage, sha256,
 };
 use crate::host_tensors::{DeviceRangeSource, HostTensorRef, HostTensors};
-use crate::ple::PleHost;
+use crate::ple::{EmbedHostRef, PleGatherPool, PleHost, PlePrefetcher, PrefetchRequest};
 
 use abi::{
     CHUNK_GDN_KERNEL_NAMES, CUDA_WARP_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES,
@@ -869,6 +869,12 @@ pub struct ExecutorOptions {
     /// run rank-0 commit concurrently while GPU 1 drafts, and keep a persistent
     /// device-1 worker thread. Opt-in (default false); bit-exact numerics.
     pub fast_pipeline_stage: bool,
+    /// Unit P26v2 (`--fast-ple-stage`): opt-in bit-exact parallel PLE+embedding host
+    /// staging pool with a lightweight 2-thread background speculative prefetcher
+    /// (streaming bonus + draft tokens ahead of rank-0 decode staging), parallel
+    /// per-chunk `madvise(MADV_WILLNEED)` on unprefetched prefill chunks, and x86_64
+    /// L1 software prefetching. Default off (zero spawned threads, zero extra memory).
+    pub fast_ple_stage: bool,
     /// Unit P6b (`--moe-zero-copy-overlap`): eliminate per-layer strided D2D
     /// split copies, use the 1-warp SM80 CUDA router + strided MoE kernels
     /// when `router_cuda` is loaded, and overlap the shared expert on a
@@ -2357,7 +2363,7 @@ impl Slot {
 struct PleState<'ctx> {
     /// Index of the PLE layer within the executed range.
     position: usize,
-    host: PleHost,
+    host: Arc<PleHost>,
     /// Committed history per slot + 1 (row 0 unused, matching the GDN pools).
     state: DeviceBuffer<'ctx, u16>,
     /// Post-token history per (slot, token); commit copies the accepted one back.
@@ -2389,7 +2395,7 @@ impl<'ctx> PleState<'ctx> {
         ctx: &'ctx Context,
         slots: usize,
         position: usize,
-        host: PleHost,
+        host: Arc<PleHost>,
         flat: usize,
     ) -> Result<Self, ExecutorError> {
         if host.hash.context_len() != 2 || host.hash.heads() * host.row_bytes() != PLE_EMBED {
@@ -2444,6 +2450,8 @@ pub struct Layer0Executor<'ctx> {
     hc_kernels: HcKernels,
     gdn_kernels: GdnKernels,
     fast_pipeline_stage: bool,
+    fast_ple_stage: bool,
+    ple_pool: Option<Arc<PleGatherPool>>,
     has_gdn: bool,
     qsa_decode_fast: bool,
     qsa_prefill_fast: bool,
@@ -3018,7 +3026,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let host = PleHost::from_package(&package, host, layers[position])
                     .map_err(ExecutorError::Ple)?
                     .expect("the PLE layer has its embedding tensors");
-                Some(PleState::new(ctx, slots, position, host, flat)?)
+                Some(PleState::new(ctx, slots, position, Arc::new(host), flat)?)
             }
             None => None,
         };
@@ -3662,6 +3670,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         let embed_ref = embedding
             .as_ref()
             .and_then(|host| host.tensor_ref(EMBEDDING));
+        let ple_pool = if options.fast_ple_stage && (ple.is_some() || embed_ref.is_some()) {
+            let ple_host = ple.as_ref().map(|state| Arc::clone(&state.host));
+            let embed_host = embedding
+                .as_ref()
+                .zip(embed_ref)
+                .map(|(host, tensor)| EmbedHostRef::new(Arc::clone(host), tensor, HIDDEN_SIZE * 2));
+            Some(Arc::new(PleGatherPool::new(ple_host, embed_host)))
+        } else {
+            None
+        };
         let mut scratch = Scratch::new(
             ctx,
             layers.len(),
@@ -3874,6 +3892,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
                 fast_pipeline_stage: options.fast_pipeline_stage,
+                fast_ple_stage: options.fast_ple_stage,
+                ple_pool,
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
                 qsa_prefill_fast: options.qsa_prefill_fast,
@@ -4239,6 +4259,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.prefetch_calls
             .borrow_mut()
             .push((request, token_ids.to_vec()));
+        if let Some(pool) = &self.ple_pool {
+            pool.prefetch_async(vec![PrefetchRequest {
+                context: self.slots[index].ngram_context.to_vec(),
+                tokens: token_ids.to_vec(),
+            }]);
+            return Ok(());
+        }
+        if self.fast_ple_stage {
+            return Ok(());
+        }
         if let Some(ple) = &self.ple {
             let ids = ple
                 .host
@@ -4351,7 +4381,20 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn ple_host(&self) -> Option<(u32, &PleHost)> {
         self.ple
             .as_ref()
-            .map(|ple| (self.layers[ple.position], &ple.host))
+            .map(|ple| (self.layers[ple.position], ple.host.as_ref()))
+    }
+
+    /// Lightweight cloneable handle to submit asynchronous speculative PLE/embedding
+    /// prefetches from GPU 1's verify/draft thread when `--fast-ple-stage` is active.
+    pub fn ple_prefetcher(&self) -> Option<PlePrefetcher> {
+        self.ple_pool
+            .as_ref()
+            .map(|pool| PlePrefetcher::from_pool(Arc::clone(pool)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ple_pool(&self) -> Option<&Arc<PleGatherPool>> {
+        self.ple_pool.as_ref()
     }
 
     pub fn tolerance(&self, name: &str) -> Option<Tolerance> {
@@ -4963,6 +5006,10 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn fast_pipeline_stage(&self) -> bool {
         self.fast_pipeline_stage
+    }
+
+    pub fn fast_ple_stage(&self) -> bool {
+        self.fast_ple_stage
     }
 
     pub(crate) fn step_generation_prepared_keep_payload(
@@ -6159,6 +6206,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         let stage_started = Instant::now();
         let mut stage = StageTiming::default();
         let fast = self.fast_pipeline_stage;
+        let fast_ple = self.fast_ple_stage;
+        let prefill_madvise = self.step_kind.get().is_prefill();
         let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
         let lengths = staging_lengths(batch.len(), total);
         for decode in batch {
@@ -6169,8 +6218,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         // context), then non-blocking prefetches of the PLE rows and the
         // embedding rows this step will gather: the kernel pages them in
         // while the rest of staging runs, instead of the gather faulting
-        // on each scattered row of the ~51 GB mapped table serially. The
-        // staged bytes are unchanged; only when their pages arrive moves.
+        // on each scattered row of the ~51 GB mapped table serially. Under
+        // `--fast-ple-stage` (Unit P26v2) we skip the serial top-of-staging
+        // `madvise` loops: decode/verify rows are already paged in ahead of
+        // time by the 2-thread async `PlePrefetcher`, while unprefetched
+        // prefill chunks issue per-chunk parallel `madvise(MADV_WILLNEED)`
+        // inside `PleGatherPool` right before gathering each chunk.
         let mut ple_ids_seconds = 0.0f64;
         if let Some(ple) = &mut self.ple {
             let ids_started = Instant::now();
@@ -6185,16 +6238,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 );
             }
             ple_ids_seconds = ids_started.elapsed().as_secs_f64();
-            let prefetch_started = Instant::now();
-            ple.host.prefetch(&ple.ids_scratch);
-            stage.ple_prefetch_seconds = prefetch_started.elapsed().as_secs_f64();
+            if !fast_ple {
+                let prefetch_started = Instant::now();
+                ple.host.prefetch(&ple.ids_scratch);
+                stage.ple_prefetch_seconds = prefetch_started.elapsed().as_secs_f64();
+            }
         }
         let embed_table = self
             .embedding
             .as_ref()
             .zip(self.embed_ref)
             .map(|(host, r)| host.bytes_at(r));
-        if let Some(table) = embed_table {
+        if !fast_ple && let Some(table) = embed_table {
             let prefetch_started = Instant::now();
             for decode in batch {
                 if decode.mtp_glue.is_some()
@@ -6209,6 +6264,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             stage.ple_prefetch_seconds += prefetch_started.elapsed().as_secs_f64();
         }
+        let fused_token_stage = fast_ple
+            && self.ple_pool.is_some()
+            && embed_table.is_some()
+            && batch
+                .iter()
+                .all(|d| d.mtp_glue.is_none() && !d.device_inputs && d.tokens_bf16.is_empty());
+        let mut fused_token_ids = [0i64; MAX_LARGE_STEP_TOKENS];
         // Device hidden rows (MTP) never pass through the inputs staging.
         let device_hidden = batch[0]
             .mtp_glue
@@ -6227,7 +6289,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             PendingStageMode::Mixed
         };
         let mut hidden_first_rows = [0u64; 2];
-        if !fast && device_hidden.is_none() {
+        if !fast && !fused_token_stage && device_hidden.is_none() {
             self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
         }
         match pending_mode {
@@ -6283,39 +6345,45 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (rows.first_row as u64) << (8 * (request_index % 8));
             }
             for token in 0..token_count {
-                let target = &mut self.staging.inputs.as_mut_slice()?
-                    [compact * HC_WIDTH..(compact + 1) * HC_WIDTH];
-                if let Some(glue) = &decode.mtp_glue {
-                    // Host-normed hidden rides the inputs staging (uploaded
-                    // to scratch.normed for the fc_hidden GEMM); device
-                    // hidden is normed into scratch.normed below. Normed
-                    // embed rides pending_block staging (uploaded to
-                    // attn_input for fc_embedding). Injection stays zero =
-                    // unit weight.
-                    if let MtpHidden::HostNormed(normed) = &glue.hidden {
-                        target.copy_from_slice(&normed[token * HC_WIDTH..(token + 1) * HC_WIDTH]);
-                    }
-                    self.staging.pending_block.as_mut_slice()?
-                        [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
-                        .copy_from_slice(
-                            &glue.normed_embed_bf16[token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
-                        );
-                    if !matches!(pending_mode, PendingStageMode::AllMtp) {
-                        self.staging.has_pending.as_mut_slice()?[compact] = 1;
-                    }
-                } else if decode.device_inputs {
-                    // The stream rows already sit in scratch.inputs (peer
-                    // copy, compact order); the inputs upload below is the
-                    // one staging copy this path skips.
-                } else if decode.tokens_bf16.is_empty() {
-                    let table = embed_table.expect("validated batch");
-                    let embed_started = Instant::now();
-                    embed_token(table, decode.token_ids[token], target);
-                    stage.embed_seconds += embed_started.elapsed().as_secs_f64();
+                if fused_token_stage {
+                    fused_token_ids[compact] = decode.token_ids[token];
                 } else {
-                    target.copy_from_slice(
-                        &decode.tokens_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH],
-                    );
+                    let target = &mut self.staging.inputs.as_mut_slice()?
+                        [compact * HC_WIDTH..(compact + 1) * HC_WIDTH];
+                    if let Some(glue) = &decode.mtp_glue {
+                        // Host-normed hidden rides the inputs staging (uploaded
+                        // to scratch.normed for the fc_hidden GEMM); device
+                        // hidden is normed into scratch.normed below. Normed
+                        // embed rides pending_block staging (uploaded to
+                        // attn_input for fc_embedding). Injection stays zero =
+                        // unit weight.
+                        if let MtpHidden::HostNormed(normed) = &glue.hidden {
+                            target
+                                .copy_from_slice(&normed[token * HC_WIDTH..(token + 1) * HC_WIDTH]);
+                        }
+                        self.staging.pending_block.as_mut_slice()?
+                            [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
+                            .copy_from_slice(
+                                &glue.normed_embed_bf16
+                                    [token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
+                            );
+                        if !matches!(pending_mode, PendingStageMode::AllMtp) {
+                            self.staging.has_pending.as_mut_slice()?[compact] = 1;
+                        }
+                    } else if decode.device_inputs {
+                        // The stream rows already sit in scratch.inputs (peer
+                        // copy, compact order); the inputs upload below is the
+                        // one staging copy this path skips.
+                    } else if decode.tokens_bf16.is_empty() {
+                        let table = embed_table.expect("validated batch");
+                        let embed_started = Instant::now();
+                        embed_token(table, decode.token_ids[token], target);
+                        stage.embed_seconds += embed_started.elapsed().as_secs_f64();
+                    } else {
+                        target.copy_from_slice(
+                            &decode.tokens_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH],
+                        );
+                    }
                 }
                 self.staging.token_request.as_mut_slice()?[compact] = request_index as i32;
                 self.scratch.output_compact[slot_index][token] = compact;
@@ -6387,11 +6455,55 @@ impl<'ctx> Layer0Executor<'ctx> {
         stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
         let mut ple_gather_seconds = 0.0f64;
         let mut ple_dequant_seconds = 0.0f64;
-        if let Some(ple) = &mut self.ple {
-            // Ids were hashed (and their rows prefetched) at the top of
+        if fused_token_stage {
+            let pool = self
+                .ple_pool
+                .as_ref()
+                .expect("fused_token_stage requires ple_pool");
+            let table = embed_table.expect("fused_token_stage requires embed_table");
+            let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
+            let gather_started = Instant::now();
+            if let Some(ple) = &mut self.ple {
+                let ple_out = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
+                pool.stage_embed_and_ple_parallel(
+                    &fused_token_ids[..compact],
+                    table,
+                    HIDDEN_SIZE,
+                    HC_STREAMS,
+                    inputs_out,
+                    Some((ple.host.as_ref(), &ple.ids_scratch, ple_out)),
+                    prefill_madvise,
+                )
+                .map_err(ExecutorError::Ple)?;
+                ple_gather_seconds = gather_started.elapsed().as_secs_f64();
+            } else {
+                pool.stage_embed_and_ple_parallel(
+                    &fused_token_ids[..compact],
+                    table,
+                    HIDDEN_SIZE,
+                    HC_STREAMS,
+                    inputs_out,
+                    None,
+                    prefill_madvise,
+                )
+                .map_err(ExecutorError::Ple)?;
+                stage.embed_seconds = gather_started.elapsed().as_secs_f64();
+            }
+        } else if let Some(ple) = &mut self.ple {
+            // Ids were hashed (and their rows prefetched when !fast_ple) at the top of
             // staging; gather/dequant/upload keep their own timings.
             let gather_started = Instant::now();
-            if fast {
+            if let Some(pool) = self.ple_pool.as_ref() {
+                let target = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
+                pool.gather_dequant_parallel_with(
+                    ple.host.as_ref(),
+                    &ple.ids_scratch,
+                    target,
+                    prefill_madvise,
+                )
+                .map_err(ExecutorError::Ple)?;
+                ple_gather_seconds = gather_started.elapsed().as_secs_f64();
+            } else if fast {
                 let target = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
                 ple.host
                     .gather_dequant_into(&ple.ids_scratch, target)
@@ -11517,36 +11629,7 @@ fn prefetch_embedding_row(table: &[u8], id: i64) {
 }
 
 fn embed_token(table: &[u8], id: i64, target: &mut [u16]) {
-    let row = id as usize * HIDDEN_SIZE * 2;
-    let src = &table[row..row + HIDDEN_SIZE * 2];
-    #[cfg(target_endian = "little")]
-    {
-        // Copy straight from cached mmap bytes into each stream in pinned memory
-        // so we never read back from pinned host memory.
-        let bytes_len = HIDDEN_SIZE * 2;
-        for stream in target.as_chunks_mut::<HIDDEN_SIZE>().0 {
-            // SAFETY: `stream` has `HIDDEN_SIZE` initialized `u16` elements
-            // (`bytes_len` bytes) and `src` is a disjoint slice of `bytes_len`
-            // bytes; on little-endian targets `u16` matches LE bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    stream.as_mut_ptr() as *mut u8,
-                    bytes_len,
-                );
-            }
-        }
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        let (first, rest) = target.split_at_mut(HIDDEN_SIZE);
-        for (value, bytes) in first.iter_mut().zip(src.as_chunks::<2>().0) {
-            *value = u16::from_le_bytes(*bytes);
-        }
-        for stream in rest.as_chunks_mut::<HIDDEN_SIZE>().0 {
-            stream.copy_from_slice(first);
-        }
-    }
+    crate::ple::embed_token_row(table, id, HIDDEN_SIZE, target);
 }
 
 fn upload_tensor<'ctx>(
