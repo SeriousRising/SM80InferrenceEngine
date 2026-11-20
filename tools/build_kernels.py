@@ -652,7 +652,8 @@ def qsa_decode_fast_kernel_specs() -> tuple[KernelSpec, KernelSpec, KernelSpec]:
 
 KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
                "qsa-parallel": qsa_parallel_kernel_specs, "qsa_cuda": None,
-               "marlin_moe": None, "marlin_dense": None, "gdn_cuda": None}
+               "marlin_moe": None, "marlin_dense": None, "gdn_cuda": None,
+               "router_cuda": None}
 
 
 def gdn_batch_variant(spec: KernelSpec) -> KernelSpec:
@@ -1036,6 +1037,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         from tools.marlin_dense import build_marlin_dense
 
         return build_marlin_dense(out)
+    if kernel_set == "router_cuda":
+        from tools.router_cuda import build_router_cuda
+
+        return build_router_cuda(out)
     if kernel_set == "qsa_cuda":
         from tools.qsa_cuda import build_qsa_cuda
 

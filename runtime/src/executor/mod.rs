@@ -16,6 +16,7 @@ pub mod perf;
 pub mod qsa;
 mod qsa_cuda;
 pub mod replay;
+mod router_cuda;
 pub mod sample;
 mod tuning;
 
@@ -30,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use crate::cuda::{
     Blas, CaptureMode, Context, CudaError, DeviceBuffer, Event, Function, GraphExec, KernelArg,
-    LaunchConfig, PinnedBuffer, Stream,
+    LaunchConfig, PinnedBuffer, Stream, SyncEvent,
 };
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError,
@@ -695,6 +696,14 @@ pub struct ExecutorOptions {
     /// numerics versus the BF16 shared expert like the int8 qkvz copy
     /// does, and costs [`SHARED_INT8_LAYER_BYTES`] per executed layer.
     pub shared_int8: bool,
+    /// Unit P6b (`--moe-zero-copy-overlap`): eliminate per-layer strided D2D
+    /// split copies, use the 1-warp SM80 CUDA router + strided MoE kernels
+    /// when `router_cuda` is loaded, and overlap the shared expert on a
+    /// persistent secondary CUDA stream inside CUDA graph capture. Off by default.
+    pub moe_zero_copy_overlap: bool,
+    /// `tools/build_kernels.py --set router_cuda` output (`--router-cuda-kernels`).
+    /// Defaults to the sibling `router_cuda` directory of `--kernels` when present.
+    pub router_cuda_kernels: Option<PathBuf>,
     /// Inclusive sub-range of the package's layers to execute; None runs all of them.
     pub layers: Option<(u32, u32)>,
     /// Directory holding checkpoint files for PLE and by-reference device weights.
@@ -2145,10 +2154,24 @@ impl<'ctx> PleState<'ctx> {
     }
 }
 
+/// Persistent secondary stream and fork/join events for overlapping the shared expert
+/// with routed MoE under `--moe-zero-copy-overlap`.
+/// Field order ensures `stream` synchronizes and destroys before the events drop.
+/// Its dedicated cuBLASLt workspace lives on `Layer0Executor::moe_aux_blas_workspace`
+/// after `graphs` so graph execs destroy before any device buffer frees.
+struct MoeAuxStream<'ctx> {
+    stream: Stream<'ctx>,
+    fork_event: SyncEvent<'ctx>,
+    join_event: SyncEvent<'ctx>,
+}
+
 /// Executes a contiguous range of GDN decoder layers (layer 0 alone, or e.g. 0..=2 with PLE).
 pub struct Layer0Executor<'ctx> {
     context: &'ctx Context,
     stream: Stream<'ctx>,
+    /// Secondary stream for shared-expert overlap (Unit P6b), declared right after
+    /// `stream` so both streams synchronize and destroy before graphs/buffers drop.
+    moe_aux: Option<MoeAuxStream<'ctx>>,
     /// Instantiated step graphs by bucket. Declared before every buffer owner so the
     /// execs are destroyed (after the stream's drop-time sync) before any buffer frees.
     graphs: HashMap<GraphKey, GraphExec<'ctx>>,
@@ -2163,11 +2186,16 @@ pub struct Layer0Executor<'ctx> {
     qkvz_bf16: bool,
     last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
+    /// Dedicated cuBLASLt workspace for `moe_aux`, declared after `graphs` right next
+    /// to `blas` so drop order is: streams sync/destroy -> `graphs` destroy -> workspaces free.
+    moe_aux_blas_workspace: Option<DeviceBuffer<'ctx, u8>>,
     gemm_triton_families: Vec<GemmFamily>,
     small_gemm: SmallGemm,
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
+    moe_zero_copy_overlap: bool,
+    router_cuda: Option<router_cuda::RouterCudaBackend<'ctx>>,
     moe_align: MoeAlign,
     perf_routing_probe: bool,
     perf_router_logits: Vec<DeviceBuffer<'ctx, u16>>,
@@ -2647,6 +2675,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             cublas_workspace: if matches!(options.gemm, GemmBackend::Triton) {
                 0
+            } else if options.moe_zero_copy_overlap {
+                2 * CUBLAS_WORKSPACE_BYTES
             } else {
                 CUBLAS_WORKSPACE_BYTES
             },
@@ -3158,6 +3188,48 @@ impl<'ctx> Layer0Executor<'ctx> {
                 concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer)?;
             }
         }
+        if !options.moe_zero_copy_overlap && options.router_cuda_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--router-cuda-kernels requires --moe-zero-copy-overlap".to_owned(),
+            ));
+        }
+        let router_cuda = if options.moe_zero_copy_overlap {
+            if let Some(directory) = &options.router_cuda_kernels {
+                Some(router_cuda::RouterCudaBackend::load(ctx, directory)?)
+            } else {
+                let sibling = kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("router_cuda");
+                if sibling.exists() {
+                    Some(router_cuda::RouterCudaBackend::load(ctx, &sibling)?)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (moe_aux, moe_aux_blas_workspace) = if options.moe_zero_copy_overlap {
+            let aux_stream = ctx.stream()?;
+            let fork_event = ctx.sync_event()?;
+            let join_event = ctx.sync_event()?;
+            let blas_workspace = if blas.is_some() {
+                Some(ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)
+            } else {
+                None
+            };
+            (
+                Some(MoeAuxStream {
+                    stream: aux_stream,
+                    fork_event,
+                    join_event,
+                }),
+                blas_workspace,
+            )
+        } else {
+            (None, None)
+        };
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
         let layers_len = layers.len();
@@ -3165,6 +3237,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             Self {
                 context: ctx,
                 stream,
+                moe_aux,
                 graphs: HashMap::new(),
                 graph_nodes: HashMap::new(),
                 eager_only: HashSet::new(),
@@ -3179,11 +3252,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some()),
                 last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
+                moe_aux_blas_workspace,
                 gemm_triton_families: options.gemm_triton_families.clone(),
                 small_gemm: options.small_gemm,
                 w8a16_tuning,
                 moe_tuning,
                 shared_int8: options.shared_int8,
+                moe_zero_copy_overlap: options.moe_zero_copy_overlap,
+                router_cuda,
                 moe_align: options.moe_align,
                 perf_routing_probe: false,
                 perf_router_logits: Vec::new(),
@@ -4808,6 +4884,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             let wait_started = Instant::now();
             end.synchronize()?;
+            if self.record_kernel_timing.get()
+                && let Some(aux) = &self.moe_aux
+            {
+                aux.stream.synchronize()?;
+            }
             let wait_seconds = wait_started.elapsed().as_secs_f64();
             let timed_kernels = std::mem::take(&mut *self.timed_kernels.borrow_mut());
             let kernels = timed_kernels
@@ -6197,28 +6278,45 @@ impl<'ctx> Layer0Executor<'ctx> {
             336,
             10240,
         )?;
-        // Split each token's 336 columns into the 320 low-rank and 16 injection values.
-        let rows = batch as usize;
-        self.stream.copy_device_strided(
-            &self.scratch.down_projection,
-            0,
-            336,
-            &self.scratch.lowrank,
-            0,
-            320,
-            320,
-            rows,
-        )?;
-        self.stream.copy_device_strided(
-            &self.scratch.down_projection,
-            320,
-            336,
-            &self.scratch.pending_injection,
-            0,
-            HC_STREAMS,
-            HC_STREAMS,
-            rows,
-        )?;
+        // Split each token's 336 columns into the 320 low-rank and 4 injection values.
+        if self.moe_zero_copy_overlap
+            && let Some(rc) = &self.router_cuda
+        {
+            self.timed(
+                || "split_hc_down_bf16".to_owned(),
+                || {
+                    rc.launch_split_hc_down(
+                        &self.stream,
+                        &self.scratch.down_projection,
+                        &self.scratch.lowrank,
+                        &self.scratch.pending_injection,
+                        batch,
+                    )
+                },
+            )?;
+        } else {
+            let rows = batch as usize;
+            self.stream.copy_device_strided(
+                &self.scratch.down_projection,
+                0,
+                336,
+                &self.scratch.lowrank,
+                0,
+                320,
+                320,
+                rows,
+            )?;
+            self.stream.copy_device_strided(
+                &self.scratch.down_projection,
+                320,
+                336,
+                &self.scratch.pending_injection,
+                0,
+                HC_STREAMS,
+                HC_STREAMS,
+                rows,
+            )?;
+        }
         self.launch(
             "hc_lowrank_silu",
             batch,
@@ -6312,17 +6410,34 @@ impl<'ctx> Layer0Executor<'ctx> {
             96,
             2560,
         )?;
-        for (offset, target) in [(48, &self.scratch.a), (0, &self.scratch.b)] {
-            self.stream.copy_device_strided(
-                &self.scratch.ba,
-                offset,
-                96,
-                target,
-                0,
-                48,
-                48,
-                tokens as usize,
+        if self.moe_zero_copy_overlap
+            && let Some(rc) = &self.router_cuda
+        {
+            self.timed(
+                || "split_ba_bf16".to_owned(),
+                || {
+                    rc.launch_split_ba(
+                        &self.stream,
+                        &self.scratch.ba,
+                        &self.scratch.a,
+                        &self.scratch.b,
+                        tokens,
+                    )
+                },
             )?;
+        } else {
+            for (offset, target) in [(48, &self.scratch.a), (0, &self.scratch.b)] {
+                self.stream.copy_device_strided(
+                    &self.scratch.ba,
+                    offset,
+                    96,
+                    target,
+                    0,
+                    48,
+                    48,
+                    tokens as usize,
+                )?;
+            }
         }
         self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
         // Decode requests carry <= MAX_TOKENS rows each and the fused kernels
@@ -6895,6 +7010,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        if self.moe_zero_copy_overlap {
+            return self.launch_moe_zero_copy_overlap(position, layer, batch, input);
+        }
         self.set_timing_section(perf::TimingSection::Router);
         let router_logits = &self.scratch.router_logits[position];
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
@@ -6931,6 +7049,237 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         self.set_timing_section(perf::TimingSection::Moe);
+        self.launch_routed_experts(layer, batch, input)?;
+        self.launch_shared_expert(layer, batch, input, fused_mlp)?;
+        if !fused_mlp {
+            self.gemm(
+                input,
+                &name("shared_expert_gate.weight"),
+                &self.scratch.shared_gate,
+                batch,
+                1,
+                2560,
+            )?;
+        }
+        self.launch(
+            "moe_reduce_shared_gate",
+            batch,
+            batch,
+            1,
+            &[
+                self.scratch.expert_partial.as_arg(),
+                self.scratch.shared_output.as_arg(),
+                self.scratch.shared_gate.as_arg(),
+                self.scratch.pending_block.as_arg(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Unit P6b (`--moe-zero-copy-overlap`):
+    /// - Eliminates the 3 `cuMemcpy2DAsync` split copies after `small_gemm_fused` by
+    ///   reading directly from `small_gemm_fused` with stride `FUSED_MLP_N` in
+    ///   `router_top10_cuda`, `silu_and_mul_strided_bf16`, and
+    ///   `moe_reduce_shared_gate_strided_bf16`.
+    /// - Uses the 1-warp SM80 CUDA `router_top10_cuda` kernel when `router_cuda` is loaded.
+    /// - Forks the persistent `moe_aux` stream (with its own cuBLASLt workspace and zero
+    ///   scratch-buffer aliasing) so the shared expert runs concurrently with routed MoE
+    ///   (including inside CUDA graph capture), always joining before `moe_reduce_shared_gate`
+    ///   and even on error.
+    fn launch_moe_zero_copy_overlap(
+        &self,
+        position: usize,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let fused_mlp = self.fused_mlp_active(batch);
+        let use_router_cuda = self.router_cuda.is_some();
+        if fused_mlp {
+            self.set_timing_section(perf::TimingSection::Router);
+            if use_router_cuda {
+                self.gemm(
+                    input,
+                    &fused_mlp_weight_name(layer),
+                    &self.scratch.small_gemm_fused,
+                    batch,
+                    FUSED_MLP_N as u32,
+                    HIDDEN_SIZE as u32,
+                )?;
+                if self.scratch.diagnostics || !self.step_kind.get().is_generation() {
+                    self.stream.copy_device_strided(
+                        &self.scratch.small_gemm_fused,
+                        0,
+                        FUSED_MLP_N,
+                        &self.scratch.router_logits[position],
+                        0,
+                        512,
+                        512,
+                        batch as usize,
+                    )?;
+                }
+            } else {
+                self.launch_fused_mlp(position, layer, batch, input)?;
+            }
+        }
+
+        // SmallGemm::Triton borrows `moe_splitk_partials` inside `gemm`, so skip the
+        // concurrent stream fork in that mode to guarantee zero scratch aliasing.
+        let overlap_aux = self
+            .moe_aux
+            .as_ref()
+            .filter(|_| self.small_gemm != SmallGemm::Triton);
+
+        if let Some(aux) = overlap_aux {
+            self.stream.record_sync_event(&aux.fork_event)?;
+            aux.stream.wait_sync_event(&aux.fork_event)?;
+            self.set_timing_section(perf::TimingSection::Moe);
+            let shared_result = self.launch_shared_and_gate_on(
+                &aux.stream,
+                self.moe_aux_blas_workspace.as_ref(),
+                layer,
+                batch,
+                input,
+                fused_mlp,
+            );
+            let routed_result = if shared_result.is_ok() {
+                self.launch_routed_moe_p6b(position, layer, batch, input, fused_mlp)
+            } else {
+                Ok(())
+            };
+            // Always join `aux.stream` back onto `self.stream` even on error so CUDA
+            // stream capture never leaves a dangling forked stream.
+            let join_result = self.stream.join_stream(&aux.stream, &aux.join_event);
+            shared_result?;
+            routed_result?;
+            join_result?;
+        } else {
+            self.launch_routed_moe_p6b(position, layer, batch, input, fused_mlp)?;
+            self.set_timing_section(perf::TimingSection::Moe);
+            self.launch_shared_and_gate_on(
+                &self.stream,
+                self.blas.as_ref().map(|(_, workspace)| workspace),
+                layer,
+                batch,
+                input,
+                fused_mlp,
+            )?;
+        }
+
+        self.set_timing_section(perf::TimingSection::Moe);
+        if let Some(rc) = &self.router_cuda {
+            let slices = fused_mlp_slices();
+            let (shared_gate_arg, shared_gate_stride) = if fused_mlp {
+                (
+                    self.scratch.small_gemm_fused.as_arg_at(slices[2].offset)?,
+                    FUSED_MLP_N as u32,
+                )
+            } else {
+                (self.scratch.shared_gate.as_arg(), 1)
+            };
+            self.timed(
+                || "moe_reduce_shared_gate_strided_bf16".to_owned(),
+                || {
+                    rc.launch_moe_reduce_shared_gate_strided(
+                        &self.stream,
+                        &self.scratch.expert_partial,
+                        &self.scratch.shared_output,
+                        shared_gate_arg,
+                        &self.scratch.pending_block,
+                        shared_gate_stride,
+                        batch,
+                    )
+                },
+            )?;
+        } else {
+            self.launch(
+                "moe_reduce_shared_gate",
+                batch,
+                batch,
+                1,
+                &[
+                    self.scratch.expert_partial.as_arg(),
+                    self.scratch.shared_output.as_arg(),
+                    self.scratch.shared_gate.as_arg(),
+                    self.scratch.pending_block.as_arg(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn launch_routed_moe_p6b(
+        &self,
+        position: usize,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+        fused_mlp: bool,
+    ) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::Router);
+        let router_logits = &self.scratch.router_logits[position];
+        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
+        if !fused_mlp {
+            self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
+        }
+        if let Some(rc) = &self.router_cuda {
+            let (logits_arg, logits_stride) =
+                if let Some(override_logits) = self.perf_router_logits.get(position) {
+                    (override_logits.as_arg(), 512)
+                } else if fused_mlp {
+                    (self.scratch.small_gemm_fused.as_arg(), FUSED_MLP_N as u32)
+                } else {
+                    (router_logits.as_arg(), 512)
+                };
+            self.timed(
+                || "router_top10_cuda".to_owned(),
+                || {
+                    rc.launch_router_top10(
+                        &self.stream,
+                        logits_arg,
+                        logits_stride,
+                        &self.scratch.router_ids,
+                        &self.scratch.router_weights,
+                        batch,
+                    )
+                },
+            )?;
+        } else {
+            self.launch(
+                "router_top10",
+                batch,
+                batch,
+                1,
+                &[
+                    self.perf_router_logits
+                        .get(position)
+                        .unwrap_or(router_logits)
+                        .as_arg(),
+                    self.scratch.router_ids.as_arg(),
+                    self.scratch.router_weights.as_arg(),
+                ],
+            )?;
+        }
+        if self.perf_routing_probe {
+            self.stream.copy_device_range(
+                &self.scratch.router_ids,
+                0,
+                &self.scratch.router_ids_history,
+                position * MAX_STEP_TOKENS * 10,
+                batch as usize * 10,
+            )?;
+        }
+        self.set_timing_section(perf::TimingSection::Moe);
+        self.launch_routed_experts(layer, batch, input)
+    }
+
+    fn launch_routed_experts(
+        &self,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         // `batch` is the step's total token count M. The hybrid backend
         // picks per M here; CUDA-graph buckets already key on the token
         // count, so each captured bucket freezes the right branch.
@@ -7006,29 +7355,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         }
-        self.launch_shared_expert(layer, batch, input, fused_mlp)?;
-        if !fused_mlp {
-            self.gemm(
-                input,
-                &name("shared_expert_gate.weight"),
-                &self.scratch.shared_gate,
-                batch,
-                1,
-                2560,
-            )?;
-        }
-        self.launch(
-            "moe_reduce_shared_gate",
-            batch,
-            batch,
-            1,
-            &[
-                self.scratch.expert_partial.as_arg(),
-                self.scratch.shared_output.as_arg(),
-                self.scratch.shared_gate.as_arg(),
-                self.scratch.pending_block.as_arg(),
-            ],
-        )?;
         Ok(())
     }
 
@@ -7091,8 +7417,53 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
+    fn launch_shared_and_gate_on(
+        &self,
+        stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+        fused_mlp: bool,
+    ) -> Result<(), ExecutorError> {
+        self.launch_shared_expert_on(stream, blas_workspace, layer, batch, input, fused_mlp)?;
+        if !fused_mlp {
+            let name = format!("layers.{layer}.mlp.shared_expert_gate.weight");
+            self.gemm_on(
+                stream,
+                blas_workspace,
+                input,
+                &name,
+                &self.scratch.shared_gate,
+                batch,
+                1,
+                2560,
+            )?;
+        }
+        Ok(())
+    }
+
     fn launch_shared_expert(
         &self,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+        gate_up_done: bool,
+    ) -> Result<(), ExecutorError> {
+        self.launch_shared_expert_on(
+            &self.stream,
+            self.blas.as_ref().map(|(_, workspace)| workspace),
+            layer,
+            batch,
+            input,
+            gate_up_done,
+        )
+    }
+
+    fn launch_shared_expert_on(
+        &self,
+        stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
         layer: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
@@ -7101,10 +7472,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         if !self.shared_int8 || batch > GEMV_MAX_M {
             // `gate_up_done` (the fused MLP GEMM already filled
-            // `shared_gate_up`) only occurs on this BF16 branch;
+            // `shared_gate_up` or `small_gemm_fused`) only occurs on this BF16 branch;
             // `fused_mlp_active` excludes the int8 GEMV shapes.
             if !gate_up_done {
-                self.gemm(
+                self.gemm_on(
+                    stream,
+                    blas_workspace,
                     input,
                     &name("shared_expert.gate_up_proj.weight"),
                     &self.scratch.shared_gate_up,
@@ -7113,17 +7486,51 @@ impl<'ctx> Layer0Executor<'ctx> {
                     HIDDEN_SIZE as u32,
                 )?;
             }
-            self.launch(
-                "silu_and_mul",
-                batch,
-                batch,
-                1,
-                &[
-                    self.scratch.shared_gate_up.as_arg(),
-                    self.scratch.shared_hidden.as_arg(),
-                ],
-            )?;
-            return self.gemm(
+            if self.moe_zero_copy_overlap
+                && let Some(rc) = &self.router_cuda
+            {
+                let slices = fused_mlp_slices();
+                let (x_arg, row_stride) = if gate_up_done {
+                    (
+                        self.scratch.small_gemm_fused.as_arg_at(slices[1].offset)?,
+                        FUSED_MLP_N as u32,
+                    )
+                } else {
+                    (
+                        self.scratch.shared_gate_up.as_arg(),
+                        SHARED_GATE_UP_N as u32,
+                    )
+                };
+                self.timed_on(
+                    stream,
+                    || "silu_and_mul_strided_bf16".to_owned(),
+                    || {
+                        rc.launch_silu_and_mul_strided(
+                            stream,
+                            x_arg,
+                            &self.scratch.shared_hidden,
+                            row_stride,
+                            batch,
+                        )
+                    },
+                )?;
+            } else {
+                self.launch_spec_on(
+                    stream,
+                    "silu_and_mul",
+                    &self.kernels["silu_and_mul"],
+                    batch,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.shared_gate_up.as_arg(),
+                        self.scratch.shared_hidden.as_arg(),
+                    ],
+                )?;
+            }
+            return self.gemm_on(
+                stream,
+                blas_workspace,
                 &self.scratch.shared_hidden,
                 &name("shared_expert.down_proj.weight"),
                 &self.scratch.shared_output,
@@ -7137,7 +7544,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 Some(build) => build,
                 None => self.kernel_variant("w8a16_gemm", W8A16_GEMV_VARIANT)?,
             };
-        self.launch_spec(
+        self.launch_spec_on(
+            stream,
             "w8a16_gemm",
             gate_up_build,
             batch,
@@ -7167,8 +7575,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         let down_input = if fused_silu {
             &self.scratch.shared_gate_up
         } else {
-            self.launch(
+            self.launch_spec_on(
+                stream,
                 "silu_and_mul",
+                &self.kernels["silu_and_mul"],
                 batch,
                 batch,
                 1,
@@ -7179,7 +7589,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
             &self.scratch.shared_hidden
         };
-        self.launch_spec(
+        self.launch_spec_on(
+            stream,
             "w8a16_gemm",
             down_build,
             batch,
@@ -7391,6 +7802,30 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
+        self.gemm_on(
+            &self.stream,
+            self.blas.as_ref().map(|(_, workspace)| workspace),
+            input,
+            weight,
+            output,
+            m,
+            n,
+            k,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_on(
+        &self,
+        stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &str,
+        output: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), ExecutorError> {
         // Per-family override (`--gemm-triton-ops`, see `gemm_family`).
         // Static per executor, so CUDA-graph buckets capture the same
         // choice as eager steps.
@@ -7400,7 +7835,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.blas.is_some() && family == Some(GemmFamily::Gdn) && m <= GEMV_MAX_M;
             if gdn_gemv && (n, k) == (QKVZ_WIDTH as u32, HIDDEN_SIZE as u32) {
                 let build = self.kernel_variant("bf16_gemm", "gemv_n32_k128_w4")?;
-                return self.launch_spec(
+                return self.launch_spec_on(
+                    stream,
                     "bf16_gemm",
                     build,
                     m,
@@ -7422,8 +7858,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             if gdn_gemv && (n, k) == (HIDDEN_SIZE as u32, 6144) {
                 return self.launch_gdn_bf16_splitk(input, weight, output, m, n, k, false);
             }
-            return self.launch(
+            return self.launch_spec_on(
+                stream,
                 "bf16_gemm",
+                &self.kernels["bf16_gemm"],
                 m,
                 m,
                 n,
@@ -7475,11 +7913,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return self.launch_small_gemm_splitk(input, weight, output, m, n, k);
         }
-        let (blas, workspace) = self.blas.as_ref().expect("cuBLAS loaded");
+        let (blas, default_workspace) = self.blas.as_ref().expect("cuBLAS loaded");
+        let workspace = blas_workspace.unwrap_or(default_workspace);
         let weight = weight_buffer;
-        self.timed(
+        self.timed_on(
+            stream,
             || "cublas_bf16_gemm".to_owned(),
-            || Ok(blas.gemm_bf16(&self.stream, workspace, input, weight, output, m, n, k)?),
+            || Ok(blas.gemm_bf16(stream, workspace, input, weight, output, m, n, k)?),
         )
     }
 
@@ -8000,6 +8440,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
+        self.launch_spec_on(&self.stream, name, spec, m, b, n, arguments)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_spec_on(
+        &self,
+        stream: &Stream<'ctx>,
+        name: &str,
+        spec: &KernelSpec,
+        m: u32,
+        b: u32,
+        n: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
         let expected = expected_arguments(name)
             .or_else(|| qsa_expected_arguments(name))
             .expect("validated kernel");
@@ -8019,8 +8473,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 format!("{name}/{}", spec.name)
             }
         };
-        self.timed(label, || {
-            Ok(self.stream.launch(
+        self.timed_on(stream, label, || {
+            Ok(stream.launch(
                 function,
                 LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
                 &with_hidden,
@@ -8047,12 +8501,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         name: impl FnOnce() -> String,
         enqueue: impl FnOnce() -> Result<(), ExecutorError>,
     ) -> Result<(), ExecutorError> {
+        self.timed_on(&self.stream, name, enqueue)
+    }
+
+    fn timed_on(
+        &self,
+        stream: &Stream<'ctx>,
+        name: impl FnOnce() -> String,
+        enqueue: impl FnOnce() -> Result<(), ExecutorError>,
+    ) -> Result<(), ExecutorError> {
         if !self.record_kernel_timing.get() {
             return enqueue();
         }
-        let start = self.stream.record_event()?;
+        let start = stream.record_event()?;
         enqueue()?;
-        let end = self.stream.record_event()?;
+        let end = stream.record_event()?;
         let name = name();
         let stamp = self.timing_stamp.get();
         let family = if stamp.section == perf::TimingSection::Other {

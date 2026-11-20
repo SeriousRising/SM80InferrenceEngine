@@ -141,7 +141,9 @@ pub const ENGINE_USAGE: &str = "\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
- --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)";
+ --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
+ --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
+ --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)";
 
 impl EngineConfig {
     /// Consumes one engine flag (and its value, if any) from `args`.
@@ -160,6 +162,7 @@ impl EngineConfig {
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--shared-int8" => self.options.shared_int8 = true,
+            "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
@@ -190,6 +193,7 @@ impl EngineConfig {
             | "--moe-backend"
             | "--moe-align"
             | "--marlin-kernels"
+            | "--router-cuda-kernels"
             | "--w8a16-backend"
             | "--marlin-dense-kernels"
             | "--marlin-dense-tiles"
@@ -319,6 +323,9 @@ impl EngineConfig {
             }
             "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
             "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
+            "--router-cuda-kernels" => {
+                self.options.router_cuda_kernels = Some(PathBuf::from(value))
+            }
             "--w8a16-backend" => self.options.w8a16_backend = W8a16Backend::parse(&value)?,
             "--marlin-dense-kernels" => {
                 self.options.marlin_dense_kernels = Some(PathBuf::from(value))
@@ -365,6 +372,9 @@ impl EngineConfig {
             return Err(
                 "--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
+        }
+        if !self.options.moe_zero_copy_overlap && self.options.router_cuda_kernels.is_some() {
+            return Err("--router-cuda-kernels requires --moe-zero-copy-overlap".to_owned());
         }
         if self.options.gdn_kernels != GdnKernels::CudaWarp
             && self.options.gdn_cuda_kernels.is_some()
@@ -5370,6 +5380,32 @@ mod tests {
             !EngineConfig::default()
                 .apply("--listen", &mut empty)
                 .unwrap()
+        );
+        // Unit P6b: default off, opt-in flag + optional router-cuda-kernels dir.
+        assert!(!EngineConfig::default().options.moe_zero_copy_overlap);
+        assert!(
+            EngineConfig::default()
+                .options
+                .router_cuda_kernels
+                .is_none()
+        );
+        let mut p6b = EngineConfig::default();
+        let mut p6b_args = ["--router-cuda-kernels", "router_cuda"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = p6b_args.next().unwrap();
+        assert!(p6b.apply(&flag, &mut p6b_args).unwrap());
+        assert!(p6b.finish().is_err());
+        let mut flag_only = std::iter::empty();
+        assert!(
+            p6b.apply("--moe-zero-copy-overlap", &mut flag_only)
+                .unwrap()
+        );
+        p6b.finish().unwrap();
+        assert!(p6b.options.moe_zero_copy_overlap);
+        assert_eq!(
+            p6b.options.router_cuda_kernels,
+            Some(PathBuf::from("router_cuda"))
         );
     }
 

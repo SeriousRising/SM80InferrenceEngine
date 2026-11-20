@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""SM80 raw-CUDA router_top10 + zero-copy split/MoE kernel verification.
+
+Default mode is a dry run that requires no GPU, writes no files, and prints
+the planned verification matrix. Pass --execute --kernels DIR on an SM80 GPU
+host to compile/load router_top10.cubin and verify bit-exact ids (<= 1e-6
+weights) plus zero-copy strided SiLU, reduce, and split kernels across
+M = 1, 5, 20, 40, 80 and tie-break edge cases.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.router_cuda import CUBIN_NAME, KERNEL_CONFIGS, SOURCE_FILE
+
+TEST_MS = (1, 5, 20, 40, 80)
+FUSED_MLP_STRIDE = 1800
+ODD_STRIDE = 1793
+EXPERTS = 512
+TOPK = 10
+WEIGHT_TOL = 1e-6
+
+
+def reference_router_top10_python(logits_row: list[float]) -> tuple[list[int], list[float]]:
+    """Exact pure-Python reference matching Triton router_top10_kernel semantics."""
+    assert len(logits_row) == EXPERTS
+    max_val = max(logits_row)
+    exps = [math.exp(v - max_val) for v in logits_row]
+    total = sum(exps)
+    if not math.isfinite(total) or not (total > 0.0):
+        return list(range(TOPK)), [float("nan")] * TOPK
+    probs = [e / total for e in exps]
+    selected = [False] * EXPERTS
+    ids: list[int] = []
+    picked: list[float] = []
+    for _ in range(TOPK):
+        best_val = -1.0
+        best_idx = EXPERTS
+        for idx, p in enumerate(probs):
+            if not selected[idx] and p > best_val:
+                best_val = p
+                best_idx = idx
+        selected[best_idx] = True
+        ids.append(best_idx)
+        picked.append(best_val)
+    picked_sum = sum(picked)
+    if not math.isfinite(picked_sum) or not (picked_sum > 0.0):
+        return list(range(TOPK)), [float("nan")] * TOPK
+    weights = [p / picked_sum for p in picked]
+    return ids, weights
+
+
+def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
+    return {
+        "mode": "dry-run",
+        "source": str(SOURCE_FILE),
+        "cubin": CUBIN_NAME,
+        "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
+        "kernels": [name for name, *_ in KERNEL_CONFIGS],
+        "m_values": list(TEST_MS),
+        "strides": {
+            "router_top10_cuda": [EXPERTS, FUSED_MLP_STRIDE, ODD_STRIDE],
+            "silu_and_mul_strided_bf16": [1280, FUSED_MLP_STRIDE, ODD_STRIDE],
+            "moe_reduce_shared_gate_strided_bf16": [1, FUSED_MLP_STRIDE, ODD_STRIDE],
+        },
+        "tie_cases": [
+            "all_zeros",
+            "twelve_way_cross_lane_tie",
+            "intra_lane_stride32_tie",
+            "large_positive_and_underflow_tail_tie",
+        ],
+        "non_finite_cases": [
+            "single_nan_lane0",
+            "single_nan",
+            "single_pos_inf",
+            "all_neg_inf",
+        ],
+        "weight_tolerance": WEIGHT_TOL,
+    }
+
+
+class Driver:
+    def __init__(self) -> None:
+        self.lib = ctypes.CDLL("libcuda.so.1")
+        self.check(self.lib.cuInit(0))
+        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        self.lib.cuModuleGetFunction.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+        ]
+        self.lib.cuLaunchKernel.argtypes = [
+            ctypes.c_void_p,
+            *([ctypes.c_uint] * 7),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+
+    @staticmethod
+    def check(result: int) -> None:
+        if result:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+    def load_pack(self, directory: Path) -> dict[str, tuple[dict[str, Any], ctypes.c_void_p]]:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("format") != "sm80-cuda-kernels/v1":
+            raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
+        digests: dict[str, str] = {}
+        modules: dict[str, ctypes.c_void_p] = {}
+        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
+        for spec in manifest["kernels"]:
+            cubin_name = spec["cubin"]
+            if cubin_name not in modules:
+                image = (directory / cubin_name).read_bytes()
+                actual = hashlib.sha256(image).hexdigest()
+                digests[cubin_name] = actual
+                if actual != spec["sha256"]:
+                    raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
+                module = ctypes.c_void_p()
+                buf = ctypes.create_string_buffer(image)
+                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), buf))
+                modules[cubin_name] = module
+            elif digests[cubin_name] != spec["sha256"]:
+                raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
+            fn = ctypes.c_void_p()
+            self.check(
+                self.lib.cuModuleGetFunction(
+                    ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
+                )
+            )
+            functions[spec["name"]] = (spec, fn)
+        return functions
+
+    def launch(
+        self,
+        entry: tuple[dict[str, Any], ctypes.c_void_p],
+        grid: tuple[int, int, int],
+        block: tuple[int, int, int],
+        shared: int,
+        arguments: list[Any],
+        stream: int,
+    ) -> None:
+        import torch
+
+        spec, fn = entry
+        assert len(arguments) == len(spec["arguments"])
+        values = []
+        for value, arg in zip(arguments, spec["arguments"], strict=True):
+            if arg["type"].startswith("*"):
+                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
+                values.append(ctypes.c_uint64(ptr))
+            elif arg["type"] == "i32":
+                values.append(ctypes.c_int32(int(value)))
+            else:
+                raise RuntimeError(f"unsupported arg type {arg['type']}")
+        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
+        self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
+
+
+def execute_device_checks(kernels_dir: Path) -> dict[str, Any]:
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("--execute requires a CUDA GPU")
+    device = torch.device("cuda")
+    torch.cuda.init()
+    stream = torch.cuda.current_stream(device).cuda_stream
+
+    driver = Driver()
+    functions = driver.load_pack(kernels_dir)
+
+    def reference_router_torch(logits_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits_f32 = logits_bf16.float()
+        probs = torch.softmax(logits_f32, dim=-1)
+        m = probs.shape[0]
+        ids_out = torch.empty((m, TOPK), dtype=torch.int32, device=device)
+        weights_out = torch.empty((m, TOPK), dtype=torch.float32, device=device)
+        # Exact tie-breaking: lower expert index wins.
+        selected = torch.zeros_like(probs, dtype=torch.bool)
+        arange = torch.arange(EXPERTS, device=device, dtype=torch.int32)[None, :]
+        picked_probs = torch.empty((m, TOPK), dtype=torch.float32, device=device)
+        for rank in range(TOPK):
+            cand = torch.where(selected, torch.full_like(probs, -1.0), probs)
+            best = cand.max(dim=-1, keepdim=True).values
+            expert = torch.where(cand == best, arange, torch.full_like(arange, EXPERTS)).min(dim=-1).values
+            selected.scatter_(1, expert[:, None].long(), True)
+            ids_out[:, rank] = expert
+            picked_probs[:, rank] = probs.gather(1, expert[:, None].long()).squeeze(1)
+        weights_out.copy_(picked_probs / picked_probs.sum(dim=-1, keepdim=True))
+        return ids_out, weights_out
+
+    def run_router_cuda(tensor: torch.Tensor, stride: int, m: int) -> tuple[torch.Tensor, torch.Tensor]:
+        ids = torch.empty((m, TOPK), dtype=torch.int32, device=device)
+        weights = torch.empty((m, TOPK), dtype=torch.float32, device=device)
+        driver.launch(
+            functions["router_top10_cuda"],
+            ((m + 3) // 4, 1, 1),
+            (128, 1, 1),
+            0,
+            [tensor, ids, weights, stride, m],
+            stream,
+        )
+        torch.cuda.synchronize(device)
+        return ids, weights
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(20261119)
+    max_weight_diff = 0.0
+
+    # 1. Random inputs across M = 1, 5, 20, 40, 80 (both contiguous and strided 1793).
+    for m in TEST_MS:
+        logits = torch.randn((m, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
+        ref_ids, ref_w = reference_router_torch(logits)
+        got_ids, got_w = run_router_cuda(logits, EXPERTS, m)
+        assert torch.equal(got_ids, ref_ids), f"M={m} contiguous ids mismatch"
+        diff = (got_w - ref_w).abs().max().item()
+        max_weight_diff = max(max_weight_diff, diff)
+        assert diff <= WEIGHT_TOL, f"M={m} contiguous weight diff {diff}"
+
+        for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
+            fused = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
+            fused[:, :EXPERTS] = logits
+            got_ids_s, got_w_s = run_router_cuda(fused, stride, m)
+            assert torch.equal(got_ids_s, ref_ids), f"M={m} stride={stride} ids mismatch"
+            diff_s = (got_w_s - ref_w).abs().max().item()
+            max_weight_diff = max(max_weight_diff, diff_s)
+            assert diff_s <= WEIGHT_TOL, f"M={m} stride={stride} weight diff {diff_s}"
+
+    # 2. Tie-break edge cases (4 rows packed together).
+    tie_logits = torch.full((4, EXPERTS), -2.0, dtype=torch.bfloat16, device=device)
+    tie_logits[0].zero_()
+    for idx in (3, 7, 19, 35, 67, 100, 131, 200, 300, 400, 450, 511):
+        tie_logits[1, idx] = 5.0
+    for k in range(16):
+        tie_logits[2, 5 + 32 * k] = 4.0
+    tie_logits[3].fill_(-100.0)
+    tie_logits[3, 257] = 100.0
+    ref_ids, ref_w = reference_router_torch(tie_logits)
+    got_ids, got_w = run_router_cuda(tie_logits, EXPERTS, 4)
+    assert torch.equal(got_ids, ref_ids), f"tie ids mismatch: {got_ids} vs {ref_ids}"
+    diff_t = (got_w - ref_w).abs().max().item()
+    max_weight_diff = max(max_weight_diff, diff_t)
+    assert diff_t <= WEIGHT_TOL, f"tie weight diff {diff_t}"
+
+    # 2b. Non-finite edge cases: NaN (at index 0 and mid-row), +Inf, and all -Inf.
+    # Must emit safe in-bounds expert IDs (0..9, all < 512) and NaN weights.
+    non_finite = torch.randn((4, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen)
+    non_finite[0, 0] = float("nan")
+    non_finite[1, 17] = float("nan")
+    non_finite[2, 300] = float("inf")
+    non_finite[3].fill_(float("-inf"))
+    expected_nf_ids = (
+        torch.arange(TOPK, dtype=torch.int32, device=device).unsqueeze(0).expand(4, TOPK)
+    )
+    for stride in (EXPERTS, FUSED_MLP_STRIDE, ODD_STRIDE):
+        if stride == EXPERTS:
+            inp_nf = non_finite
+        else:
+            inp_nf = torch.randn((4, stride), dtype=torch.bfloat16, device=device, generator=gen)
+            inp_nf[:, :EXPERTS] = non_finite
+        got_ids_nf, got_w_nf = run_router_cuda(inp_nf, stride, 4)
+        assert ((got_ids_nf >= 0) & (got_ids_nf < EXPERTS)).all(), (
+            f"non-finite stride={stride} out-of-bounds ids: {got_ids_nf}"
+        )
+        assert torch.equal(got_ids_nf, expected_nf_ids), (
+            f"non-finite stride={stride} expected ids 0..9, got {got_ids_nf}"
+        )
+        assert torch.isnan(got_w_nf).all(), (
+            f"non-finite stride={stride} expected NaN weights, got {got_w_nf}"
+        )
+
+    # 3. Strided silu_and_mul, moe_reduce_shared_gate, split_ba, split_hc_down.
+    for m in TEST_MS:
+        out_silu = torch.empty((m, 640), dtype=torch.bfloat16, device=device)
+        for stride in (1280, FUSED_MLP_STRIDE, ODD_STRIDE):
+            offset = 0 if stride == 1280 else 512
+            src_silu = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
+            driver.launch(
+                functions["silu_and_mul_strided_bf16"],
+                (m, 5, 1),
+                (128, 1, 1),
+                0,
+                [src_silu.data_ptr() + offset * 2, out_silu, stride, m],
+                stream,
+            )
+            gate = src_silu[:, offset : offset + 640].float()
+            up = src_silu[:, offset + 640 : offset + 1280].float()
+            ref_silu = (gate * torch.sigmoid(gate) * up).to(torch.bfloat16)
+            torch.cuda.synchronize(device)
+            assert torch.allclose(out_silu.float(), ref_silu.float(), atol=1e-2, rtol=1e-2), (
+                f"silu M={m} stride={stride}"
+            )
+
+        partial = torch.randn((m, TOPK, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+        shared = torch.randn((m, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+        out_red = torch.empty((m, 2560), dtype=torch.bfloat16, device=device)
+        ref_acc = torch.zeros((m, 2560), dtype=torch.float32, device=device)
+        for rank in range(TOPK):
+            ref_acc = ref_acc + partial[:, rank, :].float()
+        for stride in (1, FUSED_MLP_STRIDE, ODD_STRIDE):
+            offset = 0 if stride == 1 else 1792
+            gate_buf = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
+            driver.launch(
+                functions["moe_reduce_shared_gate_strided_bf16"],
+                (m, 10, 1),
+                (128, 1, 1),
+                0,
+                [partial, shared, gate_buf.data_ptr() + offset * 2, out_red, stride, m],
+                stream,
+            )
+            ref_red = (
+                ref_acc + shared.float() * torch.sigmoid(gate_buf[:, offset : offset + 1].float())
+            ).to(torch.bfloat16)
+            torch.cuda.synchronize(device)
+            assert torch.allclose(out_red.float(), ref_red.float(), atol=1e-2, rtol=1e-2), (
+                f"reduce M={m} stride={stride}"
+            )
+
+        ba = torch.randn((m, 96), dtype=torch.bfloat16, device=device, generator=gen)
+        a_out = torch.empty((m, 48), dtype=torch.bfloat16, device=device)
+        b_out = torch.empty((m, 48), dtype=torch.bfloat16, device=device)
+        driver.launch(
+            functions["split_ba_bf16"],
+            ((m + 3) // 4, 1, 1),
+            (128, 1, 1),
+            0,
+            [ba, a_out, b_out, m],
+            stream,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(a_out, ba[:, 48:96]), f"split_ba a M={m}"
+        assert torch.equal(b_out, ba[:, 0:48]), f"split_ba b M={m}"
+
+        down = torch.randn((m, 336), dtype=torch.bfloat16, device=device, generator=gen)
+        lowrank = torch.empty((m, 320), dtype=torch.bfloat16, device=device)
+        injection = torch.empty((m, 4), dtype=torch.bfloat16, device=device)
+        driver.launch(
+            functions["split_hc_down_bf16"],
+            (m, 1, 1),
+            (128, 1, 1),
+            0,
+            [down, lowrank, injection, m],
+            stream,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(lowrank, down[:, :320]), f"split_hc_down lowrank M={m}"
+        assert torch.equal(injection, down[:, 320:324]), f"split_hc_down injection M={m}"
+
+    return {
+        "mode": "execute",
+        "status": "PASS",
+        "m_values": list(TEST_MS),
+        "max_router_weight_diff": max_weight_diff,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernels", type=Path, help="directory built by build_kernels.py --set router_cuda")
+    parser.add_argument("--execute", action="store_true", help="run live SM80 CUDA device checks (default: dry run)")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        print(json.dumps(dry_run_plan(args.kernels), indent=2, sort_keys=True))
+        return 0
+    if args.kernels is None:
+        parser.error("--execute requires --kernels DIR")
+    result = execute_device_checks(args.kernels)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
