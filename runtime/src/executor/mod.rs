@@ -9,6 +9,7 @@ mod grid;
 mod manifest;
 mod marlin;
 mod marlin_dense;
+mod marlin_fast;
 pub use marlin_dense::MarlinDenseTiles;
 pub mod mtp;
 pub mod npz;
@@ -679,6 +680,17 @@ pub struct ExecutorOptions {
     pub moe_align: MoeAlign,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
     pub marlin_kernels: Option<PathBuf>,
+    /// Unit P11 (`--marlin-moe-fast`): opt-in SM80 Marlin NVFP4 MoE fast kernel
+    /// set (contiguous expert-grouped part1, `par_id == block_id` skip, 3-stage
+    /// and N=256 tiles). Shares `MarlinBackend`'s repacked tensors and scratch
+    /// with zero extra VRAM. Default off.
+    pub marlin_moe_fast: bool,
+    /// `tools/build_kernels.py --set marlin_moe_fast` output (`--marlin-moe-fast-kernels`).
+    /// Defaults to the sibling `marlin_moe_fast` directory of `--kernels`.
+    pub marlin_moe_fast_kernels: Option<PathBuf>,
+    /// Optional variant override for `--marlin-moe-fast` (`--marlin-moe-fast-config`),
+    /// either `auto` or a specific kernel symbol name for VM131 A/B benchmarking.
+    pub marlin_moe_fast_config: Option<String>,
     /// W8A16 dense GEMM implementation; the default remains the Triton kernels.
     pub w8a16_backend: W8a16Backend,
     /// `tools/build_kernels.py --set marlin_dense` output. Defaults to the sibling of `--kernels`.
@@ -2236,6 +2248,7 @@ pub struct Layer0Executor<'ctx> {
     perf_router_logits: Vec<DeviceBuffer<'ctx, u16>>,
     moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
+    marlin_fast: Option<marlin_fast::MarlinFastBackend<'ctx>>,
     w8a16_backend: W8a16Backend,
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
@@ -3137,6 +3150,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        if !options.marlin_moe_fast && options.marlin_moe_fast_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--marlin-moe-fast-kernels requires --marlin-moe-fast".to_owned(),
+            ));
+        }
+        if !options.marlin_moe_fast && options.marlin_moe_fast_config.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--marlin-moe-fast-config requires --marlin-moe-fast".to_owned(),
+            ));
+        }
+        if options.marlin_moe_fast && !options.moe_backend.uses_marlin() {
+            return Err(ExecutorError::Manifest(
+                "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
+            ));
+        }
         let marlin = if options.moe_backend.uses_marlin() {
             if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
                 return Err(ExecutorError::Tuning(
@@ -3156,6 +3184,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 backend.preprocess_layer(&stream, &mut tensors, layer, keep_original)?;
             }
             Some(backend)
+        } else {
+            None
+        };
+        let marlin_fast = if options.marlin_moe_fast {
+            let directory = options.marlin_moe_fast_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("marlin_moe_fast")
+            });
+            Some(marlin_fast::MarlinFastBackend::load(
+                ctx,
+                &directory,
+                options.marlin_moe_fast_config.as_deref(),
+            )?)
         } else {
             None
         };
@@ -3332,6 +3375,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 perf_router_logits: Vec::new(),
                 moe_backend: options.moe_backend,
                 marlin,
+                marlin_fast,
                 w8a16_backend: options.w8a16_backend,
                 marlin_dense,
                 tensors,
@@ -7997,7 +8041,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
-        let selected = marlin.select(prob_m, prob_n, prob_k, top_k)?;
+        let selected = if let Some(fast) = &self.marlin_fast {
+            fast.select(prob_m, prob_n, prob_k, top_k)?
+        } else {
+            marlin.select(prob_m, prob_n, prob_k, top_k)?
+        };
         let arguments = [
             input.as_arg(),
             weight.as_arg(),

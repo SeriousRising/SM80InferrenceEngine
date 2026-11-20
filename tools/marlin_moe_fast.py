@@ -1,0 +1,141 @@
+"""Build the raw-CUDA SM80 Marlin NVFP4 MoE fast kernel set without a GPU (Unit P11)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIR = ROOT / "kernels" / "marlin_moe_fast"
+SOURCE_FILE = SOURCE_DIR / "marlin_moe_fast.cu"
+CUBIN_NAME = "marlin_moe_fast.cubin"
+GROUP_SIZE = 16
+
+GEMM_ARGUMENTS = [
+    ("A", "*bf16"),
+    ("B", "*u8"),
+    ("C", "*bf16"),
+    ("C_tmp", "*fp32"),
+    ("b_bias", "*bf16"),
+    ("a_scales", "*fp32"),
+    ("scales", "*u8"),
+    ("global_scale", "*fp32"),
+    ("zp", "*u8"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("num_tokens_past_padded", "*i32"),
+    ("topk_weights", "*fp32"),
+    ("top_k", "i32"),
+    ("mul_topk_weights", "i32"),
+    ("prob_m", "i32"),
+    ("prob_n", "i32"),
+    ("prob_k", "i32"),
+    ("locks", "*i32"),
+    ("has_bias", "i32"),
+    ("use_atomic_add", "i32"),
+    ("use_fp32_reduce", "i32"),
+]
+
+
+def kernel_cache_size(thread_k: int, thread_n: int, stages: int) -> int:
+    """Shared-memory allocation formula matching marlin_template.h (sh_a, sh_b, sh_s, sh_red, block_meta)."""
+    tb_groups = (thread_k + GROUP_SIZE - 1) // GROUP_SIZE
+    sh_b = stages * (thread_k * thread_n // 8) * 4
+    sh_a = stages * 16 * thread_k * 2
+    sh_red = 16 * (thread_n + 8) * 2
+    sh_bias = thread_n * 2
+    tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
+    sh_s = tb_groups * thread_n * 2 * stages
+    block_meta = 16 * 16
+    return tmp + sh_a + sh_s + block_meta
+
+
+# (name, thread_k, thread_n, threads, stages, shared_memory_bytes)
+GEMM_CONFIGS: list[tuple[str, int, int, int, int, int]] = [
+    ("marlin_nvfp4_fast_m8_k64_n128_t128_s3", 64, 128, 128, 3, kernel_cache_size(64, 128, 3)),
+    ("marlin_nvfp4_fast_m8_k128_n128_t256_s3", 128, 128, 256, 3, kernel_cache_size(128, 128, 3)),
+    ("marlin_nvfp4_fast_m8_k128_n64_t128_s3", 128, 64, 128, 3, kernel_cache_size(128, 64, 3)),
+    ("marlin_nvfp4_fast_m8_k64_n256_t256_s3", 64, 256, 256, 3, kernel_cache_size(64, 256, 3)),
+    ("marlin_nvfp4_fast_m8_k64_n256_t128_s3", 64, 256, 128, 3, kernel_cache_size(64, 256, 3)),
+    ("marlin_nvfp4_fast_m8_k64_n128_t128_s4", 64, 128, 128, 4, kernel_cache_size(64, 128, 4)),
+    ("marlin_nvfp4_fast_m8_k128_n128_t256_s4", 128, 128, 256, 4, kernel_cache_size(128, 128, 4)),
+]
+
+
+def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"name": name, "type": kind} for name, kind in values]
+
+
+def manifest_for_digest(digest: str) -> dict[str, Any]:
+    kernels = []
+    for name, thread_k, thread_n, threads, stages, shared in GEMM_CONFIGS:
+        kernels.append(
+            {
+                "name": name,
+                "entry_symbol": name,
+                "arguments": arguments(GEMM_ARGUMENTS),
+                "hidden_arguments": [],
+                "constexprs": {
+                    "MOE_BLOCK_SIZE": 8,
+                    "THREAD_K": thread_k,
+                    "THREAD_N": thread_n,
+                    "THREADS": threads,
+                    "STAGES": stages,
+                    "GROUP_BLOCKS": 1,
+                },
+                "num_warps": threads // 32,
+                "num_stages": stages,
+                "shared_memory_bytes": shared,
+                "grid": "(1, 1, 1)",
+                "cubin": CUBIN_NAME,
+                "sha256": digest,
+            }
+        )
+    return {
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-p11",
+        "kernels": kernels,
+    }
+
+
+def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
+    subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "--expt-relaxed-constexpr",
+            "-O3",
+            "-arch=sm_80",
+            "-cubin",
+            f"-I{SOURCE_DIR}",
+            "-o",
+            str(output),
+            str(source),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def build_marlin_fast(out: Path, nvcc: str | None = None) -> dict[str, Any]:
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required for --set marlin_moe_fast (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    cubin = out / CUBIN_NAME
+    compile_cubin(nvcc, SOURCE_FILE, cubin)
+    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
+    manifest = manifest_for_digest(digest)
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return manifest

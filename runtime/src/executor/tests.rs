@@ -16959,6 +16959,193 @@ fn moe_zero_copy_overlap_router_logits_reference_vs_generation() {
     assert_eq!(copy.row_bytes, 512 * 2);
     assert_eq!(copy.rows, 5);
 }
+
+#[test]
+fn marlin_moe_fast_validation_sibling_discovery_zero_extra_vram_and_config_override() {
+    let ctx = context();
+    let package = tiny_package();
+    let root = Directory::new();
+    let layer0_dir = root.0.join("layer0");
+    std::fs::create_dir_all(&layer0_dir).unwrap();
+    let src_kernels = kernels();
+    for entry in std::fs::read_dir(&src_kernels.0).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), layer0_dir.join(entry.file_name())).unwrap();
+    }
+    let marlin_dir = marlin_kernels();
+    let sibling_fast = root.0.join("marlin_moe_fast");
+    super::marlin_fast::write_mock_pack(&sibling_fast);
+
+    // Reject --marlin-moe-fast-kernels without --marlin-moe-fast.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: false,
+            marlin_moe_fast_kernels: Some(sibling_fast.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains("--marlin-moe-fast-kernels requires --marlin-moe-fast")
+    );
+
+    // Reject --marlin-moe-fast-config without --marlin-moe-fast.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: false,
+            marlin_moe_fast_config: Some("auto".to_owned()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains("--marlin-moe-fast-config requires --marlin-moe-fast")
+    );
+
+    // Reject --marlin-moe-fast without a Marlin MoE backend.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Triton,
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(sibling_fast.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains("--marlin-moe-fast requires --moe-backend marlin")
+    );
+
+    // Baseline stock Marlin footprint for zero-extra-VRAM comparison.
+    let (stock_exec, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(stock_exec.marlin_fast.is_none());
+
+    // Sibling auto-discovery when marlin_moe_fast_kernels is None; zero extra VRAM.
+    let (mut fast_exec, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(fast_exec.marlin_fast.is_some());
+    assert_eq!(fast_exec.footprint.weights, stock_exec.footprint.weights);
+    assert_eq!(
+        fast_exec.footprint.step_scratch,
+        stock_exec.footprint.step_scratch
+    );
+
+    let request = fast_exec.acquire().unwrap();
+    mock::clear_launches();
+    fast_exec.step(&[decode(request, 5)]).unwrap();
+    let launches = mock::launches();
+    let fast_gemms: Vec<_> = launches
+        .iter()
+        .filter(|l| l.name.starts_with("marlin_nvfp4_fast_"))
+        .collect();
+    assert_eq!(fast_gemms.len(), 2);
+    assert!(
+        !launches
+            .iter()
+            .any(|l| l.name.starts_with("marlin_nvfp4_m8_")),
+        "stock marlin gemms must not run when --marlin-moe-fast is enabled"
+    );
+    let marlin = fast_exec.marlin.as_ref().unwrap();
+    for gemm in &fast_gemms {
+        assert_eq!(gemm.arguments.len(), 22);
+        assert_eq!(gemm.arguments[3], marlin.c_tmp_buffer().address());
+        assert_eq!(gemm.arguments[18], marlin.locks_buffer().address());
+    }
+    assert_eq!(
+        fast_gemms[0].arguments[2],
+        marlin.gate_up_buffer().address()
+    );
+    assert_eq!(&fast_gemms[0].arguments[13..18], &[10, 0, 5, 1280, 2560]);
+    assert_eq!(&fast_gemms[1].arguments[13..18], &[1, 1, 50, 2560, 640]);
+
+    // Explicit --marlin-moe-fast-config override dispatches the requested variant.
+    let (mut forced_exec, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_config: Some("marlin_nvfp4_fast_m8_k128_n128_t256_s3".to_owned()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req2 = forced_exec.acquire().unwrap();
+    mock::clear_launches();
+    forced_exec.step(&[decode(req2, 5)]).unwrap();
+    let forced_gemms: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == "marlin_nvfp4_fast_m8_k128_n128_t256_s3")
+        .collect();
+    assert_eq!(forced_gemms.len(), 2);
+    assert_eq!(forced_gemms[0].block, [256, 1, 1]);
+    assert_eq!(forced_gemms[0].shared_memory_bytes, 43_264);
+
+    // Corrupt sibling cubin fails load with KernelHashMismatch.
+    std::fs::write(sibling_fast.join("marlin_moe_fast.cubin"), b"corrupt").unwrap();
+    let corrupt_err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &layer0_dir,
+        false,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(corrupt_err, ExecutorError::KernelHashMismatch(_)));
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

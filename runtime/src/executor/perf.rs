@@ -74,6 +74,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "silu_and_mul"
         | "silu_and_mul_strided_bf16"
         | "moe_reduce_shared_gate_strided_bf16" => "moe",
+        name if name.starts_with("marlin_nvfp4_fast_") => "moe",
         "router_top10" | "router_top10_cuda" => "router",
         "gdn_conv_history"
         | "causal_conv1d_update"
@@ -652,6 +653,10 @@ mod tests {
     #[test]
     fn classify_covers_every_family_and_variant_names() {
         assert_eq!(classify_kernel("nvfp4_gate_up/grouped_m16"), "moe");
+        assert_eq!(
+            classify_kernel("marlin_nvfp4_fast_m8_k64_n128_t128_s3"),
+            "moe"
+        );
         assert_eq!(classify_kernel("router_top10"), "router");
         assert_eq!(
             classify_kernel("fused_sigmoid_gating_delta_rule_update"),
