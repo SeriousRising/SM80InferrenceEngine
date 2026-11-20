@@ -1280,3 +1280,485 @@ fn adaptive_mtp_batched_backend_graphs_pipeline_and_sampling() {
     assert_eq!(backend.drafter().proposals(a.drafter).len(), 1);
     backend.release(a).unwrap();
 }
+
+fn topk_cuda_kernels() -> Directory {
+    let dir = Directory::new();
+    let cubin = b"fake-topk-cuda-cubin";
+    let hash: String = crate::execution_package::sha256(cubin)
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::write(dir.0.join("lm_topk_splitv.cubin"), cubin).unwrap();
+    let manifest = serde_json::json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": { "backend": "cuda", "architecture": 80, "warp_size": 32 },
+        "kernels": [
+            {
+                "name": "lm_topk_split_cuda",
+                "entry_symbol": "lm_topk_split_cuda",
+                "cubin": "lm_topk_splitv.cubin",
+                "sha256": hash,
+                "num_warps": 8,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "hidden_arguments": [],
+                "grid": "(64, M, 1)",
+                "constexprs": { "TOPK": 64, "MAX_SPLITS": 64 },
+                "arguments": [
+                    { "name": "logits_ptr", "type": "*bf16" },
+                    { "name": "part_keys_ptr", "type": "*u64" },
+                    { "name": "part_nan_ptr", "type": "*i32" },
+                    { "name": "V", "type": "i32" }
+                ]
+            },
+            {
+                "name": "lm_topk_merge_cuda",
+                "entry_symbol": "lm_topk_merge_cuda",
+                "cubin": "lm_topk_splitv.cubin",
+                "sha256": hash,
+                "num_warps": 8,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "hidden_arguments": [],
+                "grid": "(M, 1, 1)",
+                "constexprs": { "TOPK": 64, "MAX_SPLITS": 64 },
+                "arguments": [
+                    { "name": "part_keys_ptr", "type": "*u64" },
+                    { "name": "part_nan_ptr", "type": "*i32" },
+                    { "name": "out_logits_ptr", "type": "*fp32" },
+                    { "name": "out_ids_ptr", "type": "*i32" },
+                    { "name": "out_argmax_ptr", "type": "*i32" },
+                    { "name": "map_ptr", "type": "*i32" },
+                    { "name": "splits", "type": "i32" },
+                    { "name": "V", "type": "i32" },
+                    { "name": "mapped", "type": "i32" }
+                ]
+            }
+        ]
+    });
+    std::fs::write(
+        dir.0.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn fast_draft_sampling_uses_splitv_topk_and_graphs_uneven_drafter() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let topk_dir = topk_cuda_kernels();
+
+    // Tampered cubin hash must be rejected on load.
+    let bad_dir = topk_cuda_kernels();
+    std::fs::write(bad_dir.0.join("lm_topk_splitv.cubin"), b"corrupted").unwrap();
+    assert!(matches!(
+        super::topk_cuda::TopkCudaBackend::load(&ctx1, &bad_dir.0),
+        Err(ExecutorError::KernelHashMismatch(_))
+    ));
+
+    // Strict opt-in validation: --topk-cuda-kernels requires --fast-draft-sampling.
+    assert!(!ExecutorOptions::default().fast_draft_sampling);
+    assert!(matches!(
+        load_range(
+            &ctx1,
+            &package1,
+            &directory,
+            &ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                topk_cuda_kernels: Some(topk_dir.0.clone()),
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--fast-draft-sampling")
+    ));
+
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    assert!(executor0.topk_cuda.is_none(), "rank 0 has no head");
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            topk_cuda_kernels: Some(topk_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator.prefill_chunk_mtp(request, &[1, 2, 3]).unwrap();
+    }
+    let drafts = [1, 2, 3, 4];
+    let other = [5, 6, 7, 0];
+    let argmax = [1, 2, 3, 4, 6, 5, 6, 7, 0, 6];
+
+    // Greedy step still uses plain lm_argmax_kernel (no Split-V topk).
+    queue_verify_argmax(&generator, &argmax);
+    mock::clear_launches();
+    generator
+        .verify_step(&[(a, 7, &drafts), (b, 7, &other)])
+        .unwrap();
+    let greedy = head_launches();
+    assert!(greedy.iter().any(|(name, _)| name == "lm_argmax_kernel"));
+    assert!(greedy.iter().all(|(name, _)| name != "lm_topk_split_cuda"));
+    assert!(greedy.iter().all(|(name, _)| name != "lm_topk_merge_cuda"));
+
+    // Sampled step launches Split-V CUDA topk + merge (replacing both lm_argmax and lm_topk)
+    // and coalesces the D2H copies behind a single synchronize instead of 4 blocking waits.
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 11,
+        ..Sampling::GREEDY
+    };
+    generator.set_sampling(a, sampling, 3).unwrap();
+    let only = |id: i32| vec![(id, 0.0_f32)];
+    let (r0, r1, r2) = (only(1), only(2), only(5));
+    queue_verify_argmax(&generator, &argmax);
+    queue_topk(
+        &generator,
+        &[&r0, &r1, &r2, &[], &[], &[], &[], &[], &[], &[]],
+    );
+    mock::clear_launches();
+    mock::clear_calls();
+    let outcomes = generator
+        .verify_step(&[(a, 6, &drafts), (b, 6, &other)])
+        .unwrap();
+    assert_eq!(outcomes[0].accepted.emitted, [1, 2, 5]);
+    let sampled = head_launches();
+    assert!(sampled.iter().any(|(name, _)| name == "lm_topk_split_cuda"));
+    assert!(sampled.iter().any(|(name, _)| name == "lm_topk_merge_cuda"));
+    assert!(
+        sampled.iter().all(|(name, _)| name != "lm_argmax_kernel"),
+        "fused Split-V merge writes argmax directly"
+    );
+    assert!(sampled.iter().all(|(name, _)| name != "lm_topk_kernel"));
+    let syncs = mock::calls()
+        .iter()
+        .filter(|op| **op == Operation::EventSynchronize)
+        .count();
+    let d2h_ops = mock::calls()
+        .iter()
+        .filter(|op| **op == Operation::CopyDeviceToHost)
+        .count();
+    // Rank 0 does 1 EventSynchronize + 1 D2H (non-peer payload); Rank 1 queues
+    // 3 async D2H copies (argmax, topk logits, topk ids) behind 1 EventSynchronize
+    // instead of 4 separate blocking syncs!
+    assert_eq!(
+        syncs, 2,
+        "expected 1 EventSynchronize per rank, got {syncs}"
+    );
+    assert_eq!(
+        d2h_ops, 4,
+        "expected 1 payload + 3 head D2H copies, got {d2h_ops}"
+    );
+
+    // Uneven MTP drafter absorb batches (e.g. 2 tokens + 4 tokens) capture & replay a CUDA graph
+    // when fast_draft_sampling is enabled.
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let package = mtp_package(&records);
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_dir.0.clone()),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx1, &directory);
+    let mut drafter_exec = load_range(&ctx1, &package, &directory, &options).unwrap();
+    drafter_exec.install_shared_lm_head(shared).unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(drafter_exec, host).unwrap();
+    let s0 = drafter.admit().unwrap();
+    let s1 = drafter.admit().unwrap();
+    let multi2 = vec![0u16; 2 * HC_WIDTH];
+    let multi4 = vec![0u16; 4 * HC_WIDTH];
+    let uneven_inputs = [
+        super::mtp::DraftBatchInput {
+            request: s0,
+            next_token_ids: &[1, 2],
+            target_multi: super::mtp::TargetMulti::Host(&multi2),
+        },
+        super::mtp::DraftBatchInput {
+            request: s1,
+            next_token_ids: &[3, 4, 5, 6],
+            target_multi: super::mtp::TargetMulti::Host(&multi4),
+        },
+    ];
+    // First uneven absorb captures the graph; second uneven absorb replays it!
+    drafter.absorb_batched(&uneven_inputs).unwrap();
+    mock::clear_calls();
+    drafter.absorb_batched(&uneven_inputs).unwrap();
+    let ops = mock::calls();
+    assert!(
+        ops.contains(&Operation::GraphLaunch),
+        "expected uneven MTP absorb to replay a captured CUDA graph: {ops:?}"
+    );
+    assert_eq!(
+        super::topk_cuda::TopkCudaBackend::splits_for_step(1, 65_664),
+        Some(32)
+    );
+    assert_eq!(
+        super::topk_cuda::TopkCudaBackend::splits_for_step(16, 65_664),
+        Some(32)
+    );
+    assert_eq!(
+        super::topk_cuda::TopkCudaBackend::splits_for_step(5, 248_320),
+        Some(64)
+    );
+    assert_eq!(
+        super::topk_cuda::TopkCudaBackend::splits_for_step(40, 248_320),
+        None
+    );
+    assert_eq!(
+        super::topk_cuda::TopkCudaBackend::splits_for_step(80, 248_320),
+        None
+    );
+}
+
+/// Unit P5v4 (`--fast-draft-sampling`) + Unit P13 (`--adaptive-mtp`) + `--draft-sampling`
+/// compose cleanly: Split-V CUDA `lm_topk_split_cuda`/`lm_topk_merge_cuda` and coalesced
+/// async D2H preserve exact `Proposal::drawn_prob()` (`draft_confidence`), adaptive
+/// early-exit stopping lengths, and speculative verification acceptance.
+#[test]
+fn fast_draft_sampling_composes_with_adaptive_mtp() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend, EngineConfig};
+    use mtp::AdaptiveMtpConfig;
+
+    // EngineConfig strict flag validation: --topk-cuda-kernels requires --fast-draft-sampling.
+    let mut bad_cfg = EngineConfig::default();
+    assert!(!bad_cfg.options.fast_draft_sampling);
+    let mut bad_args = vec!["--topk-cuda-kernels".to_owned(), "/tmp/topk".to_owned()].into_iter();
+    while let Some(arg) = bad_args.next() {
+        assert!(bad_cfg.apply(&arg, &mut bad_args).unwrap());
+    }
+    let err = bad_cfg.finish().unwrap_err();
+    assert!(err.contains("--fast-draft-sampling"), "{err}");
+
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let topk_dir = topk_cuda_kernels();
+
+    let executor0 = load_range(
+        ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            topk_cuda_kernels: Some(topk_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let mtp_pkg = mtp_package(&records);
+    let drafter_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_dir.0.clone()),
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let host = drafter_opts.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(ctx1, &directory);
+    let mut drafter_exec = load_range(ctx1, &mtp_pkg, &directory, &drafter_opts).unwrap();
+    drafter_exec.install_shared_lm_head(shared).unwrap();
+    let drafter = mtp::BatchedMtpDrafter::new(drafter_exec, host).unwrap();
+
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+        .unwrap()
+        .with_draft_sampling(true)
+        .with_adaptive_mtp(Some(AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 1,
+        }))
+        .unwrap();
+    assert!(backend.adaptive_mtp_enabled());
+
+    // Greedy slot stays full k=4 and launches lm_argmax_kernel (never Split-V topk).
+    let greedy_slot = backend.admit().unwrap();
+    mock::clear_launches();
+    let (_, greedy_drafts) = backend
+        .prefill_chunk_mtp(greedy_slot, &[1, 2, 3], None, true)
+        .unwrap();
+    assert_eq!(greedy_drafts.len(), 4);
+    let greedy_launches = head_launches();
+    assert!(
+        greedy_launches
+            .iter()
+            .any(|(name, _)| name == "lm_argmax_kernel")
+    );
+    assert!(
+        greedy_launches
+            .iter()
+            .all(|(name, _)| name != "lm_topk_split_cuda" && name != "lm_topk_merge_cuda")
+    );
+    backend.release(greedy_slot).unwrap();
+
+    // Sampled slot with --draft-sampling + --fast-draft-sampling + --adaptive-mtp:
+    // 2 equal candidates -> Proposal::drawn_prob() = 0.5 per step ->
+    // step 1: cum = 0.5 >= 0.35, step 2: cum = 0.25 < 0.35 -> stops at exact k = 2!
+    let a = backend.admit().unwrap();
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 7,
+        ..Sampling::GREEDY
+    };
+    backend.set_sampling(a, sampling, 3).unwrap();
+    let pair: &[(i32, f32)] = &[(4, 0.0), (5, 0.0)];
+    queue_topk(backend.generator(), &[&[], &[], &[(6, 0.0)]]);
+    queue_drafter_topk(backend.drafter(), &[&[], &[], pair]);
+    queue_drafter_topk(backend.drafter(), &[pair]);
+    mock::clear_launches();
+    let (current, drafts) = backend
+        .prefill_chunk_mtp(a, &[1, 2, 3], None, true)
+        .unwrap();
+    assert_eq!(current, 6);
+    assert_eq!(
+        drafts.len(),
+        2,
+        "fast_draft_sampling + adaptive_mtp must early-exit at k=2"
+    );
+    let proposals = backend.drafter().proposals(a.drafter);
+    assert_eq!(proposals.len(), 2);
+    for proposal in proposals {
+        assert!(
+            (proposal.drawn_prob() - 0.5).abs() < 1e-6,
+            "expected drawn_prob == 0.5, got {}",
+            proposal.drawn_prob()
+        );
+    }
+    let prefill_launches = head_launches();
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|(name, _)| name == "lm_topk_split_cuda")
+    );
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|(name, _)| name == "lm_topk_merge_cuda")
+    );
+    assert!(
+        prefill_launches
+            .iter()
+            .all(|(name, _)| name != "lm_argmax_kernel" && name != "lm_topk_kernel"),
+        "sampled prefill + drafter steps must use fused Split-V CUDA topk"
+    );
+
+    // Verify round with matching target distribution accepts both drafts + bonus 2,
+    // then next draft round with 4 equal candidates (drawn_prob = 0.25 < 0.35) exits at k = 1!
+    // Both verify (3 rows) and drafter absorb (3 rows) replay the captured Split-V CUDA graphs.
+    queue_verify_argmax(backend.generator(), &[0; 3]);
+    queue_topk(backend.generator(), &[pair, pair, &[(2, 0.0)]]);
+    let quad: &[(i32, f32)] = &[(4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0)];
+    queue_drafter_topk(backend.drafter(), &[&[], &[], quad]);
+    mock::clear_launches();
+    mock::clear_calls();
+    let outcome = backend
+        .mtp_round(&[(a, i64::from(current), drafts.clone())], &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(outcome.accepted, 2);
+    assert_eq!(outcome.emitted, [drafts[0], drafts[1], 2]);
+    assert_eq!(outcome.next_drafts.len(), 1);
+    assert_eq!(backend.drafter().proposals(a.drafter).len(), 1);
+    assert!(
+        (backend.drafter().proposals(a.drafter)[0].drawn_prob() - 0.25).abs() < 1e-6,
+        "expected drawn_prob == 0.25"
+    );
+    assert!(
+        mock::calls().contains(&Operation::GraphLaunch),
+        "3-row verify + drafter absorb should replay captured Split-V CUDA graphs"
+    );
+
+    // Next round verifies k = 1 (2 rows, a fresh shape) so rank 1 and drafter capture a new
+    // bucket and visibly launch lm_topk_split_cuda + lm_topk_merge_cuda (no lm_argmax/lm_topk).
+    queue_verify_argmax(backend.generator(), &[0; 2]);
+    queue_topk(backend.generator(), &[quad, &[(3, 0.0)]]);
+    queue_drafter_topk(backend.drafter(), &[&[], quad]);
+    mock::clear_launches();
+    let outcome2 = backend
+        .mtp_round(&[(a, 2, outcome.next_drafts.clone())], &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(outcome2.accepted, 1);
+    assert_eq!(outcome2.emitted, [outcome.next_drafts[0], 3]);
+    assert_eq!(outcome2.next_drafts.len(), 1);
+    let round_launches = head_launches();
+    assert!(
+        round_launches
+            .iter()
+            .any(|(name, _)| name == "lm_topk_split_cuda")
+    );
+    assert!(
+        round_launches
+            .iter()
+            .any(|(name, _)| name == "lm_topk_merge_cuda")
+    );
+    assert!(
+        round_launches
+            .iter()
+            .all(|(name, _)| name != "lm_argmax_kernel" && name != "lm_topk_kernel")
+    );
+    backend.release(a).unwrap();
+}
