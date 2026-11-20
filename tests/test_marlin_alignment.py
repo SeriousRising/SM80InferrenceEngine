@@ -101,6 +101,42 @@ int main() {
             ++cases;
         }
     }
+    constexpr int capacity256 = 2560 + 512 * 7;
+    for (int tokens : {1, 5, 80, 81, 128, 160, 255, 256}) {
+        for (int pattern = 0; pattern < 6; ++pattern) {
+            const int pairs = tokens * 10;
+            std::vector<int> ids(pairs), sorted(capacity256, poison), experts(capacity256 / 8, poison);
+            for (int p = 0; p < pairs; ++p) {
+                ids[p] = pattern == 0 ? rng() % 512 : pattern == 1 ? 511 :
+                         pattern == 2 ? p % 4 : pattern == 3 ? (p / 32) % 512 :
+                         pattern == 4 ? (p % 7 < 4 ? std::array{-1, 512, 70000, -5}[p % 7] : (p * 37) % 512) : -1;
+            }
+            std::array<std::vector<int>, 512> by_expert;
+            for (int p = 0; p < pairs; ++p)
+                if (ids[p] >= 0 && ids[p] < 512) by_expert[ids[p]].push_back(p);
+            std::vector<int> expected_sorted, expected_experts;
+            for (int e = 0; e < 512; ++e) {
+                for (int p : by_expert[e]) expected_sorted.push_back(p);
+                const int blocks = (by_expert[e].size() + 7) / 8;
+                expected_sorted.resize(expected_sorted.size() + blocks * 8 - by_expert[e].size(), pairs);
+                for (int b = 0; b < blocks; ++b) expected_experts.push_back(e);
+            }
+            int total = poison;
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 256; ++t) threads.emplace_back([&, t] {
+                threadIdx.x = t;
+                marlin_moe_align8_chunk256(ids.data(), sorted.data(), experts.data(), &total,
+                                           tokens, capacity256, capacity256 / 8);
+            });
+            for (auto& thread : threads) thread.join();
+            assert(total == static_cast<int>(expected_sorted.size()));
+            assert(std::equal(expected_sorted.begin(), expected_sorted.end(), sorted.begin()));
+            assert(std::equal(expected_experts.begin(), expected_experts.end(), experts.begin()));
+            assert(std::all_of(sorted.begin() + total, sorted.end(), [](int x) { return x == poison; }));
+            assert(std::all_of(experts.begin() + total / 8, experts.end(), [](int x) { return x == poison; }));
+            ++cases;
+        }
+    }
     std::cout << "PASS " << cases << " stable align layouts\n";
 }
 '''
@@ -122,4 +158,10 @@ class MarlinAlignmentTest(unittest.TestCase):
             self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
             result = subprocess.run([str(root / "check")], capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.strip(), "PASS 60 stable align layouts")
+            self.assertEqual(result.stdout.strip(), "PASS 108 stable align layouts")
+
+    def test_router_cuda_align_chunk256_matches_repack_source(self):
+        repack = (ROOT / "kernels/marlin_moe/repack.cu").read_text()
+        router = (ROOT / "kernels/router_cuda/router_top10.cu").read_text()
+        marker = 'extern "C" __global__ void marlin_moe_align8_chunk256('
+        self.assertEqual(repack[repack.index(marker):], router[router.index(marker):])

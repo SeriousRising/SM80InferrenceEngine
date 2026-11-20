@@ -21,6 +21,7 @@ pub(crate) const KERNEL_NAMES: [&str; 5] = [
     "split_ba_bf16",
     "split_hc_down_bf16",
 ];
+pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
 
 pub(crate) struct RouterCudaBackend<'ctx> {
     specs: HashMap<String, KernelSpec>,
@@ -52,7 +53,8 @@ impl<'ctx> RouterCudaBackend<'ctx> {
                 )));
             }
         }
-        if specs.len() != KERNEL_NAMES.len() {
+        let optional = usize::from(specs.contains_key(ALIGN_CHUNK256_KERNEL));
+        if specs.len() != KERNEL_NAMES.len() + optional {
             return Err(ExecutorError::Manifest(
                 "router_cuda kernel set has unexpected entries".to_owned(),
             ));
@@ -191,6 +193,23 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         )
     }
 
+    pub fn has_marlin_align_chunk256(&self) -> bool {
+        self.specs.contains_key(ALIGN_CHUNK256_KERNEL)
+    }
+
+    pub fn launch_marlin_align_chunk256(
+        &self,
+        stream: &Stream<'ctx>,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        if !self.has_marlin_align_chunk256() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {ALIGN_CHUNK256_KERNEL}; rebuild router_cuda for max_step_tokens > 80"
+            )));
+        }
+        self.launch(stream, ALIGN_CHUNK256_KERNEL, 1, arguments)
+    }
+
     fn launch(
         &self,
         stream: &Stream<'ctx>,
@@ -217,10 +236,11 @@ impl<'ctx> RouterCudaBackend<'ctx> {
 }
 
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
-    let (expected_args, expected_grid_str, expected_consts): (
+    let (expected_args, expected_grid_str, expected_consts, expected_warps): (
         &[(&str, &str)],
         &str,
         &[(&str, u32)],
+        u32,
     ) = match spec.name.as_str() {
         "router_top10_cuda" => (
             &[
@@ -232,6 +252,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ],
             "(cdiv(M, 4), 1, 1)",
             &[("E", 512), ("TOPK", 10), ("WARPS_PER_CTA", 4)],
+            4,
         ),
         "silu_and_mul_strided_bf16" => (
             &[
@@ -242,6 +263,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ],
             "(M, 5, 1)",
             &[("N", 640), ("BLOCK_N", 128)],
+            4,
         ),
         "moe_reduce_shared_gate_strided_bf16" => (
             &[
@@ -254,6 +276,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ],
             "(M, 10, 1)",
             &[("H", 2560), ("TOPK", 10), ("BLOCK_H", 256)],
+            4,
         ),
         "split_ba_bf16" => (
             &[
@@ -264,6 +287,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ],
             "(cdiv(M, 4), 1, 1)",
             &[("BA_WIDTH", 96), ("HALF_WIDTH", 48)],
+            4,
         ),
         "split_hc_down_bf16" => (
             &[
@@ -278,6 +302,21 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("LOWRANK_WIDTH", 320),
                 ("INJECTION_WIDTH", 4),
             ],
+            4,
+        ),
+        ALIGN_CHUNK256_KERNEL => (
+            &[
+                ("topk_ids", "*i32"),
+                ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"),
+                ("total_tokens_post_pad", "*i32"),
+                ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"),
+                ("max_num_m_blocks", "i32"),
+            ],
+            "(1, 1, 1)",
+            &[("EXPERTS", 512), ("MAX_TOKENS", 256), ("MOE_BLOCK_SIZE", 8)],
+            8,
         ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
@@ -294,7 +333,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if actual != expected_args {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
     }
-    if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
+    if spec.num_warps != expected_warps || spec.shared_memory_bytes != 0 {
         return Err(ExecutorError::Manifest(format!(
             "invalid router_cuda launch config for {} (warps={}, shared={})",
             spec.name, spec.num_warps, spec.shared_memory_bytes
@@ -322,6 +361,11 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
+    write_mock_pack_with_align(directory, true);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_with_align(directory: &Path, include_align_chunk256: bool) {
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
@@ -329,7 +373,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
     std::fs::write(directory.join("router_top10.cubin"), image).unwrap();
     let digest = sha256(image).hex();
 
-    let entries = [
+    let mut entries = vec![
         (
             "router_top10_cuda",
             &[
@@ -341,6 +385,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
             ][..],
             "(cdiv(M, 4), 1, 1)",
             &[("E", 512u32), ("TOPK", 10), ("WARPS_PER_CTA", 4)][..],
+            4u32,
         ),
         (
             "silu_and_mul_strided_bf16",
@@ -352,6 +397,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
             ][..],
             "(M, 5, 1)",
             &[("N", 640u32), ("BLOCK_N", 128)][..],
+            4u32,
         ),
         (
             "moe_reduce_shared_gate_strided_bf16",
@@ -365,6 +411,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
             ][..],
             "(M, 10, 1)",
             &[("H", 2560u32), ("TOPK", 10), ("BLOCK_H", 256)][..],
+            4u32,
         ),
         (
             "split_ba_bf16",
@@ -376,6 +423,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
             ][..],
             "(cdiv(M, 4), 1, 1)",
             &[("BA_WIDTH", 96u32), ("HALF_WIDTH", 48)][..],
+            4u32,
         ),
         (
             "split_hc_down_bf16",
@@ -391,13 +439,35 @@ pub(crate) fn write_mock_pack(directory: &Path) {
                 ("LOWRANK_WIDTH", 320),
                 ("INJECTION_WIDTH", 4),
             ][..],
+            4u32,
         ),
     ];
+    if include_align_chunk256 {
+        entries.push((
+            ALIGN_CHUNK256_KERNEL,
+            &[
+                ("topk_ids", "*i32"),
+                ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"),
+                ("total_tokens_post_pad", "*i32"),
+                ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"),
+                ("max_num_m_blocks", "i32"),
+            ][..],
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512u32),
+                ("MAX_TOKENS", 256),
+                ("MOE_BLOCK_SIZE", 8),
+            ][..],
+            8u32,
+        ));
+    }
 
     let mut json = String::from(
         "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
     );
-    for (idx, (name, args, grid, constexprs)) in entries.iter().enumerate() {
+    for (idx, (name, args, grid, constexprs, num_warps)) in entries.iter().enumerate() {
         if idx > 0 {
             json.push_str(",\n");
         }
@@ -420,7 +490,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
         }
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": 4, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"router_top10.cubin\", \"sha256\": \"{digest}\"}}"
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": {num_warps}, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"router_top10.cubin\", \"sha256\": \"{digest}\"}}"
         );
     }
     json.push_str("\n  ]\n}\n");
@@ -584,6 +654,52 @@ mod tests {
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("split_hc_down_bf16") && msg.contains("constexprs")),
             "{err}"
+        );
+
+        // Legacy 5-kernel pack without marlin_moe_align8_chunk256 still loads,
+        // reports has_marlin_align_chunk256() == false, and errors cleanly if launched.
+        let legacy = TempDir::new("legacy5");
+        write_mock_pack_with_align(&legacy.0, false);
+        let legacy_backend = RouterCudaBackend::load(&ctx, &legacy.0).unwrap();
+        assert!(!legacy_backend.has_marlin_align_chunk256());
+
+        // 6-kernel pack exposes marlin_moe_align8_chunk256 with 8 warps (256 threads).
+        assert!(backend.has_marlin_align_chunk256());
+        let sorted = ctx.allocate::<i32>(6_144).unwrap();
+        let blocks = ctx.allocate::<i32>(768).unwrap();
+        let total = ctx.allocate::<i32>(1).unwrap();
+        mock::clear_launches();
+        backend
+            .launch_marlin_align_chunk256(
+                &stream,
+                &[
+                    ids.as_arg(),
+                    sorted.as_arg(),
+                    blocks.as_arg(),
+                    total.as_arg(),
+                    160i32.into(),
+                    5_184i32.into(),
+                    648i32.into(),
+                ],
+            )
+            .unwrap();
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].name, ALIGN_CHUNK256_KERNEL);
+        assert_eq!(launches[0].grid, [1, 1, 1]);
+        assert_eq!(launches[0].block, [256, 1, 1]);
+        assert_eq!(launches[0].shared_memory_bytes, 0);
+        assert_eq!(
+            launches[0].arguments,
+            vec![
+                ids.address(),
+                sorted.address(),
+                blocks.address(),
+                total.address(),
+                160,
+                5_184,
+                648,
+            ]
         );
     }
 }

@@ -25,9 +25,9 @@ use crate::executor::mtp::{
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
-    GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_REQUESTS, MAX_STEP_TOKENS,
-    MarlinDenseTiles, MoeAlign, MoeBackend, Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend,
-    open_host_tensors, pp_layer_ranges,
+    GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS,
+    MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, Request, SmallGemm,
+    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors, pp_layer_ranges,
 };
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
@@ -165,7 +165,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
- --prefill-chunk N            prompt tokens per step, 1..=80 (default 5; decode/MTP stays at 5)\n\
+ --prefill-chunk N            prompt tokens per step, 1..=256 (default 5; values >80 scale prefill scratch; decode/MTP stays at 5)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
@@ -278,8 +278,10 @@ impl EngineConfig {
                 self.prefill_chunk = value
                     .parse::<usize>()
                     .ok()
-                    .filter(|count| (1..=MAX_STEP_TOKENS).contains(count))
-                    .ok_or_else(|| format!("--prefill-chunk must be in 1..={MAX_STEP_TOKENS}"))?
+                    .filter(|count| (1..=MAX_LARGE_STEP_TOKENS).contains(count))
+                    .ok_or_else(|| {
+                        format!("--prefill-chunk must be in 1..={MAX_LARGE_STEP_TOKENS}")
+                    })?
             }
             "--mtp" => {
                 self.mtp = value
@@ -455,8 +457,17 @@ impl EngineConfig {
                 "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
         }
-        if !self.options.moe_zero_copy_overlap && self.options.router_cuda_kernels.is_some() {
-            return Err("--router-cuda-kernels requires --moe-zero-copy-overlap".to_owned());
+        if self.prefill_chunk > MAX_STEP_TOKENS {
+            self.options.max_step_tokens = Some(self.prefill_chunk.max(MAX_STEP_TOKENS));
+        }
+        if !self.options.moe_zero_copy_overlap
+            && !(self.prefill_chunk > MAX_STEP_TOKENS && self.options.moe_backend.uses_marlin())
+            && self.options.router_cuda_kernels.is_some()
+        {
+            return Err(
+                "--router-cuda-kernels requires --moe-zero-copy-overlap or --prefill-chunk > 80 with Marlin MoE"
+                    .to_owned(),
+            );
         }
         if !self.options.qsa_prefill_fast && self.options.qsa_prefill_cuda_kernels.is_some() {
             return Err("--qsa-prefill-cuda-kernels requires --qsa-prefill-fast".to_owned());
@@ -4024,6 +4035,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// releases happen in the same turn as without the flag.
     fn step_prefill_batch(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         let overlap = self.backend.prefill_overlap_enabled();
+        let step_limit = self.prefill_chunk.max(MAX_STEP_TOKENS);
         let mut rows = 0usize;
         let mut plans = Vec::new();
         let mut boundary = false;
@@ -4032,14 +4044,14 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             .iter()
             .filter(|request| request.is_prefilling())
         {
-            if rows == MAX_STEP_TOKENS || (!self.batched_prefill && !plans.is_empty()) {
+            if rows == step_limit || (!self.batched_prefill && !plans.is_empty()) {
                 break;
             }
             let start = request.prefilled().expect("prefill phase selected");
             let limit = self.prefill_limit(request);
             let end = (start + self.prefill_chunk)
                 .min(limit)
-                .min(start + MAX_STEP_TOKENS - rows);
+                .min(start + step_limit - rows);
             boundary |= end == limit;
             let is_last = end == request.prompt.len();
             let next_first = (!is_last).then(|| request.prompt[end]);
@@ -6302,6 +6314,7 @@ mod tests {
         assert!(config.options.cuda_graph);
         assert_eq!(config.mtp, 4);
         assert_eq!(config.prefill_chunk, 80);
+        assert!(config.options.max_step_tokens.is_none());
         assert!(config.pp_overlap_prefill);
         assert_eq!(config.pp_split, 28);
         assert_eq!(config.options.small_gemm, SmallGemm::Fused);
@@ -6318,11 +6331,34 @@ mod tests {
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
         }
         assert!(!EngineConfig::default().pp_overlap_prefill);
-        for invalid in ["0", "81", "many"] {
+        for invalid in ["0", "257", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
         }
+        // Unit P22: --prefill-chunk in 81..=256 scales options.max_step_tokens and
+        // allows --router-cuda-kernels with Marlin MoE; <= 80 leaves it None.
+        let mut p22 = EngineConfig::default();
+        let mut p22_args = [
+            "--prefill-chunk",
+            "256",
+            "--moe-backend",
+            "marlin",
+            "--router-cuda-kernels",
+            "router_cuda",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(arg) = p22_args.next() {
+            assert!(p22.apply(&arg, &mut p22_args).unwrap(), "{arg}");
+        }
+        p22.finish().unwrap();
+        assert_eq!(p22.prefill_chunk, 256);
+        assert_eq!(p22.options.max_step_tokens, Some(256));
+        assert_eq!(
+            p22.options.router_cuda_kernels,
+            Some(PathBuf::from("router_cuda"))
+        );
         for invalid in ["0", "1", "48", "many"] {
             let mut args = ["--pp-split", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();

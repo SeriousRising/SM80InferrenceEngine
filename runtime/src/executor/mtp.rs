@@ -13,8 +13,8 @@ use super::e1::{bf16_to_f32, f32_to_bf16};
 use super::sample::{Proposal, Sampling};
 use super::{
     DecodeRequest, DeviceMultiRows, EMBEDDING, ExecutorError, HC_WIDTH, HIDDEN_SIZE,
-    Layer0Executor, MAX_FLAT_ROWS, MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, MTP_LAYER,
-    MTP_NORM_HIDDEN, MtpGlueInput, MtpHidden, RMS_EPS, Request, StepKind, StepTiming,
+    Layer0Executor, MAX_REQUESTS, MAX_TOKENS, MTP_LAYER, MTP_NORM_HIDDEN, MtpGlueInput, MtpHidden,
+    RMS_EPS, Request, StepKind, StepTiming,
 };
 
 /// Draft tokens per round at most: a verify step holds `MAX_TOKENS` rows.
@@ -596,9 +596,10 @@ impl<'ctx> MtpDrafter<'ctx> {
         multi_bf16: &[u16],
         prompt: bool,
     ) -> Result<DraftStep, ExecutorError> {
-        if token_ids.is_empty() || token_ids.len() > MAX_STEP_TOKENS {
+        let limit = self.executor.max_step_tokens();
+        if token_ids.is_empty() || token_ids.len() > limit {
             return Err(ExecutorError::InvalidBatch(format!(
-                "a draft prefill step takes 1..={MAX_STEP_TOKENS} rows"
+                "a draft prefill step takes 1..={limit} rows"
             )));
         }
         let started = Instant::now();
@@ -1016,15 +1017,16 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "a batched draft step needs 1..={MAX_REQUESTS} requests"
             )));
         }
+        let limit = self.executor.max_step_tokens();
         let total: usize = rows.iter().map(|(_, ids, _)| ids.len()).sum();
-        if total > MAX_FLAT_ROWS
+        if total > limit
             || rows
                 .iter()
-                .any(|(_, ids, _)| ids.is_empty() || ids.len() > MAX_STEP_TOKENS)
+                .any(|(_, ids, _)| ids.is_empty() || ids.len() > limit)
         {
             return Err(ExecutorError::InvalidBatch(format!(
-                "a batched draft step needs 1..={MAX_STEP_TOKENS} rows per request \
-                 and at most {MAX_FLAT_ROWS} flattened rows, got {total}"
+                "a batched draft step needs 1..={limit} rows per request \
+                 and at most {limit} flattened rows, got {total}"
             )));
         }
         let started = Instant::now();

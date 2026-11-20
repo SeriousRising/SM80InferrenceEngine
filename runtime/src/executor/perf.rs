@@ -13,7 +13,7 @@ use crate::execution_package::ExecutionPackage;
 use super::e1::{BenchmarkReport, PhaseTiming, TimingSummary, benchmark_report};
 use super::{
     DecodeRequest, ExecutorError, ExecutorOptions, HC_WIDTH, KernelTiming, Layer0Executor,
-    MAX_REQUESTS, MAX_STEP_TOKENS, MAX_TOKENS, StepTiming,
+    MAX_REQUESTS, MAX_TOKENS, StepTiming,
 };
 
 /// The launch section a kernel belongs to; set by the executor before each
@@ -68,6 +68,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "moe_reduce_shared_gate"
         | "marlin_moe_align8"
         | "marlin_moe_align8_warp"
+        | "marlin_moe_align8_chunk256"
         | "marlin_nvfp4_m8_k128_n128_t256"
         | "marlin_nvfp4_m8_k64_n128_t128"
         | "marlin_nvfp4_m8_k128_n64_t128"
@@ -395,9 +396,10 @@ pub fn run_perf_step(
     benchmark_steps: usize,
     options: &ExecutorOptions,
 ) -> Result<PerfReport, ExecutorError> {
-    if !(1..=MAX_STEP_TOKENS).contains(&tokens) || benchmark_steps == 0 {
+    let max_step = options.effective_max_step_tokens()?;
+    if !(1..=max_step).contains(&tokens) || benchmark_steps == 0 {
         return Err(ExecutorError::InvalidBatch(format!(
-            "perf-step needs 1..={MAX_STEP_TOKENS} tokens and at least one benchmark step"
+            "perf-step needs 1..={max_step} tokens and at least one benchmark step"
         )));
     }
     if requests == 0 || requests > MAX_REQUESTS || (requests > 1 && tokens > MAX_TOKENS) {
@@ -521,7 +523,7 @@ pub(super) fn run_perf_with_executor(
         let ids = super::read_range(
             &executor.stream,
             &executor.scratch.router_ids_history,
-            position * MAX_STEP_TOKENS * 10,
+            position * executor.max_step_tokens() * 10,
             requests * tokens * 10,
         )?;
         let logits = super::read_range(

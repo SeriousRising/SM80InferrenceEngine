@@ -221,3 +221,43 @@ fn attention_ops_are_the_plan_between_the_attention_mix_and_o_proj() {
         })
     ));
 }
+
+#[test]
+fn attention_ops_with_fast_supports_dynamic_large_prefill_up_to_256() {
+    let chunk256 = QsaStep {
+        prefill: true,
+        max_context: 16_384,
+        ..step(256, 1, 10_000, 1)
+    };
+    assert!(matches!(
+        attention_ops(&chunk256),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    let ops = attention_ops_with_fast(&chunk256, false, 256).unwrap();
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        Op::Launch {
+            kernel: "qsa_index_scores",
+            m: 256,
+            b: 1,
+            ..
+        }
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        Op::Launch {
+            kernel: "qsa_attention",
+            m: 256,
+            b: 1,
+            ..
+        }
+    )));
+    let over = QsaStep {
+        prefill: true,
+        ..step(257, 1, 256, 1)
+    };
+    assert!(matches!(
+        attention_ops_with_fast(&over, false, 256),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+}

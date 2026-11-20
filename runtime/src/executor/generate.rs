@@ -1590,10 +1590,13 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         draft_count: usize,
         draft_after: bool,
     ) -> Result<PrefillOutput, ExecutorError> {
-        if prompt_ids.is_empty() || chunk_size == 0 || chunk_size > super::MAX_STEP_TOKENS {
+        let limit = self
+            .rank0
+            .max_step_tokens()
+            .min(self.rank1.max_step_tokens());
+        if prompt_ids.is_empty() || chunk_size == 0 || chunk_size > limit {
             return Err(ExecutorError::InvalidBatch(format!(
-                "overlapped prefill needs a nonempty prompt and chunks in 1..={}",
-                super::MAX_STEP_TOKENS
+                "overlapped prefill needs a nonempty prompt and chunks in 1..={limit}"
             )));
         }
         let chunks: Vec<&[i64]> = prompt_ids.chunks(chunk_size).collect();
@@ -2216,10 +2219,13 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         require_multi: bool,
     ) -> Result<BatchedPrefillChunk, ExecutorError> {
         self.no_staged_prefill("a prefill chunk")?;
-        if token_ids.is_empty() || token_ids.len() > super::MAX_STEP_TOKENS {
+        let limit = self
+            .rank0
+            .max_step_tokens()
+            .min(self.rank1.max_step_tokens());
+        if token_ids.is_empty() || token_ids.len() > limit {
             return Err(ExecutorError::InvalidBatch(format!(
-                "a prefill chunk needs 1..={} tokens",
-                super::MAX_STEP_TOKENS
+                "a prefill chunk needs 1..={limit} tokens"
             )));
         }
         let chunk = match self.prefill_chunk_inner(request, token_ids) {
@@ -2319,17 +2325,20 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         require_multi: bool,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
         self.no_staged_prefill("a prefill step")?;
+        let limit = self
+            .rank0
+            .max_step_tokens()
+            .min(self.rank1.max_step_tokens());
         let total: usize = chunks.iter().map(|(_, ids)| ids.len()).sum();
         if chunks.is_empty()
             || chunks.len() > super::MAX_REQUESTS
-            || total > super::MAX_STEP_TOKENS
+            || total > limit
             || chunks
                 .iter()
-                .any(|(_, ids)| ids.is_empty() || ids.len() > super::MAX_STEP_TOKENS)
+                .any(|(_, ids)| ids.is_empty() || ids.len() > limit)
         {
             return Err(ExecutorError::InvalidBatch(format!(
-                "batched prefill needs nonempty chunks and at most {} flattened rows, got {total}",
-                super::MAX_STEP_TOKENS
+                "batched prefill needs nonempty chunks and at most {limit} flattened rows, got {total}"
             )));
         }
         let requests: Vec<_> = chunks.iter().map(|(request, _)| *request).collect();
@@ -2473,18 +2482,21 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 "overlapped prefill is disabled".to_owned(),
             ));
         }
+        let limit = self
+            .rank0
+            .max_step_tokens()
+            .min(self.rank1.max_step_tokens());
         let total: usize = inputs.iter().map(|input| input.token_ids.len()).sum();
         let absorbing = inputs.iter().filter(|input| input.absorb.is_some()).count();
         if inputs.is_empty()
             || inputs.len() > if flattened { super::MAX_REQUESTS } else { 1 }
-            || total > super::MAX_STEP_TOKENS
+            || total > limit
             || inputs.iter().any(|input| input.token_ids.is_empty())
             || absorbing != if drafter.is_some() { inputs.len() } else { 0 }
         {
             return Err(ExecutorError::InvalidBatch(format!(
-                "an overlapped prefill step needs nonempty chunks, at most {} flattened rows \
-                 (one request unless flattened), and absorb inputs exactly with a drafter",
-                super::MAX_STEP_TOKENS
+                "an overlapped prefill step needs nonempty chunks, at most {limit} flattened rows \
+                 (one request unless flattened), and absorb inputs exactly with a drafter"
             )));
         }
         // Taken only once the call is accepted: a rejected call must leave
@@ -3090,18 +3102,21 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 ));
             }
             self.no_staged_prefill("a mixed overlapped prefill step")?;
+            let limit = self
+                .rank0
+                .max_step_tokens()
+                .min(self.rank1.max_step_tokens());
             let total: usize = prefill_inputs.iter().map(|i| i.token_ids.len()).sum();
             let absorbing = prefill_inputs.iter().filter(|i| i.absorb.is_some()).count();
             if prefill_inputs.is_empty()
                 || prefill_inputs.len() > if flattened { super::MAX_REQUESTS } else { 1 }
-                || total > super::MAX_STEP_TOKENS
+                || total > limit
                 || prefill_inputs.iter().any(|i| i.token_ids.is_empty())
                 || absorbing != prefill_inputs.len()
             {
                 return Err(ExecutorError::InvalidBatch(format!(
-                    "an overlapped prefill step needs nonempty chunks, at most {} flattened rows \
-                     (one request unless flattened), and absorb inputs for every chunk",
-                    super::MAX_STEP_TOKENS
+                    "an overlapped prefill step needs nonempty chunks, at most {limit} flattened rows \
+                     (one request unless flattened), and absorb inputs for every chunk"
                 )));
             }
             if finish_drafter_slots.len() != finish_requests.len() {

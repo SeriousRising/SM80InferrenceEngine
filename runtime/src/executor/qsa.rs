@@ -351,18 +351,19 @@ fn invalid(reason: &str) -> ExecutorError {
 /// The attention section of a step: the qkv/indexer GEMM through o_proj, reading `AttnInput`
 /// and writing `AttnOutput`.
 pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
-    attention_ops_with_fast(step, false)
+    attention_ops_with_fast(step, false, MAX_FLAT_ROWS)
 }
 
 pub(crate) fn attention_ops_with_fast(
     step: &QsaStep,
     fast_decode: bool,
+    max_flat_rows: usize,
 ) -> Result<Vec<Op>, ExecutorError> {
     let (m, b) = (step.tokens, step.requests);
-    if !(1..=MAX_REQUESTS as u32).contains(&b) || m < b || m > MAX_FLAT_ROWS as u32 {
-        return Err(invalid(
-            "a QSA step needs 1..=16 requests and at most 80 flattened rows",
-        ));
+    if !(1..=MAX_REQUESTS as u32).contains(&b) || m < b || m > max_flat_rows as u32 {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "a QSA step needs 1..={MAX_REQUESTS} requests and at most {max_flat_rows} flattened rows"
+        )));
     }
     if step.max_context == 0
         || !(step.max_context as usize).is_multiple_of(PAGE)

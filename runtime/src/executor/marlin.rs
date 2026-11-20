@@ -11,7 +11,20 @@ pub(crate) const EXPERTS: usize = 512;
 pub(crate) const MAX_PAIRS: usize = 800;
 pub(crate) const MAX_TOKENS_PADDED: usize = MAX_PAIRS + EXPERTS * 7;
 pub(crate) const MAX_M_BLOCKS: usize = MAX_TOKENS_PADDED / 8;
+pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
 pub(crate) const REPACK_PEAK_BYTES: usize = 1_415_577_600;
+
+pub(crate) const fn max_pairs_for(max_flat_rows: usize) -> usize {
+    max_flat_rows * 10
+}
+
+pub(crate) const fn max_tokens_padded_for(max_flat_rows: usize) -> usize {
+    max_pairs_for(max_flat_rows) + EXPERTS * 7
+}
+
+pub(crate) const fn max_m_blocks_for(max_flat_rows: usize) -> usize {
+    max_tokens_padded_for(max_flat_rows) / 8
+}
 /// Extra resident bytes per layer when the hybrid backend keeps the
 /// ModelOpt originals next to the repacked copies: repacked weights and
 /// scales are byte-identical in size to the originals (together
@@ -49,6 +62,7 @@ pub(crate) struct MarlinBackend<'ctx> {
     functions: HashMap<String, Function<'ctx>>,
     sms: i32,
     max_shared: i32,
+    max_flat_rows: usize,
     locks: DeviceBuffer<'ctx, i32>,
     c_tmp: DeviceBuffer<'ctx, f32>,
     scale_max: DeviceBuffer<'ctx, u32>,
@@ -63,10 +77,10 @@ pub(crate) struct MarlinLaunch<'a, 'ctx> {
 }
 
 impl<'ctx> MarlinBackend<'ctx> {
-    pub fn device_bytes(sms: i32) -> usize {
+    pub fn device_bytes(sms: i32, max_flat_rows: usize) -> usize {
         let locks = sms as usize * 4 * 4;
-        let c_tmp = c_tmp_elements(sms) * 4;
-        let gate_up = MAX_PAIRS * 1280 * 2;
+        let c_tmp = c_tmp_elements(sms, max_tokens_padded_for(max_flat_rows)) * 4;
+        let gate_up = max_pairs_for(max_flat_rows) * 1280 * 2;
         locks + c_tmp + 4 + gate_up
     }
 
@@ -75,6 +89,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         stream: &Stream<'ctx>,
         directory: &Path,
         align: MoeAlign,
+        max_flat_rows: usize,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -99,7 +114,8 @@ impl<'ctx> MarlinBackend<'ctx> {
                 "--moe-align warp needs a rebuilt marlin_moe kernel set".to_owned(),
             ));
         }
-        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp"));
+        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp"))
+            + usize::from(specs.contains_key(ALIGN_CHUNK256_KERNEL));
         if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional {
             return Err(ExecutorError::Manifest(
                 "Marlin kernel set has unexpected entries".to_owned(),
@@ -149,7 +165,9 @@ impl<'ctx> MarlinBackend<'ctx> {
         let preprocess_specs = specs
             .into_iter()
             .filter(|(name, _)| {
-                PREPROCESS_NAMES.contains(&name.as_str()) || name == "marlin_moe_align8_warp"
+                PREPROCESS_NAMES.contains(&name.as_str())
+                    || name == "marlin_moe_align8_warp"
+                    || name == ALIGN_CHUNK256_KERNEL
             })
             .collect();
         let backend = Self {
@@ -159,10 +177,11 @@ impl<'ctx> MarlinBackend<'ctx> {
             functions,
             sms,
             max_shared,
+            max_flat_rows,
             locks: ctx.allocate(sms as usize * 4)?,
-            c_tmp: ctx.allocate(c_tmp_elements(sms))?,
+            c_tmp: ctx.allocate(c_tmp_elements(sms, max_tokens_padded_for(max_flat_rows)))?,
             scale_max: ctx.allocate(1)?,
-            gate_up: ctx.allocate(MAX_PAIRS * 1280)?,
+            gate_up: ctx.allocate(max_pairs_for(max_flat_rows) * 1280)?,
         };
         backend.launch_zero(stream, &backend.locks)?;
         backend.launch_zero(stream, &backend.scale_max)?;
@@ -220,6 +239,18 @@ impl<'ctx> MarlinBackend<'ctx> {
         })
     }
 
+    pub fn max_tokens_padded(&self) -> usize {
+        max_tokens_padded_for(self.max_flat_rows)
+    }
+
+    pub fn max_m_blocks(&self) -> usize {
+        max_m_blocks_for(self.max_flat_rows)
+    }
+
+    pub fn has_align_chunk256(&self) -> bool {
+        self.preprocess_specs.contains_key(ALIGN_CHUNK256_KERNEL)
+    }
+
     pub fn launch_align(
         &self,
         stream: &Stream<'ctx>,
@@ -234,6 +265,24 @@ impl<'ctx> MarlinBackend<'ctx> {
         self.launch_preprocess(
             stream,
             align.kernel(),
+            LaunchConfig::one_dimensional(1, 256),
+            arguments,
+        )
+    }
+
+    pub fn launch_align_chunk256(
+        &self,
+        stream: &Stream<'ctx>,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        if !self.has_align_chunk256() {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin kernel set is missing {ALIGN_CHUNK256_KERNEL}; rebuild marlin_moe or router_cuda for max_step_tokens > 80"
+            )));
+        }
+        self.launch_preprocess(
+            stream,
+            ALIGN_CHUNK256_KERNEL,
             LaunchConfig::one_dimensional(1, 256),
             arguments,
         )
@@ -402,8 +451,8 @@ impl Projection {
     }
 }
 
-fn c_tmp_elements(sms: i32) -> usize {
-    (2560 * MAX_TOKENS_PADDED).min(sms as usize * 4 * 8 * 256 * 2)
+fn c_tmp_elements(sms: i32, max_tokens_padded: usize) -> usize {
+    (2560 * max_tokens_padded).min(sms as usize * 4 * 8 * 256 * 2)
 }
 
 fn share_u8<'ctx>(
@@ -519,7 +568,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("experts", "i32"),
                 ("input_stride", "i32"),
             ],
-            "marlin_moe_align8" | "marlin_moe_align8_warp" => &[
+            "marlin_moe_align8" | "marlin_moe_align8_warp" | ALIGN_CHUNK256_KERNEL => &[
                 ("topk_ids", "*i32"),
                 ("sorted_token_ids", "*i32"),
                 ("expert_ids", "*i32"),
@@ -562,7 +611,31 @@ mod tests {
     fn maximum_workspace_shapes_cover_all_80_rows() {
         assert_eq!(MAX_TOKENS_PADDED, 4_384);
         assert_eq!(MAX_M_BLOCKS, 548);
-        assert_eq!(c_tmp_elements(74), 1_212_416);
+        assert_eq!(max_tokens_padded_for(80), MAX_TOKENS_PADDED);
+        assert_eq!(max_m_blocks_for(80), MAX_M_BLOCKS);
+        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED), 1_212_416);
         assert_eq!(REPACK_PEAK_BYTES, 1_415_577_600);
+    }
+
+    #[test]
+    fn workspace_scales_for_large_prefill_chunks_with_zero_default_delta() {
+        assert_eq!(max_pairs_for(80), 800);
+        assert_eq!(max_pairs_for(160), 1_600);
+        assert_eq!(max_pairs_for(256), 2_560);
+        assert_eq!(max_tokens_padded_for(160), 5_184);
+        assert_eq!(max_m_blocks_for(160), 648);
+        assert_eq!(max_tokens_padded_for(256), 6_144);
+        assert_eq!(max_m_blocks_for(256), 768);
+        let default_bytes = MarlinBackend::device_bytes(74, 80);
+        let expected_default = 74 * 4 * 4 + 1_212_416 * 4 + 4 + 800 * 1280 * 2;
+        assert_eq!(default_bytes, expected_default);
+        assert_eq!(
+            MarlinBackend::device_bytes(74, 160) - default_bytes,
+            (1_600 - 800) * 1280 * 2
+        );
+        assert_eq!(
+            MarlinBackend::device_bytes(74, 256) - default_bytes,
+            (2_560 - 800) * 1280 * 2
+        );
     }
 }

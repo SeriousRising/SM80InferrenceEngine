@@ -85,6 +85,22 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         "(M, 1, 1)",
         {"DOWN_WIDTH": 336, "LOWRANK_WIDTH": 320, "INJECTION_WIDTH": 4},
     ),
+    (
+        "marlin_moe_align8_chunk256",
+        [
+            ("topk_ids", "*i32"),
+            ("sorted_token_ids", "*i32"),
+            ("expert_ids", "*i32"),
+            ("total_tokens_post_pad", "*i32"),
+            ("tokens", "i32"),
+            ("max_num_tokens_padded", "i32"),
+            ("max_num_m_blocks", "i32"),
+        ],
+        8,
+        0,
+        "(1, 1, 1)",
+        {"EXPERTS": 512, "MAX_TOKENS": 256, "MOE_BLOCK_SIZE": 8},
+    ),
 ]
 
 
