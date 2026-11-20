@@ -1,0 +1,577 @@
+//! Opt-in SM80 Marlin NVFP4 MoE fast kernel backend (Unit P11).
+//!
+//! Built with `tools/build_kernels.py --set marlin_moe_fast` from
+//! `kernels/marlin_moe_fast/marlin_moe_fast.cu` (`sm80-cuda-kernels/v1` manifest).
+//! Shares `MarlinBackend`'s repacked weights, scales, global scales, `locks`,
+//! `c_tmp`, `gate_up`, and alignment kernels — zero extra VRAM and zero extra
+//! repack cost.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use crate::cuda::{Context, Function};
+use crate::execution_package::sha256;
+
+use super::ExecutorError;
+use super::grid::Grid;
+use super::manifest::{KernelManifest, KernelSpec};
+use super::marlin::{EXPERTS, MarlinLaunch};
+
+const GROUP_SIZE: u32 = 16;
+
+pub(crate) const KERNEL_NAMES: [&str; 7] = [
+    "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
+    "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
+    "marlin_nvfp4_fast_m8_k128_n64_t128_s3",
+    "marlin_nvfp4_fast_m8_k64_n256_t256_s3",
+    "marlin_nvfp4_fast_m8_k64_n256_t128_s3",
+    "marlin_nvfp4_fast_m8_k64_n128_t128_s4",
+    "marlin_nvfp4_fast_m8_k128_n128_t256_s4",
+];
+
+struct FastGemmConfig {
+    spec: KernelSpec,
+    registers: i32,
+}
+
+pub(crate) struct MarlinFastBackend<'ctx> {
+    gemms: Vec<FastGemmConfig>,
+    functions: HashMap<String, Function<'ctx>>,
+    sms: i32,
+    max_shared: i32,
+    forced_config: Option<String>,
+}
+
+impl<'ctx> MarlinFastBackend<'ctx> {
+    pub fn load(
+        ctx: &'ctx Context,
+        directory: &Path,
+        config_override: Option<&str>,
+    ) -> Result<Self, ExecutorError> {
+        let forced_config = match config_override {
+            None | Some("auto") => None,
+            Some(name) => {
+                if !KERNEL_NAMES.contains(&name) {
+                    return Err(ExecutorError::Manifest(format!(
+                        "unknown --marlin-moe-fast-config {name}; expected auto or one of {}",
+                        KERNEL_NAMES.join(", ")
+                    )));
+                }
+                Some(name.to_owned())
+            }
+        };
+
+        let path = directory.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest = KernelManifest::parse_any(&text)?;
+        if !manifest.is_native_cuda() {
+            return Err(ExecutorError::Manifest(
+                "marlin_moe_fast kernel set must use sm80-cuda-kernels/v1 format".to_owned(),
+            ));
+        }
+
+        let mut specs = HashMap::new();
+        for spec in manifest.kernels {
+            validate_abi(&spec)?;
+            if specs.insert(spec.name.clone(), spec).is_some() {
+                return Err(ExecutorError::Manifest(
+                    "marlin_moe_fast kernel set has duplicate entries".to_owned(),
+                ));
+            }
+        }
+        for name in KERNEL_NAMES {
+            if !specs.contains_key(name) {
+                return Err(ExecutorError::Manifest(format!(
+                    "marlin_moe_fast kernel set is missing {name}"
+                )));
+            }
+        }
+        if specs.len() != KERNEL_NAMES.len() {
+            return Err(ExecutorError::Manifest(
+                "marlin_moe_fast kernel set has unexpected entries".to_owned(),
+            ));
+        }
+
+        let sms = ctx.multi_processor_count()?;
+        let max_shared = ctx.max_shared_memory_per_block_optin()?;
+        if sms <= 0 || max_shared <= 0 {
+            return Err(ExecutorError::Manifest(
+                "invalid SM/shared-memory device attributes".to_owned(),
+            ));
+        }
+
+        let mut images = HashMap::new();
+        let mut modules = HashMap::new();
+        let mut functions = HashMap::new();
+        for name in KERNEL_NAMES {
+            let spec = &specs[name];
+            if !images.contains_key(&spec.cubin) {
+                let cubin_path: PathBuf = directory.join(&spec.cubin);
+                let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
+                    path: cubin_path.clone(),
+                    source,
+                })?;
+                images.insert(spec.cubin.clone(), image);
+            }
+            let image = &images[&spec.cubin];
+            if sha256(image).as_bytes() != &spec.sha256 {
+                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+            }
+            if !modules.contains_key(&spec.cubin) {
+                modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
+            }
+            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+            function.set_max_dynamic_shared_memory(max_shared as u32)?;
+            functions.insert(spec.name.clone(), function);
+        }
+
+        let mut gemms = Vec::with_capacity(KERNEL_NAMES.len());
+        for name in KERNEL_NAMES {
+            let spec = specs[name].clone();
+            validate_gemm_config(&spec, max_shared - 512)?;
+            let registers = functions[name].num_registers()?;
+            gemms.push(FastGemmConfig { spec, registers });
+        }
+
+        Ok(Self {
+            gemms,
+            functions,
+            sms,
+            max_shared,
+            forced_config,
+        })
+    }
+
+    pub fn select(
+        &self,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        top_k: u32,
+    ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        if let Some(forced) = &self.forced_config {
+            let config = self
+                .gemms
+                .iter()
+                .find(|cfg| cfg.spec.name == *forced)
+                .ok_or_else(|| {
+                    ExecutorError::Manifest(format!("marlin_moe_fast config {forced} not loaded"))
+                })?;
+            return self
+                .build_launch(config, prob_m, prob_n, prob_k, top_k)
+                .ok_or_else(|| {
+                    ExecutorError::Manifest(format!(
+                        "marlin_moe_fast config {forced} does not support M={prob_m} N={prob_n} K={prob_k}"
+                    ))
+                });
+        }
+
+        let mut best: Option<((bool, bool, bool, u32, u32, u32), MarlinLaunch<'_, 'ctx>)> = None;
+        let est_active = prob_m.saturating_mul(top_k).min(EXPERTS as u32);
+        for config in &self.gemms {
+            let Some(launch) = self.build_launch(config, prob_m, prob_n, prob_k, top_k) else {
+                continue;
+            };
+            let thread_k = config.spec.constexprs["THREAD_K"];
+            let thread_n = config.spec.constexprs["THREAD_N"];
+            let threads = config.spec.constexprs["THREADS"];
+            let stages = config.spec.constexprs["STAGES"];
+            let allow = launch.grid / self.sms as u32;
+            let est_mn_tiles = est_active.saturating_mul(prob_n / thread_n);
+            let enough_tiles = est_mn_tiles >= launch.grid;
+            let active_threads = allow * threads;
+            // Single-K-warp configs have red_off == threads / thread_n == 0 (no thread_block_reduce).
+            // Measured on VM131 SM80 across Qwen w13/w2 M=5,20,40,80: m8_k64_n256_t128_s3
+            // beats all other variants on every shape when L1-preserving grid caps apply.
+            let no_tb_reduce = threads < thread_n;
+            let key = (
+                stages == 3,
+                no_tb_reduce,
+                enough_tiles,
+                active_threads,
+                thread_n,
+                thread_k,
+            );
+            if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+                best = Some((key, launch));
+            }
+        }
+        best.map(|(_, launch)| launch).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "no marlin_moe_fast config supports M={prob_m} N={prob_n} K={prob_k}"
+            ))
+        })
+    }
+
+    fn build_launch<'a>(
+        &'a self,
+        config: &'a FastGemmConfig,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        top_k: u32,
+    ) -> Option<MarlinLaunch<'a, 'ctx>> {
+        let thread_k = config.spec.constexprs["THREAD_K"];
+        let thread_n = config.spec.constexprs["THREAD_N"];
+        let threads = config.spec.constexprs["THREADS"];
+        if !prob_k.is_multiple_of(thread_k) || !prob_n.is_multiple_of(thread_n) {
+            return None;
+        }
+        let cache = config.spec.shared_memory_bytes;
+        let reg_size = config.registers.max(1) as u32 * threads * 4;
+        // Clamp to <= 4 CTAs/SM so grid <= sms * 4, matching MarlinBackend's
+        // shared locks (sms * 4) and c_tmp (sms * 4 * 16 * 256) buffers.
+        // For N=256/T=128 (37 KiB smem/CTA), cap at 3 CTAs/SM (~80 KiB L1 left
+        // vs ~15 KiB at 4 CTAs/SM) and 2 CTAs/SM on large-M w13 prefill (M>=64,
+        // K>=2560), which won every VM131 SM80 shape across M=5..80.
+        let max_ctas_per_sm = if thread_n == 256 && threads == 128 {
+            if prob_k >= 2560 && prob_m >= 64 { 2 } else { 3 }
+        } else {
+            4
+        };
+        let mut allow = (255 * 1024 / reg_size)
+            .min(self.max_shared as u32 / (cache + 1536))
+            .clamp(1, max_ctas_per_sm);
+        let work = prob_n / thread_n * prob_m * top_k * 4;
+        if work < self.sms as u32 * allow {
+            allow = (work / self.sms as u32).max(1);
+        }
+        let max_per_cta = if allow > 1 {
+            self.max_shared as u32 / allow - 1024
+        } else {
+            self.max_shared as u32
+        };
+        if cache > max_per_cta {
+            return None;
+        }
+        Some(MarlinLaunch {
+            spec: &config.spec,
+            function: &self.functions[&config.spec.name],
+            grid: self.sms as u32 * allow,
+            // Launch with exact validated cache bytes to preserve maximum SM80 L1 cache
+            // alongside resident CTAs for A-row reuse across contiguous N-tiles.
+            shared_memory: cache,
+        })
+    }
+}
+
+pub(crate) fn kernel_cache_size(thread_k: u32, thread_n: u32, stages: u32) -> u32 {
+    let tb_groups = thread_k.div_ceil(GROUP_SIZE);
+    let sh_b = stages * (thread_k * thread_n / 8) * 4;
+    let sh_a = stages * 16 * thread_k * 2;
+    let sh_red = 16 * (thread_n + 8) * 2;
+    let sh_bias = thread_n * 2;
+    let tmp = sh_b.max(sh_red).max(sh_b.min(sh_red) + sh_bias);
+    let sh_s = tb_groups * thread_n * 2 * stages;
+    let block_meta = 16 * 16;
+    tmp + sh_a + sh_s + block_meta
+}
+
+fn expected_config(name: &str) -> Option<(u32, u32, u32, u32)> {
+    // Returns (thread_k, thread_n, threads, stages).
+    match name {
+        "marlin_nvfp4_fast_m8_k64_n128_t128_s3" => Some((64, 128, 128, 3)),
+        "marlin_nvfp4_fast_m8_k128_n128_t256_s3" => Some((128, 128, 256, 3)),
+        "marlin_nvfp4_fast_m8_k128_n64_t128_s3" => Some((128, 64, 128, 3)),
+        "marlin_nvfp4_fast_m8_k64_n256_t256_s3" => Some((64, 256, 256, 3)),
+        "marlin_nvfp4_fast_m8_k64_n256_t128_s3" => Some((64, 256, 128, 3)),
+        "marlin_nvfp4_fast_m8_k64_n128_t128_s4" => Some((64, 128, 128, 4)),
+        "marlin_nvfp4_fast_m8_k128_n128_t256_s4" => Some((128, 128, 256, 4)),
+        _ => None,
+    }
+}
+
+fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), ExecutorError> {
+    let Some((expected_k, expected_n, expected_threads, expected_stages)) =
+        expected_config(&spec.name)
+    else {
+        return Err(ExecutorError::Manifest(format!(
+            "unknown marlin_moe_fast kernel {}",
+            spec.name
+        )));
+    };
+    let expected_constexprs: BTreeMap<String, u32> = [
+        ("GROUP_BLOCKS", 1),
+        ("MOE_BLOCK_SIZE", 8),
+        ("STAGES", expected_stages),
+        ("THREADS", expected_threads),
+        ("THREAD_K", expected_k),
+        ("THREAD_N", expected_n),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    if spec.constexprs != expected_constexprs || spec.num_warps * 32 != expected_threads {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid marlin_moe_fast config for {}",
+            spec.name
+        )));
+    }
+    let cache = kernel_cache_size(expected_k, expected_n, expected_stages);
+    if cache != spec.shared_memory_bytes || cache as i32 > max_shared {
+        return Err(ExecutorError::Manifest(format!(
+            "wrong marlin_moe_fast shared-memory size for {} (expected {cache}, got {})",
+            spec.name, spec.shared_memory_bytes
+        )));
+    }
+    Ok(())
+}
+
+fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
+    if !KERNEL_NAMES.contains(&spec.name.as_str()) {
+        return Err(ExecutorError::Manifest(format!(
+            "unknown marlin_moe_fast kernel {}",
+            spec.name
+        )));
+    }
+    const EXPECTED_ARGS: &[(&str, &str)] = &[
+        ("A", "*bf16"),
+        ("B", "*u8"),
+        ("C", "*bf16"),
+        ("C_tmp", "*fp32"),
+        ("b_bias", "*bf16"),
+        ("a_scales", "*fp32"),
+        ("scales", "*u8"),
+        ("global_scale", "*fp32"),
+        ("zp", "*u8"),
+        ("sorted_token_ids", "*i32"),
+        ("expert_ids", "*i32"),
+        ("num_tokens_past_padded", "*i32"),
+        ("topk_weights", "*fp32"),
+        ("top_k", "i32"),
+        ("mul_topk_weights", "i32"),
+        ("prob_m", "i32"),
+        ("prob_n", "i32"),
+        ("prob_k", "i32"),
+        ("locks", "*i32"),
+        ("has_bias", "i32"),
+        ("use_atomic_add", "i32"),
+        ("use_fp32_reduce", "i32"),
+    ];
+    let actual: Vec<_> = spec
+        .arguments
+        .iter()
+        .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
+        .collect();
+    if actual != EXPECTED_ARGS {
+        return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
+    }
+    let expected_grid = Grid::parse("(1, 1, 1)")?;
+    if spec.grid != expected_grid {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid marlin_moe_fast grid for {}: expected (1, 1, 1)",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack(directory: &Path) {
+    use std::fmt::Write as _;
+
+    std::fs::create_dir_all(directory).unwrap();
+    let image = b"mock marlin_moe_fast cubin";
+    std::fs::write(directory.join("marlin_moe_fast.cubin"), image).unwrap();
+    let digest = sha256(image).hex();
+
+    let args = [
+        ("A", "*bf16"),
+        ("B", "*u8"),
+        ("C", "*bf16"),
+        ("C_tmp", "*fp32"),
+        ("b_bias", "*bf16"),
+        ("a_scales", "*fp32"),
+        ("scales", "*u8"),
+        ("global_scale", "*fp32"),
+        ("zp", "*u8"),
+        ("sorted_token_ids", "*i32"),
+        ("expert_ids", "*i32"),
+        ("num_tokens_past_padded", "*i32"),
+        ("topk_weights", "*fp32"),
+        ("top_k", "i32"),
+        ("mul_topk_weights", "i32"),
+        ("prob_m", "i32"),
+        ("prob_n", "i32"),
+        ("prob_k", "i32"),
+        ("locks", "*i32"),
+        ("has_bias", "i32"),
+        ("use_atomic_add", "i32"),
+        ("use_fp32_reduce", "i32"),
+    ];
+    let mut args_json = String::new();
+    for (idx, (a_name, a_ty)) in args.iter().enumerate() {
+        if idx > 0 {
+            args_json.push_str(", ");
+        }
+        let _ = write!(
+            args_json,
+            "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
+        );
+    }
+
+    let mut json = String::from(
+        "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
+    );
+    for (idx, name) in KERNEL_NAMES.iter().enumerate() {
+        let (tk, tn, threads, stages) = expected_config(name).unwrap();
+        let shared = kernel_cache_size(tk, tn, stages);
+        if idx > 0 {
+            json.push_str(",\n");
+        }
+        let _ = write!(
+            json,
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{\"MOE_BLOCK_SIZE\": 8, \"THREAD_K\": {tk}, \"THREAD_N\": {tn}, \"THREADS\": {threads}, \"STAGES\": {stages}, \"GROUP_BLOCKS\": 1}}, \"num_warps\": {}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"(1, 1, 1)\", \"cubin\": \"marlin_moe_fast.cubin\", \"sha256\": \"{digest}\"}}",
+            threads / 32
+        );
+    }
+    json.push_str("\n  ]\n}\n");
+    std::fs::write(directory.join("manifest.json"), json).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::ffi::mock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sm80-marlin-fast-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cache_sizes_match_formula_for_stages_3_and_4() {
+        assert_eq!(kernel_cache_size(128, 128, 4), 57_600);
+        assert_eq!(kernel_cache_size(64, 128, 4), 28_928);
+        assert_eq!(kernel_cache_size(128, 64, 4), 37_120);
+        assert_eq!(kernel_cache_size(128, 128, 3), 43_264);
+        assert_eq!(kernel_cache_size(64, 128, 3), 21_760);
+        assert_eq!(kernel_cache_size(128, 64, 3), 27_904);
+        assert_eq!(kernel_cache_size(64, 256, 3), 37_120);
+    }
+
+    #[test]
+    fn load_validates_sha256_abi_constexprs_smem_and_forced_config() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        // Missing directory fails with Io.
+        let missing = TempDir::new("missing");
+        let err = MarlinFastBackend::load(&ctx, &missing.0, None)
+            .err()
+            .unwrap();
+        assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
+
+        // Valid pack loads in auto mode and supports all Qwen MoE shapes.
+        let valid = TempDir::new("valid");
+        write_mock_pack(&valid.0);
+        let backend = MarlinFastBackend::load(&ctx, &valid.0, Some("auto")).unwrap();
+        for (prob_m, prob_n, prob_k, top_k, expected_grid) in [
+            (1, 1280, 2560, 10, 74 * 2),
+            (5, 1280, 2560, 10, 74 * 3),
+            (40, 1280, 2560, 10, 74 * 3),
+            (80, 1280, 2560, 10, 74 * 2),
+            (10, 2560, 640, 1, 74 * 3),
+            (50, 2560, 640, 1, 74 * 3),
+            (400, 2560, 640, 1, 74 * 3),
+            (800, 2560, 640, 1, 74 * 3),
+        ] {
+            let selected = backend.select(prob_m, prob_n, prob_k, top_k).unwrap();
+            assert_eq!(selected.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3");
+            assert_eq!(selected.spec.constexprs["STAGES"], 3);
+            assert_eq!(selected.grid, expected_grid);
+            assert_eq!(selected.shared_memory, selected.spec.shared_memory_bytes);
+        }
+
+        // Every explicit variant override selects that exact kernel.
+        for name in KERNEL_NAMES {
+            let forced = MarlinFastBackend::load(&ctx, &valid.0, Some(name)).unwrap();
+            let sel_w13 = forced.select(40, 1280, 2560, 10).unwrap();
+            let sel_w2 = forced.select(400, 2560, 640, 1).unwrap();
+            assert_eq!(sel_w13.spec.name, name);
+            assert_eq!(sel_w2.spec.name, name);
+        }
+
+        // Unknown config override is rejected cleanly.
+        let err = MarlinFastBackend::load(&ctx, &valid.0, Some("not_a_kernel"))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("unknown --marlin-moe-fast-config")),
+            "{err}"
+        );
+
+        // Corrupt cubin fails with KernelHashMismatch.
+        let corrupt = TempDir::new("corrupt");
+        write_mock_pack(&corrupt.0);
+        std::fs::write(corrupt.0.join("marlin_moe_fast.cubin"), b"corrupt").unwrap();
+        let err = MarlinFastBackend::load(&ctx, &corrupt.0, None)
+            .err()
+            .unwrap();
+        assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
+
+        // Wrong ABI type fails with KernelArgumentMismatch.
+        let bad_abi = TempDir::new("badabi");
+        write_mock_pack(&bad_abi.0);
+        let text = std::fs::read_to_string(bad_abi.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_abi.0.join("manifest.json"),
+            text.replacen(
+                "\"use_fp32_reduce\", \"type\": \"i32\"",
+                "\"use_fp32_reduce\", \"type\": \"i64\"",
+                1,
+            ),
+        )
+        .unwrap();
+        let err = MarlinFastBackend::load(&ctx, &bad_abi.0, None)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::KernelArgumentMismatch(_)),
+            "{err}"
+        );
+
+        // Wrong shared_memory_bytes fails with Manifest error.
+        let bad_smem = TempDir::new("badsmem");
+        write_mock_pack(&bad_smem.0);
+        let text = std::fs::read_to_string(bad_smem.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_smem.0.join("manifest.json"),
+            text.replacen(
+                "\"shared_memory_bytes\": 21760",
+                "\"shared_memory_bytes\": 21761",
+                1,
+            ),
+        )
+        .unwrap();
+        let err = MarlinFastBackend::load(&ctx, &bad_smem.0, None)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("shared-memory")),
+            "{err}"
+        );
+    }
+}

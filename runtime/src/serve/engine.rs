@@ -135,6 +135,9 @@ pub const ENGINE_USAGE: &str = "\
  --slots S                    request slots per executor, 1..=16 (default 16); the per-slot device pools scale with S and with --max-context, so fewer slots fit a larger context (docs/slots.md)\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
+ --marlin-moe-fast            Unit P11 opt-in SM80 Marlin NVFP4 MoE fast kernel set (zero extra VRAM; default off)\n\
+ --marlin-moe-fast-kernels DIR  build_kernels.py --set marlin_moe_fast output (defaults to sibling marlin_moe_fast)\n\
+ --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
@@ -173,6 +176,7 @@ impl EngineConfig {
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
+            "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
             "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
@@ -203,6 +207,8 @@ impl EngineConfig {
             | "--moe-backend"
             | "--moe-align"
             | "--marlin-kernels"
+            | "--marlin-moe-fast-kernels"
+            | "--marlin-moe-fast-config"
             | "--router-cuda-kernels"
             | "--w8a16-backend"
             | "--marlin-dense-kernels"
@@ -333,6 +339,10 @@ impl EngineConfig {
             }
             "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
             "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
+            "--marlin-moe-fast-kernels" => {
+                self.options.marlin_moe_fast_kernels = Some(PathBuf::from(value))
+            }
+            "--marlin-moe-fast-config" => self.options.marlin_moe_fast_config = Some(value),
             "--router-cuda-kernels" => {
                 self.options.router_cuda_kernels = Some(PathBuf::from(value))
             }
@@ -381,6 +391,17 @@ impl EngineConfig {
         {
             return Err(
                 "--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned(),
+            );
+        }
+        if !self.options.marlin_moe_fast && self.options.marlin_moe_fast_kernels.is_some() {
+            return Err("--marlin-moe-fast-kernels requires --marlin-moe-fast".to_owned());
+        }
+        if !self.options.marlin_moe_fast && self.options.marlin_moe_fast_config.is_some() {
+            return Err("--marlin-moe-fast-config requires --marlin-moe-fast".to_owned());
+        }
+        if self.options.marlin_moe_fast && matches!(self.options.moe_backend, MoeBackend::Triton) {
+            return Err(
+                "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
         }
         if !self.options.moe_zero_copy_overlap && self.options.router_cuda_kernels.is_some() {
@@ -5999,6 +6020,65 @@ mod tests {
         assert_eq!(
             p6b.options.router_cuda_kernels,
             Some(PathBuf::from("router_cuda"))
+        );
+
+        // Unit P11: default off, rejects kernels/config without --marlin-moe-fast,
+        // and rejects --marlin-moe-fast without a Marlin MoE backend.
+        assert!(!EngineConfig::default().options.marlin_moe_fast);
+        assert!(
+            EngineConfig::default()
+                .options
+                .marlin_moe_fast_kernels
+                .is_none()
+        );
+        assert!(
+            EngineConfig::default()
+                .options
+                .marlin_moe_fast_config
+                .is_none()
+        );
+        let mut p11_k = EngineConfig::default();
+        let mut p11_k_args = ["--marlin-moe-fast-kernels", "marlin_moe_fast"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = p11_k_args.next().unwrap();
+        assert!(p11_k.apply(&flag, &mut p11_k_args).unwrap());
+        assert!(p11_k.finish().is_err());
+
+        let mut p11_c = EngineConfig::default();
+        let mut p11_c_args = ["--marlin-moe-fast-config", "auto"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = p11_c_args.next().unwrap();
+        assert!(p11_c.apply(&flag, &mut p11_c_args).unwrap());
+        assert!(p11_c.finish().is_err());
+
+        let mut p11 = EngineConfig::default();
+        let mut flag_only = std::iter::empty();
+        assert!(p11.apply("--marlin-moe-fast", &mut flag_only).unwrap());
+        assert!(p11.finish().is_err()); // requires Marlin MoE backend
+        let mut moe_args = [
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast-kernels",
+            "fast_dir",
+            "--marlin-moe-fast-config",
+            "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(arg) = moe_args.next() {
+            assert!(p11.apply(&arg, &mut moe_args).unwrap());
+        }
+        p11.finish().unwrap();
+        assert!(p11.options.marlin_moe_fast);
+        assert_eq!(
+            p11.options.marlin_moe_fast_kernels,
+            Some(PathBuf::from("fast_dir"))
+        );
+        assert_eq!(
+            p11.options.marlin_moe_fast_config.as_deref(),
+            Some("marlin_nvfp4_fast_m8_k128_n128_t256_s3")
         );
     }
 

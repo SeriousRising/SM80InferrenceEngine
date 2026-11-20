@@ -2006,7 +2006,10 @@ pub(crate) mod mock {
                     .cloned()
                     .unwrap_or_default();
                 let (count, scalars): (usize, &[usize]) = match name.as_str() {
-                    value if value.starts_with("marlin_nvfp4_m8_") => {
+                    value
+                        if value.starts_with("marlin_nvfp4_m8_")
+                            || value.starts_with("marlin_nvfp4_fast_") =>
+                    {
                         (22, &[13, 14, 15, 16, 17, 19, 20, 21])
                     }
                     value if value.starts_with("marlin_dense_u8_") => {
