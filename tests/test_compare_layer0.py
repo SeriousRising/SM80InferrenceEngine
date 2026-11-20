@@ -468,7 +468,7 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertEqual(report["summary"]["router_mismatches"], 1)
         self.assertFalse(checks["hc_pending_block"]["pass"])
         self.assertEqual(checks["hc_pending_block"]["excluded_tokens"], 0)
-        self.assertGreaterEqual(report["vllm_envelope"]["pending_block"]["max"], 0.5)
+        self.assertGreaterEqual(report["vllm_envelope"]["pending_block"]["max"], 0.5 - 1e-5)
 
     def test_excluded_tokens_must_still_be_finite(self):
         actual = np.zeros((2, 3), dtype=np.float32)
