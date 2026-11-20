@@ -46,6 +46,12 @@ pub(crate) const CHUNK_GDN_KERNEL_NAMES: [&str; 3] = [
     "gdn_chunk_prefill",
 ];
 
+pub(crate) const CUDA_WARP_GDN_KERNEL_NAMES: [&str; 3] = [
+    "gdn_conv_prepare",
+    "gdn_conv_prefill",
+    "gdn_conv_final_state",
+];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),

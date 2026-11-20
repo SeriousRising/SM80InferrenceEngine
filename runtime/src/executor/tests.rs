@@ -914,7 +914,242 @@ fn gdn_kernel_selection_is_legacy_by_default_and_validates_the_flag() {
         GdnKernels::parse("fused-batch").unwrap(),
         GdnKernels::FusedBatch
     );
+    assert_eq!(
+        GdnKernels::parse("cuda-warp").unwrap(),
+        GdnKernels::CudaWarp
+    );
     assert!(GdnKernels::parse("fast").is_err());
+}
+
+fn gdn_cuda_kernels() -> Directory {
+    let directory = Directory::new();
+    let cubin = b"gdn cuda mock cubin";
+    std::fs::write(directory.0.join("gdn_warp.cubin"), cubin).unwrap();
+    let digest = digest_hex(sha256(cubin).as_bytes());
+    let prepare_args = serde_json::json!([
+        {"name":"conv_ptr","type":"*bf16"},
+        {"name":"a_ptr","type":"*bf16"},
+        {"name":"b_ptr","type":"*bf16"},
+        {"name":"A_log_ptr","type":"*fp32"},
+        {"name":"dt_bias_ptr","type":"*bf16"},
+        {"name":"prepared_q_ptr","type":"*fp32"},
+        {"name":"prepared_k_ptr","type":"*fp32"},
+        {"name":"v_ptr","type":"*bf16"},
+        {"name":"decay_ptr","type":"*fp32"},
+        {"name":"beta_ptr","type":"*fp32"},
+        {"name":"scale","type":"fp32"},
+        {"name":"softplus_beta","type":"fp32"},
+        {"name":"softplus_threshold","type":"fp32"}
+    ]);
+    let recurrent_args = serde_json::json!([
+        {"name":"decay","type":"*fp32"},
+        {"name":"beta","type":"*fp32"},
+        {"name":"q","type":"*fp32"},
+        {"name":"k","type":"*fp32"},
+        {"name":"v","type":"*bf16"},
+        {"name":"o","type":"*bf16"},
+        {"name":"h0","type":"*fp32"},
+        {"name":"ht","type":"*fp32"},
+        {"name":"cu_seqlens","type":"*i32"},
+        {"name":"ssm_state_indices","type":"*i32"},
+        {"name":"num_accepted_tokens","type":"*i32"},
+        {"name":"N","type":"i64"},
+        {"name":"T","type":"i64"}
+    ]);
+    let manifest = serde_json::json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "kernels": [
+            {
+                "name": "gdn_prefill_prepare",
+                "entry_symbol": "gdn_prefill_prepare",
+                "arguments": prepare_args,
+                "hidden_arguments": [],
+                "constexprs": {"H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240},
+                "num_warps": 1,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "grid": "(M, 80, 1)",
+                "cubin": "gdn_warp.cubin",
+                "sha256": digest
+            },
+            {
+                "name": "gdn_prefill_warp",
+                "entry_symbol": "gdn_prefill_warp",
+                "arguments": recurrent_args,
+                "hidden_arguments": [],
+                "constexprs": {
+                    "H": 16, "HV": 48, "K": 128, "V": 128,
+                    "LANES_PER_ROW": 8, "R_V": 1, "WARPS_PER_BLOCK": 2, "V_TILES": 16
+                },
+                "num_warps": 2,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "grid": "(16, B * 48, 1)",
+                "cubin": "gdn_warp.cubin",
+                "sha256": digest
+            },
+            {
+                "name": "gdn_recurrent_warp",
+                "entry_symbol": "gdn_recurrent_warp",
+                "arguments": recurrent_args,
+                "hidden_arguments": [],
+                "constexprs": {
+                    "H": 16, "HV": 48, "K": 128, "V": 128,
+                    "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                    "STREAMING_STORE": 0
+                },
+                "num_warps": 2,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "grid": "(16, B * 48, 1)",
+                "cubin": "gdn_warp.cubin",
+                "sha256": digest
+            }
+        ]
+    });
+    std::fs::write(
+        directory.0.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    directory
+}
+
+#[test]
+fn cuda_warp_gdn_launches_raw_cuda_decode_and_prefill_and_validates_hash() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let gdn_dir = gdn_cuda_kernels();
+
+    // Decode step: gdn_conv_prepare + gdn_recurrent_warp with matching prepared buffers.
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let batch = 4usize;
+    let tokens = 5usize;
+    let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests
+        .iter()
+        .map(|request| decode(*request, tokens))
+        .collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    let launches = mock::launches();
+    let conv = launches
+        .iter()
+        .find(|launch| launch.name == "gdn_conv_prepare_kernel")
+        .expect("decode uses gdn_conv_prepare");
+    let rec = launches
+        .iter()
+        .find(|launch| launch.name == "gdn_recurrent_warp")
+        .expect("decode uses gdn_recurrent_warp");
+    assert_eq!(rec.grid, [16, (batch * 48) as u32, 1]);
+    assert_eq!(rec.block, [64, 1, 1]);
+    assert_eq!(rec.shared_memory_bytes, 0);
+    for (rec_arg, conv_arg) in [(0, 15), (1, 16), (2, 8), (3, 9), (4, 10)] {
+        assert_eq!(rec.arguments[rec_arg], conv.arguments[conv_arg]);
+    }
+    assert_eq!(rec.arguments[6], rec.arguments[7]);
+    assert_eq!(rec.arguments[11], batch as u64);
+    assert_eq!(rec.arguments[12], (batch * tokens) as u64);
+    assert!(
+        !launches
+            .iter()
+            .any(|launch| launch.name == "gdn_recurrent_prepared_kernel")
+    );
+    for request in requests {
+        executor.commit(request, 1).unwrap();
+        executor.release(request).unwrap();
+    }
+
+    // Prefill step: gdn_conv_prefill + gdn_conv_final_state + gdn_prefill_prepare + gdn_prefill_warp.
+    let prefill_tokens = 16usize;
+    let req = executor.acquire().unwrap();
+    let prefill_req = DecodeRequest {
+        request: req,
+        tokens_bf16: vec![0; prefill_tokens * HC_WIDTH],
+        token_ids: vec![1; prefill_tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+    mock::clear_launches();
+    executor.bench_step_prefill(&[prefill_req]).unwrap();
+    let prefill_launches = mock::launches();
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_conv_prefill_kernel")
+    );
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_conv_final_state_kernel")
+    );
+    let prep = prefill_launches
+        .iter()
+        .find(|launch| launch.name == "gdn_prefill_prepare")
+        .expect("prefill uses gdn_prefill_prepare");
+    let prefill_rec = prefill_launches
+        .iter()
+        .find(|launch| launch.name == "gdn_prefill_warp")
+        .expect("prefill uses gdn_prefill_warp");
+    assert_eq!(prep.grid, [prefill_tokens as u32, 80, 1]);
+    assert_eq!(prep.block, [32, 1, 1]);
+    assert_eq!(prefill_rec.grid, [16, 48, 1]);
+    assert_eq!(prefill_rec.block, [64, 1, 1]);
+    for (rec_arg, prep_arg) in [(0, 8), (1, 9), (2, 5), (3, 6), (4, 7)] {
+        assert_eq!(prefill_rec.arguments[rec_arg], prep.arguments[prep_arg]);
+    }
+    assert!(
+        !prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_unpack_qkv_kernel")
+    );
+    executor.commit(req, prefill_tokens - 1).unwrap();
+    executor.release(req).unwrap();
+
+    // Reject --gdn-cuda-kernels without --gdn-kernels cuda-warp.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::Legacy,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("must reject mismatched --gdn-cuda-kernels");
+    assert!(matches!(err, ExecutorError::Manifest(_)));
+
+    // Corrupt cubin hash must fail at load.
+    std::fs::write(gdn_dir.0.join("gdn_warp.cubin"), b"corrupt").unwrap();
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("must reject corrupt cubin");
+    assert!(matches!(err, ExecutorError::KernelHashMismatch(_)));
 }
 
 #[test]
@@ -13626,7 +13861,17 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
         };
         let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
         let request = executor.acquire().unwrap();
-        executor.graph_key(&[decode(request, 5)], 5).unwrap()
+        executor
+            .graph_key(
+                &[decode(request, 5)],
+                StagedStep {
+                    tokens: 5,
+                    qsa_contiguous_full80: false,
+                    qsa_contiguous_pages: false,
+                    qsa_uniform_five: false,
+                },
+            )
+            .unwrap()
     };
     let cublas = key_for(SmallGemm::Cublas);
     assert_eq!(cublas.small_gemm, SmallGemm::Cublas);

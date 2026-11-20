@@ -24,7 +24,7 @@ use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
 use sm80_runtime::serve::tool_calls::HeaderIds;
 use sm80_runtime::serve::{
     BatchedScheduler, FakeBatchBackend, MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING,
-    PersistentTokenizer, ServeConfig, Server, spawn_worker, spawn_worker_batched,
+    PersistentTokenizer, ServeConfig, Server, spawn_worker, spawn_worker_batched_with_fast_ipc,
 };
 
 struct Arguments {
@@ -84,12 +84,17 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --tool-call-header-newline   in a reply's tool call, the token after <function=NAME> is the newline whatever the model chose; each replaced token is logged (only with --max-batch > 1; default off; docs/native-serve.md)\n\
                      --thinking-budget N          a thinking reply with N reply tokens and no </think> token among them gets </think> as its next token whatever the model chose, then answers unconstrained; each forced close is logged (N >= 1; only with --max-batch > 1; default off; docs/native-serve.md)\n\
                      --allow-nongreedy-as-greedy  accept requests' sampling fields (temperature/top_p/top_k/penalties/seed) unchecked and decode greedily; overrides --temperature\n\
+                     --fast-tokenizer-ipc         enable tokenizer prefix+exact cache, pipelined prompt encoder queue, fast stream/non-stream detok, and TCP_NODELAY (default off; byte-identical)\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
                 );
                 return Ok(None);
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
+            "--fast-tokenizer-ipc" => {
+                serve.fast_tokenizer_ipc = true;
+                engine.fast_tokenizer_ipc = true;
+            }
             "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
             "--lookup-shadow" => engine.lookup_shadow = true,
@@ -396,7 +401,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 &mut MockTokenizer::default(),
             )?;
             (
-                spawn_worker_batched(move || {
+                spawn_worker_batched_with_fast_ipc(arguments.serve.fast_tokenizer_ipc, move || {
                     Ok((
                         Box::new(
                             BatchedScheduler::new(
@@ -477,7 +482,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let max_batch = arguments.max_batch;
         let pipeline_decode = arguments.pipeline_decode;
         (
-            spawn_worker_batched(move || {
+            spawn_worker_batched_with_fast_ipc(arguments.serve.fast_tokenizer_ipc, move || {
                 // Load both helpers before the engine so bad commands fail fast.
                 // Each helper moves to its serving thread after startup.
                 let mut tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;

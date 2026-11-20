@@ -84,6 +84,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_conv_prefill"
         | "gdn_conv_final_state"
         | "gdn_chunk_prefill"
+        | "gdn_prefill_prepare"
+        | "gdn_prefill_warp"
+        | "gdn_recurrent_warp"
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm" | "split_ba_bf16" => "gdn_projection",
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
@@ -91,13 +94,17 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "qsa_index_prep"
         | "qsa_index_scores"
         | super::qsa::FULL80_SCORES
+        | super::qsa::DECODE_FAST_SCORES5
+        | super::qsa::DECODE_FAST_SCORES
         | "qsa_select"
+        | super::qsa_cuda::SELECT_KERNEL
         | super::qsa::SELECT_TILES
         | super::qsa::SELECT_JOIN
         | super::qsa::SELECT_PACK
         | "qsa_attention"
         | super::qsa::FULL80_ATTENTION
         | "qsa_attention_split"
+        | super::qsa::DECODE_FAST_ATTENTION_SPLIT
         | "qsa_attention_merge" => "qsa_attention",
         "hc_combine"
         | "hc_gemma_rms_norm"
